@@ -9,6 +9,29 @@
   to { --capsule-beam-angle: 360deg; }
 }
 
+.agent-explanation-capsule .system-permission-notice {
+  display: grid;
+  gap: 4px;
+  color: var(--surface-text);
+  text-align: start;
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.agent-explanation-capsule .system-permission-notice strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--surface-text-strong);
+}
+
+.agent-explanation-capsule .system-permission-notice svg {
+  width: 16px;
+  height: 16px;
+  color: var(--accent-light);
+}
+
 .agent-explanation-capsule {
   --capsule-beam-duration: 4.2s;
   --capsule-beam-strength: 0.72;
@@ -105,6 +128,7 @@
 
 .agent-explanation-capsule:is(
   [data-capsule-status="analyzing"],
+  [data-capsule-status="clarifying"],
   [data-capsule-status="planning"],
   [data-capsule-status="executing"],
   [data-capsule-status="validating"],
@@ -115,6 +139,7 @@
 
 .agent-explanation-capsule:is(
   [data-capsule-status="analyzing"],
+  [data-capsule-status="clarifying"],
   [data-capsule-status="planning"],
   [data-capsule-status="executing"],
   [data-capsule-status="validating"],
@@ -126,6 +151,7 @@
 
 .agent-explanation-capsule:is(
   [data-capsule-status="analyzing"],
+  [data-capsule-status="clarifying"],
   [data-capsule-status="planning"],
   [data-capsule-status="executing"],
   [data-capsule-status="validating"],
@@ -203,6 +229,7 @@ html[data-theme="black"] .agent-explanation-capsule {
 
   .agent-explanation-capsule:is(
     [data-capsule-status="analyzing"],
+    [data-capsule-status="clarifying"],
     [data-capsule-status="planning"],
     [data-capsule-status="executing"],
     [data-capsule-status="validating"],
@@ -213,6 +240,7 @@ html[data-theme="black"] .agent-explanation-capsule {
 
   .agent-explanation-capsule:is(
     [data-capsule-status="analyzing"],
+    [data-capsule-status="clarifying"],
     [data-capsule-status="planning"],
     [data-capsule-status="executing"],
     [data-capsule-status="validating"],

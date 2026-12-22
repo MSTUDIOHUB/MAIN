@@ -98,7 +98,28 @@ async function open(t, hasTouch = true) {
   return { page, input, button: name => page.getByRole("button", { name, exact: true }) };
 }
 
-test("project references, /plan and the one-turn preferences are sent together and cleared on receipt", async t => {
+test("accepting a reference does not move a new selection on the next frame", async t => {
+  const { page, input, button } = await open(t);
+  await input.fill("参考 #");
+  await expect(page.getByRole("option", { name: "项目规范" })).toBeVisible();
+  // The user's next select-all can land between committing the picker choice
+  // and the next paint. It must still replace the entire draft when typing /.
+  const selection = await input.evaluate(async field => {
+    const selected = new Promise(resolve => requestAnimationFrame(() => {
+      field.select();
+      requestAnimationFrame(() => resolve([field.selectionStart, field.selectionEnd]));
+    }));
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    return selected;
+  });
+  await expect(button("移除知识库 项目规范")).toBeVisible();
+  await expect(input).toHaveValue("参考 ");
+  assert.deepEqual(selection, [0, 3]);
+  await input.press("/");
+  await expect(input).toHaveValue("/");
+});
+
+test("references and /plan are consumed on receipt while search and delegation stay selected in this session", async t => {
   const { page, input, button } = await open(t);
   await input.fill("参考 @");
   await page.getByRole("option", { name: "src" }).click();
@@ -129,7 +150,7 @@ test("project references, /plan and the one-turn preferences are sent together a
   assert(cmd.webSearchEnabled && cmd.preferSubagents);
   await expect(input).toHaveValue("");
   await expect(button("移除计划")).toHaveCount(0);
-  await expect(button("联网搜索")).toHaveAttribute("aria-pressed", "false");
+  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "true");
   await input.press("Shift+Tab");
   await button("移除计划").click();
   await input.fill("/plan 先分析");
@@ -137,6 +158,120 @@ test("project references, /plan and the one-turn preferences are sent together a
   const plan = await page.evaluate(() => window.commands.at(-1));
   assert.equal(plan.explicitIntent, "plan");
   assert.equal(plan.text, "先分析");
+  assert.ok(plan.webSearchEnabled && plan.preferSubagents);
+  assert.deepEqual(plan.contextMentions, []);
+  assert.deepEqual(plan.knowledgeReferences, []);
+  await page.evaluate(() => window.selectWorkspace("/other"));
+  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
+  await page.evaluate(() => window.selectWorkspace("/demo"));
+  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "true");
+  await page.evaluate(() => window.update({ sessionTarget: { workspaceKey: "/demo", sessionKey: "s", sessionEpoch: "new" } }));
+  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
+});
+
+test("the active toolbar retains its fill, border and contrast when controls lock after sending", async t => {
+  const { page, input, button } = await open(t);
+  const tools = ["web-search-toggle", "subagent-preference-toggle", "auto-review-toggle", "engine-api-trigger"]
+    .map(id => page.getByTestId("composer-" + id));
+  await page.evaluate(() => window.update({
+    composerPreferences: { webSearchEnabled: true, preferSubagents: true }, autoReview: { enabled: true, locked: false },
+    engineManual: { selected: "godot", paused: null },
+  }));
+  await input.fill("验证高亮");
+  await button("发送").tap();
+  await expect(input).toHaveValue("");
+  await page.evaluate(() => window.update({
+    isGenerating: true, agentStatus: "running", autoReview: { enabled: true, locked: true },
+  }));
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(value => window.theme(value), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    for (const tool of tools) {
+      await expect(tool).toBeVisible();
+      await expect(tool).toHaveCSS("opacity", "1");
+      await expect.poll(() => tool.evaluate(node => {
+        const style = getComputedStyle(node, "::before");
+        return [style.backgroundColor, style.borderTopColor].every(value =>
+          value && value !== "transparent" && value !== "rgba(0, 0, 0, 0)");
+      })).toBe(true);
+    }
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.getByTestId("composer-shell").screenshot({
+      path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "active-" + theme + ".png", animations: "disabled",
+    });
+  }
+});
+
+test("the single shield opens a permission menu without granting access and follows the active session", async t => {
+  const { page, input, button } = await open(t);
+  const shield = page.getByTestId("composer-auto-review-toggle");
+  const menu = page.getByRole("dialog", { name: "会话权限" });
+  await input.fill("保留草稿");
+  for (const [theme, width] of [["light", 390], ["dark", 360], ["black", 320]]) {
+    await page.setViewportSize({ width, height: 740 });
+    await page.evaluate(value => window.theme(value), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(page.getByTestId("composer-permissions").getByRole("button")).toHaveCount(1);
+    await shield.tap();
+    await expect(menu).toBeInViewport();
+    const bounds = await menu.boundingBox();
+    assert.ok(bounds.y + bounds.height <= (await input.boundingBox()).y);
+    await expect(menu.getByRole("button")).toHaveCount(3);
+    await expect(page.getByTestId("composer-permissions-default")).toBeFocused();
+    const full = page.getByTestId("composer-permissions-full");
+    await expect(full).toBeDisabled();
+    await expect(full).toContainText("仅限电脑");
+    await expect(full).toBeInViewport();
+    assert.ok(await menu.evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({
+      path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "permissions-" + theme + ".png",
+    });
+    await page.keyboard.press("Escape");
+    await expect(shield).toBeFocused();
+    await expect(menu).toBeHidden();
+    await shield.tap();
+    await button("附加文件").tap();
+    await expect(menu).toBeHidden();
+    await expect(page.getByRole("group", { name: "附加文件" })).toBeVisible();
+    await page.touchscreen.tap(8, 8);
+    await expect(page.getByRole("group", { name: "附加文件" })).toBeHidden();
+    await input.tap();
+    await expect(input).toHaveValue("保留草稿");
+  }
+  await shield.tap();
+  await page.evaluate(() => window.selectWorkspace("/another"));
+  await expect(menu).toBeHidden();
+  assert.deepEqual(await page.evaluate(() => window.commands), []);
+});
+
+test("Plan remains in task modes and Shift+Tab without a separate toolbar shortcut", async t => {
+  const { page, input, button } = await open(t);
+  await page.setViewportSize({ width: 320, height: 700 });
+  const plan = page.getByTestId("composer-mode-chip-plan");
+  await expect(page.getByTestId("composer-plan-toggle")).toHaveCount(0);
+  await button("附加文件").click();
+  await button("任务模式").click();
+  await button("计划").click();
+  await expect(plan).toBeVisible();
+  await input.fill("检查构建");
+  await button("发送").click();
+  await expect(plan).toHaveCount(0);
+  await input.fill("/grill-me 明确范围");
+  await button("发送").click();
+  await input.fill("/grill-me 先问再计划");
+  await input.press("Shift+Tab");
+  await expect(plan).toBeVisible();
+  await button("发送").click();
+  await input.fill("/询问");
+  await page.getByRole("option", { name: /先提问/ }).click();
+  await expect(input).toHaveValue("/问我 ");
+  await input.pressSequentially("Clarify");
+  await button("发送").click();
+  const commands = await page.evaluate(() => window.commands);
+  assert.deepEqual(commands.map(c => [c.text, c.explicitIntent]), [
+    ["检查构建", "plan"], ["/grill-me 明确范围", undefined], ["/grill-me 先问再计划", "plan"], ["/问我 Clarify", undefined],
+  ]);
+  await page.evaluate(() => window.update({ workspace: { global: true } }));
+  await expect(plan).toHaveCount(0);
 });
 
 test("guide retries retain identity, queue is independent, and selected options never get discarded", async t => {

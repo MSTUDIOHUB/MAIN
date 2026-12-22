@@ -29,7 +29,7 @@ test("composer help opens the MAIN guide without submitting a turn", async ({ pa
   const helpButton = page.getByTestId("composer-help-button");
   await expect(helpButton).toBeVisible();
   await expect(helpButton).toHaveAttribute("aria-expanded", "false");
-  await expect(page.locator('[data-testid="composer-auto-review-toggle"] + [data-testid="composer-engine-api-trigger"] + [data-testid="composer-help-button"]:last-child')).toBeVisible();
+  await expect(page.locator('[data-testid="composer-permissions"] + [data-testid="composer-engine-api-trigger"] + [data-testid="composer-help-button"]:last-child')).toBeVisible();
   await expect(helpButton.locator("svg circle")).toHaveCount(1);
 
   await helpButton.click();
@@ -50,6 +50,8 @@ test("composer help opens the MAIN guide without submitting a turn", async ({ pa
   await expect(guide).toContainText("↑↓ 选择，Enter / Tab 插入，Esc 关闭");
   await expect(guide).toContainText("已关闭来源的技能不会出现在菜单中");
   await expect(guide).toContainText("自动审查");
+  await expect(guide).toContainText("全局聊天");
+  await expect(guide).toContainText("完全访问");
   await expect(guide.getByRole("button")).toHaveCount(1);
   await expect(guide).not.toContainText("游戏开发与 MCP 工作现在统一进入");
   const workflow = await guide.locator("[data-guide-card]").filter({ has: page.getByText("工作流", { exact: true }) }).boundingBox();

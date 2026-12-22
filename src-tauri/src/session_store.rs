@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod diagnostics;
+
 pub const SESSION_STORE_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 const MAX_BUSY_TIMEOUT_MS: u64 = 60_000;
@@ -617,6 +619,9 @@ impl SessionStore {
             }
         }
 
+        // The optional cache participates in the winning revision only.
+        // A cache failure cannot make an already executed effect replay.
+        let _ = diagnostics::discard_closed(&transaction, &request.key, &request.snapshot);
         // Returning here drops and rolls back the uncommitted transaction.
         // No snapshot modified under an expired lease can become visible.
         ensure_mutation_deadline(mutation_deadline_ms)?;

@@ -1,3 +1,8 @@
+import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
+import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
+import { preferInitialSplit } from "./preferredDelegation";
+import { runtimeV2FullAccess } from "./executionFullAccess";
+import { isGlobalFileTool } from "../../lib/workspaceToolScope";
 import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
 import { compilerRepairCandidates } from "../../lib/runtime-v2/compilerRepairScope";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
@@ -8,6 +13,7 @@ import {
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   runtimeV2CanAdvertiseSubagentSpawn,
+  workPlanValidationTool,
   type RuntimeV2Command,
 } from "../../lib/runtime-v2";
 import {
@@ -26,6 +32,7 @@ import {
 import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { aggregateForCurrentTurn } from "./executionAggregate";
+import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
@@ -54,7 +61,9 @@ export function subagentSpawnTool(
     (request.mode === "execute" || request.mode === "validate");
   const parameters = source.function.parameters;
   const properties = { ...parameters.properties };
-  const readDescription = "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
+  const readDescription = requiresProposal && request && preferInitialSplit(request)
+    ? "User-enabled parallel investigation. Use this first for an independent component, dependency or test check while you handle another part. Assign files and a focused read-only question. The child reports evidence, you own edits."
+    : "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
   if (!implementationAllowed) properties.objective = {
     type: "string", description: "只读调查或复核的问题。子任务返回有依据的结论，文件修改由父任务完成。",
   };
@@ -94,6 +103,7 @@ export function subagentSpawnTool(
         : readDescription,
       requiresProposal
         ? "Pass objective and required_paths, e.g. a dependency check on another component."
+        : request ? "Join the child to review its findings before concluding."
         : "A planning child explicitly required by the user must be joined before submitting the WorkPlan.",
     ].join(" "),
     parameters: {
@@ -177,14 +187,20 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       risk === "destructive";
   };
   const collaboration = runtimeV2CollaborationProviderToolNames(input);
-  const available = input.command.payload.modelDelegationAllowed === true
-    ? input.available.map(tool => subagentSpawnTool(tool, true, input.command.payload)) : input.available;
+  const proposal = input.command.payload.modelDelegationAllowed === true;
+  const available = proposal || mode === "analyze"
+    ? input.available.map(tool => subagentSpawnTool(tool, proposal, input.command.payload)) : input.available;
   const aggregate = typeof input.ports.get === "function"
     ? aggregateForCurrentTurn(input.ports)
     : null;
   const sessionKey = input.ports.context?.runSessionKey;
   const objectiveText = aggregate?.objective?.text || "";
+  const fullAccess = runtimeV2FullAccess(input.ports, input.command);
   const hasWorkspace = !!String(input.ports.context.runWorkspace || "").trim();
+  // The frozen catalog may outlive a grant. Recheck it for both the model
+  // request and tool_search, including tools already unlocked by the session.
+  const globalFileTool = (name: string) => fullAccess && isGlobalFileTool(name, mode === "execute" || mode === "validate") &&
+    input.capabilityRegistry?.tools[name]?.enabled === true;
   const isBoundEditorObservation = (name: string) => {
     const capability = input.capabilityRegistry?.tools[name];
     return hasWorkspace && RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name) &&
@@ -217,6 +233,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ? input.available.filter((definition) => {
           const name = definition.function.name;
           return RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name) ||
+            globalFileTool(name) ||
             knowledgeTool(name) ||
             RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
             RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name) ||
@@ -225,6 +242,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       : available.filter((definition) => {
           const name = definition.function.name;
           return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name) ||
+            (fullAccess && RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name)) ||
             name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME ||
             WORKSPACE_SESSION_READ_TOOL_NAMES.has(name) ||
             knowledgeTool(name) ||
@@ -254,10 +272,13 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       step.targets.some(target => target.endsWith(".unity")));
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
+    if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
     if (name === ASK_USER_QUESTIONS) return (mode === "execute" || mode === "validate") &&
       (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved");
     if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return mode === "execute" || mode === "validate";
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
+    if (name === READ_COMMAND_OUTPUT) return (mode === "execute" || mode === "validate") && hasWorkspace &&
+      hasCommandDiagnostics(input.ports, input.command, aggregate);
     if (name === "run_isolated_test") return hasWorkspace && aggregate?.strategy === "execute";
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
     if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
@@ -267,7 +288,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       (hasWorkspace && WORKSPACE_SESSION_READ_TOOL_NAMES.has(name)) ||
       name === CREATE_SKILL_TOOL_NAME ||
       (hasWorkspace && WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name)) ||
-      (!hasWorkspace && RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name)) ||
+      ((!hasWorkspace || fullAccess) && RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name)) ||
       knowledgeTool(name) ||
       RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
       RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name) ||
@@ -283,14 +304,29 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const deferMcpActivation = (directCli || editor?.unityCliIssue) &&
     executeCandidates.some(tool => tool.function.name === TOOL_SEARCH_TOOL_NAME);
   const contract = deriveRuntimeV2ExecutionContract(aggregate);
+  // A direct staged edit needs a recorded contract unless a failed check
+  // already opened a correction window. Never infer permission from this hint.
+  const needsDelegationContract = !contract && !proposal && collaboration.has("spawn_subagent") &&
+    aggregate?.strategy === "execute" && aggregate.subagentRequirement === "required" &&
+    !aggregate.workPlan && !aggregate.sealedWorkPlan &&
+    executeCandidates.some(tool => isWorkspaceMutationToolName(tool.function.name)) &&
+    executeCandidates.some(tool => tool.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) &&
+    !deriveRuntimeV2ValidationCorrectionWindow(aggregate).active;
   const contractDeleteTargets = contract
     ? [...new Set(contract.changes.filter(change => change.operation === "delete").flatMap(change => change.targets))]
     : [];
+  // Required validation tools already have an explicit purpose. Only promote
+  // schemas in the authorized catalog, leaving per-call consent unchanged.
+  const planTools = aggregate?.workPlan?.status === "approved"
+    ? aggregate.sealedWorkPlan?.draft.validations.flatMap(check => {
+        const tool = check.required && workPlanValidationTool(check.kind);
+        return tool ? [tool] : [];
+      }) ?? [] : [];
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
-      ...(contract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
+    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, READ_COMMAND_OUTPUT, ...planTools,
+      ...(contract || needsDelegationContract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
@@ -302,6 +338,12 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     definition.function.name === "delete_workspace_path" ? contractDeleteTargets.length > 0
       : contractMutationTargets.length > 0 || !isWorkspaceMutationToolName(definition.function.name)
   )).map((definition) => {
+    if (needsDelegationContract && definition.function.name === "spawn_subagent") {
+      return { ...definition, function: { ...definition.function,
+        description: definition.function.description +
+          " 委派写入前用 record_execution_contract 记录父任务的改动和验收方式。未列出的文件默认不可改，不必列为 preserve。只读分工和父任务自行修改无需此步骤。",
+      } };
+    }
     if (definition.function.name === TOOL_SEARCH_TOOL_NAME && !input.discovery) {
       const deferred = (name: string) => executeCandidates.some(
         tool => tool.function.name === name && !selected.includes(tool),

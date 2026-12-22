@@ -96,7 +96,12 @@ footer.composer {
   color: var(--accent-light);
 }
 .composer-toolbar .compose-controls button:is([aria-pressed=true], [aria-expanded=true], .is-active)::before {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
   border-color: color-mix(in srgb, var(--accent-light) 72%, transparent);
+}
+/* A running turn can lock an enabled setting. Keep its selection visible. */
+.composer-toolbar .compose-controls button:is([aria-pressed=true], .is-active):disabled {
+  opacity: 1;
 }
 .composer-toolbar .composer-actions button[title]::before {
   inset: calc((var(--action-size) - 32px) / 2);
@@ -173,6 +178,14 @@ footer.composer {
   background: var(--surface-3);
   padding: 3px;
   color: var(--surface-text);
+}
+/* Anchor the menu to the top of the compose box so the draft stays readable. */
+.composer-toolbar:has(.composer-permissions-panel) { position: static; }
+.composer-toolbar .composer-permissions-panel {
+  bottom: calc(100% + 5px);
+  left: 12px;
+  width: min(304px, 100% - 24px);
+  max-height: min(320px, calc(var(--app-height, 100dvh) * .45));
 }
 .composer-popup {
   position: absolute;

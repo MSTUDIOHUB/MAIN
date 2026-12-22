@@ -1,5 +1,5 @@
 import { runtimeV2ObservedWorkspaceVersions } from "./toolReceipt";
-import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "./fileIdentity";
 import { sha256Hex } from "../sha256";
 import type {
   RuntimeV2ExecutionValidationAuthority,
@@ -97,7 +97,7 @@ export function deriveRuntimeV2WorkspaceNetChanges(
     writtenVersion: string | null;
   }>();
   const presentObservations = new Map<string, { version: string; sequence: number }>();
-  const key = (target: string) => normalizeValidationWorkspaceCwd(target, workspaceKey);
+  const key = (target: string) => normalizeRuntimeV2FileIdentity(target, workspaceKey);
   const writes = new Set(runtimeV2WorkspaceChangeReceipts(aggregate));
   for (const receipt of aggregate.events) {
     if (receipt.sequence <= afterSequence) continue;
@@ -167,14 +167,14 @@ export function runtimeV2DeliveredWorkspacePaths(
     change.status === "unchanged" || change.status === "unverified" ? [] : [change.target]);
 }
 
-function uniqueTargets(targets: readonly string[]): readonly string[] {
+function uniqueTargets(targets: readonly string[], workspace?: string): readonly string[] {
   const unique: string[] = [];
   for (const target of targets) {
     const candidate = String(target || "").trim();
     if (
       candidate &&
       !unique.some((existing) =>
-        workspacePathsReferToSameFile(existing, candidate)
+        sameRuntimeV2File(existing, candidate, workspace)
       )
     ) {
       unique.push(candidate);
@@ -257,14 +257,16 @@ export function runtimeV2ValidationHasObservedDrift(
   aggregate: RuntimeV2ValidationBoundaryAggregate,
   versions: readonly RuntimeV2ValidatedMutationVersion[],
 ): boolean {
-  const pathFor = (target: string) => normalizeValidationWorkspaceCwd(target, aggregate.turn?.workspaceKey);
+  const pathFor = (target: string) => normalizeRuntimeV2FileIdentity(target, aggregate.turn?.workspaceKey);
   const validated = new Map(versions.map(version => [pathFor(version.target), version]));
   return aggregate.events.some(event => {
     const evidence = event.type === "observation.recorded" ? [event.evidence] :
       event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ? event.evidence : [];
     return evidence.some(item => {
       if (item.kind !== "source" || !isRuntimeV2FileVersion(item.version)) return false;
-      const expected = validated.get(pathFor(item.target));
+      const path = pathFor(item.target);
+      if (!path) return false;
+      const expected = validated.get(path);
       return expected !== undefined && event.sequence > expected.mutationSequence &&
         comparableMutationVersion(item.version) !== comparableMutationVersion(expected.version);
     });
@@ -277,13 +279,13 @@ export function deriveRuntimeV2ValidationBoundary(
 ): RuntimeV2ValidationBoundary {
   const mutations = runtimeV2WorkspaceChangeReceipts(aggregate);
   const baseline = approvedRuntimeV2PlanContinuation(aggregate.events);
-  const validatedMutationVersions = uniqueTargets(targetPaths)
+  const validatedMutationVersions = uniqueTargets(targetPaths, aggregate.turn?.workspaceKey)
     .map((target): RuntimeV2ValidatedMutationVersion | null => {
       for (let index = mutations.length - 1; index >= 0; index -= 1) {
         const event = mutations[index]!;
         const evidence = [...event.evidence].reverse().find((entry) =>
           entry.kind === "mutation" &&
-          workspacePathsReferToSameFile(entry.target, target)
+          sameRuntimeV2File(entry.target, target, aggregate.turn?.workspaceKey)
         );
         if (evidence) {
           return {
@@ -330,7 +332,7 @@ export function runtimeV2ValidationBoundaryMatchesCurrent(input: {
     input.targetPaths,
   );
   const supplied = input.validatedMutationVersions || [];
-  const targets = uniqueTargets(input.targetPaths);
+  const targets = uniqueTargets(input.targetPaths, input.aggregate.turn?.workspaceKey);
   if (
     !Number.isInteger(input.mutationBoundarySequence) ||
     input.mutationBoundarySequence !== expected.mutationBoundarySequence ||
@@ -341,7 +343,7 @@ export function runtimeV2ValidationBoundaryMatchesCurrent(input: {
   }
   return expected.validatedMutationVersions.every((current) =>
     supplied.some((candidate) =>
-      workspacePathsReferToSameFile(candidate.target, current.target) &&
+      sameRuntimeV2File(candidate.target, current.target, input.aggregate.turn?.workspaceKey) &&
       candidate.mutationEvidenceId === current.mutationEvidenceId &&
       candidate.mutationSequence === current.mutationSequence &&
       candidate.version === current.version

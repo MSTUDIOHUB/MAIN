@@ -205,7 +205,17 @@ test("checkpoint restore preserves pending blocking review findings, conditional
   assert.ok(JSON.parse(compacted[2].tool_calls[0].function.arguments).compactedFromChars > 600);
   assert.equal(compacted[2].providerAssistantReplay, undefined, "compacting arguments clears stale providerAssistantReplay");
   assert.equal(compacted[4].content, "请解释为什么 Pool 设计成单继承");
-  assert.match(compacted.at(-1).content, /Runtime v2 terminal acceptance ledger snapshot/);
+  const current = compacted.at(-1);
+  assert.equal(current.runtimeSystemOrigin, "main_runtime_v2");
+  assert.match(current.content, /本轮最新执行回执/);
+  assert.match(current.content, /Pool\.cs/);
+  for (const [file, method] of [["src/lib/cloudProtocol.ts", "projectCloudNonLeadingRuntimeNotes"],
+    ["src/lib/omlxOutboundCacheCompatibility.ts", "projectOmlxOutboundMessages"]]) {
+    const projected = load(file)[method](compacted);
+    assert.equal(projected.at(-1).role, "user");
+    assert.ok(projected.at(-1).content.endsWith(current.content));
+    assert.equal(current.role, "system");
+  }
 
   const { buildRuntimeV2DecisionView } = load("src/store/runtimeV2/executionProviderDecisionView.ts");
   const { estimateMessagesTokens } = load("src/lib/contextTrim.ts");

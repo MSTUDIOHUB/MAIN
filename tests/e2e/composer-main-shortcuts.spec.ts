@@ -36,6 +36,177 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("session permissions require separate confirmation for Full Access and allow both downgrades", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  const trigger = page.getByTestId("composer-auto-review-toggle");
+  const standard = page.getByTestId("composer-permissions-default");
+  const auto = page.getByTestId("composer-permissions-auto");
+  const full = page.getByTestId("composer-permissions-full");
+  const panel = page.getByRole("dialog", { name: "会话权限" });
+  const permissions = () => page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { autoApproveTools, fullAccess } = useAppStore.getState();
+    return { autoApproveTools, fullAccess };
+  });
+
+  await expect(page.getByTestId("composer-permissions").getByRole("button")).toHaveCount(1);
+  await expect(page.getByTestId("composer-permissions-trigger")).toHaveCount(0);
+  await trigger.press("Enter");
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  expect(await permissions()).toEqual({ autoApproveTools: false, fullAccess: false });
+  await expect(standard).toBeFocused();
+  await expect(standard).toHaveAttribute("aria-pressed", "true");
+  await expect(panel).toContainText("桌面控制和破坏性操作每次单独审批");
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  page.once("dialog", async dialog => {
+    expect(dialog.message()).toMatch(/完全访问.*系统权限.*删除.*每次单独审批/s);
+    await dialog.dismiss();
+  });
+  await full.click();
+  await expect(panel).toBeHidden();
+  expect(await permissions()).toEqual({ autoApproveTools: false, fullAccess: false });
+
+  await trigger.click();
+  page.once("dialog", dialog => dialog.accept());
+  await auto.click();
+  await expect(trigger).toHaveAttribute("aria-pressed", "true");
+  expect(await permissions()).toEqual({ autoApproveTools: true, fullAccess: false });
+  await trigger.click();
+  page.once("dialog", async dialog => {
+    expect(dialog.message()).toContain("完全访问");
+    await dialog.accept();
+  });
+  await full.click();
+  await expect(trigger).toHaveText("完全访问");
+  expect(await permissions()).toEqual({ autoApproveTools: true, fullAccess: true });
+
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await trigger.click();
+    await expect(full).toHaveAttribute("aria-pressed", "true");
+    await expect(full).toBeFocused();
+    await auto.hover();
+    await panel.screenshot({ path: testInfo.outputPath(`permissions-${theme}.png`) });
+    await page.keyboard.press("Escape");
+    await page.getByTestId("composer-input-toolbar").screenshot({ path: testInfo.outputPath(`toolbar-${theme}.png`) });
+  }
+  await trigger.click();
+  await auto.click();
+  expect(await permissions()).toEqual({ autoApproveTools: true, fullAccess: false });
+  await trigger.click();
+  await standard.click();
+  expect(await permissions()).toEqual({ autoApproveTools: false, fullAccess: false });
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.getState().setConfig(config => ({ ...config, language: "en" }));
+  });
+  await trigger.click();
+  await expect(full).toContainText("Full Access");
+  page.once("dialog", async dialog => {
+    expect(dialog.message()).toContain("system permissions");
+    await dialog.accept();
+  });
+  await full.click();
+  await expect(trigger).toHaveText("Full Access");
+  await trigger.click();
+  await standard.click();
+  expect(await permissions()).toEqual({ autoApproveTools: false, fullAccess: false });
+});
+
+test("Full Access follows the first draft into its new session without being persisted", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  const trigger = page.getByTestId("composer-auto-review-toggle");
+  await trigger.click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByTestId("composer-permissions-full").click();
+  await expect(trigger).toHaveText("完全访问");
+  await page.getByTestId("composer-textarea").fill("列出缓存目录的大小");
+  await page.getByTestId("composer-send-button").click();
+  await expect.poll(() => page.evaluate(() => {
+    const sessions = (window as any).__WORKSPACE_ADMISSION_E2E__.savedSessions;
+    return sessions.some((session: any) => session.runtimeSnapshot?.workspaceTurnQueue?.entries?.length);
+  })).toBe(true);
+  await expect(trigger).toHaveText("完全访问");
+  expect(await page.evaluate(() => (window as any).__WORKSPACE_ADMISSION_E2E__.savedSessions
+    .some((session: any) => session.runtimeSnapshot?.fullAccess === true))).toBe(false);
+});
+
+test("Full Access is unavailable during runs and rejects a late dialog from an earlier session epoch", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-running-guidance");
+  const trigger = page.getByTestId("composer-auto-review-toggle");
+  const full = page.getByTestId("composer-permissions-full");
+  await trigger.click();
+  await expect(full).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => {
+    (window as any).__CODELY_E2E__.clearModelRuntimeLock();
+    // Simulate a native confirmation that completes after the owner has changed.
+    (window as any).isTauri = true;
+    const tauri = (window as any).__TAURI_INTERNALS__;
+    const invoke = tauri.invoke;
+    tauri.invoke = (cmd: string, args: unknown) => cmd === "plugin:dialog|message"
+      ? new Promise(resolve => { (window as any).__RESOLVE_ACCESS__ = resolve; })
+      : invoke(cmd, args);
+  });
+  await trigger.click();
+  await expect(full).toBeEnabled();
+  await full.click();
+  await expect.poll(() => page.evaluate(() => !!(window as any).__RESOLVE_ACCESS__)).toBe(true);
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { currentWorkspace, sessionsByWorkspace } = useAppStore.getState();
+    useAppStore.setState({
+      sessionsByWorkspace: {
+        ...sessionsByWorkspace,
+        [currentWorkspace]: sessionsByWorkspace[currentWorkspace].map(session => ({ ...session, planLifecycleEpoch: "replacement" })),
+      },
+    });
+    (window as any).__RESOLVE_ACCESS__("OK");
+  });
+  await expect(trigger).toHaveAttribute("aria-label", "会话权限 · 默认");
+});
+
+test("global chat offers Full Access separately from Auto Review and discloses its working directory", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  await page.getByTitle("新建聊天", { exact: true }).click();
+  const trigger = page.getByTestId("composer-auto-review-toggle");
+  const panel = page.getByRole("dialog", { name: "会话权限" });
+  const full = page.getByTestId("composer-permissions-full");
+  await expect(trigger).toHaveAttribute("aria-label", "会话权限 · 默认");
+  await trigger.click();
+  page.once("dialog", async dialog => {
+    expect(dialog.message()).toContain("仍需单独开启完全访问");
+    await dialog.accept();
+  });
+  await page.getByTestId("composer-permissions-auto").click();
+  await expect(trigger).toHaveAttribute("aria-label", "会话权限 · 自动审查");
+  await trigger.click();
+  page.once("dialog", async dialog => {
+    expect(dialog.message()).toContain("本会话的临时目录");
+    await dialog.dismiss();
+  });
+  await full.click();
+  await expect(trigger).toHaveAttribute("aria-label", "会话权限 · 自动审查");
+  await trigger.click();
+  page.once("dialog", dialog => dialog.accept());
+  await full.click();
+  await expect(trigger).toHaveText("完全访问");
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await trigger.click();
+    await expect(panel).toContainText("命令默认在本会话的临时目录运行");
+    await expect(full).toHaveAttribute("aria-pressed", "true");
+    await panel.screenshot({ path: testInfo.outputPath(`global-permissions-${theme}.png`) });
+    await page.keyboard.press("Escape");
+  }
+  await page.getByTitle("新建聊天", { exact: true }).click();
+  await expect(trigger).toHaveAttribute("aria-label", "会话权限 · 默认");
+});
+
 test("the Web Search panel uses a switch while its compact toolbar entrance remains a button", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-main-shortcuts");
   const toolbar = page.getByTestId("composer-web-search-toggle");
@@ -57,21 +228,23 @@ for (const theme of ["light", "dark", "black"] as const) {
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     const toolbar = page.getByTestId("composer-web-search-toggle");
     await toolbar.click();
-    await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: Yahoo");
+    await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: Yahoo（最多 5 条）");
     const panel = page.getByTestId("composer-web-search-panel");
+    const followDefault = panel.getByRole("button", { name: /^跟随默认/ });
     const yahoo = panel.getByRole("button", { name: /^Yahoo/ });
     const quark = panel.getByRole("button", { name: /^夸克/ });
     const toggle = panel.getByRole("switch", { name: "网络搜索" });
     await expect(panel.getByText("网络搜索", { exact: true })).toHaveCount(1);
     await expect(panel).not.toContainText(/免费|free/i);
-    await expect(yahoo).toHaveAttribute("aria-pressed", "true");
+    await expect(followDefault).toHaveAttribute("aria-pressed", "true");
     await expect(quark).toBeVisible();
     await expect(panel.getByRole("button", { name: /^DuckDuckGo/ })).toBeVisible();
+    await expect(panel.getByRole("button", { name: /^管理搜索设置$/ })).toBeVisible();
     expect((await panel.boundingBox())?.width).toBeLessThan(300);
     expect((await toggle.boundingBox())?.y).toBeLessThan((await yahoo.boundingBox())?.y ?? 0);
     await panel.screenshot({ path: testInfo.outputPath(`web-providers-${theme}.png`) });
     await quark.click();
-    await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: 夸克");
+    await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: 夸克（最多 5 条）");
     await expect(toolbar).toHaveAttribute("aria-pressed", "true");
   });
 }
@@ -244,7 +417,7 @@ for (const { language, query, command, alias, request } of [
       const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])
         .find(candidate => candidate.instruction.payload.text === text);
       return entry?.instruction.payload.dispatchHints;
-    }, request)).toMatchObject({ explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" });
+    }, request)).toMatchObject({ explicitIntent: "plan", planInterviewMode: "grill" });
     await expect(askChip).toHaveCount(0);
 
     for (const prefix of [command, alias]) {
@@ -257,7 +430,7 @@ for (const { language, query, command, alias, request } of [
         const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])
           .find(candidate => candidate.instruction.payload.text === text);
         return entry?.instruction.payload.dispatchHints;
-      }, prompt)).toMatchObject({ explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" });
+      }, prompt)).toMatchObject({ explicitIntent: "plan", planInterviewMode: "grill" });
     }
   });
 }

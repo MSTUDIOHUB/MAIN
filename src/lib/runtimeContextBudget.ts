@@ -216,7 +216,7 @@ function memoryContextCapacity(availableMemoryBytes: number): number {
   );
 }
 
-function readWindowCharsForInputBudget(inputBudget: number): number {
+export function readWindowCharsForInputBudget(inputBudget: number): number {
   if (inputBudget <= 0) return 4_000;
   const chars = Math.floor(inputBudget * 0.45 * 2.5);
   return Math.max(4_000, Math.min(64_000, chars));

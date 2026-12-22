@@ -1,0 +1,76 @@
+.session-permissions { display: flex; flex: none; }
+.session-permissions .icon { width: 16px; height: 16px; flex: none; }
+.permission-trigger, .permission-full-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  transition: background-color .15s, color .15s;
+}
+.permission-full-trigger {
+  width: auto;
+  gap: 4px;
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.permission-full-trigger:is(:hover, [aria-expanded="true"]) {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+}
+.session-permissions > button:disabled { cursor: not-allowed; }
+.composer-permissions-panel {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  z-index: 50;
+  width: min(304px, 100vw - 32px);
+  max-height: 60vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  border: 1px solid var(--surface-border);
+  border-radius: 12px;
+  background: var(--surface-elevated, var(--surface-2));
+  color: var(--surface-text);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 16%);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.permission-heading { padding: 6px 10px; font-weight: 600; }
+.composer-permissions-panel > button {
+  display: flex;
+  width: 100%;
+  padding: 8px 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--surface-text);
+  font-size: 13px;
+  text-align: left;
+}
+.composer-permissions-panel > button:enabled:hover { background: var(--surface-3); }
+.composer-permissions-panel > button[aria-pressed="true"] { background: var(--accent-subtle); color: var(--surface-text-strong); }
+.composer-permissions-panel > button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.composer-permissions-panel > button:disabled { cursor: not-allowed; opacity: 1; color: var(--surface-text-muted); }
+.composer-permissions-panel strong { font-weight: 600; }
+.composer-permissions-panel small {
+  display: block;
+  color: var(--surface-text-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.permission-note {
+  border-top: 1px solid var(--surface-border);
+  padding: 8px 10px 6px;
+  margin-top: 4px;
+  color: var(--surface-text-muted);
+  font-size: 11px;
+}

@@ -54,7 +54,8 @@ export type RemoteWorkbenchResult =
   | { kind: "git"; branch: string; upstream: string; ahead: number; behind: number; changed: number; files: { path: string; status: string }[]; version: string; suggestion?: string }
   | { kind: "gitDiff"; path: string; patch: string }
   | { kind: "terminal"; running: boolean; pid?: number; text: string; offset: number; reset: boolean }
-  | { kind: "agents"; agents: { id: string; runId?: string; name: string; objective: string; status: string; summary: string; active: boolean }[] }
+  | { kind: "agents"; agents: { id: string; runId?: string; turnId?: string; name: string; objective: string;
+      status: string; statusLabel?: string; progress?: string; summary: string; active: boolean }[] }
   | { kind: "canvas"; boards: { id: string; name: string }[]; board?: { id: string; name: string; revision: number; nodes: RemoteNote[]; edges: { source: string; target: string }[] } }
   | { kind: "skills" | "knowledge"; entries: { id: string; name: string; description: string; enabled: boolean; indexRevision?: string }[] }
   | { kind: "settings"; entries: { name: string; value: string }[] };

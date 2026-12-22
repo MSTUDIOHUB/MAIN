@@ -11,7 +11,8 @@ export async function invokeRuntimeToolBridge(workspace: string, cmd: string, ar
     // evidence export. Avoid quadratic copies of the entire growing ledger
     // on every save; retain the exact input hash and CAS owner in this audit.
     const session = (args as any)?.session;
-    const auditArgs = cmd === "save_project_session" && session ? {
+    const auditArgs = cmd === "store_command_diagnostic" || cmd === "read_command_diagnostic" ? {} :
+      cmd === "save_project_session" && session ? {
       workspace: (args as any).workspace, mutationDeadlineMs: (args as any).mutationDeadlineMs,
       session: { id: session.id, storageRevision: session.storageRevision, updatedAtMs: session.updatedAtMs },
       sessionInputSha256: createHash("sha256").update(JSON.stringify(session)).digest("hex"),
@@ -28,7 +29,8 @@ export async function invokeRuntimeToolBridge(workspace: string, cmd: string, ar
     child.on("error", reject);
     child.on("close", code => {
       if (code !== 0) return reject(new Error(`Production tool bridge exit ${code}: ${stderr.slice(-1000)}`));
-      try { const result = JSON.parse(output); audit(cmd === "shell_permission_preflight" || cmd === "run_command" ? result : { ok: result.ok, error: result.error }); if (result.ok) resolve(result.body); else reject(new Error(result.error)); }
+      try { const result = JSON.parse(output); audit(cmd === "shell_permission_preflight" ? result : cmd === "run_command" ?
+        { ok: result.ok, exitCode: result.body?.exitCode, timedOut: result.body?.timedOut } : { ok: result.ok, error: result.error }); if (result.ok) resolve(result.body); else reject(new Error(result.error)); }
       catch (error) { reject(error); }
     });
     child.stdin.end(JSON.stringify({ workspace, cmd, args, sessionStorePath: process.env.REAL_OMLX_SESSION_STORE_PATH,

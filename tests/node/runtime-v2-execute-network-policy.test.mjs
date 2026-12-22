@@ -85,7 +85,7 @@ for (const intent of ["execute", "respond"]) {
   test(`${intent} query-only search uses the admitted Bing default and fallback policy`, async () => {
     const f = fixture({ intent });
     assert.equal((await f.search()).status, "succeeded");
-    assert.deepEqual(f.calls, [{ query: "service status", provider: "bing", maxResults: undefined, allowFallback: false }]);
+    assert.deepEqual(f.calls, [{ query: "service status", provider: "bing", maxResults: 5, allowFallback: false }]);
   });
 }
 

@@ -5,8 +5,6 @@ import type { CapsuleActivityLine, CapsuleModelFeedbackItem } from "../capsuleMo
 export type { RemoteEngineManualBinding, RemoteEngineManualPreset, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./workbench";
 
 export const REMOTE_PROTOCOL_VERSION = 1;
-// The Cloudflare account owns the subdomain. This is UI guidance only.
-export const REMOTE_RELAY_URL_EXAMPLE = "https://main.<subdomain>.workers.dev";
 export const REMOTE_MAX_FRAME_BYTES = 128 * 1024;
 export const REMOTE_MAX_ONLINE_PHONES = 5;
 export const REMOTE_PAIRING_TTL_MS = 5 * 60 * 1000;
@@ -33,6 +31,7 @@ export interface RemoteCipherFrame {
 
 export type RemotePushEventKind =
   | "approval_needed"
+  | "system_permission"
   | "plan_review"
   | "user_choice"
   | "task_done"
@@ -189,11 +188,31 @@ export interface RemoteTurnTaskProgress {
   isLive?: boolean;
 }
 
+/** The host projects these labels and counts from the same public turn as
+ * the checklist. Child reports and commands stay behind the Agents panel. */
+export interface RemoteTurnDisplay {
+  turnId: string;
+  title: string;
+  status: string;
+  statusLabel: string;
+  elapsedSeconds?: number;
+  webSearchEnabled?: boolean;
+  collaborationPreferred?: boolean;
+  delegationNotice?: string;
+  subagents?: {
+    created: number;
+    closed: number;
+    active: number;
+    recent: { name: string; label: string; active: boolean }[];
+  };
+}
+
 export interface RemoteTaskBlock {
   id: number;
   type: "user" | "agent" | "tool" | "thought" | "progress" | "system" | "jobList";
   turnId?: string;
   taskProgress?: RemoteTurnTaskProgress;
+  turnDisplay?: RemoteTurnDisplay;
   content?: string;
   contentTruncated?: boolean;
   streaming?: boolean;
@@ -306,6 +325,11 @@ export interface RemoteSessionTarget {
   workspaceKey: string;
   sessionKey: string;
   sessionEpoch: string;
+}
+
+export interface RemoteComposerPreferences {
+  webSearchEnabled: boolean;
+  preferSubagents: boolean;
 }
 
 export interface RemoteAutoReview {
@@ -440,6 +464,7 @@ export interface RemoteCapsule {
   history: CapsuleModelFeedbackItem[];
   compact?: boolean;
   unityFragment?: boolean;
+  systemPermission?: import("../systemPermission").SystemPermissionArea;
 }
 
 export interface RemoteSnapshotPayload {
@@ -467,6 +492,7 @@ export interface RemoteSnapshotPayload {
   hasOlderBlocks?: boolean;
   activeActionRequest: RemoteActionRequest | null;
   autoReview?: RemoteAutoReview | null;
+  composerPreferences?: RemoteComposerPreferences | null;
   pendingRunDecision?: RemoteRunDecision | null;
   planArtifacts: RemotePlanArtifactSummary[];
   reasoningVisible: boolean;
@@ -501,6 +527,7 @@ export interface RemoteDeltaPayload {
   removedBlockIds?: number[];
   activeActionRequest?: RemoteActionRequest | null;
   autoReview?: RemoteAutoReview | null;
+  composerPreferences?: RemoteComposerPreferences | null;
   pendingRunDecision?: RemoteRunDecision | null;
   planArtifacts?: RemotePlanArtifactSummary[];
   reasoningVisible?: boolean;
@@ -577,6 +604,7 @@ export type RemoteAppPhoneToDesktop =
       target: RemoteCanonicalRunIdentity;
     }
   | { type: "stop_generation"; commandId: string; target: RemoteCanonicalRunIdentity }
+  | { type: "set_composer_preference"; commandId: string; target: RemoteSessionTarget; preference: keyof RemoteComposerPreferences; enabled: boolean }
   | { type: "set_auto_review"; commandId: string; target: RemoteSessionTarget; enabled: boolean; confirmed?: true }
   | { type: "resolve_run_decision"; commandId: string; identity: RemoteRunDecision["identity"]; choice: string }
   | { type: "pin_workspace"; commandId: string; workspaceKey: string; pinned: boolean }

@@ -10,7 +10,7 @@ fn argument_pattern() -> &'static Regex {
             r#"(?i-u)(?:^|[\s\"'`(=\[\]{,:])(?P<argument>--?access[-_]?token)"#,
             r#"(?:(?:[ \t]|\\t)*=(?:[ \t]|\\t)*|(?:[ \t]|\\t)+)"#,
             r#"(?:(?:\\?\")(?P<double>[^\"\r\n]*?)\\?\"|(?:\\?')(?P<single>[^'\r\n]*?)\\?'|"#,
-            r#"(?P<plain>\[REDACTED\]|[^\s\\\"',;\]\})]+)|\\?[\"'](?P<open>[^\r\n]+))"#,
+            r#"(?P<plain>\[REDACTED\][^\s\\\"',;\]\})]*|[^\s\\\"',;\]\})]+)|\\?[\"'](?P<open>[^\r\n]+))"#,
         ))
         .expect("valid terminal argument pattern")
     })
@@ -105,6 +105,55 @@ pub fn redact(value: &str) -> Cow<'_, str> {
     }
 }
 
+/// Detect records which cannot be redacted safely line by line. Check
+/// before eviction too, since the following value may survive in the tail.
+pub fn unsafe_command_record(line: &[u8]) -> bool {
+    if line.contains(&0) {
+        return true;
+    }
+    if !line
+        .iter()
+        .any(|b| matches!(b, b':' | b'=' | b'\\' | b'-' | b'\x1b' | b'B' | b'b'))
+    {
+        return false;
+    }
+    static CONTINUED: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let pattern = CONTINUED.get_or_init(|| Regex::new(concat!(
+        r#"(?i-u)-----BEGIN [^\r\n]*PRIVATE KEY-----"#,
+        r#"|(?:(?:authorization|cookie|api[_-]?key|password|passwd|secret|token|private[_-]?key)["']?\s*[:=]\s*"#,
+        r#"|--?(?:api[_-]?key|password|passwd|secret|(?:access[_-]?|refresh[_-]?)?token)\s+"#,
+        r#"|\bbearer(?:\s+|$))"#,
+        // A quoted value must have a closing, unescaped quote on this line.
+        // A header, CLI flag or YAML block on its own may introduce a secret
+        // on the next line, even if the two lines end up in different windows.
+        r#"(?:["']?(?:bearer|basic)?\s*|[>|][-+]?\s*|[^\r\n]*\\\s*"#,
+        r#"|(?:(?:bearer|basic)\s+)?(?:"(?:[^"\\\r\n]|\\[^\r\n])*|'(?:[^'\\\r\n]|\\[^\r\n])*)\r?\n?)$"#,
+    )).expect("valid continued credential pattern"));
+    pattern.is_match(&control_pattern().replace_all(line, b"".as_slice()))
+}
+
+/// Ordinary commands can echo credentials other than Unity arguments. Match
+/// in visible text before any model window or persistent excerpt is made.
+/// Avoid rewriting terminal controls unless the record is sensitive.
+pub fn redact_command(value: &str) -> String {
+    static SECRET: OnceLock<regex::Regex> = OnceLock::new();
+    let pattern = SECRET.get_or_init(|| regex::Regex::new(concat!(
+        r#"(?im)(?P<label>\b(?:authorization|proxy-authorization|set-cookie|cookie|(?:[a-z0-9]+[_-])*(?:api[_-]?key|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key))\b["']?\s*[:=]\s*"#,
+        // -accessToken arguments have already been redacted with exact
+        // byte ranges. Keep the following Unity options and project path.
+        r#"|--?(?:api[_-]?key|password|passwd|secret|(?:refresh[_-]?)?token)\s+|\bBearer\s+)"#,
+        r#"[^\r\n]+|\b(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,})\b"#,
+        r#"|[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@"#,
+    )).expect("valid command credential pattern"));
+    let legacy = redact(value);
+    let visible = control_pattern().replace_all(legacy.as_bytes(), b"".as_slice());
+    let visible = String::from_utf8_lossy(&visible);
+    match pattern.replace_all(&visible, "$label[REDACTED]") {
+        Cow::Borrowed(_) => legacy.into_owned(),
+        Cow::Owned(clean) => clean,
+    }
+}
+
 /// Historic debug lines can include verbatim echoes of a token first seen in
 /// a process listing. Learn and replace exact values inside this log only.
 pub fn redact_history(value: &str) -> Cow<'_, str> {
@@ -157,6 +206,20 @@ mod tests {
         );
         assert_eq!(redact(input), expected);
         assert_eq!(redact(expected), expected);
+    }
+
+    #[test]
+    fn ordinary_commands_hide_headers_secrets_and_connection_strings() {
+        let raw = "Authorization: Bearer private-alpha\nOPENAI_API_KEY=private-beta\n--password 'private-gamma'\n{\"token\":\"private-delta\"}\nhttps://u:private-epsilon@host\napi\x1b[31m_key=private-zeta\nerror: details\n";
+        let safe = redact_command(raw);
+        assert!(!safe.contains("private-"));
+        assert!(safe.ends_with("error: details\n"));
+        assert_eq!(redact_command(&safe), safe);
+        assert_eq!(redact_command("auth failed\n"), "auth failed\n");
+        assert_eq!(
+            redact_command("Unity -accessToken demo -projectPath /fixture\n"),
+            "Unity -accessToken [REDACTED] -projectPath /fixture\n"
+        );
     }
 
     #[test]

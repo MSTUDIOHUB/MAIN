@@ -7,6 +7,7 @@ import { runtimeV2BuiltinCapabilityRestriction, runtimeV2KnowledgeMayFetch } fro
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions } from "../../lib/turnCapabilities";
 import { normalizeNetworkRead } from "../../lib/networkRead";
 import { boundKnowledgeToolResult, normalizeKnowledgeReferences } from "../../lib/knowledgeReferences";
+import { boundWebFetchToolResult, boundWebSearchToolResult } from "../../lib/webSearchReceipt";
 import { buildToolCatalog } from "../../lib/toolCatalog";
 import { TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { readOnlyEvidenceVersion, webEvidenceVersions } from "../../lib/runtime-v2/readOnlyProgress";
@@ -32,7 +33,6 @@ import {
 import {
   boundedRuntimeV2ToolContent,
   runtimeV2ContextBoundToolArguments,
-  runtimeV2SourceToolContent,
 } from "./executionText";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
 import { resolveRuntimeV2SourceEvidenceVersion } from "./sourceEvidenceVersion";
@@ -234,6 +234,7 @@ export async function executeReadOnlyPlanTool(input: {
         isUnityOfficialMcpEnabled: input.isUnityOfficialMcpEnabled,
         ...(knowledgeTool ? { knowledgeReferences: knowledgeReferences || [] } : {}),
         ...(networkTool || knowledgeTool ? { networkRead } : {}),
+        ...(networkTool ? { webSearchSignal: input.context.abortCtrl?.signal } : {}),
         ...(input.call.name === "knowledge_search" ? {
           knowledgeLookup: {
             allowOfficialDocuments: runtimeV2KnowledgeMayFetch(
@@ -251,8 +252,13 @@ export async function executeReadOnlyPlanTool(input: {
       },
     ));
     input.context.abortCtrl?.signal.throwIfAborted();
-    const content = knowledgeTool ? boundKnowledgeToolResult(output, knowledgeReferences || [], Math.floor((input.context.runtimeContextBudget?.readWindowChars || 16_000) / Math.max(1, input.parallelReadCount)))
-      : networkTool ? runtimeV2SourceToolContent(output) : boundedRuntimeV2ToolContent(
+    const content = knowledgeTool
+      ? boundKnowledgeToolResult(output, knowledgeReferences || [], Math.floor((input.context.runtimeContextBudget?.readWindowChars || 16_000) / Math.max(1, input.parallelReadCount)))
+      : input.call.name === "web_search"
+        ? boundWebSearchToolResult(output, Math.floor((input.context.runtimeContextBudget?.readWindowChars || 16_000) / Math.max(1, input.parallelReadCount)))
+        : input.call.name === "web_fetch"
+          ? boundWebFetchToolResult(output, Math.floor((input.context.runtimeContextBudget?.readWindowChars || 16_000) / Math.max(1, input.parallelReadCount)))
+          : boundedRuntimeV2ToolContent(
       input.call.name,
       output,
       input.context.runtimeContextBudget,

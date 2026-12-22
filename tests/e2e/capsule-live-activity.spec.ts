@@ -1238,3 +1238,327 @@ test("local retries replace generic cleanup notices with the current diagnostic 
   await page.getByTestId("composer-stop-button").click();
   await expect(capsule).toBeHidden();
 });
+
+test("a Mac permission wait reopens the folded desktop capsule, retains one command, then continues", async ({ page }, testInfo) => {
+  await mountPlanTransport(page, "workspace");
+  await page.getByTestId("composer-textarea").fill("请构建当前项目并报告构建结果。");
+  await page.getByTestId("composer-textarea").press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const api = (window as any).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    io.commands = [];
+    api.invoke = async (name: string, args: any) => {
+      if (name === "shell_permission_preflight") return {
+        command: args.command, decision: "allow", source: "e2e", riskLevel: "low",
+        segmentDecisions: [{ command: args.command, decision: "allow", riskLevel: "low" }], requiresApproval: false,
+      };
+      if (name !== "run_command") return invoke(name, args);
+      io.commands.push(args.command);
+      io.updates = args.permissionWatch.updates;
+      await new Promise<void>(resolve => { io.releaseCommand = resolve; });
+      return { command: args.command, exitCode: 0, success: true, timedOut: false, durationMs: 300,
+        stdout: "built", stderr: "", stdoutTruncated: false, stderrTruncated: false };
+    };
+    io.finishText(0, JSON.stringify({ semantic: {
+      objective: "构建项目", workType: "operate", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read", "command"], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+    } }));
+  });
+  await expectStreams(page, 2);
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "run_command", { command: "npm run build", description: "构建项目" });
+    io.finish(1);
+  });
+  await page.waitForFunction(() => !!(window as any).__CAPSULE_PLAN_IO__.updates);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  await capsule.locator('button[title="隐藏"]').click();
+  await expect(capsule).toHaveClass(/collapsed-ring/);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.updates.onmessage({ waitingFor: "documents", pausedMs: 0 }));
+  const notice = capsule.getByTestId("system-permission-notice");
+  await expect(notice).toContainText("文稿");
+  await expect(notice).toContainText("允许后自动继续");
+  await expect(capsule).not.toHaveClass(/collapsed-ring/);
+  await expect(page.getByTestId("execution-capsule-tool-review")).toHaveCount(0);
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(value => (window as any).__CODELY_E2E__.setThemeMode(value), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(notice).toBeInViewport({ ratio: 0.99 });
+    await capsule.screenshot({ path: testInfo.outputPath(`mac-permission-${theme}.png`), animations: "disabled" });
+  }
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams.length)).toBe(2);
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.updates.onmessage({ waitingFor: null, pausedMs: 100 });
+    io.releaseCommand();
+  });
+  await expect(notice).toHaveCount(0);
+  await expectStreams(page, 3);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(2, "项目已构建成功。"));
+  await expect(page.getByTestId("assistant-final")).toHaveCount(1);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.commands)).toEqual(["npm run build"]);
+});
+
+test("standalone command receipts advance the linked checklist in all themes without asking for an early report", async ({ page }, testInfo) => {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("帮我完成这次工程验证。");
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const api = (window as any).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    io.commands = [];
+    api.invoke = async (name: string, args: any) => {
+      if (name === "shell_permission_preflight") return {
+        command: args.command, decision: "allow", source: "e2e", riskLevel: "low",
+        segmentDecisions: [{ command: args.command, decision: "allow", riskLevel: "low" }], requiresApproval: false,
+      };
+      if (name !== "run_command") return invoke(name, args);
+      io.commands.push(args.command);
+      return { command: args.command, exitCode: 0, success: true, timedOut: false, durationMs: 10,
+        stdout: "ok", stderr: "", stdoutTruncated: false, stderrTruncated: false };
+    };
+    io.finishText(0, JSON.stringify({ semantic: {
+      objective: "完成工程验证", workType: "operate", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read", "command"], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+    } }));
+  });
+  await expectStreams(page, 2);
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "update_tasks", { tasks: [
+      { title: "类型检查", command: "npm run typecheck", kind: "verify", status: "in_progress" },
+      { title: "前端构建", command: "npm run build", kind: "verify", status: "pending" },
+    ] });
+    io.tool(1, "run_command", { command: "npm run typecheck", description: "检查类型" }, 1);
+    io.finish(1);
+  });
+  await expectStreams(page, 3);
+  const card = page.getByTestId("turn-task-progress-card");
+  const rows = card.getByTestId("turn-task-item");
+  await expect(rows.first()).toHaveAttribute("data-task-status", "completed");
+  await expect(rows.last()).toHaveAttribute("data-task-status", "pending");
+  const instruction = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body.messages.at(-1).content);
+  expect(instruction).toContain("Continue past intermediate results");
+  expect(instruction).not.toContain("现在可以直接答复");
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(2, "run_command", { command: "npm run build", description: "执行构建" });
+    io.finish(2);
+  });
+  await expectStreams(page, 4);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(3, "类型检查和前端构建均已通过。"));
+  await expect(page.getByTestId("assistant-final")).toHaveCount(1);
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(card).toContainText("已完成 2/2");
+    await expect(rows.last()).toHaveAttribute("data-task-status", "completed");
+    await card.screenshot({ path: testInfo.outputPath(`command-checklist-${theme}.png`), animations: "disabled" });
+  }
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.commands)).toEqual(["npm run typecheck", "npm run build"]);
+});
+
+async function enableFullAccess(page: Page) {
+  await page.getByTestId("composer-auto-review-toggle").click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByTestId("composer-permissions-full").click();
+  await expect(page.getByTestId("composer-auto-review-toggle")).toHaveText("完全访问");
+}
+
+const globalChatRoot = "/tmp/e2e-global-session-root";
+
+async function mockCacheTools(page: Page) {
+  const cache = "/tmp/e2e-external-cache";
+  await page.evaluate(({ cache, workspace }) => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const api = (window as any).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    io.calls = [];
+    api.invoke = async (name: string, args: any) => {
+      if (name === "get_chat_temp_root") {
+        io.calls.push({ name, ...args });
+        return workspace;
+      }
+      if (name === "list_directory" && args.path === cache) {
+        io.calls.push({ name, ...args });
+        return ["app.cache", "preview.cache"].map(name => ({ name, path: `${cache}/${name}`, is_dir: false }));
+      }
+      if (name === "shell_permission_preflight") {
+        io.calls.push({ name, ...args });
+        const riskLevel = args.command.startsWith("rm ") ? "critical" : "medium";
+        return { command: args.command, decision: "ask", source: "e2e", riskLevel,
+          segmentDecisions: [{ command: args.command, decision: "ask", riskLevel }], requiresApproval: true };
+      }
+      if (name !== "run_command") return invoke(name, args);
+      io.calls.push({ name, ...args });
+      return { command: args.command, exitCode: 0, success: true, timedOut: false, durationMs: 10,
+        stdout: args.command.startsWith("du ") ? `32 ${cache}` : "", stderr: "", stdoutTruncated: false, stderrTruncated: false };
+    };
+  }, { cache, workspace: globalChatRoot });
+  async function call(name: string, args: object) {
+    return page.evaluate(({ name, args }) => {
+      const io = (window as any).__CAPSULE_PLAN_IO__;
+      const stream = io.streams.length - 1;
+      io.tool(stream, name, args);
+      io.finish(stream);
+      return stream + 1;
+    }, { name, args });
+  }
+  async function listCacheDirectory() {
+    const hasList = () => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams.at(-1).body.tools
+      .some((t: any) => t.function.name === "list_directory"));
+    if (!await hasList()) {
+      const next = await call("tool_search", { query: "list_directory" });
+      await expectStreams(page, next + 1);
+      expect(await hasList()).toBe(true);
+    }
+    const next = await call("list_directory", { path: cache });
+    await expectStreams(page, next + 1);
+    return next;
+  }
+  return { cache, call, listCacheDirectory, calls: () => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.calls) };
+}
+
+test("Full Access follows an empty global chat draft into a read-only investigation without enabling commands or edits", async ({ page }) => {
+  await mountPlanTransport(page, "workspace");
+  // Simulate the initial Chat surface before the first session exists.
+  await page.evaluate(async () => {
+    const { useAppStore, buildEmptySessionRuntimeSnapshot } = await import("/src/store/useAppStore.ts");
+    const state = useAppStore.getState();
+    state.setCurrentWorkspace("");
+    state.setCurrentSessionId(null);
+    useAppStore.setState(buildEmptySessionRuntimeSnapshot(useAppStore.getState(), "main_mode", {
+      sessionKey: null, sessionEpoch: null, createdAt: Date.now(),
+    }));
+  });
+  const { cache, calls, listCacheDirectory } = await mockCacheTools(page);
+  await enableFullAccess(page);
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill(`只读列出 ${cache} 的文件，不运行命令或修改文件。`);
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "只读列出目录中的缓存文件", workType: "investigate", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read"], forbiddenCapabilities: ["workspace_write", "command"], approvalRequiredCapabilities: [] },
+  })));
+  await expectStreams(page, 2);
+  await expect(page.getByTestId("composer-auto-review-toggle")).toHaveText("完全访问");
+  const next = await listCacheDirectory();
+  const tools = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams
+    .flatMap((s: any) => (s.body.tools ?? []).map((t: any) => t.function.name)));
+  expect(tools).toContain("list_directory");
+  expect(tools).not.toContain("run_command");
+  expect(tools).not.toContain("write_file");
+  const state = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
+  expect(state.currentWorkspace).toBe("");
+  expect(state.currentSessionId).toBeTruthy();
+  expect(await calls()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: "get_chat_temp_root", sessionKey: `__MAIN_GLOBAL_CHAT__:${state.currentSessionId}` }),
+    expect.objectContaining({ name: "list_directory", path: cache, workspace: globalChatRoot, fullAccess: true }),
+  ]));
+  expect(await page.evaluate(i => JSON.stringify((window as any).__CAPSULE_PLAN_IO__.streams[i].body.messages), next)).toContain("preview.cache");
+  await page.evaluate(i => (window as any).__CAPSULE_PLAN_IO__.finishText(i, "目录内有 app.cache 和 preview.cache。"), next);
+  await expect(page.getByTestId("assistant-final")).toContainText("app.cache 和 preview.cache");
+});
+
+test("a global chat request cannot gain Full Access from a permission change during intake", async ({ page }) => {
+  await mountPlanTransport(page, "workspace");
+  await page.getByTitle("新建聊天", { exact: true }).click();
+  const { calls } = await mockCacheTools(page);
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("运行 pwd 并报告结果");
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await enableFullAccess(page);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "运行 pwd 并报告结果", workType: "operate", answerFormat: "answer",
+      requiredCapabilities: ["command"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+  })));
+  await expectStreams(page, 2);
+  const body = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[1].body);
+  expect((body.tools ?? []).map((t: any) => t.function.name)).not.toContain("run_command");
+  expect(JSON.stringify(body.messages)).not.toContain("Full Access");
+  expect(await calls()).toEqual([]);
+});
+
+for (const entry of ["workspace", "global chat"] as const) {
+  test(`Full Access in ${entry} permits external cache inspection and requires separate approval for each removal`, async ({ page }) => {
+    await mountPlanTransport(page, "workspace");
+    const shield = page.getByTestId("composer-auto-review-toggle");
+    const globalChat = entry === "global chat";
+    const workspace = globalChat ? globalChatRoot : "/tmp/e2e-capsule-live-plan";
+    if (globalChat) {
+      await page.getByTitle("新建聊天", { exact: true }).click();
+      await expect(shield).toHaveAttribute("aria-label", "会话权限 · 默认");
+    }
+    const { cache, calls, call, listCacheDirectory } = await mockCacheTools(page);
+    const command = `du -sk ${cache}`;
+    await enableFullAccess(page);
+
+    const composer = page.getByTestId("composer-textarea");
+    await composer.fill(`列出 ${cache} 中的文件，执行 ${command} 查看缓存大小，然后分别清理 app.cache 和 preview.cache。`);
+    await composer.press("Enter");
+    await expectStreams(page, 1);
+    await page.evaluate(() => {
+      (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({ semantic: {
+        objective: "列出文件，运行命令查看大小并清理两个缓存文件", workType: "operate", answerFormat: "answer",
+        requiredCapabilities: ["workspace_read", "command"], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+      } }));
+    });
+
+    await expectStreams(page, 2);
+    await expect(shield).toBeDisabled();
+    const prompt = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[1].body);
+    expect(JSON.stringify(prompt.messages)).toContain("Full Access");
+    expect(prompt.tools.map((tool: any) => tool.function.name)).toContain("run_command");
+    if (globalChat) expect(JSON.stringify(prompt.messages)).not.toContain("/tmp/e2e-capsule-live-plan");
+    await listCacheDirectory();
+    const inspected = await call("run_command", { command, cwd: cache, description: "查看缓存大小" });
+    await expectStreams(page, inspected + 1);
+
+    const scope = { workspace, fullAccess: true };
+    if (globalChat) {
+      const state = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
+      expect(state.currentWorkspace).toBe("");
+      expect(await calls()).toContainEqual(expect.objectContaining({
+        name: "get_chat_temp_root", sessionKey: `__MAIN_GLOBAL_CHAT__:${state.currentSessionId}`,
+      }));
+    }
+    expect(await calls()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "list_directory", path: cache, ...scope }),
+      expect.objectContaining({ name: "shell_permission_preflight", command, workingDirectory: cache, ...scope }),
+      expect.objectContaining({ name: "run_command", command, workingDirectory: cache, ...scope,
+        permissionApproval: expect.objectContaining({ command }) }),
+    ]));
+
+    const review = page.getByTestId("execution-capsule-tool-review");
+    const removals = async () => (await calls()).filter((call: any) => call.name === "run_command" && call.command.startsWith("rm "));
+    const approved = `rm ${cache}/app.cache`;
+    const denied = "rm preview.cache";
+    const removed = await call("run_command", { command: approved, cwd: cache, description: "清理应用缓存" });
+    await expect(review).toBeVisible();
+    await expect(review).toContainText(approved);
+    await expect(review.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);
+    await expect(shield).toBeDisabled();
+    expect(await removals()).toHaveLength(0);
+    await review.getByTestId("execution-capsule-tool-approve-once").click();
+    await expectStreams(page, removed + 1);
+    const accepted = expect.objectContaining({ command: approved, workingDirectory: cache, ...scope,
+      permissionApproval: expect.objectContaining({ command: approved, scope: "once" }) });
+    expect(await removals()).toEqual([accepted]);
+    await call("run_command", { command: denied, cwd: cache, description: "清理预览缓存" });
+    await expect(review).toContainText(denied);
+    await expect(review.getByTestId("execution-capsule-tool-review-argument")).toHaveText(`cwd: ${cache}\n${denied}`);
+    await review.getByRole("button", { name: "拒绝", exact: true }).click();
+    await expect(page.getByTestId("assistant-final")).toHaveCount(1);
+    await expect(page.getByTestId("assistant-final")).toContainText(denied);
+    await expect(shield).toBeEnabled();
+    expect(await removals()).toEqual([accepted]);
+  });
+}

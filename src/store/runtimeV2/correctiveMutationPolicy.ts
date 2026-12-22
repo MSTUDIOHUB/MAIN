@@ -7,9 +7,10 @@ import {
   resolveWorkspaceMutationRequests,
   resolveWorkspaceMutationTargets,
 } from "../../lib/workspaceMutationTools";
-import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
+import { isAbsoluteWorkspacePath } from "../../lib/workspacePaths";
+import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
+import { runtimeV2FullAccess } from "./executionFullAccess";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
-import { normalizeRuntimeV2WorkspacePath } from "./executionProviderContext";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { approvedCrossFileUnityCorrectionVersion, requiresApprovedPlanRepairLease } from "./executionPlanAuthorization";
 import type {
@@ -40,7 +41,8 @@ export function approvedPlanMutationPostImages(
     : resolveWorkspaceMutationRequests(toolName, args, target);
   const postImages = new Map(requests.flatMap(request => {
     const version = request.operation === "modify" && approvedCrossFileUnityCorrectionVersion(aggregate, request.target);
-    return version ? [[normalizeRuntimeV2WorkspacePath(request.target, aggregate.turn.workspaceKey), version] as const] : [];
+    const path = normalizeRuntimeV2FileIdentity(request.target, aggregate.turn.workspaceKey);
+    return version && path ? [[path, version] as const] : [];
   }));
   return (toolName === "apply_patch" && requests.length > 1) || postImages.size > 0 ||
     requiresApprovedPlanRepairLease(aggregate, toolName, args, target) ? postImages : null;
@@ -68,7 +70,8 @@ export function runtimeV2MutationLeases(
 ): RuntimeV2MutationLease[] {
   const coverage =
     input.live.mutationSourceCoverageByToolCallId.get(toolCallId) || [];
-  return coverage.map((source) => ({
+  const eligible = coverage.filter(source => !isAbsoluteWorkspacePath(source.target) || runtimeV2FullAccess(input));
+  return eligible.map((source) => ({
     target: source.target,
     authority: "materialized_provider_source" as const,
     evidenceId:
@@ -328,42 +331,64 @@ function findTrimmedLineAlignment(
   return best && best.score >= 2 ? best : null;
 }
 
-function buildWhitespaceAndBlankLineDiffHints(input: {
-  readonly searchText: string;
-  readonly snippetLines: readonly string[];
-  readonly snippetStartLine: number;
-  readonly alignedStartOffset: number;
-  readonly alignedEndOffset: number;
-}): string[] {
+/** Explain differences only against bytes already visible to this decision.
+ * Never repair a proposed match, or reflect the replacement in the receipt. */
+function sourceDifferenceHints(
+  searchText: string, replacement: string | undefined, content: string, firstLine: number,
+): string[] {
   const hints: string[] = [];
-  const searchLines = input.searchText.split("\n");
-  const alignedFileLines = input.snippetLines.slice(
-    input.alignedStartOffset,
-    Math.min(input.snippetLines.length, input.alignedEndOffset + 1),
-  );
-  const nonEmptySearch = searchLines.filter((line) => line.trim().length > 0);
-  const nonEmptyFile = alignedFileLines.filter((line) => line.trim().length > 0);
-  for (const sLine of nonEmptySearch) {
-    const fLine = nonEmptyFile.find((candidate) => candidate.trim() === sLine.trim());
-    if (fLine && sLine !== fLine) {
-      const sIndent = (/^[ \t]*/.exec(sLine)?.[0]) || "";
-      const fIndent = (/^[ \t]*/.exec(fLine)?.[0]) || "";
-      if (sIndent !== fIndent) {
-        hints.push(
-          `Indentation difference near ${fLine.trim().slice(0, 48)}: the proposed match uses ${describeLeadingWhitespace(sIndent)}, current file uses ${describeLeadingWhitespace(fIndent)}.`,
-        );
-        break;
-      }
+  const proposed = searchText.split("\n");
+  const current = content.split("\n");
+  const locations = new Map<string, number>();
+  for (const [index, line] of current.entries()) {
+    const key = line.trim();
+    // A repeated brace or declaration cannot identify the right indentation.
+    if (key) locations.set(key, locations.has(key) ? -1 : index);
+  }
+  for (const [index, line] of proposed.entries()) {
+    const column = line.indexOf("\uFFFD");
+    if (column < 0 || locations.has(line.trim())) continue;
+    const actual = locations.get(line.replace(/\uFFFD/g, "").trim());
+    if (actual === undefined || actual < 0) continue;
+    hints.push(`The proposed match has an extra U+FFFD at line ${index + 1}, column ${Array.from(line.slice(0, column)).length + 1}. Current source line ${firstLine + actual} has no such character. Leave unchanged lines out of the edit.`);
+    break;
+  }
+  if (replacement !== undefined && proposed.length > 4) {
+    const kept = new Set(replacement.split("\n"));
+    for (const line of proposed) {
+      if (line.length > 180 || line.trim().length < 8 || /^\s*(?:\/\/|\/\*|\*|#|<!--)/.test(line) || kept.has(line)) continue;
+      const at = locations.get(line.trim());
+      if (at === undefined || at < 0 || line !== current[at] || content.indexOf(line) !== content.lastIndexOf(line)) continue;
+      hints.push(`For a focused change at source line ${firstLine + at}, an exact search_text candidate is ${JSON.stringify(current[at])}. Limit replace_text to that selection. Verify uniqueness in the file.`);
+      break;
     }
   }
-  const searchBlankCount = searchLines.filter((line) => line.trim() === "").length;
-  const fileBlankIndices = alignedFileLines
-    .map((line, index) => (line.trim() === "" ? input.snippetStartLine + input.alignedStartOffset + index : -1))
-    .filter((lineNumber) => lineNumber > 0);
-  if (searchBlankCount !== fileBlankIndices.length) {
-    hints.push(
-      `Blank-line difference: the proposed match has ${searchBlankCount} blank line(s), while the current file block has ${fileBlankIndices.length}${fileBlankIndices.length > 0 ? ` (lines ${fileBlankIndices.slice(0, 4).join(", ")})` : ""}.`,
-    );
+  for (const line of proposed) {
+    const at = locations.get(line.trim());
+    if (at === undefined || at < 0) continue;
+    const source = current[at]!;
+    const intended = line.match(/^[ \t]*/)![0];
+    const actual = source.match(/^[ \t]*/)![0];
+    if (intended !== actual) {
+      hints.push(`Indentation difference at source line ${firstLine + at}: the proposed match uses ${describeLeadingWhitespace(intended)}, current file uses ${describeLeadingWhitespace(actual)}.`);
+      break;
+    }
+  }
+  // Compare the aligned body only. Context lines surrounding the excerpt
+  // and a final newline are not missing blank lines in a partial search.
+  const body = proposed.filter(line => line.trim());
+  const start = locations.get(body[0]?.trim() || "");
+  if (start !== undefined && start >= 0 && body.length >= 2) {
+    const blanks: number[] = [];
+    let cursor = start;
+    for (const line of body) {
+      while (cursor < current.length && !current[cursor]!.trim()) blanks.push(firstLine + cursor++);
+      if (current[cursor++]?.trim() !== line.trim()) return hints;
+    }
+    const count = searchText.trim().split("\n").filter(line => !line.trim()).length;
+    if (count !== blanks.length) {
+      hints.push(`Blank-line difference: the proposed match has ${count} internal blank line(s), while the current file block has ${blanks.length}${blanks.length ? " (lines " + blanks.slice(0, 4).join(", ") + ")" : ""}.`);
+    }
   }
   return hints;
 }
@@ -371,6 +396,7 @@ function buildWhitespaceAndBlankLineDiffHints(input: {
 function buildMismatchRecoveryExcerpt(
   lease: RuntimeV2MutationLease,
   searchText: string,
+  replacement?: string,
 ): RuntimeV2MutationRecoveryExcerpt | null {
   let best: {
     readonly source: ReturnType<typeof joinedVisibleSourceWindows>[number];
@@ -435,14 +461,7 @@ function buildMismatchRecoveryExcerpt(
     content = sourceLines.slice(startOffset, endOffset + 1).join("\n");
   }
   if (!content) return null;
-  const snippetLines = sourceLines.slice(startOffset, endOffset + 1);
-  const diffHints = buildWhitespaceAndBlankLineDiffHints({
-    searchText,
-    snippetLines,
-    snippetStartLine: best.source.startLine + startOffset,
-    alignedStartOffset: 0,
-    alignedEndOffset: snippetLines.length - 1,
-  });
+  const diffHints = sourceDifferenceHints(searchText, replacement, content.slice(0, 6_000), best.source.startLine + startOffset);
   return {
     target: lease.target,
     version: lease.version,
@@ -475,7 +494,7 @@ function matchMutationSource(
     const parsed = parseApplyPatch(String(args.patch || ""));
     if (!parsed.ok) return false;
     const operations = parsed.operations.filter((operation) =>
-      normalizeRuntimeV2WorkspacePath(operation.path, workspace) === target
+      sameRuntimeV2File(operation.path, target, workspace)
     );
     if (operations.length === 0) return false;
     for (const operation of operations) {
@@ -511,16 +530,16 @@ export function runtimeV2MaterializedSourceCoversMutation(input: {
     input.toolName,
     args,
     String(input.target || ""),
-  ).map((target) => normalizeRuntimeV2WorkspacePath(target, workspace));
+  );
   if (requestedTargets.length === 0) return false;
 
-  const additions = input.toolName === "apply_patch"
-    ? resolveWorkspaceMutationCreationTargets(input.toolName, args).map(path => normalizeRuntimeV2WorkspacePath(path, workspace))
-    : [];
-  return requestedTargets.every((target) => {
-    if (additions.includes(target)) return true;
+  const additions = input.toolName === "apply_patch" ? resolveWorkspaceMutationCreationTargets(input.toolName, args) : [];
+  return requestedTargets.every((path) => {
+    const target = normalizeRuntimeV2FileIdentity(path, workspace);
+    if (!target) return false;
+    if (additions.some(addition => sameRuntimeV2File(addition, target, workspace))) return true;
     const coverage = input.sourceCoverage.find((candidate) =>
-      workspacePathsReferToSameFile(candidate.target, target)
+      sameRuntimeV2File(candidate.target, target, workspace)
     );
     if (!coverage) return false;
     const lease: RuntimeV2MutationLease = {
@@ -566,19 +585,14 @@ export function validateRuntimeV2MutationLease(input: {
     input.toolName,
     input.args,
     input.target,
-  ).map((target) =>
-    normalizeRuntimeV2WorkspacePath(
-      target,
-      input.ports.context.runWorkspace || "",
-    )
-  );
+  ).map(target => normalizeRuntimeV2FileIdentity(target, workspace) ?? target);
   const creationTargets = new Set(
     (input.writeFileTarget?.exists ? [] : resolveWorkspaceMutationCreationTargets(
       input.toolName,
       input.args,
       input.target,
     )).map((target) =>
-      normalizeRuntimeV2WorkspacePath(target, workspace)
+      normalizeRuntimeV2FileIdentity(target, workspace)
     ),
   );
   const leasesByTarget = new Map(
@@ -621,7 +635,9 @@ export function validateRuntimeV2MutationLease(input: {
       .find(Boolean) || leases[leases.length - 1] || null,
     leases,
     unexpectedTargets,
-    recoveryExcerpt: mismatch ? buildMismatchRecoveryExcerpt(mismatch.lease, mismatch.unmatched) : null,
+    recoveryExcerpt: mismatch ? buildMismatchRecoveryExcerpt(mismatch.lease, mismatch.unmatched,
+      input.toolName === "replace_in_file" && typeof input.args.replace_text === "string"
+        ? input.args.replace_text : undefined) : null,
     allowed: requestedTargets.length > 0 &&
       unexpectedTargets.length === 0,
     reasonCode: leases.length === 0

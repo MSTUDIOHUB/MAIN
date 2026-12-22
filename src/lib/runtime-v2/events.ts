@@ -122,6 +122,8 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "command.scheduled";
+      /** Set by the controller only, never by provider tool arguments. */
+      readonly requiresDispatchCommit?: true;
       readonly run: RuntimeV2RunIdentity;
       readonly command: RuntimeV2Command;
     })
@@ -145,6 +147,7 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "tool.completed";
+      readonly diagnostic?: import("../commandDiagnostics").CommandDiagnostic;
       readonly isolatedTest?: import("../isolatedTest").IsolatedTestReceipt;
       readonly executionContractReceipt?: import("./executionContract").RuntimeV2ExecutionContractReceipt;
       /** Exact bounded model-facing receipt; replay restores the paired transcript. */
@@ -204,6 +207,8 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "validation.completed";
+      readonly diagnostic?: import("../commandDiagnostics").CommandDiagnostic;
+      readonly modelContent?: string;
       readonly run: RuntimeV2RunIdentity;
       readonly idempotencyKey: string;
       readonly evidence: readonly RuntimeV2EvidenceReference[];
@@ -332,6 +337,9 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "projection.published";
+      /** Explicit pre-dispatch fact sharing the timeline's existing CAS.
+       * Rendering, timestamps and timeline text carry no dispatch authority. */
+      readonly dispatchCommandKey?: string;
       readonly run: RuntimeV2RunIdentity;
       readonly audience: RuntimeV2ProjectionAudience;
       readonly projectionId: string;

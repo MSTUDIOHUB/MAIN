@@ -46,7 +46,9 @@ import {
 } from "./realOmlxMdViewerPlanOracle";
 import { expectRuntimeV2ReadOnlyCollaboration } from "./runtimeV2StructuralAssertions";
 import { invokeRuntimeToolBridge } from "./runtimeToolBridge";
-import { createCsvCreatorMappingOracle, prepareCsvDirectEditRepairFixture, useDefaultCsvBehaviorOracle, verifyCsvDirectEditRepairFixture } from "./realOmlxDirectEditFixture";
+import { comparisonCommandAllowed } from "../../scripts/runtime-comparison.mjs";
+import { runComparison, verifyComparisonTarget, type Span } from "./runtimeComparison";
+import { createCsvCreatorMappingOracle, csvRepairSeedFiles, prepareCsvDirectEditRepairFixture, useDefaultCsvBehaviorOracle, verifyCsvDirectEditRepairFixture } from "./realOmlxDirectEditFixture";
 import { createRealOmlxStreamCapture, createRealOmlxStreamInactivity } from "./realOmlxStreamHarness";
 import { validateRealOmlxPlannedPermission, type RealOmlxApprovedPlanBinding, type RealOmlxPlanPermissionObservation } from "./realOmlxPlanPermission";
 import { createRealOmlxChatTelemetry } from "./realOmlxChatTelemetry";
@@ -93,6 +95,7 @@ const realOmlxPlanOnly = process.env.REAL_OMLX_PLAN_ONLY === "1";
 const realOmlxPreferSubagents = process.env.REAL_OMLX_PREFER_SUBAGENTS === "1";
 const sourceNavigationBenchmark = process.env.REAL_OMLX_SOURCE_BENCH;
 const breakoutTask = "实现基本的打砖块游戏，使用2D Sprite做原型创作。UI使用legacy的unity ui，每次打掉砖块得到分数。如果有什么不清楚的向我提问";
+const comparison = process.env.REAL_OMLX_COMPARISON === "1";
 const breakoutReplayConfirmation = process.env.REAL_OMLX_BREAKOUT_REPLAY_CONFIRMATION === "1";
 const breakoutResumeSessionId = Number(process.env.REAL_OMLX_BREAKOUT_RESUME_SESSION_ID || 0);
 const multiballResumeSessionId = Number(process.env.REAL_OMLX_MULTIBALL_RESUME_SESSION_ID || 0);
@@ -1485,7 +1488,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   (page as any).__realOmlxProviderWire = providerWire;
   const webInvocations: RealOmlxWebInvocation[] = [];
   (page as any).__realOmlxWebInvocations = webInvocations;
-  const productionTools = realOmlxFixture === "unity";
+  const productionTools = comparison || realOmlxFixture === "unity";
   // This disposable database starts empty, unlike the already-running MAIN
   // installation being reproduced. Finish its schema bootstrap before UI
   // persistence and Session list requests begin concurrently. Do not retry a
@@ -1497,62 +1500,27 @@ test.beforeEach(async ({ page }, testInfo) => {
     return { id: packageId, name: meta.name, desc: "Installed Unity Skills", type: "package", active: true,
       packageStorage: { kind: "global", packageId }, entryPoint: meta.entryPoint, entryPoints: meta.entryPoints };
   })) : undefined;
-  await page.exposeFunction("__MAIN_E2E_NATIVE_TOOL", (cmd: string, args: unknown) => invokeRuntimeToolBridge(workspace, cmd, args));
-  const csvSeedFiles: Record<string, string> = {
-    "package.json": JSON.stringify({
-      name: "csv-direct-edit-recovery-fixture",
-      private: true,
-      scripts: { test: "node tests/creator-mapping.test.mjs" },
-    }, null, 2) + "\n",
-    "tests/creator-mapping.test.mjs": [
-      "import assert from 'node:assert/strict';",
-      "import { normalizeCsvOrder } from '../src/hooks/useCsvParser.ts';",
-      "",
-      "// Check behavior so equivalent implementations remain valid.",
-      "for (const [row, expected] of [",
-      "  [{ creator: 'alice' }, 'alice'],",
-      "  [{ 创建者: '林' }, '林'],",
-      "  [{ creator: 'alice', 创建者: '林' }, 'alice'],",
-      "  [{ creator: '', 创建者: '林' }, '林'],",
-      "  [{}, ''],",
-      "]) {",
-      "  assert.equal(normalizeCsvOrder(row).creatorName, expected, 'normalizeCsvOrder must map CSV creator values to creatorName');",
-      "}",
-      "",
-    ].join("\n"),
-    "src/hooks/useCsvParser.ts": [
-      "export interface CsvOrder {",
-      "  creator?: string;",
-      "  creatorName?: string;",
-      "}",
-      "",
-      "export function normalizeCsvOrder(row: Record<string, string>): CsvOrder {",
-      "  return {",
-      "    creator: row.creator || row['创建者'] || '',",
-      "  };",
-      "}",
-      "",
-    ].join("\n"),
-    "src/store/dashboardStore.ts": "export const creatorField = 'creatorName';\n",
-    "src/hooks/useChartData.ts": [
-      "import type { CsvOrder } from './useCsvParser';",
-      "export function buildCourseRanking(orders: CsvOrder[]) {",
-      "  return orders.map((order) => ({ name: order.creatorName || order.creator || 'unknown', amount: 1 }));",
-      "}",
-    ].join("\n"),
-    "src/types/order.ts": "export interface Order { creatorName: string; amount: number; status?: string; }\n",
-    "src/App.tsx": "export function App() { return <main className=\"app-shell\"><section className=\"dashboard-panel\" /></main>; }\n",
-    "src/index.css": [
-      ":root { color-scheme: light; background: #ffffff; color: #111827; }",
-      "[data-theme='dark'] { color-scheme: dark; background: #ffffff; color: #e5e7eb; }",
-      ".dashboard-panel { background: #ffffff; border: 1px solid #e5e7eb; }",
-    ].join("\n"),
-    "src/components/Dashboard/CourseBarChart.tsx": "export function CourseBarChart() { return <div data-chart=\"course\" />; }\n",
-    "src/components/Dashboard/TrendLineChart.tsx": "export function TrendLineChart() { return <div data-chart=\"trend\" />; }\n",
-    "src/components/Dashboard/StatusPieChart.tsx": "export function StatusPieChart() { return <div data-chart=\"status\" />; }\n",
-    "src/components/FileUploader/DragUpload.tsx": "export function DragUpload() { return <input type=\"file\" />; }\n",
-    "cn_tutorial_orders_by_creator_20260512.csv": "creator,amount\nalice,12\n",
-  };
+  const spans: Span[] = [];
+  const comparisonWrites = new Set<string>();
+  (page as any).__comparisonWrites = comparisonWrites;
+  (page as any).__comparisonSpans = spans;
+  await page.exposeFunction("__MAIN_E2E_NATIVE_TOOL", async (cmd: string, args: any) => {
+    if (!comparison) return invokeRuntimeToolBridge(workspace, cmd, args);
+    if (cmd === "run_isolated_test" || cmd === "isolated_test_preflight") {
+      throw Error("This comparison does not run model-generated test programs. Fixture checks and source inspection remain available.");
+    }
+    if (cmd === "run_command" && /^npm /.test(String(args?.command).trim()) &&
+        (path.resolve(workspace, args?.cwd || ".") !== workspace ||
+          [...comparisonWrites].some(file => !file.startsWith("src/")))) {
+      throw Error("Fixture scripts require the original project root and unmodified test inputs.");
+    }
+    if (cmd === "run_command" && !comparisonCommandAllowed(args?.command)) {
+      throw Error("Isolated comparison allows fixture tests, builds and simple directory listings. Source checks remain available.");
+    }
+    const at = Date.now();
+    try { return await invokeRuntimeToolBridge(workspace, cmd, args); }
+    finally { spans.push({ cmd, at, ms: Date.now() - at }); }
+  });
   const mdViewerSeedFiles: Record<string, string> = {
     "package.json": JSON.stringify({
       name: "md-viewer-recovery-fixture",
@@ -1605,7 +1573,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   };
   const seedFiles = sourceNavigationBenchmark ? navigationSeedFiles : realOmlxFixture === "md-viewer"
     ? mdViewerSeedFiles
-    : csvSeedFiles;
+    : csvRepairSeedFiles();
   if (!customWorkspace) {
     for (const [relative, content] of Object.entries(seedFiles)) {
       const absolute = path.join(workspace, relative);
@@ -1660,6 +1628,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       throw new Error(`WORKSPACE_WRITE_SOURCE_CHANGED: ${rawPath}`);
     }
     await fs.writeFile(absolute, content, { encoding: "utf8", flag: createNew ? "wx" : "w" });
+    if (comparison) comparisonWrites.add(path.relative(workspace, absolute).split(path.sep).join("/"));
     return null;
   });
   await page.exposeFunction("__MAIN_E2E_DISK_METADATA", async (rawPath: string) => {
@@ -1744,7 +1713,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     prunedDirectories: initialWorkspaceInventory.prunedDirectories,
     skippedEntries: initialWorkspaceInventory.skippedEntries,
   })}`);
-  const fixtureMutationBaseline = sourceNavigationBenchmark || realOmlxFixture === "unity" || process.env.REAL_OMLX_BOUND_EDITOR_MCP_URL
+  const fixtureMutationBaseline = comparison || sourceNavigationBenchmark || realOmlxFixture === "unity" || process.env.REAL_OMLX_BOUND_EDITOR_MCP_URL
     ? {} : await readFixtureMutationContents(workspace);
   await page.exposeFunction("__MAIN_E2E_INSPECT_FIXTURE_MUTATION", async () =>
     await inspectFixtureMutation(workspace, fixtureMutationBaseline)
@@ -1814,8 +1783,10 @@ test.beforeEach(async ({ page }, testInfo) => {
 
   await page.exposeFunction("__MAIN_E2E_PROXY_REQUEST", async (args: Record<string, unknown>) => {
     const url = String(args.url || "");
+    if (comparison) verifyComparisonTarget(url, omlxEndpoint, args.body, models[0]);
     const method = String(args.method || "POST").toUpperCase();
     const response = await fetch(url, {
+      ...(comparison ? { redirect: "error" as const } : {}),
       method,
       headers: args.headers as Record<string, string>,
       body: method === "GET" || method === "HEAD"
@@ -1837,7 +1808,9 @@ test.beforeEach(async ({ page }, testInfo) => {
 
   await page.exposeFunction("__MAIN_E2E_PROXY_REQUEST_DETAILED", async (args: Record<string, unknown>) => {
     const url = String(args.url || "");
+    if (comparison) verifyComparisonTarget(url, omlxEndpoint, args.body, models[0]);
     const response = await fetch(url, {
+      ...(comparison ? { redirect: "error" as const } : {}),
       method: String(args.method || "POST"),
       headers: args.headers as Record<string, string>,
       body: typeof args.body === "string" ? String(args.body) : undefined,
@@ -1871,7 +1844,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   const chatStreams = new Map<string, RealOmlxChatStream>();
   const canceledBeforeOpen = new Set<string>();
   const finishStreamEvidence = async (stream: RealOmlxChatStream, complete: boolean, reason: string | null) => {
-    if (process.env.REAL_OMLX_CODING_BENCHMARK || process.env.REAL_OMLX_SOURCE_BENCH) {
+    if (comparison || process.env.REAL_OMLX_CODING_BENCHMARK || process.env.REAL_OMLX_SOURCE_BENCH) {
       const wire = providerWire.find(entry => entry.streamId === stream.id);
       if (wire && wire.durationMs === undefined) {
         wire.durationMs = Date.now() - Date.parse(wire.at);
@@ -2015,6 +1988,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   await page.exposeFunction("__MAIN_E2E_CHAT_STREAM_OPEN", async (args: Record<string, unknown>) => {
     const streamId = String(args.streamId || args.stream_id || "");
     const url = String(args.url || "");
+    if (comparison) verifyComparisonTarget(url, omlxEndpoint, args.body, models[0]);
     const bodyText = String(args.body || "");
     let model = "";
     let parsedBody: Record<string, unknown> | null = null;
@@ -2208,6 +2182,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       const response = replayConfirmation
         ? breakoutConfirmationStream(model)
         : await stream.inactivity.wait(() => fetch(url, {
+            ...(comparison ? { redirect: "error" as const } : {}),
             method: "POST",
             headers: args.headers as Record<string, string>,
             body: bodyText,
@@ -2229,6 +2204,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (chatStreams.get(streamId) === stream) chatStreams.delete(streamId);
       controller.abort();
       await finishStreamEvidence(stream, false, String(error));
+      if (comparison) console.warn("[local-comparison] stream open failed", /HTTP \d+|STREAM_REQUEST_TIMEOUT/.exec(String(error))?.[0] ?? "transport");
       if (stream.canceled) return { status: 0, canceled: true };
       throw error;
     }
@@ -2285,6 +2261,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     cancelChatStream(String(streamId), "runtime_v2_stream_canceled"));
 
   await page.exposeFunction("__MAIN_E2E_WEB_READ", async (cmd: string, args: Record<string, any>, metadata: any) => {
+    if (comparison) throw Error("Web access is disabled in isolated local comparisons");
     const invocation: RealOmlxWebInvocation = { cmd, args: structuredClone(args), owner: metadata?.owner || null,
       commandKey: metadata?.commandKey || null, status: "pending", startedAt: Date.now() };
     webInvocations.push(invocation);
@@ -2472,10 +2449,13 @@ test.beforeEach(async ({ page }, testInfo) => {
           throw error;
         }
       }
-      if (planOnly && ["run_command", "write_file", "write_file_atomic", "write_file_create_new", "replace_in_file", "spawn_pty", "write_pty"].includes(cmd)) {
+      if (planOnly && ["run_isolated_test", "run_command", "write_file", "write_file_atomic", "write_file_create_new", "replace_in_file", "spawn_pty", "write_pty"].includes(cmd)) {
         throw new Error(`PLAN_ONLY_UNEXPECTED_EFFECT: ${cmd}`);
       }
-      if (productionTools && ["observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
+      if (productionTools && ["isolated_test_preflight", "run_isolated_test"].includes(cmd)) {
+        throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}. Use fixture checks or report this check as not executed.`);
+      }
+      if (productionTools && ["store_command_diagnostic", "read_command_diagnostic", "observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (productionTools && ["browser_evaluate", "spawn_pty", "write_pty"].includes(cmd)) throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}`);
@@ -3441,6 +3421,11 @@ for (const model of models) {
       contentType: "application/json",
       body: JSON.stringify({ strategy: aggregate.strategy, tools, requests, view: await view.getAttribute("data-view") }),
     });
+  });
+
+  test(`real OMLX isolated runtime comparison with ${model}`, async ({ page }) => {
+    test.skip(!comparison);
+    await runComparison(page, model, omlxEndpoint, omlxApiKey, realOmlxExecutionTimeoutMs);
   });
 
   test(`real OMLX source navigation benchmark with ${model}`, async ({ page }, testInfo) => {
@@ -5534,6 +5519,7 @@ for (const model of models) {
       const reviewToggle = page.getByTestId("composer-auto-review-toggle");
       await expect(reviewToggle).toHaveAttribute("aria-pressed", "true");
       await reviewToggle.click();
+      await page.getByTestId("composer-permissions-default").click();
       await expect(reviewToggle).toHaveAttribute("aria-pressed", "false");
       for (const [index, prompt] of prompts.entries()) {
         const previousTurnId = records.at(-1)?.snapshot?.currentTurnId || null;
@@ -5544,6 +5530,7 @@ for (const model of models) {
             await dialog.accept();
           });
           await reviewToggle.click();
+          await page.getByTestId("composer-permissions-auto").click();
           await expect(reviewToggle).toHaveAttribute("aria-pressed", "true");
         }
         await expect(reviewToggle).toHaveAttribute("aria-pressed", String(index >= 3));

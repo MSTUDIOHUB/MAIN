@@ -7,7 +7,8 @@ import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2FileVersion, latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { analyzeValidationCommand } from "../validationContract";
 import { unresolvedDirectChecks } from "./validationRetry";
-import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { sameRuntimeV2File } from "./fileIdentity";
+import { commandTaskProgress } from "./turnTaskCommands";
 import { pendingTurnTaskTargets, taskChangeTargets, type latestTurnTaskReceipt, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
 
 type TaskReceipt = NonNullable<ReturnType<typeof latestTurnTaskReceipt>>;
@@ -24,7 +25,7 @@ function readProgress(state: TurnAggregateV1, list: TaskReceipt) {
     if (command?.payload.toolName !== "read_file") continue;
     const path = (command.payload.arguments as { path?: string } | undefined)?.path;
     if (!path || !event.evidence.some(item => item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version) &&
-        workspacePathsReferToSameFile(item.target, path))) continue;
+        sameRuntimeV2File(item.target, path, state.turn.workspaceKey))) continue;
     sources.push(path);
     if (event.run.runId === list.event.run.runId && typeof command.payload.toolCallId === "string") {
       readCalls.add(command.payload.toolCallId);
@@ -41,7 +42,7 @@ function readProgress(state: TurnAggregateV1, list: TaskReceipt) {
   const batchComplete = calls.length > 0 && calls.every(call => call.name === "read_file" && readCalls.has(call.id));
   return (task: RuntimeV2TurnTaskItem) => {
     if (task.kind === "inspect" && task.targets?.length) {
-      const read = (path: string) => sources.some(source => workspacePathsReferToSameFile(source, path));
+      const read = (path: string) => sources.some(source => sameRuntimeV2File(source, path, state.turn.workspaceKey));
       return task.targets.every(path => {
         if (read(path)) return true;
         // A task may be declared before discovery, with module directories.
@@ -64,9 +65,11 @@ function verificationKind(task: RuntimeV2TurnTaskItem) {
 function legacyChangeTarget(task: RuntimeV2TurnTaskItem, targets: readonly string[]) {
   if ((task.kind && task.kind !== "change") || verificationKind(task) || /^(?:read\b|inspect\b|review\b|读取|查看|检查|审阅)/i.test(task.title)) return;
   const words = new Set(task.title.split(/[^\p{L}\p{N}_$]+/u));
+  const filenames = new Set(task.title.split(/[^\p{L}\p{N}_$.-]+/u));
   const matches = targets.filter(path => {
-    const stem = path.split("/").pop()?.replace(/\.[^.]+$/, "");
-    return stem && words.has(stem);
+    const name = path.split("/").pop();
+    const stem = name?.replace(/\.[^.]+$/, "");
+    return name && filenames.has(name) || stem && words.has(stem);
   });
   return matches.length === 1 ? matches[0] : undefined;
 }
@@ -120,6 +123,8 @@ export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt)
   const settled = [...coverage.committedTargets, ...coverage.satisfiedAbsentTargets];
   const targets = [...new Set([...settled, ...coverage.pendingTargets])];
   const legacy = list.tasks.map(task => legacyChangeTarget(task, targets));
+  const commandStatus = list.event.run.runId === state.run?.identity.runId
+    ? commandTaskProgress(state, list.tasks) : undefined;
   const running = state.run?.status === "running";
   const succeeded = state.terminalOutcome?.resultKind === "success";
   let next = -1;
@@ -129,8 +134,15 @@ export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt)
     if (task.kind === "inspect" && task.targets?.length && task.status === "completed") {
       return { ...task, status: "pending" };
     }
+    const result = commandStatus?.(task, index);
+    if (result && !taskChangeTargets(task)?.length && !(task.kind === "inspect" && task.targets?.length)) {
+      return { ...task, status: result };
+    }
     const verify = verificationKind(task);
-    if (verify && (contract || settled.length) && !coverage.pendingTargets.length) {
+    // A broad turn verdict cannot say which of several checks ran.
+    const singleCheck = verify && !list.tasks.some(other => other !== task &&
+      other.status !== "skipped" && verificationKind(other) === verify);
+    if (singleCheck && (contract || settled.length) && !coverage.pendingTargets.length) {
       return { ...task, status: taskVerificationStatus(state, verify, coverage.latestMutationSequence) };
     }
     if (verify && coverage.pendingTargets.length && task.status === "completed") return { ...task, status: "pending" };
@@ -138,10 +150,10 @@ export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt)
     const paths = taskChangeTargets(task) ??
       (target && legacy.indexOf(target) === legacy.lastIndexOf(target) ? [target] : undefined);
     if (!paths?.length) return task;
-    if (!paths.every(path => targets.some(t => workspacePathsReferToSameFile(path, t)))) {
+    if (!paths.every(path => targets.some(t => sameRuntimeV2File(path, t, state.turn.workspaceKey)))) {
       return task.status === "completed" ? { ...task, status: "pending" } : task;
     }
-    if (paths.every(path => settled.some(t => workspacePathsReferToSameFile(t, path)))) {
+    if (paths.every(path => settled.some(t => sameRuntimeV2File(t, path, state.turn.workspaceKey)))) {
       return { ...task, status: succeeded ? "completed" : "applied" };
     }
     if (task.status === "failed") return task;

@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const fileReads = [];
+const shellChecks = [];
 const load = createTsModuleLoader({
+  "../../lib/ipc": {
+    shellPermissionPreflight: async (command, workspace, options) => {
+      shellChecks.push({ command, workspace, options });
+      return { command, decision: "allow", riskLevel: "low", segmentDecisions: [] };
+    },
+  },
   "./ipc": {
     getChatTempRoot: async sessionKey => `/chat/${sessionKey}`,
     readFile: async (path, workspace) => { fileReads.push({ path, workspace }); return "attached bytes"; },
@@ -12,17 +19,21 @@ const load = createTsModuleLoader({
 });
 const runtime = load("src/lib/runtime-v2/index.ts");
 const auth = load("src/store/runtimeV2/executionAuthorizationContext.ts");
+const { authorizeToolForCurrentTurn } = load("src/store/runtimeV2/executionAuthorization.ts");
 const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
 const discovery = load("src/lib/toolSearch.ts");
 const { executeTool } = load("src/lib/toolExecutor.ts");
 const projectTools = ["glob_search", "grep_search", "replace_in_file", "write_file", "apply_patch", "run_command", "run_isolated_test", "get_project_skeleton", "git_status", "browser_evaluate", "computer_use"];
 const attachmentTools = ["read_file", "read_document", "analyze_tabular_document", "query_tabular_document"];
+const globalReads = ["list_directory", "grep_search", "get_file_outline"];
+const globalActions = ["run_command", "write_file", "replace_in_file", "delete_workspace_path"];
 let ordinal = 0;
 const sessions = [];
-test.afterEach(() => { for (const session of sessions.splice(0)) discovery.clearUnlockedToolsForSession(session); fileReads.length = 0; });
+test.afterEach(() => { for (const session of sessions.splice(0)) discovery.clearUnlockedToolsForSession(session); fileReads.length = 0; shellChecks.length = 0; });
 
-function fixture(workspace, { web = true, mcp = [], strategy = "execute", approvalRequiredCapabilities = [], capabilityRestrictions = [], mutableWorkspace = "/different-live-project" } = {}) {
-  const sessionKey = `scope-availability-${++ordinal}`;
+function fixture(workspace, { web = true, mcp = [], strategy = "execute", approvalRequiredCapabilities = [], capabilityRestrictions = [], mutableWorkspace = "/different-live-project", globalAccess = false } = {}) {
+  const sessionId = ++ordinal;
+  const sessionKey = globalAccess ? `__MAIN_GLOBAL_CHAT__:${sessionId}` : `scope-availability-${sessionId}`;
   sessions.push(sessionKey);
   const turn = { workspaceKey: workspace || "__MAIN_GLOBAL_CHAT__", sessionKey, sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn" };
   const run = { sessionKey, sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
@@ -41,6 +52,16 @@ function fixture(workspace, { web = true, mcp = [], strategy = "execute", approv
     networkRead: { enabled: web, provider: "bing" },
     turnInputContextSignals: { attachedFilePaths: [".MAIN-chat-attachments/brief.txt"], mentionedFilePaths: [], imageParts: 0 },
   } };
+  if (globalAccess) {
+    Object.assign(state, { currentWorkspace: "", currentSessionId: sessionId, autoApproveTools: true, fullAccess: true,
+      autoApproveToolScopes: ["local_file_read", "shell"],
+      planLifecycle: { sessionKey, sessionEpoch: run.sessionEpoch }, harnessRunMarker: { ...run, status: "running" },
+      currentTurnExecutionConsent: { turnId: run.turnId, granted: true } });
+    ports.context.turnInputContextSignals.attachedFilePaths = [];
+    if (strategy === "chat") ports.context.runtimeRunIntent = "respond";
+    Object.assign(ports.context, { runScopeKey: turn.workspaceKey, runSessionId: sessionId, runSessionEpoch: run.sessionEpoch,
+      globalChatRoot: "/home/fixture", fullAccess: true });
+  }
   return { state, ports, command, sessionKey, authorization: () => auth.authorizationFor(ports),
     definitions: () => auth.providerToolDefinitionsForCommand(ports, command),
     selected: () => auth.providerToolDefinitionsForCommand(ports, command).map(tool => tool.function.name) };
@@ -135,6 +156,73 @@ test("global Execute advertises enabled web reads directly without guessing lang
   const selected = f.selected();
   for (const name of ["web_search", "web_fetch", "read_file", "tool_search"]) assert.ok(selected.includes(name), name);
   for (const name of projectTools) assert.ok(!selected.includes(name), name);
+});
+
+test("Global Chat Full Access exposes only file and shell tools and uses the authorized home for preflight", async () => {
+  const f = fixture("", { globalAccess: true });
+  const base = fixture("").authorization().toolCatalog.entries.map(entry => entry.exposedName);
+  const extra = f.authorization().toolCatalog.entries.map(entry => entry.exposedName).filter(name => !base.includes(name));
+  assert.deepEqual(extra.sort(), [...globalReads, ...globalActions].sort());
+  const discoverable = auth.discoverableRuntimeV2ToolNames(f.ports, f.command.run.runId);
+  discovery.unlockToolsForSession(f.sessionKey, [...projectTools, ...extra]);
+  const selected = f.selected();
+  for (const name of [...new Set([...projectTools, ...extra])]) {
+    assert.equal(discoverable.has(name), extra.includes(name), name);
+    assert.equal(selected.includes(name), extra.includes(name), name);
+  }
+  const path = "/other/cache/index.json";
+  const fileCall = name => authorizeToolForCurrentTurn(f.ports, name, { path },
+    { command: { ...f.command, kind: "execute_tool" }, target: path });
+  for (const name of [...globalReads, "write_file", "replace_in_file"]) assert.equal((await fileCall(name)).allowed, true, name);
+  assert.equal((await fileCall("delete_workspace_path")).approvalRequired, true);
+  const cwd = "/other/cache";
+  const commands = [["execute_tool", "du -sk ."], ["execute_validation", "node --test"]];
+  for (const [kind, command] of commands) {
+    const scoped = { command: { ...f.command, kind }, target: command };
+    assert.equal((await authorizeToolForCurrentTurn(f.ports, "run_command", { command, cwd }, scoped)).allowed, true);
+  }
+  assert.deepEqual(shellChecks, commands.map(([, command]) => ({ command, workspace: "/home/fixture",
+    options: { cwd, fullAccess: true } })));
+});
+
+test("Global Chat Full Access does not widen read-only, Plan or restricted tool authority", async () => {
+  for (const strategy of ["analyze", "chat", "plan"]) {
+    const f = fixture("", { globalAccess: true, strategy });
+    const catalog = f.authorization().toolCatalog;
+    discovery.unlockToolsForSession(f.sessionKey, [...globalReads, ...globalActions]);
+    const selected = f.selected();
+    for (const name of [...globalReads, ...globalActions]) {
+      const allowed = strategy === "analyze" && globalReads.includes(name);
+      assert.equal(catalog.lookup(name).status === "resolved", allowed, strategy + "/" + name);
+      assert.equal(selected.includes(name), allowed, strategy + "/" + name);
+    }
+  }
+  const f = fixture("", { globalAccess: true, capabilityRestrictions: ["workspace_write", "command"] });
+  const eligible = auth.discoverableRuntimeV2ToolNames(f.ports, f.command.run.runId);
+  for (const name of globalActions) assert.ok(!eligible.has(name), name);
+  assert.equal((await authorizeToolForCurrentTurn(f.ports, "run_command", { command: "pwd" },
+    { command: { ...f.command, kind: "execute_tool" }, target: "pwd" })).allowed, false);
+  assert.deepEqual(shellChecks, []);
+});
+
+test("cached Global Chat tools cannot survive a grant change or a stale issuing Run", async () => {
+  for (const change of [
+    f => { f.state.fullAccess = false; },
+    f => { f.state.harnessRunMarker.runId = "replacement"; },
+    f => { f.ports.context.globalChatRoot = ""; },
+  ]) {
+    const f = fixture("", { globalAccess: true });
+    assert.ok(f.selected().includes("run_command"));
+    change(f);
+    const eligible = auth.discoverableRuntimeV2ToolNames(f.ports, f.command.run.runId);
+    const selected = f.selected();
+    for (const name of [...globalReads, ...globalActions]) {
+      assert.ok(!eligible.has(name) && !selected.includes(name), name);
+      const scoped = { command: { ...f.command, kind: "execute_tool" }, target: "/other/cache" };
+      assert.equal((await authorizeToolForCurrentTurn(f.ports, name, { command: "pwd", path: scoped.target }, scoped)).allowed, false, name);
+    }
+  }
+  assert.deepEqual(shellChecks, []);
 });
 
 test("tool search and old session unlocks cannot resurrect workspace-only tools in global Execute", () => {

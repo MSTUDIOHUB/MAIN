@@ -126,22 +126,26 @@ export function ApprovalDock({ req, send, disabled, language, openPlan, openDiff
     );
   }
   if (req.kind === "plan_review") {
-    const complete = req.markdownPreview.trim() && !req.markdownTruncated;
+    const complete = !!req.markdownPreview.trim() && !req.markdownTruncated;
+    const revising = !!text.trim();
     const decide = (decision: "approve" | "revise" | "reject") => send(commandId => ({
       type: "plan_review_decision", commandId, decision, identity: req.identity,
       ...(decision === "revise" ? { feedback: text.trim() } : {}),
     }));
     return (
       <section className="approval-dock" data-testid="approval-dock-plan">
-        <strong>{zh ? "计划待确认" : "Plan Waiting"} · Rev {req.planRevision}</strong>
+        <strong>{zh ? "审阅计划" : "Review plan"} · Rev {req.planRevision}</strong>
         {!complete && <div className="approval-warn">{zh ? "未取得该版本完整正文，不能批准。" : "The full revision is unavailable. Approval is disabled."}</div>}
-        <textarea className="composer-input" rows={1} placeholder={zh ? "说明需要如何调整，或提出其他要求" : "Describe changes or another request"}
+        <textarea className="composer-input" rows={2} aria-label={zh ? "计划修改意见" : "Plan feedback"}
+          placeholder={zh ? "补充要求或说明需要修改的内容，提交后重新审阅" : "Add requirements or describe changes for a new review"}
           value={text} onChange={e => setText(e.target.value)} />
         <div className="tool-review-actions">
           <button onClick={openPlan}>{zh ? "查看计划" : "Open Plan"}</button>
           <button disabled={disabled} onClick={() => void decide("reject")}>{zh ? "拒绝计划" : "Reject"}</button>
-          <button disabled={disabled || !text.trim()} onClick={() => void decide("revise")}>{zh ? "提交意见" : "Submit Feedback"}</button>
-          <button className="theme-plan-primary" disabled={disabled || !complete} onClick={() => void decide("approve")}>{zh ? "批准实施" : "Approve"}</button>
+          <button className={revising ? "theme-plan-primary" : ""} disabled={disabled || !revising}
+            onClick={() => void decide("revise")}>{zh ? "补充或修改" : "Request changes"}</button>
+          <button className={revising ? "" : "theme-plan-primary"} disabled={disabled || !complete || revising}
+            onClick={() => void decide("approve")}>{zh ? "批准并执行" : "Approve and run"}</button>
         </div>
       </section>
     );

@@ -41,6 +41,7 @@ import {
   type recordApprovedPlanContext,
 } from "./executionProviderContext";
 import type { deriveRuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
+import { UNCERTAIN_EFFECT_NOTICE, uncertainEffects } from "../../lib/runtime-v2/effectDispatch";
 import { providerModeInstruction } from "./executionProviderInstruction";
 import { runtimeV2CurrentToolSurfaceInstruction } from "./executionProviderRequestPolicy";
 import { selectRuntimeV2ProviderToolDefinitions } from "./executionProviderTools";
@@ -60,6 +61,8 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly actionWindow: RuntimeV2ProviderActionWindow | null;
   readonly preferredValidation: string;
   readonly approvedPlan: ReturnType<typeof recordApprovedPlanContext>;
+  readonly fullAccess?: boolean;
+  readonly globalChatRoot?: string;
   readonly editorInstruction: string;
   readonly editorDiagnosticRepair: boolean;
   readonly projectValidationReceipt: string;
@@ -128,15 +131,30 @@ export function prepareRuntimeV2DecisionInstruction(
   const toolNames = new Set(input.tools.map((tool) => tool.function.name));
   const direct = aggregate?.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan && !executionContract &&
     (requestMode === "execute" || requestMode === "validate");
-  const checked = direct && runtimeV2DirectExecuteReadyForConclusion(aggregate);
+  const uncertain = uncertainEffects(aggregate);
+  const checked = direct && !uncertain.length && runtimeV2DirectExecuteReadyForConclusion(aggregate);
+  const lastChange = aggregate && latestRuntimeV2WorkspaceChange(aggregate);
+  // A single successful shell receipt can be only a prerequisite. Without
+  // edits, validation mode still serves the user's full operation request.
+  const commandOperation = direct && !lastChange &&
+    aggregate.objective.completionRequirement?.kind === "requested_operation" &&
+    aggregate.objective.completionRequirement.channel === "command";
   const documentReadback = direct && !checked ? runtimeV2DocumentReadback(aggregate) : null;
   const pending = checked && !canReportValidation ? runtimeV2PostValidationActions(aggregate).unsettled : undefined;
   const tool = pending?.presentation?.toolName;
-  const validationOutcome = input.canReportPartial
+  const validationOutcome = input.canReportPartial && commandOperation
+    ? input.phaseLanguage === "zh"
+      ? "指定命令已返回非零退出码。可按需查询本次实际输出，信息足够后直接报告结果、失败原因和未知项。遵守用户对运行次数及修改范围的限制。"
+      : "The requested command returned a non-zero exit code. Inspect its actual output as needed, then report the result, failure and unknowns. Respect the requested run count and scope."
+    : input.canReportPartial && aggregate?.objective.capabilityRestrictions?.includes("command")
+    ? input.phaseLanguage === "zh"
+      ? "本轮限制了命令执行。完成授权内可行的检查后，可以直接说明改动、已核对内容和余下的验证方法。未执行的检查保持未验证。"
+      : "Commands are restricted. After feasible authorized checks, you may report changes, actual coverage and remaining verification steps. Keep unrun checks unverified."
+    : input.canReportPartial
     ? input.phaseLanguage === "zh"
       ? "编译前提缺失。完成剩余需求和可行的检查后，可以直接交付部分结果。说明实际改动、验证范围、未验证项和人工验证方法。局部测试不能解决项目编译阻塞。"
       : "Compilation prerequisites are missing. Finish outstanding work and feasible checks, then report partial results, actual coverage, gaps and manual checks. Local probes cannot resolve the project compilation gap."
-    : canReportValidation && (requestMode === "validate" || checked)
+    : canReportValidation && !commandOperation && (requestMode === "validate" || checked)
     ? input.phaseLanguage === "zh"
       ? "现在可以直接答复，说明结果和实际验证范围。如有影响交付的风险，请一并说明。若仍有具体需求未满足或发现回归，继续处理。"
       : "You can now report the result and what the checks verified. Mention material risks when relevant. Continue if a specific requirement remains unmet or you found a regression."
@@ -158,7 +176,6 @@ export function prepareRuntimeV2DecisionInstruction(
   const lastCheck = needsChecks && requestMode === "validate" && [...aggregate.events].reverse().find(event =>
     event.type === "validation.completed" && !event.reusedValidationEventId);
   const manifests = [...new Set(input.projectValidationCommands.map(item => item.manifestPath))];
-  const lastChange = aggregate && latestRuntimeV2WorkspaceChange(aggregate);
   const workspaceChange = requestMode === "execute" && aggregate?.objective.completionRequirement?.kind === "workspace_change"
     ? lastChange ? "started" : "pending" : undefined;
   const latestResult = aggregate && [...aggregate.events].reverse().find(event =>
@@ -178,6 +195,12 @@ export function prepareRuntimeV2DecisionInstruction(
     content: [
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
+      input.fullAccess ? [
+        input.globalChatRoot
+          ? "Full Access is on in Global Chat. There is no project. Use absolute local paths for files on this computer. Relative paths and the default command cwd refer to this session's temporary folder " + JSON.stringify(input.globalChatRoot) + "."
+          : "Full Access is on for this session. Available file tools accept literal absolute local paths outside the workspace. Relative paths and apply_patch stay workspace-scoped.",
+        toolNames.has("run_command") ? "run_command accepts absolute paths and cwd. Use exact paths without ~ or variable expansion. For directory or binary maintenance, verify targets and use a precise command. Destructive operations require individual approval." : "",
+      ].filter(Boolean).join(" ") : "",
       localCheck,
       playMode,
       suggestChecklist
@@ -201,13 +224,18 @@ export function prepareRuntimeV2DecisionInstruction(
         : "",
       latestResult?.type === "tool.completed" && latestResult.receiptOrigin === "replayed"
         ? input.phaseLanguage === "zh" ? "上次读取复用了已有结果。" : "The last read reused a cached result." : "",
-      workspaceChange === "pending"
+      uncertain.length
+        ? "Interrupted: " + JSON.stringify(uncertain.slice(-4).map(item => item.payload.toolName)) + ". " + UNCERTAIN_EFFECT_NOTICE
+        : "",
+      !uncertain.length && workspaceChange === "pending"
         ? input.phaseLanguage === "zh"
           ? "用户要求的修改还未落地。已有信息足以确定下一步改动时，就动手实施并验证。"
           : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."
         : "",
       providerModeInstruction(input.command, input.preferredValidation, {
+        phaseLanguage: input.phaseLanguage,
         workspaceChange,
+        commandOperation,
         priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
           : latestResult?.type === "validation.completed" && !latestResult.passed,
         validationOutcome,
@@ -223,15 +251,18 @@ export function prepareRuntimeV2DecisionInstruction(
         hasMaterializedSourceEvidence: coverage.length > 0,
         sourceOnlyFrontier: input.sourceOnlyFrontier && coverage.length > 0,
         materializedSourceCoverage: [...coverage],
+        workspaceKey: aggregate?.turn?.workspaceKey,
         actionWindow: input.actionWindow,
         executionContract: validationCorrection.active ? null : executionContract,
         executionContractAdvanceRequired: executionContractAdvance.required,
         executionContractPendingTargets: executionContractAdvance.pendingTargets,
-        validationCorrectionActive: validationCorrection.active,
+        validationCorrectionActive: validationCorrection.active && !(input.canReportPartial && commandOperation),
         validationDependencyMissing: validationCorrection.validationDependencyMissing,
+        automaticDiagnostic: validationCorrection.automaticDiagnostic,
         diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
         validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
         failedValidationCommand: validationCorrection.failedValidationCommand,
+        failedValidationCwd: validationCorrection.failedValidationCwd,
         turnTasksAnchor,
         unityProjectFragment:
           compilation?.receipt?.result.status === "project_fragment" &&

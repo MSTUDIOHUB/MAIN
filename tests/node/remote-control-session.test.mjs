@@ -26,12 +26,17 @@ const native = { invoke: async (name, data) => {
   return null;
 }, isTauri: () => false, listen: async () => () => {} };
 const starts = [];
+const intakes = [];
+let needsUserChoice = false;
 const load = createTsModuleLoader({
   "@tauri-apps/api/core": native, "@tauri-apps/api/event": native,
-  "../lib/intentPreflight": { runIntentPreflight: async req => ({
-    intent: "plan", confidence: 1, semantic: { objective: req.input, workType: "plan", answerFormat: "plan",
-      requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
-  }) },
+  "../lib/intentPreflight": { runIntentPreflight: async req => {
+    intakes.push(req);
+    return {
+      intent: "plan", confidence: 1, needsUserChoice, semantic: { objective: req.input, workType: "plan", answerFormat: "plan",
+        requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+    };
+  } },
   "./submitAsyncWorkflowRun": { startSubmitAsyncWorkflowRun: input => { input.elapsedTimer.dispose(); starts.push(input); } },
 });
 const store = load("src/store/useAppStore.ts");
@@ -48,6 +53,8 @@ const target = { workspaceKey, sessionKey, sessionEpoch };
 
 function setup() {
   starts.length = 0;
+  intakes.length = 0;
+  needsUserChoice = false;
   const empty = store.buildEmptySessionRuntimeSnapshot(initial, "main_mode", { sessionKey, sessionEpoch, createdAt: 5 });
   const record = { id: 1, title: "Desktop", planLifecycleEpoch: sessionEpoch, active: true, storageStatus: "temporary", recordingDisabled: true, runtimeSnapshot: empty };
   useAppStore.setState({ ...initial, currentWorkspace: workspaceKey, currentSessionId: 1,
@@ -120,6 +127,7 @@ test("a background queue wakes up on completion and keeps phone preferences isol
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(starts.length, 1);
   assert.equal(starts[0].runSessionKey, selected.sessionKey);
+  assert.equal(starts[0].turnInputContextSignals.subagentPreference, "preferred");
   const s = useAppStore.getState();
   assert.equal(s.currentSessionId, 1);
   assert.equal(s.webSearchEnabled, false);
@@ -214,12 +222,27 @@ test("a v2 Plan review shows the exact document even with no legacy artifact or 
   applyReviewProjection({ set: useAppStore.setState }, commit);
   const current = () => buildRemoteSnapshot(f.state(), 1).activeActionRequest;
   assert.equal(current().markdownPreview, plan.markdown);
+  assert.equal((await f.send({ type: "plan_review_decision", decision: "approve", identity: current().identity,
+    feedback: "Change the scope first" })).code, "conflicting_feedback");
   useAppStore.setState({ planArtifacts: [{ content: "DECOY", path: documentRef.path }] });
   assert.equal(current().markdownPreview, plan.markdown);
   const request = useAppStore.getState().activeActionRequest;
   useAppStore.setState({ activeActionRequest: { ...request, documentRef: { ...documentRef, revision: 2 } } });
   assert.equal(current().markdownPreview, "");
   assert.equal((await f.send({ type: "plan_review_decision", decision: "approve", identity: current().identity })).code, "plan_unavailable");
+  useAppStore.setState({ activeActionRequest: null });
+  const snapshot = () => buildRemoteSnapshot(f.state(), 2);
+  assert.equal(snapshot().planArtifacts.length, 1);
+  assert.equal(snapshot().planArtifacts[0].contentPreview, plan.markdown);
+  assert.equal(snapshot().planArtifacts[0].id, documentRef.documentId);
+  assert.equal(snapshot().activeActionRequest, null);
+  const visible = useAppStore.getState().conversationTurns[0];
+  useAppStore.setState({ conversationTurns: [{ ...visible, planDocument: { ...documentRef, revision: 99 } }] });
+  assert.deepEqual(snapshot().planArtifacts, []);
+  useAppStore.setState({ conversationTurns: [{ ...visible, planDocument: {
+    ...documentRef, owner: { ...documentRef.owner, sessionEpoch: "previous" },
+  } }] });
+  assert.deepEqual(snapshot().planArtifacts, []);
 });
 
 test("an execution blocker choice resumes the original Run instead of enqueueing a new message", async () => {
@@ -332,6 +355,7 @@ test("Global Chat is available after pairing and submits without a workspace, fi
   await new Promise(resolve => setTimeout(resolve, 40));
   assert.equal(starts.length, 1, JSON.stringify(f.state().taskFlow));
   assert.equal(starts[0].runScopeKey, global);
+  assert.equal(starts[0].options.remoteWebSubmission, true);
   assert.equal(starts[0].runWorkspace, "");
   assert.equal(starts[0].sessionGet().input, "");
   assert.equal(starts[0].sessionGet().conversationTurns.at(-1).networkRead.enabled, true);
@@ -340,6 +364,99 @@ test("Global Chat is available after pairing and submits without a workspace, fi
   assert.equal(useAppStore.getState().input, "desktop");
   assert.deepEqual(starts[0].mentionSnapshot, []);
   assert.deepEqual(starts[0].attachedFilesSnapshot, []);
+});
+
+async function setupVisibleGlobalChat() {
+  const f = setup();
+  await f.send({ type: "create_session", workspaceKey: store.GLOBAL_CHAT_KEY });
+  const target = f.state().sessionTarget;
+  const { config, runtimeBySessionKey } = useAppStore.getState();
+  useAppStore.setState({
+    ...runtimeBySessionKey[target.sessionKey], currentWorkspace: "", currentSessionId: f.selection().sessionId,
+    config: { ...config, activeProfile: "local", local: { ...config.local, model: "phone" }, workspace: "", workflowMode: "chat" },
+    fullAccess: true, autoApproveTools: true, lockedComposerIntent: null, input: "",
+  });
+  useAppStore.getState().saveCurrentRuntimeToSession();
+  return { ...f, target };
+}
+
+test("a phone message stays remote through a desktop intent choice in a Full Access chat", async () => {
+  const f = await setupVisibleGlobalChat();
+  needsUserChoice = true;
+  const result = await f.send({ type: "send_instruction", text: "Check my files", explicitIntent: "plan", target: f.target });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(useAppStore.getState().pendingRunDecision?.remoteWebSubmission, true);
+  assert.equal(f.state().pendingRunDecision, null);
+  assert.equal(starts.length, 0);
+  needsUserChoice = false;
+  useAppStore.getState().resolvePendingRunDecision("plan");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].options.remoteWebSubmission, true);
+  assert.equal(intakes.length, 2);
+  assert.ok(intakes.every(input => !input.fullAccess));
+  assert.equal(useAppStore.getState().fullAccess, true);
+});
+
+test("a visible queued phone message cannot acquire Full Access when replayed by the desktop", async () => {
+  const f = await setupVisibleGlobalChat();
+  useAppStore.setState({ isGenerating: true, agentStatus: "running", currentTurnId: "previous" });
+  const result = await f.send({ type: "send_instruction", text: "Scan cache", explicitIntent: "plan", target: f.target,
+    modelId: "local", webSearchEnabled: true });
+  assert.equal(result.disposition, "queued", JSON.stringify(result));
+  const queued = useAppStore.getState().queuedUserMessage;
+  useAppStore.setState({ isGenerating: false, agentStatus: "idle" });
+  let pending;
+  const replay = () => useAppStore.getState().sendMessage(queued.text, undefined, {
+    queuedUserMessageId: queued.id, submissionOriginSessionKey: f.target.sessionKey,
+    runtimeIntentOverride: queued.runtimeIntentOverride, explicitIntent: "plan",
+    onQueuedReplayPreflight: promise => { pending = promise; },
+  });
+  useAppStore.setState({ queuedUserMessage: { ...queued, remoteWeb: { ...queued.remoteWeb, sessionEpoch: "old" } } });
+  assert.equal(replay(), false);
+  useAppStore.setState({ queuedUserMessage: queued });
+  assert.equal(replay(), true);
+  await pending;
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].options.remoteWebSubmission, true);
+  assert.equal(starts[0].options.webSearchEnabledOverride, true);
+  assert.equal(intakes.length, 1);
+  assert.ok(!intakes[0].fullAccess);
+  assert.equal(useAppStore.getState().queuedUserMessage, null);
+});
+
+test("a remote request reaching the busy send gate keeps its owner and overrides", async () => {
+  const f = await setupVisibleGlobalChat();
+  useAppStore.setState({ isGenerating: true, agentStatus: "running", currentTurnId: "previous" });
+  const owner = remoteSessionActions(f.selection());
+  let pending;
+  owner.sendMessage("Check files", undefined, {
+    submissionOriginSessionKey: f.target.sessionKey, remoteWebSubmission: true, webSearchEnabledOverride: true,
+    onQueuedReplayPreflight: promise => { pending = promise; },
+  });
+  await pending;
+  assert.deepEqual(useAppStore.getState().queuedUserMessage?.remoteWeb, {
+    sessionEpoch: f.target.sessionEpoch, modelId: "local", webSearchEnabled: true,
+  });
+});
+
+test("a phone cannot resume a Full Access run through an earlier choice, but can stop it", async () => {
+  const f = setup();
+  const { run, append, project } = turnFixture("execute");
+  append({ type: "run.paused", run, blocker: { requestId: "choice", reasonCode: "recovery_stalled", evidenceSequence: 1,
+    message: "Check prerequisite", options: ["recheck", "stop"] } });
+  const { projectRuntimeV2ExecutionBlocker } = load("src/store/runtimeV2/executionBlocker.ts");
+  projectRuntimeV2ExecutionBlocker({ aggregate: project(), get: useAppStore.getState, set: useAppStore.setState, language: "zh" });
+  const identity = buildRemoteSnapshot(f.state(), 1).activeActionRequest.identity;
+  useAppStore.setState({ fullAccess: true, autoApproveTools: true });
+  assert.equal(f.state().activeActionRequest, null);
+  assert.equal(f.state().canGuide, false);
+  assert.equal(f.state().autoReview, null);
+  assert.equal((await f.send({ type: "user_choice_decision", kind: "reply_option", optionValue: "recheck", identity })).ok, false);
+  assert.equal(await f.host.resolveExecutionChoice("recheck", identity), false);
+  assert.equal(starts.length, 0);
+  assert.equal(f.state().stopTarget.runId, run.runId);
+  assert.equal((await f.send({ type: "stop_generation", target: f.state().stopTarget })).ok, true);
 });
 
 test("a queued Global Chat preserves the chosen model and search setting, with no desktop message replacement", async () => {
@@ -367,6 +484,7 @@ test("a queued Global Chat preserves the chosen model and search setting, with n
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(starts.length, 1, JSON.stringify(f.state().taskFlow));
   assert.equal(starts[0].runSessionKey, selected.sessionKey);
+  assert.equal(starts[0].options.remoteWebSubmission, true);
   assert.equal(starts[0].sessionGet().config.activeProfile, "local");
   assert.equal(starts[0].sessionGet().conversationTurns.at(-1).networkRead.enabled, true);
   assert.equal(useAppStore.getState().input, "desktop");
@@ -518,6 +636,48 @@ test("simultaneous clients can resolve a pending choice only once, with no deskt
   assert.equal(useAppStore.getState().workspaceTurnQueue.entries.length, 0);
 });
 
+test("only explicit composer toggles sync the exact session and survive a queued instruction", async () => {
+  const f = setup();
+  const { diffSnapshots } = load("src/lib/remoteControl/projector.ts");
+  const snapshot = seq => buildRemoteSnapshot(f.state(), seq);
+  const first = snapshot(1);
+  assert.deepEqual(first.composerPreferences, { webSearchEnabled: false, preferSubagents: false });
+  useAppStore.getState().setWebSearchEnabled(true);
+  assert.deepEqual(diffSnapshots(first, snapshot(2)).composerPreferences, { webSearchEnabled: true, preferSubagents: false });
+  const toggle = { type: "set_composer_preference", target, preference: "preferSubagents", enabled: true };
+  assert.equal((await f.send({ ...toggle, enabled: "true" })).ok, false);
+  assert.equal((await f.send({ ...toggle, preference: "fullAccess" })).ok, false);
+  assert.equal((await f.send({ ...toggle, target: { ...target, sessionEpoch: "old" } })).code, "session_target_mismatch");
+  assert.equal((await f.send(toggle)).ok, true);
+  assert.equal(useAppStore.getState().preferSubagents, true);
+  assert.equal(useAppStore.getState().input, "desktop");
+  assert.equal(useAppStore.getState().autoApproveTools, false);
+  assert.equal(useAppStore.getState().fullAccess, false);
+  assert.equal((await f.send({ type: "create_session", workspaceKey })).ok, true);
+  const selected = f.state().sessionTarget;
+  assert.deepEqual(snapshot(3).composerPreferences, first.composerPreferences);
+  assert.equal((await f.send({ ...toggle, enabled: false })).code, "session_target_mismatch");
+  assert.equal((await f.send({ ...toggle, target: selected })).ok, true);
+  const set = patch => useAppStore.getState().updateRuntimeForSession(selected.sessionKey, patch);
+  set({ isGenerating: true, agentStatus: "running" });
+  assert.equal((await f.send({ ...toggle, target: selected, enabled: false })).code, "session_busy");
+  assert.equal((await f.send({ ...toggle, target: selected, preference: "webSearchEnabled" })).ok, true);
+  const both = { webSearchEnabled: true, preferSubagents: true };
+  const queued = await f.send({ type: "send_instruction", target: selected, text: "Research", mode: "queue", ...both });
+  assert.equal(queued.ok, true);
+  assert.deepEqual(snapshot(4).composerPreferences, both);
+  assert.equal(f.state().sessionTarget.sessionEpoch, selected.sessionEpoch);
+  assert.equal((await f.send({ ...toggle, target: selected, preference: "webSearchEnabled", enabled: false })).ok, true);
+  assert.equal(useAppStore.getState().webSearchEnabled, true);
+  assert.equal(f.state().composerPreferences.webSearchEnabled, false);
+  const saved = useAppStore.getState().runtimeBySessionKey[selected.sessionKey].workspaceTurnQueue.entries[0];
+  assert.equal(saved.receipt.networkRead.enabled, true);
+  assert.equal(saved.instruction.payload.dispatchHints.subagentPreference, "preferred");
+  set({ fullAccess: true });
+  assert.equal(snapshot(5).composerPreferences, null);
+  assert.equal((await f.send({ ...toggle, target: selected, preference: "webSearchEnabled" })).ok, false);
+});
+
 test("Auto Review syncs in both directions for the selected generation, never changes another session, and locks during a run", async () => {
   const f = setup();
   const { diffSnapshots } = load("src/lib/remoteControl/projector.ts");
@@ -577,6 +737,12 @@ test("Auto Review never answers the current request and only its exact decision 
   assert.equal(snapshot().autoReview.locked, true);
   const reply = { type: "tool_permission_decision", decision: "allow_session", identity: review.identity };
   assert.equal(review.identity.sessionEpoch, sessionEpoch);
+  useAppStore.setState({ fullAccess: true });
+  assert.equal(snapshot().activeActionRequest, null);
+  assert.equal((await f.send({ ...reply, decision: "allow_once" })).ok, false);
+  f.host.allowToolAction(request.taskId, review.identity);
+  assert.equal(useAppStore.getState().activeActionRequest, request);
+  useAppStore.setState({ fullAccess: false });
   assert.equal((await f.send({ ...reply, identity: { ...review.identity, sessionEpoch: "retired" } })).code, "identity_mismatch");
   assert.equal((await f.send({ ...reply, identity: { ...review.identity, requestId: "previous" } })).code, "identity_mismatch");
   for (const special of [{ risk: "destructive" }, { risk: "desktop_control" }, { approvalRequiredCapability: "shell" }]) {

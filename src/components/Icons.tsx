@@ -6,6 +6,7 @@ export const createIcon = (svgContent) => ({ className, ...props }) => (
   </svg>
 );
 
+export const IconAppearance = createIcon(<><circle cx="12" cy="12" r="9" /><path d="M12 3v18a9 9 0 0 0 0-18Z" fill="currentColor" stroke="none" /></>);
 export const IconCanvas = createIcon(<><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="5" width="7" height="6" rx="1.6"/><rect x="5" y="14" width="8" height="7" rx="1.6"/><rect x="17" y="15" width="4" height="4" rx="1.1"/></>);
 export const IconArrowRight = createIcon(<path d="M4 12h16m-7-7 7 7-7 7" />);
 export const IconConversation = createIcon(<><path d="M7 4h10a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4H9l-5 3v-4a4 4 0 0 1-1-3V8a4 4 0 0 1 4-4Z"/><path d="M8 9h8m-8 4h5"/></>);

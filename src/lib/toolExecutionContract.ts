@@ -1,5 +1,12 @@
 export const SHELL_EXECUTION_TOOLS = new Set(["run_command", "run_isolated_test", "execute_command"]);
 
+/** Collapse separator whitespace only in plain commands. Do not rewrite
+ * spaces inside quoted paths, shell expressions, or inline programs. */
+export function shellCommandIdentity(value: string) {
+  const command = value.trim();
+  return /^[\p{L}\p{M}\p{N}_./:@+= \t-]+$/u.test(command) ? command.replace(/[ \t]+/g, " ") : command;
+}
+
 function asNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -44,7 +51,7 @@ export function validateShellToolContract(name: string, args: Record<string, unk
   }
 
   if (name === "run_command" && looksLongRunningShellCommand(args.command)) {
-    return "Tool 'run_command' is for finite commands. This command looks like a long-running dev server or watcher; use `execute_command` with the same `cwd`, then inspect it with `read_pty_since`, `read_pty_tail`, or `get_pty_status`.";
+    return "Tool 'run_command' is for finite commands. This looks like a persistent server or watcher. If a one-shot check meets the goal, use the project's non-watch test or build. Otherwise use an available authorized service tool or report the missing capability.";
   }
 
   return null;

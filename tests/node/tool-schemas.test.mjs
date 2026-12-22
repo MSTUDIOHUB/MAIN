@@ -321,7 +321,7 @@ test("web search schemas expose free external read tools", () => {
   assert.ok(webSearch);
   assert.ok(webFetch);
   assert.deepEqual(webSearch.function.parameters.required, ["query"]);
-  assert.ok(webSearch.function.parameters.properties.provider);
+  assert.equal(webSearch.function.parameters.properties.provider, undefined);
   assert.ok(webSearch.function.parameters.properties.max_results);
   assert.deepEqual(webFetch.function.parameters.required, ["url"]);
   assert.ok(webFetch.function.parameters.properties.max_chars);

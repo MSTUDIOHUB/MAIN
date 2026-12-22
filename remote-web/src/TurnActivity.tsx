@@ -92,11 +92,7 @@ export function TurnActivity(props: ActivityProps) {
   const current = [...tools].reverse().find(b => b.toolStatus === "running" || b.toolStatus === "pending");
   const running = live || !!current || blocks.some(block => block.streaming);
   const tone = running ? "running" : issues.failed ? "failed" : issues.blocked || issues.notRun ? "blocked" : tools.length ? "done" : "";
-  const trouble = [
-    issues.failed && (zh ? "失败 " + issues.failed : issues.failed + " failed"),
-    issues.blocked && (zh ? "受阻 " + issues.blocked : issues.blocked + " blocked"),
-    issues.notRun && (zh ? "未执行 " + issues.notRun : issues.notRun + " not run"),
-  ].filter(Boolean).join(" · ");
+  const trouble = issues.label;
   const count = steps.length;
   const changes = tools.filter(b => b.diff);
   const currentActivity = current && describeCapsuleToolActivity({

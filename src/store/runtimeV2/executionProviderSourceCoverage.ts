@@ -1,5 +1,6 @@
 import type { AgentMessage } from "../../lib/agentMessages";
-import { normalizeRuntimeV2WorkspacePath } from "./executionProviderContext";
+import { normalizeRuntimeV2FileIdentity } from "../../lib/runtime-v2/fileIdentity";
+import { isAbsoluteWorkspacePath } from "../../lib/workspacePaths";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import { minimumSourceWindowCover } from "./executionProviderSourceCover";
 import {
@@ -64,27 +65,17 @@ export function materializedRuntimeV2SourceCoverage(
   const projectedSources = minimumSourceWindowCover(
     groups.flatMap((group) =>
       group.calls.flatMap((call) => {
-        const source = transcriptSourceWindow(group, call, effects);
+        const source = transcriptSourceWindow(group, call, effects, workspace);
         return source ? [source] : [];
       })
     ),
   );
   for (const source of projectedSources) {
     if (effects && (source.replayed || !effects.sourceReadVersionsByToolCallId.has(source.callId))) continue;
-    const target = normalizeRuntimeV2WorkspacePath(
-      source.path,
-      workspace,
-    );
+    const target = normalizeRuntimeV2FileIdentity(source.path, workspace);
     const version = source.version;
-    if (
-      !target ||
-      !version ||
-      target.startsWith("/") ||
-      target.startsWith("../") ||
-      target.split("/").includes("..")
-    ) {
-      continue;
-    }
+    if (!target || !version) continue;
+    if (isAbsoluteWorkspacePath(target) && (!effects || !/^sha256-[a-f0-9]{64}$/.test(version))) continue;
     const existing = byTarget.get(target);
     if (existing && existing.version !== version) {
       byTarget.delete(target);

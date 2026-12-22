@@ -22,6 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use walkdir::WalkDir;
 
+use crate::session_store::diagnostics::{DiagnosticBody, DiagnosticOwner};
 use crate::network_guard::{
     is_explicit_local_network_url, AuthorizedNetworkTarget, NetworkGrant, NetworkGuardError,
 };
@@ -72,6 +73,9 @@ pub use source_navigation::read_source_navigation_for_harness;
 mod system_memory;
 pub mod task_graph;
 mod terminal_credentials;
+mod command_capture;
+mod command_deadline;
+mod command_permission;
 pub mod trusted_execution;
 #[doc(hidden)]
 pub mod isolated_test;
@@ -93,8 +97,10 @@ pub use unity_editor::run_unity_game_view_capture;
 #[doc(hidden)]
 pub use unity_editor::canvas_editmode::run_canvas_editmode;
 pub mod web_search;
+pub mod web_search_config;
 mod workspace_engine;
 mod workspace_file_assertions;
+mod workspace_image;
 #[doc(hidden)]
 pub use workspace_file_assertions::{check_workspace_files, FileAssertion, FileAssertionResult};
 
@@ -833,6 +839,13 @@ fn resolve_workspace_root(
         Some(path) if !path.trim().is_empty() => canonicalize_workspace_dir(path.trim()),
         _ => state.get_root(),
     }
+}
+
+// Only an explicit absolute target can opt out of workspace containment.
+// The selected workspace (including its permission rules) never changes.
+fn file_tool_root<'a>(workspace: &'a Path, path: &'a str, full_access: Option<bool>) -> &'a Path {
+    trusted_execution::FileSystemAccess::from_full_access(full_access)
+        .root_for(workspace, Path::new(path))
 }
 
 fn normalize_pty_session_key(session_key: Option<String>) -> String {
@@ -2777,11 +2790,20 @@ fn resolve_command_working_directory(
     workspace: &Path,
     working_directory: Option<&str>,
 ) -> Result<PathBuf, String> {
+    resolve_run_command_directory(workspace, working_directory, trusted_execution::FileSystemAccess::Workspace)
+}
+
+fn resolve_run_command_directory(
+    workspace: &Path,
+    working_directory: Option<&str>,
+    access: trusted_execution::FileSystemAccess,
+) -> Result<PathBuf, String> {
     let requested = working_directory
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(".");
-    trusted_execution::resolve_workspace_working_directory(workspace, requested)
+    let root = access.root_for(workspace, Path::new(requested));
+    trusted_execution::resolve_workspace_working_directory(root, requested)
         .map(|trusted| trusted.path().to_path_buf())
         .map_err(|error| format!("WORKING_DIRECTORY_REJECTED: {error}"))
 }
@@ -2794,33 +2816,52 @@ pub fn run_workspace_shell_command(
     timeout: Duration,
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
 ) -> Result<TerminalCommandOutput, String> {
+    run_shell_command_with_access(
+        workspace, working_directory, command, input,
+        Instant::now().checked_add(timeout).ok_or("RUN_COMMAND_INVALID_TIMEOUT")?, permission_approval,
+        trusted_execution::FileSystemAccess::Workspace, None,
+    )
+}
+
+fn run_shell_command_with_access(
+    workspace: &Path,
+    working_directory: &Path,
+    command: String,
+    input: Option<String>,
+    deadline: Instant,
+    permission_approval: Option<harness::permissions::ShellPermissionApproval>,
+    access: trusted_execution::FileSystemAccess,
+    watch: Option<&command_permission::Watch>,
+) -> Result<TerminalCommandOutput, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("命令不能为空".to_string());
     }
     if looks_long_running_shell_command(trimmed) {
         return Err(
-            "run_command 只适合会自行结束的命令。检测到开发服务器或 watch 类长驻命令，请改用 execute_command 并通过 read_pty_since/read_pty_tail/get_pty_status 观察输出。"
+            "run_command 只适合会自行结束的命令。检测到长驻服务或 watch 命令。若一次性验证能满足目标，可用项目已有的非监听测试或构建。若需要长驻服务，请使用本次可用且已授权的服务工具，缺少该能力时如实说明。"
                 .to_string(),
         );
     }
-    harness::permissions::PermissionGuard::from_workspace(workspace)
+    harness::permissions::PermissionGuard::for_run_command(workspace, access)
         .and_then(|guard| guard.validate_with_approval(trimmed, permission_approval.as_ref()))
         .map_err(|error| terminal_credentials::redact(&error.to_string()).into_owned())?;
     let prepared =
-        trusted_execution::prepare_trusted_shell_execution(workspace, working_directory, trimmed)
+        trusted_execution::prepare_shell_execution_with_access(workspace, working_directory, trimmed, access)
             .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
 
     let mut process = build_workspace_shell_command(trimmed);
     process.current_dir(prepared.working_directory());
     if let Some(filter) = unity_editor::live_playmode_filter(prepared.inspection()) {
+        let timeout = command_deadline::remaining(deadline)?;
         return unity_editor::run_live_playmode(workspace, prepared.working_directory(), filter, timeout, None, None,
             |remaining| capture_command_output(process, trimmed, input, remaining))
             .map(redact_terminal_command_output)
             .map_err(|error| terminal_credentials::redact(&error).into_owned());
     }
     let report_checks = unity_editor::batch_report_expectations(workspace, prepared.working_directory(), prepared.inspection());
-    let mut output = capture_command_output(process, trimmed, input, timeout)?;
+    let timeout = command_deadline::remaining(deadline)?;
+    let mut output = capture_process_output(process, trimmed, input, timeout, None, COMMAND_OUTPUT_LIMIT_BYTES, true, watch)?;
     if output.success {
         output.unity_test_reports = unity_editor::verify_batch_reports(workspace, report_checks);
     }
@@ -2828,7 +2869,7 @@ pub fn run_workspace_shell_command(
 }
 
 fn redact_terminal_command_output(mut output: TerminalCommandOutput) -> TerminalCommandOutput {
-    output.command = terminal_credentials::redact(&output.command).into_owned();
+    output.command = terminal_credentials::redact_command(&output.command);
     output.stdout = terminal_credentials::redact(&output.stdout).into_owned();
     output.stderr = terminal_credentials::redact(&output.stderr).into_owned();
     output
@@ -2854,14 +2895,28 @@ fn capture_command_output_with_cancel(
 }
 
 fn capture_command_output_with_limit(
-    mut process: ProcessCommand,
+    process: ProcessCommand,
     command: &str,
     input: Option<String>,
     timeout: Duration,
     canceled: Option<&std::sync::atomic::AtomicBool>,
     stdout_limit: usize,
 ) -> Result<TerminalCommandOutput, String> {
-    let is_canceled = || canceled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    capture_process_output(process, command, input, timeout, canceled, stdout_limit, false, None)
+}
+
+fn capture_process_output(
+    mut process: ProcessCommand,
+    command: &str,
+    input: Option<String>,
+    timeout: Duration,
+    canceled: Option<&std::sync::atomic::AtomicBool>,
+    stdout_limit: usize,
+    diagnostic_windows: bool,
+    watch: Option<&command_permission::Watch>,
+) -> Result<TerminalCommandOutput, String> {
+    let is_canceled = || canceled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) ||
+        watch.is_some_and(command_permission::Watch::canceled);
     if is_canceled() {
         return Err("COMMAND_CANCELED".to_string());
     }
@@ -2870,27 +2925,30 @@ fn capture_command_output_with_limit(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let started_at = Instant::now();
     let mut child = process.spawn().map_err(|e| format!("启动命令失败: {e}"))?;
+    let mut clock = command_permission::Clock::start(watch, started_at, child.id());
 
     let stdout_handle = child
         .stdout
         .take()
-        .map(|stdout| thread::spawn(move || read_limited_pipe(stdout, stdout_limit)));
+        .map(|stdout| thread::spawn(move || {
+            if diagnostic_windows { command_capture::read(stdout) }
+            else { read_limited_pipe(stdout, stdout_limit) }
+        }));
     let stderr_handle = child
         .stderr
         .take()
-        .map(|stderr| thread::spawn(move || read_limited_pipe(stderr, COMMAND_OUTPUT_LIMIT_BYTES)));
+        .map(|stderr| thread::spawn(move || {
+            if diagnostic_windows { command_capture::read(stderr) }
+            else { read_limited_pipe(stderr, COMMAND_OUTPUT_LIMIT_BYTES) }
+        }));
 
-    if let Some(stdin) = child.stdin.as_mut() {
-        if let Some(payload) = input.as_ref() {
-            stdin
-                .write_all(payload.as_bytes())
-                .map_err(|e| format!("写入命令输入失败: {e}"))?;
-        }
-    }
-    let _ = child.stdin.take();
-
-    let started_at = Instant::now();
+    // A child may fill its stdin pipe without consuming the payload. Keep
+    // the supervisor free to enforce the same deadline during the write.
+    let stdin_handle = child.stdin.take().zip(input).map(|(mut stdin, payload)| {
+        thread::spawn(move || stdin.write_all(payload.as_bytes()))
+    });
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -2900,7 +2958,7 @@ fn capture_command_output_with_limit(
                     terminate_timed_out_child(&mut child)?;
                     return Err("COMMAND_CANCELED".to_string());
                 }
-                if started_at.elapsed() >= timeout {
+                if clock.remaining(Instant::now(), timeout).is_zero() {
                     timed_out = true;
                     break terminate_timed_out_child(&mut child)?;
                 }
@@ -2910,9 +2968,32 @@ fn capture_command_output_with_limit(
         }
     };
 
+    // A shell can exit before descendants close the inherited pipes. The
+    // workspace lock must not be held indefinitely waiting for those threads.
+    if diagnostic_windows {
+        let drained = || {
+            stdin_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                && stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished)
+        };
+        let left = clock.remaining(Instant::now(), timeout);
+        if !command_deadline::wait_for_io(left.min(trusted_execution::PIPE_DRAIN_TIMEOUT), drained) {
+            if !timed_out {
+                trusted_execution::terminate_process_group(Some(child.id()));
+                timed_out = true;
+            }
+            if !command_deadline::wait_for_io(Duration::from_millis(400), drained) {
+                return Err("RUN_COMMAND_PIPE_TIMEOUT: command pipes did not close after termination".into());
+            }
+        }
+    }
+    if let Some(writer) = stdin_handle.filter(|_| !timed_out) {
+        writer.join().map_err(|_| "写入命令线程异常退出")?
+            .map_err(|e| format!("写入命令输入失败: {e}"))?;
+    }
     let stdout = join_captured_pipe(stdout_handle, "stdout")?;
     let stderr = join_captured_pipe(stderr_handle, "stderr")?;
-    let exit_code = status.code().unwrap_or(if timed_out { -1 } else { 1 });
+    let exit_code = if timed_out { -1 } else { status.code().unwrap_or(1) };
 
     Ok(TerminalCommandOutput {
         command: command.to_string(),
@@ -4062,8 +4143,11 @@ async fn read_file(
     state: State<'_, WorkspaceState>,
     path: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<String, String> {
-    run_logged_workspace_read(app, &state, path, workspace, "read_file", read_file_in_workspace).await
+    run_logged_workspace_read(app, &state, path, workspace, "read_file", move |path, root| {
+        read_file_in_workspace(path, file_tool_root(root, path, full_access))
+    }).await
 }
 
 async fn run_logged_workspace_read<T: Send + 'static>(
@@ -4072,7 +4156,7 @@ async fn run_logged_workspace_read<T: Send + 'static>(
     path: String,
     workspace: Option<String>,
     name: &'static str,
-    read: fn(&str, &Path) -> Result<T, String>,
+    read: impl FnOnce(&str, &Path) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let workspace = workspace.filter(|root| !root.trim().is_empty());
     let root = match &workspace {
@@ -4376,12 +4460,14 @@ fn get_file_metadata(
     state: State<WorkspaceState>,
     path: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<FileMetadata, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
+    let root = file_tool_root(&workspace, &path, full_access);
     let raw_path = if Path::new(&path).is_absolute() {
         PathBuf::from(&path)
     } else {
-        workspace.join(&path)
+        root.join(&path)
     };
     let real_path = match raw_path.canonicalize() {
         Ok(real_path) => real_path,
@@ -4390,7 +4476,9 @@ fn get_file_metadata(
         }
         Err(error) => return Err(format!("FILE_METADATA_UNAVAILABLE: {error}")),
     };
-    ensure_in_workspace(&real_path, &workspace)
+    // Windows returns a verbatim drive prefix for a canonicalized path.
+    let root = root.canonicalize().map_err(|error| format!("FILE_METADATA_UNAVAILABLE: {error}"))?;
+    ensure_in_workspace(&real_path, &root)
         .map_err(|error| format!("FILE_METADATA_UNAVAILABLE: {error}"))?;
     if !real_path.is_file() {
         return Err("FILE_METADATA_UNAVAILABLE: get_file_metadata 目标不是文件".to_string());
@@ -4431,10 +4519,20 @@ pub fn observe_workspace_versions(
     paths: &[String],
     include_present: bool,
 ) -> Vec<(String, String)> {
+    observe_file_versions(workspace, paths, include_present, None)
+}
+
+fn observe_file_versions(
+    workspace: &Path,
+    paths: &[String],
+    include_present: bool,
+    full_access: Option<bool>,
+) -> Vec<(String, String)> {
     paths
         .iter()
         .take(32)
         .filter_map(|path| {
+            let workspace = file_tool_root(workspace, path, full_access);
             let trusted = trusted_execution::resolve_workspace_path(
                 workspace,
                 path,
@@ -4458,19 +4556,24 @@ pub fn observe_workspace_versions(
 async fn observe_worktree_versions(
     workspace: String,
     paths: Vec<String>,
+    full_access: Option<bool>,
 ) -> Result<Vec<(String, String)>, String> {
     run_file_read_io(move || {
         let workspace = canonicalize_workspace_dir(&workspace)?;
-        Ok(observe_workspace_versions(&workspace, &paths, true))
+        Ok(observe_file_versions(&workspace, &paths, true, full_access))
     })
     .await
 }
 
 #[tauri::command]
-async fn observe_worktree_absence(workspace: String, paths: Vec<String>) -> Result<Vec<String>, String> {
+async fn observe_worktree_absence(
+    workspace: String,
+    paths: Vec<String>,
+    full_access: Option<bool>,
+) -> Result<Vec<String>, String> {
     run_file_read_io(move || {
         let workspace = canonicalize_workspace_dir(&workspace)?;
-        Ok(observe_workspace_versions(&workspace, &paths, false)
+        Ok(observe_file_versions(&workspace, &paths, false, full_access)
             .into_iter()
             .map(|(path, _)| path)
             .collect())
@@ -4631,6 +4734,7 @@ async fn read_file_window(
     max_lines: Option<usize>,
     max_chars: Option<usize>,
     start_char: Option<usize>,
+    full_access: Option<bool>,
 ) -> Result<ReadFileWindowResult, String> {
     let default_root = if workspace
         .as_deref()
@@ -4642,8 +4746,9 @@ async fn read_file_window(
     };
     run_file_read_io(move || {
         let workspace = resolve_workspace_root(&WorkspaceState::new(default_root), workspace)?;
+        let root = file_tool_root(&workspace, &path, full_access).to_path_buf();
         read_file_window_in_workspace(
-            path, &workspace, start_line, end_line, max_lines, max_chars, start_char,
+            path, &root, start_line, end_line, max_lines, max_chars, start_char,
         )
     })
     .await
@@ -4678,22 +4783,28 @@ fn write_file(
     content: String,
     workspace: Option<String>,
     expected_version: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<(), String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_write_path(&path, &workspace)?;
+    let root = file_tool_root(&workspace, &path, full_access);
+    if root != workspace && expected_version.is_none() {
+        return Err("WORKSPACE_WRITE_SOURCE_CHANGED: external replacement requires the reviewed file version".into());
+    }
+    let workspace = root;
+    let real_path = resolve_write_path(&path, workspace)?;
     if real_path.exists() && real_path.is_dir() {
         return Err("write_file 目标是目录，无法写入".to_string());
     }
     if let Some(parent) = real_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
     }
-    let real_path = revalidate_write_path(&real_path, &workspace)?;
+    let real_path = revalidate_write_path(&real_path, workspace)?;
     if real_path.is_dir() {
         return Err("write_file 目标是目录，无法写入".to_string());
     }
     if let Some(expected) = expected_version {
-        return replace_workspace_file_if_current(real_path, content, &workspace, &expected);
+        return replace_workspace_file_if_current(real_path, content, workspace, &expected);
     }
     fs::write(real_path, content).map_err(|e| format!("写入文件失败: {e}"))
 }
@@ -4737,14 +4848,16 @@ fn write_file_create_new(
     path: String,
     content: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<(), String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_write_path(&path, &workspace)?;
+    let workspace = file_tool_root(&workspace, &path, full_access);
+    let real_path = resolve_write_path(&path, workspace)?;
     if let Some(parent) = real_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
     }
-    let real_path = revalidate_write_path(&real_path, &workspace)?;
+    let real_path = revalidate_write_path(&real_path, workspace)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -5190,17 +5303,13 @@ fn ingest_attachment_bytes(
 }
 
 #[tauri::command]
-fn read_workspace_image(
-    state: State<WorkspaceState>,
+async fn read_workspace_image(
+    state: State<'_, WorkspaceState>,
     workspace: String,
     path: String,
 ) -> Result<String, String> {
     let root = resolve_workspace_root(&state, Some(workspace))?;
-    let source = resolve_existing_path(&path, &root)?;
-    if source.metadata().map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
-        return Err("图片超过 8 MiB 预览限制".to_string());
-    }
-    read_attachment_image_data_url(source.to_string_lossy().into_owned())
+    run_file_read_io(move || workspace_image::read(&path, &root)).await
 }
 
 #[tauri::command]
@@ -5914,6 +6023,35 @@ fn rebuild_project_sessions_index(app: AppHandle, workspace: String) -> Result<V
 }
 
 #[tauri::command]
+async fn store_command_diagnostic(
+    app: AppHandle,
+    workspace: String,
+    owner: DiagnosticOwner,
+    body: DiagnosticBody,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = project_session_key(&workspace, owner.session_id.clone());
+        open_project_session_store(&app)?.store_command_diagnostic(&key, &owner, body)
+            .map_err(project_session_store_error)
+    }).await.map_err(|_| "Command detail storage unavailable".to_string())?
+}
+
+#[tauri::command]
+async fn read_command_diagnostic(
+    app: AppHandle,
+    workspace: String,
+    owner: DiagnosticOwner,
+    stream: String,
+    full_access: bool,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = project_session_key(&workspace, owner.session_id.clone());
+        open_project_session_store(&app)?.read_command_diagnostic(&key, &owner, &stream, full_access)
+            .map_err(project_session_store_error)
+    }).await.map_err(|_| "Command details unavailable".to_string())?
+}
+
+#[tauri::command]
 fn save_project_session(
     app: AppHandle,
     workspace: String,
@@ -6192,14 +6330,25 @@ async fn list_directory(
     state: State<'_, WorkspaceState>,
     path: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<Vec<FileNode>, String> {
     run_logged_workspace_read(
-        app, &state, path, workspace, "list_directory", list_directory_in_workspace,
+        app, &state, path, workspace, "list_directory", move |path, root| {
+            if full_access == Some(true) {
+                list_directory_entries(path, file_tool_root(root, path, full_access), true)
+            } else {
+                list_directory_in_workspace(path, root)
+            }
+        },
     )
     .await
 }
 
 fn list_directory_in_workspace(path: &str, workspace: &Path) -> Result<Vec<FileNode>, String> {
+    list_directory_entries(path, workspace, false)
+}
+
+fn list_directory_entries(path: &str, workspace: &Path, include_hidden: bool) -> Result<Vec<FileNode>, String> {
     let real_path = resolve_existing_path(path, workspace)?;
     if !real_path.is_dir() {
         return Err("list_directory 目标不是目录".to_string());
@@ -6212,7 +6361,7 @@ fn list_directory_in_workspace(path: &str, workspace: &Path) -> Result<Vec<FileN
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
         let is_symlink = meta.file_type().is_symlink();
         let is_dir = !is_symlink && meta.is_dir();
-        if should_hide_list_directory_entry(&file_name, is_dir) {
+        if !include_hidden && should_hide_list_directory_entry(&file_name, is_dir) {
             continue;
         }
         nodes.push(FileNode {
@@ -6741,9 +6890,10 @@ async fn grep_search(
     query: String,
     path: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<String, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    run_file_read_io(move || grep_search_in_workspace(&workspace, &query, &path)).await
+    run_file_read_io(move || grep_search_with_access(&workspace, &query, &path, full_access)).await
 }
 
 pub fn grep_search_in_workspace(
@@ -6751,8 +6901,17 @@ pub fn grep_search_in_workspace(
     query: &str,
     path: &str,
 ) -> Result<String, String> {
+    grep_search_with_access(workspace, query, path, None)
+}
+
+fn grep_search_with_access(
+    workspace: &Path,
+    query: &str,
+    path: &str,
+    full_access: Option<bool>,
+) -> Result<String, String> {
     let regex = Regex::new(query).map_err(|e| format!("无效正则表达式: {e}"))?;
-    let target = resolve_existing_path(path, workspace)?;
+    let target = resolve_existing_path(path, file_tool_root(workspace, path, full_access))?;
 
     let mut output = String::new();
     let mut matched = 0_usize;
@@ -7331,28 +7490,34 @@ fn get_pty_status(
 #[tauri::command]
 async fn run_command(
     state: State<'_, WorkspaceState>,
+    webview: tauri::Webview,
+    permission_watch: Option<command_permission::WatchRequest>,
     command: String,
     input: Option<String>,
     timeout_ms: Option<u64>,
+    deadline_unix_ms: Option<u64>,
     workspace: Option<String>,
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     working_directory: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<TerminalCommandOutput, String> {
+    let deadline = command_deadline::from_request(timeout_ms, deadline_unix_ms);
+    let watch = permission_watch.map(|request| request.connect(webview));
     let workspace = resolve_workspace_root(&state, workspace)?;
+    let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
     let working_directory =
-        resolve_command_working_directory(&workspace, working_directory.as_deref())?;
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(60_000).clamp(100, 600_000));
+        resolve_run_command_directory(&workspace, working_directory.as_deref(), access)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let _lock = get_workspace_write_lock().lock().map_err(|_| {
-            "RUN_COMMAND_LOCK_POISONED: workspace command lock is unavailable".to_string()
-        })?;
-        run_workspace_shell_command(
+        let _lock = command_deadline::lock_until(get_workspace_write_lock(), deadline, watch.as_ref())?;
+        run_shell_command_with_access(
             &workspace,
             &working_directory,
             command,
             input,
-            timeout,
+            deadline,
             permission_approval,
+            access,
+            watch.as_ref(),
         )
     })
     .await
@@ -7691,9 +7856,13 @@ fn shell_permission_preflight(
     workspace: Option<String>,
     working_directory: Option<String>,
     validate_execution: Option<bool>,
+    full_access: Option<bool>,
 ) -> Result<harness::permissions::PermissionDecision, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    inspect_workspace_shell_permission(&workspace, &command, working_directory.as_deref(), validate_execution == Some(true))
+    inspect_shell_permission_with_access(
+        &workspace, &command, working_directory.as_deref(), validate_execution == Some(true),
+        trusted_execution::FileSystemAccess::from_full_access(full_access),
+    )
 }
 
 #[doc(hidden)]
@@ -7703,16 +7872,28 @@ pub fn inspect_workspace_shell_permission(
     working_directory: Option<&str>,
     validate_execution: bool,
 ) -> Result<harness::permissions::PermissionDecision, String> {
+    inspect_shell_permission_with_access(
+        workspace, command, working_directory, validate_execution, trusted_execution::FileSystemAccess::Workspace,
+    )
+}
+
+fn inspect_shell_permission_with_access(
+    workspace: &Path,
+    command: &str,
+    working_directory: Option<&str>,
+    validate_execution: bool,
+    access: trusted_execution::FileSystemAccess,
+) -> Result<harness::permissions::PermissionDecision, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("命令不能为空".to_string());
     }
-    let decision = harness::permissions::PermissionGuard::from_workspace(workspace)
+    let decision = harness::permissions::PermissionGuard::for_run_command(workspace, access)
         .map(|guard| guard.inspect(trimmed))
         .map_err(|error| error.to_string())?;
     if validate_execution && decision.decision != harness::permissions::PermissionDecisionKind::Deny {
-        let cwd = resolve_command_working_directory(workspace, working_directory)?;
-        trusted_execution::prepare_trusted_shell_execution(workspace, &cwd, trimmed)
+        let cwd = resolve_run_command_directory(workspace, working_directory, access)?;
+        trusted_execution::prepare_shell_execution_with_access(workspace, &cwd, trimmed, access)
             .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
     }
     Ok(decision)
@@ -9193,7 +9374,7 @@ fn get_proxy_request_registry() -> &'static Mutex<ProxyRequestRegistry> {
     PROXY_REQUEST_REGISTRY.get_or_init(|| Mutex::new(ProxyRequestRegistry::default()))
 }
 
-fn normalize_proxy_request_id(request_id: Option<String>) -> String {
+pub(crate) fn normalize_proxy_request_id(request_id: Option<String>) -> String {
     request_id
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -9210,14 +9391,14 @@ fn normalize_proxy_request_id(request_id: Option<String>) -> String {
         })
 }
 
-struct ProxyRequestLease {
+pub(crate) struct ProxyRequestLease {
     request_id: String,
     generation: u64,
     cancel_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ProxyRequestLease {
-    fn acquire(request_id: String) -> Result<Self, String> {
+    pub(crate) fn acquire(request_id: String) -> Result<Self, String> {
         let mut registry = get_proxy_request_registry()
             .lock()
             .map_err(|_| "代理请求注册表锁已损坏".to_string())?;
@@ -9245,7 +9426,7 @@ impl ProxyRequestLease {
         })
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         get_proxy_request_registry()
             .lock()
             .ok()
@@ -9261,7 +9442,7 @@ impl ProxyRequestLease {
             .unwrap_or(true)
     }
 
-    fn set_abort_handle(&self, handle: Option<futures_util::future::AbortHandle>) {
+    pub(crate) fn set_abort_handle(&self, handle: Option<futures_util::future::AbortHandle>) {
         let Ok(mut registry) = get_proxy_request_registry().lock() else {
             if let Some(handle) = handle {
                 handle.abort();
@@ -9294,7 +9475,7 @@ impl ProxyRequestLease {
         }
     }
 
-    fn try_settle_success(&self) -> bool {
+    pub(crate) fn try_settle_success(&self) -> bool {
         let Ok(mut registry) = get_proxy_request_registry().lock() else {
             return false;
         };
@@ -9374,7 +9555,7 @@ fn render_limited_http_body(body: CapturedPipe) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ProxyPhaseError<E> {
+pub(crate) enum ProxyPhaseError<E> {
     Aborted,
     TimedOut,
     Inner(E),
@@ -9434,7 +9615,7 @@ where
     }
 }
 
-async fn await_proxy_abortable_phase<F, T, E>(
+pub(crate) async fn await_proxy_abortable_phase<F, T, E>(
     request_lease: &ProxyRequestLease,
     timeout: Duration,
     future: F,
@@ -9558,6 +9739,7 @@ fn is_sensitive_cross_origin_header(name: &str) -> bool {
             | "openai-project"
             | "x-csrf-token"
             | "x-xsrf-token"
+            | "x-subscription-token"
     ) || normalized.ends_with("-api-key")
         || normalized.contains("access-token")
         || normalized.contains("auth-token")
@@ -9817,6 +9999,53 @@ async fn send_guarded_proxy_request(
     }
 
     unreachable!("redirect loop returns or advances within the configured bound")
+}
+
+pub(crate) async fn send_guarded_api_get_no_redirect(
+    url: &str,
+    headers: &HashMap<String, String>,
+    grant: NetworkGrant,
+    url_scope: &(dyn Fn(&url::Url) -> bool + Sync),
+    timeout: Duration,
+) -> Result<reqwest::Response, String> {
+    validate_proxy_request_headers(headers)?;
+    let initial_url = url::Url::parse(url)
+        .map_err(|_| "NETWORK_GUARD_DENIED: invalid API URL".to_string())?;
+    if !url_scope(&initial_url) {
+        return Err("NETWORK_GUARD_DENIED: URL outside the granted search API scope".to_string());
+    }
+    let resolved = resolve_proxy_target(&grant, url, None).await?;
+    let host = resolved
+        .target
+        .url
+        .host_str()
+        .ok_or_else(|| "NETWORK_GUARD_DENIED: network URL has no host".to_string())?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve_to_addrs(host, &resolved.addresses)
+        .build()
+        .map_err(|_| "Failed to initialize HTTP client".to_string())?;
+    let mut request = client.get(resolved.target.url.clone());
+    for (key, value) in headers {
+        request = request.header(key.as_str(), value.as_str());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                "HTTP_RESPONSE_TIMEOUT: request timed out".to_string()
+            } else {
+                "Network request failed".to_string()
+            }
+        })?;
+    if response.status().is_redirection() {
+        return Err("NETWORK_GUARD_DENIED: redirects are not allowed for search API endpoints".to_string());
+    }
+    Ok(response)
 }
 
 pub(crate) async fn send_guarded_public_get(
@@ -10440,7 +10669,7 @@ impl ChatStreamLease {
         })
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         get_stream_registry()
             .lock()
             .ok()
@@ -10456,7 +10685,7 @@ impl ChatStreamLease {
             .unwrap_or(true)
     }
 
-    fn set_abort_handle(&self, handle: Option<futures_util::future::AbortHandle>) {
+    pub(crate) fn set_abort_handle(&self, handle: Option<futures_util::future::AbortHandle>) {
         let Ok(mut registry) = get_stream_registry().lock() else {
             if let Some(handle) = handle {
                 handle.abort();
@@ -10503,7 +10732,7 @@ impl ChatStreamLease {
         }
     }
 
-    fn try_settle_success(&self) -> bool {
+    pub(crate) fn try_settle_success(&self) -> bool {
         let Ok(mut registry) = get_stream_registry().lock() else {
             return false;
         };
@@ -11932,10 +12161,13 @@ fn extract_package_archive_in_workspace(
                 .by_index(i)
                 .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
 
+            let entry_name = entry
+                .name()
+                .map_err(|e| format!("读取 ZIP 条目名称失败: {e}"))?;
             let enclosed = entry
                 .enclosed_name()
-                .ok_or_else(|| format!("ZIP 条目路径越界: {}", entry.name()))?;
-            if entry.name().contains('\\')
+                .ok_or_else(|| format!("ZIP 条目路径越界: {entry_name}"))?;
+            if entry_name.contains('\\')
                 || enclosed
                     .components()
                     .any(|component| !matches!(component, Component::Normal(_)))
@@ -11943,11 +12175,11 @@ fn extract_package_archive_in_workspace(
                     .unix_mode()
                     .is_some_and(|mode| mode & 0o170000 == 0o120000)
             {
-                return Err(format!("ZIP 条目路径或链接不受支持: {}", entry.name()));
+                return Err(format!("ZIP 条目路径或链接不受支持: {entry_name}"));
             }
             let entry_identity = enclosed.to_string_lossy().to_lowercase();
             if !entry_paths.insert(entry_identity) {
-                return Err(format!("ZIP 条目路径重复: {}", entry.name()));
+                return Err(format!("ZIP 条目路径重复: {entry_name}"));
             }
             let out_path = target_dir.join(enclosed);
             if let Some(parent) = out_path.parent() {
@@ -11956,7 +12188,7 @@ fn extract_package_archive_in_workspace(
                     .canonicalize()
                     .map_err(|e| format!("无法解析 ZIP 条目父目录: {e}"))?;
                 if !canonical_parent.starts_with(&canonical_target) {
-                    return Err(format!("ZIP 条目父目录越界: {}", entry.name()));
+                    return Err(format!("ZIP 条目父目录越界: {entry_name}"));
                 }
             }
 
@@ -12205,9 +12437,11 @@ fn read_document(
     max_rows: Option<usize>,
     sheet: Option<String>,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<Value, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_existing_path(&path, &workspace)?;
+    let workspace = file_tool_root(&workspace, &path, full_access);
+    let real_path = resolve_existing_path(&path, workspace)?;
     if !real_path.is_file() {
         return Err("read_document 目标不是文件".to_string());
     }
@@ -12223,7 +12457,7 @@ fn read_document(
         "sheet": sheet,
     });
 
-    run_document_reader(&workspace, &payload)
+    run_document_reader(workspace, &payload)
 }
 
 #[tauri::command]
@@ -12235,9 +12469,11 @@ fn analyze_tabular_document(
     sample_rows: Option<usize>,
     focus_columns: Option<String>,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<Value, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_existing_path(&path, &workspace)?;
+    let workspace = file_tool_root(&workspace, &path, full_access);
+    let real_path = resolve_existing_path(&path, workspace)?;
     if !real_path.is_file() {
         return Err("analyze_tabular_document 目标不是文件".to_string());
     }
@@ -12252,7 +12488,7 @@ fn analyze_tabular_document(
         "focusColumns": focus_columns,
     });
 
-    run_document_reader(&workspace, &payload)
+    run_document_reader(workspace, &payload)
 }
 
 #[tauri::command]
@@ -12269,9 +12505,11 @@ fn query_tabular_document(
     row_offset: Option<usize>,
     limit: Option<usize>,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<Value, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_existing_path(&path, &workspace)?;
+    let workspace = file_tool_root(&workspace, &path, full_access);
+    let real_path = resolve_existing_path(&path, workspace)?;
     if !real_path.is_file() {
         return Err("query_tabular_document 目标不是文件".to_string());
     }
@@ -12291,7 +12529,7 @@ fn query_tabular_document(
         "limit": limit.unwrap_or(50).clamp(1, 500),
     });
 
-    run_document_reader(&workspace, &payload)
+    run_document_reader(workspace, &payload)
 }
 
 #[tauri::command]
@@ -12970,7 +13208,11 @@ pub async fn bootstrap_preset_in_app_data(
     let fetches = futures_util::stream::iter(preset.toc_urls.clone()).map(move |toc_url| {
         let preset = shared_preset.clone();
         async move {
-            let fetched = PublicKnowledgeTransport { lease: None }.fetch(&preset, &toc_url, true).await;
+            let fetched = PublicKnowledgeTransport {
+                lease: None,
+                config_dir: None,
+                service_manager: None,
+            }.fetch(&preset, &toc_url, true).await;
             (toc_url, fetched)
         }
     }).buffer_unordered(4);
@@ -13038,6 +13280,8 @@ pub enum KnowledgeLookupPolicy {
     OfficialToc,
     OfficialSearch {
         provider: String,
+        #[serde(default)]
+        network_read: Option<web_search::WebSearchPolicyInput>,
     },
 }
 
@@ -13053,6 +13297,7 @@ trait KnowledgeTransport {
         &self,
         query: String,
         provider: &str,
+        network_read: Option<&web_search::WebSearchPolicyInput>,
     ) -> impl std::future::Future<Output = Result<Vec<web_search::WebSearchResultItem>, String>> + Send;
 
     fn cancelled(&self) -> bool;
@@ -13060,6 +13305,8 @@ trait KnowledgeTransport {
 
 struct PublicKnowledgeTransport<'a> {
     lease: Option<GuardedRequestLease<'a>>,
+    config_dir: Option<std::path::PathBuf>,
+    service_manager: Option<&'a web_search_config::WebSearchServiceManager>,
 }
 
 impl PublicKnowledgeTransport<'_> {
@@ -13104,15 +13351,18 @@ impl KnowledgeTransport for PublicKnowledgeTransport<'_> {
         &self,
         query: String,
         provider: &str,
+        network_read: Option<&web_search::WebSearchPolicyInput>,
     ) -> Result<Vec<web_search::WebSearchResultItem>, String> {
-        self.request(Duration::from_secs(16), web_search::web_search(
+        let timeout = Duration::from_secs(16);
+        self.request(timeout, web_search::execute_web_search_for_knowledge(
             query,
-            Some(provider.to_owned()),
-            Some(8),
-            Some(false),
+            network_read,
+            Some(provider),
+            timeout,
+            self.config_dir.as_deref(),
+            self.service_manager,
         ))
         .await
-        .map(|response| response.results)
     }
 
     fn cancelled(&self) -> bool {
@@ -13210,11 +13460,13 @@ async fn search_knowledge_with_transport(
     result = knowledge::search(app_data_dir, query, references, resolved_limit)?;
 
     if !knowledge::has_relevant_official_hit(&result, kb_id) {
-        if let KnowledgeLookupPolicy::OfficialSearch { provider } = policy {
-            if !matches!(
-                provider.as_str(),
-                "yahoo" | "quark" | "duckduckgo" | "bing" | "baidu"
-            ) {
+        if let KnowledgeLookupPolicy::OfficialSearch { provider, network_read } = policy {
+            if network_read.is_none()
+                && !matches!(
+                    provider.as_str(),
+                    "yahoo" | "quark" | "duckduckgo" | "bing" | "baidu"
+                )
+            {
                 return Err("KNOWLEDGE_UNSUPPORTED_SEARCH_PROVIDER".into());
             }
             if transport.cancelled() {
@@ -13222,7 +13474,7 @@ async fn search_knowledge_with_transport(
             }
             attempted_tiers.push("official_search".into());
             let scoped_query = format!("{} {}", query.trim(), preset.search_site_filter);
-            match transport.search(scoped_query, &provider).await {
+            match transport.search(scoped_query, &provider, network_read.as_ref()).await {
                 Ok(items) => {
                     let mut seen = std::collections::HashSet::new();
                     let candidates = items
@@ -13300,7 +13552,11 @@ pub async fn search_with_tier_penetration_in_app_data(
         references,
         limit,
         policy,
-        &PublicKnowledgeTransport { lease: None },
+        &PublicKnowledgeTransport {
+            lease: None,
+            config_dir: None,
+            service_manager: None,
+        },
     )
     .await
 }
@@ -13320,8 +13576,12 @@ async fn knowledge_search(
     }
     let app_data_dir = knowledge_app_data_dir(&app, &state)?;
     let lease = ProxyRequestLease::acquire(normalize_proxy_request_id(request_id))?;
+    let config_dir = web_search_config::app_config_dir(&app).ok();
+    let service_manager = app.try_state::<web_search_config::WebSearchServiceManager>();
     let transport = PublicKnowledgeTransport {
         lease: Some(GuardedRequestLease::Proxy(&lease)),
+        config_dir,
+        service_manager: service_manager.as_deref(),
     };
     let result = search_knowledge_with_transport(
         &app_data_dir,
@@ -13399,6 +13659,7 @@ mod knowledge_tier_tests {
             &self,
             query: String,
             provider: &str,
+            _network_read: Option<&web_search::WebSearchPolicyInput>,
         ) -> Result<Vec<web_search::WebSearchResultItem>, String> {
             assert_eq!(provider, "bing");
             assert!(query.starts_with("FixtureSearch site:docs.unity.com/en-us/engine/6000.0"));
@@ -13414,6 +13675,7 @@ mod knowledge_tier_tests {
                 title: "Fixture documentation".into(),
                 snippet: String::new(),
                 source: "fixture".into(),
+                matched_providers: None,
             })
             .collect())
         }
@@ -13455,6 +13717,7 @@ mod knowledge_tier_tests {
             let transport = FakeKnowledgeTransport::default();
             let search_policy = || KnowledgeLookupPolicy::OfficialSearch {
                 provider: "bing".into(),
+                network_read: None,
             };
             let result = search_knowledge_with_transport(
                 root.path(),
@@ -13653,15 +13916,25 @@ fn delete_workspace_path(
     path: String,
     workspace: Option<String>,
     expected_version: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<DeletedWorkspaceEntry, String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let workspace = resolve_workspace_root(&state, workspace)?;
+    let root = file_tool_root(&workspace, &path, full_access);
+    if root != workspace && expected_version.is_none() {
+        return Err("WORKSPACE_DELETE_SOURCE_CHANGED: external deletion requires the reviewed file version".into());
+    }
+    if root != workspace && Path::new(&path).components().any(|part| part == std::path::Component::ParentDir) {
+        return Err("External deletion requires an absolute path without parent traversal".into());
+    }
+    let root = root.canonicalize().map_err(|error| format!("无法解析删除范围: {error}"))?;
+    let workspace = &root;
     let raw_path = if Path::new(&path).is_absolute() {
         PathBuf::from(&path)
     } else {
         workspace.join(&path)
     };
-    delete_path_within_workspace_if_current(&raw_path, &workspace, expected_version.as_deref())
+    delete_path_within_workspace_if_current(&raw_path, workspace, expected_version.as_deref())
 }
 
 #[tauri::command]
@@ -13822,10 +14095,15 @@ fn computer_use_script_path() -> PathBuf {
     runtime_script_path("computer_use.mjs")
 }
 
-fn feishu_sidecar_script_path() -> PathBuf {
-    feishu_project_root()
-        .join("scripts")
-        .join("feishu_adapter_sidecar.mjs")
+fn feishu_sidecar_script_path(app: &AppHandle) -> Result<PathBuf, String> {
+    // Only development builds may use the source checkout. A packaged app
+    // must send its configuration to the adapter in its own resources.
+    let root = if tauri::is_dev() {
+        feishu_project_root()
+    } else {
+        app.path().resource_dir().map_err(|e| e.to_string())?
+    };
+    Ok(root.join("scripts").join("feishu_adapter_sidecar.mjs"))
 }
 
 fn node_executable_name() -> &'static str {
@@ -14066,8 +14344,8 @@ fn start_feishu_adapter(
         return Err("请先填写飞书 App ID 和 App Secret".to_string());
     }
 
-    let script_path = feishu_sidecar_script_path();
-    if !script_path.exists() {
+    let script_path = feishu_sidecar_script_path(&app)?;
+    if !script_path.is_file() {
         return Err(format!("未找到飞书适配器脚本: {}", script_path.display()));
     }
 
@@ -14112,8 +14390,8 @@ fn start_feishu_adapter(
 
     let mut command = ProcessCommand::new(&node_path);
     command
-        .arg(script_path)
-        .current_dir(feishu_project_root())
+        .arg(&script_path)
+        .current_dir(script_path.parent().ok_or("飞书适配器目录无效")?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -14494,6 +14772,7 @@ pub fn run() {
         .manage(PtyManager::default())
         .manage(FeishuAdapterManager::default())
         .manage(remote_control::RemoteControlManager::default())
+        .manage(web_search_config::WebSearchServiceManager::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -14505,6 +14784,20 @@ pub fn run() {
                 - tauri_plugin_window_state::StateFlags::VISIBLE)
             .build())
         .setup(move |app| {
+            if let Ok(data) = app.path().app_data_dir() {
+                let database = data.join("sessions").join("session-store.sqlite3");
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        let path = database.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            if path.is_file() {
+                                let _ = SessionStore::open(path).and_then(|db| db.expire_command_diagnostics());
+                            }
+                        }).await;
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                });
+            }
             if let Ok(cache) = app.path().app_cache_dir() {
                 tauri::async_runtime::spawn_blocking(move || isolated_test::recover(&cache));
             }
@@ -14545,7 +14838,11 @@ pub fn run() {
             glob_search,
             grep_search,
             web_search::web_search,
+            web_search::test_web_search,
             web_search::web_fetch,
+            web_search_config::get_web_search_service_config,
+            web_search_config::save_web_search_service_config,
+            web_search_config::clear_web_search_service_config,
             spawn_pty,
             close_pty,
             resize_pty,
@@ -14682,6 +14979,8 @@ pub fn run() {
             list_project_sessions,
             rebuild_project_sessions_index,
             save_project_session,
+            store_command_diagnostic,
+            read_command_diagnostic,
             load_project_session,
             load_project_session_meta,
             load_project_session_page,
@@ -14701,7 +15000,11 @@ pub fn run() {
             test_feishu_adapter_connection,
             apply_app_icon_variant,
             remote_control::remote_control_get_state,
+            remote_control::lan::remote_control_lan_addresses,
+            remote_control::lan::remote_control_lan_start,
+            remote_control::lan::remote_control_lan_stop,
             remote_control::remote_probe::remote_control_probe_relay,
+            remote_control::deploy::remote_control_deploy_relay,
             remote_control::remote_control_update_config,
             remote_control::remote_control_start_if_enabled,
             remote_control::remote_control_create_pairing,
@@ -15141,6 +15444,7 @@ mod tests {
             "api-key",
             "x-goog-api-key",
             "x-amz-security-token",
+            "x-subscription-token",
             "client-secret",
         ] {
             assert!(is_sensitive_cross_origin_header(header), "{header}");
@@ -15694,6 +15998,157 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
         root.canonicalize().unwrap()
     }
 
+    #[test]
+    fn full_access_file_tools_keep_external_paths_and_check_versions() {
+        use super::{
+            delete_path_within_workspace_if_current, file_tool_root, grep_search_with_access,
+            list_directory_entries, observe_file_versions, replace_workspace_file_if_current,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let cache = temp.path().join("Other App Caches");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir_all(cache.join("Library")).unwrap();
+        let target = cache.join("sample.cache");
+        let workspace = workspace.canonicalize().unwrap();
+        let path = target.to_str().unwrap();
+        let paths = [path.to_owned()];
+        fs::write(&target, "initial").unwrap();
+        for grant in [None, Some(false)] {
+            let root = file_tool_root(&workspace, path, grant);
+            assert!(read_file_in_workspace(path, root).is_err());
+            assert!(resolve_write_path(path, root).is_err());
+            assert!(grep_search_with_access(&workspace, "initial", path, grant).is_err());
+            assert!(observe_file_versions(&workspace, &paths, true, grant).is_empty());
+        }
+
+        let full = Some(true);
+        let root = file_tool_root(&workspace, path, full);
+        let listed = list_directory_entries(cache.to_str().unwrap(), root, true).unwrap();
+        assert!(listed.iter().any(|node| node.name == "Library" && node.is_dir));
+        assert!(listed.iter().any(|node| node.name == "sample.cache"));
+        assert_eq!(read_file_in_workspace(path, root).unwrap(), "initial");
+        let hits = grep_search_with_access(&workspace, "initial", path, full).unwrap();
+        assert!(hits.contains("sample.cache:1:initial"));
+        let versions = observe_file_versions(&workspace, &paths, true, full);
+        assert_eq!(versions[0].0, path);
+        let before = &versions[0].1;
+        let resolved = resolve_write_path(path, root).unwrap();
+        replace_workspace_file_if_current(resolved.clone(), "changed".into(), root, before).unwrap();
+        assert!(replace_workspace_file_if_current(resolved, "stale".into(), root, before).is_err());
+        assert!(delete_path_within_workspace_if_current(&target, root, Some(before)).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "changed");
+        let after = observe_file_versions(&workspace, &paths, true, full);
+        assert!(delete_path_within_workspace_if_current(&target, root, Some(&after[0].1)).unwrap().changed);
+        assert!(!target.exists());
+        assert_eq!(observe_file_versions(&workspace, &paths, false, full)[0].1, "deleted");
+
+        let relative = "../Other App Caches/sample.cache";
+        assert!(resolve_write_path(relative, file_tool_root(&workspace, relative, full)).is_err());
+        assert_eq!(file_tool_root(&workspace, "relative.txt", full), workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_full_access_uses_the_sessions_native_temp_root_as_default_cwd() {
+        use super::{get_chat_temp_root, resolve_run_command_directory, run_shell_command_with_access};
+        use super::trusted_execution::FileSystemAccess;
+        use std::path::PathBuf;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let nonce = fixture.path().file_name().unwrap().to_string_lossy();
+        let root_for = |id| PathBuf::from(
+            get_chat_temp_root(format!("__MAIN_GLOBAL_CHAT__:test-{nonce}-{id}")).unwrap()
+        );
+        let first = root_for(1);
+        let second = root_for(2);
+        assert_ne!(first, second);
+        let full = FileSystemAccess::Full;
+        let cwd = resolve_run_command_directory(&first, None, full).unwrap();
+        let output = run_shell_command_with_access(
+            &first, &cwd, "pwd".to_owned(), None, std::time::Instant::now() + Duration::from_secs(5), None, full, None,
+        ).unwrap();
+        assert!(output.success, "{}", output.stderr);
+        assert_eq!(PathBuf::from(output.stdout.trim()), first);
+        assert_eq!(resolve_run_command_directory(&second, Some("."), full).unwrap(), second);
+        let outside = fixture.path().to_str();
+        assert!(resolve_run_command_directory(&first, outside, FileSystemAccess::Workspace).is_err());
+        assert_eq!(resolve_run_command_directory(&first, outside, full).unwrap(), fixture.path().canonicalize().unwrap());
+        fs::remove_dir(first).unwrap();
+        fs::remove_dir(second).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_access_shell_uses_external_paths_only_for_the_requested_call() {
+        use super::harness::permissions::{PermissionDecisionKind, ShellPermissionApproval};
+        use super::trusted_execution::FileSystemAccess;
+        use super::{inspect_shell_permission_with_access, resolve_run_command_directory, run_shell_command_with_access};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let cache = temp.path().join("Other App Caches");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let target = cache.join("temporary.txt");
+        let command = format!("printf cache > '{}' && wc -c '{}'", target.display(), target.display());
+        let approve = |command: &str| ShellPermissionApproval {
+            command: command.to_owned(),
+            approved_at_ms: None,
+            scope: Some("once".to_owned()),
+            rules: Vec::new(),
+            risk_level: None,
+        };
+        let run = |access, cwd: &std::path::Path, command: &str, approval| {
+            run_shell_command_with_access(
+                &workspace, cwd, command.to_owned(), None, std::time::Instant::now() + Duration::from_secs(5), approval, access, None,
+            )
+        };
+        let full = FileSystemAccess::from_full_access(Some(true));
+        for flag in [None, Some(false)] {
+            let access = FileSystemAccess::from_full_access(flag);
+            assert!(resolve_run_command_directory(&workspace, cache.to_str(), access).is_err());
+            let decision = inspect_shell_permission_with_access(&workspace, &command, None, true, access).unwrap();
+            assert_eq!(decision.decision, PermissionDecisionKind::Deny);
+            assert!(run(access, &workspace, &command, Some(approve(&command))).is_err());
+            assert!(!target.exists());
+        }
+
+        let cwd = resolve_run_command_directory(&workspace, cache.to_str(), full).unwrap();
+        assert_eq!(cwd, cache.canonicalize().unwrap());
+        let decision = inspect_shell_permission_with_access(&workspace, &command, cache.to_str(), true, full).unwrap();
+        assert_eq!(decision.decision, PermissionDecisionKind::Ask);
+        assert!(run(full, &cwd, &command, None).is_err());
+        assert!(run(full, &cwd, &command, Some(approve("printf"))).is_err());
+        assert!(!target.exists());
+        let output = run(full, &cwd, &command, Some(approve(&command))).unwrap();
+        assert!(output.success, "{}", output.stderr);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "cache");
+        assert!(run(full, &cwd, "wc -c temporary.txt", None).unwrap().success);
+        assert!(run_workspace_shell_command(
+            &workspace, &cwd, "pwd".to_string(), None, Duration::from_secs(5), None,
+        ).is_err());
+
+        // Only this temporary fixture may be removed; review is bound to the
+        // concrete command, and a later workspace deny still wins.
+        let cleanup = format!("rm -rf '{}'", target.display());
+        let review = inspect_shell_permission_with_access(&workspace, &cleanup, None, true, full).unwrap();
+        assert_eq!(review.decision, PermissionDecisionKind::Ask);
+        assert!(run(full, &workspace, &cleanup, None).is_err());
+        let mut session = approve(&cleanup);
+        session.scope = Some("session".to_owned());
+        assert!(run(full, &workspace, &cleanup, Some(session)).is_err());
+        fs::create_dir(workspace.join(".MAIN")).unwrap();
+        let policy = workspace.join(".MAIN/permissions.yaml");
+        fs::write(&policy, "shell:\n  deny:\n    - rm\n").unwrap();
+        assert!(run(full, &cwd, &cleanup, Some(approve(&cleanup))).is_err());
+        assert!(target.exists());
+        fs::remove_file(policy).unwrap();
+        assert!(run(full, &workspace, &cleanup, Some(approve(&cleanup))).unwrap().success);
+        assert!(!target.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn production_shell_cwd_is_explicit_and_rejects_symlink_escape() {
@@ -16022,6 +16477,7 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
                     "class Example {}",
                 ),
                 ("skills-main/skills/alpha/resources/icon.svg", "<svg/>"),
+                ("skills-main/skills/alpha/文档/示例.md", "# 示例"),
                 (
                     "nested/vendor/owner/repository/skills/deep/SKILL.md",
                     "# Deep skill",
@@ -16051,6 +16507,7 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
                 "class Example {}",
             ),
             ("skills-main/skills/alpha/resources/icon.svg", "<svg/>"),
+            ("skills-main/skills/alpha/文档/示例.md", "# 示例"),
         ] {
             assert_eq!(
                 fs::read_to_string(installed.join(relative)).unwrap(),

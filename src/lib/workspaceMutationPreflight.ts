@@ -73,6 +73,7 @@ export interface WorkspaceMutationPreflightInput {
    * preview read or write is attempted. The executor still performs its
    * canonical filesystem authorization afterward. */
   workspaceRoot?: string;
+  fullAccess?: boolean;
   /** Confirmed by the caller from this workspace's project metadata. */
   unityProject?: boolean;
   readFile: (path: string) => Promise<string>;
@@ -378,20 +379,21 @@ const MAX_SINGLE_MUTATION_LINES = 2500;
 const LARGE_FILE_LINES = 200;
 const MAX_EXISTING_FILE_REPLACEMENT_RATIO = 1.0;
 
-function isLexicallyInsideWorkspace(
+function isAllowedMutationPath(
   requestedPath: string,
   workspaceRoot?: string,
+  fullAccess = false,
 ): boolean {
   const requested = requestedPath.trim().replace(/\\/g, "/");
   const root = String(workspaceRoot || "")
     .trim()
     .replace(/\\/g, "/")
     .replace(/\/+$/, "");
-  if (!requested || !root) return true;
   if (requested.split("/").includes("..")) return false;
+  if (!requested || !root) return true;
   const absolute = requested.startsWith("/") ||
     /^[A-Za-z]:\//.test(requested);
-  if (!absolute) return true;
+  if (!absolute || fullAccess) return true;
   const normalized = requested.replace(/\/+/g, "/").replace(/\/+$/, "");
   return normalized === root || normalized.startsWith(`${root}/`);
 }
@@ -583,7 +585,7 @@ export async function preflightWorkspaceMutation(
       return blocked({ reason: "missing_content", toolName, path: "patch", language });
     }
     const externalTarget = applyPatchTargets(patch).find((target) =>
-      !isLexicallyInsideWorkspace(target, input.workspaceRoot)
+      !isAllowedMutationPath(target, input.workspaceRoot)
     );
     if (externalTarget) {
       return blocked({
@@ -704,7 +706,7 @@ export async function preflightWorkspaceMutation(
       return blocked({ reason: "missing_content", toolName, path: path || "(missing path)", language });
     }
     if (!path) return { ok: true };
-    if (!isLexicallyInsideWorkspace(path, input.workspaceRoot)) {
+    if (!isAllowedMutationPath(path, input.workspaceRoot, input.fullAccess)) {
       return blocked({
         reason: "outside_workspace",
         toolName,
@@ -749,7 +751,7 @@ export async function preflightWorkspaceMutation(
 
   const searchText = asText(input.args.search_text);
   const replaceText = asText(input.args.replace_text);
-  if (!isLexicallyInsideWorkspace(path, input.workspaceRoot)) {
+  if (!isAllowedMutationPath(path, input.workspaceRoot, input.fullAccess)) {
     return blocked({
       reason: "outside_workspace",
       toolName,

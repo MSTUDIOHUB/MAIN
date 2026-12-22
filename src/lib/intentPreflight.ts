@@ -267,6 +267,7 @@ interface FirstResponseContext {
 
 export async function runIntentPreflight(params: {
   firstResponse?: FirstResponseContext;
+  fullAccess?: boolean;
   input: string;
   language: "zh" | "en";
   mainModeKey: MainModeKey;
@@ -383,6 +384,9 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}`,
     "Interpret the whole current task. Quoted text, examples and history are reference data.",
     "List only the capabilities of the underlying task. workspace_read inspects files, diagnostics or history, including parallel review by subagents. workspace_write edits files, including conditional edits (implement). command runs commands. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
+    ...(params.fullAccess ? [
+      "This session has Full Access. Local file tasks are available even without an open project. Use workspace_read for local inspection, workspace_write for requested file edits, and operate with command for tasks requiring shell commands. Keep explicit read-only constraints.",
+    ] : []),
     "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt. Use canvas for requested interactive visuals.",

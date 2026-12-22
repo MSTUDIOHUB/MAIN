@@ -344,7 +344,7 @@ export async function commitRuntimeV2StagedBatch(input: {
         } catch {
           return {
             committed: false,
-            message: `source disappeared before child join: ${target}`,
+            message: `source could not be read before child join: ${target}`,
             evidence: [],
           };
         }
@@ -391,6 +391,7 @@ export async function commitRuntimeV2StagedBatch(input: {
 
   const evidence: RuntimeV2EvidenceReference[] = [];
   for (const { staged, writeFileTarget } of prepared) {
+    input.signal?.throwIfAborted();
     await executeTool(
       staged.toolName,
       runtimeV2ContextBoundToolArguments(
@@ -407,12 +408,15 @@ export async function commitRuntimeV2StagedBatch(input: {
       },
     );
     for (const [index, target] of staged.targets.entries()) {
-      let version: string | null = null;
-      try {
-        version = sha256Hex(await readRawSubagentWorkspaceFile(input.ports, target));
-      } catch {
-        version = `deleted:${staged.baseVersions[target] || "unknown"}`;
+      // A readback error can follow a successful write. Let the parent keep
+      // the outcome unconfirmed instead of fabricating a deletion receipt.
+      const removal = input.job.implementationOperation === "delete";
+      if (removal && await probeSubagentDiskAvailability(input.ports, target) !== "absent") {
+        throw new Error("Child deletion could not be confirmed.");
       }
+      const version = removal
+        ? `deleted:${staged.baseVersions[target] || "unknown"}`
+        : sha256Hex(await readRawSubagentWorkspaceFile(input.ports, target));
       evidence.push({
         id: index === 0 ? staged.evidenceId : `${staged.evidenceId}:${index + 1}`,
         kind: "mutation",

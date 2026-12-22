@@ -607,7 +607,10 @@ function projectRuntimeV2Decision(
         "effect: none",
         "Keep this exact diagnostic active across recovery reads. Propose a focused mutation using the exact current source visible in this decision.",
         "If a later read_file result already supplies the relevant current window, use that result directly.",
-        diagnostic.slice(0, 6_000),
+        // The newest exchange is indivisible and protected by the context
+        // budget. Keep its exact result in the tool channel once. A later
+        // read can evict an older pair, which still needs a bounded fallback.
+        owner === frontier ? "" : diagnostic.slice(0, 6_000),
       ].filter(Boolean).join("\n"),
     };
   })();

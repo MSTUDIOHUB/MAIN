@@ -19,7 +19,7 @@ import { analyzeValidationCommand, checkedSourceFiles, unityValidationInvocation
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
 import { hasPendingRuntimeV2ImplementationTasks, latestTurnTaskReceipt, pendingTurnTaskTargets } from "./turnTaskReceipt";
-import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { sameRuntimeV2File } from "./fileIdentity";
 import { canonicalJson } from "../canonicalJson";
 import {
   deriveRuntimeV2ValidationBoundary,
@@ -234,7 +234,7 @@ function validationAuthorityWasAdmitted(
     admittedTargetPaths.length === authority.targetPaths.length &&
     authority.targetPaths.every((target) =>
       admittedTargetPaths.some((candidate) =>
-        workspacePathsReferToSameFile(String(candidate), target)
+        sameRuntimeV2File(String(candidate), target, state.turn.workspaceKey)
       )
     );
 }
@@ -272,7 +272,7 @@ function currentDirectExecuteValidationPasses(
       authority.targetPaths.length > 0 &&
       authority.targetPaths.every((target) =>
         mutationTargets.some((mutationTarget) =>
-          workspacePathsReferToSameFile(mutationTarget, target)
+          sameRuntimeV2File(mutationTarget, target, state.turn.workspaceKey)
         )
       ) &&
       validationAuthorityWasAdmitted(state, event) &&
@@ -344,10 +344,10 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
     const args = payload?.arguments as Record<string, unknown> | undefined;
     const files = !contract && payload?.toolName === "run_command" && typeof args?.command === "string"
       ? checkedSourceFiles(args.command, getShellToolCwd(args), state.turn.workspaceKey) : undefined;
-    return event.authority!.targetPaths.filter(path => !files || files.some(file => workspacePathsReferToSameFile(file, path)));
+    return event.authority!.targetPaths.filter(path => !files || files.some(file => sameRuntimeV2File(file, path, state.turn.workspaceKey)));
   });
   const allMutationTargetsCovered = mutationTargets.every(path =>
-    coveredTargets.some(target => workspacePathsReferToSameFile(path, target)));
+    coveredTargets.some(target => sameRuntimeV2File(path, target, state.turn.workspaceKey)));
   return allCriteriaCovered && allMutationTargetsCovered &&
     deriveRuntimeV2ExecutionContractCoverage(state, validPasses).complete;
 }

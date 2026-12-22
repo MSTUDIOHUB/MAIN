@@ -92,14 +92,13 @@ test("run_command rejects long-running dev servers and watchers", () => {
   assert.equal(looksLongRunningShellCommand("vite build"), false);
   assert.equal(looksLongRunningShellCommand("next build"), false);
   assert.equal(looksLongRunningShellCommand("storybook build"), false);
-  assert.match(
-    validateShellToolContract("run_command", {
-      command: "npm run tauri dev",
-      description: "Start the desktop dev server",
-      cwd: ".",
-    }),
-    /execute_command/,
-  );
+  const rejection = validateShellToolContract("run_command", {
+    command: "npm run tauri dev",
+    description: "Start the desktop dev server",
+    cwd: ".",
+  });
+  assert.match(rejection, /finite commands.*non-watch/);
+  assert.doesNotMatch(rejection, /execute_command|read_pty|get_pty/);
   assert.equal(
     validateShellToolContract("execute_command", {
       command: "npm run tauri dev",

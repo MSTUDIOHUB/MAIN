@@ -339,6 +339,18 @@ test("runtime engine selection keeps global Chat independent of webSearchEnabled
   );
 });
 
+test("Full Access gives global investigation a read-only source scope without upgrading conversation", () => {
+  const { resolveRuntimeV2VisibleRunnerKind } = loadTs(path.join(workspaceRoot, "src/lib/runtimeEngineSelection.ts"));
+  const select = (runtimeIntent, globalFileAccess, requiredCapabilities = []) =>
+    resolveRuntimeV2VisibleRunnerKind({ runtimeIntent, effectiveIntent: runtimeIntent, runWorkspace: "",
+      globalFileAccess, requiredCapabilities });
+  assert.equal(select("analyze", false), "chat");
+  assert.equal(select("respond", true), "chat");
+  assert.equal(select("analyze", true), "workspace_read");
+  assert.equal(select("respond", true, ["workspace_read"]), "workspace_read");
+  assert.equal(select("plan", true), "plan");
+});
+
 test("production global Chat uses shared tools with admission-time network permission", async () => {
   let revision = 0;
   let providerCalls = 0;

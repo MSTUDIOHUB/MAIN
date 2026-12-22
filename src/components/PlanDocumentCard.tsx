@@ -77,16 +77,25 @@ export default function PlanDocumentCard({ reference, draft, language, inline, o
         {!inline && (
           <button type="button" className={buttonClass} style={buttonStyle} onClick={() => void open()}>{zh ? "查看文档" : "View document"}</button>
         )}
-        {draft && onCompleteValidation && <button type="button" className={buttonClass} style={buttonStyle} disabled={completing || continuationDisabled}
-          aria-expanded={showSupplement} aria-controls={supplementId} onClick={() => setShowSupplement(!showSupplement)}>
-          {zh ? "补全验证" : "Complete validation"}
-        </button>}
         {reference.kind === "rules_draft" && onReviewRules && <button type="button" className={buttonClass} style={buttonStyle} onClick={onReviewRules}>{zh ? "审阅项目规则" : "Review project rules"}</button>}
       </div>
       {draft && <div data-testid="plan-draft-diagnostics" className="mt-2 border-t pt-2" style={{ borderColor: "var(--surface-border)" }}>
         <strong>{zh ? "草稿 · 待补全验证" : "Draft · validation needed"}</strong>
         <ul className="mt-1 list-disc space-y-1 pl-4">{formatPlanSubmissionDiagnostics(draft.diagnostics, language).map(copy => <li key={copy}>{copy}</li>)}</ul>
-        {onCompleteValidation && <p className="mt-2 opacity-80">{zh ? "点击「补全验证」说明怎样才算通过，或请 MAIN 继续核实。" : "Open Complete validation to describe what should pass or ask MAIN to investigate."}</p>}
+        {onCompleteValidation && <>
+          <p className="mt-2 opacity-80">{zh ? "MAIN 可根据原始要求和项目文件补全验证方式。你也可以补充验收要求，完善后再审阅计划。" : "MAIN can derive checks from your request and project files. You can also add criteria before reviewing the revised plan."}</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button type="button" className={`${buttonClass} theme-plan-primary`} style={buttonStyle}
+              disabled={completing || continuationDisabled || !!supplement.trim()} onClick={() => void completeValidation()}>
+              {zh ? "请 MAIN 继续核实" : "Ask MAIN to investigate"}
+            </button>
+            <button type="button" className={buttonClass} style={buttonStyle} disabled={completing || continuationDisabled}
+              aria-expanded={showSupplement} aria-controls={supplementId} onClick={() => setShowSupplement(!showSupplement)}>
+              {zh ? "补充验收要求" : "Add acceptance criteria"}
+              {!showSupplement && supplement.trim() && (zh ? "（未提交）" : " (unsent)")}
+            </button>
+          </div>
+        </>}
       </div>}
       {draft && showSupplement && <form id={supplementId} className="mt-3 space-y-2" onSubmit={event => {
         event.preventDefault();
@@ -102,9 +111,6 @@ export default function PlanDocumentCard({ reference, draft, language, inline, o
         <div className="flex flex-wrap gap-2">
           <button type="submit" className={`${buttonClass} theme-plan-primary`} style={buttonStyle} disabled={!supplement.trim() || completing || continuationDisabled}>
             {completing ? (zh ? "正在核对…" : "Checking…") : (zh ? "提交并继续" : "Submit & continue")}
-          </button>
-          <button type="button" className={buttonClass} style={buttonStyle} disabled={completing || continuationDisabled} onClick={() => void completeValidation()}>
-            {zh ? "请 MAIN 继续核实" : "Ask MAIN to investigate"}
           </button>
         </div>
       </form>}

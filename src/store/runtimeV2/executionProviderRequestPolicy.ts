@@ -3,6 +3,7 @@ import { isStreamOutputLimited, type OpenAiToolChoice, type StreamResult, type S
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
   deriveRuntimeV2PlanExecutionCoverage,
+  normalizeProviderResponseV1,
   RuntimeV2ProviderProtocolError,
   runtimeV2NaturalConclusionReady,
   type RuntimeV2Command,
@@ -329,4 +330,44 @@ export function canRuntimeV2RequestConcludeWithProse(input: {
     return runtimeV2NaturalConclusionReady(input.aggregate);
   }
   return true;
+}
+
+/** A truncated response is never an exact assistant replay for a later request. */
+export function normalizeRuntimeV2ExecutionResponse(
+  result: StreamResult, protocolContent: string, visibleText: string, availableToolCount: number,
+) {
+  const outputTruncated = runtimeV2ProviderOutputWasTruncated({
+    finishReason: result.finishReason,
+    clientStopReason: result.clientStopReason,
+    toolCallCount: result.toolCalls.length,
+    availableToolCount,
+  });
+  const normalized = normalizeProviderResponseV1({
+    visibleText,
+    content: protocolContent,
+    toolCalls: result.toolCalls,
+    usage: result.usage,
+    diagnostics: [
+      ...(result.protocolViolation
+        ? [{
+          code: result.protocolViolation,
+          message: "Provider tool protocol mismatch",
+          retryable: true,
+        }]
+        : []),
+      ...(outputTruncated
+        ? [{
+          code: "output_truncated",
+          message:
+            result.clientStopReason
+              ? `Client ${result.clientStopReason} guard ended output before a structured action or complete conclusion.`
+              : "Provider output reached its token limit before a structured action or complete conclusion.",
+          retryable: true,
+        }]
+        : []),
+    ],
+  });
+  return result.providerAssistantReplay && !outputTruncated
+    ? { ...normalized, providerAssistantReplay: result.providerAssistantReplay }
+    : normalized;
 }

@@ -132,6 +132,12 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin main -- eval
 - **前端交互**　Playwright 默认使用 `127.0.0.1:4173`。复用服务前确认它指向本次检出。代码替换了 IPC 的用例只能说明模拟路径通过。涉及安装包、真实模型或引擎的结论，另查对应环境下的实际结果。
 - **真实模型**　针对 oMLX 的 `npm run test:e2e:real-omlx-plan` 与 `npm run test:e2e:real-omlx-chat` 使用专用脚本核对已加载模型。先核对具体用例和其外部访问范围，涉及写入时使用隔离副本。指定 `REAL_OMLX_WORKSPACE` 时传入预先准备好的非空副本。记录实际模型、运行条件及是否核查了任务结果。结构测试通过本身不足以声称任务语义或性能达标。
 
+### 运行时改动的独立对照
+
+[本地对照夹具](../tests/fixtures/runtime-comparison/README.md)说明了如何在相同权限、模型、初始文件和时限下重建两组测试。只对测试树中的样本和会话计数。只读任务要核对答案与源文件，修改任务要独立检查交付物，Unity 要核对新生成的 Play Mode 报告。保留超时、用户等待和未通过的样本。模型自报成功、工具命令正常退出和编译通过都不能替代行为检查。
+
+[进程中断测试](../tests/node/runtime-v3-interruption.test.mjs)分别切在排程后、写入后和回执提交后。启用 `MAIN_NATIVE_TOOL_BRIDGE_TEST=1` 时，[失败日志用例](../tests/node/runtime-v3-command-diagnostics.test.mjs)还会跨进程检查采集、保存、权限和读取。[输入超限用例](../tests/node/runtime-v3-input-recovery.test.mjs)在本地模拟接入协议和拒绝响应，不消耗云端额度。
+
 ### 仅在对照模型或缓存行为时核对 oMLX 状态
 
 普通功能验证可复用已加载模型，无需卸载模型、清空日志或清理缓存。核对 `/v1/models/status` 中实际加载的模型及加载中状态，`/v1/models` 只提供可用列表。专用脚本依赖唯一已加载的目标模型。环境不符时记录未覆盖的真实模型路径，其他回归可以继续。

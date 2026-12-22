@@ -3,6 +3,7 @@ import { normalizeExternalSkillSelections } from "./externalSkillSelections";
 import { normalizeExternalSkillSources } from "./externalSkillSources";
 import { normalizeGithubSkillSource } from "./githubSkillSource";
 import { planSessionTerminalCredentialCleanup } from "./terminalCredentialHistory";
+import { normalizeWebSearchAppConfig } from "./networkRead";
 
 export const LOCAL_PERSIST_SCHEMA_VERSION = 3;
 
@@ -66,6 +67,9 @@ export function stripLegacyConfigFields(config: unknown): Record<string, unknown
   const nextConfig = { ...(config as Record<string, unknown>) };
   for (const key of LEGACY_CONFIG_PERSIST_KEYS) {
     delete nextConfig[key];
+  }
+  if (Object.prototype.hasOwnProperty.call(nextConfig, "webSearch") && nextConfig.webSearch !== undefined) {
+    nextConfig.webSearch = normalizeWebSearchAppConfig(nextConfig.webSearch);
   }
   return nextConfig;
 }

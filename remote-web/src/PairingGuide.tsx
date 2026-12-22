@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { IconCheck, IconCopy, IconPhone, IconRefresh } from "../../src/components/Icons";
 import { iconLabel } from "./iconLabel";
+import { isDirectLan } from "./transport";
 import { REMOTE_PROTOCOL_VERSION } from "./protocol";
 
 const help = {
@@ -30,6 +31,30 @@ async function checkRelay(signal: AbortSignal): Promise<RelayMode> {
 }
 
 export function PairingGuide() {
+  if (!isDirectLan) return <RelayPairingGuide />;
+  return <main className="pair-guide">
+    <div className="pair-content">
+      <h1><IconPhone className="icon" />局域网直连</h1>
+      <ol>
+        <li>
+          <h2>连接同一个可信局域网</h2>
+          <p>在电脑端 MAIN 打开「系统设置 → 手机远程控制 → 局域网直连」，确认直连已开启。</p>
+          <div className="pair-address"><code>{location.origin}</code></div>
+        </li>
+        <li>
+          <h2>核对地址和证书</h2>
+          <p>如果浏览器提示证书不受信任，请对照电脑显示的地址和 SHA-256 指纹。无法核对或指纹不符时，请停止连接。</p>
+        </li>
+        <li>
+          <h2>扫描电脑上的配对二维码</h2>
+          <p>请在五分钟内用系统相机扫码。配对链接仅供本人使用，电脑地址变化后需要重新配对。</p>
+        </li>
+      </ol>
+    </div>
+  </main>;
+}
+
+function RelayPairingGuide() {
   const [mode, setMode] = useState<RelayMode>("checking");
   const [attempt, setAttempt] = useState(0);
   const [copy, setCopy] = useState<"idle" | "done" | "manual">("idle");

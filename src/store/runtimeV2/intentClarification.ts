@@ -44,8 +44,9 @@ export async function handleRuntimeV2IntentClarification(input: RuntimeV2Execute
     const strategy = kind === "workspace_read" ? "analyze" : kind === "chat" ? "chat" : kind === "plan" ? "plan" : "execute";
     const readOnly = strategy === "analyze" || strategy === "chat";
     await ledger.append({ type: "turn.admitted", turn: identity.turn, strategy, objective: admission.objective,
-      ...(strategy === "plan" && context.planPurpose ? { planPurpose: context.planPurpose } : {}),
-      ...(strategy === "plan" && context.planInterviewMode ? { planInterviewMode: context.planInterviewMode } : {}),
+      ...(strategy === "plan" && context.planPurpose === "rules" ? { planPurpose: context.planPurpose } : {}),
+      ...(strategy === "plan" && (context.planInterviewMode || context.planPurpose === "plan")
+        ? { planInterviewMode: context.planInterviewMode ?? "grill_then_plan" as const } : {}),
       ...(strategy === "execute" && admission.completionRequirement ? { completionRequirement: admission.completionRequirement } : {}),
       capabilityRestrictions: admission.capabilityRestrictions, approvalRequiredCapabilities: admission.approvalRequiredCapabilities,
       networkRead: context.networkRead,
@@ -54,7 +55,7 @@ export async function handleRuntimeV2IntentClarification(input: RuntimeV2Execute
       constraints: readOnly ? ["read_only", "no_external_side_effects", ...admission.constraints] : admission.constraints,
       acceptanceCriteria: readOnly ? ["current_complete_answer_without_unexecuted_actions"] : admission.acceptanceCriteria.map(item => item.text),
       acceptanceCriterionIds: readOnly ? undefined : admission.acceptanceCriteria.map(item => item.id),
-      acceptanceEvidenceRequirements: readOnly ? undefined : admission.acceptanceCriteria.map(item => item.evidenceRequirement || (strategy === "plan" ? "behavioral" : null)) });
+      acceptanceEvidenceRequirements: readOnly ? undefined : admission.acceptanceCriteria.map(item => item.evidenceRequirement ?? null) });
     await ledger.append({ type: "run.started", run: identity.run,
       phase: strategy === "plan" ? "planning" : strategy === "execute" && context.runWorkspace &&
         !isProjectBaselineForWorkspace(context.projectBaselineContext, context.runWorkspace) ? "preparing" : "observing" });

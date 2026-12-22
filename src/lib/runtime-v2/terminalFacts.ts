@@ -204,6 +204,11 @@ export function renderRuntimeV2AcceptanceSection(
   }
 
   lines.push(...isolatedTestLines(facts.isolatedTests || [], language));
+  if (facts.deniedIsolatedProbes) {
+    lines.push(zh
+      ? `- 本轮有 ${facts.deniedIsolatedProbes} 次临时检查因权限预检受阻，未执行，未计入项目验证。`
+      : `- Permission checks blocked ${facts.deniedIsolatedProbes} isolated check request(s). They were not run or counted as project verification.`);
+  }
   const auto = facts.automatedValidations;
   const formatUnexecutedReason = (code: string) => {
     if (code === "pending_contract_targets") {
@@ -221,10 +226,14 @@ export function renderRuntimeV2AcceptanceSection(
       : "- Document verification: Complete readbacks matched the latest written versions of all delivered documents.");
   }
   if (auto.totalCount > 0) {
-    if (auto.requiredCount > 0) {
+    if (auto.standaloneNonzeroExitCount && auto.requiredCount === 0) {
+      lines.push(zh
+        ? `- 本轮共执行 ${auto.totalCount} 次自动检查，其中 ${auto.standaloneNonzeroExitCount} 次返回非零退出码。`
+        : `- ${auto.standaloneNonzeroExitCount} of ${auto.totalCount} automated checks returned a non-zero exit code.`);
+    } else if (auto.requiredCount > 0) {
       lines.push(
         zh
-          ? `- 最新修改后的自动验证：必选检查 ${auto.passedRequiredCount}/${auto.requiredCount} 通过（当前边界通过 ${auto.currentPassedCount} 次，未通过 ${auto.currentFailedCount} 次，累计执行 ${auto.totalCount} 次）。`
+          ? `- 最新修改后的自动验证：必选检查 ${auto.passedRequiredCount}/${auto.requiredCount} 通过（当前版本通过 ${auto.currentPassedCount} 次，未通过 ${auto.currentFailedCount} 次，各项检查累计执行 ${auto.totalCount} 次）。`
           : `- Automated checks after latest change: ${auto.passedRequiredCount}/${auto.requiredCount} required passed (${auto.currentPassedCount} passed, ${auto.currentFailedCount} failed at current boundary; ${auto.totalCount} total runs).`,
       );
     } else {
@@ -233,6 +242,15 @@ export function renderRuntimeV2AcceptanceSection(
           ? `- 最新修改后的自动验证：当前边界通过 ${auto.currentPassedCount} 次，未通过 ${auto.currentFailedCount} 次（累计执行 ${auto.totalCount} 次）。`
           : `- Automated checks after latest change: ${auto.currentPassedCount} passed, ${auto.currentFailedCount} failed at current boundary (${auto.totalCount} total runs).`,
       );
+    }
+    if (auto.staticChecksOnly?.length) {
+      const labels = zh
+        ? { build: "构建", typecheck: "类型检查", lint: "代码规范检查" }
+        : { build: "build", typecheck: "type checking", lint: "lint" };
+      const checks = auto.staticChecksOnly.map(kind => labels[kind]).join(zh ? "、" : ", ");
+      lines.push(zh
+        ? `- 最新修改后通过的自动检查只涉及${checks}。仅凭这些检查无法确认运行时表现。`
+        : `- The passing checks cover ${checks}. These results alone cannot verify runtime behavior.`);
     }
   } else if (facts.isManualVerification) {
     lines.push(
@@ -273,7 +291,15 @@ export function renderRuntimeV2AcceptanceSection(
         ? (zh ? "本轮未要求真实桌面验证" : "Real desktop validation was not requested")
         : playModeIssueDescription(check.reasonCode, zh) || describeWorkspaceToolFailure(check.reasonCode, language)?.cardMessage || check.detail;
       const detail = reason?.trim().replace(/\s+/g, " ").slice(0, 400);
-      return `  - ${decodeSkillDraft(check.expectedOutcome).text.replace(/\s+/g, " ")} · ${statuses[check.status]}${detail ? ` · ${detail}` : ""}`;
+      const expected = decodeSkillDraft(check.expectedOutcome).text.replace(/\s+/g, " ");
+      const actual = check.executed;
+      if (actual) {
+        const name = actual.kind === "files" ? (zh ? "文件内容检查" : "File assertions")
+          : actual.name ? markdownCode(actual.name) : (zh ? "命令检查" : "Command check");
+        const exit = actual.kind === "command" && actual.exitedZero ? (zh ? " 退出码 0" : " exit code 0") : "";
+        return `  - ${name}${exit} · ${statuses[check.status]} · ${zh ? "预期" : "Expected"} ${expected}`;
+      }
+      return `  - ${expected} · ${statuses[check.status]}${detail ? ` · ${detail}` : ""}`;
     });
     lines.push(`${zh ? "- 当前契约验收清单" : "- Current contract checks"}\n${checks.join("\n")}`);
   }

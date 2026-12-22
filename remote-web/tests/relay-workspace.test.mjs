@@ -1,8 +1,9 @@
 // Local integration. Uses real encrypted browser frames and the SQLite room.
-// Only the native process, file data, and Git operations are fixtures.
+// Native operations and the model are local fixtures.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { chromium, expect, webkit } from "@playwright/test";
@@ -16,28 +17,44 @@ const { build } = relay("esbuild");
 const hash = input => createHash("sha256").update(input).digest("hex");
 
 test("local relay + actual desktop Store: unfolding, project tools, independent sessions and final delivery", { timeout: 75_000 }, async t => {
-  const code = await build({
+  // A release check can run this same encrypted workflow with exactly the
+  // Worker and PWA shipped in the desktop, without contacting Cloudflare.
+  const bundle = process.env.MAIN_REMOTE_EMBEDDED === "1"
+    ? JSON.parse(await readFile(path("cloud-gateway/remote-relay/dist/embedded.json"), "utf8")) : null;
+  const code = bundle ? null : await build({
     entryPoints: [path("cloud-gateway/remote-relay/src/index.ts")], write: false,
     bundle: true, format: "esm", external: ["cloudflare:workers"],
   });
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{
-    name: "main-web-integration", script: code.outputFiles[0].text, modules: true,
-    compatibilityDate: "2026-01-01", bindings: { ALLOW_OPEN_REGISTRATION: "true" },
+    name: "main-web-integration", script: bundle?.worker ?? code.outputFiles[0].text, modules: true,
+    compatibilityDate: "2026-01-01",
+    bindings: { ALLOW_OPEN_REGISTRATION: "false", RELAY_INVITE_CODES: "fixture-invite" },
+    serviceBindings: bundle ? {
+      ASSETS: request => {
+        const name = new URL(request.url).pathname;
+        const asset = bundle.assets[name === "/" ? "/index.html" : name];
+        return asset ? new Response(Buffer.from(asset.content, "base64"), { headers: { "Content-Type": asset.mime } })
+          : new Response(null, { status: 404 });
+      },
+    } : {},
     durableObjects: { REMOTE_ROOM: { className: "RemoteRoom", useSQLite: true } },
     outboundService: () => { throw new Error("Only local test services may be used"); },
   }] }));
   const ready = await mf.ready;
-  const server = await createServer({
+  const health = await (await mf.dispatchFetch(ready.origin + "/health")).json();
+  assert.equal(health.registrationMode, "invite");
+  const server = bundle ? null : await createServer({
     root: path("remote-web/"), mode: "test", logLevel: "error",
     server: { host: "127.0.0.1", port: 0, hmr: false, proxy: { "/ws": { target: ready.origin, ws: true } } },
   });
-  await server.listen();
+  await server?.listen();
+  const webUrl = server?.resolvedUrls.local[0] ?? ready.origin + "/";
   const browser = await (process.env.MAIN_REMOTE_TEST_WEBKIT === "1" ? webkit : chromium).launch();
   let dispose;
   t.after(async () => {
     dispose?.();
     await browser.close();
-    await server.close();
+    await server?.close();
     await mf.dispose();
   });
 
@@ -51,6 +68,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   const crypto = createTsModuleLoader()(path("remote-web/src/crypto.ts"));
   const listeners = new Map();
   const devices = new Map();
+  const pushes = [];
   let board;
   let commits = 0;
   let seenFiles = 0;
@@ -63,6 +81,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     },
     async invoke(name, args) {
       switch (name) {
+        case "remote_control_trigger_push": pushes.push(args); return;
         case "remote_control_send_payload": {
           const device = devices.get(args.targetPhoneId);
           if (!device) return 0;
@@ -107,7 +126,19 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     setItem: (key, value) => storage.set(key, value),
     removeItem: key => storage.delete(key),
   } });
-  const load = createTsModuleLoader({ "@tauri-apps/api/core": native, "@tauri-apps/api/event": native });
+  const starts = [];
+  const load = createTsModuleLoader({
+    "@tauri-apps/api/core": native, "@tauri-apps/api/event": native,
+    "../lib/intentPreflight": { runIntentPreflight: async req => ({
+      intent: "plan", confidence: 1, needsUserChoice: false,
+      semantic: { objective: req.input, workType: "plan", answerFormat: "plan",
+        requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+    }) },
+    "./submitAsyncWorkflowRun": { startSubmitAsyncWorkflowRun: input => {
+      input.elapsedTimer.dispose();
+      starts.push(input);
+    } },
+  });
   const { useAppStore, buildEmptySessionRuntimeSnapshot } = load(path("src/store/useAppStore.ts"));
   const { mountRemoteControlController } = load(path("src/store/remoteControlController.ts"));
   const initial = useAppStore.getState();
@@ -157,7 +188,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     }).catch(e => errors.push(String(e)));
   });
   const sync = frame => new Promise(resolve => { barrier = resolve; emit(frame); });
-  await sync({ type: "desktop_hello", desktopToken: "local-integration-token", protocolVersion: 1, roomId });
+  await sync({ type: "desktop_hello", desktopToken: "local-integration-token", inviteCode: "fixture-invite", protocolVersion: 1, roomId });
   async function pair(id) {
     pendingDevice = { id, secret: randomBytes(32), token: randomBytes(24).toString("hex"),
       pairKey: randomBytes(32), prefix: crypto.randomPrefix4(), seq: 0 };
@@ -168,7 +199,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     const page = await browser.newPage({ viewport: { width: 768, height: 880 }, hasTouch: true, serviceWorkers: "block" });
     page.setDefaultTimeout(5500);
     page.on("pageerror", err => errors.push(String(err)));
-    await page.goto(server.resolvedUrls.local[0] + "#r=" + roomId + "&t=" + pairingToken + "&pk=" + crypto.bytesToBase64Url(pendingDevice.pairKey));
+    await page.goto(webUrl + "#r=" + roomId + "&t=" + pairingToken + "&pk=" + crypto.bytesToBase64Url(pendingDevice.pairKey));
     await expect(page.getByText("Browser fixture", { exact: true }).first()).toBeVisible();
     await expect(page.locator(".chat")).toContainText("丙".repeat(50));
     return page;
@@ -176,13 +207,33 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   const a = await pair("ph_local_client_001");
   const b = await pair("ph_local_client_002");
   const click = name => a.getByRole("button", { name, exact: true }).first().click();
+  const search = p => p.getByTestId("composer-web-search-toggle");
+  const delegate = p => p.getByTestId("composer-subagent-preference-toggle");
+  useAppStore.getState().setPreferSubagents(true);
+  await expect(delegate(a)).toHaveAttribute("aria-pressed", "true");
+  await search(a).tap();
+  await expect(search(b)).toHaveAttribute("aria-pressed", "true");
+  assert.equal(useAppStore.getState().webSearchEnabled, true);
+  assert.equal(useAppStore.getState().input, "desktop draft");
+  await a.reload();
+  await expect(search(a)).toHaveAttribute("aria-pressed", "true");
+  await expect(delegate(a)).toHaveAttribute("aria-pressed", "true");
+  await delegate(b).tap();
+  await expect(delegate(a)).toHaveAttribute("aria-pressed", "false");
+  assert.equal(useAppStore.getState().preferSubagents, false);
+  useAppStore.getState().setWebSearchEnabled(false);
+  await expect(search(a)).toHaveAttribute("aria-pressed", "false");
   const shield = p => p.getByTestId("composer-auto-review-toggle");
   await expect(shield(a)).toHaveAttribute("aria-pressed", "false");
   a.once("dialog", dialog => dialog.accept());
   await shield(a).click();
+  await expect(a.getByTestId("composer-permissions-full")).toBeDisabled();
+  assert.equal(useAppStore.getState().autoApproveTools, false);
+  await a.getByTestId("composer-permissions-auto").click();
   await expect(shield(b)).toHaveAttribute("aria-pressed", "true");
   assert.equal(useAppStore.getState().autoApproveTools, true);
   await shield(b).click();
+  await b.getByTestId("composer-permissions-default").click();
   await expect(shield(a)).toHaveAttribute("aria-pressed", "false");
   assert.equal(useAppStore.getState().autoApproveTools, false);
   useAppStore.setState(s => ({ config: { ...s.config, themeMode: "black" } }));
@@ -299,6 +350,24 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     await expect(a.getByTestId("agent-explanation-capsule")).toHaveCount(0);
     finished();
     await expect(capsule).not.toContainText("Intro.unity");
+    const shell = beginCapsuleToolActivity({ run, commandKey: "private-key", signal: controller.signal,
+      toolName: "run_command", target: "private-command" });
+    await b.getByTestId("capsule-collapse").click();
+    shell.systemPermission("documents");
+    const prompt = b.getByTestId("system-permission-notice");
+    await expect(prompt).toContainText("文稿");
+    await expect(prompt).toContainText("允许后自动继续");
+    await expect(capsule).not.toContainText("private-command");
+    await expect(a.getByTestId("system-permission-notice")).toHaveCount(0);
+    await expect.poll(() => pushes.filter(p => p.event === "system_permission").length).toBe(1);
+    await b.reload();
+    await expect(prompt).toBeVisible();
+    await expect(b.getByTestId("execution-capsule-tool-approve-once")).toHaveCount(0);
+    shell.systemPermission(null);
+    await expect(prompt).toHaveCount(0);
+    shell();
+    const seen = pushes.filter(p => p.event === "system_permission");
+    assert.deepEqual(seen, [{ event: "system_permission", seq: seen[0].seq, toolName: null }]);
   } finally {
     controller.abort();
   }
@@ -306,6 +375,35 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     conversationTurns: s.conversationTurns.map(item => ({ ...item, status: "done" })) }));
   await expect(capsule).toHaveCount(0);
   await expect(card).toContainText("2/2");
+
+  // The phone is editing a background session. Exercise the real admission,
+  // store and encrypted snapshots on both sides of the send acknowledgement.
+  await a.setViewportSize({ width: 390, height: 844 });
+  await search(a).tap();
+  await delegate(a).tap();
+  a.once("dialog", dialog => dialog.accept());
+  await shield(a).tap();
+  await a.getByTestId("composer-permissions-auto").tap();
+  await expect(shield(a)).toHaveAttribute("aria-pressed", "true");
+  const field = a.getByTestId("composer-textarea");
+  await field.fill("第一条指令");
+  await a.getByTestId("composer-send-button").tap();
+  await expect(field).toHaveValue("");
+  await expect.poll(() => starts.length).toBe(1);
+  assert.equal(starts[0].turnInputContextSignals.subagentPreference, "preferred");
+  assert.equal(starts[0].sessionGet().conversationTurns.at(-1).networkRead.enabled, true);
+  starts[0].sessionSet({ isGenerating: true, agentStatus: "running" });
+  await expect(delegate(a)).toBeDisabled();
+  for (const control of [search, delegate, shield]) {
+    await expect(control(a)).toHaveAttribute("aria-pressed", "true");
+    await expect(control(b)).toHaveAttribute("aria-pressed", "false");
+  }
+  await field.fill("下一条指令");
+  await a.getByTestId("composer-queue-button").tap();
+  await expect(field).toHaveValue("");
+  for (const control of [search, delegate, shield]) await expect(control(a)).toHaveAttribute("aria-pressed", "true");
+  assert.equal(useAppStore.getState().input, "desktop draft");
+  assert.equal(starts.length, 1);
   assert.deepEqual(errors, []);
   socket.close(1000, "done");
 });

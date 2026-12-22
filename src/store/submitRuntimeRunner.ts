@@ -54,6 +54,7 @@ export async function runSubmitRuntime(
     effectiveIntent: input.context.effectiveRunIntent,
     runtimeIntent: input.context.runtimeRunIntent,
     runWorkspace: input.context.runWorkspace,
+    globalFileAccess: !!input.context.globalChatRoot && input.context.fullAccess,
     hasAttachedFiles:
       input.context.turnInputContextSignals.attachedFilePaths.length > 0 ||
       !!input.context.turnInputContextSignals.mentionedFilePaths?.length,

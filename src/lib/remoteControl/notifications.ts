@@ -1,4 +1,5 @@
 import type { ActionRequest } from "../actionRequest";
+import type { CapsuleLiveActivity } from "../capsuleLiveActivity";
 import type { HarnessRunMarker } from "../harnessCrashTelemetry";
 import type { ConversationTurn } from "../workflowModels";
 import type { RemotePushEventKind } from "./protocol";
@@ -29,6 +30,14 @@ export class RemoteNotifications {
     this.seen.add(id);
     if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value!);
     this.push(kind, sessionKey, toolName);
+  }
+
+  observeSystemPermission(activity: CapsuleLiveActivity, isCurrent: () => boolean) {
+    if (activity.kind !== "tool" || activity.toolName !== "run_command" || !activity.systemPermission) return;
+    const { sessionKey, sessionEpoch, runId, attemptId } = activity.run;
+    const id = JSON.stringify(["system_permission", sessionKey, sessionEpoch, runId, attemptId,
+      activity.key, activity.systemPermission]);
+    if (!this.seen.has(id) && isCurrent()) this.once(id, "system_permission", sessionKey);
   }
 
   observe(sessionKey: string, runtime: ObservableRun) {

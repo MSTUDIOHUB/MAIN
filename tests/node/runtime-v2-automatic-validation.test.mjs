@@ -58,6 +58,7 @@ function fixture(admission = {}) {
 const { canRuntimeV2RequestConcludeWithProse } = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
 const { deriveRuntimeV2ValidationCorrectionWindow } = load("src/store/runtimeV2/executionValidationCorrection.ts");
 const { buildRuntimeV2DecisionInstruction } = load("src/store/runtimeV2/executionNextRequestBudget.ts");
+const { projectValidationRecoveryReceipt } = load("src/store/runtimeV2/executionProviderContext.ts");
 
 function checkCompletionWindow(aggregate, ready) {
   assert.equal(runtime.runtimeV2NaturalConclusionReady(aggregate), ready);
@@ -66,6 +67,39 @@ function checkCompletionWindow(aggregate, ready) {
     assert.equal(canRuntimeV2RequestConcludeWithProse({ aggregate, requestMode }), ready);
   }
 }
+
+test("current automatic checks report their actual scope without turning a build into behavioral verification", () => {
+  const f = fixture();
+  const pass = command => {
+    f.request("run_command", { command, cwd: "." });
+    f.validate(f.next(), true, "exitCode: 0");
+    f.replay();
+  };
+  const report = language => runtime.renderRuntimeV2AcceptanceSection(
+    runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state), language);
+  f.edit("widget.ts", hash("a"));
+  pass("npm test");
+  assert.doesNotMatch(report("en"), /alone cannot verify/);
+  f.edit("widget.ts", hash("b"), hash("a"));
+  pass("pnpm run build");
+  pass("pnpm typecheck && pnpm build");
+  const before = runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state);
+  assert.equal(before.automatedValidations.currentPassedCount, 2);
+  assert.deepEqual(before.automatedValidations.staticChecksOnly, ["build", "typecheck"]);
+  assert.match(report("zh"), /构建、类型检查.*无法确认运行时表现/);
+  assert.match(report("en"), /build, type checking.*alone cannot verify/);
+  const outcome = runtime.decideRuntimeV2TerminalOutcome(f.state, {
+    canceled: false, mutationCount: 2, passedValidationCount: 2, hasAcceptanceValidation: true,
+    failedValidationCount: 0, stalledValidationCount: 0, hasProviderConclusion: true,
+  });
+  assert.equal(outcome.resultKind, "success");
+  const visible = runtime.buildRuntimeV2FinalProjection(f.state, "done", "success", outcome.resultReason, "检查结束", "zh");
+  assert.match(visible.markdown, /构建、类型检查/);
+  assert.doesNotMatch(visible.markdown, /最新工作区效果已由|workspace_static_checks_passed/);
+  pass("npm test");
+  assert.equal(runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state).automatedValidations.staticChecksOnly, undefined);
+  assert.doesNotMatch(report("zh"), /无法确认运行时表现/);
+});
 
 test("correcting an ad hoc assertion permits a natural answer without closing the action surface", () => {
   const f = fixture();
@@ -245,6 +279,54 @@ test("a moved path can return to the exact written version without crediting unk
     observe(hash("c"), "unknown", hash("c"), "unverified");
     observe(hash("c"), hash("b"), hash("b"), before === "deleted" ? "created" : "modified");
   }
+});
+
+test("full access preserves external versions and keeps a same-suffix workspace file out of its validation", () => {
+  const net = load("src/lib/runtime-v2/validationReceipt.ts");
+  const { normalizeRuntimeV2FileIdentity } = load("src/lib/runtime-v2/fileIdentity.ts");
+  const inside = "tools/check.js";
+  const outside = "/other/tools/check.js";
+  assert.equal(normalizeRuntimeV2FileIdentity("/sandbox/" + inside, turn.workspaceKey), inside);
+  assert.equal(normalizeRuntimeV2FileIdentity("D:\\other\\tools\\check.js", "C:/sandbox"), "D:/other/tools/check.js");
+  for (const bad of ["/other/../file", "../file", "/other/\0file", "/"]) {
+    assert.equal(normalizeRuntimeV2FileIdentity(bad, turn.workspaceKey), null);
+  }
+  const f = fixture();
+  f.edit(inside, hash("a"));
+  f.edit(outside, hash("b"), hash("c"));
+  f.replay();
+  assert.deepEqual(net.runtimeV2DeliveredWorkspacePaths(f.state), [inside, outside]);
+  assert.deepEqual(runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state).deliveredFiles, [inside, outside]);
+  const boundary = net.deriveRuntimeV2ValidationBoundary(f.state, [inside, outside]);
+  assert.deepEqual(boundary.validatedMutationVersions.map(({ target, version }) => [target, version]),
+    [[inside, hash("a")], [outside, hash("b")]]);
+  f.request("run_command", { command: "node --check tools/check.js", cwd: "/other" });
+  f.validate(f.next(), true);
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  f.request("run_command", { command: "node --check tools/check.js", cwd: "." });
+  f.validate(f.next(), true);
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+  const drift = target => net.runtimeV2ValidationHasObservedDrift({
+    ...f.state, events: [...f.state.events, { type: "observation.recorded", sequence: f.state.nextSequence,
+      evidence: { kind: "source", target, version: hash("c") } }],
+  }, [boundary.validatedMutationVersions[1]]);
+  assert.equal(drift(inside), false);
+  assert.equal(drift("/different/tools/check.js"), false);
+  assert.equal(drift(outside), true);
+});
+
+test("a successful validation in another external directory cannot erase a failed check", () => {
+  const f = fixture();
+  f.edit("/other/main.js", hash("a"));
+  for (const [cwd, passed] of [["/other", false], ["/different", true]]) {
+    f.request("run_command", { command: "node --test", cwd });
+    f.validate(f.next(), passed);
+  }
+  f.replay();
+  assert.deepEqual(retry.unresolvedDirectChecks(f.state).map(check => check.cwd), ["/other"]);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
 });
 
 test("post-command version probes cover every written version in bounded batches under existing read permission", async () => {
@@ -437,6 +519,38 @@ test("a failed check survives a different pass and cold replay, reruns in its or
   f.replay();
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
   assert.equal(f.next().kind, "request_model");
+});
+
+test("an automatic recheck without a project manifest reports the actual command and cwd only while current", () => {
+  const f = fixture();
+  f.edit("services/search.ts", hash("a"));
+  f.request("run_command", { command: "npm test", cwd: "services" });
+  f.validate(f.next(), false);
+  f.edit("services/search.ts", hash("b"), hash("a"));
+  const check = f.next();
+  assert.equal(check.payload.toolCallId, undefined);
+  assert.equal(check.payload.projectValidationManifestVersion, undefined);
+  f.validate(check, true, "exitCode: 0\nUntrusted checked output should not become an instruction");
+  f.replay();
+  const receipt = projectValidationRecoveryReceipt(f.state);
+  assert.match(receipt, /npm test/);
+  assert.match(receipt, /services/);
+  assert.match(receipt, /passed/);
+  assert.doesNotMatch(receipt, /Untrusted/);
+  const stale = f.state.events.map(e => e.type === "validation.completed" && e.passed
+    ? { ...e, validatedMutationVersions: [] } : e);
+  assert.equal(projectValidationRecoveryReceipt({ ...f.state, events: stale }), "");
+  const drift = [...f.state.events, { type: "observation.recorded", sequence: f.state.nextSequence, run,
+    evidence: { id: "later", kind: "source", target: "services/search.ts", version: hash("f") } }];
+  assert.equal(projectValidationRecoveryReceipt({ ...f.state, events: drift }), "");
+  f.request("run_command", { command: "npm test", cwd: "services" });
+  f.validate(f.next(), false);
+  assert.doesNotMatch(projectValidationRecoveryReceipt(f.state), /passed/);
+  f.edit("services/search.ts", hash("c"), hash("b"));
+  f.validate(f.next(), true);
+  assert.match(projectValidationRecoveryReceipt(f.state), /passed/);
+  f.edit("services/search.ts", hash("d"), hash("c"));
+  assert.equal(projectValidationRecoveryReceipt(f.state), "");
 });
 
 test("a newer mutation invalidates all previous repairs and an unavailable launcher permits a replacement", () => {

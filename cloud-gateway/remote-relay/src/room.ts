@@ -784,6 +784,7 @@ export class RemoteRoom extends DurableObject<Env> {
       const event = String(frame.event || "") as PushEventKind;
       const allowedEvents = new Set<PushEventKind>([
         "approval_needed",
+        "system_permission",
         "plan_review",
         "user_choice",
         "task_done",

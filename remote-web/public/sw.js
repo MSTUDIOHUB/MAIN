@@ -56,6 +56,12 @@ self.addEventListener("fetch", (event) => {
 
 function formatPushCopy(data) {
   const event = data?.event || "";
+  if (event === "system_permission") {
+    return {
+      title: "MAIN 正在等待 Mac 授权",
+      body: "请在 Mac 上查看系统弹窗，允许后任务会自动继续。",
+    };
+  }
   if (event === "approval_needed") {
     const suffix = data?.toolName ? `：${data.toolName}` : "";
     return {

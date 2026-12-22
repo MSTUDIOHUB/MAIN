@@ -10,6 +10,7 @@ import { iconLabel } from "./iconLabel";
 import { ApprovalDock } from "./ApprovalDock";
 import { ExecutionCapsule } from "./ExecutionCapsule";
 import { PairingGuide } from "./PairingGuide";
+import { isDirectLan } from "./transport";
 import { Composer, useDrafts } from "./Composer";
 import { Timeline, DiffPanel, PlanPanel, useThreadHistory } from "./Timeline";
 import { clearWorkbenchViews, WorkbenchTools, type WorkbenchTab } from "./WorkbenchTools";
@@ -95,11 +96,15 @@ function ConnectionDialog({ remote, panels, preference, close }: { preference: T
       <button className="btn" onClick={() => { remote.reconnect(); close(); }}>
         {remote.state === "replaced" ? (zh ? "接管连接" : "Take over") : (zh ? "立即重新连接" : "Reconnect")}
       </button>
-      <button className="btn" disabled={pending || !creds} onClick={() => void enablePush()}>
-        {zh ? "开启锁屏通知（Web Push）" : "Enable Web Push"}
-      </button>
-      {isIosSafariWithoutStandalone() && <div className="muted">iOS Safari 请通过「分享 → 添加到主屏幕」打开后开启锁屏通知。</div>}
-      {pushMessage && <div role="status">{pushMessage}</div>}
+      {isDirectLan ? <div className="muted">{zh
+        ? "当前通过局域网直连电脑，请保持在同一网络。直连不支持 Web Push。"
+        : "Direct LAN connection. Stay on the same network. Web Push is unavailable."}</div> : <>
+        <button className="btn" disabled={pending || !creds} onClick={() => void enablePush()}>
+          {zh ? "开启锁屏通知（Web Push）" : "Enable Web Push"}
+        </button>
+        {isIosSafariWithoutStandalone() && <div className="muted">iOS Safari 请通过「分享 → 添加到主屏幕」打开后开启锁屏通知。</div>}
+        {pushMessage && <div role="status">{pushMessage}</div>}
+      </>}
       <button className="btn danger" onClick={() => {
         if (confirm(zh ? "清除此浏览器的配对信息？" : "Clear this browser’s pairing?")) {
           close();
@@ -122,6 +127,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
   const [selectedDiff, setSelectedDiff] = useState<{ owner: string; id: number }>();
   const [reverting, setReverting] = useState(false);
   const [visited, setVisited] = useState<{ key: string; tabs: WorkbenchTab[] }>({ key, tabs: [] });
+  const [agentLink, setAgentLink] = useState<{ key: string; turnId?: string }>();
   const drafts = useDrafts(snapshot);
   const history = useThreadHistory(snapshot, remote);
   function renderTool(id: WorkbenchTab) {
@@ -133,14 +139,16 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
         : "Update MAIN on the computer to use this feature."}</div>;
     }
     return <WorkbenchTools key={key} tab={id} fileLink={id === "files" && fileLink?.key === key ? fileLink : undefined}
+      agentLink={id === "agents" && agentLink?.key === key ? agentLink : undefined}
       {...{ snapshot, request, connected, onReference }} onKnowledge={globalChat ? undefined : onKnowledge} />;
   }
   const active = (id: Tab) => panels.tools && tab === id;
-  function open(id: Tab | "files") {
+  function open(id: Tab | "files", turnId?: string) {
     if (id === "files") {
       panels.choose("files");
       return;
     }
+    if (id === "agents") setAgentLink({ key, turnId });
     if (id !== "plan" && id !== "diff") {
       const previous = visited.key === key ? visited.tabs : [];
       if (!previous.includes(id)) setVisited({ key, tabs: [...previous, id] });
@@ -187,7 +195,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
   const toggleSearch = () => setSearch(searching ? undefined : { key, text: "" });
   const title = [...tools, ...sidebarTools].find(t => t[0] === tab)?.[zh ? 1 : 2];
   const selectDiff = (id: number) => { setDiff(id); open("diff"); };
-  const showPlan = req?.kind === "plan_review" || !!snapshot.planArtifacts.length;
+  const showPlan = !!target && (req?.kind === "plan_review" || snapshot.planArtifacts.length > 0);
   const pendingButton = !panels.chat && req?.status === "pending" &&
     <button className="pending-button" {...iconLabel(zh ? "返回待确认的对话" : "Review pending request")}
       onClick={() => panels.choose("chat")}><IconShield className="icon" /></button>;
@@ -241,9 +249,9 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
             {target && <button {...iconLabel(zh ? "搜索对话" : "Search chat")} aria-pressed={searching}
               onClick={toggleSearch}><IconSearch className="icon" /></button>}
             {tools.map(([id, cn, en, Icon]) => (id === "plan" ? showPlan : !globalChat) &&
-              <button key={id} {...iconLabel(zh ? cn : en)}
+              <button key={id} data-testid={"top-" + id + "-panel-button"} {...iconLabel(zh ? cn : en)}
                 aria-pressed={id === "files" ? panels.files : active(id)}
-                onClick={() => toggle(id)}><Icon className="icon" /></button>)}
+                onClick={() => toggle(id)}><Icon className="icon" />{id === "plan" && <span>{zh ? cn : en}</span>}</button>)}
           </div>
         </header>
         {searching && <div className="chat-search">
@@ -252,7 +260,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
           <button {...iconLabel(zh ? "关闭搜索" : "Close search")} onClick={toggleSearch}><IconClose className="icon" /></button>
         </div>}
         <Timeline key={key} snapshot={snapshot} history={history} disabled={disabled || !target}
-          filter={searching ? search.text : ""} onOpenFile={onOpenFile}
+          filter={searching ? search.text : ""} onOpenFile={onOpenFile} onAgents={turnId => open("agents", turnId)}
           onReuse={text => {
             drafts.edit(prev => ({ text: prev.text ? prev.text + "\n" + text : text }));
             panels.choose("chat");

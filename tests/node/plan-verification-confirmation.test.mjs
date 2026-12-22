@@ -35,7 +35,7 @@ function loader(mocks = new Map()) {
 const runtime = loader()("src/lib/runtime-v2/index.ts");
 const sha = value => createHash("sha256").update(value).digest("hex");
 
-function createPlanHarness({ responses = [] } = {}) {
+function createPlanHarness({ responses = [], emptyWorkspace = false } = {}) {
   const workspace = "/empty-unity-framework";
   const sessionKey = `${workspace}:1`;
   const context = {
@@ -83,7 +83,7 @@ function createPlanHarness({ responses = [] } = {}) {
       isStreamOutputLimited: () => false,
         streamChatCompletion: async (...args) => {
           calls.push(args);
-          if (!responses.length) assert.fail("unexpected extra model call in verification policy harness");
+          if (!responses.length) { context.abortCtrl.abort(); assert.fail("unexpected extra model call in verification policy harness"); }
           const next = responses.shift();
           if (typeof next === "function") return await next(...args);
           if (next instanceof Error) throw next;
@@ -109,7 +109,7 @@ function createPlanHarness({ responses = [] } = {}) {
         return reference;
       },
     }],
-    ["../../lib/toolExecutor", { executeTool: async () => "[]" }],
+    ["../../lib/toolExecutor", { executeTool: async name => name === "get_project_skeleton" && emptyWorkspace ? "项目当前为空或目录受限。" : "[]" }],
     ["./checkpointPort", {
       getRuntimeV2Checkpoint: (_state, owner) => state.runtimeV2Checkpoints[owner.turnId] || null,
       getRuntimeV2EmergencyTerminalEnvelope: (_state, owner) => state.runtimeV2EmergencyTerminalEnvelopes?.[owner.turnId] || null,
@@ -389,8 +389,9 @@ test("manual/external approved WorkPlan closes as success and renders explicit m
 
 test("empty workspace triggers plan_verification_confirmation on 1st validation-only rejection and manual_advisory seals", async () => {
   const h = createPlanHarness({
+    emptyWorkspace: true,
     responses: [
-      { content: "", toolCalls: [{ id: "dir-1", name: "list_directory", arguments: JSON.stringify({ path: "." }) }], protocolViolation: null },
+      { content: "", toolCalls: [{ id: "dir-1", name: "get_project_skeleton", arguments: "{}" }], protocolViolation: null },
       initialAsk,
       manualPlanSubmission("sub-empty-1", null),
     ],

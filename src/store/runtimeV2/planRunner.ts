@@ -24,7 +24,7 @@ import { assessPlanSubmission } from "./planSubmissionAssessment";
 import { createRuntimeV2PlanSubmissionLifecycle, recoverPlanSubmission } from "./planSubmissionRepair";
 import { isRuntimeV2LifecycleDeadlineError, runtimeV2ProviderRecoveryStallExpired } from "../../lib/runtime-v2/lifecycle";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
-import { runRuntimeV2PlanInterview } from "./planInterview";
+import { resolveWorkspacePlanInterview, runRuntimeV2PlanInterview } from "./planInterview";
 import { handlePlanQuestionTool, prioritizePlanQuestionTool, recoverPlanQuestion, rejectUnconfirmedPlanSubmission } from "./planQuestionControl";
 import { handleWorkPlanDraftRejection, maybeRecoverExhaustedPlanValidationDraft, prepareAdaptiveWorkPlanCandidate, resolvePlanVerificationPolicyResume, workPlanRecoveryWindow } from "./planVerificationControl";
 import { hasExecutablePlanChoice } from "./planQuestionTool";
@@ -43,6 +43,7 @@ function truncatedBeforePlanAction(result: RuntimeV2NormalizedProviderResult): b
 export async function runSubmitRuntimeV2Plan(
   input: RuntimeV2PlanRunnerInput,
 ): Promise<RuntimeRunSettlement> {
+  input = resolveWorkspacePlanInterview(input);
   const interview = await runRuntimeV2PlanInterview(input);
   if (interview) return interview;
   const bootstrap = await bootstrapRuntimeV2Plan(input);

@@ -1,6 +1,7 @@
 import type { TurnAggregateV1 } from "../runtime-v2/aggregate";
 import { deriveRuntimeV2TerminalAcceptanceFacts, runtimeV2UnityVerificationStages, unityAcceptanceGap, type RuntimeV2TerminalAcceptanceFacts } from "../runtime-v2/terminalFacts";
 import { isRuntimeV2ValidationAttempt } from "../runtime-v2/validationAttempt";
+import { runtimeV2CommandResults } from "../runtime-v2/turnTaskCommands";
 
 export type TurnValidationSummary = {
   level: "passed" | "failed" | "pending";
@@ -38,8 +39,21 @@ export function turnValidationSummary(
   const labels: string[] = [];
   let failed = false;
   let pending = false;
+  // Standalone commands have no file mutation boundary. Report the finite
+  // checks actually run, without claiming every requested operation passed.
+  const request = state.objective?.completionRequirement;
+  const standalone = request?.kind === "requested_operation" && request.channel === "command" &&
+    !facts.hasApprovedWorkPlan && !facts.hasExecutionContract && !facts.latestMutationSequence &&
+    state.events.every(event => !isRuntimeV2ValidationAttempt(event) || event.presentation?.toolName === "run_command");
   if (facts.documentReadbackVerified) labels.push(zh ? "文档已回读" : "Documents read back");
-  if (validation.missingRequiredCount > 0 ||
+  if (standalone && validation.totalCount) {
+    const checks = runtimeV2CommandResults(state).filter(result => result.validation);
+    const passed = checks.filter(result => result.status === "completed").length;
+    failed = checks.some(result => result.status === "failed");
+    pending = !failed && passed < checks.length;
+    if (checks.length) labels.push(failed ? failedLabel : pending ? pendingLabel
+      : zh ? `已通过 ${passed} 项检查` : `${passed} check${passed === 1 ? "" : "s"} passed`);
+  } else if (validation.missingRequiredCount > 0 ||
       (validation.totalCount && (!facts.documentReadbackVerified || validation.currentPassedCount))) {
     const current = state.events.filter(isRuntimeV2ValidationAttempt).filter(event => event.sequence > facts.latestMutationSequence);
     const fileOnly = current.length && current.every(event => event.presentation?.toolName === "assert_workspace_files");

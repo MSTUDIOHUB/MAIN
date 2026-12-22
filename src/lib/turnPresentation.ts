@@ -72,6 +72,7 @@ export interface TurnPresentationModel extends TurnPresentationIdentity {
 
 export interface BuildTurnPresentationModelInput extends TurnPresentationIdentity {
   turn?: TurnPresentationSource | null;
+  planContext?: BuildCapsuleStatusProjectionInput["planContext"];
   language?: "zh" | "en";
   fallbackTitle?: string;
   statusLabel?: string;
@@ -91,6 +92,7 @@ export interface BuildTurnPresentationModelInput extends TurnPresentationIdentit
 
 export type CapsuleStatusKind =
   | "analyzing"
+  | "clarifying"
   | "planning"
   | "executing"
   | "validating"
@@ -114,6 +116,7 @@ export interface BuildCapsuleStatusProjectionInput {
   language?: "zh" | "en";
   presentation?: Pick<TurnPresentationModel, "intent" | "lifecycle" | "status" | "actionKind"> | null;
   actionKind?: ActionRequestKind | null;
+  planContext?: Pick<import("./runtime-v2/aggregate").TurnAggregateV1, "planInterviewMode" | "planPurpose"> | null;
   planStage?: string | null;
   planExecutionPhase?: string | null;
   currentTaskExecutionKind?: "mutation" | "validation" | "deliverable" | "observation" | null;
@@ -123,6 +126,7 @@ export interface BuildCapsuleStatusProjectionInput {
 
 const CAPSULE_STATUS_COPY: Record<CapsuleStatusKind, { zh: string; en: string }> = {
   analyzing: { zh: "正在分析", en: "Analyzing" },
+  clarifying: { zh: "正在澄清需求", en: "Clarifying requirements" },
   planning: { zh: "正在制定计划", en: "Planning" },
   executing: { zh: "正在执行", en: "Executing" },
   validating: { zh: "正在验证", en: "Validating" },
@@ -145,6 +149,10 @@ const TURN_RESULT_STATUS_COPY: Record<string, { zh: string; en: string }> = {
   error: { zh: "错误", en: "Error" },
   canceled: { zh: "已取消", en: "Canceled" },
 };
+
+function isStandaloneInterview(context: BuildCapsuleStatusProjectionInput["planContext"]) {
+  return context?.planInterviewMode === "grill" && !context.planPurpose;
+}
 
 /**
  * Projects runtime state into Capsule's stable lifecycle heading. Live tool
@@ -183,6 +191,7 @@ export function buildCapsuleStatusProjection(
   else if (lifecycle === "resumable") kind = "paused";
   else if (agentStatus === "error") kind = "error";
   else if (status === "executing" || planStage === "executing") kind = "executing";
+  else if (isStandaloneInterview(input.planContext)) kind = "clarifying";
   else if (intent === "plan" || ["plan", "requirements", "design", "tasks", "ready_to_execute"].includes(planStage)) kind = "planning";
   else if (input.isRunActive || lifecycle === "active") kind = "analyzing";
   else kind = "analyzing";
@@ -664,6 +673,8 @@ export function buildTurnPresentationModel(
     status,
     statusLabel: runtimeOutcome && TURN_RESULT_STATUS_COPY[status]
       ? TURN_RESULT_STATUS_COPY[status][input.language === "en" ? "en" : "zh"]
+      : status === "planning" && isStandaloneInterview(input.planContext)
+      ? CAPSULE_STATUS_COPY.clarifying[input.language === "en" ? "en" : "zh"]
       : compactTitle(input.statusLabel, 40) || status,
     ...(runtimeOutcome
       ? {

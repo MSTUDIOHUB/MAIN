@@ -1,13 +1,14 @@
 // region: Tauri IPC 类型定义
 
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { ShellPermissionWatch } from "./systemPermission";
 import type { KnowledgeReference } from "./knowledgeReferences";
 export type { KnowledgeReference } from "./knowledgeReferences";
 import type { PlanDocumentRef, SavePlanDocumentInput } from "./planDocuments";
 export type { PlanDocumentOwner, PlanDocumentRef, PlanDocumentScope, SavePlanDocumentInput } from "./planDocuments";
 import type { GithubSkillSource } from "./githubSkillSource";
-import type { WebSearchProvider } from "./networkRead";
+import type { WebSearchProvider, WebSearchServiceStatus } from "./networkRead";
 import { normalizeRuntimeV2Checkpoint, serializeRuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
 import { isRuntimeV2TurnTerminallyClosed } from "./runtime-v2/terminal";
 import { mergeRuntimeV2CheckpointMaps } from "./runtime-v2/checkpointMerge";
@@ -395,6 +396,17 @@ export interface HookCommandOutput {
   stderr: string;
   exitCode: number;
   timedOut: boolean;
+}
+
+// Only trusted execution adapters construct these owners. Neither IPC accepts a path to a log.
+export function storeCommandDiagnostic(workspace: string, owner: import("./commandDiagnostics").CommandDiagnosticOwner,
+  body: import("./commandDiagnostics").CommandStreams) {
+  return invoke<void>("store_command_diagnostic", { workspace, owner, body });
+}
+
+export function readCommandDiagnostic(workspace: string, owner: import("./commandDiagnostics").CommandDiagnosticOwner,
+  stream: keyof import("./commandDiagnostics").CommandStreams, fullAccess: boolean) {
+  return invoke<string>("read_command_diagnostic", { workspace, owner, stream, fullAccess });
 }
 
 export interface TerminalCommandOutput {
@@ -1071,6 +1083,89 @@ export interface WebSearchResultItem {
   url: string;
   snippet: string;
   source: string;
+  matchedProviders?: string[];
+}
+
+export interface WebSearchAttempt {
+  provider: string;
+  resultCount: number;
+  status: string;
+  errorCode?: string;
+  elapsedMs: number;
+}
+
+export interface WebSearchErrorPayload {
+  code: string;
+  message: string;
+  userActionRequired: boolean;
+  provider: string;
+  attempts: WebSearchAttempt[];
+}
+
+export class WebSearchToolError extends Error {
+  readonly code: string;
+  readonly userActionRequired: boolean;
+  readonly provider: string;
+  readonly attempts: WebSearchAttempt[];
+
+  constructor(payload: WebSearchErrorPayload) {
+    super(
+      payload.code === "network_guard_denied" && !payload.message.includes("NETWORK_GUARD_DENIED")
+        ? `NETWORK_GUARD_DENIED: ${payload.message}`
+        : payload.message || payload.code,
+    );
+    this.name = "WebSearchToolError";
+    this.code = payload.code;
+    this.userActionRequired = payload.userActionRequired;
+    this.provider = payload.provider;
+    this.attempts = payload.attempts;
+  }
+}
+
+export function normalizeWebSearchIpcError(error: unknown): Error {
+  if (error instanceof WebSearchToolError) return error;
+  const parsePayload = (candidate: unknown): WebSearchErrorPayload | null => {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+    const rec = candidate as Record<string, unknown>;
+    if (typeof rec.code === "string" && typeof rec.message === "string") {
+      return {
+        code: rec.code,
+        message: rec.message,
+        userActionRequired: rec.userActionRequired === true,
+        provider: typeof rec.provider === "string" ? rec.provider : "",
+        attempts: Array.isArray(rec.attempts) ? rec.attempts as WebSearchAttempt[] : [],
+      };
+    }
+    return null;
+  };
+  if (typeof error === "string") {
+    try {
+      const parsed = parsePayload(JSON.parse(error));
+      if (parsed) return new WebSearchToolError(parsed);
+    } catch {
+      // Plain error string
+    }
+    return new Error(error);
+  }
+  if (error instanceof Error) {
+    try {
+      const parsed = parsePayload(JSON.parse(error.message));
+      if (parsed) return new WebSearchToolError(parsed);
+    } catch {
+      // Keep original Error
+    }
+    return error;
+  }
+  const directPayload = parsePayload(error);
+  if (directPayload) return new WebSearchToolError(directPayload);
+  if (error && typeof error === "object" && "message" in error && typeof (error as { message?: unknown }).message === "string") {
+    return new Error((error as { message: string }).message);
+  }
+  try {
+    return new Error(JSON.stringify(error));
+  } catch {
+    return new Error("web_search request failed");
+  }
 }
 
 export interface WebSearchResponse {
@@ -1078,9 +1173,34 @@ export interface WebSearchResponse {
   provider: string;
   results: WebSearchResultItem[];
   truncated: boolean;
-  sourceUrl: string;
+  sourceUrl?: string;
+  partial?: boolean;
+  attempts?: WebSearchAttempt[];
   fallbackProvider?: string;
   fallbackReason?: string;
+}
+
+export interface WebSearchTestRequest {
+  provider: WebSearchProvider | string;
+  engines?: readonly string[];
+  maxResults?: number;
+  braveApiKey?: string;
+  searxngBaseUrl?: string;
+  useSavedCredentials?: boolean;
+  timeoutMs?: number;
+}
+
+export interface WebSearchTestResponse {
+  ok: boolean;
+  outcome: "results" | "no_results" | "partial" | "error" | "cancelled";
+  provider: string;
+  query: string;
+  totalResults: number;
+  elapsedMs: number;
+  attempts: WebSearchAttempt[];
+  errorCode?: string;
+  message?: string;
+  userActionRequired: boolean;
 }
 
 export interface WebFetchResponse {
@@ -1116,8 +1236,14 @@ export function getSystemMemory(): Promise<SystemMemoryInfo> {
   return invoke("get_system_memory");
 }
 
-export function readFile(path: string, workspace?: string): Promise<string> {
-  return invoke<string>("read_file", { path, workspace });
+// Omit the grant entirely on the default path. Callers pass it separately
+// from model-supplied arguments, just like the shell approval packet.
+function fileAccessArgs(fullAccess?: boolean) {
+  return fullAccess === true ? { fullAccess: true } : {};
+}
+
+export function readFile(path: string, workspace?: string, fullAccess?: boolean): Promise<string> {
+  return invoke<string>("read_file", { path, workspace, ...fileAccessArgs(fullAccess) });
 }
 
 export type { GithubSkillSource } from "./githubSkillSource";
@@ -1217,10 +1343,12 @@ export function readFileWindow(
   maxLines?: number,
   maxChars?: number,
   startChar?: number,
+  fullAccess?: boolean,
 ): Promise<ReadFileWindowResult> {
   return invoke<ReadFileWindowResult>("read_file_window", {
     path,
     workspace,
+    ...fileAccessArgs(fullAccess),
     startLine,
     endLine,
     maxLines,
@@ -1230,6 +1358,7 @@ export function readFileWindow(
 }
 
 export function readSourceNavigation(input: {
+  fullAccess?: boolean;
   path: string;
   workspace: string;
   symbol?: string;
@@ -1246,29 +1375,118 @@ export function readSourceNavigation(input: {
   return invoke("read_source_navigation", input);
 }
 
-export function webSearch(
+export async function webSearch(
   query: string,
   provider?: WebSearchProvider | string,
   maxResults?: number,
-  allowFallback?: boolean,
+  _allowFallback?: boolean,
+  policy?: import("./networkRead").NetworkReadPolicy,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<WebSearchResponse> {
-  return invoke<WebSearchResponse>("web_search", { query, provider, maxResults, ...(allowFallback !== undefined ? { allowFallback } : {}) });
+  signal?.throwIfAborted();
+  const requestId = `websearch-${globalThis.crypto.randomUUID()}`;
+  const cancel = () => { void invoke("cancel_proxy_request", { requestId }).catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    return await invoke<WebSearchResponse>("web_search", {
+      query,
+      ...(policy ? { policy } : {}),
+      provider: policy?.provider ?? provider,
+      maxResults,
+      allowFallback: false,
+      requestId,
+      ...(typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? { timeoutMs: Math.floor(timeoutMs) }
+        : {}),
+    });
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
+export async function testWebSearch(
+  request: WebSearchTestRequest,
+  signal?: AbortSignal,
+): Promise<WebSearchTestResponse> {
+  signal?.throwIfAborted();
+  const requestId = `websearch-test-${globalThis.crypto.randomUUID()}`;
+  const cancel = () => { void invoke("cancel_proxy_request", { requestId }).catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    return await invoke<WebSearchTestResponse>("test_web_search", {
+      request: {
+        ...request,
+        requestId,
+      },
+    });
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
+export interface SaveWebSearchServiceConfigRequest {
+  braveAction: "keep" | "replace" | "clear";
+  braveApiKey?: string;
+  memoryOnlyBrave?: boolean;
+  searxngAction: "keep" | "replace" | "clear";
+  searxngBaseUrl?: string;
+}
+
+export interface ClearWebSearchServiceConfigRequest {
+  target: "brave" | "searxng" | "all";
+}
+
+export async function getWebSearchServiceConfig(): Promise<WebSearchServiceStatus> {
+  try {
+    return await invoke<WebSearchServiceStatus>("get_web_search_service_config");
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  }
+}
+
+export async function saveWebSearchServiceConfig(
+  request: SaveWebSearchServiceConfigRequest,
+): Promise<WebSearchServiceStatus> {
+  try {
+    return await invoke<WebSearchServiceStatus>("save_web_search_service_config", { request });
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  }
+}
+
+export async function clearWebSearchServiceConfig(
+  target: ClearWebSearchServiceConfigRequest["target"],
+): Promise<WebSearchServiceStatus> {
+  try {
+    return await invoke<WebSearchServiceStatus>("clear_web_search_service_config", {
+      request: { target },
+    });
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  }
 }
 
 export function webFetch(url: string, maxChars?: number): Promise<WebFetchResponse> {
   return invoke<WebFetchResponse>("web_fetch", { url, maxChars });
 }
 
-export function getFileMetadata(path: string, workspace?: string): Promise<FileMetadata> {
-  return invoke<FileMetadata>("get_file_metadata", { path, workspace });
+export function getFileMetadata(path: string, workspace?: string, fullAccess?: boolean): Promise<FileMetadata> {
+  return invoke<FileMetadata>("get_file_metadata", { path, workspace, ...fileAccessArgs(fullAccess) });
 }
 
-export function observeWorktreeVersions(workspace: string, paths: readonly string[]): Promise<readonly (readonly [string, string])[]> {
-  return invoke("observe_worktree_versions", { workspace, paths });
+export function observeWorktreeVersions(workspace: string, paths: readonly string[], fullAccess?: boolean): Promise<readonly (readonly [string, string])[]> {
+  return invoke("observe_worktree_versions", { workspace, paths, ...fileAccessArgs(fullAccess) });
 }
 
-export function observeWorktreeAbsence(workspace: string, paths: readonly string[]): Promise<readonly string[]> {
-  return invoke("observe_worktree_absence", { workspace, paths });
+export function observeWorktreeAbsence(workspace: string, paths: readonly string[], fullAccess?: boolean): Promise<readonly string[]> {
+  return invoke("observe_worktree_absence", { workspace, paths, ...fileAccessArgs(fullAccess) });
 }
 
 export function inspectProjectInitTarget(
@@ -1310,12 +1528,12 @@ export function inspectUnitySourceFragment(workspace: string): Promise<boolean> 
   return invoke("inspect_unity_source_fragment", { workspace });
 }
 
-export function writeFile(path: string, content: string, workspace?: string, expectedVersion?: string): Promise<void> {
-  return invoke<void>("write_file", { path, content, workspace, ...(expectedVersion ? { expectedVersion } : {}) });
+export function writeFile(path: string, content: string, workspace?: string, expectedVersion?: string, fullAccess?: boolean): Promise<void> {
+  return invoke<void>("write_file", { path, content, workspace, ...(expectedVersion ? { expectedVersion } : {}), ...fileAccessArgs(fullAccess) });
 }
 
-export function writeFileCreateNew(path: string, content: string, workspace?: string): Promise<void> {
-  return invoke<void>("write_file_create_new", { path, content, workspace });
+export function writeFileCreateNew(path: string, content: string, workspace?: string, fullAccess?: boolean): Promise<void> {
+  return invoke<void>("write_file_create_new", { path, content, workspace, ...fileAccessArgs(fullAccess) });
 }
 
 export function writeChatTempFile(sessionKey: string, path: string, content: string): Promise<string> {
@@ -1344,6 +1562,10 @@ export function ingestAttachmentFile(sessionKey: string, sourcePath: string): Pr
 
 export function ingestAttachmentBytes(sessionKey: string, fileName: string, bytes: number[]): Promise<AttachmentIngestResult> {
   return invoke<AttachmentIngestResult>("ingest_attachment_bytes", { sessionKey, fileName, bytes });
+}
+
+export function readWorkspaceImage(path: string, workspace: string): Promise<string> {
+  return invoke<string>("read_workspace_image", { workspace, path });
 }
 
 export function readAttachmentImageDataUrl(sourcePath: string): Promise<string> {
@@ -1415,8 +1637,8 @@ export function readPlanDocument(reference: PlanDocumentRef): Promise<PlanDocume
   return invoke("read_plan_document", { reference });
 }
 
-export function deleteWorkspacePath(path: string, workspace?: string, expectedVersion?: string): Promise<{ changed: boolean; previousVersion: string }> {
-  return invoke("delete_workspace_path", { path, workspace, ...(expectedVersion ? { expectedVersion } : {}) });
+export function deleteWorkspacePath(path: string, workspace?: string, expectedVersion?: string, fullAccess?: boolean): Promise<{ changed: boolean; previousVersion: string }> {
+  return invoke("delete_workspace_path", { path, workspace, ...(expectedVersion ? { expectedVersion } : {}), ...fileAccessArgs(fullAccess) });
 }
 
 export function deleteChatTempPath(sessionKey: string, path: string): Promise<void> {
@@ -1620,8 +1842,8 @@ export async function globSearch(pattern: string, workspace?: string, sourceSear
     : [];
 }
 
-export function grepSearch(query: string, path: string, workspace?: string): Promise<string> {
-  return invoke<string>("grep_search", { query, path, workspace });
+export function grepSearch(query: string, path: string, workspace?: string, fullAccess?: boolean): Promise<string> {
+  return invoke<string>("grep_search", { query, path, workspace, ...fileAccessArgs(fullAccess) });
 }
 
 export async function getProjectSkeleton(depth?: number, workspace?: string): Promise<string> {
@@ -1641,6 +1863,7 @@ export function readDocument(
   maxRows?: number,
   sheet?: string,
   workspace?: string,
+  fullAccess?: boolean,
 ): Promise<ReadDocumentResult> {
   return invoke<ReadDocumentResult>("read_document", {
     path,
@@ -1650,6 +1873,7 @@ export function readDocument(
     maxRows,
     sheet,
     workspace,
+    ...fileAccessArgs(fullAccess),
   });
 }
 
@@ -1660,6 +1884,7 @@ export function analyzeTabularDocument(
   sampleRows?: number,
   focusColumns?: string,
   workspace?: string,
+  fullAccess?: boolean,
 ): Promise<AnalyzeTabularDocumentResult> {
   return invoke<AnalyzeTabularDocumentResult>("analyze_tabular_document", {
     path,
@@ -1668,6 +1893,7 @@ export function analyzeTabularDocument(
     sampleRows,
     focusColumns,
     workspace,
+    ...fileAccessArgs(fullAccess),
   });
 }
 
@@ -1683,6 +1909,7 @@ export function queryTabularDocument(
   rowOffset?: number,
   limit?: number,
   workspace?: string,
+  fullAccess?: boolean,
 ): Promise<QueryTabularDocumentResult> {
   return invoke<QueryTabularDocumentResult>("query_tabular_document", {
     path,
@@ -1696,6 +1923,7 @@ export function queryTabularDocument(
     rowOffset,
     limit,
     workspace,
+    ...fileAccessArgs(fullAccess),
   });
 }
 
@@ -1875,15 +2103,29 @@ export function runCommand(
   workspace?: string,
   permissionApproval?: ShellPermissionApproval,
   workingDirectory?: string,
+  fullAccess?: boolean,
+  deadlineUnixMs?: number,
+  watch?: ShellPermissionWatch,
 ): Promise<TerminalCommandOutput> {
+  watch?.signal.throwIfAborted();
+  const updates = watch && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window &&
+    typeof Channel === "function" && typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)
+    ? new Channel(watch.update) : null;
+  const stop = () => {
+    if (updates) void emit("runtime-shell-stop-" + updates.id).catch(() => {});
+  };
+  if (updates) watch?.signal.addEventListener("abort", stop, { once: true });
   return invoke<TerminalCommandOutput>("run_command", {
     command,
     input,
     timeoutMs,
+    ...(deadlineUnixMs !== undefined ? { deadlineUnixMs } : {}),
+    ...(updates ? { permissionWatch: { updates, lifecycleDeadlineUnixMs: watch?.lifecycleDeadlineUnixMs } } : {}),
     workspace,
+    ...fileAccessArgs(fullAccess),
     permissionApproval,
     workingDirectory,
-  }).then(output => {
+  }).finally(() => watch?.signal.removeEventListener("abort", stop)).then(output => {
     // A serialized receipt would spread into character keys, losing the
     // exit status and bypassing redaction of the original streams.
     if (!output || typeof output !== "object" || Array.isArray(output)) {
@@ -1935,12 +2177,13 @@ export function computerUse(
 export function shellPermissionPreflight(
   command: string,
   workspace?: string,
-  execution?: { readonly cwd?: string },
+  execution?: { readonly cwd?: string; readonly fullAccess?: boolean },
 ): Promise<ShellPermissionDecision> {
   return invoke<ShellPermissionDecision>("shell_permission_preflight", {
     command,
     workspace,
     ...(execution ? { workingDirectory: execution.cwd, validateExecution: true } : {}),
+    ...fileAccessArgs(execution?.fullAccess),
   });
 }
 

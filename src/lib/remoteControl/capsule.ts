@@ -1,6 +1,7 @@
 import { shouldRenderPermissionCapsule } from "../actionRequest";
 import { streamingAnswerText } from "../canvasAnswerMarkdown";
 import { getCapsuleLiveActivitySnapshot, type CapsuleLiveActivity } from "../capsuleLiveActivity";
+import { systemPermissionCopy } from "../systemPermission";
 import { formatCapsuleModelDetailWithProgress } from "../capsuleModelContext";
 import {
   buildCapsuleDisplayProjection, capsuleToolResultStatus, collectTurnModelFeedbackHistory,
@@ -92,7 +93,7 @@ function publicHistory(items: readonly CapsuleModelFeedbackItem[]) {
 }
 
 /** Presentation only. Permission controls retain their own exact request identities. */
-export function projectRemoteCapsule(state: RemoteCapsuleState, language: Language): RemoteCapsule | null {
+export function projectRemoteCapsule(state: RemoteCapsuleState, language: Language, permissionKey?: string): RemoteCapsule | null {
   const workspaceKey = resolveSessionWorkspaceKey(state.currentWorkspace);
   const sessionKey = resolveSessionRuntimeKey(workspaceKey, state.currentSessionId);
   const sessionEpoch = state.planLifecycle?.sessionEpoch;
@@ -155,7 +156,7 @@ export function projectRemoteCapsule(state: RemoteCapsuleState, language: Langua
     });
   const presentation = buildTurnPresentationModel({ turn, language, statusOverride });
   const status = buildCapsuleStatusProjection({
-    language, actionKind, agentStatus: state.agentStatus, isRunActive: active,
+    language, actionKind, agentStatus: state.agentStatus, isRunActive: active, planContext: aggregate,
     planStage: state.planStage, planExecutionPhase: snapshot?.phase,
     presentation: executingPlan ? { ...presentation, lifecycle: "active", status: "executing" } : presentation,
     currentTaskExecutionKind: executingPlan ? (run?.phase === "validating" ? "validation" : null)
@@ -165,6 +166,11 @@ export function projectRemoteCapsule(state: RemoteCapsuleState, language: Langua
   const live = active && !blocked && owner && run?.status === "running"
     ? getCapsuleLiveActivitySnapshot().filter(a => isSameCanonicalRunIdentity(owner, a.run)) : [];
   const tools = live.filter(a => a.kind === "tool");
+  const waiting = tools.find(item => item.systemPermission);
+  // A push must refer to the very same live dispatch shown to this phone.
+  // Never put the dispatch key or a command receipt into the phone snapshot.
+  if (permissionKey !== undefined && waiting?.key !== permissionKey) return null;
+  const systemPermission = waiting?.systemPermission;
   const tool = tools[tools.length - 1];
   const pending = active && !blocked && owner ? pendingCapsuleReply(aggregate, language) : undefined;
   const model = live.find(a => a.kind === "model" && a.commandKey !== pending?.commandKey);
@@ -209,6 +215,9 @@ export function projectRemoteCapsule(state: RemoteCapsuleState, language: Langua
   const line = compact && model ? baseActivityLine : display.activityLine;
   return {
     turnId, runId, status: status.kind, line, history, feedback: display.primaryFeedback, compact,
+    ...(systemPermission ? {
+      systemPermission, line: systemPermissionCopy(systemPermission, language), feedback: undefined, compact: false,
+    } : {}),
     unityFragment: Boolean(active && owner && hasRuntimeV2UnityProjectFragment(aggregate)),
   };
 }

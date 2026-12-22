@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import { compilerRepairDiagnostics } from "../../lib/runtime-v2/compilerRepairScope";
+import { userWriteDirectoryRejection } from "../../lib/runtime-v2/userWriteDirectory";
 import { deriveUnityCompilation, requiresCurrentUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
@@ -75,13 +76,14 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
           minItems: 1,
           maxItems: RUNTIME_V2_CONTRACT_LIMITS.changesMaxItems,
           description:
-            `Up to ${RUNTIME_V2_CONTRACT_LIMITS.changesMaxItems} planned change entries. Every modify, delete, or preserve target must already have versioned source evidence from this turn or carried over unchanged from an earlier turn in this session. Use operation="create" for new files.`,
+            `Up to ${RUNTIME_V2_CONTRACT_LIMITS.changesMaxItems} entries. Omitted files cannot be edited. List actual changes, not files merely used by checks. Modify, delete and preserve require versioned source evidence from this turn or carried over unchanged. Use create for new files.`,
           items: {
             type: "object",
             properties: {
               operation: {
                 type: "string",
                 enum: ["modify", "create", "delete", "preserve"],
+                description: "Use preserve only for a versioned whole file explicitly reviewed to remain unchanged.",
               },
               targets: {
                 type: "array",
@@ -89,7 +91,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
                 maxItems: RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems,
                 items: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars },
                 description:
-                  `1-${RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems} exact workspace-relative files (each max ${RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars} chars). Use one operation per file. Preserve leaves the entire file unchanged. For edits, put API constraints in the modify description.`,
+                  `1-${RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems} exact workspace-relative files (each max ${RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars} chars). One operation per file. Put API constraints in the modify description.`,
               },
               change: {
                 type: "string",
@@ -230,6 +232,9 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
   const rawIssues = collectRuntimeV2ExecutionContractRawIssues(input.args);
   const parsed = parseRuntimeV2ExecutionContractArguments(input.args);
   const issues: string[] = rawIssues.map((issue) => issue.message);
+  const writes = parsed.changes.flatMap(change => change.operation === "preserve" ? [] : change.targets);
+  const restriction = writes.length && userWriteDirectoryRejection(input.aggregate, writes);
+  if (restriction) issues.push(restriction);
   if (rawIssues.length === 0) {
     if (!parsed.summary || parsed.rootCauses.length === 0) {
       issues.push(

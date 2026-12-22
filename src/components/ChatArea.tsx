@@ -58,7 +58,7 @@ import { buildPlanTaskEvidenceAudit, deriveRuntimeOutcomeVisibleStatus, deriveVi
 import { resolveConversationTurnIntent } from "../lib/runIntent";
 import { formatPlanExecutionProgressSnapshot, summarizePlanExecutionProgressSnapshot } from "../lib/planExecutionRecovery";
 import { type ChatOperationCluster } from "../lib/toolUiGrouping";
-import { buildLiveTurnProcessTimelineModel, buildTurnProcessArchiveModel, type TurnArchiveStep } from "../lib/turnProcessArchive";
+import { buildLiveTurnProcessTimelineModel, buildTurnProcessArchiveModel, summarizeTurnActivityIssues, type TurnArchiveStep } from "../lib/turnProcessArchive";
 import { getChatFeedbackStatusCopy, normalizeChatFeedbackStatus } from "../lib/chatFeedback";
 import { getMentionPillLabel, type UserContextItem } from "../lib/userContextItems";
 import { AGENT_CONTENT_PREVIEW_CHARS, STREAMING_AGENT_CONTENT_PREVIEW_CHARS, formatTokenCount, getDisplayAgentContent } from "../lib/chat/chatContentPreview";
@@ -115,6 +115,7 @@ import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { useSubagentDisposition } from "./useSubagentDisposition";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
+import { SystemPermissionNotice } from "./SystemPermissionNotice";
 import { formatCapsuleModelDetailWithProgress } from "../lib/capsuleModelContext";
 import {
   buildCapsuleDisplayProjection,
@@ -1784,14 +1785,7 @@ function TurnActivityDisclosure({
     ? [...relevantSteps].reverse().find((step) => step.status === "running") ?? relevantSteps[relevantSteps.length - 1]
     : null;
   const summary = (currentStep?.activity?.title || currentStep?.intent)?.replace(/\s+/g, " ").trim();
-  const failedCount = relevantSteps.filter((step) => step.status === "failed").length;
-  const blockedCount = relevantSteps.filter((step) => step.status === "blocked" || step.status === "rejected").length;
-  const notRunCount = relevantSteps.filter((step) => step.status === "not_executed").length;
-  const issues = [
-    failedCount > 0 && (language === "zh" ? `失败 ${failedCount}` : `${failedCount} failed`),
-    blockedCount > 0 && (language === "zh" ? `受阻 ${blockedCount}` : `${blockedCount} blocked`),
-    notRunCount > 0 && (language === "zh" ? `未执行 ${notRunCount}` : `${notRunCount} not run`),
-  ].filter(Boolean).join(" · ");
+  const { failed: failedCount, blocked: blockedCount, label: issues } = summarizeTurnActivityIssues(relevantSteps, language);
   const roundedElapsed = Math.max(0, Math.round(Number(elapsedSeconds) || 0));
   const elapsedText = roundedElapsed >= 60
     ? `${Math.floor(roundedElapsed / 60)}m ${roundedElapsed % 60}s`
@@ -2718,7 +2712,7 @@ export default function ChatArea({
   // region: 输入区上方执行胶囊状态
   const [previewImageItem, setPreviewImageItem] = useState<UserContextItem | null>(null);
   const [approvalDialogRequest, setApprovalDialogRequest] = useState<PlanReviewActionRequest | null>(null);
-  const [isCapsuleCollapsed, setIsCapsuleCollapsed] = useState(false);
+  const [capsuleFolded, setIsCapsuleCollapsed] = useState(false);
   const [capsulePopover, setCapsulePopover] = useState<"progress" | "tasks" | null>(null);
   const showProgressPopover = capsulePopover === "progress";
   const showTasksPopover = capsulePopover === "tasks";
@@ -2774,7 +2768,7 @@ export default function ChatArea({
 
   useEffect(() => {
     setCapsulePopover(null);
-  }, [isCapsuleCollapsed, activeSessionKey]);
+  }, [capsuleFolded, activeSessionKey]);
 
   // endregion
 
@@ -3895,6 +3889,7 @@ export default function ChatArea({
     const turnPresentation = buildTurnPresentationModel({
       turn,
       language,
+      planContext: turnIsQueued ? undefined : turnCheckpointAggregate,
       statusLabel: turnIsQueued ? (language === "en" ? "Queued" : "已排队") : copy.turnStatusLabels[turn.status] || turn.status,
       // A workspace submission is always a durable Turn. Keep its title,
       // lifecycle, and timer visible even when intent resolution says respond.
@@ -4780,6 +4775,7 @@ export default function ChatArea({
       ? { ...capsulePresentation, lifecycle: "active", status: "executing" }
       : capsulePresentation,
     actionKind: capsuleActionKind,
+    planContext: capsuleAggregate,
     planStage,
     planExecutionPhase: capsulePlanExecutionSnapshot?.phase,
     currentTaskExecutionKind: approvedPlanExecution
@@ -4805,6 +4801,11 @@ export default function ChatArea({
   // Snapshot order reflects starts, so a completed parallel tool reveals the
   // most recently started tool still in flight.
   const runningTools = currentActivities.filter(activity => activity.kind === "tool");
+  const systemPermission = runningTools.find(tool => tool.systemPermission)?.systemPermission;
+  const isCapsuleCollapsed = capsuleFolded && !systemPermission;
+  useEffect(() => {
+    if (systemPermission) setCapsulePopover(null);
+  }, [systemPermission]);
   const currentTool = runningTools[runningTools.length - 1];
   const pendingReply = capsuleIsRunActive && activityOwner && !hasBlockingCapsuleAction
     ? pendingCapsuleReply(capsuleAggregate, language) : undefined;
@@ -5559,7 +5560,9 @@ export default function ChatArea({
                           <div className="min-w-0 flex-1 text-left">
                             <div data-testid={!capsuleDisplay.primaryFeedback && ["action", "status"].includes(capsuleActivityKind) ? "capsule-status-label" : "capsule-guidance-label"}
                               className="min-w-0 text-[var(--surface-text-strong)]">
-                              <CapsuleActivityText line={inlineCapsuleActivity} feedback={capsuleDisplay.primaryFeedback} language={language} announce compact={compactPlanActivity} />
+                              {systemPermission
+                                ? <SystemPermissionNotice area={systemPermission} language={language} />
+                                : <CapsuleActivityText line={inlineCapsuleActivity} feedback={capsuleDisplay.primaryFeedback} language={language} announce compact={compactPlanActivity} />}
                             </div>
                             {showUnityFragmentNotice && (
                               <p role="status" data-testid="capsule-unity-fragment" className="mt-1 text-[11px] text-[var(--surface-text-muted)]">
@@ -5588,7 +5591,7 @@ export default function ChatArea({
                           </button>
                         )}
 
-                        {!planReviewActionRequest && !userChoiceActionRequest && (
+                        {!systemPermission && !planReviewActionRequest && !userChoiceActionRequest && (
                           <button
                             onClick={(e) => {
                               e.stopPropagation();

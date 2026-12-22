@@ -4,13 +4,14 @@ import {
   IconImageIcon, IconNote, IconPlus, IconStop, IconSubagent, IconZap,
 } from "../../src/components/Icons";
 import { parseMainIntentShortcut } from "../../src/lib/runIntent";
+import { parseGrillMeCommand } from "../../src/lib/grillMe";
 import { useEngineManual } from "./EngineManual";
 import { AutoReviewButton } from "./AutoReviewButton";
 import { useComposerPicker, type Request } from "./ComposerPicker";
 import { ComposerUsage } from "./ComposerUsage";
 import { iconLabel } from "./iconLabel";
 import { randomCommandId } from "./crypto";
-import type { RemoteAppPhoneToDesktop, RemoteSnapshotPayload } from "./protocol";
+import type { RemoteAppPhoneToDesktop, RemoteComposerPreferences, RemoteSnapshotPayload } from "./protocol";
 import { ownerKey, type SendAction } from "./useRemoteSession";
 import "./composer.css";
 
@@ -18,8 +19,9 @@ interface Draft {
   text: string;
   modelId?: string;
   intent?: "chat" | "plan" | "execute";
-  webSearchEnabled?: boolean;
-  preferSubagents?: boolean;
+  // Hosts predating shared toggles only accept per-message overrides.
+  localPreferences?: Partial<RemoteComposerPreferences>;
+  preferencesEdited?: boolean;
   knowledge: { kbId: string; indexRevision: string; name: string }[];
   files: string[];
   images: string[];
@@ -41,7 +43,10 @@ export function useDrafts(snapshot: RemoteSnapshotPayload) {
   };
   const clearIfUnchanged = () => {
     setValues(current => current[key] === draft
-      ? { ...current, [key]: { ...blank, modelId: draft.modelId } } : current);
+      ? { ...current, [key]: {
+          ...blank, modelId: draft.modelId,
+          localPreferences: draft.localPreferences,
+        } } : current);
   };
   const reference = (path: string) => edit(prev => ({ files: [...new Set([...prev.files, path])] }));
   const addKnowledge = (kbId: string, indexRevision: string, name: string) => edit(prev => ({
@@ -70,7 +75,7 @@ interface ComposerProps {
   request: Request;
 }
 
-type Popup = "attachments" | "engine" | "mode" | "help" | "usage";
+type Popup = "permissions" | "attachments" | "engine" | "mode" | "help" | "usage";
 
 // Measure the space left by the current run actions and optional usage ring.
 // Secondary tools move into + when the chat column narrows, including on folds.
@@ -124,7 +129,8 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const picker = useComposerPicker(snapshot, request, input, (choice, text) => {
     if (choice.type === "file") values.reference(choice.path);
     if (choice.type === "knowledge") values.addKnowledge(choice.kbId, choice.indexRevision, choice.name);
-    edit(choice.type === "plan" ? { text, intent: "plan" } : { text });
+    if (choice.type === "interview" && draft.intent !== "plan") edit({ text, intent: undefined });
+    else edit(choice.type === "plan" ? { text, intent: "plan" } : { text });
   });
   const closePicker = picker.close;
   const engine = useEngineManual({
@@ -178,10 +184,31 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const shortcut = project ? parseMainIntentShortcut(draft.text) : null;
   const intent = shortcut?.intent === "plan" ? "plan" : draft.intent;
   const text = (shortcut?.intent === "plan" ? shortcut.rest : draft.text).trim();
+  const interview = project && parseGrillMeCommand(text);
   const hasPayload = !!text || hasFiles;
-  // Guidance only carries text. Never silently drop a selected per-task option.
+  const shared = snapshot.composerPreferences;
+  const preferences = shared === undefined ? draft.localPreferences : shared;
+  const webSearchEnabled = preferences?.webSearchEnabled === true;
+  const preferSubagents = project && preferences?.preferSubagents === true;
+  const unavailable = !sessionTarget || shared === null || (!!shared && disabled);
+  const collaborationLocked = !!shared && (isGenerating || snapshot.agentStatus === "running");
+  async function togglePreference(preference: keyof RemoteComposerPreferences) {
+    if (unavailable || !sessionTarget || (preference === "preferSubagents" && collaborationLocked)) return;
+    setPopup(undefined);
+    const enabled = !preferences?.[preference];
+    if (shared === undefined) {
+      edit({ localPreferences: { ...draft.localPreferences, [preference]: enabled }, preferencesEdited: true });
+      return;
+    }
+    const ack = await send(commandId => ({
+      type: "set_composer_preference", commandId, target: sessionTarget, preference, enabled,
+    }));
+    if (ack?.ok) edit({ preferencesEdited: true });
+  }
+  // Guidance only carries text. Inherited session defaults do not change a
+  // running turn. A fresh selection belongs on a queued instruction.
   const canGuide = isGenerating && snapshot.canGuide && guidanceTarget && !hasFiles &&
-    !draft.modelId && !intent && !draft.webSearchEnabled && !draft.preferSubagents;
+    !draft.modelId && !intent && !interview && !(draft.preferencesEdited && (webSearchEnabled || preferSubagents));
   const disabledSend = disabled || !sessionTarget || uploading || !hasPayload;
 
   async function submit(action: Submission["type"] = "send_instruction") {
@@ -198,8 +225,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
             type: "send_instruction", commandId, clientSubmissionId: commandId, target: sessionTarget,
             text, mode: isGenerating ? "queue" : "send", modelId: draft.modelId,
             explicitIntent: intent, images: draft.images, contextMentions: draft.files, attachedFiles: [],
-            webSearchEnabled: !!draft.webSearchEnabled,
-            preferSubagents: !!draft.preferSubagents,
+            webSearchEnabled, preferSubagents,
             knowledgeReferences: draft.knowledge.map(({ kbId, indexRevision }) => ({ kbId, indexRevision })),
           };
       pending[action] = command;
@@ -250,7 +276,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const imageTitle = zh ? "添加图片" : "Attach images";
   const placeholder = !sessionTarget ? (zh ? "请选择或新建会话" : "Choose or create a session")
     : !project ? (zh ? "输入需求..." : "Describe what you need...")
-    : (zh ? "输入需求，/ 选择计划，# 选择资料..." : "Describe what you need, / for plans, # for references...");
+    : (zh ? "输入需求，/ 选指令，# 选资料…" : "Describe what you need, / for shortcuts, # for references...");
   const ModeIcon = intent === "plan" ? IconNote : intent === "chat" ? IconChat : intent === "execute" ? IconZap : IconParameter;
   const selectMode = (next: Draft["intent"]) => {
     edit({ intent: next, ...(shortcut?.intent === "plan" ? { text: shortcut.rest } : {}) });
@@ -355,7 +381,8 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
             </div>
             <p><IconPlus className="icon" />{zh ? "添加图片，也可以直接粘贴。" : "Attach images or paste them into your message."}</p>
             {project && <>
-              <p><IconNote className="icon" />{zh ? "输入 /计划 或按 Shift + Tab，先审阅计划再执行。" : "Use /plan or Shift + Tab to review a plan before execution."}</p>
+              <p><IconNote className="icon" />{zh ? "输入 /计划 或按 Shift + Tab 起草计划。生成后，点顶部「计划」查看详情。" : "Use /plan or Shift + Tab to draft a plan. Open Plan in the title bar to see it."}</p>
+              <p><IconSubagent className="icon" />{zh ? "开启优先协作后，主智能体写代码时可让子智能体检查测试遗漏。联网搜索和优先协作会保留在当前会话，供后续发送和排队使用。" : "Enable delegation to let a subagent review test coverage while the lead agent codes. Search and delegation stay selected for new and queued messages in this session."}</p>
               <p><IconAt className="icon" />{zh ? "输入 @ 引用项目文件，输入 # 引用知识库。" : "Type @ to reference project files or # to select a knowledge base."}</p>
             </>}
             <p><IconZap className="icon" />{zh ? "执行时，用闪电图标发送文字引导当前任务，用箭头排队。" : "During a run, use the bolt to guide with text or the arrow to queue."}</p>
@@ -368,14 +395,17 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
               aria-expanded={project ? popup === "attachments" : undefined}
               onClick={project ? () => toggle("attachments") : pickImage}><IconPlus className="icon" /></button>
             <button className="panel-tab-icon-button" data-testid="composer-web-search-toggle"
-              disabled={!sessionTarget} aria-pressed={!!draft.webSearchEnabled} {...iconLabel(zh ? "联网搜索" : "Search web")}
-              onClick={() => { setPopup(undefined); edit({ webSearchEnabled: !draft.webSearchEnabled }); }}>
+              disabled={unavailable} aria-pressed={webSearchEnabled} {...iconLabel(zh ? "联网搜索" : "Search web")}
+              onClick={() => void togglePreference("webSearchEnabled")}>
               <IconGlobe className="icon" /></button>
             {project && <button className="panel-tab-icon-button" data-testid="composer-subagent-preference-toggle"
-              disabled={!sessionTarget} aria-pressed={!!draft.preferSubagents} {...iconLabel(zh ? "优先协作" : "Delegate")}
-              onClick={() => { setPopup(undefined); edit({ preferSubagents: !draft.preferSubagents }); }}>
+              disabled={unavailable || collaborationLocked} aria-pressed={preferSubagents} {...iconLabel(zh ? "优先协作" : "Delegate")}
+              aria-description={collaborationLocked ? (zh ? "本轮结束后可更改优先协作" : "Change delegation after the current run") : undefined}
+              onClick={() => void togglePreference("preferSubagents")}>
               <IconSubagent className="icon" /></button>}
-            <AutoReviewButton snapshot={snapshot} disabled={disabled} send={send} />
+            <AutoReviewButton snapshot={snapshot} disabled={disabled} send={send}
+              open={popup === "permissions"}
+              onOpenChange={open => open ? toggle("permissions") : setPopup(previous => previous === "permissions" ? undefined : previous)} />
             {showEngine && engine.trigger}
             {(!project || showHelp) && <button className="panel-tab-icon-button" data-testid="composer-help-button" {...iconLabel(helpTitle)}
               aria-expanded={popup === "help"} aria-controls="main-onboarding-panel" onClick={() => toggle("help")}>

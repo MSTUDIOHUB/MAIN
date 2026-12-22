@@ -78,6 +78,8 @@ export interface SubmissionRuntimeContext {
   runWorkspace: string | undefined;
   runSessionKey: string;
   runSessionEpoch?: string;
+  fullAccess?: boolean;
+  globalChatRoot?: string;
   runSessionId: number | null | undefined;
   runScopeKey: string;
   phaseLanguage: "zh" | "en";

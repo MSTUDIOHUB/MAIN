@@ -314,6 +314,10 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     const selected = page.getByTestId("session-item-9101");
     const background = page.getByTestId("session-item-9102");
     const selectedBackground = /(?:^|\s)bg-\[#18181b\](?:\s|$)/;
+    const project = page.getByTestId("sidebar-workspace-row").filter({ has: page.getByText("DataFiles", { exact: true }) });
+    await expect(project).toHaveAttribute("data-active", "true");
+    await expect(project).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(selected).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
     await expect(selected).toHaveClass(selectedBackground);
     await expect(background).toBeVisible();
     await expect(background).not.toHaveClass(selectedBackground);
@@ -448,7 +452,7 @@ test("background global chat pending decision does not surface in the active pro
   const globalSessionRow = page.getByTestId("session-item-9201");
   const projectSessionRow = page.getByTestId("session-item-9101");
 
-  await expect(workspaceRow).toHaveClass(/bg-\[#18181b\]/);
+  await expect(workspaceRow).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(workspaceRow.getByTestId("sidebar-workspace-icon")).toHaveClass(/theme-text/);
   await expect(projectSessionRow).toHaveClass(/bg-\[#18181b\]/);
   await expect(page.getByTestId("execution-capsule-pending-run-decision")).toHaveCount(0);

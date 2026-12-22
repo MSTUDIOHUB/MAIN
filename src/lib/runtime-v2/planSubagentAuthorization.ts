@@ -11,6 +11,7 @@ import {
   deriveRuntimeV2PlanSourceFreshness,
   resolveRuntimeV2PlanMutationScope,
 } from "./planExecution";
+import { userWriteDirectoryRejection } from "./userWriteDirectory";
 import { isApprovedSameTurnDefectCorrection } from "./reviewFindings";
 import type {
   RuntimeV2PlanReviewCommit,
@@ -35,6 +36,7 @@ export interface RuntimeV2WriteDelegationDecision {
     | "prerequisite_dependency_pending"
     | "operation_mismatch"
     | "outside_approved_plan"
+    | "user_write_directory"
     | "execution_contract_required"
     | "outside_execution_contract"
     | "missing_source_authority";
@@ -192,6 +194,11 @@ export function authorizeRuntimeV2WriteDelegation(input: {
       readyTargets,
     };
   }
+
+  const restriction = aggregate && userWriteDirectoryRejection(aggregate, input.allowedPaths);
+  if (restriction) return {
+    allowed: false, reasonCode: "user_write_directory", message: restriction, readySteps, readyTargets,
+  };
 
   if (
     input.taskKind !== "implement" ||

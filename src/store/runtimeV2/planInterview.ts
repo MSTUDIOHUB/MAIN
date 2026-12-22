@@ -16,6 +16,17 @@ import { settlePlanPause } from "./planQuestionControl";
 import { recoverRuntimeV2PlanCheckpointBoundary, restoreRuntimeV2PlanEmergencyTerminal } from "./planCheckpointRecovery";
 import { latestPlanProviderRequestRejected, PLAN_PROVIDER_RECOVERY_STALLED, planProviderRecoveryStalled, planProviderRequestRejection } from "./planProviderFailure";
 
+export function resolveWorkspacePlanInterview(input: RuntimeV2PlanRunnerInput): RuntimeV2PlanRunnerInput {
+  // Explicit interviews on workspace plans use the same review path as
+  // Plan + Ask. Existing checkpoints retain the original deliverable.
+  if (input.context.runWorkspace && input.context.planPurpose === "plan" && !input.context.planInterviewMode &&
+      !input.context.sourcePlanDraft && !input.context.approvedPlanContinuation &&
+      !input.get().runtimeV2Checkpoints?.[input.context.turnId]) {
+    return { ...input, context: { ...input.context, planPurpose: undefined, planInterviewMode: "grill_then_plan" } };
+  }
+  return input;
+}
+
 /** One durable interview owner, shared by conceptual plans and /规则 drafts. */
 export async function runRuntimeV2PlanInterview(input: RuntimeV2PlanRunnerInput) {
   const state = input.get();
@@ -50,7 +61,11 @@ export async function runRuntimeV2PlanInterview(input: RuntimeV2PlanRunnerInput)
         (event.type === "command.scheduled" && event.command.payload.runtimeOwnedPlanArtifact === true)
       ))
   );
-  if (existing && !existing.aggregate.planPurpose && (input.context.runWorkspace || !hasDocumentInterviewTrace)) return null;
+  // An Ask-only turn shares the read-only owner and questionnaire ledger,
+  // but has no document deliverable. Preserve historical document choices.
+  const interviewMode = existing ? existing.aggregate.planInterviewMode : input.context.planInterviewMode;
+  const askOnly = interviewMode === "grill" && !existing?.aggregate.planPurpose;
+  if (!askOnly && existing && !existing.aggregate.planPurpose && (input.context.runWorkspace || !hasDocumentInterviewTrace)) return null;
   const hasExplicitInterview = Boolean(
     existing?.aggregate.planPurpose ||
     input.context.planPurpose ||
@@ -58,9 +73,8 @@ export async function runRuntimeV2PlanInterview(input: RuntimeV2PlanRunnerInput)
   );
   // Ordinary workspace /plan runs go directly to the unified WorkPlan runner,
   // where the model decides whether genuine ambiguity warrants ask_plan_questions.
-  if (!hasExplicitInterview && input.context.runWorkspace) return null;
-  const interviewMode = existing?.aggregate.planInterviewMode ?? input.context.planInterviewMode;
-  const resolvedPurpose = interviewMode === "grill_then_plan" ? undefined : existing
+  if (!askOnly && !hasExplicitInterview && input.context.runWorkspace) return null;
+  const resolvedPurpose = askOnly || interviewMode === "grill_then_plan" ? undefined : existing
     ? existing.aggregate.planPurpose || (interviewQuestions.length > 0 ? "plan" : undefined)
     : input.context.planPurpose;
   input = {
@@ -108,7 +122,7 @@ export async function runRuntimeV2PlanInterview(input: RuntimeV2PlanRunnerInput)
   if (paused) return paused;
   const initial = questions[0];
   const confirmed = ledger.snapshot()!.events.find(event => event.type === "run.decision_recorded" && initial?.type === "run.paused" && event.requestId === initial.blocker.requestId);
-  if (confirmed?.type === "run.decision_recorded" && confirmed.answer?.answers.find(answer => answer.questionId === "result_kind")?.selectedValues.includes("executable")) return null;
+  if (!askOnly && initial?.type === "run.paused" && initial.blocker.questionnaire?.purpose === "plan_confirmation" && confirmed?.type === "run.decision_recorded" && confirmed.answer?.answers.find(answer => answer.questionId === "result_kind")?.selectedValues.includes("executable")) return null;
   return await runPlanDocumentInterview({ input, ledger, turn: identity.turn, run: identity.run, objective: turn.userPrompt });
   } catch (error) {
     if (!ledger.snapshot()?.run) throw error;

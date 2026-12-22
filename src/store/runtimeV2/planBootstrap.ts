@@ -311,7 +311,8 @@ async function prepareRuntimeV2Plan({ input, initialState, turn, identity, ledge
     } : {
       acceptanceCriteria: admission.acceptanceCriteria.map(criterion => criterion.text),
       acceptanceCriterionIds: admission.acceptanceCriteria.map(criterion => criterion.id),
-      acceptanceEvidenceRequirements: admission.acceptanceCriteria.map(criterion => criterion.evidenceRequirement || "behavioral" as const),
+      // Keep slots aligned across restore. Null means no prescribed evidence level.
+      acceptanceEvidenceRequirements: admission.acceptanceCriteria.map(criterion => criterion.evidenceRequirement ?? null),
     };
     await ledger.append({
       type: "turn.admitted",

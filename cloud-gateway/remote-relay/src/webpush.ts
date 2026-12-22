@@ -57,7 +57,7 @@ export function buildPushNotificationMetadata(input: {
   if (typeof input.badge === "number" && Number.isFinite(input.badge)) {
     payload.badge = Math.max(0, Math.floor(input.badge));
   }
-  if (typeof input.toolName === "string" && input.toolName.trim()) {
+  if (input.event !== "system_permission" && typeof input.toolName === "string" && input.toolName.trim()) {
     payload.toolName = input.toolName.trim().slice(0, 64);
   }
   return JSON.stringify(payload);

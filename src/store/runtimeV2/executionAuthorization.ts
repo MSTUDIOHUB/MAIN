@@ -1,3 +1,4 @@
+import { fullAccessCriticalShellDecision, resolveRuntimeV2FullAccessBuiltIn, resolveRuntimeV2ShellTarget } from "./executionFullAccess";
 import { isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import {
   getLocalFileReadPathForToolCall,
@@ -6,6 +7,7 @@ import {
 } from "../../lib/toolCapabilities";
 import { isolatedTestPreflight, shellPermissionPreflight } from "../../lib/ipc";
 import { parseApplyPatch } from "../../lib/applyPatchTool";
+import { pendingValidationFailures, sameUnavailableValidation } from "../../lib/runtime-v2/validationRetry";
 import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import {
   canApplyShellAutoReview,
@@ -44,9 +46,6 @@ import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationReject
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
 } from "./executionContract";
-import {
-  deriveRuntimeV2ValidationCorrectionWindow,
-} from "./executionValidationCorrection";
 import {
   authorizationFor,
   isolatedRequestForReview,
@@ -112,9 +111,6 @@ export function validateToolAgainstPhaseAndPlan(input: {
       job.taskKind === "implement" &&
       job.accessMode === "write",
   );
-  const validationCorrection = aggregate?.strategy === "execute"
-    ? deriveRuntimeV2ValidationCorrectionWindow(aggregate)
-    : null;
   const authorization = authorizationFor(input.ports);
   const catalogSource = runtimeV2CatalogToolSource(
     authorization,
@@ -195,13 +191,13 @@ export function validateToolAgainstPhaseAndPlan(input: {
     }
     if (aggregate?.strategy === "execute") {
       if (
-        validationCorrection?.validationCommandUnavailable &&
-        command === validationCorrection.failedValidationCommand
+        pendingValidationFailures(aggregate).some(failure =>
+          sameUnavailableValidation(aggregate, failure, input.args, input.command.payload.projectValidationManifestVersion))
       ) {
         return {
           allowed: false,
           reason:
-            `有限验证命令 ${JSON.stringify(command)} 已在当前工作区证明无法执行；请选择另一个有限 build、test、lint、typecheck、check 或行为断言。`,
+            `上次在目录 ${JSON.stringify(getShellToolCwd(input.args))} 启动 ${JSON.stringify(command)} 时失败。请核对项目脚本、工作目录和依赖。可在授权范围内纠正目录，仍须满足原验收要求。`,
           failureKind: "not_authorized",
           reasonCode: "failed_validation_command_repeated",
         };
@@ -360,10 +356,15 @@ export async function authorizeToolForCurrentTurn(
     reason: `TURN_CAPABILITY_RESTRICTED: ${restriction}`,
     allowExternalLocalRead: false,
   };
+  const { fullAccess, denial: globalDenial } = resolveRuntimeV2FullAccessBuiltIn(
+    input, catalogResolution.entry.source, catalogResolution.entry.executionName, scopedCall?.command,
+  );
+  if (globalDenial) return globalDenial;
   const localFileReadPath = getLocalFileReadPathForToolCall(
     exposedName,
     args,
     input.context.runWorkspace,
+    fullAccess,
   );
   // Approval changes whether the call needs review; it must not erase the
   // fact that execution still crosses the workspace boundary. Preserve the
@@ -460,16 +461,16 @@ export async function authorizeToolForCurrentTurn(
       ? isolatedRequestForReview(aggregate, input.context, scopedCall?.command, args) : undefined;
     if (local && "denial" in local) return local.denial;
     const isolatedRequest = local?.request;
+    const target = resolveRuntimeV2ShellTarget(input, scopedCall?.command, exposedName, fullAccess);
+    if ("denial" in target) return target.denial;
     const shell = await resolveShellAutoApproval({
       toolName: exposedName,
       args: isolatedRequest ? { ...isolatedRequest } : args,
-      workspace: input.context.runWorkspace || "",
+      workspace: target.workspace,
       preflight: isolatedRequest
-        ? () => isolatedTestPreflight(input.context.runWorkspace || "", isolatedRequest)
-        : scopedCall?.command.kind === "execute_validation"
-        ? (command, workspace) => shellPermissionPreflight(command, workspace, {
-          cwd: getShellToolCwd(args),
-        })
+        ? () => isolatedTestPreflight(target.workspace, isolatedRequest)
+        : target.fullCommand || scopedCall?.command.kind === "execute_validation"
+        ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: getShellToolCwd(args), ...(target.fullCommand ? { fullAccess: true } : {}) })
         : shellPermissionPreflight,
     });
     if (shell.error || shell.decision?.decision === "deny") {
@@ -481,6 +482,8 @@ export async function authorizeToolForCurrentTurn(
       };
     }
     const binding = isolatedRequest ? { isolatedRequest } : {};
+    const critical = fullAccessCriticalShellDecision(target.fullCommand, shell.decision, authorization.policy.disabledRiskLevels, manualReview);
+    if (critical) return critical;
     if (manualReview) return { ...manualReview, ...binding, ...(shell.decision ? { shellPermissionDecision: shell.decision } : {}) };
     const autoReviewAllowed = state.autoApproveTools === true &&
       isAllowedBySessionAutoApprove(

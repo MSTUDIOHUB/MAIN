@@ -16,6 +16,7 @@ import {
   type ContextMemoryState,
 } from "../../lib/contextMemory";
 import { resolveWorkspaceAwareWorkflowMode } from "../../lib/runIntent";
+import { normalizeWebSearchAppConfig } from "../../lib/networkRead";
 
 export const PROVIDER_COMPATIBILITY_FORCE_XML_TTL_MS = 12 * 60 * 1000;
 export const PROVIDER_COMPATIBILITY_NATIVE_RECOVERY_SUCCESS_STREAK = 2;
@@ -117,6 +118,7 @@ export const createConfigSlice = (set: any, _get: any) => ({
         toolFeedbackFormat: normalizeToolFeedbackFormat(nextConfig.toolFeedbackFormat, s.config.toolFeedbackFormat),
         reasoningDisplay: normalizeReasoningDisplay(nextConfig.reasoningDisplay, s.config.reasoningDisplay),
         local: normalizeLocalConfig(nextConfig.local, s.config.local),
+        webSearch: normalizeWebSearchAppConfig(nextConfig.webSearch, s.config.webSearch),
       };
       const runtimeLaneKey = resolveRuntimeLaneKey(normalizedConfig);
       return {

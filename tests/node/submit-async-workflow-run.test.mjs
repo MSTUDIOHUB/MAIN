@@ -2269,3 +2269,55 @@ test("the user's explicit offline Editor restriction reaches discovery at worksp
   assert.equal(requests.length, 1);
   assert.equal(requests[0].avoidUnityEditor, true);
 });
+
+test("only local submissions can carry an active workspace Full Access grant", async () => {
+  for (const [active, options, remoteFeishu, expected] of [
+    [true, {}, undefined, true],
+    [false, { fullAccess: true }, undefined, false],
+    [true, { remoteWebSubmission: true }, undefined, false],
+    [true, { suppressFullAccess: true }, undefined, false],
+    [true, {}, { chatId: "remote" }, false],
+  ]) {
+    let captured;
+    const harness = createHarness({ state: { fullAccess: active }, input: {
+      options, remoteFeishu, mentionSnapshot: [], attachedFilesSnapshot: [],
+      phaseRunners: { runRuntime: async ({ context }) => { captured = context; return true; } },
+    } });
+    await runSubmitAsyncWorkflowRun(harness.input);
+    assert.equal(captured.fullAccess === true, expected);
+  }
+});
+
+test("Global Chat resolves only its own temporary native root for local file tasks with Full Access", async t => {
+  const ipc = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/ipc.ts"));
+  const root = "/tmp/MAIN/chat-sessions/7";
+  const scope = "__MAIN_GLOBAL_CHAT__";
+  const key = scope + ":7";
+  const resolveRoot = t.mock.method(ipc, "getChatTempRoot", async session => {
+    assert.equal(session, key);
+    return root;
+  });
+  for (const [intent, enabled, options, expectRoot] of [
+    ["execute", true, {}, true],
+    ["analyze", true, {}, true],
+    ["respond", true, {}, false],
+    ["plan", true, {}, false],
+    ["execute", false, { fullAccess: true, globalChatRoot: "/wrong" }, false],
+    ["execute", true, { remoteWebSubmission: true }, false],
+    ["execute", true, { suppressFullAccess: true }, false],
+  ]) {
+    let captured;
+    const before = resolveRoot.mock.callCount();
+    const harness = createHarness({ state: { fullAccess: enabled }, input: {
+      runWorkspace: "", runSessionKey: key, runScopeKey: scope, runtimeRunIntent: intent, effectiveRunIntent: intent,
+      options, mentionSnapshot: [], attachedFilesSnapshot: [],
+      phaseRunners: { runRuntime: async ({ context }) => { captured = context; return true; } },
+    } });
+    await runSubmitAsyncWorkflowRun(harness.input);
+    assert.equal(captured.runWorkspace, "");
+    assert.equal(captured.runScopeKey, scope);
+    assert.equal(captured.fullAccess === true, expectRoot, intent);
+    assert.equal(captured.globalChatRoot, expectRoot ? root : undefined);
+    assert.equal(resolveRoot.mock.callCount() - before, Number(expectRoot));
+  }
+});

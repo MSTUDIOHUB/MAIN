@@ -18,11 +18,15 @@ test("local concurrency estimates follow pressure while the manual cap stays vis
   for (const [theme, pressure, available] of [
     ["light", "normal", 3], ["dark", "warning", 24], ["black", "critical", 24],
   ] as const) {
-    await page.getByTestId("settings-tab-general").click();
+    await page.getByTestId("settings-tab-appearance").click();
     await page.getByTestId(`theme-mode-${theme}`).click();
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     const english = theme === "black";
-    if (english) await page.locator("select:has(option[value=en])").selectOption("en");
+    if (english) {
+      await page.getByTestId("settings-tab-general").click();
+      await page.locator("#settings-language").selectOption("en");
+      await expect(page.getByTestId("settings-tab-appearance")).toHaveText("Appearance");
+    }
     await page.evaluate(({ pressure, available }) => {
       (window as any).__TAURI_INTERNALS__.memory = {
         total_bytes: 64 * 1024 ** 3, available_bytes: available * 1024 ** 3, pressure_level: pressure,

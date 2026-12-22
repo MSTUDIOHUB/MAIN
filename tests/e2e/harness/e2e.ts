@@ -9178,7 +9178,7 @@ function seedRealOmlxPlanFlowScenario() {
       activeSessionByWorkspace: { [GLOBAL_CHAT_KEY]: sessionId },
       currentSessionId: sessionId, planLifecycle: createPlanLifecycleState({ sessionKey: chatSessionKey, sessionEpoch, updatedAt: now }),
       runtimeV2Checkpoints: {}, taskFlow: [], agentMessages: [], conversationTurns: [], currentTurnId: null,
-      webSearchEnabled: web, webSearchProvider: provider, showPlanPanel: false,
+      webSearchEnabled: web, webSearchProvider: provider, webSearchSelection: { mode: "pinned", provider, engines: [provider] }, showPlanPanel: false,
     }));
   };
   bridge.sendReadOnlyMessage = (text: string, interpretIntent = false) => {

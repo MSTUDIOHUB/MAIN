@@ -1,7 +1,7 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import { hasConfirmedPlanInterview } from "../../lib/planDecisionJournal";
 import { formatPlanSubmissionDiagnostics, type PlanSubmissionDiagnostic } from "../../lib/planDrafts";
-import { normalizeUserQuestionnaire, validateUserQuestionnaireDefinition, userQuestionnaireDefinitionFeedback,
+import { validateUserQuestionnaireDefinition, userQuestionnaireDefinitionFeedback,
   type UserQuestion, type UserQuestionnaire } from "../../lib/userQuestions";
 import { confirmedUserQuestionAnswers, userQuestionDefinitionKey } from "../../lib/userQuestionHistory";
 import type { RuntimeV2NormalizedToolCall, RuntimeV2RunIdentity, TurnAggregateV1 } from "../../lib/runtime-v2";
@@ -68,16 +68,6 @@ export function withDefaultCustomOtherOption(
   });
 }
 
-function withPlanResultQuestion(input: RuntimeV2PlanRunnerInput, questionnaire: UserQuestionnaire): UserQuestionnaire | null {
-  const zh = input.context.phaseLanguage === "zh";
-  const rules = input.context.planPurpose === "rules";
-  return normalizeUserQuestionnaire({ ...questionnaire, purpose: rules ? "rules_interview" : "plan_confirmation",
-    questions: [...questionnaire.questions.filter(question => question.id !== "result_kind"),
-      ...(!rules ? [{ id: "result_kind", prompt: zh ? "这次需要什么结果？" : "What should this turn deliver?", selectionMode: "single", required: true,
-        options: [{ id: "document", label: zh ? "形成并保存计划文档" : "Save a plan document" }, ...(input.context.runWorkspace ? [{ id: "executable", label: zh ? "形成可审核的实施计划（之后另行批准执行）" : "Prepare an implementation plan for separate approval" }] : [])] }] : []),
-    ] });
-}
-
 async function pausePlanQuestionnaire(input: RuntimeV2PlanRunnerInput, ledger: PlanLedger, run: RuntimeV2RunIdentity, questionnaire: UserQuestionnaire) {
   const signal = input.context.abortCtrl.signal;
   signal.throwIfAborted();
@@ -112,8 +102,8 @@ export async function pausePlanVerificationConfirmation(input: {
     .slice(0, 2);
   const summary = [
     zh
-      ? "当前工作区缺少可自动运行的 pass/fail 测试命令。"
-      : "The current workspace has no runnable pass/fail automated test command.",
+      ? "当前计划里的检查还不能证明全部验收要求。"
+      : "The proposed checks do not yet cover all acceptance criteria.",
     ...(diagnosticSummary ? [diagnosticSummary] : []),
     ...(proposedOutcomes.length ? [`${zh ? "当前方案中的检查说明" : "Proposed checks"}: ${proposedOutcomes.join(" / ")}`] : []),
   ].join("\n");
@@ -124,7 +114,7 @@ export async function pausePlanVerificationConfirmation(input: {
     summary,
     questions: [{
       id: PLAN_VERIFICATION_POLICY_QUESTION_ID,
-      prompt: zh ? "当前计划缺少自动测试命令，希望如何继续？" : "No runnable automated test command is available. How should this plan proceed?",
+      prompt: zh ? "希望如何补全验收？" : "How should the remaining checks be handled?",
       selectionMode: "single",
       required: true,
       allowText: false,
@@ -238,7 +228,6 @@ export async function handlePlanQuestionTool(input: {
   run: RuntimeV2RunIdentity;
   call: RuntimeV2NormalizedToolCall;
   messages: AgentMessage[];
-  includeResultChoice?: boolean;
   receiptAlreadySettled?: boolean;
   joinChildren: () => Promise<boolean>;
 }) {
@@ -267,17 +256,10 @@ export async function handlePlanQuestionTool(input: {
     await respond("failed", userQuestionnaireDefinitionFeedback(checked.issue));
     return null;
   }
-  const modelQuestionnaire: UserQuestionnaire = {
+  const questionnaire: UserQuestionnaire = {
     ...checked.questionnaire,
     questions: withDefaultCustomOtherOption(checked.questionnaire.questions, rawQuestions),
   };
-  const questionnaire = input.includeResultChoice && revision === 1
-    ? withPlanResultQuestion(runner, modelQuestionnaire) : modelQuestionnaire;
-  if (!questionnaire) {
-    await respond("failed", userQuestionnaireDefinitionFeedback({ path: "questions", message: "Provide a specific decision owned by the user." }));
-    return null;
-  }
-
   const confirmed = confirmedUserQuestionAnswers(aggregate, run);
   const answers = questionnaire.questions.flatMap(question => {
     const answer = confirmed.get(userQuestionDefinitionKey(question));

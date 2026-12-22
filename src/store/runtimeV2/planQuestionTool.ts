@@ -1,12 +1,15 @@
+import { hasConfirmedPlanInterview } from "../../lib/planDecisionJournal";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import type { RuntimeV2NormalizedProviderResult, TurnAggregateV1 } from "../../lib/runtime-v2";
 
 export const ASK_PLAN_QUESTIONS = "ask_plan_questions";
-export const PLAN_CLARIFICATION_GUIDANCE = "Inspect only enough to distinguish plausible choices. As soon as an unresolved choice would materially change user-visible behavior, scope, or what passes acceptance, use ask_plan_questions in a single focused round before drafting the implementation or detailed validation. Ask only about decisions that the request, confirmed answers, and safe reads cannot settle. Explain why they matter and give 2-3 concrete options when available (recommended first). Continue directly for routine implementation defaults that preserve the requested outcomes. Apply this through discovery, synthesis, and revision. Answers never approve execution.";
+export const PLAN_CLARIFICATION_GUIDANCE = "Inspect only enough to distinguish plausible choices. As soon as an unresolved choice would materially change user-visible behavior, scope, or what passes acceptance, use ask_plan_questions in a single focused round before drafting the implementation or detailed validation. Ask only about decisions that the request, confirmed answers, and safe reads cannot settle. Explain why they matter and give 2-3 concrete options when available (recommended first). Continue directly for routine implementation defaults that preserve the requested outcomes. Apply this through discovery, synthesis, and revision. Answers never approve execution. The deliverable is already selected. Do not ask the user to choose between a document and an executable plan.";
 export const REQUIRED_PLAN_INTERVIEW_GUIDANCE = "The user selected both Plan and Ask. Use ask_plan_questions and receive an answer before submitting the plan. Ask about the highest-impact decision the user owns, use safe reads to resolve facts, and use the confirmed answer in the plan. The Plan selection already determines the deliverable.";
 
 export function hasExecutablePlanChoice(aggregate: TurnAggregateV1): boolean {
   if (aggregate.events.some(event => event.type === "turn.admitted" && !!event.sourcePlanDraft)) return true;
+  if (aggregate.planInterviewMode === "grill_then_plan") return hasConfirmedPlanInterview(aggregate);
+  // Pre-existing decisions from checkpoints that offered a result type.
   const confirmation = aggregate.events.find(event => event.type === "run.paused" && event.blocker.questionnaire?.purpose === "plan_confirmation");
   return confirmation?.type === "run.paused" && aggregate.events.some(event =>
     event.type === "run.decision_recorded" && event.requestId === confirmation.blocker.requestId && event.choice !== "stop" &&
@@ -47,7 +50,7 @@ export const PLAN_QUESTION_TOOL: ToolDefinition = {
   type: "function",
   function: {
     name: ASK_PLAN_QUESTIONS,
-    description: "Ask about unresolved decisions that would change the plan. Group related questions and explain why they matter. Answers never approve execution.",
+    description: "Ask about unresolved decisions that would change the requested outcome. Group related questions and explain why they matter. Answers never approve execution.",
     parameters: {
       type: "object",
       properties: {

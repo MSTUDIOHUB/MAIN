@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 
 test.use({ viewport: { width: 1500, height: 900 } });
@@ -30,6 +31,7 @@ test.beforeEach(async ({ page }) => {
     };
     const openExternalCalls: string[] = [];
     const openExternalFailures: Record<string, string> = {};
+    const imageReads: string[] = [];
     const fileReads: Array<{ path: string; startLine: number }> = [];
     let releaseFirstFileRead: (() => void) | undefined;
     let holdFirstFileRead = false;
@@ -55,7 +57,7 @@ test.beforeEach(async ({ page }) => {
 
     (window as any).__FILE_PANEL_TEST__ = {
       deleteCalls,
-      fileReads,
+      fileReads, imageReads,
       holdFirstFileRead() {
         holdFirstFileRead = true;
       },
@@ -176,6 +178,13 @@ test.beforeEach(async ({ page }) => {
       }
       if (cmd === "glob_search" && args?.workspace === workspace && args?.pattern === "**/helper.ts") {
         return ["src/utils/helper.ts"];
+      }
+      if (cmd === "read_workspace_image") {
+        const path = String(args?.path ?? "");
+        if (args?.workspace !== workspace || !path.startsWith(workspace + "/")) throw new Error("wrong workspace");
+        imageReads.push(path);
+        if (path.endsWith("broken.icns")) throw new Error("无法解码此 ICNS 图标");
+        return files[path];
       }
       if (cmd === "read_file_window") {
         const requestedPath = String(args?.path ?? "");
@@ -351,13 +360,31 @@ test("a late file preview response leaves the latest chat link's line selected",
   await expect(panel.getByText(/function main/)).toHaveCount(0);
 });
 
-test("a chat image reference uses the workspace-verified asset path", async ({ page }) => {
-  const chat = await showAssistantMarkdown(page, "截图见 `overview.png`。");
-  const imagePath = await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.addRootFile("overview.png", "mock image bytes"));
-  await chat.getByRole("link", { name: "overview.png", exact: true }).click();
-  const preview = page.getByTestId("file-panel").locator('img[alt="overview.png"]');
-  await expect(preview).toHaveAttribute("src", `asset://localhost/${imagePath}`);
-  expect(await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.fileReads)).not.toContainEqual({ path: imagePath, startLine: 1 });
+test("workspace images and ICNS chat links use the scoped preview instead of reading text", async ({ page }, testInfo) => {
+  const chat = await showAssistantMarkdown(page, "截图见 `overview.png`。图标 `Main.ICNS` 和 `broken.icns`。");
+  const png = "data:image/png;base64," + readFileSync("src-tauri/icons/128x128.png").toString("base64");
+  const panel = page.getByTestId("file-panel");
+  for (const name of ["overview.png", "Main.ICNS", "broken.icns"]) {
+    const path = await page.evaluate(([file, data]) => (window as any).__FILE_PANEL_TEST__.addRootFile(file, data), [name, png]);
+    await chat.getByRole("link", { name, exact: true }).click();
+    if (name === "broken.icns") {
+      await expect(panel.getByRole("alert")).toContainText("无法解码");
+      await expect(panel.getByRole("button", { name: "使用系统默认应用打开文件" })).toBeVisible();
+    } else {
+      const preview = panel.getByRole("img", { name, exact: true });
+      await expect(preview).toHaveJSProperty("naturalWidth", 128);
+      await expect(preview).toBeVisible();
+      if (name === "Main.ICNS") {
+        for (const mode of ["light", "dark", "black"]) {
+          await page.evaluate(theme => (window as any).__CODELY_E2E__.setThemeMode(theme), mode);
+          await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
+          await panel.screenshot({ path: testInfo.outputPath(`icon-${mode}.png`), animations: "disabled" });
+        }
+      }
+    }
+    expect(await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.imageReads)).toContain(path);
+  }
+  expect(await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.fileReads)).toEqual([]);
 });
 
 test("large file viewer renders a bounded window and loads the next window on demand", async ({ page }) => {

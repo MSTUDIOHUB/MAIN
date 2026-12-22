@@ -19,132 +19,16 @@ import WorkspaceTreePanel from "./WorkspaceTreePanel";
 import ToggleSwitch from "./ToggleSwitch";
 import { useAppStore } from "../store/useAppStore";
 import { useActiveThemePalette, useEffectiveThemeMode } from "./useThemePalette";
-import { getFilePreviewStrategy, IMAGE_FILE_EXTENSIONS } from "../lib/filePreviewStrategy";
-import { getFileMetadata } from "../lib/ipc";
+import { getFilePreviewStrategy } from "../lib/filePreviewStrategy";
+import {
+  getFileCategory, getFileExtension, getFileName, getJsonPreview, getLanguageFromPath,
+  getTablePreview, looksBinary, MAX_TABLE_PREVIEW_ROWS, type FileCategory,
+} from "../lib/filePreviewContent";
+import { getFileMetadata, readWorkspaceImage } from "../lib/ipc";
 import { useExternalFileOpen } from "../lib/useExternalFileOpen";
 
 const CODE_FONT_FAMILY = "'JetBrains Mono', 'Fira Code', Menlo, Monaco, 'Courier New', monospace";
-const MAX_TABLE_PREVIEW_ROWS = 80;
-const MAX_TABLE_PREVIEW_COLUMNS = 24;
-type FileCategory = "markdown" | "image" | "binary" | "json" | "table" | "config" | "unity" | "code";
 type FileViewMode = "preview" | "raw";
-
-const EXT_LANG_MAP: Record<string, string> = {
-  ts: "typescript", tsx: "tsx", js: "javascript", jsx: "jsx",
-  html: "html", htm: "html", css: "css", scss: "scss", sass: "sass", less: "less",
-  vue: "html", svelte: "html",
-  c: "c", h: "c", cpp: "cpp", cc: "cpp", cxx: "cpp", hpp: "cpp",
-  cs: "csharp", csx: "csharp", csproj: "xml",
-  rs: "rust", go: "go", zig: "zig",
-  java: "java", kt: "kotlin", kts: "kotlin", scala: "scala",
-  py: "python", pyw: "python", rb: "ruby", php: "php",
-  swift: "swift", dart: "dart", lua: "lua",
-  r: "r", R: "r",
-  sh: "bash", bash: "bash", zsh: "bash", fish: "bash",
-  ps1: "powershell", psm1: "powershell",
-  clj: "clojure", cljs: "clojure", hs: "haskell", ml: "ocaml", ex: "elixir", exs: "elixir", erl: "erlang",
-  json: "json", jsonc: "json",
-  yaml: "yaml", yml: "yaml",
-  toml: "toml", ini: "ini", cfg: "ini", conf: "ini", env: "bash",
-  xml: "xml", svg: "xml", xsl: "xml", xslt: "xml",
-  sql: "sql", graphql: "graphql", gql: "graphql",
-  prisma: "prisma",
-  shader: "hlsl", hlsl: "hlsl", compute: "hlsl", cginc: "hlsl",
-  md: "markdown", mdx: "mdx",
-  tex: "latex",
-  cmake: "cmake", makefile: "makefile",
-  dockerfile: "docker", gradle: "groovy",
-  proto: "protobuf", tf: "hcl", hcl: "hcl",
-  asset: "yaml", prefab: "yaml", meta: "yaml", unity: "yaml",
-  gitignore: "bash", editorconfig: "ini",
-  lock: "json",
-};
-
-const JSON_EXTS = new Set(["json", "jsonc"]);
-const TABLE_EXTS = new Set(["csv", "tsv"]);
-const UNITY_EXTS = new Set(["asset", "prefab", "meta", "unity"]);
-const CONFIG_EXTS = new Set(["yaml", "yml", "toml", "ini", "cfg", "conf", "env", "xml", "svg", "editorconfig"]);
-const BINARY_EXTS = new Set([
-  "exe", "dll", "so", "dylib", "bin", "dat",
-  "zip", "tar", "gz", "rar", "7z", "bz2", "xz", "zst", "tgz",
-  "pdf", "doc", "docx", "xls", "xlsx", "xlsm", "ppt", "pptx", "pptm",
-  "mp3", "mp4", "avi", "mov", "mkv", "wav", "flac", "ogg", "webm", "m4a",
-  "woff", "woff2", "ttf", "otf", "eot",
-  "class", "jar", "war", "pyc", "o", "a",
-]);
-
-function getFileName(path: string): string {
-  return path.split("/").pop() || path;
-}
-
-function getFileExtension(path: string): string {
-  const fileName = getFileName(path);
-  const lowerName = fileName.toLowerCase();
-  if (lowerName.startsWith(".") && !lowerName.includes(".", 1)) return lowerName.slice(1);
-  const dotIdx = lowerName.lastIndexOf(".");
-  return dotIdx === -1 ? "" : lowerName.slice(dotIdx + 1);
-}
-
-function getLanguageFromPath(path: string): string {
-  const fileName = getFileName(path);
-  if (fileName.startsWith(".") && !fileName.includes(".", 1)) {
-    const name = fileName.slice(1).toLowerCase();
-    if (EXT_LANG_MAP[name]) return EXT_LANG_MAP[name];
-    return "text";
-  }
-
-  const lowerName = fileName.toLowerCase();
-  if (lowerName === "dockerfile" || lowerName.startsWith("dockerfile.")) return "docker";
-  if (lowerName === "makefile" || lowerName === "gnumakefile") return "makefile";
-  if (lowerName === "cmakelists.txt" || lowerName.endsWith(".cmake")) return "cmake";
-  if (lowerName === "vite.config.ts" || lowerName === "vite.config.js") return "typescript";
-  if (lowerName === "tsconfig.json" || lowerName === "tsconfig.node.json") return "json";
-  if (lowerName === "package.json" || lowerName === "package-lock.json") return "json";
-
-  const ext = getFileExtension(path);
-  if (!ext) return "text";
-  return EXT_LANG_MAP[ext] || "text";
-}
-
-function isImageFile(path: string): boolean {
-  return IMAGE_FILE_EXTENSIONS.has(getFileExtension(path));
-}
-
-function isBinaryFile(path: string): boolean {
-  const lowerName = getFileName(path).toLowerCase();
-  if (lowerName === "dockerfile" || lowerName === "makefile") return false;
-  return BINARY_EXTS.has(getFileExtension(path));
-}
-
-function getFileCategory(path: string): FileCategory {
-  if (/\.(md|mdx)$/i.test(path)) return "markdown";
-  if (isImageFile(path)) return "image";
-  if (isBinaryFile(path)) return "binary";
-  const ext = getFileExtension(path);
-  if (JSON_EXTS.has(ext)) return "json";
-  if (TABLE_EXTS.has(ext)) return "table";
-  if (UNITY_EXTS.has(ext)) return "unity";
-  if (CONFIG_EXTS.has(ext)) return "config";
-  return "code";
-}
-
-function toAssetUrl(path: string): string {
-  return `asset://localhost/${encodeURIComponent(path).replace(/%2F/g, "/").replace(/%3A/g, ":")}`;
-}
-
-function looksBinary(content: string): boolean {
-  if (!content) return false;
-  const sample = content.slice(0, 8192);
-  let nonPrintable = 0;
-  for (let i = 0; i < sample.length; i++) {
-    const code = sample.charCodeAt(i);
-    if (code === 0) return true;
-    if (code < 8 || (code >= 14 && code < 32 && code !== 10 && code !== 13 && code !== 27)) {
-      nonPrintable++;
-    }
-  }
-  return nonPrintable / sample.length > 0.1;
-}
 
 function formatFileSize(bytes: number | undefined, language: "zh" | "en"): string {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
@@ -158,187 +42,6 @@ function formatFileSize(bytes: number | undefined, language: "zh" | "en"): strin
   const precision = value >= 10 || unitIndex === 0 ? 0 : 1;
   const formatted = `${value.toFixed(precision)} ${units[unitIndex]}`;
   return language === "zh" ? formatted : formatted;
-}
-
-function stripJsonComments(input: string): string {
-  let output = "";
-  let inString = false;
-  let escaped = false;
-
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
-    const next = input[i + 1];
-
-    if (inString) {
-      output += ch;
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === "\"") inString = false;
-      continue;
-    }
-
-    if (ch === "\"") {
-      inString = true;
-      output += ch;
-      continue;
-    }
-
-    if (ch === "/" && next === "/") {
-      while (i < input.length && input[i] !== "\n" && input[i] !== "\r") i++;
-      if (i < input.length) output += input[i];
-      continue;
-    }
-
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++;
-      i += 1;
-      continue;
-    }
-
-    output += ch;
-  }
-
-  return output;
-}
-
-function stripJsonTrailingCommas(input: string): string {
-  let output = "";
-  let inString = false;
-  let escaped = false;
-
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
-
-    if (inString) {
-      output += ch;
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === "\"") inString = false;
-      continue;
-    }
-
-    if (ch === "\"") {
-      inString = true;
-      output += ch;
-      continue;
-    }
-
-    if (ch === ",") {
-      let j = i + 1;
-      while (j < input.length && /\s/.test(input[j])) j++;
-      if (input[j] === "}" || input[j] === "]") continue;
-    }
-
-    output += ch;
-  }
-
-  return output;
-}
-
-function getJsonPreview(content: string, path: string): { text: string; error: string | null } {
-  if (!content.trim()) return { text: "", error: null };
-
-  const candidates = getFileExtension(path) === "jsonc"
-    ? [stripJsonTrailingCommas(stripJsonComments(content)), content]
-    : [content, stripJsonTrailingCommas(stripJsonComments(content))];
-
-  let lastError: unknown = null;
-  for (const candidate of candidates) {
-    try {
-      return { text: JSON.stringify(JSON.parse(candidate), null, 2), error: null };
-    } catch (error) {
-      lastError = error;
-    }
-  }
-
-  return {
-    text: content,
-    error: lastError instanceof Error ? lastError.message : String(lastError || "Invalid JSON"),
-  };
-}
-
-function parseDelimitedRows(content: string, delimiter: string, maxRows: number): { rows: string[][]; truncated: boolean } {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
-
-  const pushRow = () => {
-    row.push(cell);
-    rows.push(row);
-    row = [];
-    cell = "";
-  };
-
-  for (let i = 0; i < content.length; i++) {
-    const ch = content[i];
-    const next = content[i + 1];
-
-    if (inQuotes) {
-      if (ch === "\"" && next === "\"") {
-        cell += "\"";
-        i += 1;
-      } else if (ch === "\"") {
-        inQuotes = false;
-      } else {
-        cell += ch;
-      }
-      continue;
-    }
-
-    if (ch === "\"" && cell.length === 0) {
-      inQuotes = true;
-      continue;
-    }
-
-    if (ch === delimiter) {
-      row.push(cell);
-      cell = "";
-      continue;
-    }
-
-    if (ch === "\n" || ch === "\r") {
-      pushRow();
-      if (ch === "\r" && next === "\n") i += 1;
-      if (rows.length >= maxRows) return { rows, truncated: i < content.length - 1 };
-      continue;
-    }
-
-    cell += ch;
-  }
-
-  if (cell.length > 0 || row.length > 0) pushRow();
-  return { rows, truncated: false };
-}
-
-function getTablePreview(content: string, path: string) {
-  const delimiter = getFileExtension(path) === "tsv" ? "\t" : ",";
-  const parsed = parseDelimitedRows(content, delimiter, MAX_TABLE_PREVIEW_ROWS + 1);
-  const meaningfulRows = parsed.rows.filter((row) => row.some((cell) => cell.length > 0));
-  if (meaningfulRows.length === 0) {
-    return { headers: [], rows: [], hiddenColumns: 0, truncated: false, delimiterLabel: delimiter === "\t" ? "TSV" : "CSV" };
-  }
-
-  const columnCount = Math.min(
-    MAX_TABLE_PREVIEW_COLUMNS,
-    Math.max(...meaningfulRows.map((row) => row.length)),
-  );
-  const headers = Array.from({ length: columnCount }, (_, index) => {
-    const value = meaningfulRows[0]?.[index]?.trim();
-    return value || `Column ${index + 1}`;
-  });
-  const rows = meaningfulRows.slice(1, MAX_TABLE_PREVIEW_ROWS + 1).map((sourceRow) =>
-    Array.from({ length: columnCount }, (_, index) => sourceRow[index] ?? ""),
-  );
-
-  return {
-    headers,
-    rows,
-    hiddenColumns: Math.max(0, Math.max(...meaningfulRows.map((row) => row.length)) - columnCount),
-    truncated: parsed.truncated || meaningfulRows.length > MAX_TABLE_PREVIEW_ROWS + 1,
-    delimiterLabel: delimiter === "\t" ? "TSV" : "CSV",
-  };
 }
 
 function getFileViewerPalette(isLight: boolean, codeBg: string) {
@@ -408,6 +111,28 @@ function getFileDisplayMeta(category: FileCategory, fileLang: string, filePath: 
   return { label: fileLang, Icon: IconFileCode, ...palettes.code };
 }
 
+function WorkspaceImage({ path, workspace, zh }: { path: string; workspace: string; zh: boolean }) {
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    readWorkspaceImage(path, workspace).then(
+      image => {
+        if (cancelled) return;
+        if (image?.startsWith("data:image/")) setUrl(image);
+        else setError(zh ? "未收到图片预览" : "No image preview received");
+      },
+      cause => { if (!cancelled) setError(String(cause)); },
+    );
+    return () => { cancelled = true; };
+  }, [path, workspace, zh]);
+  if (error) return <div role="alert" className="text-xs">{error}</div>;
+  if (!url) return <div className="text-xs">{zh ? "加载中..." : "Loading..."}</div>;
+  return <img src={url} alt={getFileName(path)} className="max-h-[70vh] max-w-full rounded-lg border object-contain"
+    style={{ borderColor: "var(--surface-border)", backgroundColor: "var(--surface-1)" }}
+    onError={() => setError(zh ? "图片解码失败，请使用默认应用打开。" : "Cannot decode image. Try the default app.")} />;
+}
+
 function FileViewerPanel({
   filePath,
   workspace,
@@ -456,9 +181,7 @@ function FileViewerPanel({
   useEffect(() => {
     let cancelled = false;
     setFileSizeBytes(undefined);
-    if (!filePath) return () => {
-      cancelled = true;
-    };
+    if (!filePath || fileCategory === "image") return;
     getFileMetadata(filePath, workspace)
       .then((metadata) => {
         if (!cancelled) setFileSizeBytes(metadata.sizeBytes);
@@ -469,7 +192,7 @@ function FileViewerPanel({
     return () => {
       cancelled = true;
     };
-  }, [filePath, workspace]);
+  }, [fileCategory, filePath, workspace]);
 
   const handleCopy = async () => {
     try {
@@ -553,7 +276,7 @@ function FileViewerPanel({
       ? "此文件类型暂不支持内联预览，建议使用系统默认应用打开。"
       : "Inline preview is not available for this file type. Use the system default app instead.");
 
-  const largeFileRecommendation = previewStrategy.reason === "largeFile"
+  const largeFileRecommendation = fileCategory !== "image" && previewStrategy.reason === "largeFile"
     ? (uiLanguage === "zh"
       ? `文件较大（${formatFileSize(previewStrategy.sizeBytes, uiLanguage)}），建议使用系统默认应用打开；仍可继续分段预览。`
       : `This file is large (${formatFileSize(previewStrategy.sizeBytes, uiLanguage)}). Opening it in the system default app is recommended; segmented preview remains available.`)
@@ -832,13 +555,7 @@ function FileViewerPanel({
           </div>
         ) : fileCategory === "image" ? (
           <div className="flex items-center justify-center p-4">
-            <img
-              src={toAssetUrl(filePath)}
-              alt={fileName}
-              className="max-h-[70vh] max-w-full rounded-lg border object-contain"
-              style={{ borderColor: palette.surfaceBorder, backgroundColor: palette.surfaceBg }}
-              onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
-            />
+            <WorkspaceImage key={filePath} path={filePath} workspace={workspace} zh={uiLanguage === "zh"} />
           </div>
         ) : (
           renderTextViewer()

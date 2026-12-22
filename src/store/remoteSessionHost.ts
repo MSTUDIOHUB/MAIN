@@ -5,6 +5,7 @@ import {
 } from "./useAppStore";
 import { allowedRemoteWorkspaces, remoteCapabilities, isRemoteWorkspaceAllowed } from "./remoteAccess";
 import { sessionModelOverride } from "./sessionActionPort";
+import { resolveSessionWebSearchPreview } from "../lib/networkRead";
 import { isWorkspaceClearSubmissionBarrierActive } from "./workspaceClearSubmissionBarrier";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtimeV2/workPlanAdapter";
 import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
@@ -17,6 +18,8 @@ import { buildForkedSessionSnapshot, normalizeManualSessionTitle } from "../lib/
 import { createPlanLifecycleSessionEpoch } from "../lib/planLifecycle";
 import { buildTypedPlanApprovalIdentity, resolveTypedPlanReviewAuthority } from "../lib/planApprovalIdentity";
 import { isPlanDocumentAvailable, isPlanPreviewAvailable } from "../lib/planFileAvailability";
+import { resolveSessionPlanDocument, resolvePlanDocumentFromAggregate } from "../lib/planDocumentRecords";
+import { samePlanDocumentRef } from "../lib/planDocuments";
 import { isPlanConversationTurn } from "../lib/workflowModels";
 import { isPlanReviewCapsulePresentationEligible } from "../lib/turnPresentation";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
@@ -104,6 +107,7 @@ async function completeRemoteSnapshot(state: AppState) {
   return prepareProjectSessionSnapshotForSave({
     ...record, messages: state.taskFlow, transcriptPartial: true,
     runtimeSnapshot: { ...state.runtimeBySessionKey[sessionKey], conversationTurns: state.conversationTurns,
+      runtimeEvents: state.runtimeEvents,
       runtimeV2Checkpoints: state.runtimeV2Checkpoints,
       workspaceInstructionLedger: state.workspaceInstructionLedger },
   }, persisted, workspaceKey).runtimeSnapshot as NonNullable<Session["runtimeSnapshot"]>;
@@ -122,6 +126,7 @@ export async function readRemoteHistoryState(state: AppState): Promise<AppState>
   return {
     ...state,
     taskFlow: full.taskFlow ?? [],
+    runtimeEvents: full.runtimeEvents ?? state.runtimeEvents,
     conversationTurns: full.conversationTurns ?? state.conversationTurns,
     runtimeV2Checkpoints: full.runtimeV2Checkpoints ?? state.runtimeV2Checkpoints,
   };
@@ -172,6 +177,32 @@ function modelOptions(config: AppState["config"]): RemoteModelOption[] {
       active: config.activeProfile === "cloud" && config.activeCloudServerId === server.id,
     })),
   ];
+}
+
+// A saved V2 document remains readable after review. Never use this preview
+// to populate an approval request, even when the paths happen to match.
+function planPreviews(state: AppState, target: RemoteSessionTarget): RemoteProjectableState["planArtifacts"] {
+  if (state.activeActionRequest?.kind === "plan_review" && state.activeActionRequest.status === "pending") return [];
+  const turn = resolveSessionPlanDocument(state.conversationTurns, {
+    ...target, isDocumentAvailable: ref => isPlanDocumentAvailable(state.planFileAvailability, ref) &&
+      isPlanPreviewAvailable(state.planFileAvailability, target.sessionKey, target.sessionEpoch, ref.owner.turnId),
+  });
+  const ref = turn?.planDocument;
+  if (!turn || !ref) {
+    if (!state.planArtifacts?.length) return [];
+    // A legacy copy at the same path must not revive a removed or stale revision.
+    const versionedPaths = new Set(state.conversationTurns.map(item => item.planDocument?.path).filter(Boolean));
+    return state.planArtifacts.filter(artifact => !versionedPaths.has(artifact.path));
+  }
+  const aggregate = normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[turn.id], {
+    ...target, turnId: turn.id, clientSubmissionId: turn.clientSubmissionId,
+  })?.aggregate;
+  const saved = resolvePlanDocumentFromAggregate(aggregate);
+  if (!saved || !samePlanDocumentRef(saved.documentRef, ref)) return [];
+  return [{
+    documentId: ref.documentId, path: ref.path, title: ref.title, revision: ref.revision,
+    content: saved.markdown, updatedAt: turn.createdAt,
+  }];
 }
 
 function reviewedMarkdown(state: AppState, target: RemoteSessionTarget): string | null {
@@ -258,7 +289,10 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
     sessionEpoch: s.planLifecycle.sessionEpoch,
   } : null;
   const ingress = s && selectCurrentTurnIngress(s);
-  const guidanceTarget = ingress?.runtimeV2Guidance && !ingress.guidancePending ? ingress.guidanceTarget : null;
+  // A local Full Access grant is never available to the paired client.
+  // Keep the transcript, independent requests and the Stop target available.
+  const desktopOnly = s?.fullAccess === true;
+  const guidanceTarget = !desktopOnly && ingress?.runtimeV2Guidance && !ingress.guidancePending ? ingress.guidanceTarget : null;
   const turnId = s?.currentTurnId;
   const raw = turnId && s?.runtimeV2Checkpoints[turnId];
   const checkpoint = turnId && sessionTarget && raw && ingress?.runtimeV2Guidance
@@ -272,7 +306,7 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
   const capabilities = remoteCapabilities(currentWorkspace);
   const language = store.config.language === "en" ? "en" : "zh";
   const planMarkdown = sessionTarget && s ? reviewedMarkdown(s, sessionTarget) : null;
-  const activeActionRequest = s?.activeActionRequest?.sessionKey === sessionTarget?.sessionKey ? s?.activeActionRequest ?? null : null;
+  const activeActionRequest = !desktopOnly && s?.activeActionRequest?.sessionKey === sessionTarget?.sessionKey ? s?.activeActionRequest ?? null : null;
   const capsuleRequest = activeActionRequest?.kind === "plan_review" && !planMarkdown ? null : activeActionRequest;
   return {
     currentWorkspace,
@@ -298,9 +332,13 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
     }).sort((a,b) => Number(b.pinned) - Number(a.pinned)),
     models: modelOptions(store.config),
     sessionTarget, stopTarget,
-    autoReview: s ? { enabled: s.autoApproveTools, locked: s.autoApproveTools && ingress?.mode !== "submit" } : null,
-    pendingRunDecision: s && sessionTarget ? projectRunDecision(s, sessionTarget) : null,
-    argumentDisclosure: s && sessionTarget ? projectToolArgument(s, sessionTarget) : undefined,
+    composerPreferences: s && !desktopOnly ? {
+      webSearchEnabled: s.webSearchEnabled,
+      preferSubagents: currentWorkspace !== GLOBAL_CHAT_KEY && s.preferSubagents,
+    } : null,
+    autoReview: s && !desktopOnly ? { enabled: s.autoApproveTools, locked: s.autoApproveTools && ingress?.mode !== "submit" } : null,
+    pendingRunDecision: s && sessionTarget && !desktopOnly ? projectRunDecision(s, sessionTarget) : null,
+    argumentDisclosure: s && sessionTarget && !desktopOnly ? projectToolArgument(s, sessionTarget) : undefined,
     planMarkdown,
     capsule: s && sessionTarget ? projectRemoteCapsule(
       capsuleRequest === s.activeActionRequest ? s : { ...s, activeActionRequest: capsuleRequest }, language,
@@ -318,7 +356,7 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
     resolveTurnTasks: s && currentWorkspace !== GLOBAL_CHAT_KEY ? createRemoteTurnTaskResolver(s, language) : undefined,
     transcriptPartial: s?.transcriptPartial === true,
     activeActionRequest,
-    planArtifacts: s?.planArtifacts ?? [],
+    planArtifacts: s && sessionTarget ? planPreviews(s, sessionTarget) : [],
     reasoningDisplay: store.config.reasoningDisplay,
     language,
     hasPersistingEntry: s?.workspaceTurnQueue?.entries.some(e => e.status === "persisting") === true,
@@ -470,7 +508,7 @@ async function sendGlobalChat(
     let preflight: Promise<{ kind: string }> | undefined;
     const accepted = s.sendMessage(input.text, input.images, {
       submissionOriginSessionKey: sessionKey, contextMentionsSnapshot: [], attachedFilesSnapshot: [],
-      explicitIntent, queuedUserMessageId, webSearchEnabledOverride: input.webSearchEnabled === true,
+      explicitIntent, queuedUserMessageId, remoteWebSubmission: true, webSearchEnabledOverride: input.webSearchEnabled === true,
       ...(queuedUserMessageId ? { runtimeIntentOverride: explicitIntent } : {}),
       ...(input.source === "custom_reply" ? {
         replyOptionRequestIdentity: hints?.replyOptionRequestIdentity as UserChoiceResolutionIdentity,
@@ -539,6 +577,10 @@ export function createRemoteSessionHost(
     if (!bound) throw new Error("Session unavailable");
     return bound;
   };
+  const controls = (expected?: RemoteSessionTarget) => {
+    const owner = actions(expected);
+    return owner.fullAccess ? null : owner;
+  };
   return {
     getState,
     acceptWorkspaceInstruction: async ({
@@ -547,6 +589,7 @@ export function createRemoteSessionHost(
       const target = getState().sessionTarget;
       const reject = (reason: string) => ({ accepted: false, reason });
       if (!target) return reject("session_target_mismatch");
+      if (input.source === "custom_reply" && !controls(target)) return reject("desktop_confirmation_required");
       const workspace = target.workspaceKey;
       if (modelId !== undefined && !sessionModelOverride(useAppStore.getState().config, modelId)) return reject("model_unavailable");
       const { contextMentions, attachedFiles, images = [] } = input;
@@ -609,11 +652,21 @@ export function createRemoteSessionHost(
       return !!target && target.workspaceKey !== GLOBAL_CHAT_KEY && key === target.sessionKey &&
         actions(target).dispatchNextWorkspaceInstruction(key);
     },
-    guideWorkspaceRun: input => actions().guideWorkspaceRun(input),
+    guideWorkspaceRun: async input => controls()?.guideWorkspaceRun(input) ?? false,
     stopGeneration: () => actions().stopGeneration({ returnQueuedMessages: false }),
-    setAutoReview: (target, enabled) => actions(target).setAutoApproveTools(enabled),
+    setComposerPreference: (target, preference, enabled) => {
+      const owner = controls(target);
+      if (!owner) return;
+      if (preference === "webSearchEnabled") {
+        if (!enabled || resolveSessionWebSearchPreview(owner).valid) owner.setWebSearchEnabled(enabled);
+      } else if (preference === "preferSubagents" && target.workspaceKey !== GLOBAL_CHAT_KEY) {
+        owner.setPreferSubagents(enabled);
+      }
+    },
+    setAutoReview: (target, enabled) => controls(target)?.setAutoApproveTools(enabled),
     resolveRunDecision: (identity, choice) => {
-      const owner = actions(identity);
+      const owner = controls(identity);
+      if (!owner) return false;
       const decision = owner.pendingRunDecision;
       if (!decision || decisionBindings.get(decision)?.requestId !== identity.requestId) return false;
       const selected = choice === "cancel" ? choice : decision.kind === "execution_consent"
@@ -623,14 +676,14 @@ export function createRemoteSessionHost(
       owner.resolvePendingRunDecision(selected);
       return getState().pendingRunDecision?.identity.requestId !== identity.requestId;
     },
-    allowToolAction: (taskId, identity) => actions().allowToolAction(taskId, identity),
-    approvePendingReviewForSession: identity => actions().approvePendingReviewForSession(identity),
-    rejectToolAction: (taskId, identity) => actions().rejectToolAction(taskId, identity),
-    approvePlan: (choice, expected) => actions().approvePlan(choice, expected),
-    requestPlanRevision: (request, text) => actions().requestPlanRevision(request, text),
-    rejectPlan: expected => actions().rejectPlan(expected),
-    resolveStructuredUserChoice: (answer, id) => actions().resolveStructuredUserChoice(answer, id),
-    resolveExecutionChoice: (choice, id) => actions().resolveExecutionChoice(choice, id),
+    allowToolAction: (taskId, identity) => controls()?.allowToolAction(taskId, identity),
+    approvePendingReviewForSession: identity => controls()?.approvePendingReviewForSession(identity),
+    rejectToolAction: (taskId, identity) => controls()?.rejectToolAction(taskId, identity),
+    approvePlan: async (choice, expected) => controls()?.approvePlan(choice, expected) ?? false,
+    requestPlanRevision: async (request, text) => controls()?.requestPlanRevision(request, text) ?? false,
+    rejectPlan: expected => controls()?.rejectPlan(expected) ?? false,
+    resolveStructuredUserChoice: async (answer, id) => controls()?.resolveStructuredUserChoice(answer, id) ?? false,
+    resolveExecutionChoice: async (choice, id) => controls()?.resolveExecutionChoice(choice, id) ?? false,
     switchSession: async (workspaceKey, sessionId) => {
       if (!canAccess(workspaceKey) || !Number.isSafeInteger(sessionId) || sessionId < 0) return false;
       const cached = useAppStore.getState().sessionsByWorkspace[workspaceKey];

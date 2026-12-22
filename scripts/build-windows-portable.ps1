@@ -51,6 +51,8 @@ Remove-Item -LiteralPath $portableRuntime -Recurse -Force -ErrorAction SilentlyC
 New-Item -ItemType Directory -Force -Path $portableRuntime, $portableScripts | Out-Null
 Copy-Item -LiteralPath $runtimeSource -Destination $portableRuntime -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "browser_evaluate.mjs") -Destination $portableScripts -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "computer_use.mjs") -Destination $portableScripts -Force
+Copy-Item -LiteralPath (Join-Path $rootDir "src-tauri\sidecars\feishu_adapter_sidecar.mjs") -Destination $portableScripts -Force
 Compress-Archive -LiteralPath @($portableExe, $portableScripts, $portableRuntime) -DestinationPath $portableZip -Force
 
 Write-Host ""

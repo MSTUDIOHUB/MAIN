@@ -1,5 +1,6 @@
 import { readOnlyEvidenceVersion, webEvidenceVersions } from "../../lib/runtime-v2/readOnlyProgress";
-import { RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { knowledgeToolReceiptSummary } from "../../lib/knowledgeReferences";
+import { RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   runtimeV2EvidenceVersion,
   type RuntimeV2Command,
@@ -218,6 +219,10 @@ export function isRuntimeV2ValidationPassed(
     return false;
   }
   if (primitive?.kind === "finite_command") {
+    // A package selector can match nothing and still return zero.
+    if (primitive.segments?.some(segment => /^pnpm\s/.test(segment.command)) &&
+        [result.stdout, result.stderr].some(text => typeof text === "string" &&
+          /^\s*No projects (?:matched the filters|had any of the scripts)\b/im.test(text))) return false;
     const exitCode =
       typeof result.exitCode === "number"
         ? result.exitCode
@@ -398,6 +403,28 @@ function toolPresentation(input: {
     ...(observationSummary ? { observationSummary } : {}),
     ...(diff ? { diff } : {}),
   };
+}
+
+/** Attach bounded presentation only after evaluating the native result. */
+export function withToolPresentation(
+  completion: RuntimeV2EventDraft, toolName: string, content: string, language: "zh" | "en",
+  connectorObservation: boolean, failure: ReturnType<typeof import("../../lib/commandDiagnostics").diagnosticResultWindow> | null,
+): RuntimeV2EventDraft {
+  if ((completion.type !== "tool.completed" && completion.type !== "validation.completed") || !completion.presentation) return completion;
+  if (failure) {
+    return {
+      ...completion,
+      ...(failure.diagnostic ? { diagnostic: failure.diagnostic } : {}),
+      presentation: { ...completion.presentation, message: failure.preview, observationSummary: failure.preview.slice(0, 1_200) },
+    };
+  }
+  if (completion.type !== "tool.completed") return completion;
+  const receiptSummary = toolName === "knowledge_search" || toolName === "knowledge_get_excerpt"
+    ? completion.status === "succeeded" ? knowledgeToolReceiptSummary(content, language) : undefined
+    : connectorObservation && toolName !== UNITY_CLI_CONSOLE_TOOL
+      ? language === "zh" ? "Unity MCP 已调用" : "Unity MCP called"
+      : undefined;
+  return receiptSummary ? { ...completion, presentation: { ...completion.presentation, receiptSummary } } : completion;
 }
 
 export function toolCompletionFor(

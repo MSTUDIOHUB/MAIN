@@ -39,4 +39,5 @@ export interface RemoteCapsuleState extends RemoteTurnState {
 
 export interface RemoteTurnTaskState extends RemoteTurnState {
   readonly config: Pick<AppConfig, "reasoningDisplay">;
+  readonly runtimeEvents: readonly import("../turnEvents").MainThreadEvent[];
 }

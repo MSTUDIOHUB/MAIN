@@ -223,6 +223,36 @@ function mapToolStatus(block: any): TurnArchiveStepStatus {
   return "done";
 }
 
+/** One count per visible step, including retries. Separate failed requests
+ * to start a child from failures during the work itself. */
+export function summarizeTurnActivityIssues(
+  steps: readonly Pick<TurnArchiveStep, "status" | "items">[],
+  language: ToolPresentationLanguage,
+) {
+  const zh = language === "zh";
+  let failed = 0, blocked = 0, notRun = 0, delegationFailed = 0, commandFailed = 0;
+  for (const step of steps) {
+    if (step.status === "blocked" || step.status === "rejected") blocked++;
+    if (step.status === "not_executed") notRun++;
+    if (step.status !== "failed") continue;
+    failed++;
+    const tools = step.items.filter(item => isToolBlock(item) && mapToolStatus(item) === "failed").map(getSemanticToolName);
+    if (tools.length && tools.every(name => name === "spawn_subagent" || name === "schedule_subagents")) delegationFailed++;
+    if (tools.length && tools.every(name => name === "run_command" || name === "execute_command")) commandFailed++;
+  }
+  const other = failed - delegationFailed;
+  const commandsOnly = delegationFailed && commandFailed === other;
+  const label = [
+    other > 0 && (commandsOnly
+      ? zh ? `命令失败 ${other}` : `${other} commands failed`
+      : zh ? `失败 ${other}` : `${other} failed`),
+    delegationFailed > 0 && (zh ? `委派失败 ${delegationFailed}` : `${delegationFailed} delegations failed`),
+    blocked > 0 && (zh ? `受阻 ${blocked}` : `${blocked} blocked`),
+    notRun > 0 && (zh ? `未执行 ${notRun}` : `${notRun} not run`),
+  ].filter(Boolean).join(" · ");
+  return { failed, delegationFailed, blocked, notRun, label };
+}
+
 function isContextPhase(kind: TurnArchiveStepKind): boolean {
   return kind === "discover" || kind === "inspect";
 }

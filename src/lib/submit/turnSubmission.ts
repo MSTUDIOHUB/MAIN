@@ -734,6 +734,7 @@ export interface SubmitSessionBootstrapPatchInput<
   preferSubagents: boolean;
   webSearchEnabled: boolean;
   webSearchProvider: TWebSearchProvider;
+  webSearchSelection?: unknown;
 }
 
 export type SubmitSessionBootstrapPatch<
@@ -749,6 +750,7 @@ export type SubmitSessionBootstrapPatch<
   preferSubagents: boolean;
   webSearchEnabled: boolean;
   webSearchProvider: TWebSearchProvider;
+  webSearchSelection?: unknown;
   approvedLocalFileReadPaths: [];
   approvedShellPermissionRules: [];
   readOnlyAutoApproveForSession: false;
@@ -1283,6 +1285,7 @@ export function buildSubmitSessionBootstrapPatch<
     preferSubagents: params.preferSubagents,
     webSearchEnabled: params.webSearchEnabled,
     webSearchProvider: params.webSearchProvider,
+    ...(params.webSearchSelection !== undefined ? { webSearchSelection: params.webSearchSelection } : {}),
     approvedLocalFileReadPaths: [],
     approvedShellPermissionRules: [],
     readOnlyAutoApproveForSession: false,

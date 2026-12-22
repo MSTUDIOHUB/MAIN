@@ -8,6 +8,8 @@ export const RUNTIME_V2_HARD_DEADLINE_ERROR =
  */
 export async function withRuntimeV2HardDeadline<T>(input: {
   readonly timeoutMs: number;
+  /** Only a live native permission wait can exclude time from a shell budget. */
+  readonly remainingAfterPermissionWait?: () => number;
   readonly task: () => Promise<T>;
   readonly onTimeout?: () => void;
   readonly timeoutError?: string;
@@ -16,7 +18,12 @@ export async function withRuntimeV2HardDeadline<T>(input: {
   let timeout: ReturnType<typeof setTimeout> | null = null;
   const timeoutMs = Math.max(1, Math.floor(input.timeoutMs));
   const deadline = new Promise<never>((_resolve, reject) => {
-    timeout = setTimeout(() => {
+    const expire = () => {
+      const left = input.remainingAfterPermissionWait?.() || 0;
+      if (Number.isFinite(left) && left > 0) {
+        timeout = setTimeout(expire, Math.ceil(left));
+        return;
+      }
       try {
         input.onTimeout?.();
       } catch {
@@ -25,7 +32,8 @@ export async function withRuntimeV2HardDeadline<T>(input: {
       reject(new Error(
         input.timeoutError || RUNTIME_V2_HARD_DEADLINE_ERROR,
       ));
-    }, timeoutMs);
+    };
+    timeout = setTimeout(expire, timeoutMs);
   });
   try {
     return await Promise.race([

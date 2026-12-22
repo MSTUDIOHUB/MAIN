@@ -3,7 +3,7 @@ import { verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import type { RuntimeV2CompletionRequirement, RuntimeV2ResultKind } from "./contracts";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
-import { canFinalizeApprovedWorkPlanWithoutModel } from "./terminalAcceptanceCore";
+import { canFinalizeApprovedWorkPlanWithoutModel, deriveRuntimeV2TerminalAcceptanceCore } from "./terminalAcceptanceCore";
 import { latestRuntimeV2Answer } from "./providerAnswer";
 import {
   deriveRuntimeV2ExecutionContract,
@@ -23,10 +23,12 @@ import {
   RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES,
   RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES,
 } from "./workspaceReadPolicy";
-import { analyzeValidationCommand } from "../validationContract";
-import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { getShellToolCwd } from "../toolExecutionContract";
+import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../validationContract";
+import { isDeniedIsolatedProbe, isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { effectiveRuntimeV2CompletionRequirement } from "./completionRequirement";
+import { uncertainEffects } from "./effectDispatch";
 import { normalizedEvidenceUrl } from "./readOnlyProgress";
 import { runtimeV2PendingGuidance } from "./guidance";
 import { canReviewStaticUnityChanges, directUnityFailureForReport, requiresUnityCorrection } from "./unityCompilation";
@@ -53,7 +55,7 @@ export interface RuntimeV2CompletionDecision {
 
 type RequestedOperation = Extract<RuntimeV2CompletionRequirement, { kind: "requested_operation" }>;
 
-function matchedRequestedOperation(requirement: RequestedOperation | undefined, name: string, args: Readonly<Record<string, unknown>>, operationName?: string): string | null {
+function matchedRequestedOperation(requirement: RequestedOperation | undefined, name: string, args: Readonly<Record<string, unknown>>, operationName?: string, workspace?: string): string | null {
   if (!requirement || (requirement.toolName && requirement.toolName !== name && requirement.toolName !== operationName)) return null;
   if (requirement.channel === "network") {
     if (requirement.toolName && name !== requirement.toolName) return null;
@@ -66,6 +68,10 @@ function matchedRequestedOperation(requirement: RequestedOperation | undefined, 
     return name !== "run_command" && (!requirement.action || args.action === requirement.action) ? "requested" : null;
   }
   const command = typeof args.command === "string" ? args.command.trim() : "";
+  if (requirement.exactCwd) {
+    const required = normalizeValidationWorkspaceCwd(requirement.exactCwd, workspace);
+    if (!required || required !== normalizeValidationWorkspaceCwd(getShellToolCwd(args), workspace)) return null;
+  }
   if (requirement.exactCommand) return name === "run_command" && command === requirement.exactCommand.trim() ? "requested" : null;
   if (requirement.action?.startsWith("git:")) {
     const action = requirement.action.slice(4);
@@ -152,6 +158,10 @@ function completedRuntimeV2ActionFacts(
     if (!command) continue;
     completedKeys.add(event.idempotencyKey);
     if (event.sequence <= afterSequence) continue;
+    // This post-validation frontier follows an admitted pass. An isolated
+    // probe denied before launch neither invalidates it nor earns coverage.
+    if (afterSequence >= 0 && aggregate.objective.completionRequirement?.kind === "workspace_change" &&
+        command.name === "run_isolated_test" && isDeniedIsolatedProbe(event)) continue;
     const skipped = event.type === "validation.completed"
       ? !isRuntimeV2ValidationAttempt(event)
       : event.failureReasonCode === "provider_batch_predecessor_failed" ||
@@ -205,7 +215,7 @@ function completedRuntimeV2ActionFacts(
         command.name !== RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME &&
         command.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
         (!readOnly || connectorRead || requirement?.channel === "command" || requirement?.channel === "network")
-        ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined) : null,
+        ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined, aggregate.turn?.workspaceKey) : null,
     });
   }
   const operations = new Set([...results.values()].map(result => result.operation));
@@ -273,6 +283,39 @@ function standaloneOperation(aggregate: TurnAggregateV1): boolean {
     summarizeRuntimeV2ExecuteEvidence(aggregate, {
       isMutationToolName: isWorkspaceMutationToolName,
     }).mutationCount === 0;
+}
+
+/** A requested run can produce an unsuccessful observation. Offer the
+ * parent a partial report without satisfying the success predicate or
+ * turning a request for the output into authorization to repair the project. */
+export function runtimeV2CommandFailureForReport(aggregate: TurnAggregateV1) {
+  const request = aggregate.objective.completionRequirement;
+  if (request?.kind !== "requested_operation" || request.channel !== "command" ||
+      aggregate.run?.status !== "running" || aggregate.recovery.exhausted ||
+      aggregate.objective.desktopValidationRequested || runtimeV2PendingGuidance(aggregate) ||
+      uncertainEffects(aggregate).length || !standaloneOperation(aggregate) || pendingTurnTaskTargets(aggregate).length ||
+      deriveRuntimeV2ReviewDispositionLedger(aggregate).pendingBlockingCount) return;
+  const commands = scheduledCommandsByKey(aggregate);
+  for (let i = aggregate.events.length - 1; i >= 0; i--) {
+    const event = aggregate.events[i]!;
+    if (event.type !== "validation.completed" && event.type !== "tool.completed") continue;
+    if (event.run.runId !== aggregate.run.identity.runId || event.run.attemptId !== aggregate.run.identity.attemptId) return;
+    const command = commands.get(event.idempotencyKey);
+    const name = String(command?.payload.toolName ?? "");
+    if (isRuntimeV2ReadOnlyToolName(name) || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) continue;
+    // A newer operation supersedes the earlier result. A denial, timeout,
+    // replay or syntactically valid tool call alone does not show an exit.
+    const args = command?.payload.arguments as Record<string, unknown> | undefined;
+    if (name !== "run_command" || !command?.payload.toolCallId || typeof args?.command !== "string" ||
+        !args.command.trim() || event.failureKind !== "execution_failed" || event.failureReasonCode !== "command_exit_nonzero" ||
+        !matchedRequestedOperation(request, name, args, undefined, aggregate.turn.workspaceKey)) return;
+    if (event.type === "validation.completed") {
+      if (command.kind === "execute_validation" && !event.passed && isRuntimeV2ValidationAttempt(event) &&
+          event.evidence.some(item => item.kind === "validation" && item.version)) return event;
+    } else if (command.kind === "execute_tool" && event.status === "failed" &&
+        event.receiptOrigin !== "replayed" && event.diagnosticVersion) return event;
+    return;
+  }
 }
 
 /** Keep an answer grounded in a fallback source without claiming a missing
@@ -510,6 +553,8 @@ export function decideRuntimeV2TerminalOutcome(
         resultKind: "success",
         resultReason: verifiedDirectDocumentReadbackSequence(aggregate) >= 0
           ? "已完整回读最新版本的交付文档，并根据实际证据生成完成报告。"
+          : deriveRuntimeV2TerminalAcceptanceCore(aggregate).automatedValidations.staticChecksOnly
+          ? "workspace_static_checks_passed"
           : "最新工作区效果已由后续有限验证确认，并已生成基于实际证据的完成报告。",
       };
     }

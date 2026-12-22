@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { IconCopy, IconRefresh, IconShield } from "./Icons";
 import ToggleSwitch from "./ToggleSwitch";
-import { REMOTE_RELAY_URL_EXAMPLE } from "../lib/remoteControl/protocol";
+import RelaySetupGuide from "./RelaySetupGuide";
+import RelayDeployment from "./RelayDeployment";
 import "./RemoteControlSettings.css";
 
 interface RemotePushConfig {
@@ -22,10 +23,12 @@ interface PairedPhoneMeta {
   revoked: boolean;
   revocationConfirmed?: boolean;
   relayUrl?: string;
+  lanDirect?: boolean;
 }
 
-interface RemoteStateView {
+export interface RemoteStateView {
   enabled: boolean;
+  lan?: { origin: string; fingerprint: string } | null;
   relayUrl: string;
   roomId: string;
   roomEpoch: number;
@@ -114,6 +117,40 @@ interface RelayStatus {
   registrationMode: "open" | "invite" | "closed";
 }
 
+// Newly published workers.dev routes can take a moment to propagate. Only
+// repeat anonymous checks, never the publish, enable or pairing operations.
+async function probeRelay(relayUrl: string, published: boolean, mounted: () => boolean) {
+  const started = Date.now();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await invoke<RelayStatus>("remote_control_probe_relay", { relayUrl });
+    } catch (error) {
+      if (!published || attempt >= 3 || Date.now() - started >= 12_000 ||
+          !/^relay_(dns|network|http_(404|5\d\d))$/.test(errorText(error))) throw error;
+      await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
+      if (!mounted()) throw error;
+    }
+  }
+}
+
+function lanHelp(error: unknown, en: boolean) {
+  const code = errorText(error);
+  if (code.includes("remote_control_lan_") && /not found|unknown command/i.test(code)) {
+    return en ? "Update or restart MAIN to use Direct LAN." : "请更新或重启 MAIN，以使用局域网直连。";
+  }
+  const messages: Record<string, [string, string]> = {
+    lan_unavailable: ["未找到本机局域网地址。连接可信网络后刷新。", "No LAN address found. Join a trusted network and refresh."],
+    lan_assets_missing: ["当前版本缺少直连网页资源，请重新构建或安装 MAIN。", "Direct LAN web files are missing. Rebuild or reinstall MAIN."],
+    lan_invalid_address: ["该地址已不可用，请刷新并重新选择。", "This address is unavailable. Refresh and select the current address."],
+    lan_bind_failed: ["无法监听该地址，请检查端口占用或刷新地址后重试。", "Cannot listen on this address. Check for a busy port or refresh the address and retry."],
+    lan_certificate_failed: ["无法加载本机 HTTPS 证书。请检查本地凭证存储或改用云中继。", "Cannot load the local HTTPS certificate. Check credential storage or use the cloud relay."],
+    lan_already_active: ["局域网直连已开启。请重新打开设置查看当前状态。", "LAN access is already on. Reopen settings to check its status."],
+    lan_stop_relay_first: ["请先关闭云中继再开启直连。", "Turn off the cloud relay before starting LAN access."],
+    lan_server_stopped: ["局域网直连已停止，请检查网络后重新开启。", "LAN access stopped. Check the network and start it again."],
+  };
+  return messages[code.split(/[:：\s]/)[0]]?.[en ? 1 : 0] ?? code;
+}
+
 function relayHelp(code: string, en: boolean) {
   if (code.includes("remote_control_probe_relay") && /not found|unknown command/i.test(code)) {
     return en ? "Update or restart MAIN to use the new connection flow." : "请更新或重启 MAIN，以使用新的中继连接流程。";
@@ -140,6 +177,11 @@ function relayHelp(code: string, en: boolean) {
 export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
   const isEn = language === "en";
   const [state, setState] = useState<RemoteStateView | null>(null);
+  const [selectLan, setSelectLan] = useState(false);
+  const [addresses, setAddresses] = useState<string[] | null>(null);
+  const [addressError, setAddressError] = useState("");
+  const [ip, setIp] = useState("");
+  const [refresh, setRefresh] = useState(0);
   const [relayDraft, setRelayDraft] = useState<string | null>(null);
   const [inviteDraft, setInviteDraft] = useState("");
   const [inviteOrigin, setInviteOrigin] = useState("");
@@ -159,6 +201,30 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
   const [removing, setRemoving] = useState<string | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushResults, setPushResults] = useState<PushChannelResult[] | null>(null);
+  const lan = state?.lan;
+  // The host owns the active connection. Only an idle host may follow the
+  // mode selected in this dialog.
+  const lanMode = state?.enabled ? !!lan : selectLan;
+  const chooseAddress = lanMode && !state?.enabled;
+
+  useEffect(() => {
+    if (!chooseAddress) return;
+    let disposed = false;
+    setAddresses(null);
+    setAddressError("");
+    void invoke<string[]>("remote_control_lan_addresses").then(list => {
+      if (disposed) return;
+      if (!list?.length) throw new Error("lan_unavailable");
+      setAddresses(list);
+      setIp(previous => list.includes(previous) ? previous : list.length === 1 ? list[0] : "");
+    }).catch(error => {
+      if (disposed) return;
+      setAddresses([]);
+      setIp("");
+      setAddressError(errorText(error));
+    });
+    return () => { disposed = true; };
+  }, [chooseAddress, refresh]);
 
   const loadState = useCallback(async () => {
     setFeedback(null);
@@ -281,24 +347,33 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
     return () => clearTimeout(timer);
   }, [waitingFor, isEn]);
 
-  function connectAndPair() {
-    if (!state || disabled || !relay.trim() || waitingFor) return;
+  function connectAndPair(published?: RemoteStateView) {
+    const current = published ?? state;
+    const relayUrl = published?.relayUrl ?? relay.trim();
+    if (!current || disabled || !relayUrl || waitingFor) return;
+    if (published) {
+      setState(published);
+      setRelayDraft(null);
+      setInviteDraft("");
+      setInviteOrigin("");
+    }
     setChecking(true);
     void runAction("relay", async () => {
       try {
-        const status = await invoke<RelayStatus>("remote_control_probe_relay", { relayUrl: relay.trim() });
+        const status = await probeRelay(relayUrl, !!published, () => mounted.current);
         if (!mounted.current) return;
         if (!status?.origin || !["open", "invite", "closed"].includes(status.registrationMode)) throw new Error("not_main_relay");
         if (status.registrationMode === "closed") throw new Error("registration_closed");
         const { origin } = status;
-        const same = origin === state.relayUrl;
-        const invite = status.registrationMode === "invite" && (same || inviteOrigin === origin) ? inviteDraft.trim() : "";
-        if (status.registrationMode === "invite" && !invite && (!same || !state.hasInviteCode || state.statusMessage?.startsWith("invalid_invite_code"))) {
+        const same = origin === current.relayUrl;
+        if (published && (!same || status.registrationMode !== "invite")) throw new Error("not_main_relay");
+        const invite = !published && status.registrationMode === "invite" && (same || inviteOrigin === origin) ? inviteDraft.trim() : "";
+        if (status.registrationMode === "invite" && !invite && (!same || !current.hasInviteCode || current.statusMessage?.startsWith("invalid_invite_code"))) {
           setInviteOrigin(origin);
           setRelayDraft(origin);
           return;
         }
-        if (state.relayUrl && !same && state.enabled && state.pairedPhones.some(p => !p.revoked) &&
+        if (current.relayUrl && !same && current.enabled && current.pairedPhones.some(p => !p.revoked) &&
             !window.confirm(isEn ? "Switch relays? This disconnects phones on the previous relay." : "更换中继会断开原中继上的手机，确认切换？")) return;
         setChecking(false);
         const next = await invoke<RemoteStateView>("remote_control_update_config", {
@@ -311,9 +386,55 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
         setState(next);
         setWaitingFor(origin);
       } catch (err) {
+        if (published) throw new Error(isEn
+          ? "Published. MAIN could not verify the connection. Wait a moment and connect again without redeploying."
+          : "已发布，暂时无法验证连接。请稍后点击「连接并生成二维码」，无需重新部署。");
         throw new Error(relayHelp(errorText(err), isEn));
       }
     }).finally(() => setChecking(false));
+  }
+
+  function changeMode(nextLan: boolean) {
+    if (disabled || state?.enabled || nextLan === lanMode) return;
+    setSelectLan(nextLan);
+    setInviteDraft("");
+    setInviteOrigin("");
+    setFeedback(null);
+    setPushResults(null);
+  }
+
+  function startLan() {
+    if (disabled || !chooseAddress || !addresses?.includes(ip)) return;
+    void runAction("connection", async () => {
+      try {
+        const next = await invoke<RemoteStateView>("remote_control_lan_start", { ip });
+        if (!mounted.current) return;
+        if (!next?.lan || !next.enabled) throw new Error("lan_server_stopped");
+        setState(next);
+        setWaitingFor(next.lan.origin);
+      } catch (error) {
+        throw new Error(lanHelp(error, isEn));
+      }
+    });
+  }
+
+  function toggleConnection(enabled: boolean) {
+    setWaitingFor(undefined);
+    if (!lanMode) {
+      void updateConfig("connection", { enabled });
+    } else if (lan && !enabled) {
+      void runAction("connection", async () => {
+        try {
+          const next = await invoke<RemoteStateView>("remote_control_lan_stop");
+          setSelectLan(true);
+          setState(next);
+          setPairing(null);
+          setPushResults(null);
+        } catch (error) {
+          throw new Error(lanHelp(error, isEn));
+        }
+      });
+    }
   }
 
   function revokePhone(phoneId: string) {
@@ -350,17 +471,19 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
   const storage = state && STORAGE_MODE_LABEL[state.credentialStorageMode];
   const activePhones = state?.pairedPhones.filter((phone) => !phone.revoked) ?? [];
   const pending = state?.pairedPhones.filter((phone) => phone.revoked && phone.revocationConfirmed === false) ?? [];
-  const removed = state?.pairedPhones.some((p) => p.phoneId === removing && p.revoked && p.revocationConfirmed);
+  const removed = state?.pairedPhones.find((p) => p.phoneId === removing && p.revoked && p.revocationConfirmed);
   const onlinePhones = new Set(state?.enabled ? state.onlinePhoneIds : []);
   const onlineCount = activePhones.filter((phone) => onlinePhones.has(phone.phoneId)).length;
   // Users who removed their last device still need notifications and audit history.
   const firstPair = !state?.pairedPhones.length;
   const requestInvite = !!inviteOrigin || (relayDraft === null && state?.statusMessage?.startsWith("invalid_invite_code"));
-  const showSetup = state && (!connected || relayDraft !== null);
+  const showSetup = state && !lanMode && (!connected || relayDraft !== null);
   const mainLabel = isEn ? "Enable mobile remote control" : "启用手机远程控制";
   const toolLabel = isEn ? "Include tool names in notifications" : "在通知中显示工具名称";
   const trayLabel = isEn ? "Minimize to tray on close" : "关闭窗口时最小化到托盘";
   const wakeLabel = isEn ? "Prevent computer sleep" : "阻止电脑休眠";
+  const modeLabel = isEn ? "Connection method" : "连接方式";
+  const refreshLabel = isEn ? "Refresh LAN addresses" : "刷新局域网地址";
   const configured = <span className="settings-status is-success">{isEn ? "Configured" : "已配置"}</span>;
   const save = isEn ? "Save" : "保存";
   const clear = isEn ? "Clear" : "清除";
@@ -379,51 +502,114 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
           <div>
             <div className="settings-actions">
               <span className="settings-label">{mainLabel}</span>
-              {state && <span role="status" className={`settings-status ${status.tone}`}>{status[language]}</span>}
+              {state && <span role="status" className={`settings-status ${status.tone}`}>
+                {lan && connected ? (isEn ? "LAN active" : "直连已开启") : status[language]}
+              </span>}
             </div>
             <p className="settings-help">
-              {connected ? state.relayUrl : isEn
+              {lanMode ? lan?.origin || (isEn
+                ? "Connect your phone and computer to the same trusted Wi-Fi network."
+                : "请将手机和电脑接入同一个可信的 Wi-Fi 网络。")
+                : connected ? state.relayUrl : isEn
                 ? "Enter a trusted relay address, then scan the QR code with your phone’s camera."
                 : "填写可信的中继地址，连接后用手机相机扫描二维码。"}
             </p>
-            {state?.enabled && state.statusMessage && state.statusMessage !== status.nativeMessage &&
+            {state?.enabled && !lan && state.statusMessage && state.statusMessage !== status.nativeMessage &&
               relayDraft === null && feedback?.area !== "relay" && (
               <p className={`settings-help ${state.connectionStatus === "error" ? "remote-feedback" : ""}`}
                 role={state.connectionStatus === "error" ? "alert" : undefined}>{relayHelp(state.statusMessage, isEn)}</p>
             )}
+            {state?.statusMessage?.startsWith("lan_") && !state.enabled && feedback?.area !== "connection" &&
+              <p className="settings-help remote-feedback" role="alert">{lanHelp(state.statusMessage, isEn)}</p>}
             {notice("connection")}
           </div>
           <div className="settings-actions">
             {!state && feedback?.area === "connection" &&
               <button type="button" className="settings-button" onClick={() => void loadState()}>{isEn ? "Retry" : "重试"}</button>}
-            {connected && !showSetup && <button type="button" className="settings-button" disabled={disabled}
+            {connected && !lanMode && !showSetup && <button type="button" className="settings-button" disabled={disabled}
               onClick={() => { setFeedback(null); setInviteDraft(""); setRelayDraft(state.relayUrl); }}>
               {isEn ? "Change relay" : "更换中继"}
             </button>}
-            {state && (state.enabled || !firstPair) && <ToggleSwitch aria-label={mainLabel} checked={state.enabled}
+            {state && (state.enabled || (!lanMode && !firstPair)) && <ToggleSwitch aria-label={mainLabel} checked={state.enabled}
               disabled={busy || (!state.enabled && !state.relayUrl)}
-              onCheckedChange={(enabled) => {
-                setWaitingFor(undefined);
-                void updateConfig("connection", { enabled });
-              }} />}
+              onCheckedChange={toggleConnection} />}
           </div>
         </div>
-        {showSetup && <form className="settings-block" onSubmit={e => { e.preventDefault(); connectAndPair(); }}>
-          <label className="settings-label" htmlFor="remote-relay">{isEn ? "Relay URL" : "中继服务器地址"}</label>
+        {state && <div className="settings-row remote-wrap">
+          <div>
+            <div className="settings-label">{modeLabel}</div>
+            {state.enabled && <p className="settings-help">
+              {isEn ? "Turn off remote control to switch methods." : "切换前请先关闭手机远程控制。"}
+            </p>}
+          </div>
+          <div className="settings-actions remote-method" role="group" aria-label={modeLabel}>
+            {[false, true].map(local => (
+              <button key={String(local)} type="button" className={`settings-button ${lanMode === local ? "is-selected" : ""}`}
+                aria-pressed={lanMode === local} disabled={disabled || state.enabled} onClick={() => changeMode(local)}>
+                {local ? (isEn ? "Direct LAN" : "局域网直连") : (isEn ? "Cloud relay" : "云中继")}
+              </button>
+            ))}
+          </div>
+        </div>}
+        {chooseAddress && <form className="settings-block" onSubmit={e => { e.preventDefault(); startLan(); }}>
+          <label className="settings-label" htmlFor="remote-lan-address">{isEn ? "This computer’s LAN address" : "本机局域网地址"}</label>
           <div className="settings-actions remote-fields">
-            <input id="remote-relay" className="settings-field" type="url" autoComplete="off" required spellCheck={false}
-              value={relay} disabled={disabled} placeholder={REMOTE_RELAY_URL_EXAMPLE}
-              onChange={e => { setRelayDraft(e.target.value); setInviteOrigin(""); setInviteDraft(""); setFeedback(null); }} />
-            {requestInvite && <>
-              <label htmlFor="remote-invite" className="settings-label">{isEn ? "Invite code" : "邀请码"}</label>
-              <input id="remote-invite" type="password" autoComplete="off" required value={inviteDraft} disabled={disabled}
-                className="settings-field" onChange={e => setInviteDraft(e.target.value)}
-                placeholder={isEn ? "From the relay administrator" : "请填写中继管理员提供的邀请码"} />
-            </>}
-            <button type="submit" className="settings-button is-primary" disabled={disabled || !relay.trim() || (!!requestInvite && !inviteDraft.trim())}>
-              {checking ? (isEn ? "Checking relay…" : "检查中继…") : waitingFor ? (isEn ? "Connecting…" : "正在连接…")
-                : (isEn ? "Connect & generate QR code" : "连接并生成二维码")}
+            <select id="remote-lan-address" className="settings-field" required disabled={disabled || !addresses?.length}
+              value={ip} onChange={event => { setIp(event.target.value); setFeedback(null); }}>
+              <option value="" disabled>{!addresses ? (isEn ? "Looking for addresses…" : "正在查找地址…")
+                : !addresses.length ? (isEn ? "No address available" : "暂无可用地址")
+                : (isEn ? "Select the address on your phone’s network" : "选择与手机同网的地址")}</option>
+              {addresses?.map(address => <option key={address} value={address}>{address}</option>)}
+            </select>
+            <button type="button" className="settings-button is-icon" aria-label={refreshLabel} title={refreshLabel}
+              disabled={disabled || !addresses} onClick={() => { setFeedback(null); setRefresh(n => n + 1); }}>
+              <IconRefresh className="size-3.5" aria-hidden="true" />
             </button>
+            <button type="submit" className="settings-button is-primary" disabled={disabled || !addresses?.includes(ip)}>
+              {isEn ? "Start LAN & generate QR code" : "开启直连并生成二维码"}
+            </button>
+          </div>
+          {addressError && <p className="settings-help remote-feedback" role="alert">{lanHelp(addressError, isEn)}</p>}
+          <p className="settings-help">{isEn
+            ? "On first connection, verify this computer’s self-signed HTTPS certificate. Start LAN manually after restarting MAIN. Paired phones can reconnect at the same address."
+            : "首次连接需核对本机自签 HTTPS 证书。重启 MAIN 后需手动开启直连，地址不变时已配对设备可重连。"}</p>
+        </form>}
+        {lan && <div className="settings-block">
+          <div className="settings-actions">
+            <IconShield className="size-3.5" aria-hidden="true" />
+            <span className="settings-label">{isEn ? "Certificate fingerprint (SHA-256)" : "证书指纹（SHA-256）"}</span>
+          </div>
+          <code className="remote-fingerprint" dir="ltr">
+            {/* Wrap between eight-byte groups without changing the copied fingerprint. */}
+            {lan.fingerprint.match(/.{1,24}/g)?.map((part, i) => <span key={i}>{part}</span>)}
+          </code>
+          <p className="settings-help">{isEn
+            ? "Use only trusted Wi-Fi. On your phone, trust this computer’s self-signed HTTPS certificate only if its full SHA-256 fingerprint matches. If you cannot verify or trust it, stop LAN access and use the cloud relay."
+            : "仅在可信 Wi-Fi 下使用。首次扫码时，在手机的证书详情中核对完整指纹，完全一致才可信任本机自签 HTTPS 证书。无法核对或信任时，请关闭直连并改用云中继。"}</p>
+        </div>}
+        {showSetup && <div className="settings-block">
+          <div className="settings-actions justify-between">
+            <label className="settings-label" htmlFor="remote-relay">{isEn ? "Relay URL" : "中继服务器地址"}</label>
+            <RelaySetupGuide isEn={isEn} />
+          </div>
+          <div className="settings-actions remote-fields">
+            <form id="relay-connect" onSubmit={e => { e.preventDefault(); connectAndPair(); }}>
+              <input id="remote-relay" className="settings-field" type="url" autoComplete="off" required spellCheck={false}
+                value={relay} disabled={disabled}
+                onChange={e => { setRelayDraft(e.target.value); setInviteOrigin(""); setInviteDraft(""); setFeedback(null); }} />
+              {requestInvite && <>
+                <label htmlFor="remote-invite" className="settings-label">{isEn ? "Invite code" : "邀请码"}</label>
+                <input id="remote-invite" type="password" autoComplete="off" required value={inviteDraft} disabled={disabled}
+                  className="settings-field" onChange={e => setInviteDraft(e.target.value)}
+                  placeholder={isEn ? "From the relay administrator" : "请填写中继管理员提供的邀请码"} />
+              </>}
+              <button type="submit" className="settings-button is-primary" disabled={disabled || !relay.trim() || (!!requestInvite && !inviteDraft.trim())}>
+                {checking ? (isEn ? "Checking relay…" : "检查中继…") : waitingFor ? (isEn ? "Connecting…" : "正在连接…")
+                  : (isEn ? "Connect & generate QR code" : "连接并生成二维码")}
+              </button>
+            </form>
+            {!state.enabled && !requestInvite && <RelayDeployment address={relay} disabled={disabled}
+              isEn={isEn} onPublished={connectAndPair} />}
             {relayDraft !== null && !!state.relayUrl && <button type="button" className="settings-button" disabled={disabled}
               onClick={() => { setRelayDraft(null); setInviteDraft(""); setInviteOrigin(""); setFeedback(null); }}>
               {isEn ? "Cancel" : "取消"}
@@ -431,7 +617,7 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
           </div>
           {requestInvite && <p className="settings-help" role="status">{isEn ? "This relay requires an invite code on the computer only." : "此中继需要邀请码，只需在电脑上填写。"}</p>}
           {notice("relay")}
-        </form>}
+        </div>}
       </div>
 
       {(!firstPair || connected || removed || !!state?.pairingError || feedback?.area === "pairing") && <section className="settings-group">
@@ -446,8 +632,8 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
                   : (isEn ? "No paired phones" : "暂无已配对手机")}
               </div>
               <p className="settings-help">
-                {!connected ? (isEn ? "Connect to the relay first." : "连接成功后才能生成二维码。")
-                  : pairingActive ? (isEn ? "Open the link to start using MAIN." : "点开相机识别出的链接即可使用 MAIN。")
+                {!connected ? (isEn ? "Enable remote control to generate a code." : "连接成功后才能生成二维码。")
+                  : pairingActive && !lan ? (isEn ? "Open the link to start using MAIN." : "点开相机识别出的链接即可使用 MAIN。")
                   : (isEn ? "Each code is valid once for five minutes." : "二维码仅可使用一次，5 分钟内有效。")}
               </p>
               {activePhones.length > 0 && !pairingActive && <p className="settings-help">{isEn
@@ -455,7 +641,8 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
                 : "已配对设备可访问 MAIN 全部项目和聊天，修改文件并推送代码。请移除不再信任的设备。"}</p>}
               {notice("devices")}
               {removed && <p role="status" className="settings-help remote-feedback">
-                {isEn ? "The relay confirmed device removal." : "中继已确认移除设备。"}
+                {removed.lanDirect ? (isEn ? "Device removed." : "设备已移除。")
+                  : (isEn ? "The relay confirmed device removal." : "中继已确认移除设备。")}
               </p>}
               {state?.pairingError && <p role="alert" className="settings-help remote-feedback">
                 {isEn ? "Pairing was not saved. Check credential storage and generate a new code." : "配对保存失败。请检查存储后重新生成二维码。"}
@@ -463,7 +650,7 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
               </p>}
               {!pairingActive && notice("pairing")}
             </div>
-            <button type="button" className="settings-button is-primary" disabled={disabled || !connected || relayDraft !== null} onClick={createPairing}>
+            <button type="button" className="settings-button is-primary" disabled={disabled || !connected || !!showSetup} onClick={createPairing}>
               {registering ? (isEn ? "Preparing…" : "正在生成…") : pairingActive ? (isEn ? "Regenerate" : "重新生成") : (isEn ? "Generate QR code" : "生成配对二维码")}
             </button>
           </div>
@@ -478,10 +665,10 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
                 <p className="settings-help">
                   {isEn ? "A paired phone can access all MAIN projects and chats, change files and push code. Keep this code and link private." : "配对后可访问 MAIN 全部项目和聊天，修改文件并推送代码。请勿分享二维码或配对链接。"}
                 </p>
-                <p className="settings-help">
+                {!lan && <p className="settings-help">
                   {isEn ? "For lock-screen notifications on iOS 16.4+, use Share → Add to Home Screen in Safari and open MAIN from the Home Screen."
                     : "iOS 16.4 及以上版本如需锁屏通知，请在 Safari 中选择「分享 → 添加到主屏幕」，再从主屏幕打开 MAIN。"}
-                </p>
+                </p>}
                 <button type="button" className="settings-button is-icon" aria-label={isEn ? "Copy pairing link" : "复制配对链接"} title={isEn ? "Copy pairing link" : "复制配对链接"}
                   disabled={busy} onClick={() => void runAction("pairing",
                   () => navigator.clipboard.writeText(pairing.pairingUrl), isEn ? "Pairing link copied." : "已复制配对链接。")}>
@@ -506,6 +693,8 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
                   <p className="settings-help">
                     {isEn ? "Paired " : "配对时间 "}{new Date(phone.pairedAt).toLocaleString(isEn ? "en-US" : "zh-CN")}
                     {" · ID "}<code>{phone.phoneId}</code>
+                    {phone.relayUrl && <> · {phone.lanDirect ? (isEn ? "Direct LAN" : "局域网直连")
+                      : (isEn ? "Cloud relay" : "云中继")} {phone.relayUrl}</>}
                   </p>
                 </div>
                 <button type="button" className="settings-button is-danger" disabled={disabled} onClick={() => revokePhone(phone.phoneId)}>
@@ -530,7 +719,7 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
       </section>}
 
       {!firstPair && <>
-      {connected && !showSetup && <section className="settings-group">
+      {connected && !lanMode && !showSetup && <section className="settings-group">
         <h4 className="settings-heading">{isEn ? "Relay and access" : "中继与访问"}</h4>
         <div className="settings-card">
           <div className="settings-block">
@@ -566,14 +755,19 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
       <section className="settings-group">
         <h4 className="settings-heading">{isEn ? "Push notifications" : "推送通知"}</h4>
         <div className="settings-card">
-          <div className="settings-row">
+          {lanMode ? <div className="settings-block">
+            <span className="settings-label">Web Push</span>
+            <p className="settings-help">{isEn
+              ? "Web Push is unavailable on LAN. Enabled Bark and ntfy channels still send notifications independently."
+              : "局域网直连不支持 Web Push。已启用的 Bark 和 ntfy 仍会独立发送通知。"}</p>
+          </div> : <div className="settings-row">
             <div>
               <span className="settings-label">Web Push</span>
               <p className="settings-help">{isEn ? "Receive lock-screen notifications from the web app." : "通过手机网页应用接收锁屏通知。"}</p>
               {notice("webPushEnabled")}
             </div>
             {pushSwitch("webPushEnabled", "Web Push")}
-          </div>
+          </div>}
           <div className="settings-row">
             <div>
               <span className="settings-label">{toolLabel}</span>
@@ -629,7 +823,8 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
           </div>
           <div className="settings-row remote-wrap">
             <p className="settings-help">{isEn ? "Test all enabled channels." : "通过已启用的通道测试推送。"}</p>
-            <button type="button" className="settings-button" disabled={disabled || !state?.enabled || pushBusy}
+            <button type="button" className="settings-button" disabled={disabled || !state?.enabled || pushBusy ||
+              (lanMode && !state?.push.barkEnabled && !state?.push.ntfyEnabled)}
               onClick={() => void testPush()}>
               {pushBusy ? (isEn ? "Waiting for receipts…" : "等待回执…") : (isEn ? "Send test notification" : "发送测试推送")}
             </button>

@@ -130,6 +130,7 @@ test("a global Plan confirms real choices, resumes the same Run and saves a conc
   assert.equal(h.saves.length, 0);
   assert.ok(h.calls[0][4].some(tool => tool.function.name === "ask_plan_questions"));
   assert.match(h.get().activeActionRequest.questionnaire.summary, /Develop a design/);
+  assert.deepEqual(h.get().activeActionRequest.questionnaire.questions.map(q => q.id), ["method"]);
   const originalRun = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate.run.identity;
   const answer = await h.answer(); assert.equal(answer.ok, true); assert.equal(answer.dispatched, 1);
   assert.deepEqual(answer.answer.answers.find(item => item.questionId === "method").selectedValues, ["simple", "offline"]);
@@ -310,8 +311,12 @@ test("confirmation cannot be skipped, stale identities fail and further intervie
   assert.equal(h.saves.length, 1);
 });
 
-test("/问我 stays in the Plan interview and carries the early clarification into its first model request", async () => {
-  const h = harness({ workspace: "/fixture" });
+test("/问我 carries an early clarification into an interview and returns a chat summary without creating a plan", async () => {
+  const summary = "Confirmed goal and acceptance criteria for the offline desktop build.";
+  const h = harness({ workspace: "/fixture", purpose: undefined, responses: [
+    questionCall(), documentCall(), { content: summary, toolCalls: [], protocolViolation: null },
+  ] });
+  h.context.planPurpose = undefined;
   const prompt = "/问我 帮我把系统做得更好";
   const answer = "先解决桌面端启动慢的问题";
   h.set({ conversationTurns: [{ ...h.get().conversationTurns[0], userPrompt: prompt }] });
@@ -323,7 +328,7 @@ test("/问我 stays in the Plan interview and carries the early clarification in
   const { handleRuntimeV2IntentClarification } = h.load("src/store/runtimeV2/intentClarification.ts");
   assert.equal((await handleRuntimeV2IntentClarification(h.input, "plan")).outcome.status, "paused");
   const paused = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
-  assert.equal(paused.planPurpose, "plan");
+  assert.equal(paused.planPurpose, undefined);
   assert.deepEqual(h.calls, []);
   assert.deepEqual(h.effects, []);
   assert.equal((await h.decide(answer)).ok, true);
@@ -331,14 +336,25 @@ test("/问我 stays in the Plan interview and carries the early clarification in
   h.context.planPurpose = undefined;
 
   assert.equal((await h.run()).outcome.status, "paused");
-  assert.equal(h.get().activeActionRequest.questionnaire.purpose, "plan_confirmation");
+  assert.equal(h.get().activeActionRequest.questionnaire.purpose, "plan_interview");
+  assert.deepEqual(h.get().activeActionRequest.questionnaire.questions.map(q => q.id), ["method"]);
+  assert.ok(!h.calls[0][4].some(t => t.function.name.startsWith("submit_")));
   assert.deepEqual(h.get().runtimeV2Checkpoints[h.context.turnId].aggregate.run.identity, paused.run.identity);
   assert.ok(h.calls[0][0].some(message => message.role === "user" && message.content === answer));
   assert.deepEqual(h.effects, []);
   assert.deepEqual(h.saves, []);
   assert.equal((await h.answer()).ok, true);
+  const stored = runtime.serializeRuntimeV2CheckpointMap(h.get().runtimeV2Checkpoints)[h.context.turnId];
+  const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(stored)));
+  assert.equal(restored.aggregate.planInterviewMode, "grill");
+  assert.deepEqual(restored.aggregate.objective.acceptanceEvidenceRequirements, [null]);
+  h.set({ runtimeV2Checkpoints: { [h.context.turnId]: restored } });
+  h.context.planInterviewMode = undefined;
   assert.equal((await h.run()).outcome.resultKind, "success");
-  assert.equal(h.saves.length, 1);
+  assert.equal(h.saves.length, 0);
+  assert.equal(h.calls.at(-1)[6].toolChoice, "auto");
+  assert.equal(h.get().runtimeV2Checkpoints[h.context.turnId].aggregate.sealedWorkPlan, null);
+  assert.deepEqual(h.projections.filter(p => p.audience === "final").map(p => p.projection.markdown), [summary]);
 });
 
 test("rules drafts capture the original AGENTS version and do not publish it before editable CAS review", async () => {
@@ -374,7 +390,7 @@ test("an executable Plan requires the interview, saves a unique bound document, 
   assert.equal(checkpoint.aggregate.phase, "reviewing");
   assert.equal(checkpoint.aggregate.workPlan.status, "pending_review", "information confirmation grants no execution approval");
   assert.equal(checkpoint.aggregate.terminalOutcome, null);
-  assert.deepEqual(h.effects, ["read_file", "read_file"], "no workspace mutation or validation executes while planning");
+  assert.deepEqual(h.effects, ["get_project_skeleton", "read_file", "read_file"], "no workspace mutation or validation executes while planning");
   assert.equal(h.saves.length, 1);
   const request = h.get().activeActionRequest;
   const ref = request.documentRef;
@@ -436,7 +452,7 @@ for (const followup of [false, true]) test(`completing a saved executable Plan d
   h.context.executeAdmission = {
     objective: "Develop the offline collector.",
     constraints: ["Keep the collector available without network access."],
-    acceptanceCriteria: [{ id: "collector-offline", text: "Collect records offline." }],
+    acceptanceCriteria: [{ id: "collector-offline", text: "Collect records offline.", evidenceRequirement: "behavioral" }],
   };
   assert.equal((await h.run()).outcome.status, "paused");
   assert.equal((await h.answer("executable")).ok, true);
@@ -479,7 +495,7 @@ for (const followup of [false, true]) test(`completing a saved executable Plan d
   assert.equal(h.calls[3][0].some(message => message.role === "assistant" && message.content === originalDocument.input.markdown), false,
     "the exact bound draft must not be repeated as historical assistant prose");
   assert.ok(h.calls[3][0].some(message => message.role === "user" && message.content === userPrompt));
-  assert.ok(h.calls[3][0].some(message => message.role === "user" && message.content.includes("[draft-E1] src/main.js")));
+  assert.ok(h.calls[3][0].some(message => message.role === "user" && message.content.includes("[draft-E2] src/main.js")));
   assert.equal(h.calls[3][0].some(message => typeof message.content === "string" && message.content.startsWith("[E1] workspace overview")), false);
   assert.deepEqual(h.effects, originalEffects, "historical completion uses prior workspace reads without performing a fresh overview or source read");
   assert.match(h.calls[3][0][0].content, /collector-offline: Collect records offline\./);
@@ -521,6 +537,30 @@ function readinessSubmission(id, validation) {
 
 const manualReadinessCheck = { kind: "assertion", required: true, expectedOutcome: "Inspect whether collection works offline." };
 const executableReadinessCheck = { kind: "finite_command", command: "npm test", expectedOutcome: "The offline collector test passes." };
+
+test("an untyped scaffold requirement can use workspace package checks after the interview", async () => {
+  const h = harness({ workspace: "/fixture", responses: [
+    questionCall(), { content: "", toolCalls: [{ id: "check", name: "submit_runtime_v2_work_plan", arguments: JSON.stringify({
+      planMarkdown: "Create a typed workspace and verify both packages compile.",
+      changes: [{ operation: "create", targets: ["src/main.ts"], change: "Create the typed entry point." }],
+      validations: [
+        { kind: "finite_command", command: "pnpm -r typecheck", expectedOutcome: "All workspace types check." },
+        { kind: "finite_command", command: "pnpm --filter @ui/desktop build", expectedOutcome: "Desktop bundle builds." },
+        { kind: "advisory", expectedOutcome: "Optional inspection on a native desktop." },
+      ],
+    }) }], protocolViolation: null },
+  ] });
+  h.context.planInterviewMode = "grill_then_plan";
+  h.context.planPurpose = undefined;
+  assert.equal((await h.run()).outcome.status, "paused");
+  assert.equal((await h.answer()).ok, true);
+  assert.equal((await h.run()).outcome.status, "paused");
+  const aggregate = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  assert.deepEqual(aggregate.objective.acceptanceEvidenceRequirements, [null]);
+  assert.equal(aggregate.workPlan.status, "pending_review");
+  assert.deepEqual(aggregate.sealedWorkPlan.draft.validations.map(item => item.required), [true, true, false]);
+  assert.equal(h.calls.length, 2);
+});
 
 test("workspace Plan plus Ask rejects premature submissions and resumes ordinary WorkPlan review", async () => {
   const h = harness({ workspace: "/fixture", versionedReads: true, responses: [
@@ -803,7 +843,7 @@ test("an implementation Plan keeps investigating after confirmation and a reject
   assert.equal(aggregate.events.filter(event => event.type === "work_plan.sealed").length, 1);
   assert.ok(aggregate.events.some(event => event.type === "provider.responded" &&
     event.result.diagnostics.some(diagnostic => diagnostic.code === "tool_surface_rejected")));
-  assert.deepEqual(h.effects, ["tool_search", "glob_search", "glob_search", "load_skill", "read_file"]);
+  assert.deepEqual(h.effects, ["get_project_skeleton", "tool_search", "glob_search", "glob_search", "load_skill", "read_file"]);
   for (const call of h.calls.slice(1)) {
     const names = call[4].map(tool => tool.function.name);
     for (const name of ["tool_search", "glob_search", "load_skill", "read_file", "ask_plan_questions", "submit_runtime_v2_work_plan"]) {
@@ -827,7 +867,7 @@ test("an executable Plan repairs advisory acceptance and opens review in the ori
   assert.equal(aggregate.phase, "reviewing");
   assert.equal(aggregate.run.identity.runId, h.context.harnessRunId);
   assert.equal(h.get().activeActionRequest.kind, "plan_review");
-  assert.deepEqual(h.effects, ["read_file"]);
+  assert.deepEqual(h.effects, ["get_project_skeleton", "read_file"]);
   assert.equal(h.saves.length, 1);
   const rejection = aggregate.events.find(event => event.type === "tool.completed" && event.failureReasonCode === "runtime_v2_plan_submission_validation_rejected");
   assert.match(rejection.modelContent, /plan_validation_not_required/);
@@ -885,7 +925,7 @@ test("live and cold Plan repair receive concrete candidate feedback and retain a
   assert.equal((await h.run()).outcome.status, "paused");
   assert.equal(h.get().activeActionRequest.kind, "plan_review");
   assert.equal(h.get().conversationTurns.length, 1);
-  assert.deepEqual(h.effects, ["read_file"]);
+  assert.deepEqual(h.effects, ["get_project_skeleton", "read_file"]);
   assert.equal(h.calls.length, beforeRestart + 2);
   assert.match(JSON.stringify(h.calls.at(-1)[0]), /Check the offline desktop build/);
   assert.equal(h.saves.length, 1);

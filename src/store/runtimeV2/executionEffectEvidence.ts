@@ -6,7 +6,8 @@ import { getFileMetadata, observeWorktreeVersions, readFileWindow } from "../../
 import { getMcpToolOrigin } from "../../lib/mcpClient";
 import { normalizeMcpWorkspace } from "../../lib/workspaceMcp";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
-import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
+import { isAbsoluteWorkspacePath } from "../../lib/workspacePaths";
+import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import type { RuntimeV2Command, RuntimeV2EventDraft, RuntimeV2ToolEffectKind } from "../../lib/runtime-v2";
 import { runtimeV2ToolMayChangeWorkspace } from "../../lib/runtime-v2/toolReceipt";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2/turnTaskReceipt";
@@ -25,12 +26,26 @@ import {
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { deriveRuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
+import { runtimeV2FileRoot, runtimeV2FullAccess } from "./executionFullAccess";
 
-export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2ExecutionPortsInput): Promise<{
+async function observeFileVersions(
+  ports: RuntimeV2ExecutionPortsInput,
+  workspace: string,
+  paths: string[],
+  command?: RuntimeV2Command,
+) {
+  // A historical receipt can identify a file after the grant has expired.
+  // Only a live grant can authorize another native read outside the workspace.
+  const external = paths.some(isAbsoluteWorkspacePath) && runtimeV2FullAccess(ports, command);
+  const authorized = external ? paths : paths.filter(path => !isAbsoluteWorkspacePath(path));
+  return new Map(authorized.length ? await observeWorktreeVersions(workspace, authorized, external) : []);
+}
+
+export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2ExecutionPortsInput, command?: RuntimeV2Command): Promise<{
   changed: { target: string; previousVersion: string; version: string }[];
   unchanged: { target: string; version: string }[];
 }> {
-  const workspace = ports.context.runWorkspace;
+  const workspace = runtimeV2FileRoot(ports, command);
   const aggregate = aggregateForCurrentTurn(ports);
   if (!workspace || !aggregate || runtimeV2ToolCapabilityRestriction(ports, "read_file") ||
       runtimeV2ToolApprovalCapability(ports, "read_file")) {
@@ -48,8 +63,7 @@ export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2Executio
     if (effects.invalidatedSourceReadToolCallIds.has(callId)) continue;
     const effectiveVersion = fact.laterWriteVersion || fact.version;
     if (!isRuntimeV2FileVersion(effectiveVersion)) continue;
-    const normalized = normalizeValidationWorkspaceCwd(fact.target, workspace) ||
-      fact.target.replace(/\\/g, "/").replace(/^\.\//, "");
+    const normalized = normalizeRuntimeV2FileIdentity(fact.target, workspace);
     if (!normalized || candidates.has(normalized)) continue;
     candidates.set(normalized, effectiveVersion);
   }
@@ -60,7 +74,7 @@ export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2Executio
   for (let start = 0; start < entries.length; start += 32) {
     const batch = entries.slice(start, start + 32);
     try {
-      const current = new Map(await observeWorktreeVersions(workspace, batch.map(entry => entry.target)));
+      const current = await observeFileVersions(ports, workspace, batch.map(entry => entry.target), command);
       for (const { target, version: previousVersion } of batch) {
         const version = current.get(target);
         if (!version) continue;
@@ -82,7 +96,7 @@ export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2Executio
 }
 
 export async function observeRuntimeV2WorkspaceVersionChanges(ports: RuntimeV2ExecutionPortsInput) {
-  const workspace = ports.context.runWorkspace;
+  const workspace = runtimeV2FileRoot(ports);
   const aggregate = aggregateForCurrentTurn(ports);
   if (!workspace || !aggregate || runtimeV2ToolCapabilityRestriction(ports, "read_file") ||
       runtimeV2ToolApprovalCapability(ports, "read_file")) return [];
@@ -92,7 +106,7 @@ export async function observeRuntimeV2WorkspaceVersionChanges(ports: RuntimeV2Ex
   for (let start = 0; start < candidates.length; start += 32) {
     const batch = candidates.slice(start, start + 32);
     try {
-      const current = new Map(await observeWorktreeVersions(workspace, batch.map(change => change.target)));
+      const current = await observeFileVersions(ports, workspace, batch.map(change => change.target));
       for (const { target, version: previousVersion } of batch) {
         const version = current.get(target);
         if (previousVersion && version && version !== previousVersion && isRuntimeV2FileVersion(version)) {
@@ -166,7 +180,7 @@ export function runtimeV2ToolEvidenceProjection(input: {
       ? [{ path: input.result.path || input.target, version: input.result.version, previousVersion: "deleted" }]
       : input.result.mutationVersions;
     const targets = Array.isArray(entries) ? entries.flatMap(entry => {
-      const target = normalizeValidationWorkspaceCwd(entry?.path, input.ports.context.runWorkspace);
+      const target = normalizeRuntimeV2FileIdentity(entry?.path, input.ports.context.runWorkspace);
       const version = entry?.version;
       const previousVersion = entry?.previousVersion;
       return target && target !== "." && typeof version === "string" && /^(?:sha256-[a-f0-9]{64}|deleted)$/.test(version)
@@ -201,7 +215,7 @@ export async function attachRuntimeV2WorkspaceObservations<T extends RuntimeV2Ev
   if (completion.type !== "tool.completed" || !runtimeV2ToolMayChangeWorkspace(command, completion)) {
     return completion;
   }
-  const { changed, unchanged } = await observeRuntimeV2WorkspaceVersions(ports);
+  const { changed, unchanged } = await observeRuntimeV2WorkspaceVersions(ports, command);
   if (!changed.length && !unchanged.length) return completion;
   return {
     ...completion,
@@ -245,7 +259,7 @@ export function recordRuntimeV2CommittedToolEffect(input: {
     return true;
   }
   const overlapsMutated = (candidate: string) =>
-    targets.some((target) => workspacePathsReferToSameFile(target, candidate));
+    targets.some((target) => sameRuntimeV2File(target, candidate, input.ports.context.runWorkspace));
   for (const [callId, coverages] of [...input.ports.live.mutationSourceCoverageByToolCallId.entries()]) {
     const retained = coverages.filter((entry) => !overlapsMutated(entry.target));
     if (retained.length === 0) {

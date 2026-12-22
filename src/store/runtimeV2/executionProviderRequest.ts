@@ -1,5 +1,10 @@
+import { RuntimeV2InputRebuild } from "./executionInputRecovery";
+import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
+import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
+import { runtimeV2FullAccess } from "./executionFullAccess";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { compilerHandoffStatus } from "./executionCompilerHandoff";
+import { runtimeV2CommandFailureForReport } from "../../lib/runtime-v2/completion";
 import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
 import { boundReadOnlyHistory } from "./readOnlyHistory";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
@@ -29,7 +34,6 @@ import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepair
 import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
-  normalizeProviderResponseV1,
   runtimeV2PublicProgressCommentary,
   latestRuntimeV2ProactiveSkipReason,
   type RuntimeV2Command,
@@ -79,7 +83,7 @@ import {
   runtimeV2ExecutionEffectiveToolChoice,
   runtimeV2ExecutionProviderOutputTokenLimit,
   runtimeV2ExecutionReasoningRequest,
-  runtimeV2ProviderOutputWasTruncated,
+  normalizeRuntimeV2ExecutionResponse,
   runtimeV2ProviderWireShape,
   runtimeV2RecoveryRequiresStructuredAction,
   shouldRetryRuntimeV2WithoutReasoning,
@@ -97,6 +101,8 @@ export { providerModeInstruction, runtimeV2EditableSourceAnchor } from "./execut
 
 interface RuntimeV2ProviderRequestInput {
   preparedRead?: RuntimeV2NormalizedProviderResult | null;
+  allowInputRebuild?: boolean;
+  onInputRebuild?: () => void;
   live: RuntimeV2LiveExecutionState;
   ports: RuntimeV2ExecutionPortsInput;
   command: RuntimeV2Command;
@@ -123,7 +129,26 @@ export async function requestRuntimeV2ProviderOnce(
   const activity = beginCapsuleModelActivity(input.command.run, input.command.idempotencyKey, input.signal);
   let deferred = false;
   try {
-    const result = await withRuntimeV2GameViewFallback(input.ports, input.command, input.signal, () => performRuntimeV2ProviderRequest(input, activity));
+    let result: RuntimeV2ProviderRequestResult;
+    try {
+      result = await withRuntimeV2GameViewFallback(input.ports, input.command, input.signal,
+        () => performRuntimeV2ProviderRequest(input, activity));
+    } catch (error) {
+      input.signal.throwIfAborted();
+      if (!(error instanceof RuntimeV2InputRebuild)) throw error;
+      // This is the same decision, deadline and tool surface. No new Run,
+      // tool call, extra summarizer or transport negotiation is involved.
+      try {
+        input.onInputRebuild?.();
+        result = await performRuntimeV2ProviderRequest(input, activity, error);
+        input.live.parentDecisionBudget = error.budget;
+      } catch (retryError) {
+        input.live.latestProviderRequestSourceCoverage = [];
+        input.live.latestProviderRequestSkillGuidanceWindows = [];
+        input.signal.throwIfAborted();
+        throw retryError;
+      }
+    }
     // Keep streamed text until the command commits its presentation decision.
     // Only admission can say why a reply was withheld.
     const awaitingAdmission = (input.command.payload.mode === "execute" || input.command.payload.mode === "validate") &&
@@ -142,9 +167,11 @@ export async function requestRuntimeV2ProviderOnce(
 async function performRuntimeV2ProviderRequest(
   input: RuntimeV2ProviderRequestInput,
   activity: ReturnType<typeof beginCapsuleModelActivity>,
+  rebuild?: RuntimeV2InputRebuild,
 ): Promise<RuntimeV2ProviderRequestResult> {
+  input.signal.throwIfAborted();
   const state = input.ports.get();
-  const budget = input.ports.context.runtimeContextBudget;
+  const budget = rebuild?.budget ?? input.ports.context.runtimeContextBudget;
   const settings = deriveBudgetedStreamSettings(state.config, budget);
   const adapterCapabilities = deriveProviderAdapterCapabilities(
     settings,
@@ -155,7 +182,7 @@ async function performRuntimeV2ProviderRequest(
   let streamedText = "";
   const aggregate = aggregateForCurrentTurn(input.ports);
   const gameView = runtimeV2GameViewRequestContext(input.ports, input.command, aggregate);
-  const approvedPlan = recordApprovedPlanContext(input.ports, aggregate);
+  const approvedPlan = recordApprovedPlanContext(input.ports, aggregate, new Set(input.tools.map(tool => tool.function.name)));
   const projectValidationReceipt = projectValidationRecoveryReceipt(aggregate);
   const compilerDecision = runtimeV2UnityCompilerDecision(aggregate);
   const compilerRecoveryScope = approvedPlan ? undefined : compilerDecision?.key;
@@ -164,7 +191,7 @@ async function performRuntimeV2ProviderRequest(
     compilerKey: compilerRecoveryScope, settings, textEnvelope: input.textEnvelope,
     eligible: input.tools.length > 0 && state.config.activeProfile === "local" && adapterCapabilities.reasoningToggle,
   });
-  restoreRuntimeV2ProviderRecoveryHistory(input.ports, aggregate, input.command);
+  if (!rebuild) restoreRuntimeV2ProviderRecoveryHistory(input.ports, aggregate, input.command);
   appendRuntimeV2GuidanceHistory(input.live.messages, aggregate, input.command.run, input.command.idempotencyKey);
   const providerEffectFacts = deriveRuntimeV2ProviderEffectFacts(aggregate);
   const history = providerHistory(input.live, input.ports, approvedPlan ? aggregate : null, providerEffectFacts.workspaceMayHaveChanged);
@@ -234,7 +261,8 @@ async function performRuntimeV2ProviderRequest(
   // Allow a report without forcing one more tool. Keep normal acceptance
   // closed until the runner checks the response against the latest ledger.
   const canReportPartial = !!(executing && !canConcludeWithProse && aggregate && !editorRepair &&
-    compilerHandoffStatus(aggregate, true)?.delivered && !projectFiniteValidationCommands(input.ports, aggregate).length);
+    (runtimeV2CommandFailureForReport(aggregate) ||
+      compilerHandoffStatus(aggregate, true)?.delivered && !projectFiniteValidationCommands(input.ports, aggregate).length));
   const canReportValidation = executing && (canConcludeWithProse || canReportPartial);
   const structuredActionRequired = !readOnly && !canReportValidation && (
     trailingRepetitionFeedback ||
@@ -273,7 +301,7 @@ async function performRuntimeV2ProviderRequest(
     consecutiveReasoningTruncations: input.live.consecutiveReasoningTruncations,
   });
   const reasoningRequest = reuseReasoningFallback ? "off" : derivedReasoningRequest;
-  const maxOutputTokens = runtimeV2ExecutionProviderOutputTokenLimit(
+  const maxOutputTokens = rebuild?.outputTokens ?? runtimeV2ExecutionProviderOutputTokenLimit(
     input.command,
     input.textEnvelope,
     budget,
@@ -291,6 +319,8 @@ async function performRuntimeV2ProviderRequest(
         preserveAssistantReasoning: false,
       };
   const decisionContextBase = {
+    fullAccess: runtimeV2FullAccess(input.ports, input.command),
+    globalChatRoot: input.ports.context.globalChatRoot,
     aggregate,
     preferredValidation,
     approvedPlan,
@@ -412,6 +442,13 @@ async function performRuntimeV2ProviderRequest(
     readOnly ? unboundedMessages.length - messages.length : history.messages.length - standardConversation.length,
   );
   const approximateMessageChars = messages.reduce((total, message) => total + providerMessageChars(message), 0);
+  if (rebuild) {
+    rebuild.verify(canonicalDecisionConversation, standardConversation, requestSettings, estimatedInputTokens, approximateMessageChars);
+    input.ports.logStoreEvent("runtime_v2_provider_input_rebuilt", {
+      turnId: input.command.run.turnId, runId: input.command.run.runId, commandKey: input.command.idempotencyKey,
+      previousInputTokens: rebuild.previousTokens, estimatedInputTokens, inputBudget, maxOutputTokens,
+    });
+  }
   input.ports.logStoreEvent("runtime_v2_context_prepared", {
     turnId: input.command.run.turnId, runId: input.command.run.runId, commandKey: input.command.idempotencyKey, sessionKey: input.command.run.sessionKey,
     guidanceIds: messages.flatMap(message => "runtimeGuidanceId" in message && message.runtimeGuidanceId ? [message.runtimeGuidanceId] : []),
@@ -544,7 +581,11 @@ async function performRuntimeV2ProviderRequest(
     projectMessages,
     measureMessages,
   });
+  let responseStarted = false;
+  let dispatchCount = 0;
   const wireCallbacks = createRuntimeV2WireCallbacks({
+    onResponseStarted: () => { responseStarted = true; },
+    onDispatch: () => { dispatchCount++; },
     lane,
     activity,
     logRequestTiming,
@@ -562,7 +603,7 @@ async function performRuntimeV2ProviderRequest(
     result = await streamChatCompletion(
       messages,
       requestSettings,
-      wireCallbacks("initial"),
+      wireCallbacks(rebuild ? "input_retry" : "initial"),
       input.signal,
       input.textEnvelope ? [] : providerTools,
       maxOutputTokens,
@@ -578,7 +619,7 @@ async function performRuntimeV2ProviderRequest(
       },
     );
     if (
-      !reuseReasoningFallback && shouldRetryRuntimeV2WithoutReasoning({
+      !rebuild && !reuseReasoningFallback && shouldRetryRuntimeV2WithoutReasoning({
         finishReason: result.finishReason,
         clientStopReason: result.clientStopReason,
         reasoningChars: result.reasoningContent?.length || 0,
@@ -687,7 +728,20 @@ async function performRuntimeV2ProviderRequest(
     }
   } catch (error) {
     lane.reportFailure(error);
-    throw error;
+    input.live.latestProviderRequestSourceCoverage = [];
+    input.live.latestProviderRequestSkillGuidanceWindows = [];
+    input.signal.throwIfAborted();
+    const rejection = explicitProviderInputOverflow(error);
+    if (rejection === null) throw error;
+    if (rebuild || input.allowInputRebuild === false || readOnly || responseStarted || dispatchCount > 1 ||
+        reasoningFallbackApplied || gameView.messages.length || input.live.unityGameViewImageRejected ||
+        (requestMode !== "execute" && requestMode !== "validate" && requestMode !== "conclude")) {
+      throw new RuntimeContextBudgetExceededError("RUNTIME_CONTEXT_BUDGET_EXCEEDED: provider rejected the request input");
+    }
+    throw new RuntimeV2InputRebuild({
+      rejection, budget, tokens: estimatedInputTokens, chars: approximateMessageChars, outputTokens: maxOutputTokens,
+      messages, effects: providerEffectFacts, settings: requestSettings,
+    });
   } finally {
     lane.release();
   }
@@ -713,57 +767,26 @@ async function performRuntimeV2ProviderRequest(
         : "reasoning_content",
     };
   }
-  const outputTruncated = runtimeV2ProviderOutputWasTruncated({
-    finishReason: result.finishReason,
-    clientStopReason: result.clientStopReason,
-    toolCallCount: result.toolCalls.length,
-    availableToolCount: providerTools.length,
-  });
-  const normalized = normalizeProviderResponseV1({
-    visibleText,
-    content: protocolContent,
-    toolCalls: result.toolCalls,
-    usage: result.usage,
-    diagnostics: [
-      ...(result.protocolViolation
-        ? [{
-          code: result.protocolViolation,
-          message: "Provider tool protocol mismatch",
-          retryable: true,
-        }]
-        : []),
-      ...(outputTruncated
-        ? [{
-          code: "output_truncated",
-          message:
-            result.clientStopReason
-              ? `Client ${result.clientStopReason} guard ended output before a structured action or complete conclusion.`
-              : "Provider output reached its token limit before a structured action or complete conclusion.",
-          retryable: true,
-        }]
-        : []),
-    ],
-  });
-  const providerResult = result.providerAssistantReplay && !outputTruncated
-    ? { ...normalized, providerAssistantReplay: result.providerAssistantReplay }
-    : normalized;
-  if (!input.signal.aborted && !normalized.diagnostics.length &&
-      (normalized.toolCalls.length || (!canConcludeWithProse && normalized.visibleText?.trim()))) {
+  const providerResult = normalizeRuntimeV2ExecutionResponse(
+    result, protocolContent, visibleText, providerTools.length,
+  );
+  if (!input.signal.aborted && !providerResult.diagnostics.length &&
+      (providerResult.toolCalls.length || (!canConcludeWithProse && providerResult.visibleText?.trim()))) {
     void input.ports.context.contextBudgetRefresh?.afterResponse(state.config);
   }
   input.ports.logStoreEvent("runtime_v2_provider_normalized_shape", {
     turnId: input.command.run.turnId, runId: input.command.run.runId,
     mode: input.command.payload.mode,
-    toolNames: normalized.toolCalls.map((call) => call.name),
-    diagnosticCodes: normalized.diagnostics.map((item) => item.code),
+    toolNames: providerResult.toolCalls.map((call) => call.name),
+    diagnosticCodes: providerResult.diagnostics.map((item) => item.code),
     explicitActionMarkers: [...new Set(protocolContent.match(/<\/?(?:runtime-v2-tools|tool_call|function_call|tool_use|tool_code)\b/gi) || [])],
-    visibleTextChars: normalized.visibleText?.length || 0,
+    visibleTextChars: providerResult.visibleText?.length || 0,
   });
   return {
     ...providerResult,
     canConcludeWithProse,
     canReportPartial,
-    ...(carryReasoningFallback && normalized.toolCalls.length > 0 && !normalized.diagnostics.length
+    ...(carryReasoningFallback && providerResult.toolCalls.length > 0 && !providerResult.diagnostics.length
       ? { reasoningActionScope }
       : {}),
     ...(nextRequestReadBudget ? { nextRequestReadBudget } : {}),

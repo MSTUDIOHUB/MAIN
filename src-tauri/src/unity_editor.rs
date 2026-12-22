@@ -1408,7 +1408,8 @@ fn connected_compilation_result(project: &Path, exit: i32, envelope: &Value) -> 
         .collect::<Vec<_>>();
     Some(
         json!({"status": if failed { "failed" } else { "passed" }, "editor": "connected",
-        "errorCount": envelope.pointer("/data/summary/errors").and_then(Value::as_u64).unwrap_or(diagnostics.len() as u64),
+        "errorCount": envelope.pointer("/data/summary/errors").and_then(Value::as_u64).unwrap_or(0)
+            .max(errors.map_or(0, Vec::len) as u64),
         "diagnostics": diagnostics,
         "warnings": envelope.pointer("/data/warnings").and_then(Value::as_array)
             .map(|warnings| warnings.iter().take(8).cloned().collect::<Vec<_>>()).unwrap_or_default() }),
@@ -3286,6 +3287,19 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("UNITY_CHECK_TARGET_CHANGED"));
+    }
+
+    #[test]
+    fn connected_compiler_preserves_count_before_limiting_diagnostics() {
+        let mut envelope = json!({"command": "recompile", "data": {
+            "status": "completed", "failed": true, "errors": vec![json!({"code":"CS1002"}); 15]
+        }});
+        for count in [15, 21] {
+            let result = connected_compilation_result(Path::new("/fixture"), 6, &envelope).unwrap();
+            assert_eq!(result["errorCount"], count);
+            assert_eq!(result["diagnostics"].as_array().unwrap().len(), 12);
+            envelope["data"]["summary"] = json!({"errors":21});
+        }
     }
 
     #[test]

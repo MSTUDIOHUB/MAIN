@@ -1,23 +1,14 @@
 import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
+import { preferredDelegation } from "./preferredDelegation";
 import {
   runtimeV2CanAdvertiseSubagentSpawn,
-  runtimeV2PlanDelegationHints,
+  runtimeV2VisibleDelegationHints,
   runtimeV2PlanDelegationOfferKey,
 } from "../../lib/runtime-v2/collaborationDecision";
 
-export function planDelegationOffer(
-  aggregate: TurnAggregateV1 | null,
-  runId: string,
-  collaboration: Readonly<Record<string, unknown>>,
-) {
-  const candidates = runtimeV2PlanDelegationHints(collaboration.delegationHints);
-  const key = candidates.length ? runtimeV2PlanDelegationOfferKey(candidates) : null;
-  const rejected = key !== null && !!aggregate?.events.some(event =>
-    event.type === "command.scheduled" && event.run.runId === runId &&
-    event.command.kind === "schedule_subagents" && event.command.payload.rejectedPlanDelegationOfferKey === key);
-  const hints = rejected ? [] : candidates;
-  const spawnAllowed = !rejected && runtimeV2CanAdvertiseSubagentSpawn({ ...collaboration, delegationHints: hints });
-  const scopes = hints.map(hint => ({
+/** Show the exact path and evidence fields expected by spawn_subagent. */
+export function delegationScopeArguments(hints: ReturnType<typeof runtimeV2VisibleDelegationHints>) {
+  return hints.map(hint => ({
     task_kind: hint.taskKind,
     required_paths: hint.primaryEvidence.map(item => item.path).join("\n"),
     evidence_refs: hint.primaryEvidence.map(item => item.id).join("\n"),
@@ -25,8 +16,25 @@ export function planDelegationOffer(
     objective: hint.objective,
     parent_work_paths: hint.parentPaths,
   }));
+}
+
+export function planDelegationOffer(
+  aggregate: TurnAggregateV1 | null,
+  runId: string,
+  collaboration: Readonly<Record<string, unknown>>,
+  language?: "zh" | "en",
+) {
+  const candidates = runtimeV2VisibleDelegationHints(collaboration.delegationHints);
+  const key = candidates.length ? runtimeV2PlanDelegationOfferKey(candidates) : null;
+  const rejected = key !== null && !!aggregate?.events.some(event =>
+    event.type === "command.scheduled" && event.run.runId === runId &&
+    event.command.kind === "schedule_subagents" && event.command.payload.rejectedPlanDelegationOfferKey === key);
+  const hints = rejected ? [] : candidates;
+  const spawnAllowed = !rejected && runtimeV2CanAdvertiseSubagentSpawn({ ...collaboration, delegationHints: hints });
+  const scopes = delegationScopeArguments(hints);
   const guidance = [
     scopes.length ? `Optional planning scopes for spawn_subagent: ${JSON.stringify(scopes)}. To select a suggestion, use its task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work within the listed scope.` : "",
+    spawnAllowed ? preferredDelegation(collaboration, "plan", language) : "",
     collaboration.modelDelegationAllowed === true
       ? "You may also propose your own read-only investigation before reading the files yourself. Use narrow workspace-relative required_paths and omit evidence_refs for a fresh investigation."
       : "",

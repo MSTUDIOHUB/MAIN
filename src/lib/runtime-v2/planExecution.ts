@@ -131,23 +131,32 @@ function argumentsForEvent(
   };
 }
 
+/** Discovery and the acceptance matcher must agree about the receipt producer. */
+export function workPlanValidationTool(kind: WorkPlanDraftV1["validations"][number]["kind"]) {
+  switch (kind) {
+    case "finite_command": return "run_command";
+    case "browser": return "browser_evaluate";
+    case "desktop": return "computer_use";
+    default: return undefined;
+  }
+}
+
 function validationMatches(
   validation: WorkPlanDraftV1["validations"][number],
   toolName: string,
   args: Readonly<Record<string, unknown>>,
   workspace?: string,
 ): boolean {
+  const expectedTool = workPlanValidationTool(validation.kind);
+  if (!expectedTool || toolName !== expectedTool) return false;
   if (validation.kind === "finite_command") {
     const expectedCwd = normalizeValidationWorkspaceCwd(validation.cwd, workspace);
     const actualCwd = normalizeValidationWorkspaceCwd(args.cwd ?? args.workdir ?? args.Cwd, workspace);
-    return toolName === "run_command" &&
-      normalizedCommand(args.command) === normalizedCommand(validation.command) &&
+    return normalizedCommand(args.command) === normalizedCommand(validation.command) &&
       (!validation.useProjectEditor || args.input === undefined || args.input === "") &&
       expectedCwd !== null && actualCwd === expectedCwd;
   }
-  if (validation.kind === "browser") return toolName === "browser_evaluate";
-  if (validation.kind === "desktop") return toolName === "computer_use";
-  return false;
+  return true;
 }
 
 export function collectRuntimeV2PlanMutationTargets(

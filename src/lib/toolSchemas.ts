@@ -7,7 +7,6 @@ import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PAT
 import type { Skill } from "./appTypes";
 import type { MCPTool } from "./mcpClient";
 import { TOOL_SEARCH_DEFINITION } from "./toolSearch";
-import { DEFAULT_WEB_SEARCH_PROVIDER, WEB_SEARCH_PROVIDERS } from "./networkRead";
 import {
   SUPPORTED_BROWSER_INTERACTION_ACTION_KINDS,
   SUPPORTED_DESKTOP_INTERACTION_ACTION_KINDS,
@@ -520,7 +519,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           objective: { type: "string", description: "子智能体要独立完成的明确目标" },
           delegation_reason: { type: "string", description: "可选：为什么该任务值得独立委派；省略时由运行时补充中性原因" },
-          evidence_refs: { type: "string", description: "选择列出的候选时提供证据 ID，逗号或换行分隔。自行调查时省略。" },
+          evidence_refs: { type: "string", description: "选择一个候选时填写该候选的全部证据 ID，逗号或换行分隔。自行调查时省略。" },
           parent_work: { type: "string", description: "主线程同时推进的独立工作。" },
           parent_paths: { type: "string", description: `父线程并行处理的独立路径，与 required_paths 不重叠，最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符。` },
           success_criteria: { type: "string", description: "子任务的可验证交付标准。" },
@@ -528,7 +527,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           role: { type: "string", description: "可选角色，如 explorer、reviewer、tester、docs" },
           scope: { type: "string", description: "可选的职责边界说明；不能替代 objective 和 success_criteria" },
           required_paths: { type: "string", description: `子任务负责的工作区相对路径，逗号分隔，最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符。` },
-          allowed_paths: { type: "string", description: `通常省略。可列出辅助读取文件，逗号分隔。只读最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符，写入限获准文件且最多 ${RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS} 个。` },
+          allowed_paths: { type: "string", description: `默认与 required_paths 相同。需要辅助读取时，填写包含全部 required_paths 和辅助文件的完整范围，逗号分隔。只读最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符，写入限获准文件且最多 ${RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS} 个。` },
           access_mode: {
             type: "string",
             enum: [...RUNTIME_V2_SUBAGENT_ACCESS_MODES],
@@ -587,7 +586,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "list_directory",
-      description: "扫描指定目录下的文件和子目录列表。返回工作区相对路径，目录以 / 结尾。后续 read_file、get_file_outline 等工具应优先直接复用这里返回的完整路径。",
+      description: "列出指定目录的文件和子目录，目录以 / 结尾。列出工作区外的目录需要完全访问，返回绝对路径。后续工具可直接复用返回的路径。",
       parameters: {
         type: "object",
         properties: {
@@ -618,12 +617,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "grep_search",
-      description: "仅在当前工作区内快速正则搜索文本，无需读取完整文件内容。不能搜索工作区外路径；已知的外部依赖文件请用 read_file 精确读取。",
+      description: "在指定文件或目录中正则搜索文本。工作区外搜索需要完全访问。",
       parameters: {
         type: "object",
         properties: {
           query: { type: "string", description: "正则搜索表达式" },
-          path: { type: "string", description: "工作区内的相对文件或目录，默认为 .；禁止绝对路径和 .." },
+          path: { type: "string", description: "默认为 .。工作区外用绝对路径，不使用 .." },
         },
         required: ["query"],
       },
@@ -638,8 +637,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         type: "object",
         properties: {
           query: { type: "string", description: "搜索关键词或问题" },
-          provider: { type: "string", description: `可选搜索源：${WEB_SEARCH_PROVIDERS.join("、")}。默认 ${DEFAULT_WEB_SEARCH_PROVIDER}` },
-          max_results: { type: "number", description: "最多返回多少条结果，默认 5，最多 8" },
+          max_results: { type: "integer", description: "最多返回多少条结果（1–10，受当前用户配置上限约束）" },
         },
         required: ["query"],
       },
@@ -771,7 +769,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "read_file",
-      description: "按路径、symbol 或行号读取带版本的内容窗口。同批读取共享窗口，大文件可能先返回符号目录。truncated 时可按需从 nextStartLine 或 nextStartChar 续读同一版本。工作区外的本机文件需用户授权并通过附件副本读取。",
+      description: "按路径、symbol 或行号读取带版本的内容窗口。同批读取共享窗口，大文件可能先返回符号目录。truncated 时可按需从 nextStartLine 或 nextStartChar 续读同一版本。工作区外的本机文件在完全访问下直接读取，其他模式需用户授权后通过附件副本读取。",
       parameters: {
         type: "object",
         properties: {
@@ -949,13 +947,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "delete_workspace_path",
-      description: "Delete one exact workspace-relative file after one-shot destructive-operation review. Read it first. MAIN rechecks the version.",
+      description: "Delete one exact workspace-relative file or, with Full Access, an absolute local file after one-shot destructive-operation review. Read it first. MAIN rechecks the version.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description: "Exact workspace-relative path without wildcards or parent traversal.",
+            description: "Exact workspace-relative path or, with Full Access, absolute local file path. No wildcards or parent traversal.",
           },
         },
         required: ["path"],
@@ -1038,16 +1036,16 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       description: [
         "执行有时限的 shell 命令，返回 stdout、stderr、exitCode、timedOut、durationMs。适合构建、测试和一次性诊断。",
         RUN_COMMAND_SHELL_CONTRACT,
-        "文件改动用 write_file、replace_in_file 或 apply_patch，删除用 delete_workspace_path，以保留可验证的变更记录。",
+        "文件改动用 write_file、replace_in_file 或工作区内的 apply_patch。删除单个文本文件用 delete_workspace_path。完全访问下删除目录或二进制文件时，先核实目标，再用指定确切路径的命令请求审批。",
       ].join(" "),
       parameters: {
         type: "object",
         properties: {
           command: { type: "string", description: "单行 shell 命令。多个步骤可分次调用，依赖上一步成功时可用 && 连接。" },
           description: { type: "string", description: "本次命令的简短目的说明。必须说明为什么要执行，供审批与审计显示。" },
-          cwd: { type: "string", description: "工作区相对目录；工作区根目录用 `.`。不要使用绝对路径或 `..`。" },
+          cwd: { type: "string", description: "工作区相对目录，根目录用 `.`。完全访问时也可指定本机绝对路径。不要使用 `..`。" },
           workdir: { type: "string", description: "cwd 的兼容别名；优先使用 cwd。" },
-          timeout_ms: { type: "number", description: "超时时间毫秒，默认 60000，最大 600000" },
+          timeout_ms: { type: "number", description: "超时毫秒数，默认 60000，最大 600000。等待工作区锁也会计时，实际执行受工具和当前任务的剩余时间限制。" },
           input: { type: "string", description: "可选 stdin 输入" },
         },
         required: ["command", "description"],

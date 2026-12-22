@@ -154,6 +154,40 @@ test("a validation answer cannot close over in-flight observations, newer instru
   assert.equal(decide(f.state), null);
 });
 
+test("a prohibited compiler cannot be recovered by making the provider repeat a complete handoff", () => {
+  const compiler = { status: "unavailable", kind: "csharp", source: "dotnet_roslyn",
+    message: "DOTNET_PERMISSION_REQUIRED: C# checking requires workspace read and compiler permission." };
+  const admission = { capabilityRestrictions: ["command", "external_interaction"] };
+  const f = fixture({ compiler, admission });
+  assert.equal(decide(f.state), null);
+  assert.equal(decideRuntimeV2SemanticFailureRecovery({ aggregate: f.state, command: f.compile, event: f.event }), null);
+  f.reply();
+  const restored = runtime.replayRuntimeV2Events(JSON.parse(JSON.stringify(f.state.events)));
+  const result = decide(restored);
+  assert.equal(result?.resultKind, "partial");
+  assert.match(result.resultReason, /command/i);
+  assert.equal(result.finalMarkdown, undefined, "the unchecked success claim must not be rendered");
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(restored), false);
+  assert.equal(runtime.decideNextCommands(restored, result)[0].kind, "finalize_turn");
+  for (const extra of [{ hasProjectValidation: true }, { approvalPending: true }]) assert.equal(decide(restored, extra), null);
+  const replay = restored.events.map(e => e.sequence === f.event.sequence ? { ...e, receiptOrigin: "replayed" } : e);
+  assert.equal(decide(runtime.replayRuntimeV2Events(replay)), null);
+  f.edit(hash("c"), hash("b"));
+  f.reply();
+  assert.equal(decide(f.state), null, "a new version invalidates the old boundary");
+  for (const options of [
+    { admission: {} }, { admission: { approvalRequiredCapabilities: ["command"] } },
+    { admission: { ...admission, acceptanceEvidenceRequirements: ["behavioral"] } },
+    { admission: { ...admission, completionRequirement: { kind: "workspace_change", waitForEditorVerification: true } } },
+    { compiler: { ...compiler, message: "DOTNET_TIMEOUT: slow" } },
+    { compiler: { ...compiler, source: "unity_editor" } },
+  ]) {
+    const pending = fixture({ compiler, admission, ...options });
+    pending.reply();
+    assert.equal(decide(pending.state), null, JSON.stringify(options));
+  }
+});
+
 test("a scoped native dependency gap does not count as a rejected tool action", () => {
   for (const message of [unavailable.message, "DOTNET_TIMEOUT: expired", "DOTNET_INVALID_RECEIPT: invalid"]) {
     const f = fixture({ compiler: { ...unavailable, message } });

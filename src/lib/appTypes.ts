@@ -10,6 +10,7 @@ import type { EventStreamMode, ToolFeedbackFormat } from "./turnEvents";
 import type { ResponseLanguagePolicy } from "./workflowModels";
 import type { GithubSkillSource } from "./githubSkillSource";
 import type { BlackThemeConfig, ThemeVariantConfig } from "./themePresets";
+import type { WebSearchAppConfig } from "./networkRead";
 
 export type Lang = "en" | "zh";
 
@@ -95,5 +96,6 @@ export interface AppConfig {
   activeCloudServerId: string;
   cloudExperimentalLoginEnabled: boolean;
   imAdapters: ImAdaptersConfig;
+  webSearch: WebSearchAppConfig;
   workspace: string;
 }

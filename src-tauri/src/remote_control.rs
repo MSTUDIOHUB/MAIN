@@ -33,6 +33,16 @@ use crate::network_guard::{
 };
 use crate::terminal_credentials;
 
+#[path = "remote_lan_assets.rs"]
+mod lan_assets;
+use lan_assets::lan_asset;
+#[path = "remote_lan.rs"]
+pub(crate) mod lan;
+#[path = "remote_lan_server.rs"]
+mod lan_server;
+
+#[path = "remote_deploy.rs"]
+pub(crate) mod deploy;
 #[path = "remote_probe.rs"]
 pub(crate) mod remote_probe;
 
@@ -122,6 +132,8 @@ pub struct PairedPhoneMeta {
     pub revocation_confirmed: bool,
     #[serde(default)]
     pub relay_url: String,
+    #[serde(default)]
+    pub lan_direct: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +177,8 @@ impl Default for PersistedRemoteState {
 struct RelayCredentials {
     desktop_token: String,
     invite_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_deployment: Option<deploy::Pending>,
 }
 
 impl Drop for RelayCredentials {
@@ -208,6 +222,7 @@ impl RemoteSecrets {
                     existing
                 },
                 invite_code: std::mem::take(&mut self.invite_code),
+                pending_deployment: None,
             },
         );
         true
@@ -231,6 +246,7 @@ impl RemoteSecrets {
             RelayCredentials {
                 desktop_token: random_b64url(32),
                 invite_code: String::new(),
+                pending_deployment: None,
             }
         });
         let replacement = if clear {
@@ -242,6 +258,7 @@ impl RemoteSecrets {
             if credentials.invite_code != value {
                 credentials.invite_code.zeroize();
                 credentials.invite_code = value.to_owned();
+                credentials.pending_deployment = None;
                 changed = true;
             }
         }
@@ -270,6 +287,7 @@ impl Drop for RemoteSecrets {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteStateView {
+    pub lan: Option<lan::LanView>,
     pub enabled: bool,
     pub relay_url: String,
     pub room_id: String,
@@ -1372,6 +1390,9 @@ async fn authenticate_desktop(
 // region: 管理器与生命周期
 
 struct InnerState {
+    // Direct listening is opt-in for this process only. The saved relay is never rewritten.
+    lan: Option<lan::LanView>,
+    lan_stopped: Option<oneshot::Receiver<()>>,
     persisted: PersistedRemoteState,
     secrets: RemoteSecrets,
     loaded: bool,
@@ -1404,6 +1425,8 @@ async fn until_worker_restart<T>(
 impl Default for InnerState {
     fn default() -> Self {
         Self {
+            lan: None,
+            lan_stopped: None,
             persisted: PersistedRemoteState::default(),
             secrets: RemoteSecrets::default(),
             loaded: false,
@@ -1423,6 +1446,17 @@ impl Default for InnerState {
 }
 
 impl InnerState {
+    fn enabled(&self) -> bool {
+        self.lan.is_some() || self.persisted.enabled
+    }
+
+    fn active_origin(&self) -> &str {
+        self.lan
+            .as_ref()
+            .map(|lan| lan.origin.as_str())
+            .unwrap_or(&self.persisted.relay_url)
+    }
+
     fn disconnect(&mut self) {
         self.outbound_tx = None;
         self.online_phone_ids.clear();
@@ -1442,7 +1476,7 @@ impl InnerState {
         &mut self,
         mut pairing: ActivePairing,
     ) -> Result<oneshot::Receiver<PairingReceipt>, String> {
-        if !self.persisted.enabled || self.connection_status != "connected" {
+        if !self.enabled() || self.connection_status != "connected" {
             return Err("请先连接中继，连接成功后再生成配对二维码。".into());
         }
         let Some(tx) = &self.outbound_tx else {
@@ -1458,16 +1492,15 @@ impl InnerState {
     }
 
     fn confirm_pairing(&mut self, hash: &str, ok: bool, code: Option<&str>) -> bool {
+        let enabled = self.enabled();
         let Some(pairing) = &mut self.active_pairing else {
             return false;
         };
         if pairing.registered || sha256_hex(&pairing.pairing_token) != hash {
             return false;
         }
-        pairing.registered = ok
-            && self.persisted.enabled
-            && self.connection_status == "connected"
-            && pairing.expires_at > now_ms();
+        pairing.registered =
+            ok && enabled && self.connection_status == "connected" && pairing.expires_at > now_ms();
         if let Some(receipt) = pairing.receipt.take() {
             let result = if pairing.registered {
                 Ok(())
@@ -1500,10 +1533,13 @@ impl InnerState {
     }
 
     fn accepts_phone(&self, phone_id: &str) -> bool {
-        self.persisted.enabled
+        self.enabled()
             && self.secrets.phone_keys.contains_key(phone_id)
             && self.persisted.paired_phones.iter().any(|p| {
-                !p.revoked && p.phone_id == phone_id && p.relay_url == self.persisted.relay_url
+                !p.revoked
+                    && p.phone_id == phone_id
+                    && p.lan_direct == self.lan.is_some()
+                    && p.relay_url == self.active_origin()
             })
     }
 
@@ -1520,7 +1556,10 @@ impl InnerState {
 
     fn pending_revocations(&self) -> impl Iterator<Item = &PairedPhoneMeta> {
         self.persisted.paired_phones.iter().filter(|p| {
-            p.revoked && !p.revocation_confirmed && p.relay_url == self.persisted.relay_url
+            p.revoked
+                && !p.lan_direct
+                && !p.revocation_confirmed
+                && p.relay_url == self.active_origin()
         })
     }
 
@@ -1550,7 +1589,10 @@ impl InnerState {
             .find(|p| p.phone_id == phone_id)
             .ok_or_else(|| "未找到配对设备".to_string())?;
         let name = phone.name.clone();
+        let local_device = phone.lan_direct;
         if !phone.revoked {
+            // Direct devices have no separate relay-side access list.
+            phone.revocation_confirmed = local_device;
             phone.revoked = true;
             next.room_epoch += 1;
             // Write the tombstone before removing credentials. A restart can
@@ -1562,7 +1604,13 @@ impl InnerState {
         self.seq_by_phone.remove(phone_id);
         self.online_phone_ids.remove(phone_id);
         if self.connection_status == "connected" {
-            self.retry_revocations();
+            if self.lan.is_some() && local_device {
+                if let Some(tx) = &self.outbound_tx {
+                    let _ = tx.send(json!({"type":"revoke_phone", "phoneId":phone_id}).to_string());
+                }
+            } else if self.lan.is_none() {
+                self.retry_revocations();
+            }
         }
         Ok(name)
     }
@@ -1640,6 +1688,7 @@ impl InnerState {
 #[derive(Default)]
 pub struct RemoteControlManager {
     inner: Arc<Mutex<InnerState>>,
+    deployment: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
 }
 
@@ -1681,8 +1730,9 @@ impl RemoteControlManager {
         let mut online: Vec<String> = inner.online_phone_ids.iter().cloned().collect();
         online.sort();
         RemoteStateView {
-            enabled: inner.persisted.enabled,
-            relay_url: inner.persisted.relay_url.clone(),
+            lan: inner.lan.clone(),
+            enabled: inner.enabled(),
+            relay_url: inner.active_origin().to_owned(),
             room_id: inner.persisted.room_id.clone(),
             room_epoch: inner.persisted.room_epoch,
             connection_status: inner.connection_status.clone(),
@@ -1726,13 +1776,15 @@ impl RemoteControlManager {
         let Ok(inner) = self.inner.lock() else {
             return false;
         };
-        inner.loaded && inner.persisted.enabled && inner.persisted.minimize_to_tray
+        inner.loaded && inner.enabled() && inner.persisted.minimize_to_tray
     }
 
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         if let Ok(mut inner) = self.inner.lock() {
             inner.cancel_worker();
+            inner.lan = None;
+            inner.active_pairing = None;
             inner.keep_awake.set(false);
             inner.connection_status = "disconnected".to_string();
         }
@@ -1743,6 +1795,9 @@ impl RemoteControlManager {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
+            if inner.lan.is_some() {
+                return;
+            }
             // Both callers have already loaded and validated the configuration.
             inner.cancel_worker();
             Self::emit_presence(&app, &inner);
@@ -2097,8 +2152,42 @@ fn handle_inbound_relay_message(
     }
 }
 
+// Keep phone pairing, key storage and command admission identical across transports.
+trait PhoneHost: Send + Sync {
+    fn save_state(&self, state: &PersistedRemoteState) -> Result<(), String>;
+    fn save_keys(&self, keys: &RemoteSecrets) -> Result<(), String>;
+    fn audit(&self, entry: RemoteAuditEntry);
+    fn publish(&self, inner: &InnerState);
+    fn presence(&self, inner: &InnerState);
+    fn command(&self, phone_id: &str, payload: Value);
+}
+
+impl PhoneHost for AppHandle {
+    fn save_state(&self, state: &PersistedRemoteState) -> Result<(), String> {
+        save_persisted_state(self, state)
+    }
+    fn save_keys(&self, keys: &RemoteSecrets) -> Result<(), String> {
+        save_secrets(self, keys)
+    }
+    fn audit(&self, entry: RemoteAuditEntry) {
+        append_audit_entry(self, entry);
+    }
+    fn publish(&self, inner: &InnerState) {
+        RemoteControlManager::emit_status(self, inner);
+    }
+    fn presence(&self, inner: &InnerState) {
+        RemoteControlManager::emit_presence(self, inner);
+    }
+    fn command(&self, phone_id: &str, payload: Value) {
+        let _ = self.emit(
+            "remote-control-command",
+            json!({ "phoneId": phone_id, "payload": payload }),
+        );
+    }
+}
+
 fn handle_pair_request(
-    app: &AppHandle,
+    app: &impl PhoneHost,
     inner_arc: &Arc<Mutex<InnerState>>,
     generation: u64,
     val: &Value,
@@ -2243,7 +2332,7 @@ fn handle_pair_request(
         let Ok(mut guard) = inner_arc.lock() else {
             return;
         };
-        if guard.worker_generation != generation || !guard.persisted.enabled {
+        if guard.worker_generation != generation || !guard.enabled() {
             return;
         }
         if !guard
@@ -2272,7 +2361,8 @@ fn handle_pair_request(
             last_seen_at: Some(now_ms()),
             revoked: false,
             revocation_confirmed: false,
-            relay_url: guard.persisted.relay_url.clone(),
+            relay_url: guard.active_origin().to_owned(),
+            lan_direct: guard.lan.is_some(),
         });
         secrets.phone_keys.insert(phone_id.clone(), phone_key_b64);
         secrets
@@ -2281,8 +2371,8 @@ fn handle_pair_request(
         if let Err(error) = guard.commit_config(
             next,
             Some(secrets),
-            |next| save_persisted_state(app, next),
-            |keys| save_secrets(app, keys),
+            |next| app.save_state(next),
+            |keys| app.save_keys(keys),
         ) {
             guard.pairing_error = Some(error);
             if let Some(tx) = &tx_opt {
@@ -2294,30 +2384,27 @@ fn handle_pair_request(
                     .to_string(),
                 );
             }
-            RemoteControlManager::emit_status(app, &guard);
-            append_audit_entry(
-                app,
-                RemoteAuditEntry {
-                    ts: now_ms(),
-                    event: "phone_pairing_failed".into(),
-                    phone_id: None,
-                    phone_name: None,
-                    action: None,
-                    session_key: None,
-                    turn_id: None,
-                    run_id: None,
-                    request_id: Some(pair_req_id),
-                    ok: false,
-                    reason: Some("desktop_storage_failed".into()),
-                },
-            );
+            app.publish(&guard);
+            app.audit(RemoteAuditEntry {
+                ts: now_ms(),
+                event: "phone_pairing_failed".into(),
+                phone_id: None,
+                phone_name: None,
+                action: None,
+                session_key: None,
+                turn_id: None,
+                run_id: None,
+                request_id: Some(pair_req_id),
+                ok: false,
+                reason: Some("desktop_storage_failed".into()),
+            });
             return;
         }
         guard.pairing_error = None;
         guard
             .seq_by_phone
             .insert(phone_id.clone(), PhoneSeqState::new());
-        RemoteControlManager::emit_status(app, &guard);
+        app.publish(&guard);
     }
 
     if let Some(tx) = tx_opt {
@@ -2335,26 +2422,23 @@ fn handle_pair_request(
         );
     }
 
-    append_audit_entry(
-        app,
-        RemoteAuditEntry {
-            ts: now_ms(),
-            event: "phone_paired".to_string(),
-            phone_id: Some(phone_id),
-            phone_name: Some(phone_name),
-            action: Some(platform),
-            session_key: None,
-            turn_id: None,
-            run_id: None,
-            request_id: None,
-            ok: true,
-            reason: None,
-        },
-    );
+    app.audit(RemoteAuditEntry {
+        ts: now_ms(),
+        event: "phone_paired".to_string(),
+        phone_id: Some(phone_id),
+        phone_name: Some(phone_name),
+        action: Some(platform),
+        session_key: None,
+        turn_id: None,
+        run_id: None,
+        request_id: None,
+        ok: true,
+        reason: None,
+    });
 }
 
 fn handle_inbound_cipher(
-    app: &AppHandle,
+    app: &impl PhoneHost,
     inner_arc: &Arc<Mutex<InnerState>>,
     generation: u64,
     val: &Value,
@@ -2414,22 +2498,19 @@ fn handle_inbound_cipher(
         Ok(p) => p,
         Err(reason) => {
             key_arr.zeroize();
-            append_audit_entry(
-                app,
-                RemoteAuditEntry {
-                    ts: now_ms(),
-                    event: "cipher_rejected".to_string(),
-                    phone_id: Some(frame.phone_id),
-                    phone_name: Some(phone_name),
-                    action: None,
-                    session_key: None,
-                    turn_id: None,
-                    run_id: None,
-                    request_id: None,
-                    ok: false,
-                    reason: Some(reason),
-                },
-            );
+            app.audit(RemoteAuditEntry {
+                ts: now_ms(),
+                event: "cipher_rejected".to_string(),
+                phone_id: Some(frame.phone_id),
+                phone_name: Some(phone_name),
+                action: None,
+                session_key: None,
+                turn_id: None,
+                run_id: None,
+                request_id: None,
+                ok: false,
+                reason: Some(reason),
+            });
             return;
         }
     };
@@ -2464,34 +2545,31 @@ fn handle_inbound_cipher(
     let action_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if action_type != "request_snapshot" && action_type != "request_diff" {
         let identity = payload.get("identity");
-        append_audit_entry(
-            app,
-            RemoteAuditEntry {
-                ts: now_ms(),
-                event: "remote_command".to_string(),
-                phone_id: Some(frame.phone_id.clone()),
-                phone_name: Some(phone_name),
-                action: Some(action_type.to_string()),
-                session_key: identity
-                    .and_then(|i| i.get("sessionKey"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                turn_id: identity
-                    .and_then(|i| i.get("turnId"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                run_id: identity
-                    .and_then(|i| i.get("runId"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                request_id: identity
-                    .and_then(|i| i.get("requestId"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                ok: true,
-                reason: None,
-            },
-        );
+        app.audit(RemoteAuditEntry {
+            ts: now_ms(),
+            event: "remote_command".to_string(),
+            phone_id: Some(frame.phone_id.clone()),
+            phone_name: Some(phone_name),
+            action: Some(action_type.to_string()),
+            session_key: identity
+                .and_then(|i| i.get("sessionKey"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            turn_id: identity
+                .and_then(|i| i.get("turnId"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            run_id: identity
+                .and_then(|i| i.get("runId"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            request_id: identity
+                .and_then(|i| i.get("requestId"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            ok: true,
+            reason: None,
+        });
     }
 
     // Revocation or a worker restart may have intervened during decryption or audit I/O.
@@ -2499,13 +2577,7 @@ fn handle_inbound_cipher(
     if guard.worker_generation != generation || !guard.accepts_phone(&frame.phone_id) {
         return;
     }
-    let _ = app.emit(
-        "remote-control-command",
-        json!({
-            "phoneId": frame.phone_id,
-            "payload": payload,
-        }),
-    );
+    app.command(&frame.phone_id, payload);
 }
 
 // endregion
@@ -2530,6 +2602,7 @@ fn push_event_text(
                 "有操作等待审批，请打开手机端处理".to_string()
             }
         }
+        "system_permission" => "请在 Mac 上查看系统权限弹窗，允许后任务会自动继续。".to_string(),
         "plan_review" => "实施计划已生成，等待你审阅".to_string(),
         "user_choice" => "任务需要你的回答或确认".to_string(),
         "task_done" => "当前任务已完成".to_string(),
@@ -2587,6 +2660,15 @@ pub fn remote_control_update_config(
     manager: State<'_, RemoteControlManager>,
     input: RemoteUpdateConfigInput,
 ) -> Result<RemoteStateView, String> {
+    let _deployment = if input.relay_url.is_some()
+        || input.enabled == Some(true)
+        || input.invite_code.is_some()
+        || input.clear_invite_code.is_some()
+    {
+        Some(manager.deployment.try_lock().map_err(|_| "deploy_busy")?)
+    } else {
+        None
+    };
     let validated_relay = if let Some(raw) = &input.relay_url {
         Some(validate_relay_http_url(raw)?)
     } else {
@@ -2610,6 +2692,14 @@ pub fn remote_control_update_config(
             .map_err(|_| "remote control state lock poisoned".to_string())?;
         RemoteControlManager::ensure_loaded(&mut inner, &app)?;
 
+        if inner.lan.is_some()
+            && (input.enabled.is_some()
+                || input.relay_url.is_some()
+                || input.invite_code.is_some()
+                || input.clear_invite_code.is_some())
+        {
+            return Err("lan_already_active".into());
+        }
         let mut next = inner.persisted.clone();
         let mut keys = inner.secrets.clone();
         let mut restart = false;
@@ -2638,11 +2728,12 @@ pub fn remote_control_update_config(
             next.push = push;
         }
 
-        let mut secret_changed = keys.configure_relay(
-            &next.relay_url,
-            input.invite_code.as_deref(),
-            input.clear_invite_code == Some(true),
-        )?;
+        let mut secret_changed = inner.lan.is_none()
+            && keys.configure_relay(
+                &next.relay_url,
+                input.invite_code.as_deref(),
+                input.clear_invite_code == Some(true),
+            )?;
         restart |= secret_changed;
         if input.clear_bark_url == Some(true) {
             keys.bark_url.zeroize();
@@ -2678,7 +2769,8 @@ pub fn remote_control_update_config(
             }
         }
 
-        let clear_pairing = !next.enabled || next.relay_url != inner.persisted.relay_url;
+        let clear_pairing =
+            inner.lan.is_none() && (!next.enabled || next.relay_url != inner.persisted.relay_url);
         inner.commit_config(
             next,
             secret_changed.then_some(keys),
@@ -2693,14 +2785,14 @@ pub fn remote_control_update_config(
             // Stop the previous worker under the same lock that commits settings.
             inner.cancel_worker();
         }
-        let awake = inner.persisted.enabled && inner.persisted.keep_awake;
+        let awake = inner.enabled() && inner.persisted.keep_awake;
         inner.keep_awake.set(awake);
         (RemoteControlManager::build_view(&inner), restart)
     };
 
     if needs_restart {
         manager.restart_worker_if_needed(app.clone());
-        return remote_control_get_state(app, manager);
+        return remote_control_get_state(app, manager.clone());
     }
     Ok(view)
 }
@@ -2734,6 +2826,45 @@ async fn await_registration(receipt: oneshot::Receiver<PairingReceipt>) -> Resul
     }
 }
 
+struct PairingLink {
+    room_id: String,
+    pairing_url: String,
+    expires_at: u64,
+    token_hash: String,
+    receipt: oneshot::Receiver<PairingReceipt>,
+}
+
+fn prepare_pairing(inner: &mut InnerState) -> Result<PairingLink, String> {
+    let origin = match &inner.lan {
+        Some(lan) => lan.origin.clone(),
+        None => validate_relay_http_url(&inner.persisted.relay_url)?,
+    };
+    let room_id = inner.persisted.room_id.clone();
+    let mut pairing = ActivePairing {
+        pairing_token: random_b64url(24),
+        pairing_key: [0; 32],
+        expires_at: now_ms() + REMOTE_PAIRING_TTL_MS,
+        registered: false,
+        receipt: None,
+    };
+    OsRng.fill_bytes(&mut pairing.pairing_key);
+    let token_hash = sha256_hex(&pairing.pairing_token);
+    let pairing_url = format!(
+        "{origin}/#r={room_id}&t={}&pk={}",
+        pairing.pairing_token,
+        URL_SAFE_NO_PAD.encode(pairing.pairing_key)
+    );
+    let expires_at = pairing.expires_at;
+    let receipt = inner.begin_pairing(pairing)?;
+    Ok(PairingLink {
+        room_id,
+        pairing_url,
+        expires_at,
+        token_hash,
+        receipt,
+    })
+}
+
 #[tauri::command]
 pub async fn remote_control_create_pairing(
     app: AppHandle,
@@ -2741,32 +2872,21 @@ pub async fn remote_control_create_pairing(
 ) -> Result<RemotePairingResult, String> {
     // Do not hold the manager lock while the worker receives the registration
     // reply. Only the matching registration can publish this one-time URL.
-    let (room_id, pairing_url, expires_at, token_hash, receipt) = {
+    let PairingLink {
+        room_id,
+        pairing_url,
+        expires_at,
+        token_hash,
+        receipt,
+    } = {
         let mut inner = manager
             .inner
             .lock()
             .map_err(|_| "remote control state lock poisoned".to_string())?;
         RemoteControlManager::ensure_loaded(&mut inner, &app)?;
-        let origin = validate_relay_http_url(&inner.persisted.relay_url)?;
-        let room_id = inner.persisted.room_id.clone();
-        let mut pairing = ActivePairing {
-            pairing_token: random_b64url(24),
-            pairing_key: [0; 32],
-            expires_at: now_ms() + REMOTE_PAIRING_TTL_MS,
-            registered: false,
-            receipt: None,
-        };
-        OsRng.fill_bytes(&mut pairing.pairing_key);
-        let token_hash = sha256_hex(&pairing.pairing_token);
-        let pairing_url = format!(
-            "{origin}/#r={room_id}&t={}&pk={}",
-            pairing.pairing_token,
-            URL_SAFE_NO_PAD.encode(pairing.pairing_key)
-        );
-        let expires_at = pairing.expires_at;
-        let receipt = inner.begin_pairing(pairing)?;
+        let link = prepare_pairing(&mut inner)?;
         RemoteControlManager::emit_status(&app, &inner);
-        (room_id, pairing_url, expires_at, token_hash, receipt)
+        link
     };
 
     let confirmation = await_registration(receipt).await;
@@ -2869,12 +2989,20 @@ pub fn remote_control_send_payload(
     payload: Value,
     target_phone_id: Option<String>,
 ) -> Result<usize, String> {
-    let plain_bytes = serde_json::to_vec(&payload).map_err(|e| format!("序列化载荷失败: {e}"))?;
     let mut inner = manager
         .inner
         .lock()
         .map_err(|_| "remote control state lock poisoned".to_string())?;
     RemoteControlManager::ensure_loaded(&mut inner, &app)?;
+    send_phone_payload(&mut inner, payload, target_phone_id)
+}
+
+fn send_phone_payload(
+    inner: &mut InnerState,
+    payload: Value,
+    target_phone_id: Option<String>,
+) -> Result<usize, String> {
+    let plain_bytes = serde_json::to_vec(&payload).map_err(|e| format!("序列化载荷失败: {e}"))?;
     let Some(tx) = inner.outbound_tx.clone() else {
         return Ok(0);
     };
@@ -3006,7 +3134,7 @@ fn enqueue_web_push(
         .as_ref()
         .ok_or_else(|| unavailable("offline"))?;
     let mut msg = json!({ "type": "push_notify", "event": event, "seq": seq });
-    if inner.persisted.push.include_tool_name {
+    if event != "system_permission" && inner.persisted.push.include_tool_name {
         if let Some(tool) = tool_name {
             msg["toolName"] = Value::String(tool.chars().take(64).collect());
         }
@@ -3040,7 +3168,7 @@ async fn dispatch_push(
             .lock()
             .map_err(|_| "remote control state lock poisoned".to_string())?;
         RemoteControlManager::ensure_loaded(&mut inner, &app)?;
-        if !inner.persisted.enabled {
+        if !inner.enabled() {
             return if test {
                 Err("请先开启手机远程控制".into())
             } else {
@@ -3048,8 +3176,7 @@ async fn dispatch_push(
             };
         }
         let cfg = inner.persisted.push.clone();
-        let web = cfg
-            .web_push_enabled
+        let web = (inner.lan.is_none() && cfg.web_push_enabled)
             .then(|| enqueue_web_push(&mut inner, event, seq, tool_name, test));
         (
             cfg,
@@ -3203,6 +3330,7 @@ mod tests {
                 revoked: false,
                 revocation_confirmed: false,
                 relay_url: inner.persisted.relay_url.clone(),
+                lan_direct: false,
             });
             inner
                 .secrets
@@ -3214,6 +3342,34 @@ mod tests {
                 .insert(phone_id.to_owned(), "placeholder".into());
         }
         inner
+    }
+
+    #[test]
+    fn cloud_and_lan_devices_are_separate_even_at_the_same_origin() {
+        let mut inner = paired_fixture();
+        // Devices persisted before direct LAN was introduced default to cloud.
+        let mut legacy = serde_json::to_value(&inner.persisted.paired_phones[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("lanDirect");
+        inner.persisted.paired_phones[0] = serde_json::from_value(legacy).unwrap();
+        inner.persisted.paired_phones[1].lan_direct = true;
+        assert!(inner.accepts_phone("ph_device_a"));
+        assert!(!inner.accepts_phone("ph_device_b"));
+
+        inner.persisted.enabled = false;
+        inner.lan = Some(lan::LanView {
+            origin: inner.persisted.relay_url.clone(),
+            fingerprint: String::new(),
+        });
+        assert!(!inner.accepts_phone("ph_device_a"));
+        assert!(inner.accepts_phone("ph_device_b"));
+        inner.lan.as_mut().unwrap().origin = "https://192.168.1.3:17321".into();
+        assert!(!inner.accepts_phone("ph_device_b"));
+        inner.lan = None;
+        inner.revoke_local("ph_device_b", |_| Ok(())).unwrap();
+        inner.persisted.enabled = true;
+        assert_eq!(inner.pending_revocations().count(), 0);
+        assert!(inner.accepts_phone("ph_device_a"));
+        assert!(!inner.secrets.phone_keys.contains_key("ph_device_b"));
     }
 
     fn pairing_for_test(token: &str) -> ActivePairing {
@@ -3554,6 +3710,23 @@ mod tests {
         restarted.retry_revocations();
         assert!(rx.try_recv().is_err());
         assert!(restarted.accepts_phone("ph_device_b"));
+    }
+
+    #[test]
+    fn system_permission_alert_excludes_the_command_even_when_tool_names_are_enabled() {
+        let mut inner = paired_fixture();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        inner.outbound_tx = Some(tx);
+        inner.connection_status = "connected".into();
+        inner.persisted.push.include_tool_name = true;
+        let private = Some("private-command");
+        enqueue_web_push(&mut inner, "system_permission", 42, private, false).unwrap();
+        let frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["event"], "system_permission");
+        assert!(frame.get("toolName").is_none());
+        assert!(!frame.to_string().contains("private-command"));
+        let (_, copy) = push_event_text("system_permission", private, true);
+        assert!(copy.contains("Mac") && !copy.contains("private-command"));
     }
 
     #[tokio::test]

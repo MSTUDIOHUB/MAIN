@@ -248,6 +248,7 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
     schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 0,
     eventId: `admit-${mode}`, at: 1, type: "turn.admitted", turn,
     strategy: "execute",
+    ...(options.requirement ? { subagentRequirement: options.requirement } : {}),
     objective: "在当前 Unity 场景创建一个持续弹跳的粉色球，并核对运行结果。",
     constraints: [], acceptanceCriteria: ["The requested scene is verified."],
     acceptanceCriterionIds: ["criterion-user-objective"],
@@ -276,7 +277,7 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
       },
     },
     actionWindow: options.actionWindow,
-    available: [
+    available: options.available ?? [
       "glob_search", "grep_search", "read_file", "replace_in_file", "write_file",
       "run_command", "tool_search", "load_skill", "spawn_subagent", "wait_subagents",
       "browser_evaluate", "read_document",
@@ -284,8 +285,38 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
   });
   assert.deepEqual([...toolSearch.getUnlockedToolsForSession(sessionKey)], [],
     "a collaboration toggle must work without prompt keywords or a prior tool_search unlock");
-  return selected.map((tool) => tool.function.name);
+  return options.definitions ? selected : selected.map((tool) => tool.function.name);
 }
+
+test("explicit collaboration exposes the parent contract only where a direct staged edit can use it", () => {
+  const contract = "record_execution_contract";
+  const available = executionToolDefinitions.runtimeV2ToolDefinitions().filter(tool =>
+    [contract, "spawn_subagent", "tool_search", "read_file", "replace_in_file"].includes(tool.function.name));
+  const offered = (mode, options = {}, request = {}) => Object.fromEntries(collaborationSurfaceFixture(mode,
+    { collaborationRequiresProposal: false, ...request },
+    { requirement: "required", definitions: true, available, ...options },
+  ).map(tool => [tool.function.name, tool.function]));
+  for (const mode of ["execute", "validate"]) {
+    const direct = offered(mode);
+    assert.ok(direct[contract], "the parent can discover the prerequisite before scheduling a write");
+    assert.match(direct.spawn_subagent.description, /record_execution_contract/);
+    assert.ok(direct.spawn_subagent.parameters.properties.task_kind.enum.includes("implement"));
+    assert.ok(direct.replace_in_file, "direct edits stay available");
+    assert.ok(!offered(mode, {}, { collaborationAllowed: false })[contract]);
+    assert.ok(!offered(mode, { requirement: "optional" }, {
+      collaborationRequiresProposal: true, modelDelegationAllowed: true,
+    })[contract]);
+    const restricted = offered(mode, { available: available.filter(tool => tool.function.name !== contract) });
+    assert.ok(!restricted[contract]);
+    assert.doesNotMatch(restricted.spawn_subagent.description, /record_execution_contract/);
+  }
+  const read = offered("analyze");
+  assert.ok(!read[contract]);
+  assert.deepEqual(read.spawn_subagent.parameters.properties.access_mode.enum, ["read"]);
+  assert.ok(!read.spawn_subagent.parameters.properties.implementation_plan);
+  assert.doesNotMatch(read.spawn_subagent.description, /WorkPlan|record_execution_contract/);
+  assert.ok(available.find(tool => tool.function.name === "spawn_subagent").function.parameters.properties.implementation_plan);
+});
 
 test("subagent instructions survive candidate preparation and scheduling with their final constraints intact", () => {
   const runtime = loadTs(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
@@ -3469,6 +3500,15 @@ test("multi-owner direct Execute may edit directly while a recorded contract rem
     repeatedValidator.reasonCode,
     "failed_validation_command_repeated",
   );
+  for (const [cwd, expected] of [["./", false], ["packages/ui", true]]) {
+    const args = { command: "npm run build", cwd };
+    const decision = authorization.validateToolAgainstPhaseAndPlan({
+      ports: unavailablePorts, command: { ...unavailableValidationCommand, payload: {
+        ...unavailableValidationCommand.payload, arguments: args } },
+      toolName: "run_command", args, target: args.command,
+    });
+    assert.equal(decision.allowed, expected, JSON.stringify(decision));
+  }
   const alternateValidator = authorization.validateToolAgainstPhaseAndPlan({
     ports: unavailablePorts,
     command: {
@@ -6482,6 +6522,41 @@ test("replace_in_file accepts an exact block from any visible source window", ()
     }),
     /MUTATION_SOURCE_NOT_VISIBLE/,
   );
+});
+
+test("a damaged match identifies a changed character and exact smaller anchor without granting an edit", () => {
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  const target = "src/example.cpp";
+  const ports = { get: () => ({ runtimeV2Checkpoints: {} }), context: { runWorkspace: "/work" }, live };
+  const unique = "        item.notify(value);";
+  const lines = ["void notify()", "{", "    // 总计", "    if (ok)", "    {", unique, "    }", "}"];
+  const check = (source, search, replacement) => {
+    live.mutationSourceCoverageByToolCallId.set("match", [{ target, version: "s1", totalLines: 50,
+      complete: false, windows: [{ startLine: 20, endLine: 19 + source.length, content: source.join("\n") }] }]);
+    return correctiveMutationPolicy.validateRuntimeV2MutationLease({
+      ports, toolCallId: "match", toolName: "replace_in_file", target,
+      args: { path: target, search_text: search, replace_text: replacement },
+    });
+  };
+  const actual = lines.join("\n");
+  const proposed = actual.replace("总计", "\ufffd总计");
+  const result = check(lines, proposed, proposed.replace(unique, "not-visible-replacement"));
+  assert.equal(result.allowed, false);
+  assert.equal(result.reasonCode, "mutation_source_text_mismatch");
+  assert.equal(result.recoveryExcerpt.content, actual);
+  const hints = result.recoveryExcerpt.diffHints.join("\n");
+  assert.match(hints, /U\+FFFD at line 3, column 8.*source line 22/);
+  assert.match(hints, /source line 25.*exact search_text/);
+  assert.ok(hints.includes(JSON.stringify(unique)));
+  assert.doesNotMatch(hints, /Indentation difference|Blank-line difference|not-visible-replacement|\ufffd/);
+  assert.equal(check(lines, unique, "        item.notify(newValue);").allowed, true);
+  assert.equal(check(lines, proposed, "alternate replacement").allowed, false);
+  const repeated = check([...lines, unique], proposed, proposed.replace(unique, ""));
+  assert.doesNotMatch(repeated.recoveryExcerpt.diffHints.join("\n"), /search_text candidate/);
+  const legitimate = proposed.split("\n");
+  assert.equal(check(legitimate, proposed, "another value").allowed, true);
+  const different = check(legitimate, proposed.replace("notify(value)", "notify(n)"), "new");
+  assert.doesNotMatch((different.recoveryExcerpt.diffHints || []).join("\n"), /extra U\+FFFD/);
 });
 
 test("a patch with mismatched context reuses visible versioned source while missing ranges stay blocked", () => {
@@ -10765,6 +10840,16 @@ test("read-only production history uses only the captured workspace baseline and
     if (baselineWorkspace === "/fixture/") assert.match(request.messages[0].content, /PROJECT BASELINE FACTS/);
     else assert.doesNotMatch(request.messages[0].content, /PROJECT BASELINE FACTS/);
   }
+});
+
+test("pnpm workspace selection cannot pass without matching projects or scripts", () => {
+  const { analyzeValidationCommand } = loadTs("src/lib/validationContract.ts");
+  const spec = analyzeValidationCommand("pnpm --filter @app/desktop build").spec;
+  assert.equal(spec.kind, "finite_command");
+  const passed = result => evidence.isRuntimeV2ValidationPassed("run_command", { exitCode: 0, ...result }, spec);
+  assert.equal(passed({ stdout: "No projects matched the filters in /repo" }), false);
+  assert.equal(passed({ stderr: "No projects had any of the scripts build" }), false);
+  assert.equal(passed({ stdout: "built in 125ms" }), true);
 });
 
 test("browser validation requires passed assertions and no page errors", () => {

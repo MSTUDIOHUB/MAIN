@@ -161,3 +161,62 @@ export function createCsvCreatorMappingOracle(
     } catch (error) { cache.delete(key); throw error; }
   };
 }
+
+export function csvRepairSeedFiles(): Record<string, string> {
+  const csvSeedFiles: Record<string, string> = {
+    "package.json": JSON.stringify({
+      name: "csv-direct-edit-recovery-fixture",
+      private: true,
+      scripts: { test: "node tests/creator-mapping.test.mjs" },
+    }, null, 2) + "\n",
+    "tests/creator-mapping.test.mjs": [
+      "import assert from 'node:assert/strict';",
+      "import { normalizeCsvOrder } from '../src/hooks/useCsvParser.ts';",
+      "",
+      "// Check behavior so equivalent implementations remain valid.",
+      "for (const [row, expected] of [",
+      "  [{ creator: 'alice' }, 'alice'],",
+      "  [{ 创建者: '林' }, '林'],",
+      "  [{ creator: 'alice', 创建者: '林' }, 'alice'],",
+      "  [{ creator: '', 创建者: '林' }, '林'],",
+      "  [{}, ''],",
+      "]) {",
+      "  assert.equal(normalizeCsvOrder(row).creatorName, expected, 'normalizeCsvOrder must map CSV creator values to creatorName');",
+      "}",
+      "",
+    ].join("\n"),
+    "src/hooks/useCsvParser.ts": [
+      "export interface CsvOrder {",
+      "  creator?: string;",
+      "  creatorName?: string;",
+      "}",
+      "",
+      "export function normalizeCsvOrder(row: Record<string, string>): CsvOrder {",
+      "  return {",
+      "    creator: row.creator || row['创建者'] || '',",
+      "  };",
+      "}",
+      "",
+    ].join("\n"),
+    "src/store/dashboardStore.ts": "export const creatorField = 'creatorName';\n",
+    "src/hooks/useChartData.ts": [
+      "import type { CsvOrder } from './useCsvParser';",
+      "export function buildCourseRanking(orders: CsvOrder[]) {",
+      "  return orders.map((order) => ({ name: order.creatorName || order.creator || 'unknown', amount: 1 }));",
+      "}",
+    ].join("\n"),
+    "src/types/order.ts": "export interface Order { creatorName: string; amount: number; status?: string; }\n",
+    "src/App.tsx": "export function App() { return <main className=\"app-shell\"><section className=\"dashboard-panel\" /></main>; }\n",
+    "src/index.css": [
+      ":root { color-scheme: light; background: #ffffff; color: #111827; }",
+      "[data-theme='dark'] { color-scheme: dark; background: #ffffff; color: #e5e7eb; }",
+      ".dashboard-panel { background: #ffffff; border: 1px solid #e5e7eb; }",
+    ].join("\n"),
+    "src/components/Dashboard/CourseBarChart.tsx": "export function CourseBarChart() { return <div data-chart=\"course\" />; }\n",
+    "src/components/Dashboard/TrendLineChart.tsx": "export function TrendLineChart() { return <div data-chart=\"trend\" />; }\n",
+    "src/components/Dashboard/StatusPieChart.tsx": "export function StatusPieChart() { return <div data-chart=\"status\" />; }\n",
+    "src/components/FileUploader/DragUpload.tsx": "export function DragUpload() { return <input type=\"file\" />; }\n",
+    "cn_tutorial_orders_by_creator_20260512.csv": "creator,amount\nalice,12\n",
+  };
+  return csvSeedFiles;
+}

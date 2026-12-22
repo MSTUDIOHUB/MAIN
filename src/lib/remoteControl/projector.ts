@@ -24,6 +24,7 @@ import {
   type RemoteSessionTarget,
   type RemoteSnapshotPayload,
   type RemoteTaskBlock,
+  type RemoteTurnDisplay,
   type RemoteTurnTaskProgress,
   type RemoteUserChoiceIdentity,
   type RemoteUserQuestionnaire,
@@ -43,6 +44,7 @@ export interface RemoteProjectableSession {
 }
 
 export interface RemoteProjectablePlanArtifact {
+  documentId?: string;
   path: string;
   title: string;
   content: string;
@@ -70,10 +72,11 @@ export interface RemoteProjectableState {
   canGuide: boolean;
   guidanceTarget: RemoteCanonicalRunIdentity | null;
   taskFlow: TaskBlock[];
-  resolveTurnTasks?: (page: TaskBlock[]) => ReadonlyMap<number, RemoteTurnTaskProgress>;
+  resolveTurnTasks?: (page: TaskBlock[], display?: Map<number, RemoteTurnDisplay>) => ReadonlyMap<number, RemoteTurnTaskProgress>;
   transcriptPartial?: boolean;
   activeActionRequest: ActionRequest | null;
   autoReview?: RemoteSnapshotPayload["autoReview"];
+  composerPreferences?: RemoteSnapshotPayload["composerPreferences"];
   pendingRunDecision?: RemoteSnapshotPayload["pendingRunDecision"];
   argumentDisclosure?: Extract<RemoteActionRequest, { kind: "tool_permission" }>["argumentDisclosure"];
   planArtifacts: RemoteProjectablePlanArtifact[];
@@ -290,10 +293,13 @@ export function projectHistoryPage(
   const blocks = projectTaskBlocks(page.reverse(), reasoningVisible);
   // Annotate a real visible block per turn. Changes to a checklist alone now
   // travel through the same ordered deltas, including when a new reply arrives.
-  const progress = resolveTurnTasks?.(page);
-  if (progress?.size) {
+  const display = new Map<number, RemoteTurnDisplay>();
+  const progress = resolveTurnTasks?.(page, display);
+  if (progress?.size || display.size) {
     for (const block of blocks) {
-      const card = progress.get(block.id);
+      const turn = display.get(block.id);
+      if (turn && turn.turnId === block.turnId) block.turnDisplay = turn;
+      const card = progress?.get(block.id);
       if (!card?.tasks.length) continue;
       const { turnId, currentPlanTaskId, turnStatus, isLive } = card;
       block.taskProgress = {
@@ -480,9 +486,9 @@ export function buildRemoteSnapshot(
   const planArtifacts: RemotePlanArtifactSummary[] = (state.planArtifacts || [])
     .slice(-6)
     .map((art, index) => {
-      const preview = truncateText(art.content || "", 4000);
+      const preview = truncateText(art.content || "", art.documentId ? 64_000 : 4000);
       return {
-        id: art.path || `plan-${index}`,
+        id: art.documentId || art.path || `plan-${index}`,
         title: art.title || art.path,
         path: art.path,
         revision: art.revision,
@@ -534,6 +540,7 @@ export function buildRemoteSnapshot(
       state,
     ),
     autoReview: state.autoReview ?? null,
+    composerPreferences: state.composerPreferences ?? null,
     pendingRunDecision: state.pendingRunDecision ?? null,
     planArtifacts,
     reasoningVisible,
@@ -656,6 +663,10 @@ export function diffSnapshots(
   }
   if (JSON.stringify(prev.activeActionRequest) !== JSON.stringify(next.activeActionRequest)) {
     delta.activeActionRequest = next.activeActionRequest;
+    changed = true;
+  }
+  if (JSON.stringify(prev.composerPreferences) !== JSON.stringify(next.composerPreferences)) {
+    delta.composerPreferences = next.composerPreferences ?? null;
     changed = true;
   }
   if (JSON.stringify(prev.autoReview) !== JSON.stringify(next.autoReview)) {

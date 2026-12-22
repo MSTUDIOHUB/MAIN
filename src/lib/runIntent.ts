@@ -177,6 +177,7 @@ export interface IntentPreflightResult {
 export interface PendingRunDecision {
   kind: PendingRunDecisionKind;
   source: PendingRunDecisionSource;
+  remoteWebSubmission?: boolean;
   originalInput: string;
   originalImages?: string[];
   suggestedIntent: ResolvedUserIntent;
@@ -914,8 +915,23 @@ function normalizeExactCommand(value: unknown): string | undefined {
   return command && command.length <= 1_000 ? command : undefined;
 }
 
-export function explicitShellCommandFromRequest(input: string): string | undefined {
+/** Preserve the directory of an explicit command request. Do not infer one
+ * from paths in the command, project layout, or a model-selected cwd. */
+export function explicitShellRequest(input: string): { command: string; cwd?: "." } | undefined {
   const text = input.trim();
+  const scoped = text
+    .replace(/^((?:请\s*|帮我\s*)?)(?:在|从)\s*(?:项目|工作区|仓库)?根目录(?:下|中)?\s*(?=运行|执行)/, "$1")
+    .replace(/^((?:(?:please|can you|could you)\s+)*)(?:in|from) (?:the )?(?:project|workspace|repository|repo) root(?: directory)?[, ]+((?:run|execute)\s+)/i, "$1$2")
+    .replace(/^((?:(?:please|can you|could you)\s+)*(?:run|execute)\s+(?:`[^`\r\n]+`|[\w./:=@+ -]+?))\s+(?:in|from) (?:the )?(?:project|workspace|repository|repo) root(?: directory)?[.!]?$/i, "$1");
+  const command = parseExplicitShellCommand(scoped);
+  return command ? { command, ...(scoped !== text ? { cwd: "." as const } : {}) } : undefined;
+}
+
+export function explicitShellCommandFromRequest(input: string): string | undefined {
+  return explicitShellRequest(input)?.command;
+}
+
+function parseExplicitShellCommand(text: string): string | undefined {
   const operation = /^(?:(?:please|can you|could you)\s+)*(?:run|execute)\s+(?:the\s+command\s+)?|^(?:请\s*|帮我\s*)?(?:运行|执行)\s*(?:(?:以下)?命令\s*[:：]?\s*)?/i.exec(text);
   if (!operation) return looksLikeExplicitShellCommandInput(text) ? normalizeExactCommand(text) : undefined;
   const tail = text.slice(operation[0].length);

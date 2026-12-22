@@ -8,7 +8,7 @@ MAIN 让用户从一次自然语言提交开始，按需获得回答、调查、
 
 1. [Composer 接纳](../src/store/workspaceComposerIntentAdmission.ts) 保存输入及显式选项。[Store](../src/store/useAppStore.ts) 建立提交凭证、用户消息和 Turn，按 [Session 队列](SESSION_PERSISTENCE.md) 分发。全局聊天有独立的排队适配。
 2. [意图解析](SEMANTIC_INTENT_ROUTING.md) 区分要做的工作、答复形式和本轮限制。明确要求修改时，多文件、复杂度或风险本身不要求先审计划。操作确实需要用户授权时，在对应边界处理。
-3. [异步提交](../src/store/submitAsyncWorkflowRun.ts) 交给 [submitRuntimeRunner](../src/store/submitRuntimeRunner.ts)。Chat 和 Analyze 走只读路径，Execute 执行获准操作，Plan 生成方案。实现集中在 [Runtime v2 适配层](../src/store/runtimeV2/)，共享 [事件与状态转换](../src/lib/runtime-v2/)。
+3. [异步提交](../src/store/submitAsyncWorkflowRun.ts) 交给 [submitRuntimeRunner](../src/store/submitRuntimeRunner.ts)。Chat 和 Analyze 走只读路径，Execute 执行获准操作，Plan 生成方案。实现集中在 [Runtime v3 适配层](../src/store/runtimeV2/)，共享 [事件与状态转换](../src/lib/runtime-v2/)。
 4. 模型可以直接回答、选用当前工具、补查事实或提出影响结果的问题。适配层将模型提议转换为结构化动作。执行前核对能力、审批、范围、文件版本等适用条件。涉及本机或网络的操作还要经过对应的 [Rust 执行边界](TRUSTED_EXECUTION.md)。
 5. 实际结果进入所属 Run 的事件记录。模型可根据诊断继续修复，运行时按当前版本检查完成条件。会话、任务清单、Capsule、Diff 和最终答复从这些事实投影。详见 [运行时生命周期](RUNTIME_LIFECYCLE.md)。
 

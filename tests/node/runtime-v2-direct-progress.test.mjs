@@ -39,7 +39,8 @@ function checkResult(f, status, extras = {}) {
 
 function finish(f, resultKind) {
   const outcome = { resultKind, reason: "Delivered", completedAt: 1000, finalProjectionId: "final" };
-  f.emit("phase.changed", { phase: "finalizing", reason: "settle" });
+  if (resultKind === "canceled") f.emit("run.aborted", { reason: "user_cancelled" });
+  else f.emit("phase.changed", { phase: "finalizing", reason: "settle" });
   f.emit("run.completed", { outcome });
   f.emit("projection.published", { audience: "final", projectionId: "final", projection: {
     id: "final", audience: "final", kind: "final", markdown: "Delivered", dedupeKey: "final",
@@ -824,6 +825,43 @@ test("an uncommitted companion target still requires a correction after a failed
   assert.equal(load("src/lib/runtime-v2/unityCompilation.ts").unityErrorsOutsideDirectTargets(f.state), false);
 });
 
+test("conclusion and user receipt separate the executed command from expected results and file checks", () => {
+  const f = start();
+  const path = "src/quota.js";
+  f.contract([path], [
+    { kind: "finite_command", command: "npm test", cwd: ".", expected_outcome: "Underlying script checks source" },
+    { kind: "assertion", file_assertions: [{ path, operator: "contains", text: "quota" }], expected_outcome: "Quota present" },
+  ]);
+  f.edit(path, hash("c"));
+  f.emit("phase.changed", { phase: "validating", reason: "mutation_committed" });
+  const render = (state, language = "en") => runtime.renderRuntimeV2AcceptanceSection(
+    runtime.deriveRuntimeV2TerminalAcceptanceFacts(state), language);
+  assert.doesNotMatch(render(f.state), /exit code 0/i, "unrun plan slots supply no receipt");
+  for (const toolName of ["run_command", "assert_workspace_files"]) {
+    const [command] = runtime.decideNextCommands(f.state);
+    assert.equal(command.payload.toolName, toolName);
+    f.emit("command.scheduled", { command });
+    const authority = command.payload.validationAuthority;
+    f.emit("validation.completed", {
+      idempotencyKey: command.idempotencyKey, passed: true, authority,
+      ...runtime.deriveRuntimeV2ValidationBoundary(f.state, authority.targetPaths),
+      evidence: [{ id: toolName, kind: "validation", target: toolName, version: "passed" }],
+      presentation: { toolName, target: toolName === "run_command" ? "npm test" : "Quota present",
+        message: toolName === "run_command" ? "exitCode: 0\nnpm notice run node --check src/quota.js\nPRIVATE_LOG" : "matched" },
+    });
+  }
+  const state = runtime.replayRuntimeV2Events(f.state.events);
+  const { buildCompactRuntimeV2ConcludeConversation } = load("src/store/runtimeV2/executionConcludeContext.ts");
+  const anchor = buildCompactRuntimeV2ConcludeConversation({ messages: [], aggregate: state, language: "zh" }).at(-1).content;
+  assert.match(anchor, /`npm test`.*退出码 0.*通过/);
+  assert.match(anchor, /文件内容检查.*通过/);
+  assert.doesNotMatch(anchor, /PRIVATE_LOG|node --check/);
+  assert.match(render(state), /`npm test`.*exit code 0.*Passed/);
+  assert.match(render(state), /File assertions.*Passed/);
+  f.edit(path, hash("d"), hash("c"));
+  assert.doesNotMatch(render(f.state), /exit code 0/i, "an earlier pass is not evidence for a new version");
+});
+
 function staticReview() {
   const f = start();
   f.contract(targets, staticChecks);
@@ -1039,6 +1077,56 @@ test("an unrelated validation pass cannot settle an actionable compiler error in
   f.edit(targets[0], hash("c"), hash("a"));
   checkResult(f, "passed");
   assert.equal(answerAfterCheck(f, "The new version compiles.").resultKind, "success");
+});
+
+test("a literal user directory limits direct mutations, revisions and staged children on replay", () => {
+  const objective = "请修复渲染问题，仅修改 client/ui 下的代码。验证由我另做。";
+  const requirement = resolveObjective(objective);
+  assert.equal(requirement.writeDirectory, "client/ui");
+  const f = start({ objective, completionRequirement: requirement });
+  const state = runtime.replayRuntimeV2Events(f.state.events);
+  const { directMutationScopeRejection } = load("src/store/runtimeV2/executionDirectMutationScope.ts");
+  const check = (path, toolName = "write_file", args = { path }) =>
+    directMutationScopeRejection(state, { toolName, target: path, args }, turn.workspaceKey);
+  for (const path of ["client/ui/editor.ts", "./client/ui/views/box.ts", "/sandbox/client/ui/a.ts"]) {
+    assert.equal(check(path), null, path);
+  }
+  for (const path of ["scratch.mjs", "client/ui2/index.ts", "client/ui/../a.ts", "client/ui", "/other/client/ui/main.ts"]) {
+    assert.equal(check(path)?.reasonCode, "user_write_directory", path);
+  }
+  assert.equal(check("client/app.ts", "delete_workspace_path")?.reasonCode, "user_write_directory");
+  const patch = "*** Begin Patch\n*** Update File: client/ui/editor.ts\n*** Move to: test/editor.ts\n@@\n-old\n+new\n*** End Patch";
+  assert.equal(check("client/ui/editor.ts", "apply_patch", { patch })?.reasonCode, "user_write_directory");
+  const delegate = paths => runtime.authorizeRuntimeV2WriteDelegation({
+    aggregate: state, workspace: turn.workspaceKey, taskKind: "implement", accessMode: "write",
+    implementationOperation: "create", allowedPaths: paths,
+    directExecuteScope: { validationCorrectionActive: true, hasContract: false, targetsAllowed: true },
+  });
+  assert.equal(delegate(["client/ui/test.ts"]).allowed, true);
+  assert.equal(delegate(["client/ui/test.ts", "extra.ts"]).reasonCode, "user_write_directory");
+  const revise = path => contractTools.validateRuntimeV2ExecutionContractSubmission({ aggregate: state, args: {
+    summary: "Add a check", root_causes: ["Incorrect rendering"],
+    changes: [{ operation: "create", targets: [path], change: "Check layouts", expected_outcome: "Box fits" }],
+    validations: [{ kind: "finite_command", command: "npm test", expected_outcome: "Tests pass" }],
+  } });
+  assert.equal(revise("client/ui/check.ts").allowed, true);
+  assert.match(revise("extra.ts").reason, /client\/ui/);
+  // Even a recorded contract outside that directory cannot broaden the user's instruction.
+  f.contract(["extra.ts"]);
+  assert.equal(directMutationScopeRejection(f.state, { toolName: "write_file", args: { path: "extra.ts" }, target: "extra.ts" },
+    turn.workspaceKey)?.reasonCode, "user_write_directory");
+});
+
+test("a fixed change scope alone never guesses a directory from examples, multiple roots or exclusions", () => {
+  for (const [text, expected] of [
+    ["仅修改 src 下的代码。", "src"], ["只改 Assets/Scripts/Game 下的 C#。", "Assets/Scripts/Game"],
+    ["Only edit files under `./lib/worker/`.", "lib/worker"], ["Only change code in modules/parse.", "modules/parse"],
+  ]) assert.equal(resolveObjective(text).writeDirectory, expected, text);
+  for (const text of ["只改当前文件", "不只改 src 下的代码。", "仅修改 src 和 test 下的代码。", "仅修改 src 下的代码和文档中的示例。",
+    "Only change code in production.", "如果需要，只改 src 下的代码。", "Only modify files in src and test.", "Only edit files in ../other.", "Do not change code in lib.", "Review the example.\n> Only edit files in src.",
+    "仅修改 src 下的代码。只改 test 下的代码。", "修复日志。\n```\n仅修改 src 下的代码。\n```"]) {
+    assert.equal(resolveObjective(text).writeDirectory, undefined, text);
+  }
 });
 
 test("compilation repair is an explicit request, independent from file-scope limits and validation alone", () => {
@@ -1342,4 +1430,165 @@ test("command task with non-code supporting file and superseded recoverable pref
   });
   realFailDifferentMutation.runCmd("git add .");
   assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(realFailDifferentMutation.f.state), false);
+});
+
+function commandReceipt(f, command, result = {}, cwd = ".") {
+  f.execute("run_command", { command, cwd }, {
+    evidence: [{ kind: "tool", id: "shell-" + f.state.nextSequence, target: command, version: hash("a") }], ...result,
+  });
+}
+
+function validationReceipt(f, command, result = {}, cwd = ".") {
+  const idempotencyKey = "check-" + f.state.nextSequence;
+  const authority = runtime.resolveRuntimeV2DirectExecuteValidationAuthority({
+    aggregate: f.state, objective: f.state.objective, turnId: turn.turnId, validationId: idempotencyKey,
+  });
+  f.emit("command.scheduled", { command: { run, kind: "execute_validation", phase: f.state.phase, idempotencyKey,
+    payload: { toolName: "run_command", arguments: { command, cwd }, ...(authority && { validationAuthority: authority }) } } });
+  f.emit("validation.completed", { idempotencyKey, passed: true,
+    ...(authority && { authority, ...runtime.deriveRuntimeV2ValidationBoundary(f.state, authority.targetPaths) }),
+    presentation: { toolName: "run_command", target: command },
+    evidence: [{ kind: "validation", id: "check-" + f.state.nextSequence, target: command, version: hash("b") }], ...result,
+  });
+}
+
+test("a denied isolated probe never counts as a check or invalidates a current independent project pass", () => {
+  const denied = (f, tool = "run_isolated_test", extras = {}) => f.execute(tool, { command: "node probe.mjs" }, {
+    status: "blocked", failureKind: "not_authorized", effectKind: undefined, presentation: { toolName: tool, target: "node probe.mjs" }, ...extras,
+  });
+  const edited = (admission = {}) => {
+    const f = start(admission);
+    f.edit("src/mail.ts", hash("d"));
+    return f;
+  };
+  const f = edited();
+  validationReceipt(f, "npm test");
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), true);
+  denied(f);
+  const replay = runtime.replayRuntimeV2Events(f.state.events);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(replay), true);
+  const facts = load("src/lib/runtime-v2/terminalFacts.ts");
+  const report = facts.deriveRuntimeV2TerminalAcceptanceFacts(replay);
+  assert.equal(report.automatedValidations.totalCount, 1);
+  assert.equal(report.isolatedTests.length, 0);
+  assert.match(facts.renderRuntimeV2AcceptanceSection(report, "zh"), /临时检查.*未执行/);
+  assert.match(facts.renderRuntimeV2AcceptanceSection(report, "en"), /isolated check.*not run/i);
+  f.edit("src/mail.ts", hash("e"), hash("d"));
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false);
+  for (const [tool, extras] of [
+    ["run_command", {}], ["run_isolated_test", { status: "failed", failureKind: "execution_failed" }],
+    ["run_isolated_test", { receiptOrigin: "replayed" }], ["run_isolated_test", { effectKind: "external_operation" }],
+  ]) {
+    const g = edited();
+    validationReceipt(g, "npm test");
+    denied(g, tool, extras);
+    assert.equal(runtime.runtimeV2NaturalConclusionReady(g.state), false, tool);
+  }
+  const missing = edited();
+  denied(missing);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(missing.state), false);
+  const interaction = edited({ acceptanceEvidenceRequirements: ["interaction"] });
+  validationReceipt(interaction, "npm run build");
+  denied(interaction);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(interaction.state), false);
+});
+
+const commandOperation = { completionRequirement: { kind: "requested_operation", channel: "command" } };
+const commandSummary = state => load("src/lib/chat/turnValidationSummary.ts").turnValidationSummary(state, "zh");
+
+test("standalone checks advance only the matching steps in an older checklist and survive cold replay", () => {
+  const f = start(commandOperation);
+  const tasks = ["安装依赖 npm install", "TypeScript 类型检查", "前端 vite build", "无头截图验证", "Rust cargo check"]
+    .map((title, i) => ({ title, kind: i ? "verify" : "compile", status: i ? "pending" : "in_progress" }));
+  f.execute("update_tasks", { tasks });
+  commandReceipt(f, "npm install");
+  validationReceipt(f, "npm run typecheck");
+  assert.deepEqual(statuses(f.state), ["completed", "completed", "pending", "pending", "pending"]);
+  assert.equal(commandSummary(f.state).label, "已通过 1 项检查");
+  finish(f, "success");
+  const replay = runtime.replayRuntimeV2Events(f.state.events);
+  assert.deepEqual(statuses(replay), ["completed", "completed", "pending", "pending", "pending"]);
+  assert.equal(runtime.deriveExplicitRuntimeV2TurnTasks(replay)[0].status, "in_progress");
+});
+
+test("an exact command is display metadata, scoped by directory and outcome, never an executable or success signal", () => {
+  const f = start(commandOperation);
+  const tasks = [
+    { title: "Prepare", status: "pending", command: "tools/prepare" },
+    { title: "Client", status: "pending", kind: "verify", command: "go test ./...", cwd: "client" },
+    { title: "Server", status: "completed", kind: "verify", command: "go test ./...", cwd: "./server" },
+    { title: "Package", status: "pending", command: "tools/package" },
+  ];
+  for (const invalid of [{ command: " " }, { cwd: "../outside" }, { cwd: "/elsewhere" }, { command: undefined, cwd: "src" }]) {
+    assert.equal(runtime.validateRuntimeV2TurnTasksSubmission({ tasks: [{ ...tasks[0], ...invalid }] }).ok, false);
+  }
+  f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false);
+  assert.equal(runtime.decideNextCommands(f.state)[0].kind, "request_model");
+  assert.deepEqual(statuses(f.state), ["pending", "pending", "pending", "pending"]);
+  commandReceipt(f, "tools/prepare", { receiptOrigin: "replayed" });
+  commandReceipt(f, "tools/package", { status: "blocked", failureReasonCode: "provider_batch_predecessor_failed" });
+  validationReceipt(f, "go test ./...", { failureKind: "not_executed" }, "server");
+  validationReceipt(f, "go test ./...", { passed: false, failureKind: "execution_failed" }, "client");
+  assert.deepEqual(statuses(f.state), ["pending", "failed", "pending", "pending"]);
+  assert.equal(commandSummary(f.state).level, "failed");
+  commandReceipt(f, "tools/prepare");
+  validationReceipt(f, "go test ./...", {}, "./client/");
+  validationReceipt(f, "go test ./...", {}, "server");
+  assert.equal(commandSummary(f.state).label, "已通过 2 项检查");
+  finish(f, "canceled");
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["completed", "completed", "completed", "pending"]);
+});
+
+test("a validation binds to the latest file revision and never checks off a separate commit", () => {
+  const f = start();
+  f.execute("update_tasks", { tasks: [
+    { title: "Configure app.settings.json", kind: "change", status: "pending" },
+    { title: "Check", command: "npm test", kind: "verify", status: "pending" },
+    { title: "git commit", kind: "verify", status: "pending" },
+  ] });
+  f.edit("config/app.settings.json", hash("a"));
+  validationReceipt(f, "npm test");
+  assert.deepEqual(statuses(f.state), ["applied", "completed", "pending"]);
+  f.edit("config/app.settings.json", hash("b"), hash("a"));
+  assert.deepEqual(statuses(f.state), ["applied", "pending", "pending"]);
+  validationReceipt(f, "npm test");
+  commandReceipt(f, "git commit --dry-run");
+  assert.deepEqual(statuses(f.state), ["applied", "completed", "pending"]);
+  commandReceipt(f, 'git commit -m "Theme"');
+  finish(f, "success");
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["completed", "completed", "completed"]);
+});
+
+test("a legacy generated artifact needs independent confirmation and an unambiguous path on terminal success", () => {
+  for (const variant of ["confirmed", "different", "ambiguous", "failed", "partial", "unrelated"]) {
+    const f = start();
+    f.execute("update_tasks", { tasks: [{ title: "Export webp resource", kind: "change", status: "pending" }] });
+    commandReceipt(f, "tools/export", { modelContent: "Output /sandbox/icons/a.webp" });
+    commandReceipt(f, variant === "unrelated" ? "tools/log" : 'git commit -m "Theme"', {
+      modelContent: " create mode 100644 icons/" + (variant === "different" ? "b" : "a") + ".webp" +
+        (variant === "ambiguous" ? "\n create mode 100644 icons/c.webp" : ""),
+      ...(variant === "failed" && { status: "failed", failureKind: "execution_failed" }),
+    });
+    assert.deepEqual(statuses(f.state), ["pending"]);
+    finish(f, variant === "partial" ? "partial" : "success");
+    assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), [variant === "confirmed" ? "completed" : "pending"], variant);
+  }
+});
+
+test("a different check, ambiguous directories and an uncommitted git action stay open on a successful turn", () => {
+  const f = start(commandOperation);
+  f.execute("update_tasks", { tasks: [
+    { title: "cargo test", status: "pending" },
+    { title: "go test", status: "pending", kind: "verify" },
+    { title: "git commit", status: "pending", kind: "verify" },
+    { title: "Build", status: "pending", command: "npm run build" },
+  ] });
+  validationReceipt(f, "npm test");
+  validationReceipt(f, "go test", {}, "client");
+  validationReceipt(f, "go test", {}, "server");
+  commandReceipt(f, "git commit -m trial || true");
+  validationReceipt(f, "npm run build", {}, "app");
+  finish(f, "success");
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["pending", "pending", "pending", "pending"]);
 });

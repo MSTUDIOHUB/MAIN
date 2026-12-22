@@ -2,7 +2,20 @@
 
 **已经有中继地址的用户只需看第 4 节。** 普通用户无需 Cloudflare 账号，也无需安装或登录 Wrangler。
 
-以下第 1 至 3 节供自建服务的管理员使用。Wrangler 是 Cloudflare 发布工具，负责把本仓库的网页、中继程序和数据库配置一起上传。申请账号子域名后，还要发布这个程序才能使用。
+## 在 MAIN 里一键部署
+
+适合个人首次创建中继。手机网页和中继程序已随桌面版打包，无需下载源码、安装 Node.js 或运行终端命令。
+
+1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，在 **Workers & Pages** 设置并复制自己的 `workers.dev` 子域名。在[个人 API 令牌页](https://dash.cloudflare.com/profile/api-tokens)创建自定义令牌，权限选 **Account → Workers Scripts → Edit**，账户资源只选目标账户。建议设置短有效期。参见 [Cloudflare 创建令牌说明](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/)。
+2. 在 MAIN 的「系统设置 → 手机远程控制 → 云中继」填入子域名，点击「一键部署」。例如填入 `alice.workers.dev` 会创建 `https://main.alice.workers.dev`。也可以填写完整新地址指定 Worker 名称，例如 `https://my-relay.alice.workers.dev`。填入令牌，核对目标，点击「确认发布并连接」。
+3. MAIN 通过 [Workers API](https://developers.cloudflare.com/api/workers/methods/create/) 创建新 Worker，[上传内置网页](https://developers.cloudflare.com/workers/static-assets/direct-upload/)，并配置 SQLite Durable Object 和仅限邀请码的注册。MAIN 会生成邀请码，保存在电脑的中继凭据中，并作为 Worker 密钥发布。令牌只用于本次操作，不写入 MAIN 配置或发给模型。发布后可在 Cloudflare 撤销令牌。
+4. 等待 MAIN 验证和连接中继，用自己的手机扫描二维码。网络传播可能需要一点时间。如果已发布但未连上，稍后直接连接即可。若上传中断，可在同一电脑使用同一地址重试。MAIN 只继续自己记录的未完成部署。其他同名 Worker 请改用新名称，或直接连接已部署的中继。
+
+网页地址公开，配对需要二维码。资源计入你的 Cloudflare 账户配额。首次发布不配置可选的 Web Push 密钥，普通配对和远程操作无需它们。
+
+## 手动部署与维护
+
+以下第 1 至 3 节供需要手动部署或更新服务的管理员使用。Wrangler 是 Cloudflare 的发布工具。
 
 手机网页和加密中继部署在同一个 Cloudflare Worker 上。电脑运行 MAIN，手机通过浏览器连接。**保留现有 AWS DNS、域名服务器和 VPS 配置**。整个流程无需将主域名添加到 Cloudflare，无需给 Route 53 增加记录，也无需在 VPS 上安装程序或开放端口。
 

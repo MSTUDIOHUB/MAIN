@@ -1,5 +1,5 @@
-import { getShellToolCwd } from "../toolExecutionContract";
-import { analyzeValidationCommand, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
+import { getShellToolCwd, shellCommandIdentity } from "../toolExecutionContract";
+import { analyzeValidationCommand, normalizeValidationReceiptPath, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "./executionContract";
@@ -9,6 +9,43 @@ import { validationRunnerUnavailable } from "./validationRunnerUnavailable";
 
 type Attempt = Extract<RuntimeV2Event, { type: "validation.completed" }>;
 
+export function sameUnavailableValidation(
+  state: TurnAggregateV1, failure: Attempt, candidate: Record<string, unknown>,
+  currentManifest?: unknown,
+) {
+  if (failure.failureKind !== "execution_failed" || !validationRunnerUnavailable(failure.presentation?.message || "")) return false;
+  const prior = scheduledCommandsByKey(state).get(failure.idempotencyKey);
+  const args = prior?.payload.arguments as Record<string, unknown> | undefined;
+  const command = String(args?.command || args?.cmd || "").trim();
+  const root = state.turn?.workspaceKey;
+  const cwd = normalizeValidationReceiptPath(getShellToolCwd(args ?? {}), root);
+  if (!command || !cwd || prior?.payload.toolName !== "run_command" ||
+      normalizeValidationReceiptPath(getShellToolCwd(candidate), root) !== cwd ||
+      shellCommandIdentity(command) !== shellCommandIdentity(String(candidate.command || candidate.cmd || ""))) return false;
+
+  const manifest = prior.payload.projectValidationManifestPath ??
+    (/^(?:npm|pnpm|yarn|bun)\b/.test(command) ? (cwd === "." ? "" : cwd + "/") + "package.json" : undefined);
+  const target = manifest ? normalizeValidationWorkspaceCwd(manifest, root) : null;
+  let previous = prior.payload.projectValidationManifestVersion;
+  // A new read of the same bytes is not a change in the validation runner.
+  for (const event of state.events) {
+    if (event.sequence > failure.sequence && event.type === "run.resumed") return false;
+    if (!target) continue;
+    const evidence = event.type === "observation.recorded" ? [event.evidence] :
+      event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ||
+      event.type === "subagent.completed" && event.status === "completed" ? event.evidence : [];
+    for (const fact of evidence) {
+      if ((fact.kind !== "source" && fact.kind !== "mutation") || !fact.version ||
+          normalizeValidationWorkspaceCwd(fact.target, root) !== target) continue;
+      if (event.sequence < failure.sequence) previous = fact.version;
+      else if (fact.kind === "mutation" || previous && previous !== fact.version) return false;
+    }
+    if (event.type === "tool.completed" && event.sequence > failure.sequence && event.observedWorkspaceVersions?.some(
+      change => change.version !== change.previousVersion && normalizeValidationWorkspaceCwd(change.target, root) === target)) return false;
+  }
+  return !previous || typeof currentManifest !== "string" || previous === currentManifest;
+}
+
 // A different passing command cannot erase a failed test. Ignore the
 // transport id, description and timeout, which can change on every call.
 export function validationKey(state: TurnAggregateV1, attempt: Attempt, commands: ReturnType<typeof scheduledCommandsByKey>) {
@@ -16,9 +53,9 @@ export function validationKey(state: TurnAggregateV1, attempt: Attempt, commands
   if (slot) return JSON.stringify([slot.revision, slot.slotId]);
   const scheduled = commands.get(attempt.idempotencyKey);
   const args = scheduled?.payload.arguments as Record<string, unknown> | undefined;
-  const cwd = normalizeValidationWorkspaceCwd(getShellToolCwd(args ?? {}), state.turn?.workspaceKey ?? "");
+  const cwd = normalizeValidationReceiptPath(getShellToolCwd(args ?? {}), state.turn?.workspaceKey ?? "");
   return JSON.stringify([scheduled?.payload.toolName ?? attempt.presentation?.toolName, cwd,
-    typeof args?.command === "string" ? args.command.trim() : attempt.presentation?.target]);
+    typeof args?.command === "string" ? shellCommandIdentity(args.command) : attempt.presentation?.target]);
 }
 
 export function pendingValidationFailures(state: TurnAggregateV1): Attempt[] {
@@ -35,6 +72,8 @@ export function pendingValidationFailures(state: TurnAggregateV1): Attempt[] {
     const key = validationKey(state, event, commands);
     if (event.passed) resolved.add(key);
     else if (!resolved.has(key) && (event.failureKind === "assertion_failed" || event.failureKind === "execution_failed")) {
+      // Only the latest outcome describes why this particular check failed.
+      resolved.add(key);
       failures.push(event);
     }
   }
@@ -64,7 +103,7 @@ export function unresolvedDirectChecks(state: TurnAggregateV1) {
     if (scheduled?.kind !== "execute_validation" || scheduled.payload.toolName !== "run_command") continue;
     const args = scheduled.payload.arguments as Record<string, unknown> | undefined;
     const command = typeof args?.command === "string" ? args.command.trim() : "";
-    const cwd = normalizeValidationWorkspaceCwd(getShellToolCwd(args ?? {}), state.turn.workspaceKey);
+    const cwd = normalizeValidationReceiptPath(getShellToolCwd(args ?? {}), state.turn.workspaceKey);
     if (!cwd || !command || !args || Object.keys(args).some(key => !["cwd", "workdir", "Cwd", "command", "description", "timeout_ms"].includes(key))) continue;
     const key = validationKey(state, event, commands);
     if (event.passed && authority) {

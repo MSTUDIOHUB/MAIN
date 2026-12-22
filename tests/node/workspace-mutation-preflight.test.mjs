@@ -347,6 +347,27 @@ test("mutation preflight rejects external and traversing targets before reading"
   assert.equal(reads, 0);
 });
 
+test("Full Access admits a literal external target and still rejects parent traversal before reading", async () => {
+  const reads = [];
+  const prepare = (path, grant) => preflightWorkspaceMutation({
+    toolName: "write_file",
+    args: { path, fullAccess: true, content: "updated" },
+    workspaceRoot: "/fixture",
+    fullAccess: grant,
+    readFile: async target => { reads.push(target); return "original"; },
+  });
+  const path = "/other/App Cache/notes.txt";
+  assert.equal((await prepare(path, false)).reason, "outside_workspace");
+  for (const target of ["../other/notes.txt", "/other/../notes.txt"]) {
+    assert.equal((await prepare(target, true)).reason, "outside_workspace");
+  }
+  assert.deepEqual(reads, []);
+  const approved = await prepare(path, true);
+  assert.equal(approved.ok, true);
+  assert.deepEqual(approved.writeFileTarget, { path, content: "original", exists: true });
+  assert.deepEqual(reads, [path]);
+});
+
 test("mutation preflight rejects whole-file rewrites but permits focused edits", async () => {
   const source = Array.from(
     { length: 1_000 },

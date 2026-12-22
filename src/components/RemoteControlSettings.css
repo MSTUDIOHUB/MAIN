@@ -4,8 +4,75 @@
 .remote-settings .remote-wrap > :first-child { flex: 1 1 220px; }
 .remote-settings .remote-feedback[role="status"] { color: var(--settings-success); }
 .remote-settings .remote-feedback[role="alert"] { color: var(--settings-danger); }
-.remote-fields .settings-field { flex: 1 1 190px; }
+.relay-guide-trigger, .relay-guide a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--settings-accent);
+  font-weight: 550;
+  text-underline-offset: 3px;
+}
+.relay-guide-trigger { min-height: 26px; font-size: 12px; }
+.relay-guide-trigger:hover, .relay-guide a:hover { text-decoration: underline; }
+.settings-guide.relay-guide { width: min(540px, calc(100vw - 32px)); }
+.relay-guide header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px 12px 20px;
+  border-bottom: 1px solid var(--settings-line);
+}
+.relay-guide-body {
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--surface-text);
+  font-size: 13px;
+  line-height: 1.6;
+  user-select: text;
+}
+.relay-guide ol { counter-reset: step; }
+.relay-guide li { position: relative; margin-top: 16px; padding-left: 34px; }
+.relay-guide li::before {
+  counter-increment: step;
+  content: counter(step);
+  position: absolute;
+  inset: 0 auto auto 0;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--accent-subtle);
+  color: var(--settings-accent);
+  font-weight: 600;
+  font-size: 12px;
+}
+.relay-guide li p, .relay-guide [role="alert"] { margin-top: 4px; }
+.relay-publish-origin {
+  display: block;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--settings-card-bg);
+  color: var(--surface-text-strong);
+  overflow-wrap: anywhere;
+}
+.remote-fields > form { display: contents; }
+.remote-fields > .settings-field, .remote-fields > form > .settings-field { flex: 1 1 190px; }
 .remote-fields .remote-token { flex: 0 1 175px; }
+.remote-method .settings-button.is-selected:disabled { opacity: 1; }
+.remote-fingerprint {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-0);
+  color: var(--surface-text-strong);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.remote-fingerprint span { display: inline-block; max-width: 100%; }
 
 .remote-settings .remote-pairing { justify-content: flex-start; gap: 22px; }
 .remote-pairing img {

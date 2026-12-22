@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { IconBook, IconEdit, IconFork, IconImageIcon, IconLogoM, IconPaperclip, IconZap } from "../../src/components/Icons";
+import { IconBook, IconChevronRight, IconEdit, IconFork, IconGlobe, IconImageIcon, IconLogoM, IconPaperclip, IconSubagent, IconZap } from "../../src/components/Icons";
 import TurnTaskProgressCard from "../../src/components/TurnTaskProgressCard";
 import type { RemoteDiffPreview, RemoteSnapshotPayload, RemoteTaskBlock } from "./protocol";
 import { iconLabel } from "./iconLabel";
@@ -63,6 +63,7 @@ interface TimelineProps {
   onFork: (turnId: string) => void;
   onReuse: (text: string) => void;
   onDiff: (id: number) => void;
+  onAgents: (turnId: string) => void;
   history: ReturnType<typeof useThreadHistory>;
 }
 
@@ -77,7 +78,7 @@ function useFileLinks(snapshot: RemoteSnapshotPayload, open?: TimelineProps["onO
   return available ? { workspace: snapshot.workspace.path, onOpenFile } : {};
 }
 
-export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onOpenFile: open, history, filter = "" }: TimelineProps) {
+export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onAgents, onOpenFile: open, history, filter = "" }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
 
@@ -86,6 +87,8 @@ export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onOpenFi
   const query = filter.trim();
   const rows = useMemo(() => transcriptRows(history.blocks, query, snapshot.workspace.global),
     [history.blocks, query, snapshot.workspace.global]);
+  let lastContent = rows.length - 1;
+  while (rows[lastContent]?.kind === "tasks" || rows[lastContent]?.kind === "agents") lastContent--;
   const activeTurnId = snapshot.stopTarget?.turnId ?? snapshot.guidanceTarget?.turnId;
   const more = (block: RemoteTaskBlock) => block.contentTruncated && !block.streaming &&
     <button className="text-action" disabled={disabled || history.loading}
@@ -155,6 +158,35 @@ export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onOpenFi
             ? zh ? "点击上方 + 新建对话，或从侧栏选择已有会话。" : "Tap + to start a conversation or select one in the sidebar."
             : zh ? "请选择项目并打开会话。" : "Choose a project and session."}</div>}
       {rows.map((row, index) => {
+        if (row.kind === "header") {
+          const { turn } = row;
+          return <article key={"header-" + turn.turnId} className="turn-header" data-turn-id={turn.turnId}>
+            <strong data-status={turn.status}>{turn.statusLabel}</strong>
+            {!!turn.elapsedSeconds && <span>{turn.elapsedSeconds}s</span>}
+            {turn.webSearchEnabled && <span role="img" {...iconLabel(zh ? "本轮已开启联网搜索" : "Web search enabled for this turn")}>
+              <IconGlobe className="icon" /></span>}
+            {turn.collaborationPreferred && <span role="img" {...iconLabel(zh ? "本轮优先协作" : "Delegation preferred for this turn")}>
+              <IconSubagent className="icon" /></span>}
+            <span className="turn-title" title={turn.title}>{turn.title}</span>
+          </article>;
+        }
+        if (row.kind === "agents") {
+          const { turnId, subagents, delegationNotice } = row.turn;
+          return <article key={"agents-" + turnId} className="turn-agents" data-turn-id={turnId} data-testid="subagent-activity-notice">
+            {subagents ? <button onClick={() => onAgents(turnId)} title={zh ? "查看子智能体执行详情" : "Inspect subagent activity"}>
+              <span><IconSubagent className="icon" />
+                {zh ? `子智能体 ${subagents.created}` : `Subagents ${subagents.created}`}
+                {!!subagents.active && (zh ? ` · 运行中 ${subagents.active}` : ` · ${subagents.active} active`)}
+                {!!subagents.closed && (zh ? ` · 已关闭 ${subagents.closed}` : ` · ${subagents.closed} closed`)}
+                <IconChevronRight className="icon" />
+              </span>
+              {subagents.recent.map((run, i) => <span key={i}>
+                {run.active && <i className="activity-dot" data-status="running" />}
+                <span>{run.name} · {run.label}</span>
+              </span>)}
+            </button> : <div><IconSubagent className="icon" />{delegationNotice}</div>}
+          </article>;
+        }
         if (row.kind === "tasks") {
           const { turnId, ...progress } = row.progress;
           return <article className="turn-tasks" key={"tasks-" + turnId + (query ? "-search" : "")} data-turn-id={turnId}>
@@ -162,8 +194,7 @@ export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onOpenFi
           </article>;
         }
         if (row.kind === "activity") {
-          const atEnd = index === rows.length - 1 || (index === rows.length - 2 && rows[index + 1].kind === "tasks");
-          const live = snapshot.isGenerating && (activeTurnId && row.turnId ? row.turnId === activeTurnId : atEnd);
+          const live = snapshot.isGenerating && (activeTurnId && row.turnId ? row.turnId === activeTurnId : index === lastContent);
           return <TurnActivity key={"activity-" + row.blocks[0].id + "-" + query} blocks={row.blocks}
             {...{ zh, workspace, onOpenFile, more, onDiff, live }} searching={!!query} />;
         }

@@ -4,7 +4,7 @@ import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { isAbsoluteWorkspacePath } from "../../lib/workspacePaths";
 import { validationDependencyMissing, validationRunnerUnavailable } from "../../lib/runtime-v2/validationRunnerUnavailable";
-import { pendingValidationFailures } from "../../lib/runtime-v2/validationRetry";
+import { pendingValidationFailures, sameUnavailableValidation } from "../../lib/runtime-v2/validationRetry";
 
 export interface RuntimeV2ValidationCorrectionWindow {
   readonly active: boolean;
@@ -15,7 +15,9 @@ export interface RuntimeV2ValidationCorrectionWindow {
    * not invent a source-read loop. */
   readonly validationCommandUnavailable: boolean;
   readonly validationDependencyMissing?: true;
+  readonly automaticDiagnostic?: string;
   readonly failedValidationCommand: string | null;
+  readonly failedValidationCwd?: string;
   readonly diagnosticSourceHints: readonly {
     readonly target: string;
     readonly line: number;
@@ -97,10 +99,15 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     const args = commands.get(failure.idempotencyKey)?.payload.arguments as Record<string, unknown> | undefined;
     const command = String(args?.command || args?.cmd || "").trim() || null;
     const message = String(failure.presentation?.message || "");
-    const unavailable = !!command && failure.failureKind === "execution_failed" && validationRunnerUnavailable(message);
+    const cwd = normalizeValidationWorkspaceCwd(getShellToolCwd(args ?? {}), aggregate.turn?.workspaceKey);
+    const unavailable = !!command && validationRunnerUnavailable(message) &&
+      sameUnavailableValidation(aggregate, failure, args ?? {});
     const dependency = !unavailable && validationDependencyMissing(message);
     const hints = unavailable ? [] : diagnosticSourceHints(message, aggregate.turn?.workspaceKey, getShellToolCwd(args ?? {}));
-    return { failure, command, unavailable, dependency, hints };
+    const scheduled = commands.get(failure.idempotencyKey);
+    const automatic = scheduled?.kind === "execute_validation" &&
+      scheduled.payload.toolName === "run_command" && !scheduled.payload.toolCallId;
+    return { failure, command, cwd, unavailable, dependency, hints, automatic };
   });
   const selected = candidates.find(item => item.hints.length && !item.dependency)
     ?? candidates.find(item => !item.unavailable) ?? candidates[0];
@@ -111,6 +118,9 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     validationCommandUnavailable: selected.unavailable,
     ...(selected.dependency ? { validationDependencyMissing: true } : {}),
     failedValidationCommand: selected.command,
+    ...(selected.command && selected.cwd ? { failedValidationCwd: selected.cwd } : {}),
     diagnosticSourceHints: selected.hints,
+    ...(selected.automatic && selected.failure.presentation?.message
+      ? { automaticDiagnostic: selected.failure.presentation.message.slice(0, 1600) } : {}),
   };
 }

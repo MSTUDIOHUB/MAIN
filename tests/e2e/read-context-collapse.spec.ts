@@ -3,21 +3,22 @@ import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
 test.beforeEach(({ page }) => installCapsuleFixtureStartup(page));
 
-test("completed read tools stay grouped inside the continuous process timeline", async ({ page }) => {
+test("completed read tools and commentary stay available in the archived timeline", async ({ page }) => {
   await page.goto("/?e2eScenario=read-context-collapse");
 
-  await expect(page.getByTestId("turn-process-archive-toggle")).toHaveCount(0);
+  await expect(page.getByTestId("live-turn-process-toggle")).toHaveCount(0);
   await expect(page.getByTestId("progress-block")).toHaveCount(0);
-  await expect(page.getByText("已读取核心战斗上下文，失败项和写入项需要保持单独展示。")).toBeVisible();
+  const commentary = "已读取核心战斗上下文，失败项和写入项需要保持单独展示。";
+  await expect(page.getByText(commentary)).not.toBeVisible();
   await expect(page.getByText("补充读取了 README 作为单项上下文，用于校验单项也能折叠。")).toBeVisible();
 
-  const timeline = page.getByTestId("live-turn-process-timeline");
+  const timeline = page.getByTestId("turn-activity-archive");
   await expect(timeline).toBeVisible();
-  const toggle = page.getByTestId("live-turn-process-toggle");
+  const toggle = timeline.getByTestId("turn-process-archive-toggle");
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await expect(toggle.getByTestId("turn-activity-issues")).toContainText("失败 1");
   await toggle.click();
-  const steps = page.getByTestId("live-turn-step");
+  const steps = timeline.getByTestId("turn-archive-step");
   // Successful reads, the failed read, the mutation and the later read retain
   // separate evidence/status groups rather than folding failure into success.
   await expect(steps).toHaveCount(4);
@@ -50,4 +51,6 @@ test("completed read tools stay grouped inside the continuous process timeline",
   await expect(steps.nth(1).getByTestId("turn-archive-step-intent")).toContainText("MissingConfig.cs");
   await expect(steps.nth(1)).toHaveAttribute("data-status", "failed");
   await expect(steps.nth(2)).toContainText("GeneratedBattleUnit.cs");
+  await steps.nth(2).getByTestId("turn-archive-step-toggle").click();
+  await expect(timeline).toContainText(commentary);
 });

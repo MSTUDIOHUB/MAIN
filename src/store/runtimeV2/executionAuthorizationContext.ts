@@ -35,7 +35,8 @@ import {
 import { runtimeV2ProviderActionWindowFor } from "./executionProviderActionWindow";
 import { runtimeV2ToolDefinitions } from "./executionToolDefinitions";
 import { namedToolIdentifiers } from "../../lib/toolSearch";
-import { builtInToolRequiresWorkspace } from "../../lib/workspaceToolScope";
+import { builtInToolRequiresWorkspace, isGlobalFileTool } from "../../lib/workspaceToolScope";
+import { runtimeV2FullAccess } from "./executionFullAccess";
 import { boundWorkspaceEditorObservation, type WorkspaceMcpSnapshot } from "../../lib/workspaceMcp";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import {
@@ -262,6 +263,7 @@ export function createRuntimeV2ExecutionAuthorization(
   skillCatalog?: import("../../lib/agentSkills").SkillCatalogSnapshot | null,
   knowledgeContext?: import("../../lib/knowledgeReferences").KnowledgeContextPacket,
   runWorkspace?: string,
+  globalFileAccess?: "read" | "execute",
 ): RuntimeV2ExecutionAuthorization {
   const builtInDefinitions = runtimeV2ToolDefinitions(state, skillCatalog, knowledgeContext);
   const policy = normalizeToolPermissionPolicy(
@@ -288,7 +290,9 @@ export function createRuntimeV2ExecutionAuthorization(
   // availability view; mutable workspace selection does not supply a root.
   const unavailable = new Set(runWorkspace !== undefined && !runWorkspace.trim()
     ? completeCatalog.entries.filter(entry => entry.source === "built_in" &&
-      builtInToolRequiresWorkspace(entry.executionName)).map(entry => entry.exposedName)
+      builtInToolRequiresWorkspace(entry.executionName) &&
+      !(globalFileAccess && isGlobalFileTool(entry.executionName, globalFileAccess === "execute")))
+        .map(entry => entry.exposedName)
     : []);
   const toolCatalog = unavailable.size === 0 ? completeCatalog : {
     ...completeCatalog,
@@ -355,6 +359,9 @@ export function authorizationFor(
       input.context.skillCatalog,
       input.context.knowledgeContext,
       chat ? "" : String(input.context.runWorkspace || ""),
+      !chat && !input.context.runWorkspace && runtimeV2FullAccess(input)
+        ? isReadOnlyContext(input) ? "read" : "execute"
+        : undefined,
     );
   }
   return input.live.authorization;

@@ -19,6 +19,7 @@ import type {
   RemoteAutoReview,
   RemoteCanonicalRunIdentity,
   RemoteCommandAckPayload,
+  RemoteComposerPreferences,
   RemoteRunDecision,
   RemoteSessionTarget,
 } from "./protocol";
@@ -47,6 +48,8 @@ export interface RemoteBridgeHost {
     isGenerating: boolean;
     activeActionRequest: ActionRequest | null;
     autoReview?: RemoteAutoReview | null;
+    agentStatus?: string;
+    composerPreferences?: RemoteComposerPreferences | null;
     pendingRunDecision?: RemoteRunDecision | null;
     hasPersistingEntry: boolean;
     guidanceTarget: RemoteCanonicalRunIdentity | null;
@@ -71,6 +74,7 @@ export interface RemoteBridgeHost {
     target: RemoteCanonicalRunIdentity;
   }) => Promise<boolean>;
   stopGeneration: () => void;
+  setComposerPreference: (target: RemoteSessionTarget, preference: keyof RemoteComposerPreferences, enabled: boolean) => void;
   setAutoReview: (target: RemoteSessionTarget, enabled: boolean) => void;
   resolveRunDecision: (identity: RemoteRunDecision["identity"], choice: string) => boolean;
   allowToolAction: (taskId: number, identity: ToolPermissionResolutionIdentity) => void;
@@ -287,6 +291,27 @@ export class RemoteCommandBridge {
         return { type: "command_ack", commandId, ok: true };
       }
 
+      case "set_composer_preference": {
+        if (!sameRemoteSession(state.sessionTarget, cmd.target)) {
+          return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
+        }
+        const { preference, enabled } = cmd;
+        if (!state.composerPreferences || typeof enabled !== "boolean" ||
+            (preference !== "webSearchEnabled" && preference !== "preferSubagents") ||
+            (preference === "preferSubagents" && state.currentWorkspace === GLOBAL_CHAT_KEY)) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        if (state.composerPreferences[preference] !== enabled) {
+          if (preference === "preferSubagents" && (state.isGenerating || state.agentStatus === "running")) {
+            return { type: "command_ack", commandId, ok: false, code: "session_busy" };
+          }
+          this.host.setComposerPreference(cmd.target, preference, enabled);
+        }
+        const after = this.host.getState();
+        const ok = sameRemoteSession(after.sessionTarget, cmd.target) && after.composerPreferences?.[preference] === enabled;
+        return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
+      }
+
       case "set_auto_review": {
         if (!sameRemoteSession(state.sessionTarget, cmd.target)) {
           return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
@@ -382,6 +407,9 @@ export class RemoteCommandBridge {
           };
         }
         if (cmd.decision === "approve") {
+          if (String(cmd.feedback ?? "").trim()) {
+            return { type: "command_ack", commandId, ok: false, code: "conflicting_feedback" };
+          }
           if (!state.planMarkdown?.trim()) {
             return { type: "command_ack", commandId, ok: false, code: "plan_unavailable" };
           }

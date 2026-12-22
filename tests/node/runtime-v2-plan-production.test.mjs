@@ -743,9 +743,9 @@ function planningCheckpointWithTypedSubmissionRejection({ emptyBody = false } = 
     }],
     validations: [{
       kind: "finite_command",
-      command: "npm run build",
+      command: "npm test",
       cwd: "/fixture",
-      expectedOutcome: "Build succeeds.",
+      expectedOutcome: "Behavior tests pass.",
       required: true,
       stepIndexes: [1],
       criterionIds: ["criterion-user-objective"],
@@ -2655,9 +2655,9 @@ test("cold-restored required Plan rehydrates completed child evidence before its
             }],
             validations: [{
               kind: "finite_command",
-              command: "npm run build",
+              command: "npm test",
               cwd: "/fixture",
-              expectedOutcome: "Build succeeds.",
+              expectedOutcome: "Behavior tests pass.",
               required: true,
               stepIndexes: [0],
               criterionIds: ["criterion-user-objective"],
@@ -2897,9 +2897,9 @@ test("Plan applies child handoff only from a sealed WorkPlan basis, not a reject
             }],
             validations: [{
               kind: "finite_command",
-              command: "npm run build",
+              command: "npm test",
               cwd: "/fixture",
-              expectedOutcome: "Build succeeds.",
+              expectedOutcome: "Behavior tests pass.",
               required: true,
               stepIndexes: [0],
               criterionIds: ["criterion-user-objective"],
@@ -3321,9 +3321,9 @@ test("cold-restored aggregate optional Plan cannot be upgraded by required conte
             }],
             validations: [{
               kind: "finite_command",
-              command: "npm run build",
+              command: "npm test",
               cwd: "/fixture",
-              expectedOutcome: "Build succeeds.",
+              expectedOutcome: "Behavior tests pass.",
               required: true,
               stepIndexes: [0],
               criterionIds: ["criterion-user-objective"],
@@ -4654,7 +4654,7 @@ test("cold-restored non-empty typed rejection saves its exact original candidate
 test("cold-restored legacy empty-body rejection retains safe reads beyond the soft stall window", async () => {
   const restored = planningCheckpointWithTypedSubmissionRejection({ emptyBody: true });
   const corrected = structuredClone(restored.candidate);
-  corrected.planMarkdown = "Create the bounded owner using the retained source contract, then verify the build.";
+  corrected.planMarkdown = "Create the bounded owner using the retained source contract, then verify its behavior.";
   corrected.validations[0].stepIndexes = [0];
   for (const elapsed of [1_000, PLAN_RECOVERY_STALL_MS + 1]) {
     const requests = [];
@@ -4846,7 +4846,7 @@ test("repeated Plan repair argument violations retain safe tools and accept exac
 test("cold Plan restore preserves repeated repair violations without closing safe tools", async () => {
   const restored = planningCheckpointWithRepeatedSubmitOnlyArgumentViolations();
   const correctedSubmission = structuredClone(restored.candidate);
-  correctedSubmission.planMarkdown = "Create the bounded owner using the retained source contract, then verify the build.";
+  correctedSubmission.planMarkdown = "Create the bounded owner using the retained source contract, then verify its behavior.";
   correctedSubmission.validations[0].stepIndexes = [0];
   const originalNow = Date.now;
   const requests = [];
@@ -6508,9 +6508,9 @@ test("a rejected approved-Plan dispatch writes one final error instead of pausin
 });
 
 function simplePlanSubmission(target = "src/new-fixture.js") {
-  return { planMarkdown: "Create one scoped fixture and verify the build.",
+  return { planMarkdown: "Create one scoped fixture and verify its behavior.",
     changes: [{ operation: "create", targets: [target], change: "Create the scoped fixture.", dependsOn: [], criterionIds: ["criterion-user-objective"] }],
-    validations: [{ kind: "finite_command", command: "npm run build", expectedOutcome: "Build passes.", required: true, stepIndexes: [0], criterionIds: ["criterion-user-objective"] }],
+    validations: [{ kind: "finite_command", command: "npm test", expectedOutcome: "Behavior tests pass.", required: true, stepIndexes: [0], criterionIds: ["criterion-user-objective"] }],
   };
 }
 
@@ -6828,7 +6828,7 @@ for (const scenario of ["prose", "text_envelope", "transport", "cold"]) test(`or
   const requests = [];
   const reads = [];
   const candidate = simplePlanSubmission();
-  candidate.planMarkdown = "Use ORDINARY_SYNTHESIS_FACT_27 to create the bounded fixture, then verify the build.";
+  candidate.planMarkdown = "Use ORDINARY_SYNTHESIS_FACT_27 to create the bounded fixture, then verify its behavior.";
   const result = await runProductionPlanScenario(async (messages, _settings, _callbacks, _signal, tools, _maxTokens, options) => {
     requests.push({ messages, names: tools.map((tool) => tool.function.name), options });
     if (scenario === "transport" && requests.length <= 2) throw new Error("ECONNRESET: ordinary synthesis transport interruption");
@@ -7124,7 +7124,7 @@ test("cold Plan repair preserves durable workspace and network restrictions", as
   const requests = [];
   let reads = 0;
   const corrected = structuredClone(restored.candidate);
-  corrected.planMarkdown = "Create the bounded owner using the retained source contract, then verify the build.";
+  corrected.planMarkdown = "Create the bounded owner using the retained source contract, then verify its behavior.";
   corrected.validations[0].stepIndexes = [0];
   const result = await withFakePlanClock(restored.rejectionAt + 1_000, async () => runProductionPlanScenario(async (_messages, _settings, _callbacks, _signal, tools) => {
     requests.push(tools.map(tool => tool.function.name));

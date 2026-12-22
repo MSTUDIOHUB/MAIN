@@ -1,7 +1,8 @@
 import { isolatedTestHistory, type LocalCheck } from "./isolatedTest";
-import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { sameRuntimeV2File } from "./fileIdentity";
 import { currentUnityEditorIssue } from "./unityEditorIssue";
 import { canonicalJson } from "../canonicalJson";
+import { analyzeValidationCommand } from "../validationContract";
 import { unityCommandArguments, unityValidationInvocation } from "../unityValidation";
 import type { TurnAggregateV1 } from "./aggregate";
 import { verifiedDirectDocumentReadbackSequence } from "./documentReadback";
@@ -37,7 +38,7 @@ import {
   verifiedUnityConsoleRepair,
 } from "./unityCompilation";
 import { runtimeV2DeclaredUnityPlayModeSourceGaps, runtimeV2UnityPlayModeCovered, runtimeV2UnityPlayModeUnavailable } from "./unityPlayMode";
-import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { isDeniedIsolatedProbe, isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import {
   deriveRuntimeV2ValidationBoundary,
   runtimeV2DeliveredWorkspacePaths,
@@ -74,6 +75,9 @@ export interface RuntimeV2TerminalManualCheckFact {
 
 interface RuntimeV2TerminalContractCheckFact {
   readonly expectedOutcome: string;
+  readonly executed?: { readonly kind: "files" } | {
+    readonly kind: "command"; readonly name?: string; readonly exitedZero: boolean;
+  };
   readonly status: "passed" | "failed" | "not_executed" | "unverified";
   readonly reasonCode?: string;
   readonly detail?: string;
@@ -90,9 +94,12 @@ export interface RuntimeV2TerminalAcceptanceFacts {
   readonly completedStepCount: number;
   readonly totalExecutableStepCount: number;
   readonly isolatedTests: readonly LocalCheck[];
+  readonly deniedIsolatedProbes?: number;
   readonly automatedValidations: {
     readonly totalCount: number;
+    readonly standaloneNonzeroExitCount?: number;
     readonly currentPassedCount: number;
+    readonly staticChecksOnly?: readonly ("build" | "typecheck" | "lint")[];
     readonly currentFailedCount: number;
     readonly requiredCount: number;
     readonly passedRequiredCount: number;
@@ -150,7 +157,7 @@ function uniqueOrderedPaths(paths: readonly string[]): readonly string[] {
   for (const candidate of paths) {
     const clean = candidate.trim();
     if (!clean) continue;
-    if (!seen.some((item) => workspacePathsReferToSameFile(item, clean))) {
+    if (!seen.some((item) => sameRuntimeV2File(item, clean))) {
       seen.push(clean);
     }
   }
@@ -208,6 +215,31 @@ function latestUnityConsoleObservation(
     retainedErrors: retained && Number.isSafeInteger(retained) && retained > 0 ? retained : undefined,
     retainedCodes: [...new Set(codes)].slice(0, 3),
   };
+}
+
+// Describe the scope of current passes using the scheduled validators. The
+// number of runs and the model's description cannot establish test coverage.
+function staticChecksOnly(
+  state: TurnAggregateV1,
+  passed: readonly Extract<RuntimeV2Event, { type: "validation.completed" }>[],
+) {
+  if (!passed.length) return;
+  const commands = scheduledCommandsByKey(state);
+  const kinds = new Set<"build" | "typecheck" | "lint">();
+  for (const event of passed) {
+    const command = commands.get(event.idempotencyKey);
+    if (command?.kind !== "execute_validation" || command.payload.toolName !== "run_command") return;
+    const text = (command.payload.arguments as { command?: unknown })?.command;
+    if (typeof text !== "string") return;
+    const { spec } = analyzeValidationCommand(text);
+    if (spec?.kind !== "finite_command") return;
+    for (const { role, capability } of spec.segments) {
+      if (role === "prelude") continue;
+      if (capability !== "build" && capability !== "typecheck" && capability !== "lint") return;
+      kinds.add(capability);
+    }
+  }
+  return kinds.size ? [...kinds] : undefined;
 }
 
 // Discovery, a compiler pass, or a successful unrelated shell command cannot
@@ -357,8 +389,24 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
           : !contractCoverage.missingValidationIndexes.includes(index) ? "passed"
           : attempt && isRuntimeV2ValidationAttempt(attempt) ? (attempt.passed ? "unverified" : "failed")
           : "not_executed";
+        // Expected outcomes are authored by the model. Label the actual
+        // current receipt separately. Never promote arbitrary arguments,
+        // inline code, or stdout into the trusted conclusion summary.
+        let executed: RuntimeV2TerminalContractCheckFact["executed"];
+        if (status === "passed" && attempt?.passed && isRuntimeV2ValidationAttempt(attempt)) {
+          const receipt = attempt.presentation;
+          if (check.fileAssertions && receipt?.toolName === "assert_workspace_files") {
+            executed = { kind: "files" };
+          } else if (check.command && receipt?.toolName === "run_command") {
+            const name = receipt.target === check.command &&
+              /^(?:[a-z][\w.-]{0,30} )?(?:run )?(?:test|check|lint|typecheck|build)$/i.test(check.command)
+              ? check.command : undefined;
+            executed = { kind: "command", name, exitedZero: /^exitCode: 0(?:\r?\n|$)/.test(receipt.message || "") };
+          }
+        }
         return {
           expectedOutcome: check.expectedOutcome,
+          ...(executed && { executed }),
           status,
           ...(status !== "passed" && {
             reasonCode: desktopNotRequested ? "desktop_validation_not_requested" : attempt?.failureReasonCode,
@@ -485,6 +533,13 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
 
   const playModeChecks = contractChecks.filter((_, index) => executionContract?.validations[index]?.kind === "unity_playmode");
   const requirement = aggregate.objective?.completionRequirement;
+  // A command-only request can have real exits without any file versions
+  // to validate. Do not promote them into post-change acceptance evidence.
+  const standaloneNonzeroExitCount = requirement?.kind === "requested_operation" && requirement.channel === "command" &&
+    !hasApprovedWorkPlan && !hasExecutionContract && !rawMutationReceipts.length
+    ? allValidationAttempts.filter(event => !event.passed && event.failureKind === "execution_failed" &&
+      event.failureReasonCode === "command_exit_nonzero").length
+    : 0;
   const consoleRepair = !!requirement && isRuntimeV2EditorDiagnosticRepair(aggregate);
   const verifiedRepair = consoleRepair ? verifiedUnityConsoleRepair(aggregate) : undefined;
   const playModeAttempts = currentPlayModeAttempts(aggregate, currentValidations);
@@ -508,9 +563,14 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
     completedStepCount,
     totalExecutableStepCount,
     isolatedTests: isolatedTestHistory(aggregate),
+    deniedIsolatedProbes: aggregate.events.filter(event =>
+      event.type === "tool.completed" && isDeniedIsolatedProbe(event) && event.run.runId === aggregate.run?.identity.runId &&
+      event.run.attemptId === aggregate.run?.identity.attemptId).length,
     automatedValidations: {
       totalCount: allValidationAttempts.length,
+      ...(standaloneNonzeroExitCount ? { standaloneNonzeroExitCount } : {}),
       currentPassedCount: currentPassed.length,
+      staticChecksOnly: staticChecksOnly(aggregate, currentPassed),
       currentFailedCount: currentFailed.length,
       requiredCount,
       passedRequiredCount,

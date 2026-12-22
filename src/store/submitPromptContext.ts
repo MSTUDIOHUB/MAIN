@@ -129,8 +129,8 @@ function applyPreviousTurnContinuationPrompt(input: BuildSubmitPromptContextInpu
   const executionHint =
     input.effectiveRunIntent === "execute"
       ? input.preferredLanguage === "en"
-        ? "If the unfinished next step is running, testing, verifying, or executing a command, issue the real tool call now: prefer `run_command` for finite checks/tests, and use `execute_command` only for long-running or interactive validation."
-        : "如果未完成的下一步是运行、测试、验证或执行命令，现在必须发起真实工具调用：一次性检查/测试优先用 `run_command`，长驻或交互式验证才用 `execute_command`。"
+        ? "If the unfinished next step is running, testing, verifying, or executing a command, issue the real tool call now: use `run_command` for finite checks. Report any unavailable service capability."
+        : "如果未完成的下一步是运行、测试、验证或执行命令，现在必须发起真实工具调用：可用 `run_command` 做一次性检查。缺少长驻服务所需工具时如实说明。"
       : input.preferredLanguage === "en"
       ? "If the remaining work requires workspace context, use the appropriate read-only tool immediately instead of announcing a future step."
       : "如果剩余工作需要工作区上下文，请立即调用合适的只读工具，不要只宣布下一步。";

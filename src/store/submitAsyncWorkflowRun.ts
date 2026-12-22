@@ -2,7 +2,7 @@ import { normalizeAttachedFile, type AttachedFile } from "../lib/attachments";
 import { isCanvasFileReference, isCanvasFileReferenceForWorkspace } from "../lib/canvasFileReference";
 import { computeContextBudgets } from "../lib/contextTrim";
 import { isPlanInterviewMode, parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
-import { saveProjectSession } from "../lib/ipc";
+import { getChatTempRoot, saveProjectSession } from "../lib/ipc";
 import { withSubmitSessionPersistenceOwner } from "./persistSubmitRuntimeProjection";
 import type { FeishuRemoteContext } from "../lib/remoteContextTypes";
 import {
@@ -91,7 +91,7 @@ import {
   type PlanLifecycleState,
 } from "../lib/planLifecycle";
 import { releasePlanExecutionDispatch } from "../lib/planExecutionDispatchClaim";
-import type { PlanApprovalHandoff } from "../lib/sessionTypes";
+import { GLOBAL_CHAT_KEY, resolveGlobalChatSessionKey, type PlanApprovalHandoff } from "../lib/sessionTypes";
 import {
   capturePlanExecutionRunProvenance,
   type PlanExecutionRunProvenance,
@@ -100,6 +100,7 @@ import {
 type SubmitAsyncWorkflowSet = (patchOrUpdater: any) => void;
 
 export interface SubmitAsyncWorkflowRunState {
+  fullAccess?: boolean;
   isPlanApproved: boolean;
   planStage: PlanStage;
   planArtifacts: PlanArtifact[];
@@ -1778,7 +1779,13 @@ export async function runSubmitAsyncWorkflowRun<
   const canvasPreviewBudgetChars = hasCanvasFileReferences && localContextLimit !== undefined
     ? Math.floor(computeContextBudgets(localContextLimit).inputBudget * 0.75)
     : undefined;
+  const origin = input.options as { remoteWebSubmission?: boolean; suppressFullAccess?: boolean } | undefined;
+  const localGrant = admissionState.fullAccess === true && !input.remoteFeishu &&
+    !origin?.remoteWebSubmission && !origin?.suppressFullAccess;
+  const globalFileAccess = localGrant && !input.runWorkspace && input.runScopeKey === GLOBAL_CHAT_KEY &&
+    !!input.runSessionId && input.runSessionKey === resolveGlobalChatSessionKey(input.runSessionId);
   const runnerKind = resolveRuntimeV2VisibleRunnerKind({
+    globalFileAccess,
     effectiveIntent: input.effectiveRunIntent,
     runtimeIntent: input.runtimeRunIntent,
     runWorkspace: input.runWorkspace,
@@ -2212,12 +2219,18 @@ export async function runSubmitAsyncWorkflowRun<
   }
 
 
+  // Resolve a native working directory only for an admitted local file task.
+  // Session identity, project discovery and connector scopes stay global.
+  const globalChatRoot = globalFileAccess && (runnerKind === "execute" || runnerKind === "workspace_read")
+    ? await getChatTempRoot(input.runSessionKey) : undefined;
   const context = (phaseRunners.createRuntimeContext || createSubmitRuntimeContext)({
     turnId: input.turnId,
     uiDisplayTurnId: input.uiDisplayTurnId,
     runWorkspace: input.runWorkspace,
     runSessionKey: input.runSessionKey,
     runSessionEpoch,
+    fullAccess: localGrant && !!(input.runWorkspace || globalChatRoot),
+    globalChatRoot,
     runSessionId: input.runSessionId,
     runScopeKey: input.runScopeKey,
     phaseLanguage,
@@ -2245,12 +2258,12 @@ export async function runSubmitAsyncWorkflowRun<
     planPurpose: (() => {
       const explicitPurpose = (input.options as { planPurpose?: unknown } | undefined)?.planPurpose;
       if (explicitPurpose === "rules") return "rules" as const;
-      if (checkpoint?.aggregate.planInterviewMode === "grill_then_plan" ||
-        (input.options as { planInterviewMode?: unknown } | undefined)?.planInterviewMode === "grill_then_plan") return undefined;
+      if (checkpoint?.aggregate.planInterviewMode) return checkpoint.aggregate.planPurpose;
+      if (isPlanInterviewMode((input.options as { planInterviewMode?: unknown } | undefined)?.planInterviewMode)) return undefined;
       if (explicitPurpose === "plan") return "plan" as const;
       if (input.runtimeRunIntent === "plan") {
         const turnPrompt = input.sessionGet().conversationTurns.find((turn: ConversationTurn) => turn.id === input.turnId)?.userPrompt || "";
-        if (parseGrillMeCommand(turnPrompt) || requestsExplicitPlanInterview(turnPrompt)) {
+        if (!parseGrillMeCommand(turnPrompt) && requestsExplicitPlanInterview(turnPrompt)) {
           return "plan" as const;
         }
       }

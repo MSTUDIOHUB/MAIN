@@ -72,7 +72,7 @@ async function mountDraft(page: Page, { theme = "dark", language = "zh", draft =
 test("the inline plan reader keeps draft answers and excludes code blocks from its outline", async ({ page }) => {
   await mountDraft(page, { language: "en", panel: true });
   const panel = page.getByTestId("versioned-plan-panel");
-  await panel.getByRole("button", { name: "Complete validation" }).click();
+  await panel.getByRole("button", { name: "Add acceptance criteria" }).click();
   const field = panel.getByRole("textbox");
   await field.fill("Check the final score.");
   await panel.getByRole("button", { name: "Plan outline" }).click();
@@ -102,7 +102,7 @@ for (const theme of ["light", "dark", "black"]) test(`${theme}: saved draft expo
   await expect(document).toContainText("保留已确认的新 Input System。");
   await expect(document.getByText(/需要可执行的验收方式/)).toHaveCount(1);
   await document.getByRole("button", { name: "关闭" }).click();
-  const complete = card.getByRole("button", { name: "补全验证", exact: true });
+  const complete = card.getByRole("button", { name: "补充验收要求", exact: true });
   await complete.focus();
   const colors = await card.evaluate(element => ({ text: getComputedStyle(element).color, background: getComputedStyle(element).backgroundColor }));
   expect(colors.text).not.toBe(colors.background);
@@ -121,6 +121,8 @@ for (const theme of ["light", "dark", "black"]) test(`${theme}: saved draft expo
   await page.evaluate(() => (window as any).__PLAN_DRAFT_CARD__.pending.shift()(false));
   await expect(card.getByRole("alert")).toContainText("无法继续此版本草稿");
   await expect(complete).toBeEnabled();
+  await expect(card.getByRole("button", { name: "请 MAIN 继续核实" })).toBeDisabled();
+  await card.getByRole("textbox").clear();
   await page.evaluate(() => { (window as any).__PLAN_DRAFT_CARD__.mode = "success"; });
   await card.getByRole("button", { name: "请 MAIN 继续核实" }).click();
   await expect(card.getByRole("alert")).toHaveCount(0);
@@ -131,22 +133,22 @@ test("English draft copy is localized and ordinary documents have no completion 
   await mountDraft(page, { language: "en" });
   const card = page.getByTestId("plan-document-card");
   await expect(card).toContainText("Draft · validation needed");
-  await expect(card.getByRole("button", { name: "Complete validation" })).toBeVisible();
+  await expect(card.getByRole("button", { name: "Ask MAIN to investigate" })).toBeVisible();
   await mountDraft(page, { language: "en", draft: false });
   await expect(page.getByTestId("plan-document-card")).toHaveAttribute("data-plan-readiness", "document");
-  await expect(page.getByRole("button", { name: "Complete validation" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Ask MAIN to investigate" })).toHaveCount(0);
 });
 
 test("a late completion result does not change the replacement draft", async ({ page }) => {
   await mountDraft(page);
   const card = page.getByTestId("plan-document-card");
-  await card.getByRole("button", { name: "补全验证", exact: true }).click();
+  await expect(card.getByRole("textbox")).toHaveCount(0);
   await card.getByRole("button", { name: "请 MAIN 继续核实" }).click();
   await page.evaluate(() => (window as any).__PLAN_DRAFT_CARD__.replace());
   await expect(card).toContainText("v2");
   await page.evaluate(() => (window as any).__PLAN_DRAFT_CARD__.pending.shift()(false));
   await expect(card.getByRole("alert")).toHaveCount(0);
-  await expect(card.getByRole("button", { name: "补全验证", exact: true })).toBeEnabled();
+  await expect(card.getByRole("button", { name: "补充验收要求", exact: true })).toBeEnabled();
 });
 
 test("plan workspace opens the latest owned revision instead of a legacy workspace plan", async ({ page }) => {
@@ -294,7 +296,7 @@ for (const theme of ["light", "dark", "black"]) test(`${theme}: approval dialog 
   await expect(open).toBeFocused();
   expect(await page.evaluate(() => (window as any).__APPROVAL_DIALOG__.approved)).toEqual([]);
   await open.click();
-  await dialog.getByRole("button", { name: "确认并执行" }).click();
+  await dialog.getByRole("button", { name: "批准并执行" }).click();
   await expect(dialog).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__APPROVAL_DIALOG__.approved)).toEqual([
     expect.objectContaining({ same: true, requestId: "plan-review-fixture", sessionEpoch: "epoch-1", planRevision: 2, artifactHash: "d".repeat(64) }),

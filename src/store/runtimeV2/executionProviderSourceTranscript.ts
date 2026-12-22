@@ -1,4 +1,5 @@
 import { PATCH_TOOL_NAMES } from "../../lib/workspaceMutationTools";
+import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { sha256Hex } from "../../lib/sha256";
 import {
@@ -118,6 +119,7 @@ export function transcriptSourceWindow(
   group: RuntimeV2TranscriptToolGroup,
   call: RuntimeV2TranscriptToolGroup["calls"][number],
   effects?: RuntimeV2ProviderEffectFacts,
+  workspace?: string,
 ): RuntimeV2TranscriptSourceWindow | null {
   const isPatch = PATCH_TOOL_NAMES.has(call.function.name);
   const isWrite = call.function.name === "write_file";
@@ -157,7 +159,8 @@ export function transcriptSourceWindow(
     if (
       fact &&
       (
-        !sourceTargetsOverlap(fact.target, exact.metadata.path) ||
+        !(workspace ? sameRuntimeV2File(fact.target, exact.metadata.path, workspace)
+          : sourceTargetsOverlap(fact.target, exact.metadata.path)) ||
         (
           exact.metadata.contentVersion &&
           fact.version !== exact.metadata.contentVersion

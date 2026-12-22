@@ -1,17 +1,17 @@
 import { expect, test, type Page } from "@playwright/test";
 import fs from "node:fs";
 
-const INSTALLED_VERSION = "2.5.0";
-const RELEASE_VERSION = "2.5.1";
+const INSTALLED_VERSION = "2.6.5";
+const RELEASE_VERSION = "3.0.0";
 const RELEASE_NOTES = fs.readFileSync(`docs/releases/Release_Notes_${RELEASE_VERSION}_ZH.md`, "utf8");
 const RELEASES_URL = "https://github.com/MSTUDIOHUB/MAIN/releases";
 const RELEASE_URL = `${RELEASES_URL}/tag/v${RELEASE_VERSION}`;
 type Theme = "light" | "dark" | "black";
 
-async function openAbout(page: Page, themeMode: Theme, notes: string) {
-  await page.addInitScript(({ notes, themeMode, installedVersion, releaseVersion }) => {
+async function openDesktop(page: Page, themeMode: Theme, notes: string, hoursSinceCheck: number) {
+  await page.addInitScript(({ notes, themeMode, installedVersion, releaseVersion, hoursSinceCheck }) => {
     localStorage.clear();
-    localStorage.setItem("main:lastDesktopUpdateCheckAt", String(Date.now()));
+    localStorage.setItem("main:lastDesktopUpdateCheckAt", String(Date.now() - hoursSinceCheck * 3_600_000));
     localStorage.setItem("local-agent-ide", JSON.stringify({
       state: { config: { language: "zh", themeMode } },
       version: 0,
@@ -49,12 +49,25 @@ async function openAbout(page: Page, themeMode: Theme, notes: string) {
       if (command === "main_update_status") return { status: "idle" };
       return null;
     };
-  }, { notes, themeMode, installedVersion: INSTALLED_VERSION, releaseVersion: RELEASE_VERSION });
+  }, { notes, themeMode, installedVersion: INSTALLED_VERSION, releaseVersion: RELEASE_VERSION, hoursSinceCheck });
   await page.goto("/");
   await expect(page.locator("html")).toHaveAttribute("data-theme", themeMode);
+}
+
+async function openAbout(page: Page, themeMode: Theme, notes: string) {
+  await openDesktop(page, themeMode, notes, 0);
   await page.getByTestId("workspace-sidebar").getByRole("button", { name: "系统设置" }).click();
   await page.getByTestId("settings-tab-about").click();
 }
+
+test("an eligible startup offers the new version and leaves installation to the user", async ({ page }) => {
+  await openDesktop(page, "light", RELEASE_NOTES, 7);
+  const button = page.getByTestId("sidebar-update-button");
+  await expect(button).toBeVisible({ timeout: 12_000 });
+  await expect(button).toHaveAttribute("title", `安装 MAIN ${RELEASE_VERSION}`);
+  expect(await page.evaluate(() => (window as any).__MAIN_UPDATE_E2E__.checks)).toBe(1);
+  expect(await page.evaluate(() => (window as any).__MAIN_UPDATE_E2E__.installs)).toBe(0);
+});
 
 for (const theme of ["light", "dark", "black"] as const) {
   test(`About renders the complete authored updater notes in ${theme} mode`, async ({ page }, testInfo) => {
@@ -62,7 +75,12 @@ for (const theme of ["light", "dark", "black"] as const) {
     await page.getByTestId("settings-check-update").click();
     const notes = page.getByTestId("settings-release-notes");
     await expect(notes.locator('[data-markdown-heading-level="1"]')).toContainText(`MAIN ${RELEASE_VERSION} 发布说明`);
-    await expect(notes).toContainText("统一使用 MAIN 仓库的 GitHub Releases");
+    await expect(notes).toContainText("从 2.6.5 升级");
+    await expect(notes.getByRole("link", { name: "最新正式版", exact: true })).toHaveAttribute("href", `${RELEASES_URL}/latest`);
+    await expect(notes.getByRole("link", { name: `MAIN_${RELEASE_VERSION}_macOS_apple_silicon.zip` })).toHaveAttribute(
+      "href",
+      `${RELEASES_URL}/download/v${RELEASE_VERSION}/MAIN_${RELEASE_VERSION}_macOS_apple_silicon.zip`,
+    );
     await expect(notes.getByRole("link", { name: `MAIN_${RELEASE_VERSION}_windows_x64.zip` })).toHaveAttribute(
       "href",
       `${RELEASES_URL}/download/v${RELEASE_VERSION}/MAIN_${RELEASE_VERSION}_windows_x64.zip`,

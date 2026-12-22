@@ -6,6 +6,7 @@ import {
   DEFAULT_PROVIDER_LANE_PROFILE_V1,
   approvedRuntimeV2PlanContinuation,
   deriveRuntimeV2PlanExecutionCoverage,
+  workPlanValidationTool,
   deriveRuntimeV2PlanExecutionFrontier,
   deriveRuntimeV2PlanSourceFreshness,
   deriveRuntimeV2ReviewDispositionLedger,
@@ -20,7 +21,9 @@ import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { analyzeValidationCommand } from "../../lib/validationContract";
 import { projectLanguageChecks } from "../../lib/projectValidationOptions";
-import { runtimeV2DirectExecuteMutationTargets } from "../../lib/runtime-v2/validationReceipt";
+import { runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationHasObservedDrift } from "../../lib/runtime-v2/validationReceipt";
+import { latestRuntimeV2DirectExecuteValidationSequence } from "../../lib/runtime-v2/executeEvidence";
+import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import {
   aggregateForCurrentTurn,
@@ -65,6 +68,7 @@ export function baseProviderProfile(state: any): ProviderLaneProfileV1 {
 export function recordApprovedPlanContext(
   input: RuntimeV2ExecutionPortsInput,
   aggregate = aggregateForCurrentTurn(input),
+  offeredTools?: ReadonlySet<string>,
 ) {
   const prefix = `${RUNTIME_V2_CONTEXT_ANCHOR_PREFIX} approved-work-plan]`;
   const existing = input.live.messages.findIndex(message =>
@@ -114,7 +118,7 @@ export function recordApprovedPlanContext(
         documentRef: approved.commit.artifact.documentRef ?? null,
       },
       objective: approved.plan.draft.objective,
-      ...(continuation && approved.plan.decisionJournal ? { confirmedChoices: approved.plan.decisionJournal } : {}),
+      ...(approved.plan.decisionJournal ? { confirmedChoices: approved.plan.decisionJournal } : {}),
       summary: approved.plan.draft.summary,
       findings: approved.plan.draft.findings,
       steps: approved.plan.draft.steps,
@@ -138,6 +142,17 @@ export function recordApprovedPlanContext(
   const compilerRepairTargets = compileFailed
     ? deriveUnityCompilation(aggregate)?.targets.filter(target => approvedCrossFileUnityCorrectionVersion(aggregate, target)) || []
     : [];
+  const outstandingChecks = coverage?.missingRequiredValidationIndexes.map(index => {
+    const check = approved.plan.draft.validations[index]!;
+    const tool = workPlanValidationTool(check.kind);
+    return {
+      id: `V${index + 1}`, tool, kind: check.kind,
+      ...(tool && offeredTools ? { available: offeredTools.has(tool) } : {}),
+      ...(check.command ? { command: check.command, cwd: check.cwd ?? "." } : {}),
+      expectedOutcome: check.expectedOutcome,
+    };
+  }) ?? [];
+  const interactionPending = outstandingChecks.some(check => check.kind === "desktop" || check.kind === "browser");
   const manualVerificationOnly = !!frontier?.validationReady &&
     !!coverage &&
     coverage.missingRequiredValidationIndexes.length === 0 &&
@@ -176,6 +191,8 @@ export function recordApprovedPlanContext(
           delegableReadySteps,
           ...(compilerRepairTargets.length > 0 ? { compilerRepairTargets } : {}),
           validationReady: frontier.validationReady && !compileFailed,
+          passedChecks: coverage?.passedRequiredValidationIndexes.map(index => `V${index + 1}`),
+          outstandingChecks,
         } : null,
         ...(pendingBlockingFindings.length > 0 ? { pendingBlockingFindings } : {}),
       }),
@@ -186,7 +203,11 @@ export function recordApprovedPlanContext(
         : manualVerificationOnly
         ? "All planned file changes are applied and no required automated checks remain. Write the final summary clearly separating completed automated checks (if any) from the user-confirmed manual/external verification checklist; never claim automated tests passed when none ran."
         : frontier?.validationReady
-        ? "All planned file changes are applied. Run the planned validations."
+        ? outstandingChecks.length ? [
+          "Address the outstanding checks. Optional reviews and unrelated commands cannot close them.",
+          interactionPending ? "Use the listed interaction tool with an in-scope action and observable post-action checks. A screenshot, file size or shell probe cannot substitute for its receipt." : "",
+          "If verification is unavailable or the plan conflicts with the requested scope, explain the precise gap and request a decision. Do not repeat failed probes or expand scope.",
+        ].filter(Boolean).join(" ") : "All required checks have current receipts."
         : "Follow the approved WorkPlan frontier and dependency order; independent ready steps may execute directly or via bounded implement subagents with exact non-overlapping targets.",
     ].join(" "),
   };
@@ -259,13 +280,25 @@ export function projectValidationRecoveryReceipt(aggregate: TurnAggregateV1 | nu
   if (!aggregate?.run) return "";
   const runId = aggregate.run.identity.runId;
   const commands = new Map(aggregate.events.flatMap(event => event.type === "command.scheduled" &&
-    event.run.runId === runId && (event.command.payload.projectValidationManifestVersion || event.command.payload.unityPlayModeBinding)
+    event.run.runId === runId && (event.command.payload.projectValidationManifestVersion || event.command.payload.unityPlayModeBinding ||
+      (event.command.kind === "execute_validation" && Number.isInteger(event.command.payload.retryValidationSequence)))
     ? [[event.command.idempotencyKey, event.command.payload] as const] : []));
   const result = [...aggregate.events].reverse().find(event => event.type === "validation.completed" &&
     event.run.runId === runId && commands.has(event.idempotencyKey));
   if (result?.type !== "validation.completed" || result.mutationBoundarySequence !== deriveRuntimeV2ValidationBoundary(aggregate, []).mutationBoundarySequence) return "";
+  const payload = commands.get(result.idempotencyKey);
+  // A runtime recheck has no assistant tool call. Its successful receipt
+  // otherwise never reaches the next decision after the prior failure.
+  if (Number.isInteger(payload?.retryValidationSequence) && result.passed) {
+    if (result.run.attemptId !== aggregate.run.identity.attemptId ||
+        latestRuntimeV2DirectExecuteValidationSequence(aggregate) !== result.sequence ||
+        runtimeV2ValidationHasObservedDrift(aggregate, result.validatedMutationVersions ?? [])) return "";
+    const args = (payload?.arguments ?? {}) as Record<string, unknown>;
+    const invocation = JSON.stringify({ command: result.presentation?.target, cwd: getShellToolCwd(args) });
+    return `[Project validation receipt] MAIN reran the failed check after the latest changes. It passed for the current files. ${invocation}`;
+  }
   const status = result.passed ? "passed" : isRuntimeV2ValidationAttempt(result) ? "failed" : "not executed";
-  const details = commands.get(result.idempotencyKey)?.unityPlayModeBinding && !result.passed ? result.presentation?.message : undefined;
+  const details = payload?.unityPlayModeBinding && !result.passed ? result.presentation?.message : undefined;
   return [`[Project validation receipt] ${result.presentation?.target || "run_command"}: ${status}${result.failureReasonCode ? ` (${result.failureReasonCode})` : ""}.`,
     details].filter(Boolean).join("\n");
 }

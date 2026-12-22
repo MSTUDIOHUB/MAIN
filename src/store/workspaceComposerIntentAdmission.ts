@@ -74,7 +74,7 @@ export function resolveComposerSubmissionText(
     return language === "en" ? "Review the project and draft its rules." : "检查项目并起草项目规则。";
   }
   if (snapshot?.lockedComposerGrill) {
-    return language === "en" ? "Ask me questions to clarify what I want to plan." : "向我提问，明确需要规划的目标。";
+    return language === "en" ? "Ask me questions to clarify my goal." : "向我提问，明确我的目标。";
   }
   return text;
 }
@@ -103,13 +103,13 @@ export function buildWorkspaceComposerIntentDispatchHints(
     const request = grillMeCommand ? grillMeCommand.request : parsed?.intent === "plan" ? parsed.rest : input.text;
     const label = request?.trim()
       ? buildLocalTurnTitle(request, "plan", input.language)
-      : input.language === "en" ? "Grill-Me Plan" : "需求澄清";
+      : input.language === "en" ? "Grill-Me Interview" : "需求澄清";
     return {
       subagentPreference,
       explicitIntent: "plan",
-      ...(withPlan ? { planInterviewMode: "grill_then_plan" } : { planPurpose: "plan", planInterviewMode: "grill" }),
+      planInterviewMode: withPlan ? "grill_then_plan" : "grill",
       turnTitle: label,
-      intentSummary: buildRunIntentSummary({
+      intentSummary: !withPlan ? (input.language === "en" ? `Ask · ${label}` : `询问 · ${label}`) : buildRunIntentSummary({
         input: request || input.text,
         intent: "plan",
         language: input.language,

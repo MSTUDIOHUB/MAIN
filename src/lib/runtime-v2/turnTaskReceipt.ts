@@ -1,7 +1,8 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey, normalizeContractTarget, RUNTIME_V2_CONTRACT_LIMITS } from "./executionContract";
 import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
-import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { sameRuntimeV2File } from "./fileIdentity";
+import { normalizeValidationWorkspaceCwd } from "../validationContract";
 export const UPDATE_RUNTIME_V2_TASKS_TOOL_NAME = "update_tasks" as const;
 export const RUNTIME_V2_TURN_TASKS_RECEIPT_SCHEMA_VERSION = "runtime-v2-turn-tasks.v1" as const;
 
@@ -20,6 +21,9 @@ export interface RuntimeV2TurnTaskItem {
   readonly status: RuntimeV2TurnTaskStatus;
   readonly kind?: "inspect" | "change" | "compile" | "verify";
   readonly targets?: readonly string[];
+  /** Display link to an actual run_command receipt. Never scheduled or replayed. */
+  readonly command?: string;
+  readonly cwd?: string;
 }
 
 const VALID_TASK_STATUSES = new Set<RuntimeV2TurnTaskStatus>([
@@ -97,12 +101,22 @@ export function validateRuntimeV2TurnTasksSubmission(
         targets.some(path => typeof path !== "string" || path.length > RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars || !normalizeContractTarget(path)))) {
       return { ok: false, message: `Task at index ${idx} requires valid workspace-relative targets.` };
     }
+    const command = typeof record.command === "string" ? record.command.trim() : "";
+    if (record.command !== undefined && (!command || command.length > RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars)) {
+      return { ok: false, message: `Task at index ${idx} requires a non-empty command within the length limit.` };
+    }
+    const cwd = normalizeValidationWorkspaceCwd(record.cwd);
+    if (record.cwd !== undefined && (!command || !cwd || typeof record.cwd !== "string" ||
+        record.cwd.length > RUNTIME_V2_CONTRACT_LIMITS.validationCwdMaxChars)) {
+      return { ok: false, message: `Task at index ${idx} needs a command and workspace-relative cwd.` };
+    }
     tasks.push({
       id: id.slice(0, 80),
       title: rawTitle.slice(0, 180),
       status,
       ...(kind ? { kind } : {}),
       ...(targets ? { targets: [...new Set(targets.map(path => normalizeContractTarget(path)))] } : {}),
+      ...(command ? { command, ...(cwd && cwd !== "." ? { cwd } : {}) } : {}),
     });
   }
 
@@ -198,7 +212,7 @@ export function pendingTurnTaskTargets(aggregate: TurnAggregateV1) {
   if (!list || list.event.run.runId !== aggregate.run?.identity.runId) return [];
   const delivered = runtimeV2DeliveredWorkspacePaths(aggregate);
   return list.tasks.flatMap(task => task.status === "pending" || task.status === "in_progress"
-    ? taskChangeTargets(task)?.filter(path => !delivered.some(item => workspacePathsReferToSameFile(path, item))) ?? []
+    ? taskChangeTargets(task)?.filter(path => !delivered.some(item => sameRuntimeV2File(path, item, aggregate.turn.workspaceKey))) ?? []
     : []);
 }
 
@@ -234,7 +248,7 @@ export function hasPendingRuntimeV2ImplementationTasks(
   return list.tasks.some(task => {
     if (task.status !== "in_progress" && task.status !== "pending") return false;
     const targets = taskChangeTargets(task);
-    if (targets?.length) return targets.some(path => !delivered.some(item => workspacePathsReferToSameFile(path, item)));
+    if (targets?.length) return targets.some(path => !delivered.some(item => sameRuntimeV2File(path, item, aggregate.turn.workspaceKey)));
     return task.kind ? task.kind === "change" || task.kind === "inspect" : !isPureVerificationTurnTaskTitle(task.title);
   });
 }

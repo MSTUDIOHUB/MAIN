@@ -1,3 +1,4 @@
+import { runtimeV2FileRoot, runtimeV2FullAccess } from "./executionFullAccess";
 import {
   checkSourceSyntax,
   findSymbolReferences,
@@ -19,7 +20,7 @@ import type {
 import { inferMutationRecoveryRange, preflightWorkspaceMutation, type WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
 import { parseApplyPatch } from "../../lib/applyPatchTool";
 import { sha256Hex } from "../../lib/sha256";
-import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
+import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import { isWorkspaceUnityProject } from "../../lib/unityAssemblyReferences";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import {
@@ -91,15 +92,19 @@ export async function prepareRuntimeV2DirectDelete(input: {
   readonly signal: AbortSignal;
 }): Promise<{ readonly path: string; readonly expectedVersion: string } | { readonly completion: RuntimeV2EventDraft }> {
   const { ports, command, args, signal } = input;
-  const workspace = ports.context.runWorkspace || "";
-  const target = workspace && normalizeValidationWorkspaceCwd(args.path, workspace);
+  const workspace = runtimeV2FileRoot(ports, command);
+  const fullAccess = runtimeV2FullAccess(ports, command);
+  const target = workspace && (fullAccess
+    ? normalizeRuntimeV2FileIdentity(args.path, workspace) : normalizeValidationWorkspaceCwd(args.path, workspace));
   const finish = (message: string, reasonCode?: string) =>
     preparationReceipt(input, "delete_workspace_path", target || input.target, message, reasonCode);
   if (!target || target === ".") {
-    return { completion: finish("Use the exact workspace-relative file listed in the delete contract.", "invalid_delete_target") };
+    return { completion: finish(fullAccess
+      ? "Use an exact file path without parent traversal. Outside the workspace, specify an absolute local path."
+      : "Use the exact workspace-relative file listed in the delete contract.", "invalid_delete_target") };
   }
   if (canObserveTarget(ports, target)) {
-    const absent = await observeWorktreeAbsence(workspace, [target]).then(paths => Array.isArray(paths) && paths.includes(target), () => false);
+    const absent = await observeWorktreeAbsence(workspace, [target], fullAccess).then(paths => Array.isArray(paths) && paths.includes(target), () => false);
     signal.throwIfAborted();
     if (absent) {
       return { completion: finish("The target is already absent.") };
@@ -167,7 +172,7 @@ export async function prepareRuntimeV2Mutation(input: {
   readonly failureContextTarget: string;
   readonly toolExecutionOptions: ToolExecutionOptions;
 }): Promise<RuntimeV2MutationPreparation> {
-  const workspace = input.ports.context.runWorkspace || "";
+  const workspace = runtimeV2FileRoot(input.ports, input.command);
   const leases = input.toolName === "replace_in_file" || input.toolName === "apply_patch"
     ? runtimeV2MutationLeases(input.ports, String(input.command.payload.toolCallId || ""))
     : [];
@@ -179,6 +184,7 @@ export async function prepareRuntimeV2Mutation(input: {
     language: input.ports.context.phaseLanguage,
     sessionKey: input.ports.context.runSessionKey,
     workspaceRoot: workspace,
+    fullAccess: input.toolExecutionOptions.fullAccess?.(),
     unityProject: isWorkspaceUnityProject(input.ports.context.projectBaselineContext, workspace),
     includeRecoverySource: false,
     readFile: async (path) => {
@@ -215,7 +221,7 @@ export async function prepareRuntimeV2Mutation(input: {
           input.toolExecutionOptions,
         ),
       }));
-      const lease = leases.find(entry => workspacePathsReferToSameFile(entry.target, path));
+      const lease = leases.find(entry => sameRuntimeV2File(entry.target, path, workspace));
       if (lease && /^sha256-[a-f0-9]{64}$/.test(lease.version) && lease.version !== `sha256-${sha256Hex(current)}`) {
         changedSources.set(path, current);
         throw new Error("Source version changed before mutation preparation.");
@@ -225,7 +231,7 @@ export async function prepareRuntimeV2Mutation(input: {
     },
     probeFileAvailability: async (path) => {
       try {
-        await getFileMetadata(path, workspace);
+        await getFileMetadata(path, workspace, input.toolExecutionOptions.fullAccess?.());
         return "exists";
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error || "");
@@ -259,7 +265,7 @@ export async function prepareRuntimeV2Mutation(input: {
       const current = staleSource[1];
       const anchors = input.toolName === "apply_patch"
         ? parseApplyPatch(String(input.args.patch || "")).operations
-          .filter(operation => workspacePathsReferToSameFile(operation.path, mismatchPath))
+          .filter(operation => sameRuntimeV2File(operation.path, mismatchPath, workspace))
           .flatMap(operation => operation.hunks.map(hunk => hunk.oldText))
         : [String(input.args.search_text || "")];
       const anchor = anchors.find(text => !current.includes(text.replace(/\n$/, ""))) || anchors[0];

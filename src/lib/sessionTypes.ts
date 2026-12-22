@@ -69,6 +69,12 @@ export interface ProviderCompatibilityRuntimeLaneState {
 
 export interface QueuedUserMessage {
   id: string;
+  /** Session generation captured when the queue entry is created. */
+  sessionEpoch?: string;
+  /** Immutable network-read snapshot frozen at enqueue time; never rebuilt from live settings on dequeue. */
+  networkRead?: import("./networkRead").NetworkReadPolicy;
+  /** True when a legacy queued entry lacked a trusted snapshot and restored fail-closed (disabled). */
+  networkReadRestoredDisabled?: boolean;
   /** A queued phone message must not inherit the desktop's model or network switch. */
   remoteWeb?: { sessionEpoch: string; modelId?: string; webSearchEnabled: boolean };
   /** Session owner captured when the queue entry is created. */

@@ -6604,3 +6604,41 @@ test("planFileReferencesForSession normalizes serialized runtimeV2Checkpoints wi
   assert.equal(refs.length, 1);
   assert.equal(refs[0].path, ".MAIN/plans/runtime-v2-plan.md");
 });
+
+test("Full Access stays with its live session, never a new session or a persisted snapshot", () => {
+  const original = useAppStore.getState();
+  const { buildRestoredSessionRuntimePatch } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/useAppStore.ts"));
+  try {
+    useAppStore.setState({ currentWorkspace: "/fixture", currentSessionId: 1,
+      sessionsByWorkspace: { "/fixture": [{ id: 1, planLifecycleEpoch: "epoch" }] }, runtimeBySessionKey: {} });
+    useAppStore.getState().setFullAccess(true);
+    const active = useAppStore.getState();
+    assert.equal(active.fullAccess, true);
+    assert.equal(active.autoApproveTools, true);
+    assert.ok(active.autoApproveToolScopes.includes("shell"));
+    const snapshot = buildSessionRuntimeSnapshotFromStoreState(active);
+    assert.equal(Object.hasOwn(snapshot, "fullAccess"), false);
+    const restored = buildRestoredSessionRuntimePatch({ snapshot: { ...snapshot, fullAccess: true },
+      fallbackState: active, workspacePath: "/fixture", expectedSessionKey: "/fixture:1", expectedSessionEpoch: "epoch" });
+    assert.equal(restored.fullAccess, false);
+    active.saveCurrentRuntimeToSession();
+    active.updateRuntimeForSession("/fixture:2", { isGenerating: false });
+    assert.equal(useAppStore.getState().runtimeBySessionKey["/fixture:2"].fullAccess, false);
+    active.setCurrentSessionId(2);
+    assert.equal(active.restoreRuntimeForSession("/fixture:1"), false);
+    assert.equal(useAppStore.getState().fullAccess, false);
+    active.setCurrentSessionId(1);
+    active.restoreRuntimeForSession("/fixture:1");
+    assert.equal(useAppStore.getState().fullAccess, true);
+    active.setAutoApproveTools(true);
+    assert.equal(useAppStore.getState().fullAccess, false);
+    useAppStore.setState({ currentWorkspace: "", currentSessionId: null });
+    assert.equal(useAppStore.getState().fullAccess, false);
+    active.setFullAccess(true);
+    assert.equal(useAppStore.getState().fullAccess, true);
+    active.setCurrentWorkspace("/fixture");
+    assert.equal(useAppStore.getState().fullAccess, false);
+  } finally {
+    useAppStore.setState(original, true);
+  }
+});

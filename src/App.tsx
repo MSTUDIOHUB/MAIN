@@ -2090,6 +2090,7 @@ export default function App() {
       if (!latest) return false;
       return latest.sendMessage(submissionText, images, {
         ...(remote ? { webSearchEnabledOverride: remote.webSearchEnabled } : {}),
+        ...(queuedReplay?.networkRead ? { networkReadOverride: queuedReplay.networkRead } : {}),
         ...(composerIntent?.fromHistory ? { fromHistory: true as const, editedTurnId: composerIntent.editedTurnId, onQueuedReplayPreflight } : {}),
         contextMentionsSnapshot,
         attachedFilesSnapshot,
@@ -2932,6 +2933,7 @@ export default function App() {
       pendingReviewResolve: null,
       pendingReviewTaskId: null,
       pendingToolCall: null,
+      fullAccess: false,
       autoApproveTools: false,
       autoApproveToolScopes: [],
       preferSubagents: false,
@@ -4530,6 +4532,7 @@ export default function App() {
       setLastMainUpdateCheckedAt(storedLastCheckedAt);
     }
 
+    void useAppStore.getState().refreshWebSearchServiceStatus();
     void getVersion()
       .then((version) => {
         if (!cancelled) setAppVersion(version);

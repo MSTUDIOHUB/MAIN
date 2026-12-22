@@ -1,4 +1,5 @@
 import { BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES, resolveWorkspaceMutationRequests } from "./workspaceMutationTools";
+import { isGlobalFileTool } from "./workspaceToolScope";
 import {
   getMcpToolOrigin,
   getMcpToolRemoteName,
@@ -150,6 +151,7 @@ type SkillLike = {
 };
 
 const READ_ONLY_BUILT_INS = new Set([
+  "read_command_output",
   // Runtime-control ingress: it never executes a workspace read/write and is
   // consumed before ordinary tool partitioning.
   "submit_plan_candidate",
@@ -697,8 +699,9 @@ export function getLocalFileReadPathForToolCall(
   name: string,
   args: Record<string, unknown>,
   workspace?: string | null,
+  fullAccess = false,
 ): string | null {
-  if (!LOCAL_FILE_READ_BUILT_INS.has(name)) return null;
+  if (!LOCAL_FILE_READ_BUILT_INS.has(name) && !(fullAccess && isGlobalFileTool(name, false))) return null;
   const rawPath = typeof args.path === "string" ? args.path.trim() : "";
   if (!rawPath || !isAbsoluteLocalPath(rawPath)) return null;
   if (workspace && pathStartsWithRoot(rawPath, workspace)) return null;

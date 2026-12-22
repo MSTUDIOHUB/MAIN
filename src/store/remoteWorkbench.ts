@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { createCanvasBoard, createCanvasNodeId, removeCanvasNodes, type CanvasNode } from "../lib/canvasBoard";
 import { listCanvasBoards, loadCanvasBoard, notifyRemoteCanvasSave, saveCanvasBoard } from "../lib/canvasStorage";
+import { getFilePreviewStrategy, isPreviewImage } from "../lib/filePreviewStrategy";
 import { buildFallbackGitCommitMessage } from "../lib/gitCommitMessage";
 import { setWorkspaceEngineManualBinding } from "../lib/engineManualBinding";
 import { engineManualPresetId, isEngineManualIndexed } from "../lib/engineManualDetails";
@@ -8,12 +9,13 @@ import { readRemoteEngineManual } from "../lib/remoteControl/engineManual";
 import { createRemoteTurnTaskResolver } from "../lib/remoteControl/turnTasks";
 import { isRemoteBlockVisible, projectHistoryPage } from "../lib/remoteControl/projector";
 import {
-  type GitStatus, listDirectory, readFileWindow,
+  type GitStatus, getFileMetadata, listDirectory, readFileWindow, readWorkspaceImage,
   knowledgeBootstrapPreset, knowledgeCreateBase, knowledgeListBases, knowledgeListPresets,
   knowledgeRebuildBase, knowledgeSetBaseEnabled,
 } from "../lib/ipc";
 import type { RemoteEngineManualPreset, RemoteWorkspaceCapability, RemoteSessionTarget, RemoteWorkbenchAction, RemoteWorkbenchResult } from "../lib/remoteControl/protocol";
 import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
+import { subagentStatusLabel } from "../lib/subagentPresentation";
 import { GLOBAL_CHAT_KEY, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import { remoteCapabilities, isRemoteWorkspaceAllowed } from "./remoteAccess";
 import { readRemoteHistoryState, readRemoteTranscript } from "./remoteSessionHost";
@@ -231,12 +233,19 @@ export async function runRemoteWorkbench(
     case "read": {
       guard("files");
       const path = relativeRemotePath(action.path);
-      if (/\.(?:png|jpe?g|gif|webp|bmp)$/i.test(path)) {
-        const image = await invoke<string>("read_workspace_image", { workspace, path });
+      if (isPreviewImage(path)) {
+        const image = await readWorkspaceImage(path, workspace);
+        guard("files");
         return { kind: "read", path, image, text: "", line: 1, total: 1, version: "" };
+      }
+      if (getFilePreviewStrategy({ path }).mode === "externalOnly") {
+        await getFileMetadata(path, workspace);
+        guard("files");
+        return { kind: "read", path, text: "", line: 0, total: 0, version: "" };
       }
       const file = await readFileWindow(path, workspace, bounded(action.line, 1, 100_000_000, 1),
         undefined, 300, 60_000, action.char);
+      guard("files");
       if (action.version && file.contentVersion !== action.version) throw new Error("文件已更新，请重新打开");
       return { kind: "read", path, text: file.content, line: file.startLine, total: file.totalLines,
         nextLine: file.nextStartLine, nextChar: file.nextStartChar, version: file.contentVersion };
@@ -280,13 +289,16 @@ export async function runRemoteWorkbench(
       return { kind: "revert", message: receipt.message };
     }
     case "agents": {
-      const agents = projectSubagentRuns(state.runtimeEvents, state.runtimeV2Checkpoints);
+      const agents = projectSubagentRuns(state.runtimeEvents.filter(event => event.threadId === target.sessionKey))
+        .filter(run => run.threadId === target.sessionKey);
       if (action.stopId) {
         const found = agents.find(a => a.id === action.stopId && a.runId === action.runId && isSubagentActiveStatus(a.status));
         if (!found || !state.stopSubagent(found.id)) throw new Error("子智能体已结束或状态已变化");
       }
       return { kind: "agents", agents: agents.map(a => ({
-        id: a.id, runId: a.runId, name: a.name, objective: a.objective, status: a.status,
+        id: a.id, runId: a.runId, turnId: a.parentTurnId, name: a.name, objective: a.objective, status: a.status,
+        statusLabel: subagentStatusLabel(a.status, state.config.language === "en" ? "en" : "zh"),
+        ...(isSubagentActiveStatus(a.status) && a.progress?.title ? { progress: a.progress.title } : {}),
         summary: a.summary || a.error || "", active: isSubagentActiveStatus(a.status),
       })) };
     }

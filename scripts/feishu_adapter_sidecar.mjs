@@ -1,4 +1,5 @@
 import * as Lark from "@larksuiteoapi/node-sdk";
+import { realpathSync } from "node:fs";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
@@ -375,7 +376,7 @@ export async function patchCard(messageId, card, sdkClient = client, emitFn = em
   });
 }
 
-async function stopAdapter() {
+async function stopAdapter(notifyHost = true) {
   if (wsClient) {
     try {
       wsClient.close({ force: true });
@@ -383,7 +384,7 @@ async function stopAdapter() {
       // Closing is best-effort during shutdown.
     }
   }
-  emitStatus("stopped", "Feishu adapter stopped.");
+  if (notifyHost) emitStatus("stopped", "Feishu adapter stopped.");
   process.exit(0);
 }
 
@@ -452,6 +453,10 @@ function startCommandLoop() {
   rl.on("line", (line) => {
     void handleCommandLine(line);
   });
+  // The host owns stdin. On exit it can disappear without sending "stop".
+  rl.once("close", () => {
+    void stopAdapter(false);
+  });
 
   process.on("SIGTERM", () => {
     void stopAdapter();
@@ -463,7 +468,13 @@ function startCommandLoop() {
 }
 
 function isDirectRun() {
-  return process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+  if (typeof import.meta.main === "boolean") return import.meta.main;
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
 }
 
 if (isDirectRun()) {

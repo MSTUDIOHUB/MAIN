@@ -330,6 +330,7 @@ export function buildRuntimeV2SubagentReportRepairPrompt(input: {
   readonly inheritedEvidence: readonly RuntimeV2EvidenceReference[];
   readonly sourceEvidenceIds: ReadonlySet<string>;
   readonly hasPreviousSummary: boolean;
+  readonly rejectionReason?: string;
 }): string {
   // One usable reference per receipt. Preserve complete paths and IDs in
   // the same space budget used to describe the delegated scope.
@@ -346,8 +347,9 @@ export function buildRuntimeV2SubagentReportRepairPrompt(input: {
     else add(ids, item.id);
   }
   for (const item of input.inheritedEvidence) add(ids, runtimeV2ParentEvidenceLabel(item.id));
+  const incomplete = input.rejectionReason?.match(/:finding_incomplete:(\d+)$/);
   const statusLine = input.hasPreviousSummary
-    ? "Your previous final summary was rejected because a finding did not cite retained evidence."
+    ? `Your previous final summary was rejected because ${incomplete ? "finding " + (Number(incomplete[1]) + 1) : "a finding"} did not cite retained evidence.`
     : "Your previous final response was empty and could not be accepted.";
   const actionLine = input.hasPreviousSummary
     ? "Preserve your findings and return your final summary without calling new tools."
@@ -357,6 +359,9 @@ export function buildRuntimeV2SubagentReportRepairPrompt(input: {
     : "Cite an exact evidence ID on each finding line.";
   return [
     `${statusLine} ${actionLine} ${citationLine}`,
+    input.inheritedEvidence.length
+      ? "Check every [ADVISORY] and [BLOCKING] line. For inherited evidence copy the exact ID including the parent: prefix from parentEvidenceCatalog on that same line. A path alone is insufficient."
+      : "",
     paths.size > 0 ? `Available read source paths: ${[...paths].join(", ")}` : "",
     ids.size > 0 ? `Available evidence IDs: ${[...ids].join(", ")}` : "",
   ].filter(Boolean).join("\n");

@@ -87,8 +87,11 @@ export function buildCompactRuntimeV2ConcludeConversation(input: {
     ...compacted,
     {
       role: "system",
+      runtimeSystemOrigin: "main_runtime_v2",
       content: [
-        "[Runtime v2 terminal acceptance ledger snapshot]",
+        input.language === "en"
+          ? "[Latest execution receipts for this turn] MAIN recorded these outcomes after the actions. Use them to resolve earlier status reports."
+          : "【本轮最新执行回执】以下由 MAIN 根据实际操作和检查结果生成。若早先的进度报告与回执冲突，以最新回执为准。",
         summarySection,
       ].join("\n"),
     },

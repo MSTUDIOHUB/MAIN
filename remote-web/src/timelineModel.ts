@@ -1,15 +1,17 @@
 /// <reference types="vite/client" />
-import { buildTurnProcessArchiveModel, type TurnArchiveStep } from "../../src/lib/turnProcessArchive";
+import { buildTurnProcessArchiveModel, summarizeTurnActivityIssues, type TurnArchiveStep } from "../../src/lib/turnProcessArchive";
 import { isTransparentToolNarrationBlock, shouldSuppressAgentToolEcho } from "../../src/lib/chat/chatBlockVisibility";
 import { sanitizeAssistantDisplayContent, stripPlanBlocks } from "../../src/lib/sanitize";
 import { deriveTurnProgressItems } from "../../src/lib/turnProgress";
 import { buildTurnTaskProgressModel } from "../../src/lib/chat/turnTaskProgressModel";
-import type { RemoteTaskBlock, RemoteTurnTaskProgress } from "./protocol";
+import type { RemoteTaskBlock, RemoteTurnDisplay, RemoteTurnTaskProgress } from "./protocol";
 
 export type MessageRow = { kind: "message"; block: RemoteTaskBlock };
 export type ActivityRow = { kind: "activity"; blocks: RemoteTaskBlock[]; turnId?: string };
 export type TasksRow = { kind: "tasks"; progress: RemoteTurnTaskProgress };
-export type TranscriptRow = MessageRow | ActivityRow | TasksRow;
+export type TranscriptRow = MessageRow | ActivityRow | TasksRow
+  | { kind: "header"; turn: RemoteTurnDisplay }
+  | { kind: "agents"; turn: RemoteTurnDisplay };
 export type ActivityStep = Pick<TurnArchiveStep, "kind" | "status" | "intent" | "activity"> & { items: RemoteTaskBlock[] };
 
 const turnNotices = new Set([
@@ -45,11 +47,23 @@ export function transcriptRows(blocks: RemoteTaskBlock[], filter = "", globalCha
   const query = filter.trim().toLowerCase();
   const cards = new Map<string, TasksRow>();
   const projected = new Set<string>();
+  const displays = new Map<string, RemoteTaskBlock>();
+  const headers = new Set<string>();
+  if (!globalChat) for (const block of blocks) {
+    if (block.turnId && block.turnDisplay?.turnId === block.turnId) displays.set(block.turnId, block);
+  }
   let turn: RemoteTaskBlock[] = [];
   let turnId: string | undefined;
 
   function flush() {
     if (!turn.length) return;
+    const anchor = turnId ? displays.get(turnId) : undefined;
+    const display = anchor?.turnDisplay;
+    if (display && !headers.has(display.turnId) && (!query ||
+        [display.title, display.statusLabel].some(text => text.toLowerCase().includes(query)))) {
+      headers.add(display.turnId);
+      rows.push({ kind: "header", turn: display });
+    }
     const source = !globalChat && [...turn].reverse().find(b =>
       b.taskProgress?.turnId === turnId && b.taskProgress?.tasks.length);
     const progress = source ? source.taskProgress : undefined;
@@ -84,13 +98,20 @@ export function transcriptRows(blocks: RemoteTaskBlock[], filter = "", globalCha
         group.blocks.push(block);
       }
     });
+    const insertAt = beforeReply ?? rows.length;
     if (tasks.length && (progress || !projected.has(key))) {
       // A page boundary or a guidance message can split one turn. The newest
       // explicit projection wins over old pages and legacy lists.
       const row: TasksRow = { kind: "tasks", progress: progress ?? { turnId: key, tasks } };
       if (progress) projected.add(key);
       cards.set(key, row);
-      rows.splice(beforeReply ?? rows.length, 0, row);
+      rows.splice(insertAt, 0, row);
+    }
+    if (display && (display.subagents || display.delegationNotice) && turn.some(block => block.id === anchor.id)) {
+      const labels = [display.delegationNotice, ...(display.subagents?.recent.flatMap(run => [run.name, run.label]) ?? [])];
+      if (!query || labels.some(text => text?.toLowerCase().includes(query))) {
+        rows.splice(insertAt, 0, { kind: "agents", turn: display });
+      }
     }
     turn = [];
     turnId = undefined;
@@ -149,10 +170,6 @@ function buildActivity(tools: RemoteTaskBlock[], language: "zh" | "en") {
     entries.set(block.id, step);
   }
   const changedFiles = new Set(tools.flatMap(b => b.diff ? [b.diff.path || b.target || b.id] : []));
-  const issues = {
-    failed: steps.filter(step => step.status === "failed").length,
-    blocked: steps.filter(step => step.status === "blocked" || step.status === "rejected").length,
-    notRun: steps.filter(step => step.status === "not_executed").length,
-  };
+  const issues = summarizeTurnActivityIssues(steps, language);
   return { steps, entries, issues, changedFiles: changedFiles.size, tools, language };
 }
