@@ -40,7 +40,8 @@ import {
 } from "./executionSubagentWriteScope";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
-import { finiteValidationCommandRejection } from "./executionValidationCommand";
+import { finiteValidationCommandRejection, isShellInputPreflightRejected } from "./executionValidationCommand";
+import { runtimeV2InvestigationWriteRejection } from "./executionCapabilityRestrictions";
 import { approvedPlanMutationPostImages, validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
 import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 import {
@@ -357,6 +358,8 @@ export async function authorizeToolForCurrentTurn(
     reason: `TURN_CAPABILITY_RESTRICTED: ${restriction}`,
     allowExternalLocalRead: false,
   };
+  const investigationDenial = runtimeV2InvestigationWriteRejection(input, Boolean(scopedCall), exposedName);
+  if (investigationDenial) return { allowed: false, reason: investigationDenial, allowExternalLocalRead: false };
   const { fullAccess, denial: globalDenial } = resolveRuntimeV2FullAccessBuiltIn(
     input, catalogResolution.entry.source, catalogResolution.entry.executionName, scopedCall?.command,
   );
@@ -475,13 +478,7 @@ export async function authorizeToolForCurrentTurn(
         : shellPermissionPreflight,
     });
     if (shell.error || shell.decision?.decision === "deny") {
-      const inputPreflightRejected = exposedName === "run_isolated_test" && (
-        (typeof shell.error === "string" &&
-          /^(?:ISOLATED_TEST_(?:NO_INPUT|INVALID_PATH|PATH_COLLISION|SOURCE_VERSION_REQUIRED|LONG_RUNNING)|TRUSTED_EXECUTION_REJECTED):/.test(shell.error) &&
-          !shell.error.includes("shell path must remain within the canonical workspace")) ||
-        (typeof shell.decision?.matchedRule === "string" &&
-          /^trusted_execution::(?:Newline|WorkingDirectoryChange|PathnameExpansion|VariableExpansion|CommandSubstitution|NestedShell|InvalidSyntax|ControlOperator|EmptyCommand)$/.test(shell.decision.matchedRule))
-      );
+      const inputPreflightRejected = isShellInputPreflightRejected(exposedName, shell);
       return {
         allowed: false,
         reason: shell.error || shell.decision?.reviewReason || "该 Shell 命令已被权限策略拒绝。",

@@ -638,7 +638,8 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         if (isRuntimeV2LifecycleDeadlineError(error)) throw error;
         const rawErr = error instanceof Error ? error.message : String(error);
         const expiredBeforeLaunch = toolName === "run_command" && rawErr.startsWith("RUN_COMMAND_NOT_STARTED:");
-        const rejectedBeforeValidation = command.kind === "execute_validation" && toolName === "run_command" && isTrustedValidationPreflightRejection(rawErr);
+        const rejectedBeforeLaunch = toolName === "run_command" && isTrustedValidationPreflightRejection(rawErr);
+        const rejectedBeforeValidation = command.kind === "execute_validation" && rejectedBeforeLaunch;
         const consoleFallback = (toolName === UNITY_OFFICIAL_MCP_CONSOLE_TOOL || toolName === UNITY_CLI_CONSOLE_TOOL) && !Object.keys(args).length
           ? await recoverRuntimeV2UnityConsole(input, toolName, rawErr, signal) : undefined;
         signal.throwIfAborted();
@@ -648,13 +649,14 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         const described = classified ? describeWorkspaceToolFailure(classified.code, input.context.phaseLanguage) : undefined;
         const failureTarget = sourceMismatch?.target || failureContextTarget;
         const playModeUnavailable = playMode && unityPlayModePrerequisiteFailureReason(rawErr);
-        const blocked = rejectedBeforeValidation || expiredBeforeLaunch;
+        const blocked = rejectedBeforeLaunch || expiredBeforeLaunch;
         const failureReasonCode = expiredBeforeLaunch ? "command_expired_before_launch"
-          : rejectedBeforeValidation ? TRUSTED_VALIDATION_PREFLIGHT_REASON
+          : rejectedBeforeLaunch ? TRUSTED_VALIDATION_PREFLIGHT_REASON
           : playModeUnavailable ? playMode.kind === "direct_execute" ? playModeUnavailable : "unity_playmode_prerequisite_unavailable"
           : sourceMismatch ? MUTATION_SOURCE_CHANGED_REASON : classified?.code ?? readFailureReasonCode(error);
         const failureContent = expiredBeforeLaunch ? `TOOL_NOT_EXECUTED: ${rawErr}`
-          : rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}` : sourceMismatch
+          : rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`
+          : rejectedBeforeLaunch ? `TOOL_NOT_EXECUTED: ${rawErr}` : sourceMismatch
           ? `MUTATION_SOURCE_CHANGED: ${rawErr} The edit was rejected before writing.\n${runtimeV2MutationSourceRefreshInstruction(sourceMismatch)}`
           : classified ? `TOOL_ERROR: [code=${classified.code}] ${rawErr}${described?.modelHint ? ` (${described.modelHint})` : ""}`
             : `TOOL_ERROR: ${rawErr}${consoleFallback ? `\nThe Editor Console is available through ${consoleFallback}.` : ""}`;
@@ -667,7 +669,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         return attachRuntimeV2WorkspaceObservations(input, command, toolCompletionFor(
           input, command, toolName, args, failureTarget, failureContent,
           blocked ? "blocked" : "failed",
-          rejectedBeforeValidation || playModeUnavailable || (expiredBeforeLaunch && command.kind === "execute_validation") ? "not_executed"
+          rejectedBeforeLaunch || playModeUnavailable || (expiredBeforeLaunch && command.kind === "execute_validation") ? "not_executed"
             : sourceMismatch ? "source_mismatch" : classified?.failureKind || "execution_failed",
           undefined, undefined, failureReasonCode,
         ));

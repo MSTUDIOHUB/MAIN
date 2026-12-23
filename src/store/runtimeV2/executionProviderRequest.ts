@@ -640,7 +640,10 @@ async function performRuntimeV2ProviderRequest(
     contextAudit: runtimeV2MainProviderContextAudit(input.command, input.ports, input.live.authorization?.toolCatalog, removedDecisionMessages > 0),
     // Transient native prose can be shown while the request runs. Only
     // commentary attached to an admitted action reaches the durable history.
-    allowPublicText: !input.textEnvelope && (readOnly || requestMode === "conclude" || providerTools.length > 0),
+    // Avoid streaming repeated unaccepted prose during non_actionable_response recovery.
+    allowPublicText: !input.textEnvelope &&
+      !(executing && !canReportValidation && recoveryPressure?.reason === "non_actionable_response") &&
+      (readOnly || requestMode === "conclude" || providerTools.length > 0),
     phaseLanguage: input.ports.context.phaseLanguage,
     appendStreamedText: (token) => {
       streamedText += token;

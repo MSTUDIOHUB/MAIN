@@ -42,3 +42,15 @@ export function effectiveRuntimeV2CompletionRequirement(aggregate: TurnAggregate
     return requestedRuntimeV2NetworkRead(text);
   }
 }
+
+export function isInvestigationOnlyExecute(aggregate: TurnAggregateV1 | null | undefined): boolean {
+  const req = aggregate?.objective.completionRequirement;
+  return Boolean(
+    aggregate?.strategy === "execute" &&
+    !aggregate.workPlan &&
+    !aggregate.sealedWorkPlan &&
+    req?.kind === "requested_operation" &&
+    req.channel !== "network" &&
+    req.investigationOnly === true,
+  );
+}

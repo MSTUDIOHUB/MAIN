@@ -611,3 +611,51 @@ test("runCommandToolTimeoutMs honors explicit timeout_ms up to 600s and keeps de
   assert.deepEqual(runtimeV2StructuredToolOutcome("wait_command_job", { ...baseSnap, status: "canceled", wakeReason: "canceled" }, { job_id: "job-1", action: "wait" }), { status: "failed", failureKind: "execution_failed", failureReasonCode: "command_canceled" });
   assert.deepEqual(runtimeV2StructuredToolOutcome("wait_command_job", { ...baseSnap, status: "expired", wakeReason: "expired" }, { job_id: "job-1" }), { status: "failed", failureKind: "execution_failed", failureReasonCode: "command_timed_out" });
 });
+
+test("run_command trusted_execution preflight denials and spawn-time rejections classify as protocol_invalid with trusted_execution_rejected", async () => {
+  const ipc = load("src/lib/ipc.ts");
+  const originalPreflight = ipc.shellPermissionPreflight;
+  const originalExecute = executor.executeTool;
+  const originalAuthorize = authorization.authorizeToolForCurrentTurn;
+  const ports = {
+    context: { turnId: "turn", runWorkspace: "/tmp/outcome", runSessionKey: "session", phaseLanguage: "en", runtimeRunIntent: "execute" },
+    live: createRuntimeV2LiveExecutionState(),
+    get: () => ({ currentTurnExecutionConsent: { turnId: "turn", granted: true } }),
+    now: () => 1, nextId: scope => scope, logStoreEvent() {},
+  };
+  try {
+    ipc.shellPermissionPreflight = async (command) => ({
+      command, decision: "deny", segmentDecisions: [],
+      matchedRule: "trusted_execution::CommandSubstitution", riskLevel: "critical",
+      reviewReason: "command substitution is not permitted",
+    });
+    const subCommand = {
+      run, kind: "execute_tool", phase: "validating", idempotencyKey: "cmd-sub",
+      payload: { toolCallId: "cmd-sub", toolName: "run_command", arguments: { command: "TMPD=$(mktemp -d)" } },
+    };
+    const subReceipt = await createRuntimeV2ToolPort(ports).execute({ command: subCommand, signal: new AbortController().signal });
+    assert.equal(subReceipt.status, "blocked");
+    assert.equal(subReceipt.failureKind, "protocol_invalid");
+    assert.equal(subReceipt.failureReasonCode, "trusted_execution_rejected");
+    assert.deepEqual(subReceipt.evidence, []);
+
+    authorization.authorizeToolForCurrentTurn = async () => ({ allowed: true });
+    executor.executeTool = async () => {
+      throw new Error("TRUSTED_EXECUTION_REJECTED: path escapes canonical workspace: /Users/example/python3.13");
+    };
+    const spawnCommand = {
+      run, kind: "execute_tool", phase: "validating", idempotencyKey: "cmd-spawn-escape",
+      payload: { toolCallId: "cmd-spawn-escape", toolName: "run_command", arguments: { command: ".venv/bin/python -V" } },
+    };
+    const spawnReceipt = await createRuntimeV2ToolPort(ports).execute({ command: spawnCommand, signal: new AbortController().signal });
+    assert.equal(spawnReceipt.status, "blocked");
+    assert.equal(spawnReceipt.failureKind, "protocol_invalid");
+    assert.equal(spawnReceipt.failureReasonCode, "trusted_execution_rejected");
+    assert.match(spawnReceipt.modelContent, /TOOL_NOT_EXECUTED: TRUSTED_EXECUTION_REJECTED/);
+    assert.deepEqual(spawnReceipt.evidence, []);
+  } finally {
+    ipc.shellPermissionPreflight = originalPreflight;
+    executor.executeTool = originalExecute;
+    authorization.authorizeToolForCurrentTurn = originalAuthorize;
+  }
+});

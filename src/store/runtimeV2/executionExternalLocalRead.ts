@@ -237,13 +237,21 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   const correction = input.toolName === "run_isolated_test"
     ? isolatedShellDenialRecovery.get(matchedRule) || shellDenialRecovery.get(matchedRule) || isolatedMultilineFallback
     : shellDenialRecovery.get(matchedRule);
+  const trustedShellPreflight =
+    input.toolName === "run_command" &&
+    (matchedRule.startsWith("trusted_execution::") || isTrustedValidationPreflightRejection(authorization.reason || ""));
   const explicitPath = input.toolName === "run_command" && runtimeV2FullAccess(input.ports, input.command) &&
     (correction?.code === "shell_workspace_path_escape" || correction?.code === "shell_working_directory_change");
   const shellValidation = input.command.kind === "execute_validation" && input.toolName === "run_command";
   const rejectedBeforeValidation = shellValidation && isTrustedValidationPreflightRejection(authorization.reason || "");
   const deniedBeforeValidation = shellValidation && authorization.shellPermissionDecision?.decision === "deny";
-  const reasonCode = authorization.invalidInputReason ?? (rejectedBeforeValidation ? TRUSTED_VALIDATION_PREFLIGHT_REASON : correction?.code ||
-    (deniedBeforeValidation ? "shell_validation_policy_denied" : undefined));
+  const reasonCode = authorization.invalidInputReason ?? (
+    rejectedBeforeValidation
+      ? TRUSTED_VALIDATION_PREFLIGHT_REASON
+      : correction?.code ||
+        (trustedShellPreflight ? TRUSTED_VALIDATION_PREFLIGHT_REASON : undefined) ||
+        (deniedBeforeValidation ? "shell_validation_policy_denied" : undefined)
+  );
   const content = [
     authorization.invalidInputReason ? `TOOL_NOT_EXECUTED: ${authorization.reason}`
       : rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`

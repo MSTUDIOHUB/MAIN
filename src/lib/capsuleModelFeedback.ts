@@ -8,6 +8,8 @@ import { describeWorkspaceToolFailure } from "./workspaceToolFailure";
 import { playModeIssueDescription } from "./runtime-v2/unityVerificationGuidance";
 import { isIsolatedTestAttempt } from "./runtime-v2/validationAttempt";
 import { isolatedTestStatus } from "./isolatedTest";
+import { runtimeV2DirectExecuteReadyForConclusion } from "./runtime-v2/executeEvidence";
+import { runtimeV2PostValidationActions } from "./runtime-v2/completion";
 
 export interface CapsuleActivityLine {
   title: string;
@@ -57,6 +59,19 @@ export function pendingCapsuleReply(
   const commandKey = event.idempotencyKey;
   switch (event.result.withheldReason) {
     case "awaiting_verification":
+      if (
+        aggregate?.objective &&
+        Array.isArray(aggregate.evidence) &&
+        runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
+        !runtimeV2PostValidationActions(aggregate).allSettled
+      ) {
+        return {
+          commandKey,
+          statusTitle: language === "zh"
+            ? "回复暂未发布，仍需处理未结算的后续操作"
+            : "Reply on hold until the unsettled follow-up action is resolved",
+        };
+      }
       return { commandKey, statusTitle: language === "zh" ? "回复暂未发布，仍需完成必要验证" : "Reply on hold until required checks are complete" };
     case "awaiting_execution_evidence":
       return { commandKey, statusTitle: language === "zh" ? "回复暂未发布，尚未确认执行结果" : "Reply on hold until the execution result is confirmed" };

@@ -29,6 +29,9 @@ import {
   WORKSPACE_SESSION_READ_TOOL_NAMES,
   WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
+
+export { isInvestigationOnlyExecute };
 import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { aggregateForCurrentTurn } from "./executionAggregate";
@@ -281,6 +284,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const unitySceneApproved = aggregate?.workPlan?.status === "approved" &&
     aggregate.sealedWorkPlan?.draft.steps.some(step => step.operation === "create" &&
       step.targets.some(target => target.endsWith(".unity")));
+  const investigationOnly = isInvestigationOnlyExecute(aggregate);
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
@@ -295,20 +299,21 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     if (name === "run_isolated_test") return hasWorkspace && aggregate?.strategy === "execute";
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
     if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
-      return aggregate?.strategy === "execute";
+      return aggregate?.strategy === "execute" &&
+        (!investigationOnly || name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME);
     }
     return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name) ||
       (hasWorkspace && WORKSPACE_SESSION_READ_TOOL_NAMES.has(name)) ||
-      name === CREATE_SKILL_TOOL_NAME ||
-      (hasWorkspace && WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name)) ||
+      (!investigationOnly && name === CREATE_SKILL_TOOL_NAME) ||
+      (!investigationOnly && hasWorkspace && WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name)) ||
       ((!hasWorkspace || fullAccess) && RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name)) ||
       knowledgeTool(name) ||
       RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
       RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name) ||
-      isWorkspaceMutationToolName(name) ||
+      (!investigationOnly && isWorkspaceMutationToolName(name)) ||
       VALIDATION_TOOL_NAMES.has(name) ||
       isMcpObservation(name) || isBoundEditorObservation(name) ||
-      isMcpEffect(name) ||
+      (isMcpEffect(name) && (!investigationOnly || !["workspace_write", "destructive"].includes(mcpRiskFor(name) || ""))) ||
       collaboration.has(name);
   });
 

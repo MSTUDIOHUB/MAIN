@@ -176,6 +176,11 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   const selfControlOp = requestedRuntimeV2SelfControlOperation(request);
   const workspaceChange = editorDiagnostics || directive?.kind === "file_modify" ||
     semanticOperationKind(context.semanticIntent?.workType, required) === "file_modify";
+  const investigationOnly =
+    context.semanticIntent?.workType === "investigate" &&
+    !required.includes("workspace_write") &&
+    !workspaceChange;
+  const investigationScope = investigationOnly ? { investigationOnly: true as const } : {};
   if (selfControlOp && !workspaceChange) return selfControlOp;
   if (workspaceChange || (!context.semanticIntent && looksLikeExplicitWorkspaceMutationRequest(request))) {
     const conditionalTargets = !editorDiagnostics && !context.executeAdmission && context.semanticIntent?.conditionalTargets;
@@ -193,27 +198,28 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   }
   const exactCommand = shellRequest?.command || directive?.exactCommand;
   if (exactCommand) return { kind: "requested_operation", channel: "command", exactCommand,
-    ...(shellRequest?.cwd ? { exactCwd: shellRequest.cwd } : {}) };
+    ...(shellRequest?.cwd ? { exactCwd: shellRequest.cwd } : {}), ...investigationScope };
   // A known command narrows the receipt required for completion. A semantic
   // operation does not need a literal command to start inspecting the project.
   const command = required.includes("command") && !directive?.action ? inferCommandDirective(request, "execute") : directive;
   if (command?.kind === "git" && command.action && command.action !== "git") {
-    return { kind: "requested_operation", channel: "command", action: `git:${command.action}` };
+    return { kind: "requested_operation", channel: "command", action: `git:${command.action}`, ...investigationScope };
   }
   if (command?.kind === "shell" && command.action && ["test", "build", "start"].includes(command.action)) {
-    return { kind: "requested_operation", channel: "command", action: command.action };
+    return { kind: "requested_operation", channel: "command", action: command.action, ...investigationScope };
   }
   if (directive?.kind === "unity" && directive.action === "editor_execute") {
-    return { kind: "requested_operation", channel: "external", toolName: "execute_code", action: "execute" };
+    return { kind: "requested_operation", channel: "external", toolName: "execute_code", action: "execute", ...investigationScope };
   }
   if (directive?.kind === "mcp" && directive.target && directive.target !== "mcp") {
     return { kind: "requested_operation", channel: "external", toolName: directive.target,
-      ...(directive.action && !["tool_route", "mcp_context"].includes(directive.action) ? { action: directive.action } : {}) };
+      ...(directive.action && !["tool_route", "mcp_context"].includes(directive.action) ? { action: directive.action } : {}),
+      ...investigationScope };
   }
   const network = requestedRuntimeV2NetworkRead(request, required.includes("network"));
   if (network) return network;
-  if (required.includes("command")) return { kind: "requested_operation", channel: "command" };
-  if (required.includes("external_interaction")) return { kind: "requested_operation", channel: "external" };
+  if (required.includes("command")) return { kind: "requested_operation", channel: "command", ...investigationScope };
+  if (required.includes("external_interaction")) return { kind: "requested_operation", channel: "external", ...investigationScope };
   return { kind: "unspecified" };
 }
 

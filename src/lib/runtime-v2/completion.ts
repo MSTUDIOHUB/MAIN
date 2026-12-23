@@ -102,18 +102,40 @@ type WebGap = "search" | "sources" | "incomplete" | "unverified" | "disabled";
  * No control-plane receipt or skipped sibling can manufacture an effect. */
 type ActionReceipt = Extract<TurnAggregateV1["events"][number], { type: "tool.completed" | "validation.completed" }>;
 
-const RECOVERABLE_SHELL_PREFLIGHT_REASONS = new Set([
-  "shell_variable_expansion",
-  "shell_pathname_expansion",
-  "shell_working_directory_change",
-]);
-
 function isRecoverableShellPreflightRejection(
   event: Extract<ActionReceipt, { type: "tool.completed" }>,
 ): boolean {
-  if (event.status !== "blocked") return false;
+  if (
+    event.status !== "blocked" ||
+    event.receiptOrigin === "replayed" ||
+    event.effectKind ||
+    event.evidence.length > 0
+  ) {
+    return false;
+  }
+  // New pre-launch trusted-shell / argument rejections carry failureKind "protocol_invalid".
+  if (event.failureKind === "protocol_invalid") return true;
+  // Backwards compatibility with older persisted ledgers / fixtures where trusted shell
+  // preflight rejections recorded failureKind "not_authorized" with a shell_* or trusted_execution_rejected code.
   const reasonCode = String(event.failureReasonCode || "").trim();
-  return RECOVERABLE_SHELL_PREFLIGHT_REASONS.has(reasonCode);
+  return (
+    reasonCode === "trusted_execution_rejected" ||
+    (reasonCode.startsWith("shell_") && reasonCode !== "shell_validation_policy_denied")
+  );
+}
+
+function hasExplicitAuthorizationDenial(aggregate: TurnAggregateV1): boolean {
+  const runId = aggregate.run?.identity.runId;
+  if (!runId) return false;
+  return aggregate.events.some(
+    (event) =>
+      event.type === "tool.completed" &&
+      event.run.runId === runId &&
+      event.status === "blocked" &&
+      event.failureKind === "not_authorized" &&
+      !isRecoverableShellPreflightRejection(event) &&
+      !isUnexecutedIsolatedProbe(event),
+  );
 }
 
 function completedRuntimeV2ActionFacts(
@@ -136,6 +158,7 @@ function completedRuntimeV2ActionFacts(
   const results = new Map<string, {
     settled: boolean; operation: string | null; receipt: ActionReceipt;
     commandName: string; sequence: number; recoverableCommandFailure?: boolean; readOnlyShell?: boolean;
+    passingIsolatedProbe?: boolean; recoverableIsolatedProbe?: boolean;
     webSource?: number; webMiss?: number; failedLookup?: boolean; unusable?: boolean;
   }>();
   const webRequest = requirement?.channel === "network" && aggregate.networkRead?.enabled === true;
@@ -160,8 +183,7 @@ function completedRuntimeV2ActionFacts(
     if (event.sequence <= afterSequence) continue;
     // This post-validation frontier follows an admitted pass. An isolated
     // probe denied before launch neither invalidates it nor earns coverage.
-    if (afterSequence >= 0 && aggregate.objective.completionRequirement?.kind === "workspace_change" &&
-        command.name === "run_isolated_test" && isUnexecutedIsolatedProbe(event)) continue;
+    if (afterSequence >= 0 && command.name === "run_isolated_test" && isUnexecutedIsolatedProbe(event)) continue;
     const skipped = event.type === "validation.completed"
       ? !isRuntimeV2ValidationAttempt(event)
       : event.failureReasonCode === "provider_batch_predecessor_failed" ||
@@ -200,12 +222,25 @@ function completedRuntimeV2ActionFacts(
     const readOnlyShell =
       command.name === "run_command" &&
       isReadOnlyShellInspectionToolCall(command.name, command.args);
+    const passingIsolatedProbe =
+      event.type === "tool.completed" &&
+      command.name === "run_isolated_test" &&
+      succeeded &&
+      executed &&
+      event.isolatedTest?.sourcesCurrent !== false;
+    const recoverableIsolatedProbe =
+      event.type === "tool.completed" &&
+      command.name === "run_isolated_test" &&
+      executed &&
+      (isUnexecutedIsolatedProbe(event) || event.status === "failed");
     results.set(command.key, {
       receipt: event,
       commandName: command.name,
       sequence: event.sequence,
       ...(recoverableCommandFailure ? { recoverableCommandFailure: true } : {}),
       ...(readOnlyShell ? { readOnlyShell: true } : {}),
+      ...(passingIsolatedProbe ? { passingIsolatedProbe: true } : {}),
+      ...(recoverableIsolatedProbe ? { recoverableIsolatedProbe: true } : {}),
       settled: succeeded && (networkRead ? hasNetworkResult : readOnly || hasEffect),
       ...(webRequest && succeeded && hasNetworkResult ? { webSource: event.sequence } : {}),
       ...(webRequest && (failedLookup || emptyLookup) ? { webMiss: event.sequence, failedLookup } : {}),
@@ -231,9 +266,14 @@ function completedRuntimeV2ActionFacts(
   if (allSettled && requirement?.channel === "network" && !webRequest) {
     return { hasOperation: false, allSettled: false, webGap: "disabled" };
   }
-  if (requirement?.channel === "command" && closed && hasOperation && !allSettled) {
+  if (closed && !allSettled && (afterSequence >= 0 || (requirement?.channel === "command" && hasOperation))) {
     const specificRequirement = Boolean(
-      requirement.exactCommand || (requirement.action && requirement.action !== "git:git"),
+      requirement?.channel === "command" &&
+      (requirement.exactCommand || (requirement.action && requirement.action !== "git:git")),
+    );
+    const newestPassingIsolatedSeq = attempts.reduce(
+      (seq, result) => result.settled && result.passingIsolatedProbe ? Math.max(seq, result.sequence) : seq,
+      -1,
     );
     const newestSupersedingCommandSeq = attempts.reduce(
       (seq, result) => result.settled && (
@@ -246,16 +286,21 @@ function completedRuntimeV2ActionFacts(
       (seq, result) => result.settled && result.commandName === "run_command" ? Math.max(seq, result.sequence) : seq,
       -1,
     );
-    if (
-      attempts.every(result =>
-        result.settled || (
-          result.recoverableCommandFailure === true &&
-          result.sequence < (result.readOnlyShell ? newestAnyCommandSeq : newestSupersedingCommandSeq)
-        ),
-      )
-    ) {
+    const isSuperseded = (result: (typeof attempts)[number]): boolean => {
+      if (result.settled) return true;
+      if (result.recoverableIsolatedProbe && result.sequence < newestPassingIsolatedSeq) return true;
+      if (result.recoverableCommandFailure) {
+        const baseBoundary = result.readOnlyShell ? newestAnyCommandSeq : newestSupersedingCommandSeq;
+        const recoveryBoundary = afterSequence >= 0 ? Math.max(baseBoundary, newestPassingIsolatedSeq) : baseBoundary;
+        return result.sequence < recoveryBoundary;
+      }
+      return false;
+    };
+    const remainingUnsettled = attempts.find(result => !isSuperseded(result))?.receipt;
+    if (!remainingUnsettled) {
       return { hasOperation, allSettled: true };
     }
+    return { hasOperation, allSettled: false, unsettled: remainingUnsettled };
   }
   if (webRequest && closed && attempts.every(result => result.settled || result.webMiss !== undefined || result.unusable)) {
     // Failed discovery is history, not a permanent obligation to rerun that
@@ -462,7 +507,9 @@ export function runtimeV2NaturalConclusionReady(aggregate: TurnAggregateV1): boo
     aggregate.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan &&
     (partialUnityReport || !deriveRuntimeV2ExecutionContract(aggregate) &&
       runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
-      runtimeV2PostValidationActions(aggregate).allSettled)
+      runtimeV2PostValidationActions(aggregate).allSettled &&
+      !(effectiveRuntimeV2CompletionRequirement(aggregate)?.kind === "requested_operation" &&
+        hasExplicitAuthorizationDenial(aggregate)))
   );
 }
 
@@ -529,14 +576,21 @@ export function decideRuntimeV2TerminalOutcome(
     const requirement = effectiveRuntimeV2CompletionRequirement(aggregate);
     const commandReady = runtimeV2CommandTaskReadyForConclusion(aggregate);
     if (requirement?.kind === "unspecified" && !commandReady) return null;
-    if (requirement?.kind === "requested_operation") {
-      const operation = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
-      if (!operation.hasOperation || !operation.allSettled) return null;
-    }
     const hasVerifiedEffect =
       facts.mutationCount > 0 &&
       facts.hasAcceptanceValidation &&
       (facts.failedValidationCount === 0 || !!deriveRuntimeV2ExecutionContract(aggregate));
+    if (requirement?.kind === "requested_operation") {
+      const operation = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
+      if (!operation.hasOperation) return null;
+      const settled = operation.allSettled || (
+        hasVerifiedEffect &&
+        requirement.channel === "command" &&
+        !hasExplicitAuthorizationDenial(aggregate) &&
+        runtimeV2PostValidationActions(aggregate).allSettled
+      );
+      if (!settled) return null;
+    }
     if (!facts.hasProviderConclusion) return null;
     if (hasVerifiedEffect) {
       if (reviewLedger.breaksAcceptance) {
