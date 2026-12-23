@@ -57,6 +57,7 @@ export async function readRawSubagentWorkspaceFile(
     {
       toolCatalog: authorizationFor(ports).toolCatalog,
       skillCatalog: ports.context.skillCatalog,
+      skipSessionToolUnlock: true,
     },
   ));
 }
@@ -405,6 +406,7 @@ export async function commitRuntimeV2StagedBatch(input: {
         toolCatalog: authorizationFor(input.ports).toolCatalog,
         skillCatalog: input.ports.context.skillCatalog,
         writeFileTarget,
+        skipSessionToolUnlock: true,
       },
     );
     for (const [index, target] of staged.targets.entries()) {

@@ -57,8 +57,13 @@ export interface KnowledgeContextHit {
   readonly returnedCharRange?: { readonly start: number; readonly end: number };
   readonly totalChars?: number;
   readonly complete?: boolean;
-  readonly retrievalKind?: "lexical_match" | "source_overview" | "source_excerpt";
-  readonly sourceOverview?: { readonly totalChunks: number; readonly totalChars: number; readonly nextChunkId?: string | null } | null;
+  readonly retrievalKind?: "lexical_match" | "hybrid_match" | "semantic_match" | "source_overview" | "source_excerpt";
+  readonly sourceOverview?: {
+    readonly totalChunks: number;
+    readonly totalChars: number;
+    readonly nextChunkId?: string | null;
+    readonly outline?: readonly { readonly heading: string; readonly chunkId: string; readonly chunkIndex: number; readonly page?: number | null; readonly block?: string | null }[];
+  } | null;
   readonly citation: {
     readonly kbId: string;
     readonly kbName?: string;
@@ -73,6 +78,7 @@ export interface KnowledgeContextHit {
     readonly sourceRevision?: string;
     readonly page?: number | null;
     readonly block?: string | null;
+    readonly heading?: string | null;
     readonly sourceUrl?: string | null;
   };
 }

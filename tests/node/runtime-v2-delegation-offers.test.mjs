@@ -29,16 +29,17 @@ test("ordinary execution reads keep the preferred split visible alongside the ac
   const prefetch = { recoveryPressure: { reason: "non_novel_evidence", occurrence: 1, stage: "reconsider" } };
   assert.match(instruction(prefetch, "zh"), /优先协作.*spawn_subagent.*只读调查.*required_paths/);
   assert.match(planDelegationOffer(null, "run", payload, "zh").guidance, /优先协作.*约束或依赖/);
-  assert.match(tool().description, /user-enabled parallel investigation/i);
+  assert.match(tool().description, /one focused read-only question about the assigned files/i);
   assert.deepEqual(Object.keys(tool().parameters.properties).sort(), ["objective", "required_paths"]);
   assert.equal(definition.function.description, "original");
+  const stableDescription = tool().description;
   for (const change of [{ collaborationPreferred: false }, { remainingSubagentCapacity: 0 },
     { recoveryPressure: { reason: "repeated_action_rejected" } }, { allSubagentsSettled: true },
     { recoveryPressure: { reason: "non_novel_evidence", occurrence: 3, stage: "alternative" } },
     { activeSubagents: [{ id: "reader" }] }, { collaborationRequestMode: "serialized" }]) {
     assert.doesNotMatch(instruction(change), /prefers collaboration/i);
     assert.doesNotMatch(instruction(change, "zh"), /优先协作/);
-    assert.doesNotMatch(tool(change).description, /user-enabled parallel investigation/i);
+    assert.equal(tool(change).description, stableDescription);
   }
 });
 

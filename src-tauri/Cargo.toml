@@ -40,6 +40,7 @@ regex = "1"
 quick-xml = "0.38"
 walkdir = "2"
 ignore = "0.4"
+encoding_rs = "0.8"
 base64 = "0.22"
 rand = "0.8"
 sha2 = "0.10"
@@ -90,7 +91,7 @@ cildec = "0.1.0"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSImage", "NSImageRep", "NSResponder", "NSWorkspace", "std"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSString", "std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "std"] }
 security-framework = "3.7.0"
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]

@@ -7247,6 +7247,7 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
 
 export function buildSessionRuntimeSnapshotFromStoreState(state: any): SessionRuntimeSnapshot {
   const taskFlow = sanitizeTaskBlocksForPersist(state.taskFlow || []);
+  const conversationTurns = normalizeLiveConversationTurns(state.conversationTurns);
   const planLifecycle = state.planLifecycle || createEmptyPlanLifecycleForSession(
     resolveSessionRuntimeKey(
       resolveSessionWorkspaceKey(state.currentWorkspace),
@@ -7334,7 +7335,7 @@ export function buildSessionRuntimeSnapshotFromStoreState(state: any): SessionRu
     providerCompatibilityByRuntimeKey: normalizeProviderCompatibilityByRuntimeKey(state.providerCompatibilityByRuntimeKey),
     // Building an online persistence snapshot must preserve the live Turn.
     // Restart-only interruption normalization is applied by the restore path.
-    conversationTurns: normalizeLiveConversationTurns(state.conversationTurns),
+    conversationTurns,
     currentTurnId: state.currentTurnId ?? null,
     selectedMainModeKey: state.selectedMainModeKey,
     sessionModeAffinity: resolveCurrentSessionModeAffinityFromState(state),
@@ -7362,8 +7363,8 @@ export function buildSessionRuntimeSnapshotFromStoreState(state: any): SessionRu
     rightPanelTab: normalizeStoredRightPanelTab(state.rightPanelTab),
     selectedDiffTaskId: state.selectedDiffTaskId ?? null,
     transcriptPartial: state.transcriptPartial === true,
-    transcriptLoadedTurns: Math.max(0, Number(state.transcriptLoadedTurns) || 0),
-    transcriptTotalTurns: Math.max(0, Number(state.transcriptTotalTurns) || 0),
+    transcriptLoadedTurns: Math.max(0, Number(state.transcriptLoadedTurns) || 0, conversationTurns.length),
+    transcriptTotalTurns: Math.max(0, Number(state.transcriptTotalTurns) || 0, conversationTurns.length),
     autoApproveTools: state.autoApproveTools === true,
     autoApproveToolScopes: state.autoApproveToolScopes || [],
     preferSubagents: state.preferSubagents === true,

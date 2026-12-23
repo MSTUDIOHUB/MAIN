@@ -57,7 +57,9 @@ const EMPTY_ASSISTANT_PROTOCOL_KEYS = new Set([
 function runtimeDecisionMessageCopy(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
+  options?: { readonly stripInvalidatedPostWriteSource?: boolean },
 ): AgentMessage[] {
+  const stripInvalidated = options?.stripInvalidatedPostWriteSource !== false;
   const selected: AgentMessage[] = [];
   const feedbackSeen = new Set<string>();
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -99,7 +101,7 @@ function runtimeDecisionMessageCopy(
       selected.push(message.content.endsWith(after) ? message : { ...message, content: message.content + after });
       continue;
     }
-    selected.push(id && effects?.invalidatedSourceReadToolCallIds?.has(id) &&
+    selected.push(stripInvalidated && id && effects?.invalidatedSourceReadToolCallIds?.has(id) &&
       effects.committedMutationTargetsByToolCallId.has(id) ? withoutPostWriteSource(message) : message);
   }
   return selected.reverse();
@@ -728,15 +730,25 @@ export function boundRuntimeV2ProviderConversation(
   },
   effects?: RuntimeV2ProviderEffectFacts,
 ): AgentMessage[] {
-  messages = runtimeDecisionMessageCopy(messages, effects);
-  if (options.pruneStaleExamplesForAlternativeRecovery) {
-    messages = pruneAlternativeRecoveryStaleExamplesAndFeedback(messages);
-  }
+  const fastMessages = runtimeDecisionMessageCopy(messages, effects, {
+    stripInvalidatedPostWriteSource: Boolean(effects?.latestWorkspaceCommand),
+  });
+  const prunedFastMessages = options.pruneStaleExamplesForAlternativeRecovery
+    ? pruneAlternativeRecoveryStaleExamplesAndFeedback(fastMessages)
+    : fastMessages;
   const inputBudget = options.inputBudget ?? computeContextBudgets(
     options.contextLimit, options.reservedOutputTokens,
   ).inputBudget;
   const measureMessages = options.measureMessages || estimateMessagesTokens;
-  if (!options.preferWorkset && measureMessages([...messages]) <= inputBudget) return [...messages];
+  if (!options.preferWorkset && measureMessages([...prunedFastMessages]) <= inputBudget) {
+    return [...prunedFastMessages];
+  }
+  messages = runtimeDecisionMessageCopy(messages, effects, {
+    stripInvalidatedPostWriteSource: true,
+  });
+  if (options.pruneStaleExamplesForAlternativeRecovery) {
+    messages = pruneAlternativeRecoveryStaleExamplesAndFeedback(messages);
+  }
   const { messages: decision, priorityToolCallIds, secondaryMessages, expansions, knowledgeParts } =
     projectRuntimeV2Decision(messages, effects, {
       ...options,

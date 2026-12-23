@@ -195,6 +195,98 @@ test("delegating work preserves the same decision's independent safe reads", () 
   assert.deepEqual(blockedSpawnWithCachedRead.accepted, [], "a capacity-rejected spawn does not make an entirely repeated read batch novel");
 });
 
+test("spawn_subagent co-admits with disjoint mutations and blocks overlapping or wait mixes", () => {
+  const spawnWorker = {
+    id: "spawn-worker",
+    name: "spawn_subagent",
+    arguments: {
+      objective: "Inspect ASR worker",
+      required_paths: "workers/asr-worker/main.py",
+    },
+  };
+  const patchProject = {
+    id: "patch-project",
+    name: "apply_patch",
+    arguments: {
+      patch: "*** Begin Patch\n*** Update File: apps/desktop/src-tauri/src/commands/project.rs\n@@\n-a\n+b\n*** End Patch",
+    },
+  };
+  const forward = surface.boundRuntimeV2ProviderToolCalls(
+    [spawnWorker, patchProject],
+    new Set(),
+    new Set(),
+    { allowSequentialEffects: true, maxSpawnSubagents: 1 },
+  );
+  assert.deepEqual(forward.accepted, [spawnWorker, patchProject]);
+  assert.deepEqual(forward.discarded, []);
+  assert.equal(forward.selection, "collaboration_batch");
+
+  const spawnB = {
+    id: "spawn-b",
+    name: "spawn_subagent",
+    arguments: { objective: "Inspect b", required_paths: "b.ts" },
+  };
+  const patchA = {
+    id: "patch-a",
+    name: "apply_patch",
+    arguments: { patch: "*** Begin Patch\n*** Update File: a.ts\n@@\n-a\n+b\n*** End Patch" },
+  };
+  const reverse = surface.boundRuntimeV2ProviderToolCalls(
+    [patchA, spawnB],
+    new Set(),
+    new Set(),
+    { allowSequentialEffects: true, maxSpawnSubagents: 1 },
+  );
+  assert.deepEqual(reverse.accepted, [patchA, spawnB]);
+  assert.deepEqual(reverse.discarded, []);
+  assert.equal(reverse.selection, "collaboration_batch");
+
+  const spawnOverlap = {
+    id: "spawn-a",
+    name: "spawn_subagent",
+    arguments: { objective: "Inspect a", required_paths: "a.ts" },
+  };
+  const overlap = surface.boundRuntimeV2ProviderToolCalls(
+    [spawnOverlap, patchA],
+    new Set(),
+    new Set(),
+    { allowSequentialEffects: true, maxSpawnSubagents: 1 },
+  );
+  assert.equal(overlap.accepted.length, 1);
+  assert.deepEqual(overlap.accepted, [spawnOverlap]);
+  assert.deepEqual(overlap.discarded, [patchA]);
+
+  const readA = { id: "read-a", name: "read_file", arguments: { path: "a.ts" } };
+  const readMix = surface.boundRuntimeV2ProviderToolCalls(
+    [spawnB, readA, patchA],
+    new Set(),
+    new Set(),
+    { allowSequentialEffects: true, maxSpawnSubagents: 1 },
+  );
+  assert.deepEqual(readMix.accepted, [spawnB, readA]);
+  assert.deepEqual(readMix.discarded, [patchA]);
+  assert.equal(readMix.selection, "collaboration_batch");
+
+  const zeroCap = surface.boundRuntimeV2ProviderToolCalls(
+    [spawnB, patchA],
+    new Set(),
+    new Set(),
+    { allowSequentialEffects: true, maxSpawnSubagents: 0 },
+  );
+  assert.deepEqual(zeroCap.accepted, [patchA]);
+  assert.deepEqual(zeroCap.discarded, [spawnB]);
+
+  const wait = { id: "wait-1", name: "wait_subagents", arguments: {} };
+  const waitMix = surface.boundRuntimeV2ProviderToolCalls(
+    [spawnB, wait],
+    new Set(),
+    new Set(),
+    { allowSequentialEffects: true, maxSpawnSubagents: 1 },
+  );
+  assert.deepEqual(waitMix.accepted, [spawnB]);
+  assert.deepEqual(waitMix.discarded, [wait]);
+});
+
 test("an already completed safe read is not scheduled again before mutation", () => {
   const read = {
     id: "read-main",

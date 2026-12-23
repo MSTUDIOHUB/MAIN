@@ -131,6 +131,7 @@ async function collectInitialOverview(input: {
           {},
           input.runner.context.runWorkspace || "",
           input.runner.context.runSessionKey,
+          { skipSessionToolUnlock: true },
         ).finally(finishActivity);
     const navigation = isSourceNavigationResult(result);
     const overview = navigation ? formatSourceNavigationForModel(result, 8_000) : boundedPlanContent(result, 12_000);

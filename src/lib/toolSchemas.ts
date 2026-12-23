@@ -794,7 +794,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "read_document",
-      description: "读取 PDF、DOCX、XLSX、CSV、TSV 等文档内容，并返回提取文本与来源元数据（如页码、sheet、单元格范围）。当 read_file 无法处理二进制/结构化文档时优先使用。",
+      description: "读取 EPUB、PPTX、PDF、DOCX、XLSX、CSV、TSV、HTML、Markdown 等文档内容，并返回提取文本与来源元数据（如章节标题、页码、sheet、单元格范围）。当 read_file 无法处理二进制/结构化文档时优先使用。",
       parameters: {
         type: "object",
         properties: {
@@ -892,7 +892,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         type: "object",
         properties: {
           source_id: { type: "string", description: "当前消息检索结果的 citation.sourceId" },
-          chunk_id: { type: "string", description: "当前消息检索结果的 citation.chunkId，或同一资料的 sourceOverview.nextChunkId" },
+          chunk_id: { type: "string", description: "当前消息检索结果的 citation.chunkId、sourceOverview.nextChunkId，或传入 'outline' 获取该文档的完整章节目录与各章起始 chunk_id" },
         },
         required: ["source_id", "chunk_id"],
       },

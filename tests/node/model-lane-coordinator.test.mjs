@@ -1202,3 +1202,99 @@ test("a budget and a concurrent admission share only the in-flight memory read",
   assert.equal(state.reads, 2);
   assert.equal(capacity(), 1);
 });
+
+test("a warm lane admits an optionalOverlap subagent even when the parent buffers native tool_calls without an early token", { timeout: 3000 }, async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  lanes.setModelLaneStaggerMsForTests(20);
+  const gib = 1024 ** 3;
+  let now = 500_000;
+  lanes.setModelLaneClockForTests(() => now);
+  lanes.setModelLaneMemoryReaderForTests(async () => ({
+    total_bytes: 64 * gib,
+    available_bytes: 24 * gib,
+    pressure_level: "normal",
+  }));
+  const config = localConfig();
+  const parentRunId = "warm-run";
+
+  // Step 1: cold lane finishes one parent request so the lane is warm.
+  const firstParent = await lanes.acquireModelLane({
+    config,
+    contextLimit: 131_072,
+    requestTokenBudget: 16_000,
+    agentKind: "parent",
+    parentRunId,
+  });
+  firstParent.markFirstToken();
+  firstParent.release();
+
+  // Step 2: next parent request has NOT yet emitted any decoded token.
+  const secondParent = await lanes.acquireModelLane({
+    config,
+    contextLimit: 131_072,
+    requestTokenBudget: 16_000,
+    agentKind: "parent",
+    parentRunId,
+  });
+  const logs = [];
+  let childAdmitted = false;
+  const childPromise = lanes.acquireModelLane({
+    config,
+    contextLimit: 131_072,
+    requestTokenBudget: 16_000,
+    agentKind: "subagent",
+    subagentId: "warm-child",
+    parentRunId,
+    optionalOverlap: true,
+    onDebugEvent: (event, data) => logs.push({ event, ...data }),
+  }).then((lease) => {
+    childAdmitted = true;
+    return lease;
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(childAdmitted, false);
+  assert.ok(logs.some((entry) => entry.decision === "queued" && entry.queueReason === "stagger_launch"));
+  assert.ok(!logs.some((entry) => entry.queueReason === "cold_start_first_token"));
+
+  now += 25;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const child = await childPromise;
+  assert.equal(childAdmitted, true);
+  assert.ok(logs.some((entry) => entry.decision === "admitted" && entry.overlapsParent === true));
+  child.release();
+  secondParent.release();
+});
+
+test("executionProviderStream marks first token on completed prompt_progress without logging first_model_progress early", () => {
+  const { createRuntimeV2WireCallbacks, isPromptPrefillComplete } = loadTs(
+    path.join(workspaceRoot, "src/store/runtimeV2/executionProviderStream.ts"),
+  );
+  assert.equal(isPromptPrefillComplete({ processedTokens: 50, totalTokens: 100 }), false);
+  assert.equal(isPromptPrefillComplete({ processedTokens: 100, totalTokens: 100 }), true);
+  assert.equal(isPromptPrefillComplete({ percent: 99 }), false);
+  assert.equal(isPromptPrefillComplete({ percent: 100 }), true);
+  assert.equal(isPromptPrefillComplete({ processedTokens: 0, totalTokens: 0 }), false);
+
+  let markCount = 0;
+  const timings = [];
+  const callbacks = createRuntimeV2WireCallbacks({
+    lane: { markFirstToken: () => { markCount += 1; } },
+    activity: {
+      reportPromptProgress: () => {},
+      reportPublicCommentary: () => {},
+      requestDispatched: () => () => {},
+    },
+    logRequestTiming: (stage) => timings.push(stage),
+    appendStreamedText: () => {},
+  })("initial");
+
+  callbacks.onLifecycle?.({ phase: "prompt_progress", processedTokens: 50, totalTokens: 100, percent: 50 });
+  assert.equal(markCount, 0);
+  callbacks.onLifecycle?.({ phase: "prompt_progress", processedTokens: 100, totalTokens: 100, percent: 100 });
+  assert.equal(markCount, 1);
+  assert.ok(!timings.includes("first_model_progress"), "prefill completion must not emit first_model_progress");
+  callbacks.onLifecycle?.({ phase: "model_progress" });
+  assert.equal(markCount, 2);
+  assert.ok(timings.includes("first_model_progress"));
+});

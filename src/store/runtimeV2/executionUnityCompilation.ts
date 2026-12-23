@@ -44,6 +44,7 @@ export async function confirmRuntimeV2BoundUnityConsole(
         workspaceMcpSnapshot: snapshot,
         unityConsoleSignal: probeSignal,
         isUnityOfficialMcpEnabled: () => ports.get().config.unityOfficialMcpEnabled === true,
+        skipSessionToolUnlock: true,
       });
       probeSignal.throwIfAborted();
       const evidence = runtimeV2EditorConsoleEvidence({ workspace, binding, args: {}, result: parseResultRecord(output) });

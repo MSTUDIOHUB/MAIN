@@ -6,9 +6,27 @@ import {
 } from "../../lib/runtime-v2";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import { isRuntimeV2ReadOnlyToolCall, RUNTIME_V2_SOURCE_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { areRuntimeV2SubagentWriteScopesDisjoint } from "../../lib/runtime-v2/subagents";
 import {
   runtimeV2ProviderToolCallIdentity,
 } from "./providerReadReceipts";
+
+function spawnSubagentDeclaredPaths(call: RuntimeV2NormalizedToolCall): string[] {
+  const paths: string[] = [];
+  for (const field of ["required_paths", "allowed_paths"] as const) {
+    const raw = call.arguments[field];
+    const items = Array.isArray(raw)
+      ? raw.map((item) => String(item || ""))
+      : typeof raw === "string"
+        ? raw.split(/[,\n]/)
+        : [];
+    for (const item of items) {
+      const trimmed = item.trim();
+      if (trimmed) paths.push(trimmed);
+    }
+  }
+  return [...new Set(paths)];
+}
 
 export {
   completedRuntimeV2ProviderToolCallIdentities,
@@ -160,6 +178,90 @@ export function boundRuntimeV2ProviderToolCalls(
       ...(primaryResult.freshReadCalls ? { freshReadCalls: primaryResult.freshReadCalls } : {}),
       selection: primaryResult.selection,
     };
+  }
+  const hasMixedSpawn =
+    calls.some((call) => call.name === "spawn_subagent") &&
+    calls.some((call) => FILE_EDIT_TOOL_NAMES.has(call.name)) &&
+    calls.every((call) =>
+      call.name === "spawn_subagent" ||
+      FILE_EDIT_TOOL_NAMES.has(call.name) ||
+      isRuntimeV2ReadOnlyToolCall(call)
+    );
+  if (hasMixedSpawn) {
+    const primaryNonSpawn = calls.filter((call) => call.name !== "spawn_subagent");
+    const primaryResult = boundRuntimeV2ProviderToolCalls(
+      primaryNonSpawn,
+      attemptedIdentities,
+      rejectedIdentities,
+      options,
+    );
+    const hasWaitInAccepted = primaryResult.accepted.some((call) => call.name === "wait_subagents");
+    const acceptedMutationTargets = primaryResult.accepted.flatMap((call) =>
+      FILE_EDIT_TOOL_NAMES.has(call.name)
+        ? resolveWorkspaceMutationTargets(call.name, call.arguments)
+        : [],
+    );
+    const capacity = Math.max(0, Math.floor(Number(options.maxSpawnSubagents ?? 1) || 0));
+    const seenSpawnIds = new Set<string>();
+    const selectedSpawnIndices = new Set<number>();
+    let hasOverlappingNovelSpawn = false;
+    let hasNovelSpawn = false;
+    let hasEligibleSpawn = false;
+    calls.forEach((call, idx) => {
+      if (call.name !== "spawn_subagent") return;
+      const identity = runtimeV2ProviderToolCallIdentity(call);
+      if (rejectedIdentities.has(identity)) return;
+      hasEligibleSpawn = true;
+      if (attemptedIdentities.has(identity) || seenSpawnIds.has(identity)) return;
+      hasNovelSpawn = true;
+      if (acceptedMutationTargets.length > 0) {
+        const spawnPaths = spawnSubagentDeclaredPaths(call);
+        if (spawnPaths.length === 0 || !areRuntimeV2SubagentWriteScopesDisjoint(spawnPaths, acceptedMutationTargets)) {
+          hasOverlappingNovelSpawn = true;
+          return;
+        }
+      }
+      if (selectedSpawnIndices.size < capacity) {
+        seenSpawnIds.add(identity);
+        selectedSpawnIndices.add(idx);
+      }
+    });
+    if (primaryResult.accepted.length > 0 && !hasWaitInAccepted) {
+      if (selectedSpawnIndices.size > 0) {
+        const acceptedPrimary = new Set(primaryResult.accepted);
+        return {
+          accepted: calls.filter((call, idx) => selectedSpawnIndices.has(idx) || acceptedPrimary.has(call)),
+          discarded: calls.filter((call, idx) => !selectedSpawnIndices.has(idx) && !acceptedPrimary.has(call)),
+          ...(primaryResult.freshReadCalls ? { freshReadCalls: primaryResult.freshReadCalls } : {}),
+          selection: "collaboration_batch",
+        };
+      }
+      if (!hasOverlappingNovelSpawn) {
+        const acceptedPrimary = new Set(primaryResult.accepted);
+        return {
+          accepted: calls.filter((call) => acceptedPrimary.has(call)),
+          discarded: calls.filter((call) => !acceptedPrimary.has(call)),
+          ...(primaryResult.freshReadCalls ? { freshReadCalls: primaryResult.freshReadCalls } : {}),
+          selection: primaryResult.selection,
+        };
+      }
+    } else if (primaryResult.accepted.length === 0) {
+      if (selectedSpawnIndices.size > 0) {
+        return {
+          accepted: calls.filter((_, idx) => selectedSpawnIndices.has(idx)),
+          discarded: calls.filter((_, idx) => !selectedSpawnIndices.has(idx)),
+          selection: selectedSpawnIndices.size > 1
+            ? "collaboration_batch"
+            : selectedSpawnIndices.has(0) ? "first" : "first_novel_after_attempt",
+        };
+      }
+      if (!hasEligibleSpawn) {
+        return { accepted: [], discarded: [...calls], selection: "all_rejected" };
+      }
+      if (!hasNovelSpawn) {
+        return { accepted: [], discarded: [...calls], selection: "all_attempted" };
+      }
+    }
   }
   const identities = calls.map(runtimeV2ProviderToolCallIdentity);
   const eligibleIndices = identities.flatMap((id, index) => rejectedIdentities.has(id) ? [] : [index]);

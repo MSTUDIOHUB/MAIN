@@ -3009,6 +3009,40 @@ fn enclosing_html_end(contents: &str, tags: &Regex) -> Option<(usize, usize)> {
     None
 }
 
+pub struct RawFetchedBytes {
+    pub final_url: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
+pub async fn fetch_url_raw_bytes(url: &str, max_bytes: usize) -> Result<RawFetchedBytes, String> {
+    let requested_url = validate_http_url(url)?.to_string();
+    crate::network_guard::validate_network_url(&requested_url)
+        .map_err(|err| format!("NETWORK_GUARD_DENIED: {err}"))?;
+    let response = crate::send_guarded_public_get(&requested_url, USER_AGENT, Duration::from_secs(30))
+        .await
+        .map_err(|error| format!("Network request failed: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP request failed with status {status}"));
+    }
+    let final_url = response.url().to_string();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let (bytes, truncated) = read_limited_response(response, max_bytes, false).await?;
+    Ok(RawFetchedBytes {
+        final_url,
+        content_type,
+        bytes,
+        truncated,
+    })
+}
+
 pub async fn fetch_page_raw(url: &str) -> Result<WebFetchResponse, String> {
     let requested_url = validate_http_url(url)?.to_string();
     crate::network_guard::validate_network_url(&requested_url)

@@ -228,4 +228,7 @@ test('async live appends preserve the replay digest and reject stale writes', as
   }
   const encoded = runtime.serializeRuntimeV2CheckpointMap({ turn: base }).turn;
   assert.equal(runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(encoded)), turn).aggregateDigest, base.aggregateDigest);
+  const encodedAgain = runtime.serializeRuntimeV2CheckpointMap({ turn: base }).turn;
+  assert.strictEqual(encodedAgain, encoded, "unchanged immutable checkpoints reuse the cached serialized entry");
+  assert.deepEqual(encodedAgain, encoded);
 });

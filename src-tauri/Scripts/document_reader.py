@@ -4,15 +4,11 @@ from datetime import date, datetime
 from html.parser import HTMLParser
 import json
 import os
+import re
 import sys
 import warnings
 from pathlib import Path
 from typing import Any
-
-from docx import Document
-from openpyxl import load_workbook
-from openpyxl.utils import get_column_letter
-from pypdf import PdfReader
 
 
 SUPPORTED_EXTENSIONS = {
@@ -58,6 +54,105 @@ SKIP_DIRS = {
     ".dart_tool",
     ".fvm",
 }
+
+
+_CID_PATTERN = re.compile(r"\(cid:\d+\)")
+
+
+def _is_pua(ch: str) -> bool:
+    code = ord(ch)
+    return (0xE000 <= code <= 0xF8FF) or (0xF0000 <= code <= 0xFFFFD) or (0x100000 <= code <= 0x10FFFD)
+
+
+def _is_readable_char(ch: str) -> bool:
+    code = ord(ch)
+    if code < 128:
+        return 32 <= code <= 126
+    if (
+        0x2E80 <= code <= 0x2EFF
+        or 0x3000 <= code <= 0x303F
+        or 0x3040 <= code <= 0x30FF
+        or 0x3130 <= code <= 0x318F
+        or 0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7AF
+        or 0xF900 <= code <= 0xFAFF
+        or 0xFF00 <= code <= 0xFFEF
+        or 0x20000 <= code <= 0x323AF
+        or 0x00C0 <= code <= 0x024F
+        or 0x0370 <= code <= 0x052F
+        or 0x2000 <= code <= 0x206F
+        or 0x2100 <= code <= 0x27BF
+    ):
+        return True
+    return ch.isalnum() and not _is_pua(ch)
+
+
+def evaluate_text_quality(text: str) -> dict[str, Any]:
+    non_ws = 0
+    readable = 0
+    replacement = 0
+    pua = 0
+    control = 0
+    for ch in text:
+        if ch.isspace():
+            continue
+        non_ws += 1
+        if ch == "\ufffd":
+            replacement += 1
+        elif _is_pua(ch):
+            pua += 1
+        elif ord(ch) < 32 and ch not in ("\n", "\r", "\t"):
+            control += 1
+        elif _is_readable_char(ch):
+            readable += 1
+    if non_ws == 0:
+        return {"isEmpty": True, "isGarbled": False, "score": 0.0}
+    cid_count = len(_CID_PATTERN.findall(text))
+    readable_ratio = readable / non_ws
+    replacement_ratio = replacement / non_ws
+    pua_ratio = pua / non_ws
+    control_ratio = control / non_ws
+    cid_ratio = (cid_count * 6) / non_ws
+    garbled = (
+        replacement_ratio > 0.05
+        or (replacement >= 4 and replacement_ratio > 0.02)
+        or pua_ratio > 0.08
+        or (pua >= 6 and pua_ratio > 0.03)
+        or control_ratio > 0.03
+        or (cid_count >= 3 and cid_ratio > 0.15)
+        or (non_ws >= 16 and readable_ratio < 0.45)
+    )
+    score = 0.0 if garbled else max(
+        0.0,
+        min(1.0, readable_ratio - replacement_ratio * 2.5 - pua_ratio * 2.0 - control_ratio * 3.0 - min(cid_ratio, 1.0) * 1.5),
+    )
+    return {"isEmpty": False, "isGarbled": garbled, "score": score}
+
+
+def detect_text_encoding(path: Path) -> str:
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    for enc in ("utf-8", "gb18030", "big5", "shift_jis"):
+        try:
+            decoded = raw.decode(enc)
+            if not evaluate_text_quality(decoded)["isGarbled"]:
+                return enc
+        except UnicodeDecodeError:
+            continue
+    return "latin-1"
+
+
+def read_text_auto_encoding(path: Path) -> tuple[str, str]:
+    enc = detect_text_encoding(path)
+    raw = path.read_bytes()
+    try:
+        return raw.decode(enc), enc
+    except Exception:
+        return raw.decode("utf-8", errors="replace"), "utf-8-lossy"
 
 
 def normalize_text(text: str) -> str:
@@ -260,7 +355,10 @@ def build_result(
     metadata = dict(metadata)
     metadata["blockCount"] = len(blocks)
     if document_type == "pdf" and not content:
-        metadata["warning"] = "No text extracted. This PDF may be image-based and require OCR."
+        if metadata.get("qualityStatus") == "garbled":
+            metadata["warning"] = "PDF text appears garbled due to broken font encoding or CMap. Convert to EPUB or run OCR."
+        else:
+            metadata["warning"] = "No text extracted. This PDF may be image-based and require OCR."
     return {
         "path": relative_path(path, workspace_root),
         "documentType": document_type,
@@ -288,14 +386,17 @@ def load_tabular_frame(
 
     if suffix in {".csv", ".tsv"}:
         separator = "\t" if suffix == ".tsv" else ","
+        encoding = detect_text_encoding(path)
         frame = pd.read_csv(
             str(path),
             sep=separator,
+            encoding=encoding,
             keep_default_na=True,
             low_memory=False,
         )
         frame.columns = [stringify_value(column) for column in frame.columns.tolist()]
         metadata["sheetName"] = None
+        metadata["encoding"] = encoding
         return frame, path.stem, metadata
 
     if suffix == ".xlsx":
@@ -1042,28 +1143,113 @@ def extract_pdf(
     max_chars: int,
     max_blocks: int,
 ) -> dict[str, Any]:
-    reader = PdfReader(str(path))
+    engines: list[tuple[str, list[str]]] = []
+    title: str | None = None
+    total_pages = 0
+
+    try:
+        import pypdfium2 as pdfium  # pylint: disable=import-outside-toplevel
+        pdf_doc = pdfium.PdfDocument(str(path))
+        pages_text: list[str] = []
+        for idx in range(len(pdf_doc)):
+            page = pdf_doc[idx]
+            textpage = page.get_textpage()
+            try:
+                pages_text.append(normalize_text(textpage.get_text_range() or ""))
+            finally:
+                textpage.close()
+                page.close()
+        total_pages = max(total_pages, len(pages_text))
+        engines.append(("pypdfium2", pages_text))
+        pdf_doc.close()
+    except Exception:
+        pass
+
+    def _need_more_engines(current_engines: list[tuple[str, list[str]]]) -> bool:
+        if not current_engines:
+            return True
+        _, texts = current_engines[0]
+        if not texts:
+            return True
+        for page_text in texts:
+            q = evaluate_text_quality(page_text)
+            if q["isEmpty"] or q["isGarbled"] or q["score"] < 0.75:
+                return True
+        return False
+
+    if _need_more_engines(engines):
+        try:
+            import pdfplumber  # pylint: disable=import-outside-toplevel
+            with pdfplumber.open(str(path)) as plumber_pdf:
+                pages_text = [normalize_text(page.extract_text() or "") for page in plumber_pdf.pages]
+                total_pages = max(total_pages, len(pages_text))
+                engines.append(("pdfplumber", pages_text))
+        except Exception:
+            pass
+
+    if _need_more_engines(engines):
+        try:
+            from pypdf import PdfReader  # pylint: disable=import-outside-toplevel
+            reader = PdfReader(str(path))
+            pages_text = [normalize_text(page.extract_text() or "") for page in reader.pages]
+            total_pages = max(total_pages, len(pages_text))
+            if reader.metadata and getattr(reader.metadata, "title", None):
+                candidate = str(reader.metadata.title).strip()
+                title = candidate if candidate and candidate.lower() != "untitled" else None
+            engines.append(("pypdf", pages_text))
+        except Exception:
+            pass
+
+    if not engines:
+        raise RuntimeError("No PDF parser available (install pypdfium2, pdfplumber, or pypdf).")
+
     blocks: list[dict[str, Any]] = []
-    for page_index, page in enumerate(reader.pages, start=1):
-        text = normalize_text(page.extract_text() or "")
-        if not text:
+    used_engines: set[str] = set()
+    garbled_pages = 0
+    for page_idx in range(total_pages):
+        best_text = ""
+        best_quality = {"isEmpty": True, "isGarbled": False, "score": 0.0}
+        best_engine = ""
+        for eng_name, texts in engines:
+            if page_idx >= len(texts):
+                continue
+            cand = texts[page_idx]
+            q = evaluate_text_quality(cand)
+            if (not q["isEmpty"] and not q["isGarbled"] and q["score"] > best_quality["score"]) or (
+                best_quality["isEmpty"] and not q["isEmpty"]
+            ):
+                best_text = cand
+                best_quality = q
+                best_engine = eng_name
+        if best_quality["isEmpty"]:
             continue
+        if best_quality["isGarbled"]:
+            garbled_pages += 1
+            continue
+        if best_engine:
+            used_engines.add(best_engine)
+        page_num = page_idx + 1
         blocks.append(
             {
                 "kind": "page",
-                "sourceLabel": f"Page {page_index}",
-                "page": page_index,
-                "text": text,
+                "sourceLabel": f"Page {page_num}",
+                "page": page_num,
+                "text": best_text,
             }
         )
 
+    quality_status = (
+        "garbled" if not blocks and garbled_pages > 0
+        else "needs_ocr" if not blocks
+        else "partial" if garbled_pages > 0
+        else "clean"
+    )
     metadata = {
-        "pageCount": len(reader.pages),
+        "pageCount": total_pages,
+        "engine": "+".join(sorted(used_engines)) if used_engines else engines[0][0],
+        "garbledPages": garbled_pages,
+        "qualityStatus": quality_status,
     }
-    title = None
-    if reader.metadata and getattr(reader.metadata, "title", None):
-        candidate = str(reader.metadata.title).strip()
-        title = candidate if candidate and candidate.lower() != "untitled" else None
     return build_result(
         path=path,
         workspace_root=workspace_root,
@@ -1082,6 +1268,7 @@ def extract_docx(
     max_chars: int,
     max_blocks: int,
 ) -> dict[str, Any]:
+    from docx import Document  # pylint: disable=import-outside-toplevel
     doc = Document(str(path))
     blocks: list[dict[str, Any]] = []
 
@@ -1141,6 +1328,7 @@ def rows_to_sheet_blocks(
     rows: list[tuple[int, list[str]]],
     chunk_size: int = 40,
 ) -> list[dict[str, Any]]:
+    from openpyxl.utils import get_column_letter  # pylint: disable=import-outside-toplevel
     blocks: list[dict[str, Any]] = []
     for start in range(0, len(rows), chunk_size):
         chunk = rows[start:start + chunk_size]
@@ -1194,6 +1382,7 @@ def extract_xlsx(
             "columns": [str(column) for column in frame.columns.tolist()],
         }
     else:
+        from openpyxl import load_workbook  # pylint: disable=import-outside-toplevel
         workbook = load_workbook(filename=str(path), read_only=True, data_only=True)
         blocks = []
         sheet_names: list[str] = []
@@ -1342,7 +1531,7 @@ def extract_text_document(
     max_chars: int,
     max_blocks: int,
 ) -> dict[str, Any]:
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text, encoding = read_text_auto_encoding(path)
     segments = [normalize_text(segment) for segment in text.split("\n\n")]
     blocks = []
     for index, segment in enumerate(segments, start=1):
@@ -1358,6 +1547,7 @@ def extract_text_document(
 
     metadata = {
         "extension": path.suffix.lower(),
+        "encoding": encoding,
     }
     return build_result(
         path=path,
@@ -1377,7 +1567,7 @@ def extract_html_document(
     max_chars: int,
     max_blocks: int,
 ) -> dict[str, Any]:
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    raw, encoding = read_text_auto_encoding(path)
     parser = HtmlTextExtractor()
     parser.feed(raw)
     text = parser.text()
@@ -1396,6 +1586,7 @@ def extract_html_document(
 
     metadata = {
         "extension": path.suffix.lower(),
+        "encoding": encoding,
     }
     return build_result(
         path=path,

@@ -5450,8 +5450,13 @@ fn project_session_store_error(error: SessionStoreError) -> String {
     })
 }
 
-fn open_project_session_store(app: &AppHandle) -> Result<SessionStore, String> {
-    let path = app
+static PROJECT_SESSION_STORES: OnceLock<Mutex<HashMap<PathBuf, Arc<SessionStore>>>> =
+    OnceLock::new();
+static LEGACY_IMPORTED_WORKSPACES: OnceLock<Mutex<HashSet<(PathBuf, String)>>> =
+    OnceLock::new();
+
+fn project_session_store_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
         .path()
         .app_data_dir()
         .map_err(|error| {
@@ -5463,8 +5468,22 @@ fn open_project_session_store(app: &AppHandle) -> Result<SessionStore, String> {
             )
         })?
         .join("sessions")
-        .join("session-store.sqlite3");
-    SessionStore::open(path).map_err(project_session_store_error)
+        .join("session-store.sqlite3"))
+}
+
+fn open_project_session_store_at_path(path: PathBuf) -> Result<Arc<SessionStore>, String> {
+    let cache = PROJECT_SESSION_STORES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = guard.get(&path) {
+        return Ok(Arc::clone(existing));
+    }
+    let store = Arc::new(SessionStore::open(&path).map_err(project_session_store_error)?);
+    guard.insert(path, Arc::clone(&store));
+    Ok(store)
+}
+
+fn open_project_session_store(app: &AppHandle) -> Result<Arc<SessionStore>, String> {
+    open_project_session_store_at_path(project_session_store_path(app)?)
 }
 
 fn project_session_now_ms() -> i64 {
@@ -5594,11 +5613,31 @@ fn import_legacy_project_sessions_if_needed(
     workspace: &str,
 ) -> Result<(), String> {
     let workspace_root = normalize_workspace_for_sessions(workspace);
+    let import_key = project_session_store_path(app)
+        .ok()
+        .map(|path| (path, workspace_root.clone()));
+    if let Some(key) = &import_key {
+        let imported = LEGACY_IMPORTED_WORKSPACES.get_or_init(|| Mutex::new(HashSet::new()));
+        if imported
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(key)
+        {
+            return Ok(());
+        }
+    }
     if store
         .get_legacy_workspace_import(&workspace_root)
         .map_err(project_session_store_error)?
         .is_some()
     {
+        if let Some(key) = import_key {
+            LEGACY_IMPORTED_WORKSPACES
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(key);
+        }
         return Ok(());
     }
 
@@ -5658,6 +5697,13 @@ fn import_legacy_project_sessions_if_needed(
             imported_sessions,
         })
         .map_err(project_session_store_error)?;
+    if let Some(key) = import_key {
+        LEGACY_IMPORTED_WORKSPACES
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key);
+    }
     Ok(())
 }
 
@@ -6059,6 +6105,7 @@ fn save_project_session(
     workspace: String,
     session: Value,
     mutation_deadline_ms: Option<i64>,
+    compact_response: Option<bool>,
 ) -> Result<Value, String> {
     if !session.is_object() {
         return Err(project_session_error(
@@ -6132,7 +6179,11 @@ fn save_project_session(
             mutation_deadline_ms,
         )
         .map_err(project_session_store_error)?;
-    project_session_snapshot_from_record(result.snapshot)
+    if compact_response.unwrap_or(false) {
+        project_session_list_snapshot(result.snapshot)
+    } else {
+        project_session_snapshot_from_record(result.snapshot)
+    }
 }
 
 #[tauri::command]
@@ -12512,12 +12563,45 @@ fn read_document(
         return Err("read_document 目标不是文件".to_string());
     }
 
+    let resolved_max_chars = max_chars.unwrap_or(6_000).clamp(500, 20_000);
+    let resolved_max_blocks = max_blocks.unwrap_or(24).clamp(1, 100);
+    let has_tabular_window = sheet.is_some() || row_offset.unwrap_or(0) > 0 || max_rows.is_some();
+    let ext = real_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !has_tabular_window
+        && matches!(
+            ext.as_str(),
+            "epub" | "pptx" | "pdf" | "docx" | "xlsx" | "csv" | "tsv" | "html" | "htm" | "md" | "markdown" | "txt" | "rst"
+        )
+    {
+        let fallback_ws = workspace.to_path_buf();
+        return knowledge::extractor::extract_document_native_first(
+            &real_path,
+            resolved_max_chars,
+            resolved_max_blocks,
+            |fallback_path| {
+                let payload = json!({
+                    "command": "read_document",
+                    "workspaceRoot": fallback_ws.to_string_lossy().to_string(),
+                    "path": fallback_path.to_string_lossy().to_string(),
+                    "maxChars": resolved_max_chars,
+                    "maxBlocks": resolved_max_blocks,
+                });
+                run_document_reader(&fallback_ws, &payload)
+            },
+        );
+    }
+
     let payload = json!({
         "command": "read_document",
         "workspaceRoot": workspace.to_string_lossy().to_string(),
         "path": real_path.to_string_lossy().to_string(),
-        "maxChars": max_chars.unwrap_or(6_000).clamp(500, 20_000),
-        "maxBlocks": max_blocks.unwrap_or(24).clamp(1, 100),
+        "maxChars": resolved_max_chars,
+        "maxBlocks": resolved_max_blocks,
         "rowOffset": row_offset.unwrap_or(0),
         "maxRows": max_rows,
         "sheet": sheet,
@@ -12666,15 +12750,85 @@ fn resolve_knowledge_import_path(
 }
 
 fn extract_document_for_knowledge(storage_path: &Path) -> Result<Value, String> {
-    let workspace_root = storage_path.parent().unwrap_or_else(|| Path::new("."));
-    let payload = json!({
-        "command": "read_document",
-        "workspaceRoot": workspace_root.to_string_lossy().to_string(),
-        "path": storage_path.to_string_lossy().to_string(),
-        "maxChars": 5_000_000,
-        "maxBlocks": 20_000,
-    });
-    run_document_reader(workspace_root, &payload)
+    let workspace_root = storage_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    knowledge::extractor::extract_document_native_first(
+        storage_path,
+        5_000_000,
+        20_000,
+        |fallback_path| {
+            let payload = json!({
+                "command": "read_document",
+                "workspaceRoot": workspace_root.to_string_lossy().to_string(),
+                "path": fallback_path.to_string_lossy().to_string(),
+                "maxChars": 5_000_000,
+                "maxBlocks": 20_000,
+            });
+            run_document_reader(&workspace_root, &payload)
+        },
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KnowledgeBatchImportResult {
+    base: knowledge::KnowledgeBase,
+    imported: usize,
+    deduped: usize,
+    failed: usize,
+    skipped: usize,
+    errors: Vec<String>,
+}
+
+fn is_binary_document_url_path(url: &url::Url) -> Option<&'static str> {
+    let path = url.path().to_ascii_lowercase();
+    for (suffix, ext) in [
+        (".pdf", ".pdf"),
+        (".epub", ".epub"),
+        (".docx", ".docx"),
+        (".pptx", ".pptx"),
+        (".xlsx", ".xlsx"),
+    ] {
+        if path.ends_with(suffix) {
+            return Some(ext);
+        }
+    }
+    None
+}
+
+fn binary_document_ext_from_content_type(content_type: &str) -> Option<&'static str> {
+    let lower = content_type.to_ascii_lowercase();
+    if lower.contains("application/pdf") {
+        Some(".pdf")
+    } else if lower.contains("application/epub+zip") {
+        Some(".epub")
+    } else if lower.contains("wordprocessingml.document") {
+        Some(".docx")
+    } else if lower.contains("presentationml.presentation") {
+        Some(".pptx")
+    } else if lower.contains("spreadsheetml.sheet") {
+        Some(".xlsx")
+    } else {
+        None
+    }
+}
+
+fn binary_document_ext_from_magic(bytes: &[u8], hint: Option<&'static str>) -> Option<&'static str> {
+    if bytes.starts_with(b"%PDF-") {
+        return Some(".pdf");
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        if let Some(ext @ (".epub" | ".docx" | ".pptx" | ".xlsx")) = hint {
+            return Some(ext);
+        }
+        // Check for uncompressed EPUB mimetype marker near start of zip.
+        if bytes.len() > 64 && bytes[..bytes.len().min(128)].windows(20).any(|w| w == b"application/epub+zip") {
+            return Some(".epub");
+        }
+    }
+    hint
 }
 
 fn copy_knowledge_source_to_store(
@@ -12765,9 +12919,9 @@ fn knowledge_list_sources(
 }
 
 #[tauri::command]
-fn knowledge_import_source(
+async fn knowledge_import_source(
     app: AppHandle,
-    state: State<WorkspaceState>,
+    state: State<'_, WorkspaceState>,
     kb_id: String,
     path: String,
     workspace: Option<String>,
@@ -12781,27 +12935,395 @@ fn knowledge_import_source(
     }
     let source_path = resolve_knowledge_import_path(&state, &path, workspace)?;
     let storage_path = copy_knowledge_source_to_store(&app_data_dir, &kb_id, &source_path)?;
-    let extracted = match extract_document_for_knowledge(&storage_path) {
-        Ok(extracted) => extracted,
-        Err(error) => {
-            knowledge::record_source_failure(
-                &app_data_dir,
-                &kb_id,
-                &source_path,
-                &storage_path,
-                &error,
-            )?;
-            return Err(error);
+    tokio::task::spawn_blocking(move || {
+        let extracted = match extract_document_for_knowledge(&storage_path) {
+            Ok(extracted) => extracted,
+            Err(error) => {
+                knowledge::record_source_failure(
+                    &app_data_dir,
+                    &kb_id,
+                    &source_path,
+                    &storage_path,
+                    &error,
+                )?;
+                return Err(error);
+            }
+        };
+        knowledge::index_extracted_source(
+            &app_data_dir,
+            &kb_id,
+            &source_path,
+            &storage_path,
+            &extracted,
+            false,
+        )
+    })
+    .await
+    .map_err(|e| format!("知识库导入任务异常: {e}"))?
+}
+
+fn should_skip_knowledge_walk_dir(entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return false;
+    }
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    name.starts_with('.')
+        || matches!(
+            name.as_ref(),
+            "node_modules" | "target" | "dist" | "build" | "__pycache__" | "Library" | "Temp" | "Obj" | "obj" | "bin"
+        )
+}
+
+#[tauri::command]
+async fn knowledge_import_sources(
+    app: AppHandle,
+    state: State<'_, WorkspaceState>,
+    kb_id: String,
+    paths: Vec<String>,
+    workspace: Option<String>,
+) -> Result<KnowledgeBatchImportResult, String> {
+    let app_data_dir = knowledge_app_data_dir(&app, &state)?;
+    if let Some(ref ws) = workspace {
+        knowledge::migration::migrate_legacy_root(&app_data_dir, &PathBuf::from(ws).join(".MAIN"))?;
+    }
+    knowledge::get_knowledge_base(&app_data_dir, &kb_id)?;
+    set_import_cancelled(&kb_id, false);
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut skipped = 0usize;
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+
+    for raw_path in paths {
+        let resolved = match resolve_knowledge_import_path(&state, &raw_path, workspace.clone()) {
+            Ok(p) => p,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        if resolved.is_file() {
+            let ext = resolved
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if knowledge::extractor::is_supported_extension(ext) && seen_files.insert(resolved.clone()) {
+                files.push(resolved);
+            } else {
+                skipped += 1;
+            }
+        } else if resolved.is_dir() {
+            let walker = walkdir::WalkDir::new(&resolved)
+                .into_iter()
+                .filter_entry(|e| !should_skip_knowledge_walk_dir(e));
+            for entry in walker.flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path().to_path_buf();
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if knowledge::extractor::is_supported_extension(ext) && seen_files.insert(p.clone()) {
+                    files.push(p);
+                } else {
+                    skipped += 1;
+                }
+            }
         }
+    }
+
+    let total = files.len();
+    let mut imported = 0usize;
+    let mut deduped = 0usize;
+    let mut failed = 0usize;
+    let mut errors = Vec::new();
+    let mut cancelled = false;
+
+    for (idx, source_path) in files.into_iter().enumerate() {
+        if is_import_cancelled(&kb_id) {
+            cancelled = true;
+            break;
+        }
+        let file_name = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("source")
+            .to_string();
+        let _ = app.emit(
+            "knowledge-import-progress",
+            json!({
+                "kbId": kb_id,
+                "status": "importing",
+                "fileName": file_name,
+                "current": idx + 1,
+                "total": total,
+            }),
+        );
+        let storage_path = match copy_knowledge_source_to_store(&app_data_dir, &kb_id, &source_path) {
+            Ok(p) => p,
+            Err(err) => {
+                failed += 1;
+                errors.push(format!("{file_name}: {err}"));
+                continue;
+            }
+        };
+        let app_data_clone = app_data_dir.clone();
+        let kb_id_clone = kb_id.clone();
+        let src_clone = source_path.clone();
+        let st_clone = storage_path.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let extracted = match extract_document_for_knowledge(&st_clone) {
+                Ok(val) => val,
+                Err(error) => {
+                    let _ = knowledge::record_source_failure(
+                        &app_data_clone,
+                        &kb_id_clone,
+                        &src_clone,
+                        &st_clone,
+                        &error,
+                    );
+                    return Err(error);
+                }
+            };
+            knowledge::index_extracted_source(
+                &app_data_clone,
+                &kb_id_clone,
+                &src_clone,
+                &st_clone,
+                &extracted,
+                false,
+            )
+        })
+        .await
+        .map_err(|e| format!("导入任务异常: {e}"))?;
+
+        match outcome {
+            Ok(res) => {
+                if res.deduped {
+                    deduped += 1;
+                } else {
+                    imported += 1;
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                errors.push(format!("{file_name}: {err}"));
+            }
+        }
+    }
+
+    let final_status = if cancelled {
+        "cancelled"
+    } else if failed > 0 && imported == 0 && deduped == 0 {
+        "error"
+    } else {
+        "done"
     };
-    knowledge::index_extracted_source(
+    let _ = app.emit(
+        "knowledge-import-progress",
+        json!({
+            "kbId": kb_id,
+            "status": final_status,
+            "current": total,
+            "total": total,
+            "error": errors.first(),
+        }),
+    );
+
+    let base = knowledge::get_knowledge_base(&app_data_dir, &kb_id)?;
+    Ok(KnowledgeBatchImportResult {
+        base,
+        imported,
+        deduped,
+        failed,
+        skipped,
+        errors,
+    })
+}
+
+#[tauri::command]
+fn knowledge_cancel_import(kb_id: String) -> Result<(), String> {
+    set_import_cancelled(&kb_id, true);
+    Ok(())
+}
+
+#[tauri::command]
+fn knowledge_delete_source(
+    app: AppHandle,
+    state: State<'_, WorkspaceState>,
+    kb_id: String,
+    source_id: String,
+) -> Result<knowledge::KnowledgeBase, String> {
+    let app_data_dir = knowledge_app_data_dir(&app, &state)?;
+    knowledge::delete_source(&app_data_dir, &kb_id, &source_id)
+}
+
+#[tauri::command]
+async fn knowledge_reindex_source(
+    app: AppHandle,
+    state: State<'_, WorkspaceState>,
+    kb_id: String,
+    source_id: String,
+) -> Result<knowledge::KnowledgeImportResult, String> {
+    let app_data_dir = knowledge_app_data_dir(&app, &state)?;
+    let stored = knowledge::get_stored_source(&app_data_dir, &kb_id, &source_id)?;
+    if !stored.storage_path.exists() {
+        let error = "知识库来源副本不存在，未能重新索引";
+        knowledge::mark_source_failure(&app_data_dir, &kb_id, &stored.source.id, error)?;
+        return Err(error.into());
+    }
+    let expected_root = knowledge::source_storage_dir(&app_data_dir, &kb_id)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let actual = stored
+        .storage_path
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !actual.starts_with(&expected_root) {
+        return Err("KNOWLEDGE_UNTRUSTED_SOURCE_PATH".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut extracted = match extract_document_for_knowledge(&actual) {
+            Ok(extracted) => extracted,
+            Err(error) => {
+                knowledge::mark_source_failure(&app_data_dir, &kb_id, &stored.source.id, &error)?;
+                return Err(error);
+            }
+        };
+        if knowledge::file_hash(&actual)? == stored.source.hash {
+            if let Some(previous) = stored.source.metadata.get("metadata") {
+                if let Some(metadata) = extracted.as_object_mut() {
+                    let mut merged = previous.clone();
+                    if let (Some(prev_obj), Some(new_obj)) = (
+                        merged.as_object_mut(),
+                        metadata.get("metadata").and_then(Value::as_object),
+                    ) {
+                        for (k, v) in new_obj {
+                            prev_obj.insert(k.clone(), v.clone());
+                        }
+                        prev_obj.remove("importError");
+                    }
+                    metadata.insert("metadata".into(), merged);
+                }
+            }
+        }
+        let original_path = PathBuf::from(&stored.source.original_path);
+        knowledge::index_extracted_source(
+            &app_data_dir,
+            &kb_id,
+            &original_path,
+            &stored.storage_path,
+            &extracted,
+            true,
+        )
+    })
+    .await
+    .map_err(|e| format!("重新索引任务异常: {e}"))?
+}
+
+#[tauri::command]
+fn knowledge_inspect_source(
+    app: AppHandle,
+    state: State<'_, WorkspaceState>,
+    kb_id: String,
+    source_id: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<knowledge::KnowledgeSourceInspection, String> {
+    let app_data_dir = knowledge_app_data_dir(&app, &state)?;
+    knowledge::inspect_source(
         &app_data_dir,
         &kb_id,
-        &source_path,
-        &storage_path,
-        &extracted,
-        false,
+        &source_id,
+        offset.unwrap_or(0),
+        limit.unwrap_or(10),
     )
+}
+
+#[tauri::command]
+fn knowledge_get_embedding_config(
+    app: AppHandle,
+    state: State<'_, WorkspaceState>,
+) -> Result<knowledge::embeddings::KnowledgeEmbeddingConfigView, String> {
+    let app_data_dir = knowledge_app_data_dir(&app, &state)?;
+    let cfg = knowledge::embeddings::load_embedding_config(&app_data_dir);
+    Ok(knowledge::embeddings::KnowledgeEmbeddingConfigView::from(&cfg))
+}
+
+#[tauri::command]
+fn knowledge_set_embedding_config(
+    app: AppHandle,
+    state: State<'_, WorkspaceState>,
+    enabled: bool,
+    endpoint: String,
+    model: String,
+    api_key: Option<String>,
+    clear_api_key: Option<bool>,
+) -> Result<knowledge::embeddings::KnowledgeEmbeddingConfigView, String> {
+    let app_data_dir = knowledge_app_data_dir(&app, &state)?;
+    knowledge::embeddings::save_embedding_config(
+        &app_data_dir,
+        enabled,
+        endpoint,
+        model,
+        api_key,
+        clear_api_key.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+async fn knowledge_generate_embeddings(
+    app: AppHandle,
+    state: State<'_, WorkspaceState>,
+    kb_id: String,
+    force: Option<bool>,
+) -> Result<knowledge::KnowledgeBase, String> {
+    let app_data_dir = knowledge_app_data_dir(&app, &state)?;
+    let cfg = knowledge::embeddings::load_embedding_config(&app_data_dir);
+    if !cfg.enabled || cfg.endpoint.trim().is_empty() || cfg.model.trim().is_empty() {
+        return Err("请先启用并配置语义向量模型的 Endpoint 与模型名称。".into());
+    }
+    knowledge::get_knowledge_base(&app_data_dir, &kb_id)?;
+    set_import_cancelled(&kb_id, false);
+    let pending = knowledge::list_chunks_for_embedding(&app_data_dir, &kb_id, force.unwrap_or(false))?;
+    let total = pending.len();
+    if total == 0 {
+        let _ = app.emit(
+            "knowledge-embedding-progress",
+            json!({ "kbId": kb_id, "current": 0, "total": 0, "status": "done" }),
+        );
+        return knowledge::get_knowledge_base(&app_data_dir, &kb_id);
+    }
+
+    let mut completed = 0usize;
+    for batch in pending.chunks(16) {
+        if is_import_cancelled(&kb_id) {
+            let _ = app.emit(
+                "knowledge-embedding-progress",
+                json!({ "kbId": kb_id, "current": completed, "total": total, "status": "cancelled" }),
+            );
+            return Err("向量生成已取消".into());
+        }
+        let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
+        let vectors = knowledge::embeddings::embed_texts(&cfg, &texts).await?;
+        let updates: Vec<(String, Vec<f32>)> = batch
+            .iter()
+            .zip(vectors.into_iter())
+            .map(|((id, _), v)| (id.clone(), v))
+            .collect();
+        knowledge::store_chunk_embeddings(&app_data_dir, &kb_id, &cfg.model, &updates)?;
+        completed += updates.len();
+        let _ = app.emit(
+            "knowledge-embedding-progress",
+            json!({ "kbId": kb_id, "current": completed, "total": total, "status": "embedding" }),
+        );
+    }
+    let _ = app.emit(
+        "knowledge-embedding-progress",
+        json!({ "kbId": kb_id, "current": total, "total": total, "status": "done" }),
+    );
+    knowledge::get_knowledge_base(&app_data_dir, &kb_id)
 }
 
 use std::collections::VecDeque;
@@ -12952,8 +13474,145 @@ async fn knowledge_import_url(
             }),
         );
 
+        // If the URL points to a binary document (PDF/EPUB/DOCX/PPTX/XLSX), fetch raw bytes and parse natively.
+        if let Some(hint_ext) = is_binary_document_url_path(&current_url) {
+            match web_search::fetch_url_raw_bytes(&url_str, 50 * 1024 * 1024).await {
+                Ok(raw) => {
+                    if raw.truncated {
+                        import_errors.push(format!("{url_str}: 文件超过 50 MB 限制"));
+                        continue;
+                    }
+                    let ext = binary_document_ext_from_magic(
+                        &raw.bytes,
+                        binary_document_ext_from_content_type(&raw.content_type).or(Some(hint_ext)),
+                    )
+                    .unwrap_or(hint_ext);
+                    let hash = {
+                        use sha2::{Digest, Sha256};
+                        let digest = Sha256::digest(&raw.bytes);
+                        digest.iter().take(12).map(|b| format!("{b:02x}")).collect::<String>()
+                    };
+                    let url_name = current_url
+                        .path_segments()
+                        .and_then(|s| s.last())
+                        .map(knowledge::sanitize_file_name)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("document{ext}"));
+                    let file_name = if url_name.to_ascii_lowercase().ends_with(ext) {
+                        format!("{hash}_{url_name}")
+                    } else {
+                        format!("{hash}_{url_name}{ext}")
+                    };
+                    let target_dir = knowledge::source_storage_dir(&app_data_dir, &kb_id);
+                    if let Err(e) = fs::create_dir_all(&target_dir) {
+                        import_errors.push(format!("创建目录失败: {e}"));
+                        continue;
+                    }
+                    let storage_path = target_dir.join(&file_name);
+                    if let Err(e) = fs::write(&storage_path, &raw.bytes) {
+                        import_errors.push(format!("写入文件失败: {e}"));
+                        continue;
+                    }
+                    let app_data_clone = app_data_dir.clone();
+                    let kb_id_clone = kb_id.clone();
+                    let url_clone = url_str.clone();
+                    let st_clone = storage_path.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let mut extracted = match extract_document_for_knowledge(&st_clone) {
+                            Ok(val) => val,
+                            Err(err) => {
+                                let _ = knowledge::record_source_failure(
+                                    &app_data_clone,
+                                    &kb_id_clone,
+                                    Path::new(&url_clone),
+                                    &st_clone,
+                                    &err,
+                                );
+                                return Err(err);
+                            }
+                        };
+                        if let Some(obj) = extracted.as_object_mut() {
+                            let meta = obj.entry("metadata").or_insert_with(|| json!({}));
+                            if let Some(meta_obj) = meta.as_object_mut() {
+                                meta_obj.insert("sourceUrl".into(), Value::String(url_clone.clone()));
+                            }
+                        }
+                        knowledge::index_extracted_source(
+                            &app_data_clone,
+                            &kb_id_clone,
+                            Path::new(&url_clone),
+                            &st_clone,
+                            &extracted,
+                            true,
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("远程文档解析异常: {e}"))?;
+                    if let Err(err) = outcome {
+                        import_errors.push(err);
+                    }
+                }
+                Err(err) => {
+                    import_errors.push(err);
+                }
+            }
+            continue;
+        }
+
         match web_search::fetch_page_raw(&url_str).await {
             Ok(fetched) => {
+                // Guard against binary PDF/EPUB/Office URLs without a file extension in the path.
+                if let Some(bin_ext) = binary_document_ext_from_content_type(&fetched.content_type) {
+                    if let Ok(raw) = web_search::fetch_url_raw_bytes(&url_str, 50 * 1024 * 1024).await {
+                        if raw.truncated {
+                            import_errors.push(format!("{url_str}: 文件超过 50 MB 限制"));
+                            continue;
+                        }
+                        let ext = binary_document_ext_from_magic(&raw.bytes, Some(bin_ext)).unwrap_or(bin_ext);
+                        let hash = {
+                            use sha2::{Digest, Sha256};
+                            let digest = Sha256::digest(&raw.bytes);
+                            digest.iter().take(12).map(|b| format!("{b:02x}")).collect::<String>()
+                        };
+                        let target_dir = knowledge::source_storage_dir(&app_data_dir, &kb_id);
+                        if let Err(e) = fs::create_dir_all(&target_dir) {
+                            import_errors.push(format!("创建目录失败: {e}"));
+                            continue;
+                        }
+                        let storage_path = target_dir.join(format!("{hash}_document{ext}"));
+                        if let Err(e) = fs::write(&storage_path, &raw.bytes) {
+                            import_errors.push(format!("写入文件失败: {e}"));
+                            continue;
+                        }
+                        let app_data_clone = app_data_dir.clone();
+                        let kb_id_clone = kb_id.clone();
+                        let url_clone = url_str.clone();
+                        let st_clone = storage_path.clone();
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            let mut extracted = extract_document_for_knowledge(&st_clone)?;
+                            if let Some(obj) = extracted.as_object_mut() {
+                                let meta = obj.entry("metadata").or_insert_with(|| json!({}));
+                                if let Some(meta_obj) = meta.as_object_mut() {
+                                    meta_obj.insert("sourceUrl".into(), Value::String(url_clone.clone()));
+                                }
+                            }
+                            knowledge::index_extracted_source(
+                                &app_data_clone,
+                                &kb_id_clone,
+                                Path::new(&url_clone),
+                                &st_clone,
+                                &extracted,
+                                true,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("远程文档解析异常: {e}"))?;
+                        if let Err(err) = outcome {
+                            import_errors.push(err);
+                        }
+                        continue;
+                    }
+                }
                 // Determine file name & path
                 let content_bytes = fetched.content.as_bytes();
                 let hash = {
@@ -13642,6 +14301,41 @@ async fn knowledge_search(
     }
     let app_data_dir = knowledge_app_data_dir(&app, &state)?;
     let lease = ProxyRequestLease::acquire(normalize_proxy_request_id(request_id))?;
+    let resolved_policy = policy.unwrap_or_default();
+    if matches!(resolved_policy, KnowledgeLookupPolicy::Local) {
+        let has_hybrid_base = references.iter().any(|r| {
+            let kb_id = match r {
+                knowledge::KnowledgeReference::Base { kb_id, .. }
+                | knowledge::KnowledgeReference::Source { kb_id, .. } => kb_id,
+            };
+            knowledge::get_knowledge_base(&app_data_dir, kb_id)
+                .is_ok_and(|b| b.preset_id.is_none() && b.embedding_profile.starts_with("hybrid:"))
+        });
+        let query_vec = if has_hybrid_base {
+            let cfg = knowledge::embeddings::load_embedding_config(&app_data_dir);
+            if cfg.enabled && !cfg.endpoint.trim().is_empty() && !cfg.model.trim().is_empty() {
+                knowledge::embeddings::embed_texts(&cfg, &[query.clone()])
+                    .await
+                    .ok()
+                    .and_then(|mut vs| vs.pop())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let result = knowledge::search_hybrid(
+            &app_data_dir,
+            &query,
+            &references,
+            limit.unwrap_or(8),
+            query_vec.as_deref(),
+        )?;
+        if !lease.try_settle_success() {
+            return Err("Aborted".into());
+        }
+        return Ok(result);
+    }
     let config_dir = web_search_config::app_config_dir(&app).ok();
     let service_manager = app.try_state::<web_search_config::WebSearchServiceManager>();
     let transport = PublicKnowledgeTransport {
@@ -13654,7 +14348,7 @@ async fn knowledge_search(
         &query,
         &references,
         limit,
-        policy.unwrap_or_default(),
+        resolved_policy,
         &transport,
     )
     .await?;
@@ -14857,7 +15551,8 @@ pub fn run() {
                         let path = database.clone();
                         let _ = tauri::async_runtime::spawn_blocking(move || {
                             if path.is_file() {
-                                let _ = SessionStore::open(path).and_then(|db| db.expire_command_diagnostics());
+                                let _ = open_project_session_store_at_path(path)
+                                    .and_then(|db| db.expire_command_diagnostics().map_err(project_session_store_error));
                             }
                         }).await;
                         tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -15019,6 +15714,14 @@ pub fn run() {
             knowledge_delete_base,
             knowledge_list_sources,
             knowledge_import_source,
+            knowledge_import_sources,
+            knowledge_cancel_import,
+            knowledge_delete_source,
+            knowledge_reindex_source,
+            knowledge_inspect_source,
+            knowledge_get_embedding_config,
+            knowledge_set_embedding_config,
+            knowledge_generate_embeddings,
             knowledge_import_url,
             knowledge_cancel_import_url,
             knowledge_rebuild_base,
@@ -17970,6 +18673,52 @@ def global_function(x):
         assert_eq!(super::finalize_legacy_session_copy(&store,temp.path(),&key,1,&snapshot).unwrap(),0);
         assert!(fs::read_to_string(dir.join("messages.jsonl")).unwrap().contains("different ordinary history"));
         assert!(dir.join("session.json").exists());
+    }
+
+    #[test]
+    fn project_session_store_cache_and_compact_save_response() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("sessions/session-store.sqlite3");
+        let first = super::open_project_session_store_at_path(db_path.clone()).unwrap();
+        let second = super::open_project_session_store_at_path(db_path).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+        let key = crate::session_store::SessionKey {
+            workspace: "/compact-test".into(),
+            session_id: "s-compact".into(),
+        };
+        let snapshot = json!({
+            "id": "s-compact",
+            "title": "Compact Save",
+            "turnCount": 2,
+            "messageCount": 3,
+            "messages": [{"id": 1, "content": "hi"}],
+            "runtimeSnapshot": {"conversationTurns": [{"id": "t1"}, {"id": "t2"}]}
+        });
+        let saved = first
+            .compare_and_swap_session_snapshot_before(
+                crate::session_store::CompareAndSwapSessionSnapshotRequest {
+                    key: key.clone(),
+                    expected_revision: 0,
+                    snapshot: snapshot.clone(),
+                    updated_at_ms: 42,
+                },
+                None,
+            )
+            .unwrap();
+        let compact = super::project_session_list_snapshot(saved.snapshot).unwrap();
+        assert_eq!(compact["storageRevision"], 1);
+        assert_eq!(compact["storageStatus"], "ok");
+        assert_eq!(compact["turnCount"], 2);
+        assert!(compact.get("messages").is_none());
+        assert!(compact.get("runtimeSnapshot").is_none());
+
+        let loaded = super::project_session_snapshot_from_record(
+            first.get_session_snapshot(&key).unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(loaded["messages"], snapshot["messages"]);
+        assert_eq!(loaded["runtimeSnapshot"], snapshot["runtimeSnapshot"]);
     }
 
 }

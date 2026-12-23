@@ -392,7 +392,7 @@ test("optional collaboration advertises only tools actionable in this request", 
     const hint = { primaryEvidence: [{ id: "E1", path: "src/branch.ts" }] };
     const selected = collaborationSurfaceFixture(mode, { delegationHints: [hint] });
     assert.ok(selected.includes("spawn_subagent"), `${mode} exposes the evidenced proposal`);
-    assert.ok(!selected.includes("wait_subagents"), `${mode} has no task to join`);
+    assert.ok(selected.includes("wait_subagents"), `${mode} stabilizes wait_subagents alongside spawn_subagent`);
     assert.ok(!selected.includes("browser_evaluate"), "ordinary extensions still require discovery");
     assert.ok(selected.includes("read_file"));
     assert.equal(selected.includes("write_file"), mode !== "analyze", "analysis remains read-only");
@@ -413,8 +413,49 @@ test("compact collaboration tools honor eligible scope, active children, and wor
     assert.ok(!baseline.includes("wait_subagents"));
     assert.deepEqual(collaborationSurfaceFixture(mode, { collaborationPreferred: false, collaborationRequiresProposal: true }), baseline,
       "allowed optional collaboration still needs a proposal scope");
-    assert.deepEqual(collaborationSurfaceFixture(mode, { activeSubagents: [{ id: "active-child" }] }).filter(name => /subagent/.test(name)), ["wait_subagents"]);
-    assert.deepEqual(collaborationSurfaceFixture(mode, { collaborationRequired: true }).filter(name => /subagent/.test(name)), ["spawn_subagent"]);
+    assert.deepEqual(collaborationSurfaceFixture(mode, { activeSubagents: [{ id: "active-child" }] }).filter(name => /subagent/.test(name)), ["spawn_subagent", "wait_subagents"]);
+    assert.deepEqual(collaborationSurfaceFixture(mode, { activeSubagents: [{ id: "active-child" }], remainingSubagentCapacity: 0 }).filter(name => /subagent/.test(name)), ["wait_subagents"]);
+    assert.deepEqual(collaborationSurfaceFixture(mode, { collaborationRequired: true }).filter(name => /subagent/.test(name)), ["spawn_subagent", "wait_subagents"]);
+    const baseSpawnChoice = {
+      collaborationRequiresProposal: true,
+      modelDelegationAllowed: true,
+      remainingSubagentCapacity: 1,
+      delegationSourceTargets: [{ path: "a.ts", id: "a" }, { path: "b.ts", id: "b" }],
+    };
+    const spawnDef = executionToolDefinitions.runtimeV2ToolDefinitions().find(tool => tool.function.name === "spawn_subagent");
+    const waitDef = executionToolDefinitions.runtimeV2ToolDefinitions().find(tool => tool.function.name === "wait_subagents");
+    const toolsAtOpen = providerTools.selectRuntimeV2ProviderToolDefinitions({
+      ports: { context: { runWorkspace: "/fixture" } },
+      command: { ...command("observing"), payload: { ...baseSpawnChoice, mode, collaborationAllowed: true } },
+      available: [spawnDef, waitDef],
+    }).filter(tool => /subagent/.test(tool.function.name));
+    const toolsWhileFull = providerTools.selectRuntimeV2ProviderToolDefinitions({
+      ports: { context: { runWorkspace: "/fixture" } },
+      command: { ...command("observing"), payload: {
+        ...baseSpawnChoice,
+        mode,
+        collaborationAllowed: true,
+        modelDelegationAllowed: false,
+        proactiveSkipReason: "slots_in_use",
+        activeSubagents: [{ id: "active-child" }],
+      } },
+      available: [spawnDef, waitDef],
+    }).filter(tool => /subagent/.test(tool.function.name));
+    const toolsAfterSettled = providerTools.selectRuntimeV2ProviderToolDefinitions({
+      ports: { context: { runWorkspace: "/fixture" } },
+      command: { ...command("observing"), payload: {
+        ...baseSpawnChoice,
+        mode,
+        collaborationAllowed: true,
+        modelDelegationAllowed: false,
+        allSubagentsSettled: true,
+        settledSubagentCount: 1,
+      } },
+      available: [spawnDef, waitDef],
+    }).filter(tool => /subagent/.test(tool.function.name));
+    assert.deepEqual(toolsAtOpen.map(t => t.function.name), ["spawn_subagent", "wait_subagents"]);
+    assert.deepEqual(toolsWhileFull, toolsAtOpen, `${mode} keeps identical collaboration schema while slots are in use`);
+    assert.deepEqual(toolsAfterSettled, toolsAtOpen, `${mode} keeps identical collaboration schema after children settle`);
   }
   for (const [mode, options] of [
     ["chat", { workspace: "" }],
@@ -8261,7 +8302,8 @@ test("parent requests receive the exact live project-rule snapshot, not legacy m
   assert.match(runtimeSystem, /directory "src"/);
   const projected = providerHistory.providerHistory(live, ports, null, true);
   const afterEdit = projected.messages[0].content;
-  assert.doesNotMatch(afterEdit, /SHALLOW TOPOLOGY|directory "src"/);
+  assert.equal(afterEdit, runtimeSystem, "messages[0] stays byte-immutable after workspace mutations for KV cache stability");
+  assert.match(afterEdit, /SHALLOW TOPOLOGY|directory "src"/);
   assert.match(afterEdit, /language="TypeScript"/);
   assert.match(afterEdit, /Keep the toolbar public API stable/);
   assert.equal(live.messages[0].content, runtimeSystem, "the admission transcript remains unchanged");

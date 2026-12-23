@@ -323,6 +323,7 @@ async function performRuntimeV2ProviderRequest(
     globalChatRoot: input.ports.context.globalChatRoot,
     aggregate,
     preferredValidation,
+    hasBaselineTopology: Boolean(input.ports.context.projectBaselineContext?.topology.length),
     approvedPlan,
     editorInstruction: [editorGuidance.instruction, runtimeV2UnityRouteGuidance(
       aggregate, toolNames, runtimeV2WorkspaceMcpSnapshot(input.ports), input.ports.context.runWorkspace,

@@ -4,6 +4,7 @@ import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { acquireModelLane, ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
 import type { SubagentLiveProgressHandle } from "../../lib/subagentLiveProgress";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
+import { isPromptPrefillComplete } from "./executionProviderStream";
 import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
 import { boundRuntimeMessageGroupsToInputBudget, boundRuntimeMessagesToContext } from "../../lib/runtimeContextBudget";
 import { isRuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
@@ -262,6 +263,10 @@ export async function requestRuntimeV2ChildStep(input: {
                     if (!requestController.signal.aborted) output?.report(counts);
                   },
                   onLifecycle: (event) => {
+                    if (event.phase === "prompt_progress") {
+                      if (isPromptPrefillComplete(event)) activeLane.markFirstToken();
+                      return;
+                    }
                     if (event.phase !== "model_progress") return;
                     activeLane.markFirstToken();
                     const telemetry =

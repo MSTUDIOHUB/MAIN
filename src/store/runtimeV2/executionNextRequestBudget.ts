@@ -61,6 +61,7 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly sourceOnlyFrontier: boolean;
   readonly actionWindow: RuntimeV2ProviderActionWindow | null;
   readonly preferredValidation: string;
+  readonly hasBaselineTopology?: boolean;
   readonly approvedPlan: ReturnType<typeof recordApprovedPlanContext>;
   readonly fullAccess?: boolean;
   readonly globalChatRoot?: string;
@@ -246,6 +247,7 @@ export function prepareRuntimeV2DecisionInstruction(
         documentReadbackTargets: toolNames.has("read_file") ? documentReadback?.pendingTargets : undefined,
         hasReadFile: toolNames.has("read_file"),
         hasProjectSkeleton: toolNames.has("get_project_skeleton"),
+        hasBaselineTopology: input.hasBaselineTopology,
         editorDiagnosticRepair: input.editorDiagnosticRepair,
         hasMutation: hasMutationTool,
         hasCreateFile: toolNames.has("write_file"),

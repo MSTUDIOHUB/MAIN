@@ -1,7 +1,6 @@
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
 import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
-import { preferInitialSplit } from "./preferredDelegation";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { isGlobalFileTool } from "../../lib/workspaceToolScope";
 import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
@@ -62,14 +61,14 @@ export function subagentSpawnTool(
     (request.mode === "execute" || request.mode === "validate");
   const parameters = source.function.parameters;
   const properties = { ...parameters.properties };
-  const readDescription = requiresProposal && request && preferInitialSplit(request)
-    ? "User-enabled parallel investigation. Use this first for an independent component, dependency or test check while you handle another part. Assign files and a focused read-only question. The child reports evidence, you own edits."
-    : "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
+  const readDescription =
+    "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
   if (!implementationAllowed) properties.objective = {
     type: "string", description: "只读调查或复核的问题。子任务返回有依据的结论，文件修改由父任务完成。",
   };
-  if (requiresProposal && !implementationAllowed && request?.modelDelegationAllowed === true &&
-      !(Array.isArray(request.delegationHints) && request.delegationHints.length)) {
+  if (requiresProposal && !implementationAllowed &&
+      (request?.modelDelegationAllowed === true || request?.collaborationRequiresProposal === true) &&
+      !(Array.isArray(request?.delegationHints) && request.delegationHints.length)) {
     const { required_paths, objective } = properties;
     return { ...source, function: {
       ...source.function,
@@ -142,8 +141,18 @@ function runtimeV2CollaborationProviderToolNames(input: {
     return names;
   }
   const freshProposalDuringRecovery = input.actionWindow && input.command.payload.modelDelegationAllowed === true;
-  if (!freshProposalDuringRecovery && runtimeV2CanAdvertiseSubagentSpawn(input.command.payload)) names.add("spawn_subagent");
-  if (active.length > 0) names.add("wait_subagents");
+  const canSpawn = !freshProposalDuringRecovery && runtimeV2CanAdvertiseSubagentSpawn(input.command.payload);
+  const hasSettledChildren = Number(input.command.payload.settledSubagentCount) > 0 || input.command.payload.allSubagentsSettled === true;
+  const slotsTemporarilyFull = !freshProposalDuringRecovery && (
+    input.command.payload.proactiveSkipReason === "slots_in_use" ||
+    (active.length > 0 && Number(input.command.payload.remainingSubagentCapacity) > 0)
+  );
+  if (canSpawn || slotsTemporarilyFull || (!freshProposalDuringRecovery && hasSettledChildren)) {
+    names.add("spawn_subagent");
+  }
+  if (active.length > 0 || canSpawn || hasSettledChildren) {
+    names.add("wait_subagents");
+  }
   return names;
 }
 
@@ -188,7 +197,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       risk === "destructive";
   };
   const collaboration = runtimeV2CollaborationProviderToolNames(input);
-  const proposal = input.command.payload.modelDelegationAllowed === true;
+  const proposal = input.command.payload.modelDelegationAllowed === true ||
+    input.command.payload.collaborationRequiresProposal === true;
   const available = proposal || mode === "analyze"
     ? input.available.map(tool => subagentSpawnTool(tool, proposal, input.command.payload)) : input.available;
   const aggregate = typeof input.ports.get === "function"

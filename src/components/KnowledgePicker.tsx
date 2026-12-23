@@ -41,8 +41,17 @@ const KnowledgePicker = forwardRef<KnowledgePickerHandle, {
           reference: { kind: "base", kbId: base.id, indexRevision: base.indexRevision, label: base.name } });
         const result = sources[index]!;
         if (result.status === "rejected") { setError(zh ? "部分资料列表加载失败，请关闭后重试。" : "Some source lists could not be loaded. Close and retry."); continue; }
-        for (const source of result.value) next.push({ id: `source:${base.id}:${source.id}`, kind: "source", label: source.title, description: `${base.name} · ${source.provenance === "unverified_legacy" ? (language === "en" ? "Reverification needed" : "等待重新核验") : source.status}`, ready: source.status === "indexed" && source.provenance !== "unverified_legacy" && !!source.sourceRevision,
-          reference: { kind: "source", kbId: base.id, sourceId: source.id, sourceRevision: source.sourceRevision, label: source.title } });
+        for (const source of result.value) {
+          const statusLabel = source.provenance === "unverified_legacy"
+            ? (language === "en" ? "Reverification needed" : "等待重新核验")
+            : source.status === "garbled" ? (zh ? "编码乱码" : "Garbled encoding")
+              : source.status === "needs_ocr" ? (zh ? "需 OCR" : "Needs OCR")
+                : source.status === "failed" || source.status === "error" ? (zh ? "索引失败" : "Indexing failed")
+                  : source.status === "empty" ? (zh ? "空文档" : "Empty")
+                    : source.status;
+          next.push({ id: `source:${base.id}:${source.id}`, kind: "source", label: source.title, description: `${base.name} · ${statusLabel}`, ready: source.status === "indexed" && source.provenance !== "unverified_legacy" && !!source.sourceRevision,
+            reference: { kind: "source", kbId: base.id, sourceId: source.id, sourceRevision: source.sourceRevision, label: source.title } });
+        }
       }
       settledOwner.current = ownerKey;
       setItems(next);

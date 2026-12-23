@@ -11,6 +11,7 @@ import type { ToolDefinition } from "../../lib/toolSchemas";
 import { withRuntimeV2HardDeadline, withRuntimeV2ProgressDeadline } from "./hardDeadline";
 import type { PlanProviderTransport } from "./planModelProtocol";
 import type { ProviderContextAudit } from "../../lib/providerContextAudit";
+import { isPromptPrefillComplete } from "./executionProviderStream";
 
 export interface PlanProviderStreamMetrics {
   readonly streamedText: string;
@@ -159,6 +160,7 @@ export async function executePlanProviderStream(input: {
                         cachedTokens: event.cachedTokens,
                       };
                       input.activity.reportPromptProgress({ ...promptProgress, percent: event.percent });
+                      if (isPromptPrefillComplete(event)) lane.markFirstToken();
                       markProgress();
                     }
                     if (event.phase === "model_progress") {

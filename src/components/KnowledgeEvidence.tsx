@@ -27,13 +27,20 @@ export default function KnowledgeEvidence({ packet, language }: { packet?: Knowl
     {note && <p className="mt-2 whitespace-pre-wrap opacity-75">{note}</p>}
     {!!packet.omittedHits && <p className="mt-2 opacity-75">{zh ? `另有 ${packet.omittedHits} 个片段因上下文预算省略，不能据此声称已读完整资料。` : `${packet.omittedHits} excerpts were omitted for the context budget; complete source coverage is unavailable.`}</p>}
     {packet.hits.map((hit, index) => <div key={`${hit.citation.chunkId}:${index}`} className="mt-2 border-t pt-2" style={{ borderColor: "var(--surface-border)" }} data-retrieval-kind={hit.retrievalKind}>
-      <div className="font-medium">{hit.citation.sourceTitle || hit.citation.sourceId}{hit.citation.page != null ? ` · p.${hit.citation.page}` : ""}</div>
+      <div className="font-medium">
+        {hit.citation.sourceTitle || hit.citation.sourceId}
+        {hit.citation.heading ? ` · ${hit.citation.heading}` : ""}
+        {hit.citation.page != null ? ` · p.${hit.citation.page}` : ""}
+      </div>
       <div className="mt-1 break-all text-[10px] opacity-70">{hit.citation.kbName || hit.citation.kbId} · {hit.citation.chunkId}</div>
       {hit.returnedCharRange && hit.totalChars != null && <p className="mt-1 text-[10px] opacity-75" data-testid="knowledge-returned-range">
         {zh ? "原片段字符" : "Original chunk characters"} {hit.returnedCharRange.start + 1}–{hit.returnedCharRange.end} / {hit.totalChars}
         {hit.complete === false ? (zh ? " · 部分内容" : " · partial content") : ""}
       </p>}
-      {hit.sourceOverview && <p className="mt-1 text-[10px] opacity-75">{zh ? `索引共 ${hit.sourceOverview.totalChunks} 个分块，累计 ${hit.sourceOverview.totalChars} 字符（可能含重叠）` : `${hit.sourceOverview.totalChunks} indexed chunks, ${hit.sourceOverview.totalChars} characters including possible overlap`}</p>}
+      {hit.sourceOverview && <p className="mt-1 text-[10px] opacity-75">
+        {zh ? `索引共 ${hit.sourceOverview.totalChunks} 个分块，累计 ${hit.sourceOverview.totalChars} 字符（可能含重叠）` : `${hit.sourceOverview.totalChunks} indexed chunks, ${hit.sourceOverview.totalChars} characters including possible overlap`}
+        {hit.sourceOverview.outline?.length ? (zh ? ` · 目录 ${hit.sourceOverview.outline.length} 项` : ` · ${hit.sourceOverview.outline.length} outline entries`) : ""}
+      </p>}
       {hit.sourceOverview?.nextChunkId && <p className="mt-1 break-all text-[10px] opacity-75" data-testid="knowledge-next-chunk">{zh ? "后续片段" : "Next chunk"}: {hit.sourceOverview.nextChunkId}</p>}
       {hit.citation.documentationVersion && <div className="mt-1 opacity-70">{[hit.citation.documentationVersion, hit.citation.documentationCoverage].filter(Boolean).join(" · ")}</div>}
       {hit.citation.sourceKind === "builtin_summary" && <div className="mt-1 opacity-70">{language === "en" ? "Built-in summary" : "内置摘要"}</div>}

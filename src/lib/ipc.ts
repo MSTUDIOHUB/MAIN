@@ -694,6 +694,7 @@ export interface KnowledgeCitation {
   chunkId: string;
   page?: number | null;
   block?: string | null;
+  heading?: string | null;
   score: number;
   indexRevision: string;
   admittedIndexRevision?: string;
@@ -704,6 +705,49 @@ export interface KnowledgeCitation {
   sourceUrl?: string | null;
 }
 
+export interface KnowledgeOutlineEntry {
+  heading: string;
+  chunkId: string;
+  chunkIndex: number;
+  page?: number | null;
+  block?: string | null;
+}
+
+export interface KnowledgeSourceChunkPreview {
+  chunkId: string;
+  chunkIndex: number;
+  page?: number | null;
+  block?: string | null;
+  heading?: string | null;
+  text: string;
+  embeddingStatus: string;
+}
+
+export interface KnowledgeSourceInspection {
+  source: KnowledgeSource;
+  totalChunks: number;
+  totalChars: number;
+  embeddedChunks: number;
+  outline: KnowledgeOutlineEntry[];
+  chunks: KnowledgeSourceChunkPreview[];
+}
+
+export interface KnowledgeBatchImportResult {
+  base: KnowledgeBase;
+  imported: number;
+  deduped: number;
+  failed: number;
+  skipped: number;
+  errors: string[];
+}
+
+export interface KnowledgeEmbeddingConfigView {
+  enabled: boolean;
+  endpoint: string;
+  model: string;
+  hasApiKey: boolean;
+}
+
 export interface KnowledgeSearchHit {
   text: string;
   excerpt: string;
@@ -711,8 +755,8 @@ export interface KnowledgeSearchHit {
   returnedCharRange: { start: number; end: number };
   totalChars: number;
   complete: boolean;
-  retrievalKind: "lexical_match" | "source_overview" | "source_excerpt";
-  sourceOverview?: { totalChunks: number; totalChars: number; nextChunkId?: string | null } | null;
+  retrievalKind: "lexical_match" | "hybrid_match" | "semantic_match" | "source_overview" | "source_excerpt";
+  sourceOverview?: { totalChunks: number; totalChars: number; nextChunkId?: string | null; outline?: KnowledgeOutlineEntry[] } | null;
 }
 
 export interface KnowledgeCatalogMatch {
@@ -1751,10 +1795,15 @@ export function saveProjectSession(
         workspace,
         session: queuedSession,
         mutationDeadlineMs: lease.mutationDeadlineMs,
+        compactResponse: true,
       });
-      rememberProjectSessionRevision(ownerKey, saved);
-      rememberProjectSessionLedger(ownerKey, { ...queuedSession, storageRevision: saved?.storageRevision });
-      return saved;
+      const resolvedSaved = isProjectSessionObject(saved) &&
+        !("runtimeSnapshot" in saved) && !("messages" in saved)
+        ? { ...queuedSession, ...saved }
+        : saved;
+      rememberProjectSessionRevision(ownerKey, resolvedSaved);
+      rememberProjectSessionLedger(ownerKey, { ...queuedSession, storageRevision: resolvedSaved?.storageRevision });
+      return resolvedSaved;
     },
     {
       isCurrent,
@@ -1990,6 +2039,53 @@ export function knowledgeImportSource(
   workspace?: string,
 ): Promise<KnowledgeImportResult> {
   return invoke<KnowledgeImportResult>("knowledge_import_source", { kbId, path, workspace });
+}
+
+export function knowledgeImportSources(
+  kbId: string,
+  paths: string[],
+  workspace?: string,
+): Promise<KnowledgeBatchImportResult> {
+  return invoke<KnowledgeBatchImportResult>("knowledge_import_sources", { kbId, paths, workspace });
+}
+
+export function knowledgeCancelImport(kbId: string): Promise<void> {
+  return invoke<void>("knowledge_cancel_import", { kbId });
+}
+
+export function knowledgeDeleteSource(kbId: string, sourceId: string): Promise<KnowledgeBase> {
+  return invoke<KnowledgeBase>("knowledge_delete_source", { kbId, sourceId });
+}
+
+export function knowledgeReindexSource(kbId: string, sourceId: string): Promise<KnowledgeImportResult> {
+  return invoke<KnowledgeImportResult>("knowledge_reindex_source", { kbId, sourceId });
+}
+
+export function knowledgeInspectSource(
+  kbId: string,
+  sourceId: string,
+  offset = 0,
+  limit = 10,
+): Promise<KnowledgeSourceInspection> {
+  return invoke<KnowledgeSourceInspection>("knowledge_inspect_source", { kbId, sourceId, offset, limit });
+}
+
+export function knowledgeGetEmbeddingConfig(): Promise<KnowledgeEmbeddingConfigView> {
+  return invoke<KnowledgeEmbeddingConfigView>("knowledge_get_embedding_config");
+}
+
+export function knowledgeSetEmbeddingConfig(input: {
+  enabled: boolean;
+  endpoint: string;
+  model: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+}): Promise<KnowledgeEmbeddingConfigView> {
+  return invoke<KnowledgeEmbeddingConfigView>("knowledge_set_embedding_config", input);
+}
+
+export function knowledgeGenerateEmbeddings(kbId: string, force = false): Promise<KnowledgeBase> {
+  return invoke<KnowledgeBase>("knowledge_generate_embeddings", { kbId, force });
 }
 
 export function knowledgeRebuildBase(kbId: string): Promise<KnowledgeBase> {

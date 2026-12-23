@@ -65,6 +65,7 @@ export function providerModeInstruction(
     readonly phaseLanguage?: "zh" | "en";
     readonly hasReadFile: boolean;
     readonly hasProjectSkeleton?: boolean;
+    readonly hasBaselineTopology?: boolean;
     readonly workspaceChange?: "pending" | "started";
     readonly commandOperation?: boolean;
     readonly priorActionBlocked?: boolean;
@@ -210,7 +211,9 @@ export function providerModeInstruction(
           return [
             serializedLane
               ? "The current lane runs requests sequentially. Continue directly."
-              : `${freeSlots} free child request slot${freeSlots === 1 ? "" : "s"}.`,
+              : freeSlots === 0
+                ? "0 free child request slots; wait for an active child to settle before calling spawn_subagent."
+                : `${freeSlots} free child request slot${freeSlots === 1 ? "" : "s"}.`,
           ].filter(Boolean).join(" ");
         })()
       : toolSurface.hasSpawnSubagent && remainingSubagentCapacity === 0
@@ -363,6 +366,9 @@ export function providerModeInstruction(
           : ""
       : "";
   return [
+    toolSurface.workspaceChange === "started" && toolSurface.hasBaselineTopology
+      ? "Workspace files have changed since the turn-start baseline snapshot; rely on latest tool receipts or fresh reads for current paths."
+      : "",
     toolSurface.validationOutcome && recoveringCompleteReply ? "" : recoveryGuidance,
     progressUpdateGuidance,
     toolSurface.validationOutcome ? "" : preference,

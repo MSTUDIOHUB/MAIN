@@ -285,7 +285,7 @@ export async function prepareRuntimeV2Mutation(input: {
           { path, __raw: true },
           workspace,
           input.ports.context.runSessionKey,
-          input.toolExecutionOptions,
+          { ...input.toolExecutionOptions, skipSessionToolUnlock: true },
         ),
       }));
       const lease = leases.find(entry => sameRuntimeV2File(entry.target, path, workspace));

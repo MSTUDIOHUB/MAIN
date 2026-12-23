@@ -727,7 +727,7 @@ export function providerHistory(
   live: RuntimeV2LiveExecutionState,
   input: RuntimeV2ExecutionPortsInput,
   approvedAggregate?: TurnAggregateV1 | null,
-  workspaceMayHaveChanged = false,
+  _workspaceMayHaveChanged = false,
 ): {
   readonly messages: AgentMessage[];
   readonly chars: number;
@@ -735,11 +735,6 @@ export function providerHistory(
   readonly priorTurns: number;
 } {
   const base = [...baseProviderHistory(live, input, approvedAggregate)];
-  // The admission tree is a navigation aid. Project the same rules and facts
-  // without stale paths, leaving the stored conversation untouched.
-  if (workspaceMayHaveChanged && input.context.projectBaselineContext?.topology.length && base[0]?.role === "system") {
-    base[0] = { ...base[0], content: systemInstruction(input, false) };
-  }
   const userMessages = base.filter((message) => message.role === "user").length;
   return {
     messages: base,
