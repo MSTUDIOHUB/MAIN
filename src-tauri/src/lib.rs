@@ -10535,25 +10535,31 @@ async fn proxy_request(
     Ok(response_with_content_type(text, content_type.as_deref()))
 }
 
+fn resolve_proxy_detailed_timeout_secs(timeout_secs: Option<u64>) -> u64 {
+    timeout_secs.unwrap_or(HTTP_SHORT_TIMEOUT_SECS).clamp(1, 120)
+}
+
 #[tauri::command]
 async fn proxy_request_detailed(
     url: String,
     method: String,
     headers: Option<std::collections::HashMap<String, String>>,
     body: Option<String>,
+    timeout_secs: Option<u64>,
 ) -> Result<ProxyDetailedResponse, String> {
     let headers = headers.unwrap_or_default();
     let meth = method.to_uppercase();
     if !matches!(meth.as_str(), "GET" | "POST" | "DELETE") {
         return Err(format!("Unsupported HTTP method: {meth}"));
     }
+    let timeout = Duration::from_secs(resolve_proxy_detailed_timeout_secs(timeout_secs));
     let response = send_guarded_proxy_request(
         &url,
         &meth,
         &headers,
         body.as_deref(),
-        Some(Duration::from_secs(HTTP_SHORT_TIMEOUT_SECS)),
-        Duration::from_secs(HTTP_SHORT_TIMEOUT_SECS),
+        Some(timeout),
+        timeout,
         false,
         meth == "POST",
         false,
@@ -15678,6 +15684,17 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
             content.push('\n');
         }
         fs::write(path, content).map_err(|error| format!("write test Session JSONL: {error}"))
+    }
+
+    #[test]
+    fn proxy_detailed_timeout_clamps_and_defaults() {
+        assert_eq!(
+            super::resolve_proxy_detailed_timeout_secs(None),
+            super::HTTP_SHORT_TIMEOUT_SECS
+        );
+        assert_eq!(super::resolve_proxy_detailed_timeout_secs(Some(0)), 1);
+        assert_eq!(super::resolve_proxy_detailed_timeout_secs(Some(60)), 60);
+        assert_eq!(super::resolve_proxy_detailed_timeout_secs(Some(999)), 120);
     }
 
     #[test]
