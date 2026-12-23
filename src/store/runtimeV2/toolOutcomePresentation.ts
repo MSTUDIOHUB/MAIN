@@ -40,14 +40,14 @@ export function runtimeV2ToolOutcomePresentation(completion: Completion, languag
     ? buildToolResultPresentation({ toolName: presentation.toolName, message: readMessage || "", language }) : undefined;
   const readableRead = readPresentation?.kind === "text" && readPresentation.parsed ? readPresentation : undefined;
   const message = toolOutcome === "not_executed"
-    ? describeWorkspaceToolFailure(completion.failureReasonCode, language)?.cardMessage ||
+    ? describeWorkspaceToolFailure(completion.failureReasonCode, language, presentation?.toolName)?.cardMessage ||
       (language === "zh" ? "本操作未执行，没有产生成功或失败结果。" : "This operation was not executed and produced no success or failure result.")
     : toolOutcome === "blocked"
-    ? describeWorkspaceToolFailure(completion.failureReasonCode, language)?.cardMessage ||
+    ? describeWorkspaceToolFailure(completion.failureReasonCode, language, presentation?.toolName)?.cardMessage ||
       (language === "zh" ? "本操作被阻止，未执行。请根据权限或前置条件调整后续操作。" : "This operation was blocked before execution. Adjust the next action to its permissions and prerequisites.")
     : toolOutcome === "failed" && completion.type === "tool.completed"
     ? (() => {
-        const described = describeWorkspaceToolFailure(completion.failureReasonCode, language);
+        const described = describeWorkspaceToolFailure(completion.failureReasonCode, language, presentation?.toolName);
         if (described) {
           return language === "zh" ? `执行失败：${described.cardMessage}` : `Execution failed: ${described.cardMessage}`;
         }

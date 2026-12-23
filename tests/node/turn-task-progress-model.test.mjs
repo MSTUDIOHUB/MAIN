@@ -529,3 +529,185 @@ test("normalizeStudioHexStatus preserves applied state for step-by-step checkmar
   assert.equal(normalizeStudioHexStatus("in_progress"), "in_progress");
   assert.equal(normalizeStudioHexStatus("pending"), "pending");
 });
+
+test("stale pre-edit advisory update_tasks releases once provider submits post-mutation verification, while explicit unedited targets stay pending", () => {
+  const {
+    hasPendingRuntimeV2ImplementationTasks,
+    decideRuntimeV2ExecutePhaseTransition,
+  } = runtime;
+  let ordinal = 0;
+  let aggregate = null;
+  const turn = {
+    workspaceKey: "/fixture",
+    sessionKey: "/fixture:1",
+    sessionEpoch: "epoch-1",
+    turnId: "exec-turn-stale-checklist",
+    clientSubmissionId: "sub-stale",
+  };
+  const run = { ...turn, runId: "exec-run-stale-checklist", parentRunId: null, attemptId: "attempt-1" };
+  const append = (draft) => {
+    aggregate = runtime.transition(aggregate, {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: aggregate?.nextSequence || 0,
+      eventId: `evt-s-${++ordinal}`,
+      at: 4000 + ordinal,
+      ...draft,
+    });
+  };
+  append({
+    type: "turn.admitted",
+    turn,
+    strategy: "execute",
+    objective: "Implement feature",
+    constraints: [],
+    acceptanceCriteria: [],
+  });
+  append({ type: "run.started", run, phase: "acting" });
+  const advisoryTasks = {
+    tasks: [
+      { id: "t1", title: "Implement worker", kind: "change", status: "in_progress" },
+      { id: "t2", title: "Verify build", kind: "verify", status: "pending" },
+    ],
+  };
+  append({
+    type: "command.scheduled",
+    run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run,
+      idempotencyKey: "cmd-adv-tasks",
+      payload: { toolName: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, toolCallId: "call-adv-tasks", arguments: advisoryTasks },
+    },
+  });
+  append({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "cmd-adv-tasks",
+    status: "succeeded",
+    effectKind: "observation",
+    modelContent: executeUpdateTurnTasksReceiptJson(advisoryTasks),
+    evidence: [],
+  });
+  append({
+    type: "command.scheduled",
+    run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run,
+      idempotencyKey: "cmd-mut",
+      payload: { toolName: "write_file", toolCallId: "call-mut", arguments: { path: "src/worker.py" } },
+    },
+  });
+  append({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "cmd-mut",
+    status: "succeeded",
+    effectKind: "workspace_change",
+    evidence: [{ id: "M1", kind: "mutation", target: "src/worker.py", version: `sha256-${"b".repeat(64)}` }],
+  });
+  assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), true);
+
+  append({
+    type: "command.scheduled",
+    run,
+    command: { kind: "request_model", phase: "acting", run, idempotencyKey: "req-verify", payload: { mode: "execute" } },
+  });
+  append({
+    type: "provider.responded",
+    run,
+    idempotencyKey: "req-verify",
+    result: {
+      visibleText: "",
+      toolCalls: [{ id: "call-check", name: "run_command", arguments: { command: "cargo check 2>&1 | tail -20" } }],
+      diagnostics: [],
+    },
+  });
+  append({
+    type: "command.scheduled",
+    run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run,
+      idempotencyKey: "cmd-check",
+      payload: { toolName: "run_command", toolCallId: "call-check", arguments: { command: "cargo check 2>&1 | tail -20" } },
+    },
+  });
+  append({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "cmd-check",
+    status: "succeeded",
+    evidence: [{ id: "T1", kind: "tool", target: "cargo check 2>&1 | tail -20", version: `sha256-${"d".repeat(64)}` }],
+  });
+  assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), false);
+  assert.deepEqual(
+    decideRuntimeV2ExecutePhaseTransition(aggregate, { isMutationToolName: (name) => name === "write_file" }),
+    { from: "acting", to: "validating", reason: "mutation_committed" },
+  );
+
+  // Explicit unedited target stays pending even after provider proposes a check.
+  const targetedTasks = {
+    tasks: [
+      { id: "t1", title: "Update UI", kind: "change", targets: ["src/missing.tsx"], status: "pending" },
+    ],
+  };
+  append({
+    type: "command.scheduled",
+    run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run,
+      idempotencyKey: "cmd-tgt-tasks",
+      payload: { toolName: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, toolCallId: "call-tgt-tasks", arguments: targetedTasks },
+    },
+  });
+  append({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "cmd-tgt-tasks",
+    status: "succeeded",
+    effectKind: "observation",
+    modelContent: executeUpdateTurnTasksReceiptJson(targetedTasks),
+    evidence: [],
+  });
+  append({
+    type: "command.scheduled",
+    run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run,
+      idempotencyKey: "cmd-mut-2",
+      payload: { toolName: "write_file", toolCallId: "call-mut-2", arguments: { path: "src/worker.py" } },
+    },
+  });
+  append({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "cmd-mut-2",
+    status: "succeeded",
+    effectKind: "workspace_change",
+    evidence: [{ id: "M2", kind: "mutation", target: "src/worker.py", version: `sha256-${"c".repeat(64)}` }],
+  });
+  append({
+    type: "command.scheduled",
+    run,
+    command: { kind: "request_model", phase: "acting", run, idempotencyKey: "req-verify-2", payload: { mode: "execute" } },
+  });
+  append({
+    type: "provider.responded",
+    run,
+    idempotencyKey: "req-verify-2",
+    result: {
+      visibleText: "",
+      toolCalls: [{ id: "call-check-2", name: "run_command", arguments: { command: "cargo check" } }],
+      diagnostics: [],
+    },
+  });
+  assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), true);
+});

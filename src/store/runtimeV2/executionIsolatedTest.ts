@@ -69,13 +69,28 @@ export async function executeIsolatedTest(
       failure ? "execution_failed" : undefined, undefined, undefined, failure && `isolated_test_${failure}`);
     // Generic shell formatting drops the staging and cleanup receipt. Keep
     // these facts ahead of untrusted process output, even in a small window.
+    const mismatch = isolatedTest.outcome === "output_mismatch" && typeof request.expectedStdout === "string"
+      ? {
+          expected_stdout: request.expectedStdout.slice(0, 200),
+          actual_stdout: output.stdout.slice(0, 200),
+          trailing_newline_only: output.stdout === `${request.expectedStdout}\n` || request.expectedStdout === `${output.stdout}\n`,
+          inherited_from_retry: args.retry_from !== undefined && args.expected_stdout === undefined,
+        }
+      : undefined;
+    const mismatchNote = mismatch?.trailing_newline_only
+      ? `expected_stdout is compared verbatim including trailing newline (\\n).${mismatch.inherited_from_retry ? " Note: expected_stdout was inherited from retry_from." : ""}`
+      : mismatch?.inherited_from_retry
+        ? "Note: expected_stdout was inherited from retry_from; pass expected_stdout explicitly to update it."
+        : undefined;
     const content = boundedRuntimeV2ToolContent(toolName, [
       JSON.stringify({ test_id: isolatedTest.fixtureId, outcome: isolatedTest.outcome,
         cleanup_verified: isolatedTest.cleanup.verified, sources_current: isolatedTest.sourcesCurrent,
         diagnostic: isolatedTest.diagnostic, sources: request.sources.map(item => item.path),
         temporary_files: request.files.map(item => item.path), stdout_truncated: output.stdoutTruncated,
-        stderr_truncated: output.stderrTruncated }),
+        stderr_truncated: output.stderrTruncated,
+        ...(mismatch ? { output_mismatch: mismatch } : {}) }),
       "Temporary files exist only in MAIN's isolated directory. No workspace cleanup is needed. To revise, use retry_from=test_id and edits.",
+      ...(mismatchNote ? [mismatchNote] : []),
       toolResultContentForModel(output),
     ].join("\n"), ports.context.runtimeContextBudget, window);
     recordToolResultHistory({ ports, command, toolName, target, status, content,

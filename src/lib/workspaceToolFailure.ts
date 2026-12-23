@@ -24,6 +24,7 @@ export type WorkspaceToolFailureCode =
   | "shell_pathname_expansion"
   | "shell_variable_expansion"
   | "shell_working_directory_change"
+  | "shell_multiline_command"
   | "mutation_target_lease_mismatch"
   | "mutation_source_lease_missing"
   | "mutation_source_text_mismatch";
@@ -98,6 +99,7 @@ export function readFailureReasonCode(error: unknown): WorkspaceToolFailureCode 
 export function describeWorkspaceToolFailure(
   code: string | undefined,
   language: "zh" | "en",
+  toolName?: string,
 ): WorkspaceToolFailureCopy | undefined {
   const normalized = String(code || "").trim();
   if (!normalized) return undefined;
@@ -216,6 +218,12 @@ export function describeWorkspaceToolFailure(
         modelHint: "Do not probe external compilers; verify edits against read_file sources.",
       };
     case "shell_workspace_path_escape":
+      if (toolName === "run_isolated_test") {
+        return {
+          cardMessage: zh ? "命令引用了隔离目录外的路径或包含 ..，未执行。请直接使用临时目录内的相对路径。" : "Command referenced a path outside the staging directory or used '..'. Use relative paths under the staging root.",
+          modelHint: "Use relative paths under the staging root without '..'.",
+        };
+      }
       return {
         cardMessage: zh ? "命令引用了当前工作区外部路径（如 /tmp），未执行。请仅使用工作区内相对路径。" : "Command references a path outside the canonical workspace and was not executed.",
         modelHint: "Use only workspace-relative paths inside the project root.",
@@ -231,9 +239,26 @@ export function describeWorkspaceToolFailure(
         modelHint: "Avoid shell variable expansion and pass literal arguments.",
       };
     case "shell_working_directory_change":
+      if (toolName === "run_isolated_test") {
+        return {
+          cardMessage: zh ? "隔离测试不允许使用 cd 且没有 cwd 参数。请从临时目录根直接引用工作区相对路径，或将脚本写入 files。" : "Isolated tests do not allow cd and have no cwd parameter. Reference staged relative paths from the staging root or place a script in files.",
+          modelHint: "Do not use cd or cwd in run_isolated_test; reference staged relative paths directly.",
+        };
+      }
       return {
         cardMessage: zh ? "受限 Shell 不允许直接 cd 切换目录，请通过 cwd 参数指定工作区相对目录。" : "Direct cd is not permitted; set the cwd parameter to a workspace-relative directory.",
         modelHint: "Set run_command cwd instead of using cd.",
+      };
+    case "shell_multiline_command":
+      if (toolName === "run_isolated_test") {
+        return {
+          cardMessage: zh ? "隔离测试命令必须为单行（不支持多行 heredoc）。请将多行脚本写入 files 后单行运行。" : "Isolated test commands must be a single line (heredocs are not permitted). Place multi-line scripts in files.",
+          modelHint: "Place multi-line test scripts in files and invoke them on a single shell line.",
+        };
+      }
+      return {
+        cardMessage: zh ? "每次调用请使用单行命令；有依赖的步骤用 && 连接，或拆分为多次调用。" : "Use one shell line per call. Join dependent steps with && or split into separate calls.",
+        modelHint: "Use a single shell line per call.",
       };
     case "mutation_target_lease_mismatch":
     case "mutation_source_lease_missing":

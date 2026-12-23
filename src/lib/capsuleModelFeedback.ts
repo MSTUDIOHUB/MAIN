@@ -96,7 +96,7 @@ export function capsuleToolResultStatus(aggregate: TurnAggregateV1 | undefined, 
     }
     return;
   }
-  const reason = describeWorkspaceToolFailure(event.failureReasonCode, language)?.cardMessage;
+  const reason = describeWorkspaceToolFailure(event.failureReasonCode, language, event.presentation?.toolName)?.cardMessage;
   if (reason) return reason;
   if (event.failureReasonCode === "unity_compilation_unavailable") return zh ? "未取得 C# 编译结果" : "No C# compilation verdict";
   const { title } = describeCapsuleToolActivity({ toolName: event.presentation?.toolName ?? "", language });

@@ -123,7 +123,11 @@ export function reconcileRuntimeV2TimelineBlocks(
           (event.type === "command.completed" || event.type === "tool.completed") &&
           event.idempotencyKey === block.toolCallId,
       );
-      return describeWorkspaceToolFailure(completedEvt?.failureReasonCode, language)?.cardMessage;
+      return describeWorkspaceToolFailure(
+        completedEvt?.failureReasonCode,
+        language,
+        completedEvt?.type === "tool.completed" ? completedEvt.presentation?.toolName : undefined,
+      )?.cardMessage;
     })();
     return [{
       ...block,

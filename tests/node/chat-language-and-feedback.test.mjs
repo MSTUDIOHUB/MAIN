@@ -72,6 +72,13 @@ const {
   path.join(workspaceRoot, "src/lib/runtime-v2/projection.ts"),
 );
 
+const {
+  buildInterimCommentaryHistory,
+  trimRepeatedInterimCommentary,
+} = loadTranspiledModuleSync(
+  path.join(workspaceRoot, "src/lib/runtime-v2/interimCommentary.ts"),
+);
+
 const { normalizeProviderResponseV1 } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/lib/runtime-v2/providerLane.ts"),
 );
@@ -315,4 +322,81 @@ test("runtimeV2ClarificationMessage avoids injecting English prose prefix", () =
   assert.ok(message);
   assert.doesNotMatch(message.content, /Confirmed information/);
   assert.match(message.content, /^\[confirmed_user_answers\]/);
+});
+
+test("interim commentary deduplication suppresses formatting variants, embedded repeats, and anchor-free paraphrases while preserving new facts", () => {
+  const run = { sessionKey: "/tmp/ws:1", sessionEpoch: "e1", turnId: "t1", runId: "r1", parentRunId: null, attemptId: "a1" };
+  const makeHistory = (messages, commandKey = "next") => {
+    const events = messages.map((markdown, idx) => ({
+      type: "projection.published",
+      run,
+      audience: "chat_milestone",
+      projection: { dedupeKey: `${run.turnId}:provider-commentary:prev-${idx}`, markdown },
+    }));
+    return buildInterimCommentaryHistory(events, run, commandKey);
+  };
+
+  // Formatting & punctuation-only repeat.
+  const fmtHistory = makeHistory(["已完成 Rust 侧命令封装，接下来切换到前端状态与界面接入。"]);
+  assert.equal(trimRepeatedInterimCommentary("- **已完成 Rust 侧命令封装**，接下来切换到前端状态与界面接入：", fmtHistory), "");
+
+  // Trailing unterminated clause ending in `：` stripped when repeated with `。`.
+  const colonHistory = makeHistory(["隔离测试的模块路径写错了（源码在 `workers/asr-worker/` 子目录下），修正后重试："]);
+  assert.equal(
+    trimRepeatedInterimCommentary(
+      "隔离测试的模块路径写错了（源码在 `workers/asr-worker/` 子目录下），修正后重试。已改用新入口执行。",
+      colonHistory,
+    ),
+    "已改用新入口执行。",
+  );
+
+  // Embedded repeated sentence stripped while keeping surrounding new sentences.
+  const embeddedHistory = makeHistory(["已确认配置入口位于 `src/config.ts`。"]);
+  assert.equal(
+    trimRepeatedInterimCommentary(
+      "开始检查序列化逻辑。已确认配置入口位于 `src/config.ts`。准备补充回归测试。",
+      embeddedHistory,
+    ),
+    "开始检查序列化逻辑。\n\n准备补充回归测试。",
+  );
+
+  // Streaming partial-prefix suppression ignores formatting/punctuation variance.
+  assert.equal(trimRepeatedInterimCommentary("**已完成 Rust 侧命令", fmtHistory, true), "");
+
+  // Anchor-free paraphrases (ZH isolated-test path repeat + EN paraphrase) are suppressed.
+  const zhHistory = makeHistory([
+    "隔离测试失败原因是源码按工作区相对路径复制，测试脚本在临时目录根而 `main.py` 在 `workers/asr-worker/` 子目录下。修正命令路径后重试：",
+  ]);
+  assert.equal(
+    trimRepeatedInterimCommentary(
+      "隔离测试失败原因是临时目录中文件按工作区相对路径复制（`workers/asr-worker/main.py`），而命令从临时目录根执行却引用了 `main.py`。修正路径后重试：",
+      zhHistory,
+    ),
+    "",
+  );
+  // New technical anchors (`files` / `sources`) survive!
+  const withNewAnchors = "隔离测试失败原因：我误用了 `files`（占位内容）而非 `sources`（复制真实工作区文件），且命令路径未对应 `workers/asr-worker/` 子目录。改用 `sources` 并修正路径重跑。";
+  assert.equal(trimRepeatedInterimCommentary(withNewAnchors, zhHistory), withNewAnchors);
+
+  const enHistory = makeHistory([
+    "Completed wiring the Rust ASR commands, next connecting the frontend store and UI components.",
+  ]);
+  assert.equal(
+    trimRepeatedInterimCommentary(
+      "Finished wiring the Rust ASR commands; next I will connect the frontend store and UI components.",
+      enHistory,
+    ),
+    "",
+  );
+
+  // Distinct milestones on the same file, changed line numbers, and negation flips survive.
+  const milestoneHistory = makeHistory(["已完成 `workers/asr-worker/main.py` 的类型检查与代码审查，接下来运行单元测试验证。"]);
+  const nextMilestone = "已完成 `workers/asr-worker/main.py` 的单元测试验证，接下来运行端到端回归检查。";
+  assert.equal(trimRepeatedInterimCommentary(nextMilestone, milestoneHistory), nextMilestone);
+
+  const lineHistory = makeHistory(["已确认阻塞调用位于 `src/app.ts:39`。"]);
+  assert.equal(trimRepeatedInterimCommentary("已确认阻塞调用位于 `src/app.ts:40`。", lineHistory), "已确认阻塞调用位于 `src/app.ts:40`。");
+
+  const negHistory = makeHistory(["当前实现缺少必要的重试处理逻辑，正在补充。"]);
+  assert.equal(trimRepeatedInterimCommentary("当前实现不缺少必要的重试处理逻辑，正在补充。", negHistory), "当前实现不缺少必要的重试处理逻辑，正在补充。");
 });

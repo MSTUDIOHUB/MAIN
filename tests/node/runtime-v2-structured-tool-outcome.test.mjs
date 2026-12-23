@@ -486,3 +486,128 @@ test("a bound MCP Editor can verify the exact Shader import without a CLI connec
   await assert.rejects(observeBoundUnityMcpDiagnostics(input), /MCP_UNITY_CHECK_REQUIRES_APPROVAL/);
   assert.equal(dispatches, 6);
 });
+
+test("run_isolated_test syntax preflight denials use isolated hints, avoid not_authorized, and stay out of deniedIsolatedProbes", async () => {
+  const ipc = load("src/lib/ipc.ts");
+  const { isDeniedIsolatedProbe, isUnexecutedIsolatedProbe } = load("src/lib/runtime-v2/validationAttempt.ts");
+  const { bindIsolatedTestRequest } = load("src/lib/runtime-v2/isolatedTest.ts");
+  const originalPreflight = ipc.isolatedTestPreflight;
+  try {
+    const command = "cd sub && python3 test.py";
+    ipc.isolatedTestPreflight = async () => ({
+      command, decision: "deny", segmentDecisions: [],
+      matchedRule: "trusted_execution::WorkingDirectoryChange", riskLevel: "critical",
+      reviewReason: "working-directory changes are not permitted inside a trusted command",
+    });
+    const live = createRuntimeV2LiveExecutionState();
+    const args = { command, description: "Run check", files: [{ path: "test.py", content: "assert True" }] };
+    const toolCommand = { run, kind: "execute_tool", phase: "acting", idempotencyKey: "iso-cd",
+      payload: { toolCallId: "iso-cd", toolName: "run_isolated_test", arguments: args } };
+    const runtime = load("src/lib/runtime-v2/index.ts");
+    const turn = {
+      workspaceKey: "/tmp/iso-outcome",
+      sessionKey: run.sessionKey,
+      sessionEpoch: run.sessionEpoch,
+      turnId: run.turnId,
+      clientSubmissionId: "sub-iso",
+    };
+    let state = runtime.transition(null, {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: 0,
+      eventId: "iso-evt-0",
+      at: 1,
+      type: "turn.admitted",
+      turn,
+      strategy: "execute",
+      objective: "Run check",
+      constraints: [],
+      acceptanceCriteria: [],
+    });
+    state = runtime.transition(state, {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: 1,
+      eventId: "iso-evt-1",
+      at: 2,
+      type: "run.started",
+      run,
+      phase: "acting",
+    });
+    const checkpoint = runtime.createRuntimeV2Checkpoint({
+      aggregate: state,
+      revision: state.nextSequence,
+      updatedAt: state.updatedAt,
+    });
+    assert.ok(bindIsolatedTestRequest(state, args));
+    const ports = { context: { turnId: "turn", runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey, phaseLanguage: "en", runtimeRunIntent: "execute" },
+      live, get: () => ({
+        runtimeV2Checkpoints: { turn: checkpoint },
+        currentTurnExecutionConsent: { turnId: "turn", granted: true },
+        autoApproveTools: true, autoApproveToolScopes: ["shell"],
+      }),
+      now: () => 1, nextId: scope => scope, logStoreEvent() {} };
+    const receipt = await createRuntimeV2ToolPort(ports).execute({ command: toolCommand, signal: new AbortController().signal });
+    assert.equal(receipt.status, "blocked");
+    assert.equal(receipt.failureKind, "protocol_invalid");
+    assert.equal(receipt.failureReasonCode, "shell_working_directory_change");
+    assert.match(receipt.modelContent, /no cwd parameter/i);
+    assert.doesNotMatch(receipt.modelContent, /run_command cwd field/i);
+    assert.equal(isDeniedIsolatedProbe(receipt), false);
+    assert.equal(isUnexecutedIsolatedProbe(receipt), true);
+
+    ipc.isolatedTestPreflight = async () => {
+      throw new Error("TRUSTED_EXECUTION_REJECTED: Use one shell line per call. Only quoted arguments may contain line breaks.");
+    };
+    const multiArgs = { ...args, command: "python3 - <<'EOF'\nassert True\nEOF" };
+    const multiCommand = { run, kind: "execute_tool", phase: "acting", idempotencyKey: "iso-ml",
+      payload: { toolCallId: "iso-ml", toolName: "run_isolated_test", arguments: multiArgs } };
+    const multiReceipt = await createRuntimeV2ToolPort(ports).execute({ command: multiCommand, signal: new AbortController().signal });
+    assert.equal(multiReceipt.status, "blocked");
+    assert.equal(multiReceipt.failureKind, "protocol_invalid");
+    assert.equal(multiReceipt.failureReasonCode, "shell_multiline_command");
+    assert.match(multiReceipt.modelContent, /single shell line.*files/i);
+    assert.equal(isDeniedIsolatedProbe(multiReceipt), false);
+
+    ipc.isolatedTestPreflight = async () => ({
+      command: "cat ../../outside", decision: "deny", segmentDecisions: [],
+      matchedRule: "trusted_execution::WorkspacePathEscape", riskLevel: "critical",
+      reviewReason: "shell path must remain within the canonical workspace",
+    });
+    const escapeArgs = { ...args, command: "cat ../../outside" };
+    const escapeCommand = { run, kind: "execute_tool", phase: "acting", idempotencyKey: "iso-esc",
+      payload: { toolCallId: "iso-esc", toolName: "run_isolated_test", arguments: escapeArgs } };
+    const escapeReceipt = await createRuntimeV2ToolPort(ports).execute({ command: escapeCommand, signal: new AbortController().signal });
+    assert.equal(escapeReceipt.status, "blocked");
+    assert.equal(escapeReceipt.failureKind, "not_authorized");
+    assert.equal(escapeReceipt.failureReasonCode, "shell_workspace_path_escape");
+    assert.doesNotMatch(escapeReceipt.modelContent, /Use run_isolated_test/i);
+    assert.equal(isDeniedIsolatedProbe(escapeReceipt), true);
+  } finally {
+    ipc.isolatedTestPreflight = originalPreflight;
+  }
+});
+
+test("runCommandToolTimeoutMs honors explicit timeout_ms up to 600s and keeps default undefined", () => {
+  const { runCommandToolTimeoutMs, runtimeV2StructuredToolOutcome } = load("src/store/runtimeV2/executionToolOutcome.ts");
+  assert.equal(runCommandToolTimeoutMs("read_file", { timeout_ms: 500000 }), undefined);
+  assert.equal(runCommandToolTimeoutMs("run_command", { command: "echo hi" }), undefined);
+  assert.equal(runCommandToolTimeoutMs("run_command", { command: "echo hi", timeout_ms: 0 }), undefined);
+  assert.equal(runCommandToolTimeoutMs("run_command", { command: "echo hi", timeout_ms: 500 }), 1_000);
+  assert.equal(runCommandToolTimeoutMs("run_command", { command: "echo hi", timeout_ms: 480_000 }), 480_000);
+  assert.equal(runCommandToolTimeoutMs("run_command", { command: "echo hi", timeout_ms: 999_999 }), 600_000);
+  assert.equal(runCommandToolTimeoutMs("run_command", { command: "Unity -batchmode -projectPath . -runTests -testPlatform PlayMode -testResults out.xml", timeout_ms: 5000 }), 300_000);
+
+  // Structured outcomes for background run_command and wait_command_job snapshots.
+  const baseSnap = {
+    jobId: "job-1", command: "uv run dl.py", status: "running", wakeReason: "started",
+    exitCode: null, success: null, pid: 123, elapsedMs: 5000, idleMs: 0,
+    stdoutDelta: "", stderrDelta: "", stdoutTail: "", stderrTail: "",
+    totalOutputBytes: 0, bytesDelta: 0, truncated: false,
+  };
+  assert.deepEqual(runtimeV2StructuredToolOutcome("run_command", baseSnap, { background: true }), { status: "succeeded" });
+  assert.deepEqual(runtimeV2StructuredToolOutcome("wait_command_job", baseSnap, { job_id: "job-1" }), { status: "succeeded" });
+  assert.deepEqual(runtimeV2StructuredToolOutcome("wait_command_job", { ...baseSnap, status: "exited", wakeReason: "exited", exitCode: 0, success: true }, { job_id: "job-1" }), { status: "succeeded" });
+  assert.deepEqual(runtimeV2StructuredToolOutcome("wait_command_job", { ...baseSnap, status: "exited", wakeReason: "exited", exitCode: 2, success: false }, { job_id: "job-1" }), { status: "failed", failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero" });
+  assert.deepEqual(runtimeV2StructuredToolOutcome("wait_command_job", { ...baseSnap, status: "canceled", wakeReason: "canceled" }, { job_id: "job-1", action: "cancel" }), { status: "succeeded" });
+  assert.deepEqual(runtimeV2StructuredToolOutcome("wait_command_job", { ...baseSnap, status: "canceled", wakeReason: "canceled" }, { job_id: "job-1", action: "wait" }), { status: "failed", failureKind: "execution_failed", failureReasonCode: "command_canceled" });
+  assert.deepEqual(runtimeV2StructuredToolOutcome("wait_command_job", { ...baseSnap, status: "expired", wakeReason: "expired" }, { job_id: "job-1" }), { status: "failed", failureKind: "execution_failed", failureReasonCode: "command_timed_out" });
+});

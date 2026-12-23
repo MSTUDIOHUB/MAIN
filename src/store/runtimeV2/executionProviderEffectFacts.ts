@@ -12,6 +12,7 @@ import {
 } from "./providerReadReceipts";
 import { EFFECT_OUTCOME_UNKNOWN } from "../../lib/runtime-v2/effectDispatch";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
+import { commandContainsFiniteValidator } from "../../lib/validationContract";
 import { isRuntimeV2UnexecutedToolReceipt, runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "../../lib/runtime-v2/toolReceipt";
 import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import { runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
@@ -39,6 +40,8 @@ export interface RuntimeV2ProviderEffectFacts {
     readonly id: string;
     readonly observed: ReturnType<typeof runtimeV2ObservedWorkspaceVersions>;
   };
+  /** Latest succeeded check receipt per action identity at the current mutation boundary. */
+  readonly postMutationCheckToolCallIds?: ReadonlySet<string>;
   readonly failedToolCallIds?: ReadonlySet<string>;
   /** Standard tool pairs closed without executing a canceled dependency.
    * These are transport completions, never attempted semantic effects. */
@@ -167,6 +170,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
   const workspaceReads = new Set<string>();
   let workspaceMayHaveChanged = writes.size > 0;
   let latestWorkspaceCommand: RuntimeV2ProviderEffectFacts["latestWorkspaceCommand"];
+  const latestCheckByIdentity = new Map<string, string>();
   const invalidateWorkspaceReads = (
     verifiedUnchanged?: readonly { readonly target: string; readonly version: string }[],
   ) => {
@@ -276,6 +280,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     if ((event.type === "subagent.completed" && writes.has(event)) ||
         (event.type === "command.completed" && event.failureReasonCode === EFFECT_OUTCOME_UNKNOWN)) {
       invalidateWorkspaceReads();
+      latestCheckByIdentity.clear();
       observationActionsByFingerprint.clear();
       repeatedObservationToolNames.clear();
       correctiveMutationFailureToolCallIds.clear();
@@ -283,6 +288,20 @@ export function deriveRuntimeV2ProviderEffectFacts(
       rejectedActionIdentities.clear();
       sourcePrerequisites.clear();
       sourceReadProtectedIdentities.clear();
+      continue;
+    }
+    if (event.type === "validation.completed") {
+      if (isRuntimeV2ValidationAttempt(event) && event.passed) {
+        const command = commandsByIdempotencyKey.get(event.idempotencyKey);
+        const toolCallId = toolCallIdsByCommand.get(event.idempotencyKey);
+        if (command && toolCallId && command.payload.toolName) {
+          const identity = runtimeV2ProviderToolCallIdentity({
+            name: String(command.payload.toolName),
+            arguments: (command.payload.arguments as Record<string, unknown>) || {},
+          });
+          latestCheckByIdentity.set(identity, toolCallId);
+        }
+      }
       continue;
     }
     if (event.type !== "tool.completed") continue;
@@ -467,10 +486,26 @@ export function deriveRuntimeV2ProviderEffectFacts(
     }
     if (
       event.status === "succeeded" &&
+      event.receiptOrigin !== "replayed" &&
+      !targets.length &&
+      toolCallId &&
+      committedMutationTargetsByToolCallId.size > 0 &&
+      (toolName === "run_isolated_test" ||
+        (toolName === "run_command" &&
+          commandContainsFiniteValidator(String(argumentsValue.command || argumentsValue.cmd || ""))))
+    ) {
+      latestCheckByIdentity.set(
+        runtimeV2ProviderToolCallIdentity({ name: toolName, arguments: argumentsValue }),
+        toolCallId,
+      );
+    }
+    if (
+      event.status === "succeeded" &&
       toolCallId &&
       targets.length > 0
     ) {
       latestWorkspaceCommand = undefined;
+      latestCheckByIdentity.clear();
       committedMutationTargetsByToolCallId.set(toolCallId, targets);
       if (
         targets.length === 1 && event.receiptOrigin !== "replayed" &&
@@ -505,6 +540,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     unexecutedToolCallIds,
     workspaceMayHaveChanged,
     latestWorkspaceCommand,
+    ...(latestCheckByIdentity.size ? { postMutationCheckToolCallIds: new Set(latestCheckByIdentity.values()) } : {}),
     committedMutationTargetsByToolCallId,
     replayedToolCallIds,
     replayedSourceReceiptCountSinceMutation,

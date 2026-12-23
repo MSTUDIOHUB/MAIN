@@ -7,6 +7,8 @@ import {
 import { normalizeRuntimeV2WorkspacePath } from "./executionProviderContext";
 import type { RuntimeV2NormalizedProviderResult, RuntimeV2NormalizedToolCall, TurnAggregateV1 } from "../../lib/runtime-v2";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2/turnTaskReceipt";
+import { analyzeValidationCommand, commandContainsFiniteValidator } from "../../lib/validationContract";
+import { validationCommandFixHint } from "./executionValidationCommand";
 import { runtimeV2ProviderToolCallIdentity } from "./providerToolSurface";
 
 interface RuntimeV2RepeatedActionFeedbackInput {
@@ -18,6 +20,8 @@ interface RuntimeV2RepeatedActionFeedbackInput {
   readonly workspace: string;
   readonly visibleSourceTargets?: readonly string[];
   readonly failureDetail?: string;
+  readonly completedDetail?: string;
+  readonly shellOnlyValidationNote?: string;
   readonly missingSourceTargets?: readonly string[];
 }
 
@@ -84,6 +88,14 @@ export function runtimeV2RepeatedActionFeedback(
         "The submitted checklist already matches. Repeating it cannot change progress derived from tool receipts. Complete any remaining work or verification, or report the result when ready.",
       );
     } else {
+      if (!targets.length) {
+        if (input.completedDetail?.trim()) {
+          lines.push(`Committed result: ${input.completedDetail.trim().slice(0, 600)}`);
+        }
+        if (input.shellOnlyValidationNote?.trim()) {
+          lines.push(input.shellOnlyValidationNote.trim());
+        }
+      }
       lines.push("effect: none", "Reuse a committed result. Continue any remaining work or validation against the current version.");
     }
   } else if (targets.length > 0) {
@@ -159,7 +171,42 @@ export function buildRuntimeV2UnexecutedActionReceipts(input: {
         arguments: command.payload.arguments as Record<string, unknown> || {},
       }) === actionIdentity;
     });
+    let completedDetail: string | undefined;
+    let shellOnlyValidationNote: string | undefined;
+    if (reason === "already_completed" && !alreadyCommitted && !isWorkspaceMutationToolName(call.name) && call.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+      const boundarySequence = currentMutation?.sequence ?? -1;
+      const completedMatch = recent.find((event): event is Extract<typeof event, { type: "tool.completed" | "validation.completed" }> => {
+        if (event.sequence <= boundarySequence) return false;
+        if (event.type === "tool.completed") {
+          if (event.status !== "succeeded") return false;
+        } else if (event.type === "validation.completed") {
+          if (!event.passed) return false;
+        } else {
+          return false;
+        }
+        const command = commands.get(event.idempotencyKey);
+        return !!command && runtimeV2ProviderToolCallIdentity({
+          name: String(command.payload.toolName),
+          arguments: command.payload.arguments as Record<string, unknown> || {},
+        }) === actionIdentity;
+      });
+      if (completedMatch) {
+        completedDetail = (completedMatch.type === "tool.completed"
+          ? completedMatch.modelContent?.trim()
+          : undefined) || completedMatch.presentation?.observationSummary?.trim();
+        const matchingCommand = commands.get(completedMatch.idempotencyKey);
+        if (call.name === "run_command" && matchingCommand?.kind === "execute_tool") {
+          const rawCmd = String(call.arguments.command || call.arguments.cmd || "");
+          const rejection = analyzeValidationCommand(rawCmd).rejectionReason;
+          if (rejection && commandContainsFiniteValidator(rawCmd) && !completedDetail?.startsWith("Shell result only (")) {
+            shellOnlyValidationNote = `Shell result only (${rejection}). ${validationCommandFixHint(rejection)}`;
+          }
+        }
+      }
+    }
     const feedback = runtimeV2RepeatedActionFeedback({ ...input, call, reason,
+      completedDetail,
+      shellOnlyValidationNote,
       missingSourceTargets: failure?.type === "tool.completed" ? failure.missingSourceTargets : undefined,
       failureDetail: failure?.type === "tool.completed" ? `${failure.status}: ${failure.failureReasonCode || failure.failureKind}: ${failure.presentation?.message || ""}` : undefined });
     return { call: safeCall,

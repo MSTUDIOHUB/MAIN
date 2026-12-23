@@ -25,7 +25,7 @@ import {
 } from "./workspaceReadPolicy";
 import { getShellToolCwd } from "../toolExecutionContract";
 import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../validationContract";
-import { isDeniedIsolatedProbe, isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { isRuntimeV2ValidationAttempt, isUnexecutedIsolatedProbe } from "./validationAttempt";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { effectiveRuntimeV2CompletionRequirement } from "./completionRequirement";
 import { uncertainEffects } from "./effectDispatch";
@@ -161,7 +161,7 @@ function completedRuntimeV2ActionFacts(
     // This post-validation frontier follows an admitted pass. An isolated
     // probe denied before launch neither invalidates it nor earns coverage.
     if (afterSequence >= 0 && aggregate.objective.completionRequirement?.kind === "workspace_change" &&
-        command.name === "run_isolated_test" && isDeniedIsolatedProbe(event)) continue;
+        command.name === "run_isolated_test" && isUnexecutedIsolatedProbe(event)) continue;
     const skipped = event.type === "validation.completed"
       ? !isRuntimeV2ValidationAttempt(event)
       : event.failureReasonCode === "provider_batch_predecessor_failed" ||

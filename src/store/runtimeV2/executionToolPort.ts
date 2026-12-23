@@ -1,9 +1,13 @@
 import { resolveRuntimeV2ToolNativeRoot, runtimeV2FullAccessOption } from "./executionFullAccess";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
+import { formatCommandJobReceipt, WAIT_COMMAND_JOB } from "../../lib/commandJobs";
+import { cancelTurnCommandJobs, startCommandJob, waitCommandJob } from "../../lib/ipc";
+import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { captureCommandFailure, commandReceiptLimit, executeCommandLookup } from "./executionCommandDiagnostics";
 import { executeIsolatedTest } from "./executionIsolatedTest";
 import { compactDebugString } from "../../lib/debugLog";
-import { analyzeValidationCommand } from "../../lib/validationContract";
+import { analyzeValidationCommand, commandContainsFiniteValidator } from "../../lib/validationContract";
+import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
 import { sha256Hex } from "../../lib/sha256";
 import { classifyWorkspaceReadFailure, describeWorkspaceToolFailure, readFailureReasonCode } from "../../lib/workspaceToolFailure";
 import { withToolPresentation } from "./executionEvidence";
@@ -68,7 +72,7 @@ import {
 import { logRuntimeV2SkillLoad } from "./executionToolDefinitions";
 import { attachRuntimeV2WorkspaceObservations, boundUnityWorkspaceWriteVersions, notifyRuntimeV2WorkspaceGitStatusMayChange, recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
 import { continuedPlanDriftReceipt, prepareRuntimeV2AuthorizedMutation, projectValidationManifestDriftReceipt, resolveRuntimeV2ToolEffectGate, runtimeV2ToolAuthorizationRejectionReceipt, runtimeV2ToolPreExecutionReceipt } from "./executionToolGateReceipt";
-import { runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./executionToolOutcome";
+import { runCommandToolTimeoutMs, runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./executionToolOutcome";
 import { runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2UnityTool } from "./executionUnityRepair";
@@ -194,6 +198,64 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
       if (toolName === READ_COMMAND_OUTPUT) {
         return executeCommandLookup(input, command, args, commandReceiptLimit(input, parallelReadCount, admittedReadWindowChars), signal);
       }
+      if (toolName === WAIT_COMMAND_JOB) {
+        const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+        if (!jobId) {
+          const message = "INVALID_WAIT_COMMAND_JOB: missing required string parameter 'job_id'.";
+          recordToolResultHistory({ ports: input, command, toolName, target: toolName, status: "failed", content: message });
+          return toolCompletionFor(input, command, toolName, args, toolName, message, "failed", "protocol_invalid", undefined, undefined, "invalid_command_job_input");
+        }
+        const action: "wait" | "cancel" = args.action === "cancel" ? "cancel" : "wait";
+        const rawWait = typeof args.wait_ms === "string" ? Number(args.wait_ms.trim()) : args.wait_ms;
+        const waitMs = typeof rawWait === "number" && Number.isFinite(rawWait) && rawWait > 0
+          ? Math.max(1_000, Math.min(300_000, Math.floor(rawWait)))
+          : 60_000;
+        const rawStall = typeof args.stall_timeout_ms === "string" ? Number(args.stall_timeout_ms.trim()) : args.stall_timeout_ms;
+        const stallTimeoutMs = typeof rawStall === "number" && Number.isFinite(rawStall) && rawStall > 0
+          ? Math.max(5_000, Math.min(180_000, Math.floor(rawStall)))
+          : 45_000;
+        const owner = { sessionKey: command.run.sessionKey, turnId: command.run.turnId, runId: command.run.runId };
+        const onAbort = () => {
+          if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+            void cancelTurnCommandJobs(owner).catch(() => {});
+          }
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        try {
+          const snapshot = await executeRuntimeV2ToolWithDeadline({
+            toolName: WAIT_COMMAND_JOB,
+            toolTimeoutMs: action === "cancel" ? 10_000 : waitMs + 5_000,
+            activity: activity(WAIT_COMMAND_JOB, jobId),
+            logStoreEvent: input.logStoreEvent,
+            ...deadline(WAIT_COMMAND_JOB),
+            task: () => waitCommandJob({ jobId, owner, waitMs, stallTimeoutMs, action }),
+          });
+          if (snapshot.status !== "running") {
+            input.live.activeCommandJobs?.delete(jobId);
+          }
+          const outcome = runtimeV2StructuredToolOutcome(WAIT_COMMAND_JOB, snapshot, args);
+          const formatted = formatCommandJobReceipt(snapshot, commandReceiptLimit(input, parallelReadCount, admittedReadWindowChars));
+          recordToolResultHistory({ ports: input, command, toolName: WAIT_COMMAND_JOB, target: jobId, status: outcome.status, content: formatted });
+          return withToolPresentation(
+            toolCompletionFor(
+              input, command, WAIT_COMMAND_JOB, args, jobId, formatted,
+              outcome.status, outcome.failureKind, undefined, undefined, outcome.failureReasonCode,
+            ),
+            WAIT_COMMAND_JOB, formatted, input.context.phaseLanguage, false, null,
+          );
+        } catch (error) {
+          signal.throwIfAborted();
+          const detail = error instanceof Error ? error.message : String(error);
+          if (detail.includes("COMMAND_JOB_NOT_FOUND")) {
+            input.live.activeCommandJobs?.delete(jobId);
+          }
+          const message = `COMMAND_JOB_WAIT_FAILED: ${detail}`;
+          recordToolResultHistory({ ports: input, command, toolName: WAIT_COMMAND_JOB, target: jobId, status: "failed", content: message });
+          return toolCompletionFor(input, command, WAIT_COMMAND_JOB, args, jobId, message, "failed", "execution_failed", undefined, undefined, "command_job_wait_failed");
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+        }
+      }
       const receiptDigest = command.payload.reusedReadReceiptDigest;
       const cachedSourceReceipt = cachedReceipt ?? (typeof receiptDigest === "string"
         ? runtimeV2ProviderReusableReadReceipt(
@@ -280,7 +342,61 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         }
         if (toolName === "run_isolated_test") return await executeIsolatedTest(input, command, args, target, authorization, signal,
           { parallelReadCount, maxWindowChars: admittedReadWindowChars });
+        if (toolName === "run_command" && args.background === true) {
+          if (command.kind === "execute_validation") {
+            const message = "background: true is only supported for non-validation run_command calls; use timeout_ms up to 600000 for synchronous validation.";
+            recordToolResultHistory({ ports: input, command, toolName, target, status: "blocked", content: message });
+            return toolCompletionFor(input, command, toolName, args, target, message, "blocked", "protocol_invalid", undefined, undefined, "background_validation_not_supported");
+          }
+          const commandText = String(args.command || "").trim();
+          const rawInitial = typeof args.initial_wait_ms === "string" ? Number(args.initial_wait_ms.trim()) : args.initial_wait_ms;
+          const initialWaitMs = typeof rawInitial === "number" && Number.isFinite(rawInitial) && rawInitial > 0
+            ? Math.max(500, Math.min(30_000, Math.floor(rawInitial)))
+            : 5_000;
+          const owner = { sessionKey: command.run.sessionKey, turnId: command.run.turnId, runId: command.run.runId };
+          const fullAccessOption = runtimeV2FullAccessOption(input, command, signal);
+          const snapshot = await executeRuntimeV2ToolWithDeadline({
+            toolName: "run_command",
+            toolTimeoutMs: initialWaitMs + 5_000,
+            activity: activity("run_command", target),
+            logStoreEvent: input.logStoreEvent,
+            ...deadline("run_command"),
+            task: () => startCommandJob({
+              command: commandText,
+              input: typeof args.input === "string" ? args.input : undefined,
+              initialWaitMs,
+              workspace: nativeRoot,
+              permissionApproval: authorization.shellPermissionApproval,
+              workingDirectory: getShellToolCwd(args),
+              fullAccess: fullAccessOption.fullAccess?.(),
+              owner,
+            }),
+          });
+          if (snapshot.status === "running") {
+            if (input.live.activeCommandJobs) {
+              input.live.activeCommandJobs.set(snapshot.jobId, { command: commandText, startedAt: input.now() });
+            } else {
+              (input.live as { activeCommandJobs?: Map<string, { readonly command: string; readonly startedAt: number }> }).activeCommandJobs =
+                new Map([[snapshot.jobId, { command: commandText, startedAt: input.now() }]]);
+            }
+          }
+          const outcome = runtimeV2StructuredToolOutcome("run_command", snapshot, args);
+          const formatted = formatCommandJobReceipt(snapshot, commandReceiptLimit(input, parallelReadCount, admittedReadWindowChars));
+          recordToolResultHistory({ ports: input, command, toolName: "run_command", target, status: outcome.status, content: formatted });
+          const completion = withToolPresentation(
+            toolCompletionFor(
+              input, command, "run_command", args, target, formatted,
+              outcome.status, outcome.failureKind, undefined, undefined, outcome.failureReasonCode,
+            ),
+            "run_command", formatted, input.context.phaseLanguage, false, null,
+          );
+          if (snapshot.status === "running" && completion.type === "tool.completed") {
+            return { ...completion, effectKind: "observation" };
+          }
+          return completion;
+        }
         const unityTimeout = unityValidationToolTimeoutMs(toolName, args);
+        const commandTimeout = unityTimeout ?? (command.kind === "execute_tool" ? runCommandToolTimeoutMs(toolName, args) : undefined);
         const approval = command.payload.validationAuthority as RuntimeV2ExecutionValidationAuthority | undefined;
         const managedEditorTest = command.kind === "execute_validation" && approval?.useProjectEditor === true;
         const executionArgs = runtimeV2ContextBoundToolArguments(
@@ -312,7 +428,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
                 ? executeUpdateTurnTasksReceiptJson(executionArgs)
                 : await executeRuntimeV2ToolWithDeadline({
                 toolName,
-                toolTimeoutMs: unityTimeout ? unityTimeout + 3_000 : undefined,
+                toolTimeoutMs: commandTimeout ? commandTimeout + 3_000 : undefined,
                 activity: activity(toolName, target),
                 logStoreEvent: input.logStoreEvent,
                 ...deadline(toolName),
@@ -445,8 +561,17 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         completion = postWrite.completion;
         // An ordinary command can exit successfully even when its pipeline
         // hides a failed check. Keep the exit status and the validator's reason.
+        const currentAggregate = aggregateForCurrentTurn(input);
+        const rawShellCommand = String(args.command || "");
         const shellOnly = command.kind === "execute_tool" && toolName === "run_command"
-          ? analyzeValidationCommand(String(args.command || "")).rejectionReason : undefined;
+          ? analyzeValidationCommand(rawShellCommand).rejectionReason : undefined;
+        const notifyShellOnly = Boolean(
+          shellOnly && (
+            command.phase === "validating" ||
+            shellOnly === "inline_check_unscoped" ||
+            (currentAggregate && latestRuntimeV2WorkspaceChange(currentAggregate) && commandContainsFiniteValidator(rawShellCommand))
+          ),
+        );
         const modelReceiptText = completion.type === "tool.completed" && completion.observedAbsentDeleteTarget
           ? completion.modelContent || postWrite.modelReceiptText : postWrite.modelReceiptText;
         if (completion.type === "validation.completed") {
@@ -459,7 +584,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           toolName,
           target,
           status: semanticStatus,
-          content: shellOnly && (command.phase === "validating" || shellOnly === "inline_check_unscoped") ? `Shell result only (${shellOnly}). ${validationCommandFixHint(shellOnly)}\n${modelReceiptText}` : modelReceiptText,
+          content: notifyShellOnly ? `Shell result only (${shellOnly}). ${validationCommandFixHint(shellOnly!)}\n${modelReceiptText}` : modelReceiptText,
           runtimeToolReceipt: authorization.approvalRequiredCapability ? "user_approved" : "executed",
         });
         const nativeCommand = toolName === "run_command" ? parseResultRecord(rawOutput) : null;

@@ -64,6 +64,7 @@ export interface RuntimeV2ToolAuthorizationResult {
   readonly reason: string | null;
   readonly allowExternalLocalRead: boolean;
   readonly invalidInputReason?: "isolated_test_invalid_input";
+  readonly inputPreflightRejected?: boolean;
   readonly isolatedRequest?: import("../../lib/isolatedTest").IsolatedTestRequest;
   readonly shellPermissionApproval?: import("../../lib/ipc").ShellPermissionApproval;
   readonly shellPermissionDecision?: import("../../lib/ipc").ShellPermissionDecision;

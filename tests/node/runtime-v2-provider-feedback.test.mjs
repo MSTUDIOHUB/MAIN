@@ -266,3 +266,39 @@ test("already_completed update_tasks stays already_completed across reflections,
     true,
   );
 });
+
+test("distinct post-mutation multi-language checks stay in decisionView and already_completed carries committed output", () => {
+  const f = recordedEdit();
+  const checks = [
+    { id: "chk-rust", name: "run_command", arguments: { command: "cargo check 2>&1 | tail -20" }, output: "exitCode: 0\nFinished dev profile" },
+    { id: "chk-ts", name: "run_command", arguments: { command: "pnpm typecheck 2>&1 | tail -20" }, output: "exitCode: 0\ntsc ok" },
+    { id: "chk-py", name: "run_command", arguments: { command: "python3 -m py_compile app.py && echo PY_OK" }, output: "exitCode: 0\nPY_OK" },
+  ];
+  for (const check of checks) {
+    recordTool(f, { id: check.id, name: check.name, arguments: check.arguments }, {
+      effectKind: undefined,
+      modelContent: check.output,
+      evidence: [{ id: `${check.id}-ev`, kind: "tool", target: check.arguments.command, version: `sha256-${check.id}` }],
+    });
+  }
+  const { ids, attempted } = restoredView(f.state);
+  assert.ok(ids.includes("chk-rust"), "cargo check must survive decisionView");
+  assert.ok(ids.includes("chk-ts"), "pnpm typecheck must survive decisionView");
+  assert.ok(ids.includes("chk-py"), "py_compile must survive decisionView");
+
+  const dup = receipts({
+    calls: [{ id: "dup-rust", name: "run_command", arguments: checks[0].arguments }],
+    aggregate: f.state,
+    completedIdentities: attempted,
+    rejectedIdentities: new Set(),
+    sourceAlreadyVisibleIdentities: new Set(),
+    workspace: "/fixture",
+    visibleSourceTargets: [],
+    observed: new Set(),
+    nextId: () => "dup-rust-rej",
+  })[0];
+  assert.equal(dup.reasonCode, "already_completed");
+  assert.match(dup.feedback, /Committed result: exitCode: 0/);
+  assert.match(dup.feedback, /Finished dev profile/);
+  assert.match(dup.feedback, /Shell result only \(pipeline_exit_status_ambiguous\)/);
+});

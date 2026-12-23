@@ -39,6 +39,29 @@ const shellDenialRecovery = new Map([
     en: "Avoid shell variables or exit-code expansion (such as $VAR or $?). Use literal arguments and check tool exitCode directly.",
     zh: "不要使用 Shell 变量或退出码展开（如 $VAR 或 $?），请传入字面量参数并直接读取工具返回的 exitCode。",
   }],
+  ["trusted_execution::Newline", {
+    code: "shell_multiline_command",
+    en: "Use one shell line per call. Join dependent steps with && or split into separate calls.",
+    zh: "每次调用请使用单行命令；有依赖的步骤用 && 连接，或拆分为多次调用。",
+  }],
+]);
+
+const isolatedShellDenialRecovery = new Map([
+  ["trusted_execution::WorkingDirectoryChange", {
+    code: "shell_working_directory_change",
+    en: "Isolated tests do not allow cd and have no cwd parameter. Commands run from the staging root where staged sources keep their workspace-relative paths; reference staged relative paths directly or place a test script in files.",
+    zh: "隔离测试不允许使用 cd，也没有 cwd 参数。命令从临时目录根执行，源码保留工作区相对路径；请直接引用相对路径（如 subdir/file），或将测试脚本写入 files 后单行运行。",
+  }],
+  ["trusted_execution::WorkspacePathEscape", {
+    code: "shell_workspace_path_escape",
+    en: "Command referenced a path outside the staging directory or used '..'. Staged sources live at their workspace-relative paths under the staging root; use relative paths without '..'.",
+    zh: "命令引用了隔离目录外的路径或包含 ..，未执行。隔离测试中的源码位于临时目录根下的工作区相对路径，请直接使用不带 .. 的相对路径。",
+  }],
+  ["trusted_execution::Newline", {
+    code: "shell_multiline_command",
+    en: "Isolated test commands must be a single shell line (multi-line heredocs are not permitted). Place multi-line scripts in files and run that file in one line.",
+    zh: "隔离测试命令必须为单行（不支持多行 heredoc）。请将多行测试脚本写入 files，再用单行命令运行该临时文件。",
+  }],
 ]);
 
 export type RuntimeV2ToolAuthorizationResolution =
@@ -206,7 +229,14 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
     return { allowed: true, authorization };
   }
 
-  const correction = shellDenialRecovery.get(authorization.shellPermissionDecision?.matchedRule || "");
+  const matchedRule = authorization.shellPermissionDecision?.matchedRule || "";
+  const isolatedMultilineFallback = input.toolName === "run_isolated_test" && !matchedRule &&
+    typeof authorization.reason === "string" && authorization.reason.includes("Use one shell line per call")
+    ? isolatedShellDenialRecovery.get("trusted_execution::Newline")
+    : undefined;
+  const correction = input.toolName === "run_isolated_test"
+    ? isolatedShellDenialRecovery.get(matchedRule) || shellDenialRecovery.get(matchedRule) || isolatedMultilineFallback
+    : shellDenialRecovery.get(matchedRule);
   const explicitPath = input.toolName === "run_command" && runtimeV2FullAccess(input.ports, input.command) &&
     (correction?.code === "shell_workspace_path_escape" || correction?.code === "shell_working_directory_change");
   const shellValidation = input.command.kind === "execute_validation" && input.toolName === "run_command";
@@ -252,7 +282,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
       input.failureContextTarget,
       content,
       "blocked",
-      authorization.invalidInputReason || rejectedBeforeValidation || deniedBeforeValidation ? "not_executed" : "not_authorized",
+      authorization.invalidInputReason || authorization.inputPreflightRejected || rejectedBeforeValidation || deniedBeforeValidation ? "not_executed" : "not_authorized",
       undefined,
       undefined,
       reasonCode,

@@ -617,8 +617,8 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput, includeTopology 
     readOnlyTurn
       ? "Use read-only tools for evidence. Match the user's requested deliverable and depth, noting uncertainty."
       : input.context.phaseLanguage === "zh"
-        ? "明确用户目标和验收方式，自主决定步骤。查清关键事实，在授权范围内实施。保留用户未要求改变的接口和行为。按实际用法对照改动前后，修正问题，说明结果和缺口。"
-        : "Identify the user's goal and what success looks like. Choose the steps, check key facts and act within authorization. Preserve interfaces and behavior outside the requested change. Verify against actual usage and fix problems. Report the actual result and any gaps.",
+        ? "明确用户目标和验收方式，自主决定步骤。查清关键事实，在授权范围内实施。保留用户未要求改变的接口和行为。按实际用法对照改动前后，修正问题，说明结果和缺口。在阶段切换、完成关键里程碑或遇到阻碍调整方案时，随下次原生工具调用附带 1-2 句简短进展说明；不重复前文，不汇报单次读取或简单命令调用，也不要单独发纯进展回复。"
+        : "Identify the user's goal and what success looks like. Choose the steps, check key facts and act within authorization. Preserve interfaces and behavior outside the requested change. Verify against actual usage and fix problems. Report the actual result and any gaps. At phase transitions, completed milestones, or blockers/changes of approach, include a brief 1-2 sentence progress update alongside your next native tool call; do not repeat earlier updates, narrate routine reads or simple commands, or send separate progress-only replies.",
     collaborationGuidance
       ? `[COLLABORATION METHOD]\n${collaborationGuidance}`
       : "",

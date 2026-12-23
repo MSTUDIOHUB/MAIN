@@ -451,9 +451,30 @@ export function runtimeV2ExecutionRecoveryBlocker(input: {
   if (!pressure) return;
   if (!runtimeV2ProviderRecoveryStallExpired(input.lease, input.now) &&
       !isPostAlternativeRepetitionStall(aggregate, pressure)) return;
-  const message = input.language === "zh"
-    ? "恢复过程持续未产生新进展。请检查所需资源或权限后重新检查，或停止任务。"
-    : "Recovery made no new progress. Check prerequisites and recheck, or stop.";
+  const zh = input.language === "zh";
+  const message = (() => {
+    switch (pressure.reason) {
+      case "repeated_action_rejected":
+        return zh
+          ? "模型连续重复提交已拒绝或已完成的动作，恢复未产生新进展。请查看最近一次工具反馈并补充引导，或停止任务。"
+          : "The model repeatedly proposed an already rejected or completed action without new progress. Review the latest tool feedback and provide guidance, or stop.";
+      case "tool_execution_failed":
+        return zh
+          ? "工具连续执行失败且未产生新进展。请检查最近一次失败原因、依赖或环境后重新检查，或停止任务。"
+          : "Tool execution repeatedly failed without new progress. Check the latest failure, dependencies, or environment and recheck, or stop.";
+      case "non_novel_evidence":
+      case "non_actionable_response":
+      case "empty_response":
+      case "provider_response_rejected":
+        return zh
+          ? "恢复过程持续未产生新的有效进展。可补充具体指示后重试，或停止任务。"
+          : "Recovery made no new actionable progress. Provide further guidance to continue, or stop.";
+      default:
+        return zh
+          ? "恢复过程持续未产生新进展。请检查模型连接、所需资源或权限后重新检查，或停止任务。"
+          : "Recovery made no new progress. Check model connectivity, prerequisites, or permissions and recheck, or stop.";
+    }
+  })();
   return { reason: pressure.reason, blocker: {
     reasonCode: "recovery_stalled" as const, evidenceSequence: aggregate.nextSequence - 1, message,
     ...executionRecoveryOptions(aggregate),

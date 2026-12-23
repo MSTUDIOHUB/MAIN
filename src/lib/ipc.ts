@@ -13,6 +13,7 @@ import { normalizeRuntimeV2Checkpoint, serializeRuntimeV2CheckpointMap } from ".
 import { isRuntimeV2TurnTerminallyClosed } from "./runtime-v2/terminal";
 import { mergeRuntimeV2CheckpointMaps } from "./runtime-v2/checkpointMerge";
 import { redactTerminalCredentials } from "./terminalCredentials";
+import type { CommandJobOwner, CommandJobSnapshot } from "./commandJobs";
 import { resolveSessionWorkspaceKey } from "./sessionTypes";
 import type { WorkspaceInstructionReceipt } from "./workspaceInstruction";
 import { normalizeWorkspaceInstructionLedger } from "../store/workspaceTurnQueue";
@@ -2138,6 +2139,69 @@ export function runCommand(
       stderr: redactTerminalCredentials(output.stderr),
     };
   });
+}
+
+function redactCommandJobSnapshot(snapshot: CommandJobSnapshot): CommandJobSnapshot {
+  return {
+    ...snapshot,
+    command: redactTerminalCredentials(snapshot.command),
+    stdoutDelta: redactTerminalCredentials(snapshot.stdoutDelta),
+    stderrDelta: redactTerminalCredentials(snapshot.stderrDelta),
+    stdoutTail: redactTerminalCredentials(snapshot.stdoutTail),
+    stderrTail: redactTerminalCredentials(snapshot.stderrTail),
+  };
+}
+
+export function startCommandJob(input: {
+  readonly command: string;
+  readonly input?: string;
+  readonly initialWaitMs?: number;
+  readonly workspace?: string;
+  readonly permissionApproval?: ShellPermissionApproval;
+  readonly workingDirectory?: string;
+  readonly fullAccess?: boolean;
+  readonly owner: CommandJobOwner;
+}): Promise<CommandJobSnapshot> {
+  return invoke<CommandJobSnapshot>("start_command_job", {
+    command: input.command,
+    input: input.input,
+    initialWaitMs: input.initialWaitMs,
+    workspace: input.workspace,
+    ...fileAccessArgs(input.fullAccess),
+    permissionApproval: input.permissionApproval,
+    workingDirectory: input.workingDirectory,
+    owner: input.owner,
+  }).then((snapshot) => {
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot) || typeof snapshot.jobId !== "string") {
+      throw new Error("INVALID_COMMAND_JOB_RECEIPT: start_command_job expected a structured snapshot.");
+    }
+    return redactCommandJobSnapshot(snapshot);
+  });
+}
+
+export function waitCommandJob(input: {
+  readonly jobId: string;
+  readonly owner: CommandJobOwner;
+  readonly waitMs?: number;
+  readonly stallTimeoutMs?: number;
+  readonly action?: "wait" | "cancel";
+}): Promise<CommandJobSnapshot> {
+  return invoke<CommandJobSnapshot>("wait_command_job", {
+    jobId: input.jobId,
+    owner: input.owner,
+    waitMs: input.waitMs,
+    stallTimeoutMs: input.stallTimeoutMs,
+    action: input.action,
+  }).then((snapshot) => {
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot) || typeof snapshot.jobId !== "string") {
+      throw new Error("INVALID_COMMAND_JOB_RECEIPT: wait_command_job expected a structured snapshot.");
+    }
+    return redactCommandJobSnapshot(snapshot);
+  });
+}
+
+export function cancelTurnCommandJobs(owner: CommandJobOwner): Promise<number> {
+  return invoke<number>("cancel_turn_command_jobs", { owner });
 }
 
 export function browserEvaluate(

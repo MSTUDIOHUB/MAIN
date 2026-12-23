@@ -68,6 +68,7 @@ export function providerModeInstruction(
     readonly workspaceChange?: "pending" | "started";
     readonly commandOperation?: boolean;
     readonly priorActionBlocked?: boolean;
+    readonly milestoneProgressDue?: boolean;
     readonly validationOutcome?: string;
     readonly documentReadbackTargets?: readonly string[];
     readonly missingDocuments?: readonly (string | null)[];
@@ -353,11 +354,17 @@ export function providerModeInstruction(
           ? ""
           : "Verify the latest committed mutation with a finite validation tool. Test the requested behavior. Reads and ordinary shell actions remain available but do not replace validation."
   );
+  const progressUpdateGuidance =
+    (mode === "execute" || mode === "validate") && !toolSurface.validationOutcome
+      ? toolSurface.priorActionBlocked || toolSurface.validationCorrectionActive || recoveryStage === "alternative"
+        ? "For a significant blocker or change of approach, briefly explain the observed issue and next step to the user alongside your next native tool call. Share only new facts; do not repeat earlier updates, narrate simple reads or commands, or send separate progress-only replies."
+        : toolSurface.milestoneProgressDue
+          ? "At this phase transition or milestone, briefly state in 1-2 sentences what was completed or found and what comes next alongside your next native tool call. Do not narrate simple reads or commands, do not repeat earlier updates, and do not send separate progress-only replies."
+          : ""
+      : "";
   return [
     toolSurface.validationOutcome && recoveringCompleteReply ? "" : recoveryGuidance,
-    (mode === "execute" || mode === "validate") && (toolSurface.priorActionBlocked || toolSurface.validationCorrectionActive || recoveryStage === "alternative")
-      ? "For a significant blocker or change of approach, briefly explain the observed issue and next step to the user alongside your next native tool call. Skip routine updates and separate progress-only replies."
-      : "",
+    progressUpdateGuidance,
     toolSurface.validationOutcome ? "" : preference,
     validationStep,
     toolSurface.unityProjectFragment

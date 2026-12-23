@@ -1,6 +1,6 @@
 use crate::trusted_execution::{
     canonical_workspace_root, command_basename, executable_index,
-    inspect_shell_command_with_access, is_cmd_removal, FileSystemAccess, TrustedExecutionRisk,
+    inspect_shell_command_with_context, is_cmd_removal, FileSystemAccess, TrustedExecutionRisk,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -137,6 +137,7 @@ pub struct PermissionGuard {
     source: String,
     source_path: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
+    working_directory: Option<PathBuf>,
     path_access: FileSystemAccess,
 }
 
@@ -290,6 +291,7 @@ impl PermissionGuard {
             source: "builtin_default".to_string(),
             source_path: None,
             workspace_root: None,
+            working_directory: None,
             path_access: FileSystemAccess::Workspace,
         }
     }
@@ -304,6 +306,7 @@ impl PermissionGuard {
             source: source.into(),
             source_path,
             workspace_root: None,
+            working_directory: None,
             path_access: FileSystemAccess::Workspace,
         }
     }
@@ -342,11 +345,17 @@ impl PermissionGuard {
         Ok(guard)
     }
 
+    pub(crate) fn with_working_directory(mut self, working_directory: Option<PathBuf>) -> Self {
+        self.working_directory = working_directory;
+        self
+    }
+
     pub fn inspect(&self, command: &str) -> PermissionDecision {
         let trimmed = command.trim();
-        let inspection = inspect_shell_command_with_access(
+        let inspection = inspect_shell_command_with_context(
             trimmed,
             self.workspace_root.as_deref(),
+            self.working_directory.as_deref(),
             self.path_access,
         );
         let trusted_inspection = match inspection {

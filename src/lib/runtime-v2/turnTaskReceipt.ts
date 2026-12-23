@@ -1,8 +1,8 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey, normalizeContractTarget, RUNTIME_V2_CONTRACT_LIMITS } from "./executionContract";
-import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
+import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { sameRuntimeV2File } from "./fileIdentity";
-import { normalizeValidationWorkspaceCwd } from "../validationContract";
+import { commandContainsFiniteValidator, normalizeValidationWorkspaceCwd } from "../validationContract";
 export const UPDATE_RUNTIME_V2_TASKS_TOOL_NAME = "update_tasks" as const;
 export const RUNTIME_V2_TURN_TASKS_RECEIPT_SCHEMA_VERSION = "runtime-v2-turn-tasks.v1" as const;
 
@@ -233,6 +233,7 @@ export function hasPendingRuntimeV2ImplementationTasks(
   const list = latestTurnTaskReceipt(aggregate);
   const activeRunId = aggregate.run.identity.runId;
   if (!list || list.event.run.runId !== activeRunId) return false;
+  const latestMutationSequence = latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? -1;
   for (let idx = aggregate.events.length - 1; idx >= 0; idx -= 1) {
     const event = aggregate.events[idx]!;
     if (event.sequence <= list.event.sequence) break;
@@ -240,6 +241,15 @@ export function hasPendingRuntimeV2ImplementationTasks(
     // A later observation must not reopen them or erase a named target.
     if (event.type === "provider.responded" && event.run.runId === activeRunId && !event.result.toolCalls.length &&
         event.result.visibleText?.trim() && !event.result.diagnostics.length && !event.result.actionReceipts?.length) {
+      return pendingTurnTaskTargets(aggregate).length > 0;
+    }
+    if (latestMutationSequence > list.event.sequence && event.type === "provider.responded" &&
+        event.run.runId === activeRunId && event.sequence > latestMutationSequence &&
+        event.result.toolCalls.some((call) =>
+          call.name === "browser_evaluate" ||
+          call.name === "computer_use" ||
+          (call.name === "run_command" && commandContainsFiniteValidator(String(call.arguments?.command || call.arguments?.cmd || "")))
+        )) {
       return pendingTurnTaskTargets(aggregate).length > 0;
     }
   }

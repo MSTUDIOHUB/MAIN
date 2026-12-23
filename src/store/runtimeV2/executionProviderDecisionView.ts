@@ -27,6 +27,7 @@ import {
 import {
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
 } from "../../lib/runtime-v2";
+import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
 } from "../../lib/runtime-v2/executionContract";
@@ -519,8 +520,19 @@ function projectRuntimeV2Decision(
   }>();
   let latestUpdateTasksCallId: string | null = null;
   let latestExecutionContractCallId: string | null = null;
+  const latestCommandJobCallIdByJobId = new Map<string, string>();
   for (const group of groups) {
     for (const call of group.calls) {
+      if (
+        call.function.name === WAIT_COMMAND_JOB &&
+        !effects?.unexecutedToolCallIds?.has(call.id)
+      ) {
+        const parsed = parsedToolArguments(call.function.arguments);
+        const jobId = typeof parsed.job_id === "string" && parsed.job_id.trim()
+          ? parsed.job_id.trim()
+          : call.id;
+        latestCommandJobCallIdByJobId.set(jobId, call.id);
+      }
       if (
         call.function.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
         !effects?.failedToolCallIds?.has(call.id) &&
@@ -617,9 +629,11 @@ function projectRuntimeV2Decision(
   const selectedCallIds = new Set([
     ...activeSourceCallIds,
     ...(effects?.latestWorkspaceCommand ? [effects.latestWorkspaceCommand.id] : []),
+    ...(effects?.postMutationCheckToolCallIds ? [...effects.postMutationCheckToolCallIds] : []),
     ...activeRuntimeV2SkillGuidanceWindows(messages).map((window) => window.callId),
     ...(latestUpdateTasksCallId ? [latestUpdateTasksCallId] : []),
     ...(latestExecutionContractCallId ? [latestExecutionContractCallId] : []),
+    ...latestCommandJobCallIdByJobId.values(),
     ...[...latestCommittedCallIdByTarget.values()]
       .map((entry) => entry.callId),
     ...(latestFailedValidation

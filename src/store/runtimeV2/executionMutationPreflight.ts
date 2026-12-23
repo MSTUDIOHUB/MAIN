@@ -16,7 +16,9 @@ import {
 import type {
   RuntimeV2Command,
   RuntimeV2EventDraft,
+  TurnAggregateV1,
 } from "../../lib/runtime-v2";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { inferMutationRecoveryRange, preflightWorkspaceMutation, type WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
 import { parseApplyPatch } from "../../lib/applyPatchTool";
 import { sha256Hex } from "../../lib/sha256";
@@ -34,6 +36,7 @@ import {
 import {
   runtimeV2ProviderToolCallIdentity,
 } from "./providerToolSurface";
+import { aggregateForCurrentTurn } from "./executionAggregate";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { runtimeV2MutationLeases, validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
 import { runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
@@ -84,6 +87,68 @@ function preparationReceipt(
     : completion;
 }
 
+const SHA256_VERSION_RE = /^sha256-[a-f0-9]{64}$/;
+
+/** Track whether a file was created within this exact Run and has not been
+ * deleted or externally modified/observed by a shell command since. Rust's
+ * delete_workspace_path still enforces live disk sha256 equality at commit. */
+export function latestSameRunCreatedFileVersion(
+  aggregate: TurnAggregateV1 | null | undefined,
+  target: string,
+  workspaceKey: string,
+): string | undefined {
+  const run = aggregate?.run?.identity;
+  if (!aggregate || !run || !target) return undefined;
+  let createdInRun = false;
+  let latestVersion: string | undefined;
+  for (const event of aggregate.events) {
+    if (!("run" in event) || !isSameCanonicalRunIdentity(event.run, run)) continue;
+    if (event.type !== "tool.completed" || event.status !== "succeeded") continue;
+    if (
+      event.observedWorkspaceVersions?.some((entry) => sameRuntimeV2File(entry.target, target, workspaceKey)) ||
+      event.observedWorkspaceRemovals?.some((entry) => sameRuntimeV2File(entry.target, target, workspaceKey))
+    ) {
+      createdInRun = false;
+      latestVersion = undefined;
+      continue;
+    }
+    if (event.effectKind === "workspace_change") {
+      for (const req of event.mutationRequests || []) {
+        if (!sameRuntimeV2File(req.target, target, workspaceKey)) continue;
+        if (req.operation === "create") {
+          createdInRun = true;
+        } else if (req.operation === "delete") {
+          createdInRun = false;
+          latestVersion = undefined;
+        }
+      }
+      for (const item of event.evidence) {
+        if (
+          item.kind === "mutation" &&
+          sameRuntimeV2File(item.target, target, workspaceKey) &&
+          typeof item.version === "string" &&
+          SHA256_VERSION_RE.test(item.version)
+        ) {
+          latestVersion = item.version;
+        }
+      }
+    }
+    if (createdInRun) {
+      for (const item of event.evidence) {
+        if (
+          item.kind === "source" &&
+          sameRuntimeV2File(item.target, target, workspaceKey) &&
+          typeof item.version === "string" &&
+          SHA256_VERSION_RE.test(item.version)
+        ) {
+          latestVersion = item.version;
+        }
+      }
+    }
+  }
+  return createdInRun ? latestVersion : undefined;
+}
+
 export async function prepareRuntimeV2DirectDelete(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly command: RuntimeV2Command;
@@ -114,7 +179,9 @@ export async function prepareRuntimeV2DirectDelete(input: {
     ports, toolCallId: String(command.payload.toolCallId || ""), toolName: "delete_workspace_path", args, target: input.target,
   });
   const expectedVersion = lease?.allowed && lease.lease?.version;
-  if (expectedVersion && /^sha256-[a-f0-9]{64}$/.test(expectedVersion)) return { path: target, expectedVersion };
+  if (expectedVersion && SHA256_VERSION_RE.test(expectedVersion)) return { path: target, expectedVersion };
+  const createdVersion = latestSameRunCreatedFileVersion(aggregateForCurrentTurn(ports), target, workspace);
+  if (createdVersion && SHA256_VERSION_RE.test(createdVersion)) return { path: target, expectedVersion: createdVersion };
   const content = runtimeV2MutationLeaseRejectionReason({
     toolName: "delete_workspace_path", unexpectedTargets: lease?.unexpectedTargets.length ? lease.unexpectedTargets : [target],
     leaseTargets: lease?.leases.map(entry => entry.target) || [],

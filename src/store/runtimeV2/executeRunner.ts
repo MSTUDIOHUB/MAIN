@@ -1,5 +1,5 @@
 import { latestRuntimeV2Answer } from "../../lib/runtime-v2/providerAnswer";
-import { inspectUnitySourceFragment } from "../../lib/ipc";
+import { cancelTurnCommandJobs, inspectUnitySourceFragment } from "../../lib/ipc";
 import {
   abortedAgentLoopOutcome,
 } from "../../lib/runOutcome";
@@ -788,6 +788,16 @@ export async function runSubmitRuntimeV2Execute(
     }
     throw error;
   } finally {
+    if (live.activeCommandJobs?.size) {
+      live.activeCommandJobs.clear();
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        void cancelTurnCommandJobs({
+          sessionKey: identity.turn.sessionKey,
+          turnId: identity.turn.turnId,
+          runId: identity.run.runId,
+        }).catch(() => {});
+      }
+    }
     for (const close of live.childProgress?.values() ?? []) close();
     cancellation.dispose();
     clearInterval(input.context.timerInterval as ReturnType<typeof setInterval>);

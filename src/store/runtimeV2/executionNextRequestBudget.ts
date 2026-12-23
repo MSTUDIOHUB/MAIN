@@ -5,6 +5,7 @@ import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import {
   areRuntimeV2SubagentWriteScopesDisjoint,
   formatRuntimeV2TurnTasksAnchor,
+  isRuntimeV2MilestoneCommentaryDue,
   optionalImplementationTargets,
   runtimeV2DirectExecuteContractCoverage,
   runtimeV2DirectExecuteReadyForConclusion,
@@ -238,6 +239,8 @@ export function prepareRuntimeV2DecisionInstruction(
         commandOperation,
         priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
           : latestResult?.type === "validation.completed" && !latestResult.passed,
+        milestoneProgressDue: (requestMode === "execute" || requestMode === "validate") && !validationOutcome &&
+          isRuntimeV2MilestoneCommentaryDue(aggregate),
         validationOutcome,
         missingDocuments: documentReadback?.missingTargets,
         documentReadbackTargets: toolNames.has("read_file") ? documentReadback?.pendingTargets : undefined,

@@ -472,3 +472,17 @@ test("only consecutive durable stream repetition can pause early, never unrelate
   settle(durableCode);
   assert.equal(f.stall(), true);
 });
+
+test("recovery stall blocker explains repeated rejected actions without blaming permissions or resources", () => {
+  const f = fixture();
+  const blocker = outcome.runtimeV2ExecutionRecoveryBlocker({
+    aggregate: f.state,
+    pressure: { reason: "repeated_action_rejected", occurrence: 4, stage: "alternative" },
+    lease: { startedAt: 0, reason: "repeated_action_rejected", latestOccurrence: 4 },
+    now: 10 * 60_000,
+    language: "zh",
+  });
+  assert.equal(blocker?.blocker.reasonCode, "recovery_stalled");
+  assert.match(blocker?.blocker.message, /重复提交/);
+  assert.doesNotMatch(blocker?.blocker.message, /权限|资源/);
+});

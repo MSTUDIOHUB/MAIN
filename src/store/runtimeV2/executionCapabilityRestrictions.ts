@@ -36,7 +36,7 @@ export function runtimeV2ForbiddenToolCapability(input: {
   const opaque = !mutation && ["shell", "external_write", "browser_control", "desktop_control", "destructive"].includes(input.risk || "");
   for (const restriction of input.restrictions) {
     if (restriction === "workspace_read" && (
-      input.toolName === "read_command_output" || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(input.toolName) || RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(input.toolName) || input.editorObservation ||
+      input.toolName === "read_command_output" || input.toolName === "wait_command_job" || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(input.toolName) || RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(input.toolName) || input.editorObservation ||
       input.risk === "local_file_read" || opaque
     )) return restriction;
     if (restriction === "workspace_write" && (

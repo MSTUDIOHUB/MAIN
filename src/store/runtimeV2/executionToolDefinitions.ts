@@ -1,5 +1,6 @@
 import { TOOL_DEFINITIONS, type ToolDefinition } from "../../lib/toolSchemas";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
+import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
 import { FILE_EDIT_TOOL_NAMES, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
 import {
@@ -36,6 +37,25 @@ const COMMAND_OUTPUT_TOOL: ToolDefinition = {
         offset: { type: "integer", description: "Zero-based UTF-16 offset in the retained stream." },
       },
       required: ["result_id", "stream"],
+      additionalProperties: false,
+    },
+  },
+};
+
+const WAIT_COMMAND_JOB_TOOL: ToolDefinition = {
+  type: "function",
+  function: {
+    name: WAIT_COMMAND_JOB,
+    description: "Block inside the runtime waiting for a background command started with run_command(background=true) until it exits, stalls with no new output, or wait_ms elapses. Returns incremental stdout/stderr deltas. Use action='cancel' to stop a stuck job. Never write sleep/polling shell scripts.",
+    parameters: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "Exact job_id returned by run_command(background=true)." },
+        wait_ms: { type: "integer", description: "Max milliseconds to wait inside the runtime (default 60000, range 1000-300000)." },
+        stall_timeout_ms: { type: "integer", description: "Wake early if no new stdout/stderr arrives for this many milliseconds (default 45000, range 5000-180000)." },
+        action: { type: "string", enum: ["wait", "cancel"], description: "Default 'wait'. Use 'cancel' to terminate the background job process group." },
+      },
+      required: ["job_id"],
       additionalProperties: false,
     },
   },
@@ -160,6 +180,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "git_diff",
   "run_command",
   READ_COMMAND_OUTPUT,
+  WAIT_COMMAND_JOB,
   "run_isolated_test",
   "browser_evaluate",
   "computer_use",
@@ -222,6 +243,7 @@ export function runtimeV2ToolDefinitions(
     UPDATE_TURN_TASKS_TOOL,
     EXECUTION_QUESTION_TOOL,
     COMMAND_OUTPUT_TOOL,
+    WAIT_COMMAND_JOB_TOOL,
     ...(loadSkillDefinition ? [loadSkillDefinition] : []),
   ].filter((definition) => {
     const name = definition.function.name;

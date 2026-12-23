@@ -75,6 +75,7 @@ pub mod task_graph;
 mod terminal_credentials;
 mod command_capture;
 mod command_deadline;
+mod command_jobs;
 mod command_permission;
 pub mod trusted_execution;
 #[doc(hidden)]
@@ -2755,7 +2756,7 @@ fn terminate_timed_out_child(child: &mut ProcessChild) -> Result<ExitStatus, Str
         .map_err(|e| format!("等待被终止的命令结束失败: {e}"))
 }
 
-fn looks_long_running_shell_command(command: &str) -> bool {
+pub(crate) fn looks_long_running_shell_command(command: &str) -> bool {
     static LONG_RUNNING_COMMAND_RE: OnceLock<Regex> = OnceLock::new();
     LONG_RUNNING_COMMAND_RE
         .get_or_init(|| {
@@ -2767,7 +2768,7 @@ fn looks_long_running_shell_command(command: &str) -> bool {
         .is_match(command)
 }
 
-fn build_workspace_shell_command(command: &str) -> ProcessCommand {
+pub(crate) fn build_workspace_shell_command(command: &str) -> ProcessCommand {
     if cfg!(target_os = "windows") {
         let mut cmd = ProcessCommand::new("cmd");
         let utf8_command = format!("chcp 65001>nul && {command}");
@@ -2844,6 +2845,7 @@ fn run_shell_command_with_access(
         );
     }
     harness::permissions::PermissionGuard::for_run_command(workspace, access)
+        .map(|guard| guard.with_working_directory(Some(working_directory.to_path_buf())))
         .and_then(|guard| guard.validate_with_approval(trimmed, permission_approval.as_ref()))
         .map_err(|error| terminal_credentials::redact(&error.to_string()).into_owned())?;
     let prepared =
@@ -7525,6 +7527,62 @@ async fn run_command(
 }
 
 #[tauri::command]
+async fn start_command_job(
+    state: State<'_, WorkspaceState>,
+    command: String,
+    input: Option<String>,
+    initial_wait_ms: Option<u64>,
+    workspace: Option<String>,
+    permission_approval: Option<harness::permissions::ShellPermissionApproval>,
+    working_directory: Option<String>,
+    full_access: Option<bool>,
+    owner: command_jobs::CommandJobOwner,
+) -> Result<command_jobs::CommandJobSnapshot, String> {
+    let workspace = resolve_workspace_root(&state, workspace)?;
+    let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
+    let working_directory =
+        resolve_run_command_directory(&workspace, working_directory.as_deref(), access)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        command_jobs::start_job(
+            &workspace,
+            &working_directory,
+            command,
+            input,
+            initial_wait_ms,
+            permission_approval,
+            access,
+            owner,
+        )
+    })
+    .await
+    .map_err(|error| format!("START_COMMAND_JOB_TASK_FAILED: {error}"))?
+}
+
+#[tauri::command]
+async fn wait_command_job(
+    job_id: String,
+    owner: command_jobs::CommandJobOwner,
+    wait_ms: Option<u64>,
+    stall_timeout_ms: Option<u64>,
+    action: Option<String>,
+) -> Result<command_jobs::CommandJobSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        command_jobs::wait_job(&job_id, &owner, wait_ms, stall_timeout_ms, action.as_deref())
+    })
+    .await
+    .map_err(|error| format!("WAIT_COMMAND_JOB_TASK_FAILED: {error}"))?
+}
+
+#[tauri::command]
+async fn cancel_turn_command_jobs(
+    owner: command_jobs::CommandJobOwner,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || command_jobs::cancel_owner_jobs(&owner))
+        .await
+        .map_err(|error| format!("CANCEL_COMMAND_JOBS_TASK_FAILED: {error}"))
+}
+
+#[tauri::command]
 async fn browser_evaluate(
     state: State<'_, WorkspaceState>,
     url: String,
@@ -7888,11 +7946,13 @@ fn inspect_shell_permission_with_access(
     if trimmed.is_empty() {
         return Err("命令不能为空".to_string());
     }
+    let resolved_cwd = resolve_run_command_directory(workspace, working_directory, access);
     let decision = harness::permissions::PermissionGuard::for_run_command(workspace, access)
+        .map(|guard| guard.with_working_directory(resolved_cwd.as_ref().ok().cloned()))
         .map(|guard| guard.inspect(trimmed))
         .map_err(|error| error.to_string())?;
     if validate_execution && decision.decision != harness::permissions::PermissionDecisionKind::Deny {
-        let cwd = resolve_run_command_directory(workspace, working_directory, access)?;
+        let cwd = resolved_cwd?;
         trusted_execution::prepare_shell_execution_with_access(workspace, &cwd, trimmed, access)
             .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
     }
@@ -14853,6 +14913,9 @@ pub fn run() {
             clear_pty_buffer,
             get_pty_status,
             run_command,
+            start_command_job,
+            wait_command_job,
+            cancel_turn_command_jobs,
             isolated_test::isolated_test_preflight,
             isolated_test::run_isolated_test,
             isolated_test::cancel_isolated_test,

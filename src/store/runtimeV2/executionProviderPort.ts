@@ -4,6 +4,7 @@ import { withRuntimeV2BudgetSnapshot } from "./contextBudgetRefresh";
 import { sha256Hex } from "../../lib/sha256";
 import { runtimeV2BoundEditorObservation } from "./executionAuthorizationContext";
 import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { runtimeV2UnityGameViewMessage } from "./executionUnityGameView";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { normalizePreparedWorkspaceRead } from "./preparedReadOnlyResponse";
@@ -303,6 +304,10 @@ export function createRuntimeV2ProviderPort(
             completedIdentities.delete(runtimeV2ProviderToolCallIdentity({ name: UNITY_GAME_VIEW_TOOL, arguments: {} }));
           }
           for (const call of schedulingCalls) {
+            if (call.name === WAIT_COMMAND_JOB) {
+              completedIdentities.delete(runtimeV2ProviderToolCallIdentity(call));
+              continue;
+            }
             // Selectors and version checks must run against the current file rather than reusing stale line anchors.
             if (call.name === "read_file" && (call.arguments.symbol || call.arguments.expected_version)) {
               completedIdentities.delete(runtimeV2ProviderToolCallIdentity(call));
@@ -349,6 +354,11 @@ export function createRuntimeV2ProviderPort(
           const rejectedIdentities = new Set(
             providerEffectFacts.rejectedActionIdentities,
           );
+          for (const call of schedulingCalls) {
+            if (call.name === WAIT_COMMAND_JOB) {
+              rejectedIdentities.delete(runtimeV2ProviderToolCallIdentity(call));
+            }
+          }
           const sourceAlreadyVisibleIdentities = new Set<string>();
           for (const call of schedulingCalls) {
             if (runtimeV2ProviderOmittedKnowledgeCanReplay(call, input.live.messages,

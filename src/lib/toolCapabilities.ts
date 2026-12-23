@@ -152,6 +152,7 @@ type SkillLike = {
 
 const READ_ONLY_BUILT_INS = new Set([
   "read_command_output",
+  "wait_command_job",
   // Runtime-control ingress: it never executes a workspace read/write and is
   // consumed before ordinary tool partitioning.
   "submit_plan_candidate",

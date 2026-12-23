@@ -355,7 +355,44 @@ function stripShellDecorators(value: string): string {
     .trim();
   command = command.replace(/^(?:command\s+|env\s+)+/i, "").trim();
   command = command.replace(/^(?:(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+)+/i, "").trim();
+  command = command.replace(/(?:\s+[012]?>&\d+)+$/, "").trim();
   return command;
+}
+
+function isPureLiteralStatusOutput(raw: string): boolean {
+  const command = stripShellDecorators(raw);
+  if (!command || /[\r\n]/.test(command) || !/^(?:echo|printf)(?:\s+[\s\S]*)?$/i.test(command)) {
+    return false;
+  }
+  let quote = "";
+  let escaped = false;
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index] || "";
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      if (char === "'") quote = "";
+      continue;
+    }
+    if (quote === '"') {
+      if (char === "\\") escaped = true;
+      else if (char === '"') quote = "";
+      else if (char === "$" || char === "`") return false;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (/[><;|&()$]/.test(char) || char === "`") return false;
+  }
+  return !quote && !escaped;
 }
 
 function isShellPrelude(value: string): boolean {
@@ -459,6 +496,7 @@ export function checkedSourceFiles(command: string, cwd: string, workspace: stri
       return base && checkedPath(base === "." ? path : base.replace(/\/$/, "") + "/" + path);
     };
     if (directory) { base = localPath(directory); continue; }
+    if (segment.role === "prelude") continue;
     const python = /^python3?\s+-m\s+py_compile\s+(.+)$/.exec(text)?.[1];
     const single = fileCheckCapability(text) && !text.startsWith("tsc --noEmit --project ") &&
       !text.startsWith("dart analyze") && text !== "tsc --noEmit"
@@ -589,6 +627,9 @@ export function analyzeValidationCommand(
         capability: classified.capability,
       };
     }
+    if (segment.connector === "and" && validatorCount > 0 && isPureLiteralStatusOutput(segment.command)) {
+      return { ...segment, role: "prelude" as const };
+    }
     inlineMissingAssertion ||= classified.inlineMissingAssertion;
     unknownCount += 1;
     return { ...segment, role: "unknown" as const };
@@ -640,6 +681,11 @@ export function analyzeValidationCommand(
     };
   }
   return { command, segments, spec: null, rejectionReason: "no_validation_segment" };
+}
+
+export function commandContainsFiniteValidator(value: string): boolean {
+  const split = splitShellSegments(normalizeCommandIdentity(value), "inspection");
+  return split.segments.some((segment) => classifyFiniteSegment(segment.command).capability !== null);
 }
 
 export function createValidationCommandSpec(

@@ -1,4 +1,5 @@
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
+import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
 import { preferInitialSplit } from "./preferredDelegation";
 import { runtimeV2FullAccess } from "./executionFullAccess";
@@ -279,6 +280,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
     if (name === READ_COMMAND_OUTPUT) return (mode === "execute" || mode === "validate") && hasWorkspace &&
       hasCommandDiagnostics(input.ports, input.command, aggregate);
+    if (name === WAIT_COMMAND_JOB) return (mode === "execute" || mode === "validate") && hasWorkspace &&
+      (input.ports.live?.activeCommandJobs?.size ?? 0) > 0;
     if (name === "run_isolated_test") return hasWorkspace && aggregate?.strategy === "execute";
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
     if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
@@ -325,7 +328,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, READ_COMMAND_OUTPUT, ...planTools,
+    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, READ_COMMAND_OUTPUT,
+      ...(input.ports.live?.activeCommandJobs?.size ? [WAIT_COMMAND_JOB] : []), ...planTools,
       ...(contract || needsDelegationContract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
