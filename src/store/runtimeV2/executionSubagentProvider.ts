@@ -7,7 +7,10 @@ import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { isPromptPrefillComplete } from "./executionProviderStream";
 import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
 import { boundRuntimeMessageGroupsToInputBudget, boundRuntimeMessagesToContext } from "../../lib/runtimeContextBudget";
-import { isRuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
+import {
+  isRuntimeContextBudgetExceededError,
+  isRuntimeMemoryBudgetInsufficientError,
+} from "../../lib/runtimeContextBudgetError";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { isStreamOutputLimited, streamChatCompletion } from "../../lib/streaming";
 import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
@@ -475,6 +478,13 @@ export async function requestRuntimeV2ChildStep(input: {
         releaseLane();
       }
     } catch (error) {
+      if (isRuntimeMemoryBudgetInsufficientError(error)) {
+        input.ports.logStoreEvent("runtime_v2_subagent_memory_budget_insufficient", {
+          turnId: input.job.run.turnId, runId: input.job.run.runId, jobId: input.job.id,
+          transport: attempt.variant, inputBudget, error: error.message,
+        });
+        throw error;
+      }
       if (isRuntimeContextBudgetExceededError(error)) {
         input.ports.logStoreEvent("runtime_v2_subagent_context_budget_exceeded", {
           turnId: input.job.run.turnId, runId: input.job.run.runId, jobId: input.job.id,

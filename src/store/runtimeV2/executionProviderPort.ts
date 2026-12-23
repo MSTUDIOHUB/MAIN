@@ -484,6 +484,7 @@ export function createRuntimeV2ProviderPort(
             attemptVariant: attempt.variant,
             command,
             live: input.live,
+            budget: input.live.parentDecisionBudget,
             logStoreEvent: input.logStoreEvent,
           });
           lastError = classified.lastError;

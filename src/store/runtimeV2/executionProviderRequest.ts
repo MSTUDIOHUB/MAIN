@@ -1,6 +1,7 @@
 import { RuntimeV2InputRebuild } from "./executionInputRecovery";
 import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
 import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
+import { reclassifyMemoryConstrainedBudgetError } from "../../lib/runtimeContextBudget";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { compilerHandoffStatus } from "./executionCompilerHandoff";
@@ -435,7 +436,14 @@ async function performRuntimeV2ProviderRequest(
     projectMessages,
     clearCoverage: () => { input.live.latestProviderRequestSourceCoverage = []; },
   });
-  const executeRequest = readOnly ? null : assembleExecuteRequest(canonicalDecisionConversation);
+  let executeRequest: ReturnType<typeof assembleExecuteRequest> | null = null;
+  if (!readOnly) {
+    try {
+      executeRequest = assembleExecuteRequest(canonicalDecisionConversation);
+    } catch (error) {
+      throw reclassifyMemoryConstrainedBudgetError(error, budget);
+    }
+  }
   const nextRequestReadBudget = input.tools.length === 0 ? undefined : buildRuntimeV2NextRequestReadBudget({
     ports: input.ports, command: input.command, aggregate, providerTools,
     canonicalDecisionConversation, providerEffectFacts, pruneStaleExamplesForAlternativeRecovery,

@@ -154,6 +154,8 @@ export async function runSubmitRuntime(
     outputBudget: runtimeContextBudget?.outputBudget ?? null,
     readWindowChars: runtimeContextBudget?.readWindowChars ?? null,
     source: runtimeContextBudget?.source ?? "provider_managed",
+    capabilityContextLimit:
+      runtimeContextBudget?.capabilityContextLimit ?? null,
     providerContextLimit:
       runtimeContextBudget?.providerContextLimit ?? null,
     providerOutputLimit:
@@ -162,6 +164,10 @@ export async function runSubmitRuntime(
       runtimeContextBudget?.preserveAssistantReasoning ?? null,
     availableMemoryBytes:
       runtimeContextBudget?.availableMemoryBytes ?? null,
+    totalMemoryBytes:
+      runtimeContextBudget?.totalMemoryBytes ?? null,
+    memoryPressureLevel:
+      runtimeContextBudget?.memoryPressureLevel ?? null,
   });
   if (runtimeV2RunnerKind === "execute") {
     return runSubmitRuntimeV2Execute({

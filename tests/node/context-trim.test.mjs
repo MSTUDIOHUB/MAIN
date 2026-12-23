@@ -64,9 +64,18 @@ const {
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/contextTrim.ts"));
 
 test("computeContextBudgets reserves bounded output budget for context windows", () => {
+  const budgets4k = computeContextBudgets(4096);
+  const budgets8k = computeContextBudgets(8192);
+  const budgets4kNoOutput = computeContextBudgets(4096, 0);
   const budgets16k = computeContextBudgets(16384);
   const budgets128k = computeContextBudgets(131072);
 
+  assert.equal(budgets4k.outputBudget, 1024);
+  assert.equal(budgets4k.inputBudget, 3072);
+  assert.equal(budgets8k.outputBudget, 2048);
+  assert.equal(budgets8k.inputBudget, 6144);
+  assert.equal(budgets4kNoOutput.outputBudget, 0);
+  assert.equal(budgets4kNoOutput.inputBudget, 4096);
   assert.equal(budgets16k.outputBudget, 4096);
   assert.equal(budgets16k.inputBudget, 12288);
   assert.equal(budgets128k.outputBudget, 26214);

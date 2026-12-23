@@ -8,13 +8,19 @@ import { isRuntimeV2ProviderProtocolError } from "./providerLane";
 import { sha256Hex } from "../sha256";
 import {
   RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
   RuntimeContextBudgetExceededError,
+  RuntimeMemoryBudgetInsufficientError,
   isRuntimeContextBudgetExceededError,
+  isRuntimeMemoryBudgetInsufficientError,
 } from "../runtimeContextBudgetError";
 export {
   RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
   RuntimeContextBudgetExceededError,
+  RuntimeMemoryBudgetInsufficientError,
   isRuntimeContextBudgetExceededError,
+  isRuntimeMemoryBudgetInsufficientError,
 };
 
 /**
@@ -44,7 +50,7 @@ export function runtimeV2RecoveryScopeForCommandFailure(
   command: RuntimeV2Command,
   error: unknown,
 ): RuntimeV2RecoveryScope {
-  if (isRuntimeContextBudgetExceededError(error)) {
+  if (isRuntimeContextBudgetExceededError(error) || isRuntimeMemoryBudgetInsufficientError(error)) {
     return "context";
   }
   if (command.kind === "request_model") {

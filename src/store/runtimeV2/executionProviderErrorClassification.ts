@@ -1,7 +1,12 @@
 import { isNativeToolCompatibilityErrorMessage } from "../../lib/providerCompatibility";
 import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
 import {
+  reclassifyMemoryConstrainedBudgetError,
+  type RuntimeContextBudget,
+} from "../../lib/runtimeContextBudget";
+import {
   isRuntimeContextBudgetExceededError,
+  isRuntimeMemoryBudgetInsufficientError,
   isRuntimeV2ProviderProtocolError,
   RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION,
   RuntimeV2ProviderProtocolError,
@@ -27,6 +32,7 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
   readonly attemptVariant: RuntimeV2TransportVariant;
   readonly command: RuntimeV2Command;
   readonly live: RuntimeV2LiveExecutionState;
+  readonly budget?: RuntimeContextBudget | null;
   readonly logStoreEvent: (event: string, data?: Record<string, unknown>) => void;
 }): {
   readonly lastError: unknown;
@@ -49,11 +55,13 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
     (input.error as Error & { code?: string }).code === "STREAM_VISIBLE_TEXT_REPETITION";
 
   const requestFailure = classifyProviderRequestFailure(input.error);
-  const contextBudgetExceeded = isRuntimeContextBudgetExceededError(input.error);
+  const reclassifiedError = reclassifyMemoryConstrainedBudgetError(input.error, input.budget);
+  const memoryBudgetInsufficient = isRuntimeMemoryBudgetInsufficientError(reclassifiedError);
+  const contextBudgetExceeded = !memoryBudgetInsufficient && isRuntimeContextBudgetExceededError(reclassifiedError);
 
   let normalizedError: unknown;
-  if (contextBudgetExceeded) {
-    normalizedError = input.error;
+  if (memoryBudgetInsufficient || contextBudgetExceeded) {
+    normalizedError = reclassifiedError;
   } else if (requestTimedOut) {
     normalizedError = new Error("RUNTIME_V2_EXECUTION_PROVIDER_REQUEST_TIMEOUT");
   } else if (visibleRepetition) {
@@ -93,10 +101,22 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
           true,
     },
   );
-  const requestRejected = !contextBudgetExceeded && requestFailure?.kind === "rejected" && !protocolFallbackAllowed && !visibleRepetition;
+  const requestRejected = !contextBudgetExceeded && !memoryBudgetInsufficient && requestFailure?.kind === "rejected" && !protocolFallbackAllowed && !visibleRepetition;
   if (requestRejected) normalizedError = input.error;
+  const budgetTelemetry = (memoryBudgetInsufficient || contextBudgetExceeded) && input.budget
+    ? {
+        contextLimit: input.budget.contextLimit,
+        capabilityContextLimit: input.budget.capabilityContextLimit ?? null,
+        inputBudget: input.budget.inputBudget,
+        availableMemoryBytes: input.budget.availableMemoryBytes,
+        totalMemoryBytes: input.budget.totalMemoryBytes ?? null,
+        memoryPressureLevel: input.budget.memoryPressureLevel ?? null,
+      }
+    : {};
   input.logStoreEvent(
-    contextBudgetExceeded
+    memoryBudgetInsufficient
+      ? "runtime_v2_provider_memory_budget_insufficient"
+      : contextBudgetExceeded
       ? "runtime_v2_provider_context_budget_exceeded"
       : requestRejected
       ? "runtime_v2_provider_request_rejected"
@@ -111,6 +131,7 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
       error: normalizedError instanceof Error
         ? normalizedError.message
         : String(normalizedError),
+      ...budgetTelemetry,
       ...(visibleRepetition ? { repetitionAborted: true } : {}),
       ...(requestFailure ? { httpStatus: requestFailure.status, providerCode: requestFailure.code } : {}),
       ...(isRuntimeV2ProviderProtocolError(normalizedError)

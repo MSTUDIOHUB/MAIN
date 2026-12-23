@@ -35,7 +35,10 @@ export class RuntimeV2InputRebuild extends Error {
     );
     this.budget = {
       source: budget?.source ?? "configured",
+      capabilityContextLimit: budget?.capabilityContextLimit,
       availableMemoryBytes: budget?.availableMemoryBytes ?? null,
+      totalMemoryBytes: budget?.totalMemoryBytes ?? null,
+      memoryPressureLevel: budget?.memoryPressureLevel ?? null,
       preserveAssistantReasoning: budget?.preserveAssistantReasoning ?? null,
       providerContextLimit: reportedContextLimit ?? budget?.providerContextLimit ?? null,
       providerOutputLimit: budget?.providerOutputLimit ?? null,
