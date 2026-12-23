@@ -953,6 +953,10 @@ export async function executeTool(
             ? false
             : undefined,
         timeoutMs: parseOptionalNumber(args.timeout_ms) ?? parseOptionalNumber(args.timeoutMs),
+        startCommand: parseOptionalString(args.start_command) ?? parseOptionalString(args.startCommand),
+        startCwd: parseOptionalString(args.start_cwd) ?? parseOptionalString(args.startCwd),
+        readyTimeoutMs: parseOptionalNumber(args.ready_timeout_ms) ?? parseOptionalNumber(args.readyTimeoutMs),
+        permissionApproval: options.shellPermissionApproval,
       }, workspace);
     }
 

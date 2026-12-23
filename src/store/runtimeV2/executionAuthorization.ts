@@ -57,6 +57,7 @@ import {
   runtimeV2ToolRiskForCall,
   type RuntimeV2ToolAuthorizationResult,
 } from "./executionAuthorizationContext";
+import { browserEvaluateStartCwd } from "./executionToolOutcome";
 import { desktopControlPreapprovalRejection } from "./executionDesktopValidation";
 import {
   validateRecordExecutionContractToolAuthorization,
@@ -467,8 +468,8 @@ export async function authorizeToolForCurrentTurn(
       toolName: exposedName,
       args: isolatedRequest ? { ...isolatedRequest } : args,
       workspace: target.workspace,
-      preflight: isolatedRequest
-        ? () => isolatedTestPreflight(target.workspace, isolatedRequest)
+      preflight: isolatedRequest ? () => isolatedTestPreflight(target.workspace, isolatedRequest)
+        : exposedName === "browser_evaluate" ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: browserEvaluateStartCwd(args) })
         : target.fullCommand || scopedCall?.command.kind === "execute_validation"
         ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: getShellToolCwd(args), ...(target.fullCommand ? { fullAccess: true } : {}) })
         : shellPermissionPreflight,
@@ -494,12 +495,8 @@ export async function authorizeToolForCurrentTurn(
     if (critical) return critical;
     if (manualReview) return { ...manualReview, ...binding, ...(shell.decision ? { shellPermissionDecision: shell.decision } : {}) };
     const autoReviewAllowed = state.autoApproveTools === true &&
-      isAllowedBySessionAutoApprove(
-        risk,
-        catalogResolution.entry.source,
-        state.autoApproveToolScopes,
-        authorization.policy,
-      );
+      isAllowedBySessionAutoApprove(risk, catalogResolution.entry.source, state.autoApproveToolScopes, authorization.policy) &&
+      (exposedName !== "browser_evaluate" || isAllowedBySessionAutoApprove("shell", catalogResolution.entry.source, state.autoApproveToolScopes, authorization.policy));
     // Turn consent authorizes the task, while only the explicit session
     // Auto Review scope may turn a shell-policy ask into an approval packet.
     if (!hasConsent || !canApplyShellAutoReview(shell) ||

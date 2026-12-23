@@ -41,7 +41,9 @@ export function isRuntimeV2UnexecutedToolReceipt<T extends {
   readonly failureReasonCode?: string;
 }>(event: T): event is Extract<T, { readonly type: "tool.completed" }> & {
   readonly failureReasonCode: "provider_batch_predecessor_failed" | "provider_batch_predecessor_unsettled" |
-    "browser_runtime_unavailable" | "browser_service_not_ready" | "unity_project_fragment" |
+    "browser_runtime_unavailable" | "browser_service_not_ready" | "browser_service_start_failed" |
+    "desktop_permission_denied" | "desktop_unsupported_platform" | "desktop_app_not_running" |
+    "desktop_launch_failed" | "unity_project_fragment" |
     "effect_replay_blocked" | typeof RESERVED_READ_RECEIPT_UNAVAILABLE;
 } {
   return event.type === "tool.completed" &&
@@ -49,6 +51,11 @@ export function isRuntimeV2UnexecutedToolReceipt<T extends {
       event.failureReasonCode === "provider_batch_predecessor_unsettled" ||
       event.failureReasonCode === "browser_runtime_unavailable" ||
       event.failureReasonCode === "browser_service_not_ready" ||
+      event.failureReasonCode === "browser_service_start_failed" ||
+      event.failureReasonCode === "desktop_permission_denied" ||
+      event.failureReasonCode === "desktop_unsupported_platform" ||
+      event.failureReasonCode === "desktop_app_not_running" ||
+      event.failureReasonCode === "desktop_launch_failed" ||
       event.failureReasonCode === "unity_project_fragment" ||
       event.failureReasonCode === "effect_replay_blocked" ||
       event.failureReasonCode === RESERVED_READ_RECEIPT_UNAVAILABLE);

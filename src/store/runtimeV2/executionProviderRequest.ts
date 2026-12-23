@@ -31,7 +31,10 @@ import {
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { runtimeV2UnityRouteGuidance, runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
 import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepairLoop";
+import { resolveTurnVisualPayloadBinding, type VisualTransportReceipt } from "../../lib/visualContext";
 import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
+import { runtimeV2ValidationVisualRequestContext, withRuntimeV2ValidationVisualFallback } from "./executionValidationVisual";
+import { runtimeV2VerificationObstacleHandoffReady } from "./executionVerificationGuidance";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
   runtimeV2PublicProgressCommentary,
@@ -132,7 +135,8 @@ export async function requestRuntimeV2ProviderOnce(
     let result: RuntimeV2ProviderRequestResult;
     try {
       result = await withRuntimeV2GameViewFallback(input.ports, input.command, input.signal,
-        () => performRuntimeV2ProviderRequest(input, activity));
+        () => withRuntimeV2ValidationVisualFallback(input.ports, input.command, input.signal,
+          () => performRuntimeV2ProviderRequest(input, activity)));
     } catch (error) {
       input.signal.throwIfAborted();
       if (!(error instanceof RuntimeV2InputRebuild)) throw error;
@@ -182,6 +186,40 @@ async function performRuntimeV2ProviderRequest(
   let streamedText = "";
   const aggregate = aggregateForCurrentTurn(input.ports);
   const gameView = runtimeV2GameViewRequestContext(input.ports, input.command, aggregate);
+  const validationVisual = runtimeV2ValidationVisualRequestContext(input.ports, input.command, aggregate);
+  const combinedVisualMessages: typeof gameView.messages =
+    gameView.messages.length > 0 && validationVisual.messages.length > 0
+      ? [{
+          role: "user",
+          runtimeTurnId: input.command.run.turnId,
+          content: [
+            ...(Array.isArray(gameView.messages[0]!.content) ? gameView.messages[0]!.content : []),
+            ...(Array.isArray(validationVisual.messages[0]!.content) ? validationVisual.messages[0]!.content : []),
+          ],
+        }]
+      : gameView.messages.length > 0
+        ? gameView.messages
+        : validationVisual.messages;
+  const combinedExpectedImageParts = gameView.messages.length + validationVisual.messages.length;
+  const combinedVisualBinding = combinedExpectedImageParts > 0
+    ? resolveTurnVisualPayloadBinding(combinedVisualMessages, {
+        owner: input.command.run,
+        expectedImageParts: combinedExpectedImageParts,
+      })
+    : null;
+  const visualContext = {
+    messages: combinedVisualMessages,
+    binding: combinedVisualBinding,
+    options: combinedVisualBinding ? { visualTransportBinding: combinedVisualBinding } : {},
+    instruction: () => [gameView.instruction(), validationVisual.instruction()].filter(Boolean).join("\n"),
+    record(transport: VisualTransportReceipt | undefined) {
+      const override = combinedExpectedImageParts > 1
+        ? { expectedImageParts: combinedExpectedImageParts, expectedBinding: combinedVisualBinding }
+        : undefined;
+      gameView.record(transport, override);
+      validationVisual.record(transport, override);
+    },
+  };
   const approvedPlan = recordApprovedPlanContext(input.ports, aggregate, new Set(input.tools.map(tool => tool.function.name)));
   const projectValidationReceipt = projectValidationRecoveryReceipt(aggregate);
   const compilerDecision = runtimeV2UnityCompilerDecision(aggregate);
@@ -262,7 +300,8 @@ async function performRuntimeV2ProviderRequest(
   // closed until the runner checks the response against the latest ledger.
   const canReportPartial = !!(executing && !canConcludeWithProse && aggregate && !editorRepair &&
     (runtimeV2CommandFailureForReport(aggregate) ||
-      compilerHandoffStatus(aggregate, true)?.delivered && !projectFiniteValidationCommands(input.ports, aggregate).length));
+      (compilerHandoffStatus(aggregate, true)?.delivered || runtimeV2VerificationObstacleHandoffReady(aggregate)) &&
+        !projectFiniteValidationCommands(input.ports, aggregate).length));
   const canReportValidation = executing && (canConcludeWithProse || canReportPartial);
   const structuredActionRequired = !readOnly && !canReportValidation && (
     trailingRepetitionFeedback ||
@@ -337,7 +376,7 @@ async function performRuntimeV2ProviderRequest(
     canReportPartial,
     projectValidationCommands,
     phaseLanguage: input.ports.context.phaseLanguage,
-    gameViewInstruction: gameView.instruction,
+    gameViewInstruction: visualContext.instruction,
   };
   const decisionInstructionFor = prepareRuntimeV2DecisionInstruction({
     ...decisionContextBase, command: input.command, tools: providerTools,
@@ -390,7 +429,7 @@ async function performRuntimeV2ProviderRequest(
     pruneStaleExamplesForAlternativeRecovery,
     decisionInstructionFor,
     protocolInstructions: [...textEnvelopeInstructions, ...concludeInstructions],
-    visualMessages: gameView.messages,
+    visualMessages: visualContext.messages,
     projectHistory,
     measureMessages,
     projectMessages,
@@ -401,7 +440,7 @@ async function performRuntimeV2ProviderRequest(
     ports: input.ports, command: input.command, aggregate, providerTools,
     canonicalDecisionConversation, providerEffectFacts, pruneStaleExamplesForAlternativeRecovery,
     readOnly, preferredValidation, budget, inputBudget, maxOutputTokens, needsConcludePrompt,
-    toolSchemaTokens, textEnvelope: input.textEnvelope, concludeInstructions, gameView,
+    toolSchemaTokens, textEnvelope: input.textEnvelope, concludeInstructions, gameView: visualContext,
     projectHistory, measureMessages, decisionBase: decisionContextBase, decisionInstructionFor,
   });
   const standardConversation = executeRequest?.standard || canonicalDecisionConversation;
@@ -413,7 +452,7 @@ async function performRuntimeV2ProviderRequest(
     ...standardConversation,
     ...(directChat ? [] : [decisionInstruction]),
     ...textEnvelopeInstructions,
-    ...gameView.messages,
+    ...visualContext.messages,
   ];
   const boundedMessages = readOnly && budget ? boundReadOnlyHistory(unboundedMessages, {
     contextLimit: budget.contextLimit,
@@ -611,7 +650,7 @@ async function performRuntimeV2ProviderRequest(
       {
         usageOwner: input.command.run,
         ...(effectiveToolChoice ? { toolChoice: effectiveToolChoice } : {}),
-        ...gameView.options,
+        ...visualContext.options,
         timeoutMs: input.timeoutMs,
         contextOwnership: "caller",
         reasoningOnlyCharLimit,
@@ -714,7 +753,7 @@ async function performRuntimeV2ProviderRequest(
         {
           usageOwner: input.command.run,
           ...(effectiveToolChoice ? { toolChoice: effectiveToolChoice } : {}),
-          ...gameView.options,
+          ...visualContext.options,
           timeoutMs: input.timeoutMs,
           contextOwnership: "caller",
           reasoningOnlyCharLimit,
@@ -735,7 +774,7 @@ async function performRuntimeV2ProviderRequest(
     const rejection = explicitProviderInputOverflow(error);
     if (rejection === null) throw error;
     if (rebuild || input.allowInputRebuild === false || readOnly || responseStarted || dispatchCount > 1 ||
-        reasoningFallbackApplied || gameView.messages.length || input.live.unityGameViewImageRejected ||
+        reasoningFallbackApplied || visualContext.messages.length || input.live.unityGameViewImageRejected || input.live.validationVisualImageRejected ||
         (requestMode !== "execute" && requestMode !== "validate" && requestMode !== "conclude")) {
       throw new RuntimeContextBudgetExceededError("RUNTIME_CONTEXT_BUDGET_EXCEEDED: provider rejected the request input");
     }
@@ -746,7 +785,7 @@ async function performRuntimeV2ProviderRequest(
   } finally {
     lane.release();
   }
-  gameView.record(result.visualTransportReceipt);
+  visualContext.record(result.visualTransportReceipt);
   const protocolContent = result.actionableContent || result.content || streamedText;
   const visibleText = result.semanticContent || streamedText;
   input.ports.logStoreEvent("runtime_v2_provider_wire_shape", {

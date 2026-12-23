@@ -42,6 +42,10 @@ export function getShellPermissionCommandForTool(
     return command;
   }
 
+  if (toolName === "browser_evaluate") {
+    return asNonEmptyString(args.start_command) ?? asNonEmptyString(args.startCommand);
+  }
+
   if (toolName === "send_pty_input") {
     const input = asNonEmptyString(args.input);
     const control = asNonEmptyString(args.control);

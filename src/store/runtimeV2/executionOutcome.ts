@@ -19,6 +19,7 @@ import {
 } from "../../lib/runtime-v2";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { compilerHandoffStatus } from "./executionCompilerHandoff";
+import { runtimeV2VerificationObstacleHandoffReady } from "./executionVerificationGuidance";
 import { runtimeV2CommandFailureForReport, runtimeV2CommandToolAvailable, unresolvedRuntimeV2WebAnswer } from "../../lib/runtime-v2/completion";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { currentCSharpPrerequisite, deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, requiresUnityCorrection, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage, unityCompilerLocation } from "../../lib/runtime-v2/unityCompilation";
@@ -144,6 +145,14 @@ export function runtimeV2ExecuteTerminalDecision(input: {
     stalledValidationCount: evidence.stalledValidationCount,
     hasProviderConclusion: !!finalMarkdown,
   });
+  const verificationObstacle = !signal.aborted ? runtimeV2VerificationObstacleHandoffReady(aggregate) : null;
+  if (verificationObstacle && finalMarkdown && decision?.resultKind === "success") {
+    const english = input.language === "en";
+    const reason = english
+      ? `Saved workspace edits, but live verification hit an obstacle (${verificationObstacle.code}). Follow the user verification steps.`
+      : `修改已保存，但自动验证遇到阻碍（${verificationObstacle.code}），已转为指引用户完成剩余本机验证。`;
+    return { resultKind: "partial", resultReason: reason, finalMarkdown };
+  }
   if (!decision) {
     const web = unresolvedRuntimeV2WebAnswer(aggregate);
     if (!web || web.needsCorrection) return null;
@@ -253,6 +262,16 @@ function directCompilerHandoff(aggregate: TurnAggregateV1, english: boolean, dra
     ...(finalMarkdown ? { finalMarkdown } : {}) };
 }
 
+function directVerificationObstacleHandoff(aggregate: TurnAggregateV1, english: boolean, draft: string) {
+  const obstacle = runtimeV2VerificationObstacleHandoffReady(aggregate);
+  if (!obstacle) return;
+  const resultReason = english
+    ? `Saved workspace edits, but live verification hit an obstacle (${obstacle.code}). Remaining verification falls back to user guidance.`
+    : `修改已保存，但自动验证遇到阻碍（${obstacle.code}），已转为指引用户完成剩余本机验证。`;
+  const finalMarkdown = sanitizeAssistantDisplayContent(draft).trim();
+  return { resultKind: "partial" as const, resultReason, ...(finalMarkdown ? { finalMarkdown } : {}) };
+}
+
 export function runtimeV2ValidationRecoveryDecision(input: {
   aggregate: NonNullable<ReturnType<RuntimeV2Controller["snapshot"]>["aggregate"]>;
   language?: "en" | "zh";
@@ -272,6 +291,8 @@ export function runtimeV2ValidationRecoveryDecision(input: {
   if (!input.hasProjectValidation) {
     const handoff = directCompilerHandoff(aggregate, english, answer.text);
     if (handoff) return handoff;
+    const obstacleHandoff = directVerificationObstacleHandoff(aggregate, english, answer.text);
+    if (obstacleHandoff) return obstacleHandoff;
   }
   if (aggregate.phase !== "validating") return null;
   const pressure = deriveRuntimeV2ProviderRecoveryPressure(aggregate);

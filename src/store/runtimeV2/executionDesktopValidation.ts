@@ -31,7 +31,7 @@ function hasDesktopValidationInteraction(value: unknown): boolean {
   let interactive = false;
   const valid = boundedDesktopLines(value).every(line => {
     if (/^(activate|inspect)$/i.test(line)) return true;
-    const action = /^(click|press|fill|choose_file|wait|wait_for)\s*:\s*([\s\S]*)$/i.exec(line);
+    const action = /^(click|right_click|press|fill|choose_file|wait|wait_for)\s*:\s*([\s\S]*)$/i.exec(line);
     if (!action) return false;
     const kind = action[1].toLowerCase();
     const argument = action[2];

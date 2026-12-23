@@ -367,6 +367,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
         directCli && "connected Unity CLI commands searchable by name or function without rescanning",
         deferred(ENABLE_UNITY_OFFICIAL_MCP_TOOL) && "Unity Official MCP activation with approval",
+        deferred("browser_evaluate") && "browser_evaluate runs local Playwright UI checks with optional managed start_command server and screenshots",
+        deferred("computer_use") && "computer_use controls a real macOS desktop app with per-call approval",
       ].filter(Boolean);
       if (!hints.length) return definition;
       return { ...definition, function: { ...definition.function,

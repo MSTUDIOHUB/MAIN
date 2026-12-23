@@ -43,6 +43,11 @@ import {
 } from "./executionProviderContext";
 import type { deriveRuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import { UNCERTAIN_EFFECT_NOTICE, uncertainEffects } from "../../lib/runtime-v2/effectDispatch";
+import {
+  latestRuntimeV2VerificationObstacle,
+  runtimeV2SelfVerificationGuidance,
+  runtimeV2VerificationObstacleHandoffReady,
+} from "./executionVerificationGuidance";
 import { providerModeInstruction } from "./executionProviderInstruction";
 import { runtimeV2CurrentToolSurfaceInstruction } from "./executionProviderRequestPolicy";
 import { selectRuntimeV2ProviderToolDefinitions } from "./executionProviderTools";
@@ -144,6 +149,10 @@ export function prepareRuntimeV2DecisionInstruction(
   const documentReadback = direct && !checked ? runtimeV2DocumentReadback(aggregate) : null;
   const pending = checked && !canReportValidation ? runtimeV2PostValidationActions(aggregate).unsettled : undefined;
   const tool = pending?.presentation?.toolName;
+  const verificationObstacle = direct ? latestRuntimeV2VerificationObstacle(aggregate) : null;
+  const verificationObstacleHandoff = input.canReportPartial && aggregate
+    ? runtimeV2VerificationObstacleHandoffReady(aggregate)
+    : null;
   const validationOutcome = input.canReportPartial && commandOperation
     ? input.phaseLanguage === "zh"
       ? "指定命令已返回非零退出码。可按需查询本次实际输出，信息足够后直接报告结果、失败原因和未知项。遵守用户对运行次数及修改范围的限制。"
@@ -152,6 +161,10 @@ export function prepareRuntimeV2DecisionInstruction(
     ? input.phaseLanguage === "zh"
       ? "本轮限制了命令执行。完成授权内可行的检查后，可以直接说明改动、已核对内容和余下的验证方法。未执行的检查保持未验证。"
       : "Commands are restricted. After feasible authorized checks, you may report changes, actual coverage and remaining verification steps. Keep unrun checks unverified."
+    : verificationObstacleHandoff
+    ? input.phaseLanguage === "zh"
+      ? `自动验证遇到阻碍（${verificationObstacleHandoff.code}）。完成剩余需求和仍可执行的独立检查后，可以直接交付部分结果：说明实际改动、已验证范围、受阻原因，并给出最简本机验证步骤指引用户核实。`
+      : `Live verification encountered an obstacle (${verificationObstacleHandoff.code}). After finishing remaining work and feasible independent checks, you may report partial results covering actual changes, checks performed, the exact obstacle, and minimal local steps for the user to verify the rest.`
     : input.canReportPartial
     ? input.phaseLanguage === "zh"
       ? "编译前提缺失。完成剩余需求和可行的检查后，可以直接交付部分结果。说明实际改动、验证范围、未验证项和人工验证方法。局部测试不能解决项目编译阻塞。"
@@ -284,6 +297,16 @@ export function prepareRuntimeV2DecisionInstruction(
       ),
       !validationOutcome && aggregate && input.command.payload.modelImplementationAllowed === true && toolNames.has("spawn_subagent")
         ? implementationSuggestion(aggregate, coverage) : "",
+      verificationObstacleHandoff
+        ? ""
+        : runtimeV2SelfVerificationGuidance({
+            aggregate,
+            requestMode,
+            toolNames,
+            obstacle: verificationObstacle,
+            phaseLanguage: input.phaseLanguage,
+            canReportValidation: Boolean(canReportValidation),
+          }),
       input.gameViewInstruction(),
     ].filter(Boolean).join("\n") + citations,
   });
@@ -368,7 +391,7 @@ export function buildRuntimeV2NextRequestReadBudget(input: {
   readonly toolSchemaTokens: number;
   readonly textEnvelope: boolean;
   readonly concludeInstructions: readonly AgentMessage[];
-  readonly gameView: ReturnType<typeof runtimeV2GameViewRequestContext>;
+  readonly gameView: { readonly messages: ReturnType<typeof runtimeV2GameViewRequestContext>["messages"] };
   readonly projectHistory: (messages: AgentMessage[]) => AgentMessage[];
   readonly measureMessages: (messages: AgentMessage[]) => number;
   readonly decisionBase: RuntimeV2DecisionInstructionBase;

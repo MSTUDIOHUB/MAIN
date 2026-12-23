@@ -94,6 +94,8 @@ export interface RuntimeV2LiveExecutionState {
   parentDecisionBudget?: import("../../lib/runtimeContextBudget").RuntimeContextBudget | null;
   unityGameViewCapture?: import("./executionUnityGameView").RuntimeV2UnityGameViewCapture;
   unityGameViewImageRejected?: true;
+  validationVisualCapture?: import("./executionValidationVisual").RuntimeV2ValidationVisualCapture;
+  validationVisualImageRejected?: true;
   latestProviderRequestRejectedIdentities?: ReadonlySet<string>;
   readonly messages: AgentMessage[];
   readonly childRuns: Map<string, Promise<RuntimeV2ChildResult>>;

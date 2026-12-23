@@ -431,6 +431,10 @@ export interface BrowserEvaluateInput {
   screenshot?: boolean;
   failOnConsoleError?: boolean;
   timeoutMs?: number;
+  startCommand?: string;
+  startCwd?: string;
+  readyTimeoutMs?: number;
+  permissionApproval?: ShellPermissionApproval;
 }
 
 export interface BrowserEvaluateResult {
@@ -457,6 +461,8 @@ export interface BrowserEvaluateResult {
   renderDiagnostics?: Record<string, unknown> | null;
   interactiveElements?: Array<Record<string, unknown>>;
   navigationCompleted?: boolean;
+  prerequisiteFailure?: string | null;
+  serverStartup?: Record<string, unknown> | null;
   textPreview?: string;
   durationMs?: number;
   error?: string | null;
@@ -2313,6 +2319,10 @@ export function browserEvaluate(
     screenshot: input.screenshot,
     failOnConsoleError: input.failOnConsoleError,
     timeoutMs: input.timeoutMs,
+    startCommand: input.startCommand,
+    startCwd: input.startCwd,
+    readyTimeoutMs: input.readyTimeoutMs,
+    permissionApproval: input.permissionApproval,
     workspace,
   });
 }

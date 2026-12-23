@@ -73,6 +73,7 @@ pub use source_navigation::read_source_navigation_for_harness;
 mod system_memory;
 pub mod task_graph;
 mod terminal_credentials;
+mod browser_ephemeral_server;
 mod command_capture;
 mod command_deadline;
 mod command_jobs;
@@ -7644,11 +7645,24 @@ async fn browser_evaluate(
     screenshot: Option<bool>,
     fail_on_console_error: Option<bool>,
     timeout_ms: Option<u64>,
+    start_command: Option<String>,
+    start_cwd: Option<String>,
+    ready_timeout_ms: Option<u64>,
+    permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     workspace: Option<String>,
 ) -> Result<Value, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
+    let start_command = start_command.filter(|cmd| !cmd.trim().is_empty());
+    let start_dir = match start_command.as_deref() {
+        Some(_) => Some(resolve_run_command_directory(
+            &workspace,
+            start_cwd.as_deref(),
+            trusted_execution::FileSystemAccess::Workspace,
+        )?),
+        None => None,
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        run_browser_evaluate_process(
+        run_browser_evaluate_with_optional_server(
             browser_validation_script_path(),
             workspace,
             url,
@@ -7659,10 +7673,85 @@ async fn browser_evaluate(
             screenshot,
             fail_on_console_error,
             timeout_ms,
+            start_command,
+            start_dir,
+            ready_timeout_ms,
+            permission_approval,
         )
     })
     .await
     .map_err(|error| format!("BROWSER_EVALUATE_TASK_FAILED: {error}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_browser_evaluate_with_optional_server(
+    script_path: PathBuf,
+    workspace: PathBuf,
+    url: String,
+    actions: Option<String>,
+    checks: Option<String>,
+    wait_for_text: Option<String>,
+    wait_for_selector: Option<String>,
+    screenshot: Option<bool>,
+    fail_on_console_error: Option<bool>,
+    timeout_ms: Option<u64>,
+    start_command: Option<String>,
+    start_dir: Option<PathBuf>,
+    ready_timeout_ms: Option<u64>,
+    permission_approval: Option<harness::permissions::ShellPermissionApproval>,
+) -> Result<Value, String> {
+    let server = match start_command {
+        Some(command) => {
+            let ready_timeout = Duration::from_millis(
+                ready_timeout_ms
+                    .unwrap_or(browser_ephemeral_server::DEFAULT_READY_TIMEOUT_MS)
+                    .clamp(
+                        browser_ephemeral_server::MIN_READY_TIMEOUT_MS,
+                        browser_ephemeral_server::MAX_READY_TIMEOUT_MS,
+                    ),
+            );
+            let working_directory = start_dir.unwrap_or_else(|| workspace.clone());
+            match browser_ephemeral_server::start_ephemeral_server(
+                &workspace,
+                browser_ephemeral_server::EphemeralServerConfig {
+                    command,
+                    working_directory,
+                    target_url: url.clone(),
+                    ready_timeout,
+                    permission_approval,
+                },
+            )? {
+                Ok(started) => Some(started),
+                Err(startup_failure) => return Ok(startup_failure),
+            }
+        }
+        None => None,
+    };
+    let mut result = run_browser_evaluate_process(
+        script_path,
+        workspace,
+        url,
+        actions,
+        checks,
+        wait_for_text,
+        wait_for_selector,
+        screenshot,
+        fail_on_console_error,
+        timeout_ms,
+    )?;
+    if let Some((guard, ready_ms)) = server {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "serverStartup".to_string(),
+                json!({
+                    "started": true,
+                    "readyElapsedMs": ready_ms,
+                }),
+            );
+        }
+        drop(guard);
+    }
+    Ok(result)
 }
 
 #[tauri::command]

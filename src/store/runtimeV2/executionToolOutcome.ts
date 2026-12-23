@@ -9,6 +9,45 @@ export function unityValidationToolTimeoutMs(toolName: string, args: Record<stri
   if (invocation) return invocation.kind === "batch" ? 300_000 : (invocation.timeoutSeconds + 10) * 1_000;
 }
 
+const DESKTOP_PREREQUISITE_FAILURE_MAP: Readonly<Record<string, string>> = {
+  permission_denied: "desktop_permission_denied",
+  permission_required: "desktop_permission_denied",
+  automation_unavailable: "desktop_unsupported_platform",
+  unsupported_platform: "desktop_unsupported_platform",
+  app_not_running: "desktop_app_not_running",
+  desktop_launch_failed: "desktop_launch_failed",
+};
+
+export function browserEvaluateStartCwd(args: Record<string, unknown>): string | undefined {
+  const raw = typeof args.start_cwd === "string" ? args.start_cwd : typeof args.startCwd === "string" ? args.startCwd : "";
+  return raw.trim() || undefined;
+}
+
+export function browserEvaluateToolTimeoutMs(toolName: string, args: Record<string, unknown>): number | undefined {
+  if (toolName !== "browser_evaluate") return undefined;
+  const startCommand = typeof args.start_command === "string"
+    ? args.start_command.trim()
+    : typeof args.startCommand === "string"
+      ? args.startCommand.trim()
+      : "";
+  const rawTimeout = typeof args.timeout_ms === "string" ? Number(args.timeout_ms.trim()) : args.timeout_ms;
+  const validationMs = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
+    ? Math.max(1_000, Math.min(180_000, Math.floor(rawTimeout)))
+    : 15_000;
+  if (!startCommand && validationMs <= 105_000) return undefined;
+  const rawReady = typeof args.ready_timeout_ms === "string"
+    ? Number(args.ready_timeout_ms.trim())
+    : typeof args.readyTimeoutMs === "string"
+      ? Number(args.readyTimeoutMs.trim())
+      : (args.ready_timeout_ms ?? args.readyTimeoutMs);
+  const readyMs = startCommand
+    ? typeof rawReady === "number" && Number.isFinite(rawReady) && rawReady > 0
+      ? Math.max(1_000, Math.min(60_000, Math.floor(rawReady)))
+      : 20_000
+    : 0;
+  return Math.min(260_000, readyMs + validationMs + 15_000);
+}
+
 export function runCommandToolTimeoutMs(toolName: string, args: Record<string, unknown>): number | undefined {
   if (toolName !== "run_command") return;
   const unityTimeout = unityValidationToolTimeoutMs(toolName, args);
@@ -80,11 +119,30 @@ export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown
     }
   } else if (toolName === "browser_evaluate" && result?.ok === false) {
     const prerequisite = result.failureType;
-    if (result.navigationCompleted === false &&
-      (prerequisite === "browser_runtime_unavailable" || prerequisite === "browser_service_not_ready")) {
+    if (
+      result.navigationCompleted === false &&
+      (prerequisite === "browser_runtime_unavailable" ||
+        prerequisite === "browser_service_not_ready" ||
+        prerequisite === "browser_service_start_failed")
+    ) {
       return { status: "failed", failureKind: "not_executed", failureReasonCode: prerequisite };
     }
     reason = "browser_execution_failed";
+  } else if (toolName === "computer_use" && result?.ok === false) {
+    const failureType = typeof result.failureType === "string" ? result.failureType.trim() : "";
+    const mapped = DESKTOP_PREREQUISITE_FAILURE_MAP[failureType];
+    const actions = Array.isArray(result.actions) ? result.actions : [];
+    const interactiveActionRan = actions.some(
+      (action) =>
+        action &&
+        typeof action === "object" &&
+        (action as Record<string, unknown>).interaction === true &&
+        (action as Record<string, unknown>).ok === true,
+    );
+    if (mapped && !interactiveActionRan) {
+      return { status: "failed", failureKind: "not_executed", failureReasonCode: mapped };
+    }
+    reason = "desktop_execution_failed";
   } else if (toolName === "unity_create_scene" && (result?.success !== true ||
     typeof result.version !== "string" || !/^sha256-[a-f\d]{64}$/.test(result.version))) {
     reason = "unity_scene_result_unverified";

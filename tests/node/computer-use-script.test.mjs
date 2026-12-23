@@ -42,16 +42,18 @@ function fakeElement(input = {}) {
       }),
     },
     actions: {
-      byName: () => ({
-        exists: () => true,
-        perform: () => input.onPress?.(),
+      byName: (actionName) => ({
+        exists: () => (input.supportedActions ? input.supportedActions.includes(actionName) : true),
+        perform: () => (actionName === "AXShowMenu" ? input.onShowMenu?.() : input.onPress?.()),
       }),
     },
+    position: () => input.position,
+    size: () => input.size,
     click: () => input.onClick?.(),
   };
 }
 
-function createJxaHarness({ elements = [], frontmostWorks = true } = {}) {
+function createJxaHarness({ elements = [], windows = [], frontmostWorks = true } = {}) {
   let frontmost = false;
   const keyCodes = [];
   const keystrokes = [];
@@ -59,7 +61,7 @@ function createJxaHarness({ elements = [], frontmostWorks = true } = {}) {
   const processTarget = {
     exists: () => true,
     uiElements: () => elements,
-    windows: () => [],
+    windows: () => windows,
   };
   const processProxy = new Proxy(processTarget, {
     get(target, property) {
@@ -291,4 +293,65 @@ test("Tauri registers computer_use and supervises the adapter off the async runt
   assert.match(tauriSource, /computer_use_script_path\(\)/);
   assert.equal(tauriConfig.bundle.resources["../scripts/computer_use.mjs"], "scripts/computer_use.mjs");
   assert.equal(tauriConfig.bundle.resources["../scripts/browser_evaluate.mjs"], "scripts/browser_evaluate.mjs");
+});
+
+test("computer_use traverses window elements before menubar items and includes safe geometry", () => {
+  const menuItems = Array.from({ length: 220 }, (_, i) => fakeElement({ role: "AXMenuItem", name: `Menu ${i}` }));
+  const menuBar = fakeElement({ role: "AXMenuBar", name: "System", children: menuItems });
+  const windowButton = fakeElement({
+    role: "AXButton",
+    name: "Start ASR",
+    position: [120.4, 340.6],
+    size: [96.2, 32.8],
+  });
+  const win = fakeElement({ role: "AXWindow", name: "Main Window", children: [windowButton] });
+  const harness = createJxaHarness({ windows: [win], elements: [menuBar, win] });
+  const result = JSON.parse(harness.run("inspect"));
+
+  assert.equal(result.ok, true);
+  const found = result.snapshot.inventory.find((item) => item.name === "Start ASR");
+  assert.ok(found, "window button must be found ahead of menubar nodes");
+  assert.deepEqual(found.position, [120, 341]);
+  assert.deepEqual(found.size, [96, 33]);
+});
+
+test("computer_use right_click invokes AXShowMenu and reports ACTION_NOT_SUPPORTED when unavailable", () => {
+  let menuShown = 0;
+  const supported = createJxaHarness({
+    elements: [fakeElement({
+      role: "AXButton",
+      name: "Project Item",
+      supportedActions: ["AXShowMenu"],
+      onShowMenu: () => { menuShown += 1; },
+    })],
+  });
+  const ok = JSON.parse(supported.run("right_click", "Project Item"));
+  assert.equal(ok.ok, true);
+  assert.equal(menuShown, 1);
+
+  const unsupported = createJxaHarness({
+    elements: [fakeElement({
+      role: "AXButton",
+      name: "Plain Button",
+      supportedActions: ["AXPress"],
+    })],
+  });
+  assert.throws(
+    () => unsupported.run("right_click", "Plain Button"),
+    /ACTION_NOT_SUPPORTED: AXShowMenu unavailable/,
+  );
+});
+
+test("computer_use classifies launch failures as desktop_launch_failed", async () => {
+  assert.match(scriptSource, /DESKTOP_LAUNCH_FAILED/);
+  assert.match(scriptSource, /failureType:\s*"desktop_launch_failed"/);
+  if (process.platform === "darwin") {
+    const result = await runComputerUse({
+      appName: "__MAIN_NONEXISTENT_TEST_APP_9999__",
+      launch: true,
+      timeoutMs: 4000,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.failureType, "desktop_launch_failed");
+  }
 });
