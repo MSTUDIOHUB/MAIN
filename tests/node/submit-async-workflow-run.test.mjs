@@ -1002,7 +1002,7 @@ test("an admitted Canvas file reaches the provider history from its captured wor
   });
   await runSubmitAsyncWorkflowRun(harness.input);
   assert.equal(preparedAnswerDisposed, true);
-  assert.deepEqual(reads, [{ filePath: reference.path, workspace: reference.workspace, maxChars: 1536 }]);
+  assert.deepEqual(reads, [{ filePath: reference.path, workspace: reference.workspace, maxChars: 3000 }]);
   assert.match(providerMessage?.content, /UNIQUE_CAPTURED_CANVAS_SOURCE/);
   assert.match(providerMessage?.content, /Summarize this Canvas reference/);
   assert.equal(files[0], reference);
