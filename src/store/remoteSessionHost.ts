@@ -6,6 +6,18 @@ import {
 import { allowedRemoteWorkspaces, remoteCapabilities, isRemoteWorkspaceAllowed } from "./remoteAccess";
 import { sessionModelOverride } from "./sessionActionPort";
 import { resolveSessionWebSearchPreview } from "../lib/networkRead";
+import {
+  normalizeCloudProtocol,
+  normalizeLocalReasoningEffort,
+  normalizeLocalReasoningMode,
+  normalizeOpenAiReasoningEffort,
+  resolveEffectiveCloudApiFormat,
+  type LocalReasoningEffort,
+  type LocalReasoningMode,
+  type OpenAiReasoningEffort,
+} from "../lib/cloudProtocol";
+import { resolveOpenAiCloudCapabilities } from "../lib/openAiChatReplay";
+import { getCachedOmlxReasoningCapabilities } from "../lib/omlxReasoningCapabilities";
 import { isWorkspaceClearSubmissionBarrierActive } from "./workspaceClearSubmissionBarrier";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtimeV2/workPlanAdapter";
 import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
@@ -33,7 +45,7 @@ import {
 import type { WorkspaceJsonObject } from "../lib/workspaceInstruction";
 import { shouldRenderPermissionCapsule, type UserChoiceResolutionIdentity } from "../lib/actionRequest";
 import { getPendingToolReviewArgumentDisclosure, summarizePendingReviewText } from "../lib/pendingToolReview";
-import type { RemoteRunDecision, RemoteSessionTarget, RemoteModelOption, RemoteUsage } from "../lib/remoteControl/protocol";
+import type { RemoteReasoningControlModel, RemoteRunDecision, RemoteSessionTarget, RemoteModelOption, RemoteUsage } from "../lib/remoteControl/protocol";
 import { workspaceBasename, type RemoteProjectableState } from "../lib/remoteControl/projector";
 import { sameRemoteSession, type RemoteBridgeHost } from "../lib/remoteControl/bridge";
 import { readRemoteEngineManual } from "../lib/remoteControl/engineManual";
@@ -177,6 +189,91 @@ function modelOptions(config: AppState["config"]): RemoteModelOption[] {
       active: config.activeProfile === "cloud" && config.activeCloudServerId === server.id,
     })),
   ];
+}
+
+function projectReasoningControls(config: AppState["config"]): RemoteReasoningControlModel[] {
+  const localModel = config.local.model.trim();
+  const isOmlxLocal = config.local.provider === "OMLX";
+  const cap = isOmlxLocal
+    ? getCachedOmlxReasoningCapabilities(config.local.endpoint, config.local.apiKey)[localModel]
+    : undefined;
+  const advertisedLevels = cap
+    ? (cap.reasoningLevels.length > 0 ? cap.reasoningLevels : cap.reasoningEfforts)
+    : [];
+  const controls: RemoteReasoningControlModel[] = [
+    {
+      modelId: "local",
+      active: config.activeProfile === "local",
+      kind: "local",
+      model: localModel,
+      provider: config.local.provider,
+      reasoningMode: normalizeLocalReasoningMode(config.local.reasoningMode),
+      reasoningEffort: normalizeLocalReasoningEffort(config.local.reasoningEffort),
+      advertisedLevels: [...advertisedLevels],
+    },
+  ];
+
+  const cloudCandidates: Array<{ server: AppState["config"]["cloud"]; modelId: string; active: boolean }> =
+    config.cloudServers.map(server => ({
+      server,
+      modelId: "cloud:" + server.id,
+      active: config.activeProfile === "cloud" && config.activeCloudServerId === server.id,
+    }));
+  if (
+    config.activeProfile === "cloud" &&
+    !config.cloudServers.some(server => server.id === config.activeCloudServerId)
+  ) {
+    cloudCandidates.push({
+      server: config.cloud,
+      modelId: "cloud",
+      active: true,
+    });
+  }
+
+  for (const { server, modelId, active } of cloudCandidates) {
+    const authMode = config.cloudExperimentalLoginEnabled === true && server.auth?.mode
+      ? server.auth.mode
+      : "api_key";
+    const protocol = normalizeCloudProtocol(server.protocol);
+    const apiFormat = resolveEffectiveCloudApiFormat({
+      protocol: server.protocol,
+      apiFormat: server.apiFormat,
+      authMode,
+    });
+    const model = String(server.model || "").trim();
+    if (protocol === "openai" && apiFormat === "responses") {
+      controls.push({
+        modelId,
+        active,
+        kind: "openai_responses",
+        model,
+        reasoningEffort: normalizeOpenAiReasoningEffort(server.reasoningEffort),
+      });
+      continue;
+    }
+    const capabilities = resolveOpenAiCloudCapabilities({
+      baseUrl: server.endpoint || "",
+      apiProtocol: protocol,
+      apiFormat,
+      authMode,
+      tokenRef: server.auth?.tokenRef,
+      apiKey: server.apiKey || "",
+      customHeaders: server.customHeaders || "",
+      provider: server.provider || "",
+      model,
+    });
+    if (capabilities.reasoningControl === "kimi_reasoning_effort") {
+      const raw = normalizeOpenAiReasoningEffort(server.reasoningEffort);
+      controls.push({
+        modelId,
+        active,
+        kind: "kimi_reasoning_effort",
+        model,
+        reasoningEffort: raw === "none" ? "low" : raw,
+      });
+    }
+  }
+  return controls;
 }
 
 // A saved V2 document remains readable after review. Never use this preview
@@ -331,6 +428,7 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
       };
     }).sort((a,b) => Number(b.pinned) - Number(a.pinned)),
     models: modelOptions(store.config),
+    reasoningControls: s && !desktopOnly ? projectReasoningControls(store.config) : null,
     sessionTarget, stopTarget,
     composerPreferences: s && !desktopOnly ? {
       webSearchEnabled: s.webSearchEnabled,
@@ -661,6 +759,53 @@ export function createRemoteSessionHost(
         if (!enabled || resolveSessionWebSearchPreview(owner).valid) owner.setWebSearchEnabled(enabled);
       } else if (preference === "preferSubagents" && target.workspaceKey !== GLOBAL_CHAT_KEY) {
         owner.setPreferSubagents(enabled);
+      }
+    },
+    setReasoningControl: (target, update) => {
+      if (!controls(target)) return;
+      if (update.modelId === "local") {
+        useAppStore.getState().setConfig(prev => {
+          const currentMode = normalizeLocalReasoningMode(prev.local.reasoningMode);
+          const currentEffort = normalizeLocalReasoningEffort(prev.local.reasoningEffort);
+          let nextMode: LocalReasoningMode;
+          let nextEffort: LocalReasoningEffort;
+          if (update.reasoningEffort !== undefined && update.reasoningMode === undefined) {
+            nextEffort = normalizeLocalReasoningEffort(update.reasoningEffort);
+            nextMode = nextEffort === "auto"
+              ? (currentMode === "off" ? "auto" : currentMode)
+              : "on";
+          } else if (update.reasoningMode !== undefined && update.reasoningEffort === undefined) {
+            nextMode = normalizeLocalReasoningMode(update.reasoningMode);
+            nextEffort = nextMode === "auto" ? "auto" : currentEffort;
+          } else {
+            nextMode = normalizeLocalReasoningMode(update.reasoningMode);
+            nextEffort = normalizeLocalReasoningEffort(update.reasoningEffort);
+          }
+          return {
+            ...prev,
+            local: {
+              ...prev.local,
+              reasoningMode: nextMode,
+              reasoningEffort: nextEffort,
+            },
+          };
+        });
+        return;
+      }
+      if (update.modelId === "cloud" || update.modelId.startsWith("cloud:")) {
+        const serverId = update.modelId === "cloud" ? "" : update.modelId.slice("cloud:".length);
+        const nextEffort: OpenAiReasoningEffort = normalizeOpenAiReasoningEffort(update.reasoningEffort);
+        useAppStore.getState().setConfig(prev => ({
+          ...prev,
+          cloud: serverId === "" || prev.activeCloudServerId === serverId
+            ? { ...prev.cloud, reasoningEffort: nextEffort }
+            : prev.cloud,
+          cloudServers: Array.isArray(prev.cloudServers)
+            ? prev.cloudServers.map(server =>
+                server.id === serverId ? { ...server, reasoningEffort: nextEffort } : server,
+              )
+            : prev.cloudServers,
+        }));
       }
     },
     setAutoReview: (target, enabled) => controls(target)?.setAutoApproveTools(enabled),

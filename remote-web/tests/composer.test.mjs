@@ -68,9 +68,11 @@ before(async () => {
               isGenerating:false, canGuide:false, guidanceTarget:null, stopTarget:null,
             });
             window.update = patch => set(s => ({...s, ...patch}));
+            const drafts = useDrafts(snapshot);
+            window.setModelId = modelId => drafts.edit({ modelId });
             const requestForWorkspace = React.useCallback(action => request(action, snapshot.workspace.path), [snapshot.workspace.path]);
             return <main className="chat pane" style={{height:"100%",justifyContent:"end"}}>
-              <Composer snapshot={snapshot} values={useDrafts(snapshot)} request={requestForWorkspace} send={send}
+              <Composer snapshot={snapshot} values={drafts} request={requestForWorkspace} send={send}
                 notify={msg => window.notice=msg} disabled={false} openKnowledge={()=>window.knowledge=true}
                 openFiles={()=>window.files=true} />
             </main>;
@@ -470,4 +472,185 @@ test("engine API stays reachable on narrow screens and is absent with an older h
   await expect(button("任务模式")).toHaveCount(0);
   await page.evaluate(() => window.update({ engineManual: null }));
   await expect(trigger).toHaveCount(0);
+});
+
+test("reasoning capsule popover matches desktop Codex design across themes, touch dragging, cloud models, and narrow viewports", async t => {
+  const { page, input, button } = await open(t, true);
+  const trigger = page.getByTestId("composer-reasoning-trigger");
+  const panel = page.getByTestId("composer-reasoning-panel");
+  const autoBtn = page.getByTestId("composer-reasoning-mode-auto");
+  const brainBtn = page.getByTestId("composer-reasoning-mode-off");
+  const activeLabel = page.getByTestId("composer-reasoning-active-label");
+  const prefix = process.env.MAIN_REMOTE_CAPTURE_PREFIX;
+
+  // Older hosts omitting reasoningControls hide the control cleanly.
+  await expect(trigger).toHaveCount(0);
+
+  const localQwen4 = {
+    modelId: "local",
+    active: true,
+    kind: "local",
+    model: "Qwen4-35B-A3B-oQ4e-mtp",
+    provider: "OMLX",
+    reasoningMode: "auto",
+    reasoningEffort: "auto",
+    advertisedLevels: ["off", "low", "high", "xhigh"],
+  };
+  const cloudResponses = {
+    modelId: "cloud:openai-1",
+    active: false,
+    kind: "openai_responses",
+    model: "gpt-5.4",
+    reasoningEffort: "high",
+  };
+  const cloudKimi = {
+    modelId: "cloud:kimi-1",
+    active: false,
+    kind: "kimi_reasoning_effort",
+    model: "kimi-k2.5",
+    reasoningEffort: "high",
+  };
+
+  await page.evaluate((controls) => {
+    window.commands = [];
+    window.update({ reasoningControls: controls });
+  }, [localQwen4, cloudResponses, cloudKimi]);
+
+  await expect(trigger).toBeVisible();
+  // Trigger lives in composer-actions beside Send, not inside compose-controls.
+  assert.equal(await trigger.evaluate(el => Boolean(el.closest(".composer-actions"))), true);
+  assert.equal(await trigger.evaluate(el => Boolean(el.closest(".compose-controls"))), false);
+
+  await trigger.click();
+  await expect(panel).toBeVisible();
+  await expect(activeLabel).toHaveText("默认");
+  await expect(page.getByTestId("composer-reasoning-model-label")).toHaveText("Qwen4-35B-A3B-oQ4e-mtp");
+  await expect(page.getByTestId("composer-reasoning-open-settings")).toHaveCount(0);
+  // Detached left Auto button has sparkle SVG and zero text inside.
+  assert.equal(await autoBtn.textContent(), "");
+  await expect(autoBtn.locator("svg")).toBeVisible();
+  await expect(brainBtn).toHaveAttribute("aria-pressed", "true");
+  // Qwen4 dynamic stops: only low / high / xhigh, no medium, zero text below slider.
+  await expect(page.getByTestId("composer-reasoning-effort-low")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-medium")).toHaveCount(0);
+  await expect(page.getByTestId("composer-reasoning-effort-high")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-xhigh")).toBeVisible();
+  assert.equal(await panel.locator(".composer-reasoning-meta").count(), 0);
+
+  // Verify compact width, anchoring above compose box, and viewport fit across themes/widths.
+  for (const [theme, width] of [["dark", 390], ["light", 390], ["black", 320]]) {
+    await page.setViewportSize({ width, height: 740 });
+    await page.evaluate(value => window.theme(value), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    const bounds = await panel.boundingBox();
+    const inputBox = await input.boundingBox();
+    assert.ok(bounds && inputBox);
+    assert.ok(bounds.width <= 232, `Expected compact width <= 232, got ${bounds.width}`);
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width, `Popover overflowed viewport ${width}`);
+    assert.ok(bounds.y + bounds.height <= inputBox.y + 1, "Popover must sit above the input textarea");
+    assert.equal(await panel.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    assert.equal(await page.locator(".composer").evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    if (prefix) await page.screenshot({ path: `${prefix}auto-${theme}-${width}.png`, animations: "disabled" });
+  }
+
+  // Return to 390 dark and test click + drag (commitOnRelease emits ONE command on release).
+  await page.setViewportSize({ width: 390, height: 740 });
+  await page.evaluate(() => window.theme("dark"));
+  await page.getByTestId("composer-reasoning-effort-low").click();
+  await expect(activeLabel).toHaveText("Low");
+  assert.deepEqual(
+    await page.evaluate(() => window.commands.at(-1)),
+    { type: "set_reasoning_control", commandId: "command", target: { workspaceKey: "/demo", sessionKey: "s", sessionEpoch: "current" }, modelId: "local", reasoningEffort: "low" },
+  );
+  // Mirror host acknowledgement into snapshot.
+  await page.evaluate((controls) => window.update({ reasoningControls: controls }), [
+    { ...localQwen4, reasoningMode: "on", reasoningEffort: "low" }, cloudResponses, cloudKimi,
+  ]);
+
+  const countBeforeDrag = await page.evaluate(() => window.commands.length);
+  const lowBox = await page.getByTestId("composer-reasoning-effort-low").boundingBox();
+  const xhighBox = await page.getByTestId("composer-reasoning-effort-xhigh").boundingBox();
+  await page.mouse.move(lowBox.x + lowBox.width / 2, lowBox.y + lowBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(xhighBox.x + xhighBox.width / 2, xhighBox.y + xhighBox.height / 2, { steps: 6 });
+  // Label previews live mid-drag before release!
+  await expect(activeLabel).toHaveText("XHigh");
+  assert.equal(await page.evaluate(() => window.commands.length), countBeforeDrag);
+  await page.mouse.up();
+  assert.equal(await page.evaluate(() => window.commands.length), countBeforeDrag + 1);
+  assert.equal(await page.evaluate(() => window.commands.at(-1).reasoningEffort), "xhigh");
+  await page.evaluate((controls) => window.update({ reasoningControls: controls }), [
+    { ...localQwen4, reasoningMode: "on", reasoningEffort: "xhigh" }, cloudResponses, cloudKimi,
+  ]);
+  await expect(activeLabel).toHaveText("XHigh");
+  await expect(trigger).toHaveText("XHigh");
+  if (prefix) await page.screenshot({ path: `${prefix}xhigh-dark-390.png`, animations: "disabled" });
+
+  // Keyboard navigation steps down XHigh -> High.
+  await page.keyboard.press("ArrowLeft");
+  await expect(activeLabel).toHaveText("High");
+  assert.equal(await page.evaluate(() => window.commands.at(-1).reasoningEffort), "high");
+  await page.evaluate((controls) => window.update({ reasoningControls: controls }), [
+    { ...localQwen4, reasoningMode: "on", reasoningEffort: "high" }, cloudResponses, cloudKimi,
+  ]);
+
+  // Top-right Brain toggles thinking Off and preserves theme contrast.
+  await brainBtn.click();
+  await expect(activeLabel).toHaveText("关闭");
+  await expect(brainBtn).toHaveAttribute("aria-pressed", "false");
+  assert.equal(await page.evaluate(() => window.commands.at(-1).reasoningMode), "off");
+  await page.evaluate((controls) => window.update({ reasoningControls: controls }), [
+    { ...localQwen4, reasoningMode: "off", reasoningEffort: "high" }, cloudResponses, cloudKimi,
+  ]);
+  await expect(activeLabel).toHaveText("关闭");
+  await expect(trigger).toHaveText("关闭");
+  if (prefix) await page.screenshot({ path: `${prefix}off-dark-390.png`, animations: "disabled" });
+
+  // Clicking Auto sparkle button resets to auto mode.
+  await autoBtn.click();
+  await expect(activeLabel).toHaveText("默认");
+  assert.equal(await page.evaluate(() => window.commands.at(-1).reasoningMode), "auto");
+  await page.evaluate((controls) => window.update({ reasoningControls: controls }), [
+    localQwen4, cloudResponses, cloudKimi,
+  ]);
+
+  // Switch selected draft model to Cloud OpenAI Responses (6 stops + reset button + Brain toggle).
+  await page.evaluate(() => window.setModelId("cloud:openai-1"));
+  await expect(page.getByTestId("composer-reasoning-model-label")).toHaveText("gpt-5.4");
+  await expect(page.getByTestId("composer-reasoning-effort-none")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-minimal")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-medium")).toBeVisible();
+  await page.getByLabel("关闭思考").click();
+  assert.deepEqual(
+    await page.evaluate(() => {
+      const last = window.commands.at(-1);
+      return [last.modelId, last.reasoningEffort];
+    }),
+    ["cloud:openai-1", "none"],
+  );
+  await page.evaluate((controls) => window.update({ reasoningControls: controls }), [
+    localQwen4, { ...cloudResponses, reasoningEffort: "none" }, cloudKimi,
+  ]);
+  await page.getByLabel("开启思考").click();
+  assert.equal(await page.evaluate(() => window.commands.at(-1).reasoningEffort), "high");
+
+  // Switch selected draft model to Cloud Kimi (3 stops, Brain always on / disabled).
+  await page.evaluate(() => window.setModelId("cloud:kimi-1"));
+  await expect(page.getByTestId("composer-reasoning-model-label")).toHaveText("kimi-k2.5");
+  await expect(page.getByTestId("composer-reasoning-effort-none")).toHaveCount(0);
+  await expect(page.getByTestId("composer-reasoning-effort-medium")).toHaveCount(0);
+  await expect(page.getByLabel("当前模型始终开启思考")).toBeDisabled();
+
+  // Escape closes popover and restores focus to trigger.
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  // Opening during a run is blocked and an open popover closes immediately when a run starts.
+  await trigger.click();
+  await expect(panel).toBeVisible();
+  await page.evaluate(() => window.update({ isGenerating: true, agentStatus: "running", stopTarget: { runId: "r" } }));
+  await expect(panel).toBeHidden();
+  await expect(trigger).toBeDisabled();
+  await expect(button("停止运行")).toBeVisible();
 });

@@ -2,6 +2,7 @@ import type { RemoteEngineManualBinding, RemoteWorkbenchAction, RemoteWorkbenchR
 import type { DerivedThemePalette } from "../themePresets";
 import type { ExplicitTurnTaskInput } from "../chat/turnTaskProgressModel";
 import type { CapsuleActivityLine, CapsuleModelFeedbackItem } from "../capsuleModelFeedback";
+import type { LocalReasoningEffort, LocalReasoningMode, OpenAiReasoningEffort } from "../cloudProtocol";
 export type { RemoteEngineManualBinding, RemoteEngineManualPreset, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./workbench";
 
 export const REMOTE_PROTOCOL_VERSION = 1;
@@ -356,6 +357,25 @@ export interface RemoteModelOption {
   active: boolean;
 }
 
+export type RemoteReasoningControlModel =
+  | {
+      modelId: "local";
+      active: boolean;
+      kind: "local";
+      model: string;
+      provider: string;
+      reasoningMode: LocalReasoningMode;
+      reasoningEffort: LocalReasoningEffort;
+      advertisedLevels: string[];
+    }
+  | {
+      modelId: string;
+      active: boolean;
+      kind: "openai_responses" | "kimi_reasoning_effort";
+      model: string;
+      reasoningEffort: OpenAiReasoningEffort;
+    };
+
 export interface RemoteCanonicalRunIdentity {
   sessionKey: string;
   sessionEpoch: string;
@@ -479,6 +499,7 @@ export interface RemoteSnapshotPayload {
   engineManual?: RemoteEngineManualBinding | null;
   capsule?: RemoteCapsule | null;
   models: RemoteModelOption[];
+  reasoningControls?: RemoteReasoningControlModel[] | null;
   sessionTarget: RemoteSessionTarget | null;
   stopTarget: RemoteCanonicalRunIdentity | null;
   sessions: RemoteSessionSummary[];
@@ -512,6 +533,7 @@ export interface RemoteDeltaPayload {
   engineManual?: RemoteEngineManualBinding | null;
   capsule?: RemoteCapsule | null;
   models?: RemoteModelOption[];
+  reasoningControls?: RemoteReasoningControlModel[] | null;
   sessionTarget?: RemoteSessionTarget | null;
   stopTarget?: RemoteCanonicalRunIdentity | null;
   sessions?: RemoteSessionSummary[];
@@ -605,6 +627,14 @@ export type RemoteAppPhoneToDesktop =
     }
   | { type: "stop_generation"; commandId: string; target: RemoteCanonicalRunIdentity }
   | { type: "set_composer_preference"; commandId: string; target: RemoteSessionTarget; preference: keyof RemoteComposerPreferences; enabled: boolean }
+  | {
+      type: "set_reasoning_control";
+      commandId: string;
+      target: RemoteSessionTarget;
+      modelId: string;
+      reasoningMode?: LocalReasoningMode;
+      reasoningEffort?: LocalReasoningEffort | OpenAiReasoningEffort;
+    }
   | { type: "set_auto_review"; commandId: string; target: RemoteSessionTarget; enabled: boolean; confirmed?: true }
   | { type: "resolve_run_decision"; commandId: string; identity: RemoteRunDecision["identity"]; choice: string }
   | { type: "pin_workspace"; commandId: string; workspaceKey: string; pinned: boolean }

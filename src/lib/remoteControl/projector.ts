@@ -61,6 +61,7 @@ export interface RemoteProjectableState {
   engineManual?: RemoteSnapshotPayload["engineManual"];
   capsule?: RemoteSnapshotPayload["capsule"];
   models: RemoteModelOption[];
+  reasoningControls?: RemoteSnapshotPayload["reasoningControls"];
   sessionTarget: RemoteSessionTarget | null;
   stopTarget: RemoteCanonicalRunIdentity | null;
   planMarkdown: string | null;
@@ -522,6 +523,7 @@ export function buildRemoteSnapshot(
     engineManual: state.engineManual ?? null,
     capsule: state.sessionTarget ? state.capsule ?? null : null,
     models: state.models || [],
+    reasoningControls: state.reasoningControls ?? null,
     sessionTarget: state.sessionTarget ?? null,
     stopTarget: state.stopTarget ?? null,
     sessions,
@@ -623,6 +625,10 @@ export function diffSnapshots(
   }
   if (JSON.stringify(prev.models) !== JSON.stringify(next.models)) {
     delta.models = next.models;
+    changed = true;
+  }
+  if (JSON.stringify(prev.reasoningControls) !== JSON.stringify(next.reasoningControls)) {
+    delta.reasoningControls = next.reasoningControls ?? null;
     changed = true;
   }
   if (JSON.stringify(prev.sessionTarget) !== JSON.stringify(next.sessionTarget)) {

@@ -2026,7 +2026,7 @@ test("local reasoningMode and reasoningEffort map cleanly across OMLX, LM Studio
   assert.equal(requests[1].body.reasoning_effort, "low");
   assert.deepEqual(requests[2].body.chat_template_kwargs, { enable_thinking: false });
   assert.equal(requests[2].body.thinking_budget, 0);
-  assert.equal(requests[2].body.reasoning_effort, undefined);
+  assert.equal(requests[2].body.reasoning_effort, "off");
 
   // LM Studio explicit-only overrides
   assert.deepEqual(requests[3].body.chat_template_kwargs, { enable_thinking: true });

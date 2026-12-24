@@ -4,6 +4,10 @@ import { useAppStore } from "./useAppStore";
 import { parseSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import { subscribeTurnProviderUsage } from "../lib/providerTokenUsage";
 import { subscribeWorkspaceEngineManual } from "../lib/engineManualBinding";
+import {
+  ensureOmlxReasoningCapabilities,
+  subscribeOmlxReasoningCapabilities,
+} from "../lib/omlxReasoningCapabilities";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
 import { projectRemoteCapsule } from "../lib/remoteControl/capsule";
 import { RemoteCommandBridge, sameRemoteSession } from "../lib/remoteControl/bridge";
@@ -128,7 +132,10 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
       retry = 0;
       stream.invalidate();
       input.reset();
-      if (value) schedule(true);
+      if (value) {
+        warmOmlxCapabilities();
+        schedule(true);
+      }
     }
 
     async function handle(cmd: Exclude<RemoteAppPhoneToDesktop, { type: "chunk" }>, token: number) {
@@ -194,7 +201,7 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
       if (disposed || !connected || generation !== token) return;
       // A tap followed by Send must use the newly selected value. Publish
       // before the acknowledgement unlocks the phone's composer.
-      if (ack?.ok && (cmd.type === "set_composer_preference" || cmd.type === "set_auto_review")) {
+      if (ack?.ok && (cmd.type === "set_composer_preference" || cmd.type === "set_auto_review" || cmd.type === "set_reasoning_control")) {
         const sent = await publish(false);
         if (disposed || !connected || generation !== token) return;
         if (!sent) schedule(true);
@@ -231,6 +238,12 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
   }
 
   const peers = new Map<string, ReturnType<typeof createPeer>>();
+  function warmOmlxCapabilities() {
+    const local = useAppStore.getState()?.config?.local;
+    if (local?.provider === "OMLX" && local.endpoint?.trim()) {
+      void ensureOmlxReasoningCapabilities(local.endpoint, local.apiKey);
+    }
+  }
   function getPeer(id: string) {
     if (!peers.has(id)) peers.set(id, createPeer(id));
     return peers.get(id)!;
@@ -242,6 +255,7 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
       flush = undefined;
       if (disposed || enabled === false) return;
       observeRuns();
+      if (Array.from(peers.values()).some(peer => peer.connected())) warmOmlxCapabilities();
       peers.forEach(peer => peer.update());
     }, 0);
   };
@@ -249,6 +263,7 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
   const unsubscribeUsage = subscribeTurnProviderUsage(update);
   const unsubscribeManual = subscribeWorkspaceEngineManual(update);
   const unsubscribeCapsule = subscribeCapsuleLiveActivity(update);
+  const unsubscribeOmlxCapabilities = subscribeOmlxReasoningCapabilities(update);
   const colorScheme = window.matchMedia?.(REMOTE_LIGHT_MODE_QUERY);
   colorScheme?.addEventListener?.("change", update);
   const unwatch = subscribeRemoteAccess(update);
@@ -301,6 +316,7 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
     unsubscribeUsage();
     unsubscribeManual();
     unsubscribeCapsule();
+    unsubscribeOmlxCapabilities();
     colorScheme?.removeEventListener?.("change", update);
     unwatch();
     peers.forEach(peer => peer.presence(false));

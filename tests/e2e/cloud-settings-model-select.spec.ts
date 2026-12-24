@@ -275,7 +275,7 @@ test("local settings resets endpoint/model and provider-neutral auto protocol on
   await expect(firstResponse).toHaveCount(0);
 });
 
-test("local settings configures thinking mode, reasoning effort, and displays oMLX capability badge", async ({ page }) => {
+test("local settings omits duplicate reasoning controls and resets reasoning on provider switch", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-settings-model-select");
 
   await page.getByTestId("settings-tab-local").click();
@@ -285,33 +285,29 @@ test("local settings configures thinking mode, reasoning effort, and displays oM
 
   const advanced = page.getByTestId("local-advanced-compatibility");
   await advanced.locator("summary").click();
-
-  await expect(page.getByTestId("local-reasoning-mode-auto")).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("local-reasoning-effort-auto")).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("local-reasoning-capability-badge")).toContainText("Low / Medium / High / XHigh");
-
-  await page.getByTestId("local-reasoning-mode-on").click();
-  await expect(page.getByTestId("local-reasoning-mode-on")).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("local-reasoning-effort-medium")).toBeEnabled();
-  await page.getByTestId("local-reasoning-effort-medium").click();
-  await expect(page.getByTestId("local-reasoning-effort-medium")).toHaveAttribute("aria-pressed", "true");
-
-  await page.evaluate(() => (window as any).__CODELY_E2E__?.setModelRuntimeLock?.({ activeProfile: "local", status: "running" }));
-  await expect(page.getByTestId("local-reasoning-mode-on")).toBeDisabled();
-  await expect(page.getByTestId("local-reasoning-effort-medium")).toBeDisabled();
-  await page.evaluate(() => (window as any).__CODELY_E2E__?.clearModelRuntimeLock?.());
-  await expect(page.getByTestId("local-reasoning-mode-on")).toBeEnabled();
-  await expect(page.getByTestId("local-reasoning-effort-medium")).toBeEnabled();
-
-  await page.getByTestId("local-reasoning-mode-off").click();
-  await expect(page.getByTestId("local-reasoning-mode-off")).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("local-reasoning-effort-medium")).toBeDisabled();
-  await expect(page.getByTestId("local-reasoning-mode-group")).toContainText("thinking_budget=0");
-
-  await page.getByTestId("local-provider-select").selectOption("LM Studio");
-  await expect(page.getByTestId("local-reasoning-mode-auto")).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("local-reasoning-effort-auto")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("local-tool-protocol-select")).toBeVisible();
+  await expect(page.getByTestId("local-reasoning-mode-group")).toHaveCount(0);
+  await expect(page.getByTestId("local-reasoning-effort-group")).toHaveCount(0);
   await expect(page.getByTestId("local-reasoning-capability-badge")).toHaveCount(0);
+
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.getState().setConfig((prev) => ({
+      ...prev,
+      local: {
+        ...prev.local,
+        reasoningMode: "on",
+        reasoningEffort: "high",
+      },
+    }));
+  });
+  await page.getByTestId("local-provider-select").selectOption("LM Studio");
+  const reasoning = await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { reasoningMode, reasoningEffort } = useAppStore.getState().config.local;
+    return { reasoningMode, reasoningEffort };
+  });
+  expect(reasoning).toEqual({ reasoningMode: "auto", reasoningEffort: "auto" });
 });
 
 test("model runtime lock disables current model switching while allowing non-running cloud config edits", async ({ page }) => {

@@ -1010,3 +1010,116 @@ test("Engine API rejects invalid catalogs, stale selections and downloads with a
   assert.equal((await f.send({ type: "create_session", workspaceKey: "__MAIN_GLOBAL_CHAT__" })).ok, true);
   assert.equal(f.snapshot().engineManual, null);
 });
+
+test("Reasoning controls project oMLX stops and cloud capabilities, sync bidirectionally, and enforce guards", async t => {
+  const { diffSnapshots } = load("src/lib/remoteControl/projector.ts");
+  const { setCachedOmlxReasoningCapabilities, clearOmlxReasoningCapabilitiesCache } = load("src/lib/omlxReasoningCapabilities.ts");
+  t.after(() => clearOmlxReasoningCapabilitiesCache());
+  clearOmlxReasoningCapabilitiesCache();
+
+  const f = setup();
+  const omlxEndpoint = "http://127.0.0.1:8000";
+  setCachedOmlxReasoningCapabilities(omlxEndpoint, "", {
+    "Qwen4-35B-A3B-oQ4e-mtp": {
+      reasoningLevels: ["off", "low", "high", "xhigh"],
+      reasoningEfforts: ["off", "low", "high", "xhigh"],
+    },
+  });
+
+  const responsesServer = {
+    id: "openai-r",
+    name: "OpenAI Responses",
+    provider: "OpenAI",
+    protocol: "openai",
+    apiFormat: "responses",
+    endpoint: "https://api.openai.com/v1",
+    model: "gpt-5.4",
+    apiKey: "sk-test",
+    reasoningEffort: "high",
+  };
+  const kimiServer = {
+    id: "kimi-1",
+    name: "Kimi",
+    provider: "Moonshot",
+    protocol: "openai",
+    apiFormat: "chat_completions",
+    endpoint: "https://api.moonshot.cn/v1",
+    model: "kimi-k3",
+    apiKey: "sk-kimi",
+    reasoningEffort: "high",
+  };
+  const anthropicServer = {
+    id: "claude-1",
+    name: "Anthropic",
+    provider: "Anthropic",
+    protocol: "anthropic",
+    apiFormat: "chat_completions",
+    endpoint: "https://api.anthropic.com",
+    model: "claude-sonnet-4",
+    apiKey: "sk-ant",
+  };
+
+  useAppStore.getState().setConfig(prev => ({
+    ...prev,
+    activeProfile: "local",
+    activeCloudServerId: responsesServer.id,
+    local: {
+      ...prev.local,
+      provider: "OMLX",
+      endpoint: omlxEndpoint,
+      apiKey: "",
+      model: "Qwen4-35B-A3B-oQ4e-mtp",
+      reasoningMode: "auto",
+      reasoningEffort: "auto",
+    },
+    cloudServers: [responsesServer, kimiServer, anthropicServer],
+    cloud: { ...prev.cloud, ...responsesServer },
+  }));
+
+  const snap = seq => buildRemoteSnapshot(f.state(), seq);
+  const first = snap(1);
+  assert.deepEqual(
+    first.reasoningControls.map(item => [item.modelId, item.kind, item.active]),
+    [
+      ["local", "local", true],
+      ["cloud:openai-r", "openai_responses", false],
+      ["cloud:kimi-1", "kimi_reasoning_effort", false],
+    ],
+  );
+  assert.deepEqual(first.reasoningControls[0].advertisedLevels, ["off", "low", "high", "xhigh"]);
+
+  // Local off -> effort xhigh auto-switches mode to on -> auto resets both.
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "local", reasoningMode: "off" })).ok, true);
+  assert.equal(useAppStore.getState().config.local.reasoningMode, "off");
+  const offSnap = snap(2);
+  assert.equal(diffSnapshots(first, offSnap).reasoningControls[0].reasoningMode, "off");
+
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "local", reasoningEffort: "xhigh" })).ok, true);
+  assert.equal(useAppStore.getState().config.local.reasoningMode, "on");
+  assert.equal(useAppStore.getState().config.local.reasoningEffort, "xhigh");
+
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "local", reasoningMode: "auto" })).ok, true);
+  assert.equal(useAppStore.getState().config.local.reasoningMode, "auto");
+  assert.equal(useAppStore.getState().config.local.reasoningEffort, "auto");
+
+  // Cloud override works even while desktop activeProfile is local.
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "cloud:openai-r", reasoningEffort: "none" })).ok, true);
+  assert.equal(useAppStore.getState().config.cloudServers.find(s => s.id === "openai-r").reasoningEffort, "none");
+  assert.equal(useAppStore.getState().config.cloud.reasoningEffort, "none");
+
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "cloud:kimi-1", reasoningEffort: "low" })).ok, true);
+  assert.equal(useAppStore.getState().config.cloudServers.find(s => s.id === "kimi-1").reasoningEffort, "low");
+
+  // Guard rejections.
+  assert.equal((await f.send({ type: "set_reasoning_control", target: { ...target, sessionEpoch: "stale" }, modelId: "local", reasoningMode: "off" })).code, "session_target_mismatch");
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "cloud:kimi-1", reasoningEffort: "none" })).code, "invalid_decision");
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "cloud:claude-1", reasoningEffort: "low" })).code, "invalid_decision");
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "local", reasoningMode: "auto", reasoningEffort: "high" })).code, "invalid_decision");
+
+  useAppStore.setState({ isGenerating: true, agentStatus: "running" });
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "local", reasoningMode: "off" })).code, "session_busy");
+
+  useAppStore.setState({ isGenerating: false, agentStatus: "idle", fullAccess: true });
+  assert.equal(snap(3).reasoningControls, null);
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "local", reasoningMode: "off" })).ok, false);
+});

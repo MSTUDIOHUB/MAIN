@@ -60,7 +60,8 @@ footer.composer {
   flex-wrap: wrap;
   justify-content: flex-end;
 }
-.composer-toolbar :is(.compose-controls, .composer-actions) button[title][aria-label] {
+.composer-toolbar .compose-controls button[title][aria-label],
+.composer-toolbar .composer-actions > button[title][aria-label] {
   position: relative;
   isolation: isolate;
   padding: 0;
@@ -73,17 +74,18 @@ footer.composer {
   background: transparent;
   color: var(--surface-text-muted);
 }
-.composer-toolbar .composer-actions button[title][aria-label] {
+.composer-toolbar .composer-actions > button[title][aria-label] {
   width: var(--action-size);
   height: var(--action-size);
 }
 .composer-toolbar .compose-controls button[title][aria-label] .icon,
-.composer-toolbar .composer-actions button[title][aria-label] .icon {
+.composer-toolbar .composer-actions > button[title][aria-label] .icon {
   width: 16px;
   height: 16px;
 }
 /* Keep desktop glyphs and backgrounds inside a larger touch target. */
-.composer-toolbar :is(.compose-controls, .composer-actions) button[title]::before {
+.composer-toolbar .compose-controls button[title]::before,
+.composer-toolbar .composer-actions > button[title]::before {
   content: "";
   position: absolute;
   z-index: -1;
@@ -103,24 +105,24 @@ footer.composer {
 .composer-toolbar .compose-controls button:is([aria-pressed=true], .is-active):disabled {
   opacity: 1;
 }
-.composer-toolbar .composer-actions button[title]::before {
+.composer-toolbar .composer-actions > button[title]::before {
   inset: calc((var(--action-size) - 32px) / 2);
   background: color-mix(in srgb, currentColor 10%, transparent);
   border-color: color-mix(in srgb, currentColor 36%, transparent);
   border-radius: 6px;
 }
-.composer-toolbar .composer-actions .composer-send[title][aria-label]:enabled { color: var(--surface-0); }
-.composer-toolbar .composer-actions .composer-send[title]::before {
+.composer-toolbar .composer-actions > .composer-send[title][aria-label]:enabled { color: var(--surface-0); }
+.composer-toolbar .composer-actions > .composer-send[title]::before {
   background: var(--surface-text-strong);
   border-color: transparent;
   border-radius: 50%;
 }
-.composer-toolbar .composer-actions .composer-send[title][aria-label] .icon { width: 17px; height: 17px; stroke-width: 2; }
-.composer-toolbar .composer-actions .composer-send:disabled { opacity: .45; }
-.composer-toolbar .composer-actions .composer-send:disabled::before { background: var(--surface-4, var(--surface-3)); }
-.composer-toolbar .composer-actions .composer-stop[title][aria-label] { color: var(--red); }
-.composer-toolbar .composer-actions .composer-guide[title][aria-label] { color: var(--green); }
-.composer-toolbar .composer-actions .composer-queue[title][aria-label] { color: light-dark(#1e40af, #bfdbfe); }
+.composer-toolbar .composer-actions > .composer-send[title][aria-label] .icon { width: 17px; height: 17px; stroke-width: 2; }
+.composer-toolbar .composer-actions > .composer-send:disabled { opacity: .45; }
+.composer-toolbar .composer-actions > .composer-send:disabled::before { background: var(--surface-4, var(--surface-3)); }
+.composer-toolbar .composer-actions > .composer-stop[title][aria-label] { color: var(--red); }
+.composer-toolbar .composer-actions > .composer-guide[title][aria-label] { color: var(--green); }
+.composer-toolbar .composer-actions > .composer-queue[title][aria-label] { color: light-dark(#1e40af, #bfdbfe); }
 .composer-toolbar .composer-actions .composer-mode {
   min-height: 28px;
   padding: 3px 8px;
@@ -139,7 +141,7 @@ footer.composer {
     background: color-mix(in srgb, var(--accent) 16%, transparent);
     border-color: color-mix(in srgb, var(--accent-light) 32%, transparent);
   }
-  .composer-toolbar .composer-actions button[title]:enabled:hover::before { filter: brightness(1.18); }
+  .composer-toolbar .composer-actions > button[title]:enabled:hover::before { filter: brightness(1.18); }
 }
 
 .composer-chips {
@@ -186,6 +188,13 @@ footer.composer {
   left: 12px;
   width: min(304px, 100% - 24px);
   max-height: min(320px, calc(var(--app-height, 100dvh) * .45));
+}
+.composer-toolbar:has(.composer-reasoning-panel) { position: static; }
+.composer-toolbar .composer-reasoning { position: static; }
+.composer-toolbar .composer-reasoning-panel {
+  bottom: calc(100% + 6px);
+  right: 12px;
+  width: min(226px, 100% - 24px);
 }
 .composer-popup {
   position: absolute;

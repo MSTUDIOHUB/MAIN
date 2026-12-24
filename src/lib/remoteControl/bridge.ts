@@ -14,15 +14,22 @@ import {
 import { GLOBAL_CHAT_KEY } from "../sessionTypes";
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import { validateUserChoiceAnswer, type UserChoiceAnswer } from "../userQuestions";
+import type { LocalReasoningEffort, LocalReasoningMode, OpenAiReasoningEffort } from "../cloudProtocol";
 import type {
   RemoteAppPhoneToDesktop,
   RemoteAutoReview,
   RemoteCanonicalRunIdentity,
   RemoteCommandAckPayload,
   RemoteComposerPreferences,
+  RemoteReasoningControlModel,
   RemoteRunDecision,
   RemoteSessionTarget,
 } from "./protocol";
+
+const LOCAL_REASONING_MODES = new Set<string>(["auto", "on", "off"]);
+const LOCAL_REASONING_EFFORTS = new Set<string>(["auto", "low", "medium", "high", "xhigh"]);
+const RESPONSES_REASONING_EFFORTS = new Set<string>(["none", "minimal", "low", "medium", "high", "xhigh"]);
+const KIMI_REASONING_EFFORTS = new Set<string>(["low", "high", "xhigh"]);
 
 const MAX_IDEMPOTENCY_ENTRIES = 200;
 
@@ -50,6 +57,7 @@ export interface RemoteBridgeHost {
     autoReview?: RemoteAutoReview | null;
     agentStatus?: string;
     composerPreferences?: RemoteComposerPreferences | null;
+    reasoningControls?: RemoteReasoningControlModel[] | null;
     pendingRunDecision?: RemoteRunDecision | null;
     hasPersistingEntry: boolean;
     guidanceTarget: RemoteCanonicalRunIdentity | null;
@@ -75,6 +83,14 @@ export interface RemoteBridgeHost {
   }) => Promise<boolean>;
   stopGeneration: () => void;
   setComposerPreference: (target: RemoteSessionTarget, preference: keyof RemoteComposerPreferences, enabled: boolean) => void;
+  setReasoningControl?: (
+    target: RemoteSessionTarget,
+    update: {
+      modelId: string;
+      reasoningMode?: LocalReasoningMode;
+      reasoningEffort?: LocalReasoningEffort | OpenAiReasoningEffort;
+    },
+  ) => void;
   setAutoReview: (target: RemoteSessionTarget, enabled: boolean) => void;
   resolveRunDecision: (identity: RemoteRunDecision["identity"], choice: string) => boolean;
   allowToolAction: (taskId: number, identity: ToolPermissionResolutionIdentity) => void;
@@ -309,6 +325,87 @@ export class RemoteCommandBridge {
         }
         const after = this.host.getState();
         const ok = sameRemoteSession(after.sessionTarget, cmd.target) && after.composerPreferences?.[preference] === enabled;
+        return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
+      }
+
+      case "set_reasoning_control": {
+        if (!sameRemoteSession(state.sessionTarget, cmd.target)) {
+          return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
+        }
+        if (!this.host.setReasoningControl || !state.reasoningControls?.length) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        const current = state.reasoningControls.find((item) => item.modelId === cmd.modelId);
+        if (!current) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        if (state.isGenerating || state.agentStatus === "running") {
+          return { type: "command_ack", commandId, ok: false, code: "session_busy" };
+        }
+        if (current.kind === "local") {
+          const { reasoningMode: nextMode, reasoningEffort: nextEffort } = cmd;
+          if (nextMode === undefined && nextEffort === undefined) {
+            return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+          }
+          if (nextMode !== undefined && !LOCAL_REASONING_MODES.has(nextMode)) {
+            return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+          }
+          if (nextEffort !== undefined && !LOCAL_REASONING_EFFORTS.has(nextEffort)) {
+            return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+          }
+          if (nextMode === "auto" && nextEffort !== undefined && nextEffort !== "auto") {
+            return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+          }
+          let expectedMode: LocalReasoningMode;
+          let expectedEffort: LocalReasoningEffort;
+          if (nextEffort !== undefined && nextMode === undefined) {
+            expectedEffort = nextEffort as LocalReasoningEffort;
+            expectedMode = expectedEffort === "auto"
+              ? (current.reasoningMode === "off" ? "auto" : current.reasoningMode)
+              : "on";
+          } else if (nextMode !== undefined && nextEffort === undefined) {
+            expectedMode = nextMode;
+            expectedEffort = nextMode === "auto" ? "auto" : current.reasoningEffort;
+          } else {
+            expectedMode = nextMode!;
+            expectedEffort = nextEffort as LocalReasoningEffort;
+          }
+          if (current.reasoningMode !== expectedMode || current.reasoningEffort !== expectedEffort) {
+            this.host.setReasoningControl(cmd.target, {
+              modelId: cmd.modelId,
+              reasoningMode: nextMode,
+              reasoningEffort: nextEffort,
+            });
+          }
+          const after = this.host.getState();
+          const updated = after.reasoningControls?.find((item) => item.modelId === cmd.modelId);
+          const ok = sameRemoteSession(after.sessionTarget, cmd.target) &&
+            updated?.kind === "local" &&
+            updated.reasoningMode === expectedMode &&
+            updated.reasoningEffort === expectedEffort;
+          return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
+        }
+        if (cmd.reasoningMode !== undefined || cmd.reasoningEffort === undefined) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        const allowedSet = current.kind === "openai_responses"
+          ? RESPONSES_REASONING_EFFORTS
+          : KIMI_REASONING_EFFORTS;
+        if (!allowedSet.has(cmd.reasoningEffort)) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        const expectedEffort = cmd.reasoningEffort as OpenAiReasoningEffort;
+        if (current.reasoningEffort !== expectedEffort) {
+          this.host.setReasoningControl(cmd.target, {
+            modelId: cmd.modelId,
+            reasoningEffort: expectedEffort,
+          });
+        }
+        const after = this.host.getState();
+        const updated = after.reasoningControls?.find((item) => item.modelId === cmd.modelId);
+        const ok = sameRemoteSession(after.sessionTarget, cmd.target) &&
+          updated?.kind === current.kind &&
+          updated.reasoningEffort === expectedEffort;
         return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
       }
 

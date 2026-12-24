@@ -44,6 +44,13 @@ test.beforeEach(async ({ page }) => {
                 reasoning_efforts: ["low", "medium", "high", "xhigh"],
                 reasoning_levels: ["low", "medium", "high", "xhigh"],
               },
+              {
+                id: "Qwen4-35B-A3B-oQ4e-mtp",
+                config_model_type: "qwen4_moe",
+                thinking_default: true,
+                reasoning_efforts: null,
+                reasoning_levels: ["off", "low", "high", "xhigh"],
+              },
             ],
           });
         }
@@ -860,8 +867,27 @@ test("composer reasoning menu combines thinking mode and effort beside send butt
   await expect(trigger).toHaveText("思考");
   await trigger.click();
   await expect(panel).toBeVisible();
-  await expect(page.getByTestId("composer-reasoning-capability-badge")).toContainText("Low / Medium / High / XHigh");
-  await expect(page.getByTestId("composer-reasoning-mode-auto")).toBeFocused();
+  const panelBox = await panel.boundingBox();
+  expect(panelBox).not.toBeNull();
+  expect(panelBox!.width).toBeLessThanOrEqual(232);
+  await expect(page.getByTestId("composer-reasoning-capability-badge")).toHaveCount(0);
+  const labelBox = await page.getByTestId("composer-reasoning-active-label").boundingBox();
+  const brainBox = await page.getByTestId("composer-reasoning-mode-off").boundingBox();
+  expect(labelBox).not.toBeNull();
+  expect(brainBox).not.toBeNull();
+  expect(brainBox!.x).toBeGreaterThan(labelBox!.x);
+  const autoCircle = page.getByTestId("composer-reasoning-mode-auto");
+  const initialCapsule = page.getByTestId("composer-reasoning-effort-capsule");
+  await expect(autoCircle).toBeFocused();
+  await expect(autoCircle).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("composer-reasoning-effort-low")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-medium")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-high")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-xhigh")).toBeVisible();
+  const [autoBox, initCapsuleBox] = await Promise.all([autoCircle.boundingBox(), initialCapsule.boundingBox()]);
+  expect(autoBox).not.toBeNull();
+  expect(initCapsuleBox).not.toBeNull();
+  expect(autoBox!.x + autoBox!.width).toBeLessThanOrEqual(initCapsuleBox!.x);
 
   await page.getByTestId("composer-reasoning-effort-medium").click();
   await expect(trigger).toHaveText("Medium");
@@ -869,8 +895,50 @@ test("composer reasoning menu combines thinking mode and effort beside send butt
 
   await page.getByTestId("composer-reasoning-mode-off").click();
   await expect(trigger).toHaveText("关闭");
-  await expect(panel).toContainText("thinking_budget=0");
+  await expect(page.getByTestId("composer-reasoning-mode-off")).toHaveAttribute("aria-pressed", "false");
   expect(await readLocalReasoning()).toEqual({ reasoningMode: "off", reasoningEffort: "medium" });
+
+  await page.getByTestId("composer-reasoning-mode-off").click();
+  await expect(trigger).toHaveText("Medium");
+  await expect(page.getByTestId("composer-reasoning-mode-off")).toHaveAttribute("aria-pressed", "true");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "medium" });
+
+  await page.getByTestId("composer-reasoning-effort-high").click();
+  await expect(trigger).toHaveText("High");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "high" });
+
+  const capsule = page.getByTestId("composer-reasoning-effort-capsule");
+  await expect(capsule).toBeVisible();
+  const lowBox = await page.getByTestId("composer-reasoning-effort-low").boundingBox();
+  const xhighBox = await page.getByTestId("composer-reasoning-effort-xhigh").boundingBox();
+  expect(lowBox).not.toBeNull();
+  expect(xhighBox).not.toBeNull();
+  const dragY = lowBox!.y + lowBox!.height / 2;
+  await page.mouse.move(lowBox!.x + lowBox!.width / 2, dragY);
+  await page.mouse.down();
+  await page.mouse.move(xhighBox!.x + xhighBox!.width / 2, dragY, { steps: 10 });
+  await page.mouse.up();
+  await expect(trigger).toHaveText("XHigh");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "xhigh" });
+
+  await page.keyboard.press("ArrowLeft");
+  await expect(trigger).toHaveText("High");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "high" });
+
+  await page.getByTestId("composer-reasoning-mode-off").click();
+  await expect(trigger).toHaveText("关闭");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "off", reasoningEffort: "high" });
+  const offLowBox = await page.getByTestId("composer-reasoning-effort-low").boundingBox();
+  const mediumBox = await page.getByTestId("composer-reasoning-effort-medium").boundingBox();
+  expect(offLowBox).not.toBeNull();
+  expect(mediumBox).not.toBeNull();
+  const offDragY = offLowBox!.y + offLowBox!.height / 2;
+  await page.mouse.move(offLowBox!.x + offLowBox!.width / 2, offDragY);
+  await page.mouse.down();
+  await page.mouse.move(mediumBox!.x + mediumBox!.width / 2, offDragY, { steps: 8 });
+  await page.mouse.up();
+  await expect(trigger).toHaveText("Medium");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "medium" });
 
   await page.getByTestId("composer-reasoning-effort-high").click();
   await expect(trigger).toHaveText("High");
@@ -890,15 +958,42 @@ test("composer reasoning menu combines thinking mode and effort beside send butt
   await expect(panel).toBeVisible();
   await page.getByTestId("composer-reasoning-open-settings").click();
   await expect(panel).toBeHidden();
+  await expect(page.getByTestId("local-model-select")).toBeVisible();
   const advanced = page.getByTestId("local-advanced-compatibility");
   await expect(advanced).toBeVisible();
   await advanced.locator("summary").click();
-  await expect(page.getByTestId("local-reasoning-mode-on")).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("local-reasoning-effort-high")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("local-reasoning-mode-group")).toHaveCount(0);
+  await expect(page.getByTestId("local-reasoning-effort-group")).toHaveCount(0);
   await page.getByTestId("settings-close").click();
 
   await trigger.click();
   await page.getByTestId("composer-reasoning-mode-auto").click();
   await expect(trigger).toHaveText("思考");
   expect(await readLocalReasoning()).toEqual({ reasoningMode: "auto", reasoningEffort: "auto" });
+
+  await page.getByTestId("composer-reasoning-effort-high").click();
+  await expect(trigger).toHaveText("High");
+  await autoCircle.click();
+  await expect(trigger).toHaveText("思考");
+  await expect(page.getByTestId("composer-reasoning-active-label")).toHaveText("默认");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "auto", reasoningEffort: "auto" });
+
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.getState().setConfig((prev) => ({
+      ...prev,
+      local: {
+        ...prev.local,
+        model: "Qwen4-35B-A3B-oQ4e-mtp",
+        reasoningMode: "auto",
+        reasoningEffort: "auto",
+      },
+    }));
+  });
+  await expect(page.getByTestId("composer-reasoning-capability-badge")).toHaveCount(0);
+  await expect(page.getByTestId("composer-reasoning-mode-auto")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-low")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-high")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-xhigh")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-medium")).toHaveCount(0);
 });

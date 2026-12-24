@@ -1253,10 +1253,12 @@ export function buildOpenAiCompatibleReasoningRequestExtras(
   // unknown top-level request keys.
   if (settings.reasoningRequest === "off") {
     // Some thinking-capable templates accept enable_thinking=false but still
-    // preserve their model default. The API-level zero budget is the matching
-    // hard boundary; sending both keeps action-only requests deterministic.
+    // preserve their model default (and qwen4_moe pops enable_thinking when a
+    // model profile pre-sets reasoning_effort). Sending thinking_budget=0,
+    // reasoning_effort="off", and enable_thinking=false keeps off deterministic.
     return {
       thinking_budget: 0,
+      reasoning_effort: "off",
       chat_template_kwargs: { enable_thinking: false },
     };
   }

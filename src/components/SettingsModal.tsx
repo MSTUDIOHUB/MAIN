@@ -54,8 +54,6 @@ import {
   resolveEffectiveCloudApiFormat,
   getDefaultLocalProviderEndpoint,
   getDefaultLocalToolProtocol,
-  normalizeLocalReasoningEffort,
-  normalizeLocalReasoningMode,
   normalizeLocalToolProtocol,
   normalizeOpenAiReasoningEffort,
   OPENAI_CHATGPT_CODEX_ENDPOINT,
@@ -88,10 +86,6 @@ import {
 } from "../lib/cloudServers";
 import { APP_ICON_ASSETS, applyAppIconVariant, normalizeAppIconVariant, type AppIconVariant } from "../lib/appIcon";
 import { CLOUD_EXPERIMENTAL_LOGIN_AVAILABLE } from "../lib/appConfig";
-import {
-  parseOmlxModelReasoningCapabilities,
-  type OmlxModelReasoningCapability,
-} from "../lib/runtimeContextBudget";
 import ToggleSwitch from "./ToggleSwitch";
 import ManagedProjectRulesSettings from "./ManagedProjectRulesSettings";
 import AppearanceThemeSettings from "./AppearanceThemeSettings";
@@ -378,21 +372,7 @@ const SETTINGS_COPY = {
     customHeadersCount: (count: number) => `当前将附加 ${count} 个自定义请求头`,
     advancedCompatibility: "详细设置",
     advancedCompatibilityDesc: "请求头、API format、工具协议、响应存储和推理强度等兼容项。",
-    localAdvancedCompatibilityDesc: "思考模式、思考等级、工具协议与流式兼容项。",
-    localReasoningMode: "思考模式",
-    localReasoningModeAuto: "跟随默认",
-    localReasoningModeOn: "开启",
-    localReasoningModeOff: "关闭",
-    localReasoningModeAutoDesc: "不发送思考覆写参数，沿用服务端或模型自身的默认策略（例如你在 oMLX 中为 Qwen4 开启的默认思考）。",
-    localReasoningModeOnDesc: "显式请求开启思考；若服务端不支持该参数，将自动去掉后重试。",
-    localReasoningModeOffDesc: "显式请求关闭思考，并停用下方的思考等级覆写。",
-    localReasoningModeOffBudgetDesc: "该模型未提供原生 off 挡位，关闭时将通过 thinking_budget=0 压制思考过程。",
-    localReasoningEffort: "思考等级",
-    localReasoningEffortAuto: "跟随默认",
-    localReasoningEffortDesc: "适用于 Muse-Glimmer 等支持推理分级的本地模型；选择后将随请求发送 reasoning_effort。",
-    localReasoningEffortDisabledDesc: "思考模式已设为关闭，当前不会发送思考等级参数。",
-    localModelSupportsLevels: (levels: string) => `模型支持：${levels}`,
-    localModelNoReasoningHint: "未声明推理分级",
+    localAdvancedCompatibilityDesc: "工具协议与流式兼容项。",
     reasoningEffort: "Reasoning Effort",
     reasoningEffortDesc: "建议保持 None，响应最快且不容易触发云端 524；只有复杂推理任务再手动切到 High / XHigh。",
     disableResponseStorage: "Disable Response Storage",
@@ -631,21 +611,7 @@ const SETTINGS_COPY = {
     customHeadersCount: (count: number) => `${count} custom header(s) will be attached`,
     advancedCompatibility: "Detailed Settings",
     advancedCompatibilityDesc: "Headers, API format, tool protocol, response storage, and reasoning compatibility options.",
-    localAdvancedCompatibilityDesc: "Thinking mode, reasoning effort, tool protocol, and streaming compatibility options.",
-    localReasoningMode: "Thinking Mode",
-    localReasoningModeAuto: "Auto",
-    localReasoningModeOn: "On",
-    localReasoningModeOff: "Off",
-    localReasoningModeAutoDesc: "Sends no thinking override so the server or model keeps its own default (e.g., Qwen4 defaults set in oMLX).",
-    localReasoningModeOnDesc: "Explicitly requests thinking on; unsupported fields are stripped and retried automatically.",
-    localReasoningModeOffDesc: "Explicitly disables thinking and ignores the reasoning effort override below.",
-    localReasoningModeOffBudgetDesc: "This model does not advertise a native off level; MAIN will apply thinking_budget=0 on oMLX to suppress thinking.",
-    localReasoningEffort: "Reasoning Effort",
-    localReasoningEffortAuto: "Auto",
-    localReasoningEffortDesc: "For local models such as Muse-Glimmer that support graded reasoning; sends reasoning_effort with requests.",
-    localReasoningEffortDisabledDesc: "Thinking mode is set to Off, so reasoning effort is not sent.",
-    localModelSupportsLevels: (levels: string) => `Model levels: ${levels}`,
-    localModelNoReasoningHint: "No reasoning levels reported",
+    localAdvancedCompatibilityDesc: "Tool protocol and streaming compatibility options.",
     reasoningEffort: "Reasoning Effort",
     reasoningEffortDesc: "Keep this at None for the fastest responses and fewer cloud 524s. Switch to High / XHigh only for complex reasoning tasks.",
     disableResponseStorage: "Disable Response Storage",
@@ -2255,7 +2221,6 @@ export default function SettingsModal({
   };
 }) {
   const [availableModels, setAvailableModels] = useState([]);
-  const [localModelCapabilities, setLocalModelCapabilities] = useState<Record<string, OmlxModelReasoningCapability>>({});
   const [cloudModelsByServer, setCloudModelsByServer] = useState<Record<string, string[]>>({});
   const [cloudServerSearch, setCloudServerSearch] = useState("");
   const [cloudDraftServer, setCloudDraftServer] = useState<any | null>(null);
@@ -2408,7 +2373,6 @@ export default function SettingsModal({
     if (provider === config.local.provider) return;
     skipNextLocalModelAutoPickRef.current = true;
     const endpoint = getDefaultLocalProviderEndpoint(provider, config.local.endpoint);
-    setLocalModelCapabilities({});
     setConfig({
       ...config,
       local: {
@@ -2474,22 +2438,6 @@ export default function SettingsModal({
             setConfig(prev => ({ ...prev, local: { ...prev.local, model: models[0] } }));
           }
           skipNextLocalModelAutoPickRef.current = false;
-          if (provider === "OMLX") {
-            const statusUrl = `${ep.endsWith("/v1") ? ep : `${ep}/v1`}/models/status`;
-            try {
-              const statusBody = await invoke<string>("proxy_request", {
-                url: statusUrl,
-                method: "GET",
-                headers,
-                body: null,
-              });
-              setLocalModelCapabilities(parseOmlxModelReasoningCapabilities(JSON.parse(statusBody)));
-            } catch {
-              setLocalModelCapabilities({});
-            }
-          } else {
-            setLocalModelCapabilities({});
-          }
           setLocalFetchMsg({ text: copy.discoveredModels(models.length), type: 'success' });
           setIsFetchingModels(false);
           return;
@@ -2500,7 +2448,6 @@ export default function SettingsModal({
     }
 
     setAvailableModels([]);
-    setLocalModelCapabilities({});
     skipNextLocalModelAutoPickRef.current = false;
     setLocalFetchMsg({ text: copy.localFetchError, type: 'error' });
     setIsFetchingModels(false);
@@ -3956,129 +3903,11 @@ export default function SettingsModal({
                     <IconChevronDown className="settings-disclosure__chevron h-4 w-4" aria-hidden="true" />
                   </summary>
                   {(() => {
-                    const localReasoningMode = normalizeLocalReasoningMode(config.local.reasoningMode);
-                    const localReasoningEffort = normalizeLocalReasoningEffort(config.local.reasoningEffort);
-                    const isOmlxLocal = config.local.provider === "OMLX";
-                    const selectedCapability = isOmlxLocal ? localModelCapabilities[String(config.local.model || "").trim()] : undefined;
-                    const advertisedLevels = selectedCapability
-                      ? (selectedCapability.reasoningLevels.length > 0
-                          ? selectedCapability.reasoningLevels
-                          : selectedCapability.reasoningEfforts)
-                      : [];
-                    const advertisedEffortSet = new Set(
-                      selectedCapability
-                        ? [...selectedCapability.reasoningEfforts, ...selectedCapability.reasoningLevels]
-                        : [],
-                    );
-                    const modelSupportsNativeOff = !selectedCapability || advertisedLevels.length === 0 || advertisedLevels.includes("off");
-                    const formatLevelLabel = (level: string) =>
-                      level === "xhigh" ? "XHigh" : level.charAt(0).toUpperCase() + level.slice(1);
-                    const capabilityBadgeText = selectedCapability
-                      ? advertisedLevels.length > 0
-                        ? copy.localModelSupportsLevels(advertisedLevels.map(formatLevelLabel).join(" / "))
-                        : copy.localModelNoReasoningHint
-                      : null;
-                    const reasoningModeHelp = localReasoningMode === "on"
-                      ? copy.localReasoningModeOnDesc
-                      : localReasoningMode === "off"
-                        ? (isOmlxLocal && !modelSupportsNativeOff ? copy.localReasoningModeOffBudgetDesc : copy.localReasoningModeOffDesc)
-                        : copy.localReasoningModeAutoDesc;
-                    const effortDisabled = !canChangeCurrentModel || localReasoningMode === "off";
                     const experimentalFirstResponseLabel = config.language === "en"
                       ? "Stream the first reply with intent detection (experimental)"
                       : "识别意图时流式生成首轮回复（实验）";
                     return (
                       <div>
-                        <div className="settings-pref is-wide" role="group" aria-labelledby="local-reasoning-mode-label" aria-describedby="local-reasoning-mode-help" data-testid="local-reasoning-mode-group">
-                          <div className="settings-pref__info">
-                            <div className="settings-pref__title">
-                              <span id="local-reasoning-mode-label">{copy.localReasoningMode}</span>
-                              {capabilityBadgeText && (
-                                <span
-                                  data-testid="local-reasoning-capability-badge"
-                                  className={`settings-capability-badge ${advertisedLevels.length > 0 ? "is-accent" : ""}`}
-                                >
-                                  {capabilityBadgeText}
-                                </span>
-                              )}
-                            </div>
-                            <p id="local-reasoning-mode-help" className="settings-pref__desc">{reasoningModeHelp}</p>
-                          </div>
-                          <div className="settings-pref__control">
-                            <div className="settings-segmented">
-                              {([
-                                { value: "auto", label: copy.localReasoningModeAuto },
-                                { value: "on", label: copy.localReasoningModeOn },
-                                { value: "off", label: copy.localReasoningModeOff },
-                              ] as const).map((option) => {
-                                const selected = localReasoningMode === option.value;
-                                return (
-                                  <button
-                                    key={option.value}
-                                    type="button"
-                                    data-testid={`local-reasoning-mode-${option.value}`}
-                                    aria-pressed={selected}
-                                    disabled={!canChangeCurrentModel}
-                                    onClick={() => setConfig({
-                                      ...config,
-                                      local: {
-                                        ...config.local,
-                                        reasoningMode: option.value,
-                                      },
-                                    })}
-                                    className={`settings-segmented__option ${selected ? "is-selected" : ""}`}
-                                  >
-                                    {option.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="settings-pref is-wide" role="group" aria-labelledby="local-reasoning-effort-label" aria-describedby="local-reasoning-effort-help" data-testid="local-reasoning-effort-group">
-                          <div className="settings-pref__info">
-                            <span id="local-reasoning-effort-label" className="settings-pref__title">{copy.localReasoningEffort}</span>
-                            <p id="local-reasoning-effort-help" className="settings-pref__desc">
-                              {localReasoningMode === "off" ? copy.localReasoningEffortDisabledDesc : copy.localReasoningEffortDesc}
-                            </p>
-                          </div>
-                          <div className="settings-pref__control">
-                            <div className="settings-segmented is-effort">
-                              {([
-                                { value: "auto", label: copy.localReasoningEffortAuto },
-                                { value: "low", label: "Low" },
-                                { value: "medium", label: "Medium" },
-                                { value: "high", label: "High" },
-                                { value: "xhigh", label: "XHigh" },
-                              ] as const).map((option) => {
-                                const selected = localReasoningEffort === option.value;
-                                const isAdvertised = option.value !== "auto" && advertisedEffortSet.has(option.value);
-                                return (
-                                  <button
-                                    key={option.value}
-                                    type="button"
-                                    data-testid={`local-reasoning-effort-${option.value}`}
-                                    aria-pressed={selected}
-                                    disabled={effortDisabled}
-                                    onClick={() => setConfig({
-                                      ...config,
-                                      local: {
-                                        ...config.local,
-                                        reasoningEffort: option.value,
-                                      },
-                                    })}
-                                    className={`settings-segmented__option ${selected ? "is-selected" : ""}`}
-                                  >
-                                    {isAdvertised && <span className="settings-segmented__dot" aria-hidden="true" />}
-                                    {option.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        </div>
-
                         <div className="settings-pref">
                           <div className="settings-pref__info">
                             <label htmlFor="local-tool-protocol-select" className="settings-pref__title">{copy.toolProtocol}</label>

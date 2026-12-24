@@ -168,6 +168,7 @@ test('optional thinking, assistant reasoning, and json_schema fallback matchers 
   assert.equal(isUnsupportedThinkingOption('HTTP 400: Unsupported parameter: think'), true);
   assert.equal(isUnsupportedThinkingOption('HTTP 400: Unsupported parameter: chat_template_kwargs.reasoning_effort'), true);
   assert.equal(isUnsupportedThinkingOption('HTTP 422: {"detail":[{"type":"extra_forbidden","loc":["body","thinking_budget"]}]}'), true);
+  assert.equal(isUnsupportedThinkingOption('HTTP 400: K2 reasoning_effort must be low, medium or high.'), true);
   assert.equal(isUnsupportedThinkingOption('HTTP 400: thinking mode error'), false);
   assert.equal(isUnsupportedAssistantReasoningOption('HTTP 400: Unknown field messages[1].reasoning_content'), true);
   assert.equal(isUnsupportedAssistantReasoningOption('HTTP 400: The `reasoning_content` in the thinking mode must be passed back to the API.'), false);
