@@ -185,6 +185,23 @@ export function derivePendingReviewArgumentDisclosure(
     const detail = redactPendingReviewSecrets(JSON.stringify(args, null, 2));
     return { argumentName: "run_isolated_test", detail, summaryTruncated: detail.length > 240 };
   }
+  if (toolName === "browser_evaluate") {
+    const startCommand = String(args.start_command ?? args.startCommand ?? "").trim();
+    if (startCommand) {
+      const startCwd = String(args.start_cwd ?? args.startCwd ?? "").trim();
+      const url = String(args.url ?? "").trim();
+      const detail = redactPendingReviewSecrets([
+        ...(url ? [`url: ${url}`] : []),
+        ...(startCwd ? [`start_cwd: ${startCwd}`] : []),
+        `start_command: ${startCommand}`,
+      ].join("\n")).trim();
+      return {
+        argumentName: "start_command",
+        detail,
+        summaryTruncated: detail.replace(/\s+/g, " ").trim().length > 240,
+      };
+    }
+  }
   if (toolName === "delete_workspace_path" && typeof args.path === "string") {
     const detail = redactPendingReviewSecrets(args.path);
     return { argumentName: "path", detail, summaryTruncated: detail.length > 240 };

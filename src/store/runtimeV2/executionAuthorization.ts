@@ -40,7 +40,8 @@ import {
 } from "./executionSubagentWriteScope";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
-import { finiteValidationCommandRejection } from "./executionValidationCommand";
+import { finiteValidationCommandRejection, isShellInputPreflightRejected } from "./executionValidationCommand";
+import { runtimeV2InvestigationWriteRejection } from "./executionCapabilityRestrictions";
 import { approvedPlanMutationPostImages, validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
 import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 import {
@@ -57,6 +58,7 @@ import {
   runtimeV2ToolRiskForCall,
   type RuntimeV2ToolAuthorizationResult,
 } from "./executionAuthorizationContext";
+import { browserEvaluateStartCwd } from "./executionToolOutcome";
 import { desktopControlPreapprovalRejection } from "./executionDesktopValidation";
 import {
   validateRecordExecutionContractToolAuthorization,
@@ -356,6 +358,8 @@ export async function authorizeToolForCurrentTurn(
     reason: `TURN_CAPABILITY_RESTRICTED: ${restriction}`,
     allowExternalLocalRead: false,
   };
+  const investigationDenial = runtimeV2InvestigationWriteRejection(input, Boolean(scopedCall), exposedName);
+  if (investigationDenial) return { allowed: false, reason: investigationDenial, allowExternalLocalRead: false };
   const { fullAccess, denial: globalDenial } = resolveRuntimeV2FullAccessBuiltIn(
     input, catalogResolution.entry.source, catalogResolution.entry.executionName, scopedCall?.command,
   );
@@ -467,17 +471,19 @@ export async function authorizeToolForCurrentTurn(
       toolName: exposedName,
       args: isolatedRequest ? { ...isolatedRequest } : args,
       workspace: target.workspace,
-      preflight: isolatedRequest
-        ? () => isolatedTestPreflight(target.workspace, isolatedRequest)
+      preflight: isolatedRequest ? () => isolatedTestPreflight(target.workspace, isolatedRequest)
+        : exposedName === "browser_evaluate" ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: browserEvaluateStartCwd(args) })
         : target.fullCommand || scopedCall?.command.kind === "execute_validation"
         ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: getShellToolCwd(args), ...(target.fullCommand ? { fullAccess: true } : {}) })
         : shellPermissionPreflight,
     });
     if (shell.error || shell.decision?.decision === "deny") {
+      const inputPreflightRejected = isShellInputPreflightRejected(exposedName, shell);
       return {
         allowed: false,
         reason: shell.error || shell.decision?.reviewReason || "该 Shell 命令已被权限策略拒绝。",
         allowExternalLocalRead: false,
+        ...(inputPreflightRejected ? { inputPreflightRejected: true } : {}),
         ...(shell.decision ? { shellPermissionDecision: shell.decision } : {}),
       };
     }
@@ -486,12 +492,8 @@ export async function authorizeToolForCurrentTurn(
     if (critical) return critical;
     if (manualReview) return { ...manualReview, ...binding, ...(shell.decision ? { shellPermissionDecision: shell.decision } : {}) };
     const autoReviewAllowed = state.autoApproveTools === true &&
-      isAllowedBySessionAutoApprove(
-        risk,
-        catalogResolution.entry.source,
-        state.autoApproveToolScopes,
-        authorization.policy,
-      );
+      isAllowedBySessionAutoApprove(risk, catalogResolution.entry.source, state.autoApproveToolScopes, authorization.policy) &&
+      (exposedName !== "browser_evaluate" || isAllowedBySessionAutoApprove("shell", catalogResolution.entry.source, state.autoApproveToolScopes, authorization.policy));
     // Turn consent authorizes the task, while only the explicit session
     // Auto Review scope may turn a shell-policy ask into an approval packet.
     if (!hasConsent || !canApplyShellAutoReview(shell) ||

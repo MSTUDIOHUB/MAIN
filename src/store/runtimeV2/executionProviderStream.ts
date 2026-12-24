@@ -16,6 +16,20 @@ import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkil
 import { boundReadOnlyHistory } from "./readOnlyHistory";
 import type { ProviderContextAudit } from "../../lib/providerContextAudit";
 
+export function isPromptPrefillComplete(event: {
+  readonly processedTokens?: number;
+  readonly totalTokens?: number;
+  readonly percent?: number;
+}): boolean {
+  return (
+    (typeof event.totalTokens === "number" &&
+      event.totalTokens > 0 &&
+      typeof event.processedTokens === "number" &&
+      event.processedTokens >= event.totalTokens) ||
+    (typeof event.percent === "number" && event.percent >= 100)
+  );
+}
+
 export function createRuntimeV2WireCallbacks(input: {
   lane: { markFirstToken: () => void };
   activity: ReturnType<typeof beginCapsuleModelActivity>;
@@ -89,6 +103,7 @@ export function createRuntimeV2WireCallbacks(input: {
             cachedTokens: event.cachedTokens,
             percent: event.percent,
           });
+          if (isPromptPrefillComplete(event)) input.lane.markFirstToken();
         }
         if (event.phase === "model_progress") onModelProgress();
         if (event.phase === "first_chunk") {

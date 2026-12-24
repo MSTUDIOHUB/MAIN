@@ -297,6 +297,7 @@ export function isRuntimeV2ValidationPassed(
     toolName === "browser_evaluate" ||
     toolName === "computer_use"
   ) {
+    if (result.ok === false) return false;
     const raw = typeof output === "string"
       ? output
       : JSON.stringify(output);

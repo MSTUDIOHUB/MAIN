@@ -617,8 +617,8 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput, includeTopology 
     readOnlyTurn
       ? "Use read-only tools for evidence. Match the user's requested deliverable and depth, noting uncertainty."
       : input.context.phaseLanguage === "zh"
-        ? "明确用户目标和验收方式，自主决定步骤。查清关键事实，在授权范围内实施。保留用户未要求改变的接口和行为。按实际用法对照改动前后，修正问题，说明结果和缺口。"
-        : "Identify the user's goal and what success looks like. Choose the steps, check key facts and act within authorization. Preserve interfaces and behavior outside the requested change. Verify against actual usage and fix problems. Report the actual result and any gaps.",
+        ? "明确用户目标和验收方式，自主决定步骤。查清关键事实，在授权范围内实施。保留用户未要求改变的接口和行为。按实际用法对照改动前后，修正问题，说明结果和缺口。在阶段切换、完成关键里程碑或遇到阻碍调整方案时，随下次原生工具调用附带 1-2 句简短进展说明；不重复前文，不汇报单次读取或简单命令调用，也不要单独发纯进展回复。"
+        : "Identify the user's goal and what success looks like. Choose the steps, check key facts and act within authorization. Preserve interfaces and behavior outside the requested change. Verify against actual usage and fix problems. Report the actual result and any gaps. At phase transitions, completed milestones, or blockers/changes of approach, include a brief 1-2 sentence progress update alongside your next native tool call; do not repeat earlier updates, narrate routine reads or simple commands, or send separate progress-only replies.",
     collaborationGuidance
       ? `[COLLABORATION METHOD]\n${collaborationGuidance}`
       : "",
@@ -727,7 +727,7 @@ export function providerHistory(
   live: RuntimeV2LiveExecutionState,
   input: RuntimeV2ExecutionPortsInput,
   approvedAggregate?: TurnAggregateV1 | null,
-  workspaceMayHaveChanged = false,
+  _workspaceMayHaveChanged = false,
 ): {
   readonly messages: AgentMessage[];
   readonly chars: number;
@@ -735,11 +735,6 @@ export function providerHistory(
   readonly priorTurns: number;
 } {
   const base = [...baseProviderHistory(live, input, approvedAggregate)];
-  // The admission tree is a navigation aid. Project the same rules and facts
-  // without stale paths, leaving the stored conversation untouched.
-  if (workspaceMayHaveChanged && input.context.projectBaselineContext?.topology.length && base[0]?.role === "system") {
-    base[0] = { ...base[0], content: systemInstruction(input, false) };
-  }
   const userMessages = base.filter((message) => message.role === "user").length;
   return {
     messages: base,

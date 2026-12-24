@@ -94,6 +94,8 @@ export interface RuntimeV2LiveExecutionState {
   parentDecisionBudget?: import("../../lib/runtimeContextBudget").RuntimeContextBudget | null;
   unityGameViewCapture?: import("./executionUnityGameView").RuntimeV2UnityGameViewCapture;
   unityGameViewImageRejected?: true;
+  validationVisualCapture?: import("./executionValidationVisual").RuntimeV2ValidationVisualCapture;
+  validationVisualImageRejected?: true;
   latestProviderRequestRejectedIdentities?: ReadonlySet<string>;
   readonly messages: AgentMessage[];
   readonly childRuns: Map<string, Promise<RuntimeV2ChildResult>>;
@@ -107,6 +109,7 @@ export interface RuntimeV2LiveExecutionState {
   readonly childWriteScopes: Map<string, readonly string[]>;
   readonly coveredReadToolResults: Map<string, string | null>;
   readonly parallelReadCountByToolCallId: Map<string, number>;
+  readonly activeCommandJobs?: Map<string, { readonly command: string; readonly startedAt: number }>;
   /** Exact source that survived final request bounding for the most recent
    * provider attempt. It is process-local and is never checkpoint authority. */
   latestProviderRequestSourceCoverage:
@@ -188,6 +191,7 @@ export function createRuntimeV2LiveExecutionState(): RuntimeV2LiveExecutionState
     childWriteScopes: new Map(),
     coveredReadToolResults: new Map(),
     parallelReadCountByToolCallId: new Map(),
+    activeCommandJobs: new Map(),
     latestProviderRequestSourceCoverage: [],
     latestProviderRequestSkillGuidanceWindows: [],
     latestProviderActionWindow: null,

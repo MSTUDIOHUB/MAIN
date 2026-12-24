@@ -13,6 +13,23 @@ export function isTrustedValidationPreflightRejection(message: string): boolean 
   return /^(?:TRUSTED_EXECUTION_REJECTED|WORKING_DIRECTORY_REJECTED):/.test(message);
 }
 
+export function isShellInputPreflightRejected(
+  toolName: string,
+  shell: { readonly error?: string | null; readonly decision?: { readonly matchedRule?: string | null } | null },
+): boolean {
+  if (toolName === "run_command") {
+    return Boolean(shell.decision?.matchedRule?.startsWith("trusted_execution::")) ||
+      (typeof shell.error === "string" && isTrustedValidationPreflightRejection(shell.error));
+  }
+  return toolName === "run_isolated_test" && (
+    (typeof shell.error === "string" &&
+      /^(?:ISOLATED_TEST_(?:NO_INPUT|INVALID_PATH|PATH_COLLISION|SOURCE_VERSION_REQUIRED|LONG_RUNNING)|TRUSTED_EXECUTION_REJECTED):/.test(shell.error) &&
+      !shell.error.includes("shell path must remain within the canonical workspace")) ||
+    (typeof shell.decision?.matchedRule === "string" &&
+      /^trusted_execution::(?:Newline|WorkingDirectoryChange|PathnameExpansion|VariableExpansion|CommandSubstitution|NestedShell|InvalidSyntax|ControlOperator|EmptyCommand)$/.test(shell.decision.matchedRule))
+  );
+}
+
 export const TRUSTED_VALIDATION_PREFLIGHT_REASON = "trusted_execution_rejected";
 
 export const TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE =

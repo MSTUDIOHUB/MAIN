@@ -1,5 +1,10 @@
+pub mod embeddings;
+pub mod epub;
+pub mod extractor;
 pub mod migration;
+pub mod pdf_native;
 pub mod presets;
+pub mod quality;
 pub(crate) mod tuanjie_releases;
 pub(crate) mod unity_releases;
 pub(crate) mod godot_releases;
@@ -90,6 +95,8 @@ pub struct KnowledgeCitation {
     pub chunk_id: String,
     pub page: Option<usize>,
     pub block: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
     pub source_url: Option<String>,
     pub score: f32,
     pub index_revision: String,
@@ -178,6 +185,7 @@ struct CandidateHit {
     text: String,
     page: Option<usize>,
     block: Option<String>,
+    heading: Option<String>,
     source_url: Option<String>,
     rank: f64,
     source_revision: String,
@@ -185,6 +193,8 @@ struct CandidateHit {
     admitted_index_revision: Option<String>,
     source_kind: Option<String>,
     manual_scope: Option<(String, String)>,
+    retrieval_kind: &'static str,
+    precision_boost: bool,
 }
 
 /// Frozen, explicit authority for one submitted message. Empty means no access.
@@ -227,7 +237,7 @@ fn version_hash(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
-fn source_revision(conn: &Connection, source_id: &str) -> Result<String, String> {
+fn compute_source_revision(conn: &Connection, source_id: &str) -> Result<String, String> {
     let head: (String, String, String, String) = conn
         .query_row(
             "SELECT hash, status, title, metadata FROM sources WHERE id = ?1",
@@ -253,19 +263,51 @@ fn source_revision(conn: &Connection, source_id: &str) -> Result<String, String>
     ))
 }
 
-fn index_revision(conn: &Connection) -> Result<String, String> {
+fn refresh_source_revision(conn: &Connection, source_id: &str) -> Result<String, String> {
+    let rev = compute_source_revision(conn, source_id)?;
+    let _ = conn.execute(
+        "UPDATE sources SET cached_source_revision = ?1 WHERE id = ?2",
+        params![&rev, source_id],
+    );
+    Ok(rev)
+}
+
+fn source_revision(conn: &Connection, source_id: &str) -> Result<String, String> {
+    let cached: Option<String> = conn
+        .query_row(
+            "SELECT cached_source_revision FROM sources WHERE id = ?1",
+            params![source_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|s: &String| !s.is_empty());
+    if let Some(rev) = cached {
+        return Ok(rev);
+    }
+    compute_source_revision(conn, source_id)
+}
+
+fn compute_index_revision(conn: &Connection) -> Result<String, String> {
     let mut stmt = conn
-        .prepare("SELECT id FROM sources ORDER BY id")
+        .prepare("SELECT id, cached_source_revision FROM sources ORDER BY id")
         .map_err(|e| e.to_string())?;
-    let ids = stmt
-        .query_map([], |row| row.get::<_, String>(0))
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let revisions = ids
-        .iter()
-        .map(|id| source_revision(conn, id).map(|revision| (id, revision)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut revisions = Vec::with_capacity(rows.len());
+    for (id, cached) in rows {
+        let rev = match cached.filter(|s| !s.is_empty()) {
+            Some(r) => r,
+            None => compute_source_revision(conn, &id)?,
+        };
+        revisions.push((id, rev));
+    }
     let mut stmt = conn.prepare(
         "SELECT p.source_id, p.content_hash, p.kind, p.url FROM source_provenance p
          JOIN sources s ON s.id=p.source_id AND s.hash=p.content_hash ORDER BY p.source_id"
@@ -281,6 +323,32 @@ fn index_revision(conn: &Connection) -> Result<String, String> {
         serde_json::json!([LEXICAL_PROFILE, revisions, proofs])
     };
     Ok(version_hash(&value.to_string()))
+}
+
+fn refresh_index_revision(conn: &Connection) -> Result<String, String> {
+    let rev = compute_index_revision(conn)?;
+    let _ = conn.execute(
+        "UPDATE knowledge_base SET cached_index_revision = ?1",
+        params![&rev],
+    );
+    Ok(rev)
+}
+
+fn index_revision(conn: &Connection) -> Result<String, String> {
+    let cached: Option<String> = conn
+        .query_row(
+            "SELECT cached_index_revision FROM knowledge_base LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|s: &String| !s.is_empty());
+    if let Some(rev) = cached {
+        return Ok(rev);
+    }
+    compute_index_revision(conn)
 }
 
 fn hydrate_source(
@@ -495,6 +563,8 @@ fn init_db(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|error| format!("初始化知识库索引失败: {error}"))?;
     let _ = conn.execute("ALTER TABLE knowledge_base ADD COLUMN preset_id TEXT", []);
+    let _ = conn.execute("ALTER TABLE sources ADD COLUMN cached_source_revision TEXT", []);
+    let _ = conn.execute("ALTER TABLE knowledge_base ADD COLUMN cached_index_revision TEXT", []);
     Ok(())
 }
 
@@ -509,20 +579,21 @@ fn ensure_lexical_index(conn: &Connection) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if profile
         .as_deref()
-        .is_none_or(|value| value == LEXICAL_PROFILE)
+        .is_none_or(|value| value == LEXICAL_PROFILE || value.starts_with("hybrid:"))
     {
         return Ok(());
     }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let rows = {
-        let mut stmt = tx.prepare("SELECT c.text, s.title, c.source_id, c.id FROM chunks c JOIN sources s ON s.id=c.source_id ORDER BY c.id").map_err(|e| e.to_string())?;
+        let mut stmt = tx.prepare("SELECT c.text, s.title, c.heading, c.source_id, c.id FROM chunks c JOIN sources s ON s.id=c.source_id ORDER BY c.id").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })
             .map_err(|e| e.to_string())?
@@ -532,12 +603,16 @@ fn ensure_lexical_index(conn: &Connection) -> Result<(), String> {
     };
     tx.execute("DELETE FROM chunks_fts", [])
         .map_err(|e| e.to_string())?;
-    for (text, title, source, chunk) in rows {
+    for (text, title, heading, source, chunk) in rows {
+        let fts_title = match heading.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => format!("{title} {h}"),
+            None => title,
+        };
         tx.execute(
             "INSERT INTO chunks_fts(text,title,source_id,chunk_id) VALUES (?1,?2,?3,?4)",
             params![
                 lexical_index_text(&text),
-                lexical_index_text(&title),
+                lexical_index_text(&fts_title),
                 source,
                 chunk
             ],
@@ -554,6 +629,19 @@ fn ensure_lexical_index(conn: &Connection) -> Result<(), String> {
         params![LEXICAL_PROFILE],
     )
     .map_err(|e| e.to_string())?;
+    let source_ids: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT id FROM sources").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    };
+    for sid in source_ids {
+        refresh_source_revision(&tx, &sid)?;
+    }
+    refresh_index_revision(&tx)?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -926,6 +1014,104 @@ pub fn stored_sources(app_data_dir: &Path, kb_id: &str) -> Result<Vec<StoredSour
     })
 }
 
+pub fn get_stored_source(
+    app_data_dir: &Path,
+    kb_id: &str,
+    source_id: &str,
+) -> Result<StoredSource, String> {
+    validate_id(kb_id)?;
+    validate_id(source_id)?;
+    let conn = open_db(app_data_dir, kb_id)?;
+    let source = conn
+        .query_row(
+            "SELECT id, kb_id, title, original_path, storage_path, ext, size_bytes, hash, status, metadata, last_indexed_at_ms FROM sources WHERE id = ?1 AND kb_id = ?2 LIMIT 1",
+            params![source_id, kb_id],
+            source_from_row,
+        )
+        .optional()
+        .map_err(|error| format!("读取知识库来源失败: {error}"))?
+        .ok_or_else(|| "知识库资料不存在".to_string())?;
+    let source = hydrate_source(&conn, source)?;
+    Ok(StoredSource {
+        storage_path: PathBuf::from(&source.storage_path),
+        source,
+    })
+}
+
+pub fn delete_source(
+    app_data_dir: &Path,
+    kb_id: &str,
+    source_id: &str,
+) -> Result<KnowledgeBase, String> {
+    let _guard = PRESET_COMMIT_LOCK.lock().map_err(|e| e.to_string())?;
+    validate_id(kb_id)?;
+    validate_id(source_id)?;
+    let mut conn = open_db(app_data_dir, kb_id)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("打开删除资料事务失败: {error}"))?;
+    let storage_path: String = tx
+        .query_row(
+            "SELECT storage_path FROM sources WHERE id = ?1 AND kb_id = ?2 LIMIT 1",
+            params![source_id, kb_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("查询待删除资料失败: {error}"))?
+        .ok_or_else(|| "知识库资料不存在".to_string())?;
+
+    delete_source_chunks(&tx, source_id)?;
+    tx.execute("DELETE FROM source_provenance WHERE source_id = ?1", params![source_id])
+        .map_err(|error| format!("清理资料溯源失败: {error}"))?;
+    tx.execute(
+        "UPDATE toc_entries SET hydrated_source_id = NULL WHERE hydrated_source_id = ?1",
+        params![source_id],
+    )
+    .map_err(|error| format!("清理目录缓存引用失败: {error}"))?;
+    tx.execute("DELETE FROM sources WHERE id = ?1 AND kb_id = ?2", params![source_id, kb_id])
+        .map_err(|error| format!("删除资料记录失败: {error}"))?;
+
+    let still_referenced: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sources WHERE storage_path = ?1 LIMIT 1)",
+            params![&storage_path],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let next_status: String = tx
+        .query_row(
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM sources WHERE status='failed') THEN 'error' WHEN EXISTS(SELECT 1 FROM chunks) THEN 'ready' WHEN EXISTS(SELECT 1 FROM sources WHERE status IN ('needs_ocr', 'garbled')) THEN 'needs_ocr' ELSE 'empty' END",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let now = now_millis() as i64;
+    tx.execute(
+        "UPDATE knowledge_base SET index_status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+        params![next_status, now, kb_id],
+    )
+    .map_err(|error| format!("更新知识库状态失败: {error}"))?;
+    refresh_index_revision(&tx)?;
+    let updated_base = base_from_row(&tx)?;
+    tx.commit()
+        .map_err(|error| format!("提交删除资料事务失败: {error}"))?;
+
+    if !still_referenced {
+        let storage_root = source_storage_dir(app_data_dir, kb_id);
+        let candidate = PathBuf::from(&storage_path);
+        if candidate.exists() {
+            if let (Ok(canon_root), Ok(canon_file)) =
+                (storage_root.canonicalize(), candidate.canonicalize())
+            {
+                if canon_file.starts_with(&canon_root) {
+                    let _ = fs::remove_file(canon_file);
+                }
+            }
+        }
+    }
+    Ok(updated_base)
+}
+
 pub fn set_knowledge_base_enabled(
     app_data_dir: &Path,
     kb_id: &str,
@@ -974,32 +1160,65 @@ fn split_large_text(text: &str) -> Vec<String> {
             vec![text]
         };
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    while start < chars.len() {
-        let mut end = (start + CHUNK_TARGET_CHARS).min(chars.len());
-        if end < chars.len() {
-            let search_start = start + CHUNK_TARGET_CHARS.saturating_sub(600);
-            if let Some(relative) = chars[search_start..end]
-                .iter()
-                .rposition(|ch| matches!(ch, '\n' | '.' | '。' | ';' | '；'))
-            {
-                end = search_start + relative + 1;
+
+    // Prefer grouping whole paragraphs before falling back to sentence boundaries.
+    let mut paragraphs: Vec<String> = Vec::new();
+    for para in text.split("\n\n") {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() <= CHUNK_TARGET_CHARS {
+            paragraphs.push(trimmed.to_string());
+        } else {
+            let chars: Vec<char> = trimmed.chars().collect();
+            let mut start = 0;
+            while start < chars.len() {
+                let mut end = (start + CHUNK_TARGET_CHARS).min(chars.len());
+                if end < chars.len() {
+                    let search_start = start + CHUNK_TARGET_CHARS.saturating_sub(600);
+                    if let Some(relative) = chars[search_start..end].iter().rposition(|ch| {
+                        matches!(ch, '\n' | '.' | '。' | '!' | '！' | '?' | '？' | ';' | '；')
+                    }) {
+                        end = search_start + relative + 1;
+                    }
+                }
+                let piece = chars[start..end].iter().collect::<String>().trim().to_string();
+                if !piece.is_empty() {
+                    paragraphs.push(piece);
+                }
+                if end >= chars.len() {
+                    break;
+                }
+                start = end.saturating_sub(CHUNK_OVERLAP_CHARS);
             }
         }
-        let chunk = chars[start..end]
-            .iter()
-            .collect::<String>()
-            .trim()
-            .to_string();
-        if !chunk.is_empty() {
-            chunks.push(chunk);
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for para in paragraphs {
+        let sep_len = if current.is_empty() { 0 } else { 2 };
+        if !current.is_empty() && current.chars().count() + sep_len + para.chars().count() > CHUNK_TARGET_CHARS {
+            chunks.push(current.clone());
+            // Keep tail overlap from the previous chunk when starting a new one.
+            let tail_chars: Vec<char> = current.chars().collect();
+            let keep = tail_chars.len().min(CHUNK_OVERLAP_CHARS);
+            let overlap: String = tail_chars[tail_chars.len() - keep..].iter().collect();
+            current = if overlap.trim().is_empty() || overlap.chars().count() + 2 + para.chars().count() > CHUNK_TARGET_CHARS {
+                para
+            } else {
+                format!("{}\n\n{}", overlap.trim(), para)
+            };
+        } else {
+            if !current.is_empty() {
+                current.push_str("\n\n");
+            }
+            current.push_str(&para);
         }
-        if end >= chars.len() {
-            break;
-        }
-        start = end.saturating_sub(CHUNK_OVERLAP_CHARS);
+    }
+    if !current.trim().is_empty() {
+        chunks.push(current.trim().to_string());
     }
     chunks
 }
@@ -1042,6 +1261,7 @@ fn chunks_from_extracted(extracted: &Value) -> Vec<ChunkInput> {
     };
     for block in source_blocks {
         let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+        let kind = block.get("kind").and_then(Value::as_str).unwrap_or("");
         let page = value_as_usize(block.get("page"));
         let label = block_label(&block);
         let heading = block
@@ -1049,10 +1269,27 @@ fn chunks_from_extracted(extracted: &Value) -> Vec<ChunkInput> {
             .and_then(Value::as_str)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
-        for part in split_large_text(text) {
+        let parts = split_large_text(text);
+        let table_header = (matches!(kind, "sheet" | "table") && parts.len() > 1)
+            .then(|| text.lines().next().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string))
+            .flatten();
+        for (idx, part) in parts.into_iter().enumerate() {
+            let chunk_text = if idx > 0 {
+                if let Some(ref header) = table_header {
+                    if !part.starts_with(header) {
+                        format!("{header}\n{part}")
+                    } else {
+                        part
+                    }
+                } else {
+                    part
+                }
+            } else {
+                part
+            };
             chunks.push(ChunkInput {
                 index: chunks.len(),
-                text: part,
+                text: chunk_text,
                 page,
                 block: label.clone(),
                 heading: heading.clone(),
@@ -1067,17 +1304,25 @@ fn estimate_tokens(text: &str) -> usize {
 }
 
 fn source_status(extracted: &Value, chunks: &[ChunkInput]) -> String {
+    if !chunks.is_empty() {
+        return "indexed".to_string();
+    }
+    let quality_status = extracted
+        .get("metadata")
+        .and_then(|metadata| metadata.get("qualityStatus"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let warning = extracted
         .get("metadata")
         .and_then(|metadata| metadata.get("warning"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if chunks.is_empty() && warning.to_lowercase().contains("ocr") {
+    if quality_status == "garbled" {
+        "garbled".to_string()
+    } else if quality_status == "needs_ocr" || warning.to_lowercase().contains("ocr") {
         "needs_ocr".to_string()
-    } else if chunks.is_empty() {
-        "empty".to_string()
     } else {
-        "indexed".to_string()
+        "empty".to_string()
     }
 }
 
@@ -1246,11 +1491,15 @@ fn index_extracted_source_in_transaction(
             ],
         )
         .map_err(|error| format!("写入知识库分块失败: {error}"))?;
+        let fts_title = match chunk.heading.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => format!("{title} {h}"),
+            None => title.clone(),
+        };
         tx.execute(
             "INSERT INTO chunks_fts (text, title, source_id, chunk_id) VALUES (?1, ?2, ?3, ?4)",
             params![
                 lexical_index_text(&chunk.text),
-                lexical_index_text(&title),
+                lexical_index_text(&fts_title),
                 &source_id,
                 &chunk_id
             ],
@@ -1258,12 +1507,14 @@ fn index_extracted_source_in_transaction(
         .map_err(|error| format!("写入知识库全文索引失败: {error}"))?;
     }
 
-    let next_status: String = tx.query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM sources WHERE status='failed') THEN 'error' WHEN EXISTS(SELECT 1 FROM chunks) THEN 'ready' WHEN EXISTS(SELECT 1 FROM sources WHERE status='needs_ocr') THEN 'needs_ocr' ELSE 'empty' END", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    let next_status: String = tx.query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM sources WHERE status='failed') THEN 'error' WHEN EXISTS(SELECT 1 FROM chunks) THEN 'ready' WHEN EXISTS(SELECT 1 FROM sources WHERE status IN ('needs_ocr', 'garbled')) THEN 'needs_ocr' ELSE 'empty' END", [], |row| row.get(0)).map_err(|e| e.to_string())?;
     tx.execute(
         "UPDATE knowledge_base SET index_status = ?1, updated_at_ms = ?2 WHERE id = ?3",
         params![next_status, now as i64, kb_id],
     )
     .map_err(|error| format!("更新知识库状态失败: {error}"))?;
+    refresh_source_revision(tx, &source_id)?;
+    refresh_index_revision(tx)?;
     let base = base_from_row(tx)?;
     let source = get_existing_source_by_hash(tx, kb_id, &file_hash(storage_path)?)?
         .ok_or_else(|| "知识库来源写入后未找到".to_string())?;
@@ -1414,15 +1665,63 @@ pub(crate) fn has_relevant_official_hit(result: &KnowledgeSearchResult, kb_id: &
     })
 }
 
-fn normalize_fts_query(query: &str) -> String {
+fn filter_query_stopwords(terms: Vec<String>) -> Vec<String> {
+    const EN_STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
+        "had", "not", "but", "you", "your", "can", "will", "about", "what", "how", "why", "when",
+        "where", "which", "who", "into", "onto", "over", "under", "does", "did", "done", "is", "in",
+        "on", "at", "to", "of", "by", "as", "an", "or", "be", "it", "if",
+    ];
+    const ZH_STOP: &[&str] = &[
+        "的", "了", "是", "在", "和", "与", "或", "就", "都", "也", "很", "吗", "呢", "吧", "啊",
+        "什么", "怎么", "如何", "哪些", "哪个", "请问", "可以", "能否", "关于", "一下", "我们",
+        "这个", "那个", "这些", "那些", "因为", "所以", "但是", "如果", "虽然",
+    ];
+    let filtered: Vec<String> = terms
+        .iter()
+        .filter(|t| !EN_STOP.contains(&t.as_str()) && !ZH_STOP.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        terms
+    } else {
+        filtered
+    }
+}
+
+fn normalize_fts_query_terms(query: &str) -> Vec<String> {
     let mut seen = HashSet::new();
-    lexical_terms(query, false)
+    let deduped: Vec<String> = lexical_terms(query, false)
         .into_iter()
         .filter(|term| seen.insert(term.clone()))
+        .collect();
+    filter_query_stopwords(deduped)
+        .into_iter()
         .take(64)
+        .collect()
+}
+
+fn normalize_fts_query(query: &str) -> String {
+    normalize_fts_query_terms(query)
+        .into_iter()
         .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+fn normalize_fts_and_query(query: &str) -> Option<String> {
+    let terms = normalize_fts_query_terms(query);
+    if (2..=6).contains(&terms.len()) {
+        Some(
+            terms
+                .into_iter()
+                .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" AND "),
+        )
+    } else {
+        None
+    }
 }
 
 struct SelectedBase {
@@ -1609,12 +1908,14 @@ pub fn append_preset_document(
                 .map_err(|error| error.to_string())?;
             }
             if changed {
-                let after = index_revision(&tx)?;
+                let after = refresh_index_revision(&tx)?;
                 tx.execute(
                     "INSERT INTO hydration_revision_edges (after_revision,before_revision) VALUES (?1,?2)",
                     params![after, current.index_revision],
                 ).map_err(|error| error.to_string())?;
             }
+        } else if changed {
+            refresh_index_revision(&tx)?;
         }
         if cancelled() {
             return Err("Aborted".into());
@@ -1739,6 +2040,7 @@ fn collect_bm25_hits(
     selected: &SelectedBase,
     fts_query: &str,
     limit: usize,
+    precision_boost: bool,
 ) -> Result<Vec<CandidateHit>, String> {
     if fts_query.trim().is_empty() {
         return Ok(Vec::new());
@@ -1751,7 +2053,7 @@ fn collect_bm25_hits(
     let mut stmt = conn
         .prepare(
             r#"
-            SELECT c.id, c.source_id, s.title, c.text, c.page, c.block, bm25(chunks_fts) AS rank,
+            SELECT c.id, c.source_id, s.title, c.text, c.page, c.block, c.heading, bm25(chunks_fts, 1.0, 3.0) AS rank,
                    CASE WHEN p.kind IS NOT NULL THEN p.url ELSE json_extract(s.metadata, '$.metadata.sourceUrl') END, p.kind
             FROM chunks_fts
             JOIN chunks c ON c.id = chunks_fts.chunk_id
@@ -1770,8 +2072,8 @@ fn collect_bm25_hits(
         .map_err(|error| format!("准备知识库全文检索失败: {error}"))?;
     let rows = stmt
         .query_map(params![fts_query, limit as i64, filter, selected.allow_workspace_active], |row| {
-            let rank: f64 = row.get(6)?;
-            let source_kind: Option<String> = row.get(8)?;
+            let rank: f64 = row.get(7)?;
+            let source_kind: Option<String> = row.get(9)?;
             let manual_scope = manual_source_scope(base.preset_id.as_deref(), source_kind.as_deref());
             Ok(CandidateHit {
                 kb_id: base.id.clone(),
@@ -1784,7 +2086,8 @@ fn collect_bm25_hits(
                     .get::<_, Option<i64>>(4)?
                     .map(|value| value.max(0) as usize),
                 block: row.get(5)?,
-                source_url: row.get(7)?,
+                heading: row.get::<_, Option<String>>(6)?.filter(|s| !s.trim().is_empty()),
+                source_url: row.get(8)?,
                 source_kind,
                 manual_scope,
                 rank,
@@ -1792,6 +2095,8 @@ fn collect_bm25_hits(
                 index_revision: base.index_revision.clone(),
                 admitted_index_revision: selected.allow_workspace_active
                     .then(|| selected.admitted_index_revision.clone()),
+                retrieval_kind: "lexical_match",
+                precision_boost,
             })
         })
         .map_err(|error| format!("执行知识库全文检索失败: {error}"))?;
@@ -1824,10 +2129,306 @@ pub struct KnowledgeCharRange {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct KnowledgeOutlineEntry {
+    pub heading: String,
+    pub chunk_id: String,
+    pub chunk_index: usize,
+    pub page: Option<usize>,
+    pub block: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct KnowledgeSourceOverview {
     pub total_chunks: usize,
     pub total_chars: usize,
     pub next_chunk_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline: Vec<KnowledgeOutlineEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeSourceChunkPreview {
+    pub chunk_id: String,
+    pub chunk_index: usize,
+    pub page: Option<usize>,
+    pub block: Option<String>,
+    pub heading: Option<String>,
+    pub text: String,
+    pub embedding_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeSourceInspection {
+    pub source: KnowledgeSource,
+    pub total_chunks: usize,
+    pub total_chars: usize,
+    pub embedded_chunks: usize,
+    pub outline: Vec<KnowledgeOutlineEntry>,
+    pub chunks: Vec<KnowledgeSourceChunkPreview>,
+}
+
+fn source_outline(
+    conn: &Connection,
+    source_id: &str,
+    max_entries: usize,
+) -> Result<Vec<KnowledgeOutlineEntry>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id, chunk_index, page, block, heading FROM chunks WHERE source_id = ?1 ORDER BY chunk_index")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![source_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as usize,
+                row.get::<_, Option<i64>>(2)?.map(|n| n.max(0) as usize),
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    let mut last_key = String::new();
+    for row in rows {
+        if entries.len() >= max_entries {
+            break;
+        }
+        let (chunk_id, chunk_index, page, block, heading) = row.map_err(|e| e.to_string())?;
+        let label = heading
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| block.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Chunk {}", chunk_index + 1));
+        let key = format!("{label}|{}", block.as_deref().unwrap_or(""));
+        if key == last_key {
+            continue;
+        }
+        last_key = key;
+        entries.push(KnowledgeOutlineEntry {
+            heading: label,
+            chunk_id,
+            chunk_index,
+            page,
+            block,
+        });
+    }
+    Ok(entries)
+}
+
+pub fn inspect_source(
+    app_data_dir: &Path,
+    kb_id: &str,
+    source_id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<KnowledgeSourceInspection, String> {
+    validate_id(kb_id)?;
+    validate_id(source_id)?;
+    let conn = open_db(app_data_dir, kb_id)?;
+    let raw_source = conn
+        .query_row(
+            "SELECT id, kb_id, title, original_path, storage_path, ext, size_bytes, hash, status, metadata, last_indexed_at_ms FROM sources WHERE id = ?1 AND kb_id = ?2 LIMIT 1",
+            params![source_id, kb_id],
+            source_from_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "知识库资料不存在".to_string())?;
+    let source = hydrate_source(&conn, raw_source)?;
+    let (total_chunks, total_chars, embedded_chunks): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(text)), 0), COALESCE(SUM(CASE WHEN embedding_status='ready' THEN 1 ELSE 0 END), 0) FROM chunks WHERE source_id = ?1",
+            params![source_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let outline = source_outline(&conn, source_id, 200)?;
+    let page_limit = limit.clamp(1, 50) as i64;
+    let mut stmt = conn
+        .prepare("SELECT id, chunk_index, page, block, heading, text, embedding_status FROM chunks WHERE source_id = ?1 ORDER BY chunk_index LIMIT ?2 OFFSET ?3")
+        .map_err(|e| e.to_string())?;
+    let chunks = stmt
+        .query_map(params![source_id, page_limit, offset as i64], |row| {
+            Ok(KnowledgeSourceChunkPreview {
+                chunk_id: row.get(0)?,
+                chunk_index: row.get::<_, i64>(1)?.max(0) as usize,
+                page: row.get::<_, Option<i64>>(2)?.map(|n| n.max(0) as usize),
+                block: row.get(3)?,
+                heading: row.get(4)?,
+                text: row.get(5)?,
+                embedding_status: row.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    Ok(KnowledgeSourceInspection {
+        source,
+        total_chunks: total_chunks.max(0) as usize,
+        total_chars: total_chars.max(0) as usize,
+        embedded_chunks: embedded_chunks.max(0) as usize,
+        outline,
+        chunks,
+    })
+}
+
+pub fn list_chunks_for_embedding(
+    app_data_dir: &Path,
+    kb_id: &str,
+    force: bool,
+) -> Result<Vec<(String, String)>, String> {
+    validate_id(kb_id)?;
+    let conn = open_db(app_data_dir, kb_id)?;
+    let sql = if force {
+        "SELECT c.id, c.text, s.title, c.heading FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' ORDER BY c.id"
+    } else {
+        "SELECT c.id, c.text, s.title, c.heading FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' AND c.embedding_status!='ready' ORDER BY c.id"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let text: String = row.get(1)?;
+            let title: String = row.get(2)?;
+            let heading: Option<String> = row.get(3)?;
+            let prefix = match heading.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => format!("{title} | {h}\n"),
+                None => format!("{title}\n"),
+            };
+            let input: String = format!("{prefix}{text}").chars().take(2400).collect();
+            Ok((id, input))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+pub fn store_chunk_embeddings(
+    app_data_dir: &Path,
+    kb_id: &str,
+    model: &str,
+    updates: &[(String, Vec<f32>)],
+) -> Result<KnowledgeBase, String> {
+    validate_id(kb_id)?;
+    let mut conn = open_db(app_data_dir, kb_id)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare_cached("UPDATE chunks SET embedding=?1, embedding_status='ready' WHERE id=?2")
+            .map_err(|e| e.to_string())?;
+        for (chunk_id, vec) in updates {
+            let json = serde_json::to_string(vec).map_err(|e| e.to_string())?;
+            stmt.execute(params![json, chunk_id]).map_err(|e| e.to_string())?;
+        }
+    }
+    let profile = format!("hybrid:{}", model.trim());
+    tx.execute(
+        "UPDATE knowledge_base SET embedding_profile=?1, updated_at_ms=?2 WHERE id=?3",
+        params![profile, now_millis() as i64, kb_id],
+    )
+    .map_err(|e| e.to_string())?;
+    refresh_index_revision(&tx)?;
+    let base = base_from_row(&tx)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(base)
+}
+
+fn collect_vector_candidates(
+    app_data_dir: &Path,
+    references: &[KnowledgeReference],
+    query_embedding: &[f32],
+    limit: usize,
+) -> Result<Vec<CandidateHit>, String> {
+    if query_embedding.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut scored = Vec::new();
+    for selected in resolve_selected_bases(app_data_dir, references)? {
+        let conn = open_db(app_data_dir, &selected.base.id)?;
+        conn.execute_batch("BEGIN DEFERRED").map_err(|e| e.to_string())?;
+        let base = verify_selected_snapshot(&conn, &selected)?;
+        let filter = serde_json::to_string(&selected.source_ids).map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT c.id, c.source_id, s.title, c.text, c.page, c.block, c.heading, c.embedding,
+                       CASE WHEN p.kind IS NOT NULL THEN p.url ELSE json_extract(s.metadata, '$.metadata.sourceUrl') END, p.kind
+                FROM chunks c
+                JOIN sources s ON s.id = c.source_id
+                LEFT JOIN source_provenance p ON p.source_id=s.id AND p.content_hash=s.hash
+                WHERE s.status = 'indexed' AND c.embedding_status = 'ready'
+                  AND (?1 = 'null' OR c.source_id IN (SELECT value FROM json_each(?1)))
+                  AND (p.kind IS NOT NULL OR (
+                    ?2=0 AND COALESCE(json_extract(s.metadata, '$.metadata.autoHydrated'), 0)=0
+                         AND COALESCE(json_extract(s.metadata, '$.metadata.builtinSeed'), 0)=0
+                         AND COALESCE(json_extract(s.metadata, '$.metadata.seedUrl'), 0)=0
+                  ))
+                "#,
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![filter, selected.allow_workspace_active], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as usize),
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?.filter(|s| !s.trim().is_empty()),
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (chunk_id, source_id, source_title, text, page, block, heading, emb_raw, source_url, source_kind) =
+                row.map_err(|e| e.to_string())?;
+            let Some(vec) = embeddings::parse_embedding_json(&emb_raw) else {
+                continue;
+            };
+            let sim = embeddings::cosine_dot(query_embedding, &vec);
+            if sim < 0.25 {
+                continue;
+            }
+            let manual_scope = manual_source_scope(base.preset_id.as_deref(), source_kind.as_deref());
+            let source_rev = source_revision(&conn, &source_id)?;
+            scored.push(CandidateHit {
+                kb_id: base.id.clone(),
+                kb_name: base.name.clone(),
+                source_id,
+                source_title,
+                chunk_id,
+                text,
+                page,
+                block,
+                heading,
+                source_url,
+                rank: -(sim as f64),
+                source_revision: source_rev,
+                index_revision: base.index_revision.clone(),
+                admitted_index_revision: selected
+                    .allow_workspace_active
+                    .then(|| selected.admitted_index_revision.clone()),
+                source_kind,
+                manual_scope,
+                retrieval_kind: "semantic_match",
+                precision_boost: false,
+            });
+        }
+    }
+    scored.sort_by(|a, b| a.rank.total_cmp(&b.rank).then(a.chunk_id.cmp(&b.chunk_id)));
+    scored.truncate(limit);
+    Ok(scored)
 }
 
 fn matched_window(
@@ -1904,7 +2505,7 @@ fn candidate_hit(hit: CandidateHit, query: &str) -> KnowledgeSearchHit {
         returned_char_range,
         total_chars,
         complete,
-        retrieval_kind: "lexical_match".into(),
+        retrieval_kind: hit.retrieval_kind.into(),
         source_overview: None,
         citation: KnowledgeCitation {
             kb_id: hit.kb_id,
@@ -1914,6 +2515,7 @@ fn candidate_hit(hit: CandidateHit, query: &str) -> KnowledgeSearchHit {
             chunk_id: hit.chunk_id,
             page: hit.page,
             block: hit.block,
+            heading: hit.heading,
             source_url: hit.source_url,
             score: (-hit.rank).max(0.0) as f32,
             index_revision: hit.index_revision,
@@ -1984,12 +2586,23 @@ pub fn search(
     references: &[KnowledgeReference],
     limit: usize,
 ) -> Result<KnowledgeSearchResult, String> {
+    search_hybrid(app_data_dir, query, references, limit, None)
+}
+
+pub fn search_hybrid(
+    app_data_dir: &Path,
+    query: &str,
+    references: &[KnowledgeReference],
+    limit: usize,
+    query_embedding: Option<&[f32]>,
+) -> Result<KnowledgeSearchResult, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("knowledge_search 缺少 query".into());
     }
     let bases = resolve_selected_bases(app_data_dir, references)?;
     let fts_query = normalize_fts_query(query);
+    let fts_and_query = normalize_fts_and_query(query);
     let mut candidates = Vec::new();
     let mut catalog_matches = Vec::new();
     for selected in &bases {
@@ -1999,9 +2612,22 @@ pub fn search(
             verify_selected_snapshot(&conn, selected)?;
             catalog_matches.extend(search_catalog_matches(&conn, &selected.base.id, query, 16)?);
             let symbol_query = normalize_fts_query(&strip_symbol_generics(query));
-            candidates.extend(collect_bm25_hits(app_data_dir, selected, &symbol_query, 60)?);
+            candidates.extend(collect_bm25_hits(app_data_dir, selected, &symbol_query, 60, false)?);
         } else {
-            candidates.extend(collect_bm25_hits(app_data_dir, selected, &fts_query, 60)?);
+            let mut seen_chunks = HashSet::new();
+            if let Some(ref and_q) = fts_and_query {
+                for hit in collect_bm25_hits(app_data_dir, selected, and_q, 60, true)? {
+                    seen_chunks.insert((hit.kb_id.clone(), hit.chunk_id.clone()));
+                    candidates.push(hit);
+                }
+            }
+            if candidates.len() < 60 {
+                for hit in collect_bm25_hits(app_data_dir, selected, &fts_query, 60, false)? {
+                    if seen_chunks.insert((hit.kb_id.clone(), hit.chunk_id.clone())) {
+                        candidates.push(hit);
+                    }
+                }
+            }
         }
     }
     catalog_matches.sort_by_cached_key(|entry| std::cmp::Reverse(catalog_relevance(entry, query)));
@@ -2021,26 +2647,77 @@ pub fn search(
                 Some("builtin_summary") => 3,
                 _ => 2,
             };
-            (tier, std::cmp::Reverse(relevance))
+            (tier, std::cmp::Reverse(relevance), !hit.precision_boost)
         };
         preference(a).cmp(&preference(b))
             .then(a.rank.total_cmp(&b.rank))
             .then(a.kb_id.cmp(&b.kb_id))
             .then(a.chunk_id.cmp(&b.chunk_id))
     });
+
+    let mut attempted_tiers = vec!["local".into()];
+    let mut used_hybrid = false;
+    if let Some(vec) = query_embedding {
+        let vec_hits = collect_vector_candidates(app_data_dir, references, vec, 60)?;
+        if !vec_hits.is_empty() {
+            attempted_tiers.push("hybrid_vector".into());
+            used_hybrid = true;
+            const K: f64 = 60.0;
+            let mut fused: HashMap<(String, String), (f64, CandidateHit, bool, bool)> = HashMap::new();
+            for (idx, hit) in candidates.into_iter().enumerate() {
+                let key = (hit.kb_id.clone(), hit.chunk_id.clone());
+                let score = 1.0 / (K + (idx + 1) as f64) + if hit.precision_boost { 0.005 } else { 0.0 };
+                fused.insert(key, (score, hit, true, false));
+            }
+            for (idx, hit) in vec_hits.into_iter().enumerate() {
+                let key = (hit.kb_id.clone(), hit.chunk_id.clone());
+                let score = 1.0 / (K + (idx + 1) as f64);
+                fused
+                    .entry(key)
+                    .and_modify(|entry| {
+                        entry.0 += score;
+                        entry.3 = true;
+                    })
+                    .or_insert((score, hit, false, true));
+            }
+            let mut merged: Vec<(f64, CandidateHit)> = fused
+                .into_values()
+                .map(|(score, mut hit, has_lex, has_vec)| {
+                    hit.retrieval_kind = match (has_lex, has_vec) {
+                        (true, true) => "hybrid_match",
+                        (false, true) => "semantic_match",
+                        _ => "lexical_match",
+                    };
+                    hit.rank = -score;
+                    (score, hit)
+                })
+                .collect();
+            merged.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then(a.1.kb_id.cmp(&b.1.kb_id))
+                    .then(a.1.chunk_id.cmp(&b.1.chunk_id))
+            });
+            candidates = merged.into_iter().map(|(_, h)| h).collect();
+        }
+    }
+
     candidates.truncate(limit.clamp(1, 16));
     let mut hits: Vec<_> = candidates
         .into_iter()
         .map(|hit| candidate_hit(hit, query))
         .collect();
-    let mut note="Local lexical matches within this message's selected materials only; no semantic or synonym recall is implied. Empty hits means no supporting indexed evidence was found in that scope.".to_string();
+    let mut note = if used_hybrid {
+        "Hybrid lexical (FTS5 BM25) + vector similarity (RRF) matches within this message's selected materials only. Empty hits means no supporting indexed evidence was found in that scope.".to_string()
+    } else {
+        "Local lexical matches within this message's selected materials only; no semantic or synonym recall is implied. Empty hits means no supporting indexed evidence was found in that scope.".to_string()
+    };
     if !catalog_matches.is_empty() {
         note.push_str(" Catalog matches are official page pointers. Their titles do not verify API signatures or project availability.");
     }
     if hits.is_empty() {
         if let Some(overview) = selected_source_overview(app_data_dir, references)? {
             hits.push(overview);
-            note="NO_LEXICAL_MATCH: the explicitly selected single document's opening chunk is supplied as a limited source_overview, not a search match or a complete-document summary. Range metadata is zero-based/end-exclusive within the original chunk; sourceOverview reports total source chunks/chars and the next chunk for scoped continuation. Do not summarize unread parts.".into();
+            note="NO_LEXICAL_MATCH: the explicitly selected single document's opening chunk is supplied as a limited source_overview, not a search match or a complete-document summary. Range metadata is zero-based/end-exclusive within the original chunk; sourceOverview reports total source chunks/chars, chapter outline and next chunk for scoped continuation. Do not summarize unread parts.".into();
         }
     }
     Ok(KnowledgeSearchResult {
@@ -2048,7 +2725,7 @@ pub fn search(
         searched_knowledge_base_ids: bases.iter().map(|item| item.base.id.clone()).collect(),
         hits,
         note,
-        attempted_tiers: vec!["local".into()],
+        attempted_tiers,
         hydrated_count: 0,
         catalog_matches,
     })
@@ -2072,8 +2749,107 @@ pub fn get_excerpt(
         conn.execute_batch("BEGIN DEFERRED")
             .map_err(|e| e.to_string())?;
         let base = verify_selected_snapshot(&conn, &selected)?;
+
+        if chunk_id == "outline" {
+            let source_row = conn
+                .query_row(
+                    "SELECT s.title,
+                       CASE WHEN p.kind IS NOT NULL THEN p.url ELSE json_extract(s.metadata, '$.metadata.sourceUrl') END, p.kind
+                     FROM sources s
+                     LEFT JOIN source_provenance p ON p.source_id=s.id AND p.content_hash=s.hash
+                     WHERE s.id=?1 AND s.status='indexed'
+                       AND (p.kind IS NOT NULL OR (
+                         ?2=0 AND COALESCE(json_extract(s.metadata, '$.metadata.autoHydrated'), 0)=0
+                              AND COALESCE(json_extract(s.metadata, '$.metadata.builtinSeed'), 0)=0
+                              AND COALESCE(json_extract(s.metadata, '$.metadata.seedUrl'), 0)=0
+                       ))",
+                    params![source_id, selected.allow_workspace_active],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((title, source_url, source_kind)) = source_row {
+                let (documentation_version, documentation_coverage) =
+                    manual_source_scope(base.preset_id.as_deref(), source_kind.as_deref()).unzip();
+                let (total_chunks, source_chars): (i64, i64) = conn
+                    .query_row(
+                        "SELECT COUNT(*),COALESCE(SUM(length(text)),0) FROM chunks WHERE source_id=?1",
+                        params![source_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let first_chunk = conn
+                    .query_row(
+                        "SELECT id FROM chunks WHERE source_id=?1 ORDER BY chunk_index LIMIT 1",
+                        params![source_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let outline = source_outline(&conn, source_id, 120)?;
+                let text = if outline.is_empty() {
+                    format!("{title}\n(No structured outline entries available)")
+                } else {
+                    let mut lines = vec![format!("# {title} — Outline")];
+                    for entry in &outline {
+                        let page_hint = entry
+                            .page
+                            .map(|p| format!(" (p.{p})"))
+                            .unwrap_or_default();
+                        lines.push(format!("- [{}] {}{page_hint}", entry.chunk_id, entry.heading));
+                    }
+                    lines.join("\n")
+                };
+                let total_chars = text.chars().count();
+                return Ok(Some(KnowledgeSearchHit {
+                    excerpt: excerpt(&text, 700),
+                    text,
+                    returned_char_range: KnowledgeCharRange {
+                        start: 0,
+                        end: total_chars,
+                    },
+                    total_chars,
+                    complete: true,
+                    retrieval_kind: "source_overview".into(),
+                    source_overview: Some(KnowledgeSourceOverview {
+                        total_chunks: total_chunks.max(0) as usize,
+                        total_chars: source_chars.max(0) as usize,
+                        next_chunk_id: first_chunk,
+                        outline,
+                    }),
+                    citation: KnowledgeCitation {
+                        kb_id: base.id,
+                        kb_name: base.name,
+                        source_id: source_id.into(),
+                        source_title: title,
+                        chunk_id: "outline".into(),
+                        page: None,
+                        block: Some("Outline".into()),
+                        heading: Some("Outline".into()),
+                        source_url,
+                        source_kind,
+                        documentation_version,
+                        documentation_coverage,
+                        score: 1.0,
+                        index_revision: base.index_revision,
+                        admitted_index_revision: selected
+                            .allow_workspace_active
+                            .then(|| selected.admitted_index_revision.clone()),
+                        source_revision: source_revision(&conn, source_id)?,
+                    },
+                }));
+            }
+            continue;
+        }
+
         let row = conn.query_row(
-            "SELECT c.text,s.title,c.page,c.block,c.chunk_index,
+            "SELECT c.text,s.title,c.page,c.block,c.heading,c.chunk_index,
                CASE WHEN p.kind IS NOT NULL THEN p.url ELSE json_extract(s.metadata, '$.metadata.sourceUrl') END, p.kind
              FROM chunks c JOIN sources s ON s.id=c.source_id
              LEFT JOIN source_provenance p ON p.source_id=s.id AND p.content_hash=s.hash
@@ -2086,11 +2862,11 @@ pub fn get_excerpt(
             params![source_id, chunk_id, selected.allow_workspace_active],
             |row| Ok((
                 row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,Option<i64>>(2)?,
-                row.get::<_,Option<String>>(3)?, row.get::<_,i64>(4)?,
-                row.get::<_,Option<String>>(5)?, row.get::<_,Option<String>>(6)?,
+                row.get::<_,Option<String>>(3)?, row.get::<_,Option<String>>(4)?, row.get::<_,i64>(5)?,
+                row.get::<_,Option<String>>(6)?, row.get::<_,Option<String>>(7)?,
             )),
         ).optional().map_err(|error| error.to_string())?;
-        if let Some((text, title, page, block, index, source_url, source_kind)) = row {
+        if let Some((text, title, page, block, heading, index, source_url, source_kind)) = row {
             let (documentation_version, documentation_coverage) =
                 manual_source_scope(base.preset_id.as_deref(), source_kind.as_deref()).unzip();
             let total_chars = text.chars().count();
@@ -2102,6 +2878,7 @@ pub fn get_excerpt(
                 )
                 .map_err(|e| e.to_string())?;
             let next=conn.query_row("SELECT id FROM chunks WHERE source_id=?1 AND chunk_index>?2 ORDER BY chunk_index LIMIT 1",params![source_id,index],|row|row.get::<_,String>(0)).optional().map_err(|e|e.to_string())?;
+            let outline = source_outline(&conn, source_id, 40)?;
             return Ok(Some(KnowledgeSearchHit {
                 excerpt: excerpt(&text, 700),
                 text,
@@ -2116,6 +2893,7 @@ pub fn get_excerpt(
                     total_chunks: total_chunks.max(0) as usize,
                     total_chars: source_chars.max(0) as usize,
                     next_chunk_id: next,
+                    outline,
                 }),
                 citation: KnowledgeCitation {
                     kb_id: base.id,
@@ -2125,6 +2903,7 @@ pub fn get_excerpt(
                     chunk_id: chunk_id.into(),
                     page: page.map(|n| n.max(0) as usize),
                     block,
+                    heading: heading.filter(|s| !s.trim().is_empty()),
                     source_url,
                     source_kind,
                     documentation_version,
@@ -2153,6 +2932,8 @@ pub fn mark_source_failure(
     tx.execute("UPDATE sources SET status='failed',metadata=json_set(metadata,'$.metadata.importError',?1) WHERE id=?2",params![error,source_id]).map_err(|e|e.to_string())?;
     tx.execute("UPDATE knowledge_base SET index_status='error'", [])
         .map_err(|e| e.to_string())?;
+    refresh_source_revision(&tx, source_id)?;
+    refresh_index_revision(&tx)?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -2173,6 +2954,14 @@ pub fn record_source_failure(
         true,
     )?;
     let conn = open_db(app_data_dir, kb_id)?;
+    let source_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM sources WHERE storage_path=?1 LIMIT 1",
+            params![storage_path.to_string_lossy().as_ref()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
     conn.execute(
         "UPDATE sources SET status='failed' WHERE storage_path=?1",
         params![storage_path.to_string_lossy().as_ref()],
@@ -2180,6 +2969,10 @@ pub fn record_source_failure(
     .map_err(|e| e.to_string())?;
     conn.execute("UPDATE knowledge_base SET index_status='error'", [])
         .map_err(|e| e.to_string())?;
+    if let Some(sid) = source_id {
+        refresh_source_revision(&conn, &sid)?;
+    }
+    refresh_index_revision(&conn)?;
     Ok(())
 }
 
@@ -2316,7 +3109,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            collect_bm25_hits(root.path(), &resolved[0], &normalize_fts_query("alpha"), 60)
+            collect_bm25_hits(root.path(), &resolved[0], &normalize_fts_query("alpha"), 60, false)
                 .unwrap_err()
                 .contains("STALE_KNOWLEDGE_REFERENCE")
         );
@@ -2804,5 +3597,122 @@ mod tests {
         delete_knowledge_base(root.path(), &base.id).unwrap();
         assert!(list_sources(root.path(), &base.id).is_err());
         assert!(!db_path(root.path(), &base.id).exists());
+    }
+
+    #[test]
+    fn delete_source_cleans_chunks_fts_and_disk_and_preserves_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let base = create_knowledge_base(root.path(), "manage", "").unwrap();
+        let dir = source_storage_dir(root.path(), &base.id);
+        fs::create_dir_all(&dir).unwrap();
+        let first_path = dir.join("first.md");
+        let second_path = dir.join("second.md");
+        fs::write(&first_path, "独有词alpha 架构说明").unwrap();
+        fs::write(&second_path, "独有词beta 状态机说明").unwrap();
+
+        let first = index_extracted_source(
+            root.path(),
+            &base.id,
+            &first_path,
+            &first_path,
+            &serde_json::json!({"title":"文档甲","content":"独有词alpha 架构说明"}),
+            false,
+        )
+        .unwrap();
+        let second = index_extracted_source(
+            root.path(),
+            &base.id,
+            &second_path,
+            &second_path,
+            &serde_json::json!({"title":"文档乙","content":"独有词beta 状态机说明"}),
+            false,
+        )
+        .unwrap();
+        let before_rev = get_knowledge_base(root.path(), &base.id).unwrap().index_revision;
+        let updated = delete_source(root.path(), &base.id, &first.source.id).unwrap();
+        assert_eq!(updated.source_count, 1);
+        assert_eq!(updated.index_status, "ready");
+        assert_ne!(updated.index_revision, before_rev);
+        assert!(!first_path.exists());
+        assert!(second_path.exists());
+
+        let remaining_sources = list_sources(root.path(), &base.id).unwrap();
+        assert_eq!(remaining_sources.len(), 1);
+        assert_eq!(remaining_sources[0].id, second.source.id);
+        assert_eq!(remaining_sources[0].source_revision, second.source.source_revision);
+
+        let refs = [base_ref(root.path(), &base.id)];
+        assert!(search(root.path(), "alpha", &refs, 8).unwrap().hits.is_empty());
+        assert_eq!(search(root.path(), "beta", &refs, 8).unwrap().hits.len(), 1);
+
+        let emptied = delete_source(root.path(), &base.id, &second.source.id).unwrap();
+        assert_eq!(emptied.source_count, 0);
+        assert_eq!(emptied.index_status, "empty");
+        assert!(!second_path.exists());
+    }
+
+    #[test]
+    fn outline_inspection_garbled_status_and_hybrid_rrf_work() {
+        let root = tempfile::tempdir().unwrap();
+        let base = create_knowledge_base(root.path(), "books", "").unwrap();
+        let dir = source_storage_dir(root.path(), &base.id);
+        fs::create_dir_all(&dir).unwrap();
+
+        let book_path = dir.join("guide.epub");
+        fs::write(&book_path, "epub-bytes").unwrap();
+        let extracted = serde_json::json!({
+            "title": "Unity 架构书",
+            "documentType": "epub",
+            "blocks": [
+                { "kind": "chapter", "heading": "第1章 状态机", "sourceLabel": "Ch.1", "text": "有限状态机用于角色动作切换。" },
+                { "kind": "chapter", "heading": "第2章 对象池", "sourceLabel": "Ch.2", "text": "Pool 复用子弹避免 GC 分配。" },
+            ],
+        });
+        let added = index_extracted_source(root.path(), &base.id, &book_path, &book_path, &extracted, false).unwrap();
+        let refs = [source_ref(&added.source)];
+
+        let outline_hit = get_excerpt(root.path(), &added.source.id, "outline", &refs).unwrap().unwrap();
+        assert!(outline_hit.text.contains("第1章 状态机"));
+        assert!(outline_hit.text.contains("第2章 对象池"));
+        assert_eq!(outline_hit.source_overview.as_ref().unwrap().outline.len(), 2);
+
+        let inspected = inspect_source(root.path(), &base.id, &added.source.id, 0, 10).unwrap();
+        assert_eq!(inspected.total_chunks, 2);
+        assert_eq!(inspected.outline.len(), 2);
+
+        // Hybrid RRF fusion promotes vector match even with zero lexical overlap.
+        let updates = vec![
+            (format!("{}:0", added.source.id), vec![1.0_f32, 0.0]),
+            (format!("{}:1", added.source.id), vec![0.0_f32, 1.0]),
+        ];
+        store_chunk_embeddings(root.path(), &base.id, "test-embed", &updates).unwrap();
+        let updated_refs = [base_ref(root.path(), &base.id)];
+        let hybrid = search_hybrid(root.path(), "完全不同的同义表达", &updated_refs, 5, Some(&[0.0, 1.0])).unwrap();
+        assert_eq!(hybrid.hits.len(), 1);
+        assert_eq!(hybrid.hits[0].retrieval_kind, "semantic_match");
+        assert_eq!(hybrid.hits[0].citation.heading.as_deref(), Some("第2章 对象池"));
+        assert!(hybrid.attempted_tiers.contains(&"hybrid_vector".to_string()));
+
+        // Garbled PDF status stays truthful and does not pretend to be indexed.
+        let bad_pdf = dir.join("bad.pdf");
+        fs::write(&bad_pdf, "bad").unwrap();
+        let bad = index_extracted_source(
+            root.path(),
+            &base.id,
+            &bad_pdf,
+            &bad_pdf,
+            &serde_json::json!({
+                "title": "损坏扫描件",
+                "content": "",
+                "metadata": { "qualityStatus": "garbled", "warning": "PDF 文本存在编码乱码" }
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bad.source.status, "garbled");
+        assert_eq!(bad.base.index_status, "ready");
+        // Verify cached index revision matches fresh computation.
+        let conn = open_db(root.path(), &base.id).unwrap();
+        assert_eq!(index_revision(&conn).unwrap(), compute_index_revision(&conn).unwrap());
     }
 }

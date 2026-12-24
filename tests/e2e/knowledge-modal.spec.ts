@@ -35,6 +35,9 @@ test.beforeEach(async ({ page }) => {
     const earlierGodotPreset = { presetId: godotEarlier.presetId, engineFamily: "godot", name: godotEarlier.name, documentationVersion: "Godot 4.6", releaseChannel: "Supported", entryUrl: tween.replace("/4.7/", "/4.6/") };
     const earlierTuanjiePreset = { presetId: tuanjieEarlier.presetId, engineFamily: "tuanjie", name: tuanjieEarlier.name, documentationVersion: "Tuanjie 1.10", releaseChannel: "Supported", entryUrl: "https://docs.unity.cn/cn/tuanjiemanual/1.10/ScriptReference/Transform-position.html" };
     const source = { id: "personal-source", kbId: personal.id, title: "代码结构.md", ext: ".md", size: 3200, hash: "fixture-hash", status: "indexed", metadata: {}, lastIndexedAtMs: now, sourceRevision: "source-v1" };
+    const failedSource = { id: "failed-source", kbId: personal.id, title: "损坏PDF.pdf", ext: ".pdf", size: 1200, hash: "bad-hash", status: "garbled", metadata: { metadata: { warning: "PDF 文本存在编码乱码" } }, lastIndexedAtMs: now, sourceRevision: "source-v2" };
+    const personalSources = [source, failedSource];
+    personal.sourceCount = personalSources.length;
     let currentWorkspace = workspaceA;
     let callbackId = 0;
     const globals = window as any;
@@ -83,7 +86,25 @@ test.beforeEach(async ({ page }) => {
             if (!bases.some(entry => entry.id === base.id)) bases.push(base);
             return structuredClone(base);
           }
-          case "knowledge_list_sources": return args.kbId === personal.id ? [source] : [];
+          case "knowledge_list_sources": return args.kbId === personal.id ? structuredClone(personalSources) : [];
+          case "knowledge_delete_source": {
+            const idx = personalSources.findIndex(item => item.id === args.sourceId);
+            if (idx >= 0) personalSources.splice(idx, 1);
+            personal.sourceCount = personalSources.length;
+            personal.indexRevision = `index-after-${args.sourceId}`;
+            return structuredClone(personal);
+          }
+          case "knowledge_inspect_source": {
+            const target = personalSources.find(item => item.id === args.sourceId);
+            return {
+              source: structuredClone(target),
+              totalChunks: 1,
+              totalChars: 24,
+              embeddedChunks: 0,
+              outline: [{ heading: "第1章 概览", chunkId: "personal-source:0", chunkIndex: 0, page: 1 }],
+              chunks: [{ chunkId: "personal-source:0", chunkIndex: 0, page: 1, heading: "第1章 概览", text: "这是可预览的知识库章节正文。", embeddingStatus: "not_required" }],
+            };
+          }
           case "knowledge_create_base": {
             const base = { ...common, id: "personal-new", sourceCount: 0, name: args.name, description: args.description };
             bases.push(base);
@@ -420,4 +441,22 @@ test("a late index download cannot select an engine after switching workspaces",
   await expect(panel.getByTestId("composer-engine-api-godot")).toHaveAttribute("aria-pressed", "false");
   const bindings = await page.evaluate(([left, right]) => [left, right].map((path) => localStorage.getItem(`main:workspace-engine-manual:${path}`)), [workspaceA, workspaceB]);
   expect(bindings).toEqual([null, null]);
+});
+
+test("displays garbled status diagnostics, previews outline/chunks, and deletes a single source", async ({ page }) => {
+  await page.getByRole("button", { name: "知识库", exact: true }).click();
+  const knowledge = page.getByRole("dialog", { name: "知识库" });
+  await expect(knowledge.getByText("编码乱码", { exact: true })).toBeVisible();
+  await expect(knowledge.getByText("PDF 文本存在编码乱码", { exact: true })).toBeVisible();
+
+  await knowledge.getByRole("button", { name: "预览内容 代码结构.md" }).click();
+  await expect(knowledge.getByText("这是可预览的知识库章节正文。")).toBeVisible();
+  await expect(knowledge.getByRole("button", { name: "第1章 概览 · p.1" })).toBeVisible();
+  await knowledge.getByRole("button", { name: "关闭预览" }).click();
+
+  await knowledge.getByRole("button", { name: "删除资料 损坏PDF.pdf" }).click();
+  await knowledge.getByRole("button", { name: "确认删除" }).click();
+  await expect(knowledge.getByText("损坏PDF.pdf")).toHaveCount(0);
+  await expect(knowledge.getByText("代码结构.md")).toBeVisible();
+  await expect(knowledge.getByRole("heading", { name: "1 份资料" })).toBeVisible();
 });

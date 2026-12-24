@@ -239,11 +239,20 @@ export function computeContextBudgets(
   contextLimit: number,
   outputBudgetOverride?: number,
 ): ContextBudgets {
-  const outputBudget = outputBudgetOverride
-    ?? Math.min(32_768, Math.max(4_096, Math.floor(contextLimit * 0.2)));
-  const inputBudget = Math.max(0, contextLimit - outputBudget);
+  const normalizedContextLimit = Math.max(0, Math.floor(contextLimit));
+  const defaultOutputBudget = Math.min(
+    32_768,
+    Math.max(
+      Math.min(4_096, Math.floor(normalizedContextLimit * 0.25)),
+      Math.floor(normalizedContextLimit * 0.2),
+    ),
+  );
+  const outputBudget = outputBudgetOverride === undefined
+    ? defaultOutputBudget
+    : Math.max(0, Math.floor(outputBudgetOverride));
+  const inputBudget = Math.max(0, normalizedContextLimit - outputBudget);
   return {
-    contextLimit,
+    contextLimit: normalizedContextLimit,
     outputBudget,
     inputBudget,
     proactiveTriggerBudget: Math.floor(inputBudget * 0.75),

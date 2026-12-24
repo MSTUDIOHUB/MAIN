@@ -794,7 +794,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "read_document",
-      description: "读取 PDF、DOCX、XLSX、CSV、TSV 等文档内容，并返回提取文本与来源元数据（如页码、sheet、单元格范围）。当 read_file 无法处理二进制/结构化文档时优先使用。",
+      description: "读取 EPUB、PPTX、PDF、DOCX、XLSX、CSV、TSV、HTML、Markdown 等文档内容，并返回提取文本与来源元数据（如章节标题、页码、sheet、单元格范围）。当 read_file 无法处理二进制/结构化文档时优先使用。",
       parameters: {
         type: "object",
         properties: {
@@ -892,7 +892,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         type: "object",
         properties: {
           source_id: { type: "string", description: "当前消息检索结果的 citation.sourceId" },
-          chunk_id: { type: "string", description: "当前消息检索结果的 citation.chunkId，或同一资料的 sourceOverview.nextChunkId" },
+          chunk_id: { type: "string", description: "当前消息检索结果的 citation.chunkId、sourceOverview.nextChunkId，或传入 'outline' 获取该文档的完整章节目录与各章起始 chunk_id" },
         },
         required: ["source_id", "chunk_id"],
       },
@@ -1045,7 +1045,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           description: { type: "string", description: "本次命令的简短目的说明。必须说明为什么要执行，供审批与审计显示。" },
           cwd: { type: "string", description: "工作区相对目录，根目录用 `.`。完全访问时也可指定本机绝对路径。不要使用 `..`。" },
           workdir: { type: "string", description: "cwd 的兼容别名；优先使用 cwd。" },
-          timeout_ms: { type: "number", description: "超时毫秒数，默认 60000，最大 600000。等待工作区锁也会计时，实际执行受工具和当前任务的剩余时间限制。" },
+          timeout_ms: { type: "number", description: "超时毫秒数，默认 60000，最大 600000（10 分钟）。等待工作区锁也会计时，实际执行受工具和当前任务的剩余时间限制。" },
+          background: { type: "boolean", description: "可选，默认 false。仅用于耗时较长但会自行结束的任务（如下载大模型、长编译），交给运行时在后台托管执行并返回 job_id，之后用 wait_command_job 阻塞等待结果；不要用 nohup、& 或手写 sleep 轮询脚本。" },
+          initial_wait_ms: { type: "number", description: "可选，仅配合 background=true 使用，启动后先等待的毫秒数（默认 5000，范围 500-30000）；若在此期间已结束则直接返回最终结果。" },
           input: { type: "string", description: "可选 stdin 输入" },
         },
         required: ["command", "description"],
@@ -1068,7 +1070,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           files: { type: "array", items: { type: "object", properties: {
             path: { type: "string" }, content: { type: "string" },
           }, required: ["path", "content"], additionalProperties: false }, description: "新建或替换指定临时文件，路径不得与源码重叠。首次提供 files 或 sources。" },
-          command: { type: "string", description: "从临时目录执行一次的有限命令。断言失败时应非零退出。" },
+          command: { type: "string", description: "从临时目录根执行的单行有限命令（无 cwd 参数，不支持 cd 或多行 heredoc；多行脚本请放入 files）。源码保留工作区相对路径。断言失败时应非零退出。" },
           description: { type: "string", description: "测试目的与预期行为，供审批时查看。" },
           expected_stdout: { type: "string", description: "可选。MAIN 逐字核对完整 stdout，包括换行。只能证实输出是否一致。" },
           timeout_ms: { type: "number" },
@@ -1082,13 +1084,16 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "browser_evaluate",
-      description: "使用 Playwright 打开本地页面进行浏览器级验证，返回 DOM、console、网络失败、空白页诊断、断言、交互元素候选定位器和截图证据。确定性的 selector/验证规格错误会明确返回 validationSpecError；仅允许 localhost/127.0.0.1/[::1]/file://工作区内页面。",
+      description: "使用 Playwright 打开本地页面进行浏览器级验证，返回 DOM、console、网络失败、空白页诊断、断言、交互元素候选定位器（含几何位置 rect）和截图证据。支持通过 start_command 托管启动本地开发/预览服务并在验证结束时自动终止进程组。确定性的 selector/验证规格错误会明确返回 validationSpecError；仅允许 localhost/127.0.0.1/[::1]/file://工作区内页面。",
       parameters: {
         type: "object",
         properties: {
           url: { type: "string", description: "要打开的本地 URL，例如 http://localhost:5173 或工作区内 file:// 页面" },
-          actions: { type: "string", description: "可选，逐行 Playwright 动作 DSL：click: selector；fill: selector => text；press: selector => Enter；select_file: selector => relative/file.csv；wait_for_selector: selector；wait_for_text: text（只检查 document.body 正文，不检查页面 title）。优先使用工具返回的 DOM/locator 事实，不要猜 selector。" },
-          checks: { type: "string", description: "可选，逐行断言 DSL：text: 文本；not_text: 文本；selector: CSS；not_selector: CSS；title: 文本；console: 文本；not_console: 文本；no_console_errors。验证交互效果时至少提供一个动作前为假、动作后为真的可观察断言；页面初始就成立的断言不能证明点击/输入生效。" },
+          start_command: { type: "string", description: "可选。先由 MAIN 托管启动的本地开发或预览服务命令（受 Shell 权限与工作区约束），待 url 端口就绪后执行浏览器验证并在结束时自动终止进程组。仅允许搭配 localhost/127.0.0.1/[::1] URL。" },
+          start_cwd: { type: "string", description: "可选，配合 start_command 使用的工作区相对目录，默认根目录 `.`。" },
+          ready_timeout_ms: { type: "number", description: "可选，等待 start_command 监听本地端口的超时毫秒数，默认 20000，范围 1000-60000。" },
+          actions: { type: "string", description: "可选，逐行 Playwright 动作 DSL：click: selector；hover: selector；right_click: selector；dblclick: selector；drag: selector => dx,dy | targetSelector；fill: selector => text；press: selector => Enter；select_file: selector => relative/file.csv；wait_for_selector: selector；wait_for_text: text（只检查 document.body 正文，不检查页面 title）。优先使用工具返回的 DOM/locator 事实，不要猜 selector。" },
+          checks: { type: "string", description: "可选，逐行断言 DSL：text: 文本；not_text: 文本；selector: CSS；not_selector: CSS；visible: CSS；hidden: CSS；in_viewport: CSS；near: selectorA => selectorB[, maxPx]；rect_changed: CSS；media_ready: CSS；title: 文本；console: 文本；not_console: 文本；no_console_errors。验证交互效果时至少提供一个动作前为假、动作后为真的可观察断言；页面初始就成立的断言不能证明点击/输入生效。" },
           wait_for_text: { type: "string", description: "可选，打开页面后等待 document.body 正文中出现的文本；不能用页面标题，标题请使用 checks: title: 文本" },
           wait_for_selector: { type: "string", description: "可选，打开页面后等待出现的 CSS selector" },
           screenshot: { type: "boolean", description: "可选，是否保存全页截图到 .MAIN/browser-validation/ 作为验证证据，默认 true；仅在明确不需要视觉证据时设为 false" },
@@ -1109,9 +1114,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         properties: {
           app_name: { type: "string", description: "系统进程/应用显示名称，例如 MAIN 或 TextEdit。必须精确对应正在运行或要启动的应用。" },
           app_path: { type: "string", description: "可选，仅当 launch=true 时使用；必须是工作区内现有 .app 的相对路径。已安装应用按 app_name 启动时省略。" },
-          launch: { type: "boolean", description: "可选，是否先启动应用，默认 false。开发态 Tauri 通常先用 execute_command 启动，再用本工具控制。" },
+          launch: { type: "boolean", description: "可选，是否先启动应用，默认 false。已构建的工作区 .app 可配合 app_path 与 launch=true 启动；已运行的开发态应用可省略 launch 直接控制。" },
           activate: { type: "boolean", description: "可选，执行前是否将目标应用置于前台，默认 true。" },
-          actions: { type: "string", description: "可选，逐行受限桌面动作 DSL：activate；inspect；click: 无障碍名称；fill: 无障碍名称 => 文本；press: Enter|Tab|Escape|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Delete；wait_for: 可访问文本；wait: 毫秒；choose_file: 工作区相对文件。click/fill 使用 Accessibility 标签而非坐标。" },
+          actions: { type: "string", description: "可选，逐行受限桌面动作 DSL：activate；inspect；click: 无障碍名称；right_click: 无障碍名称；fill: 无障碍名称 => 文本；press: Enter|Tab|Escape|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Delete；wait_for: 可访问文本；wait: 毫秒；choose_file: 工作区相对文件。click/fill 使用 Accessibility 标签而非坐标。" },
           checks: { type: "string", description: "用于验收时必填。逐行断言 DSL：text: 文本；not_text: 文本；window: 标题；not_window: 标题；role: AXRole；not_role: AXRole；dialog: visible|hidden。交互验收使用动作前为假、动作后为真的可观察断言。" },
           screenshot: { type: "boolean", description: "可选，是否截取目标应用首个窗口到 .MAIN/desktop-validation/，默认 false。截图会捕获真实桌面内容，应仅在验收确有需要时开启。" },
           timeout_ms: { type: "number", description: "可选，整次桌面控制调用的总时间预算，默认 15000，最大 120000；预算耗尽会返回结构化 timeout，不会由宿主强杀后丢失诊断。" },

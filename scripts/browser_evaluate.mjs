@@ -411,6 +411,13 @@ async function inspectRenderedPage(page) {
       if (name) selectorCandidates.push(`${tag}[name="${escapeAttribute(name)}"]`);
       if (selectorCandidates.length === 0 && type) selectorCandidates.push(`${tag}[type="${escapeAttribute(type)}"]`);
       if (selectorCandidates.length === 0) selectorCandidates.push(tag);
+      const rawRect = element.getBoundingClientRect();
+      const rect = {
+        x: Math.round(rawRect.x),
+        y: Math.round(rawRect.y),
+        width: Math.round(rawRect.width),
+        height: Math.round(rawRect.height),
+      };
       return {
         tag,
         type,
@@ -421,6 +428,7 @@ async function inspectRenderedPage(page) {
         ariaLabel,
         placeholder,
         testId,
+        rect,
         selectorCandidates: selectorCandidates.slice(0, 4),
         fingerprint: `interactive-${stableHash([tag, type, role, id, name, ariaLabel, placeholder, testId, text].join("\u001f"))}`,
       };
@@ -633,6 +641,11 @@ function pushBounded(list, item, max) {
 
 const STATEFUL_ACTION_KINDS = new Set([
   "click",
+  "right_click",
+  "context_click",
+  "dblclick",
+  "hover",
+  "drag",
   "fill",
   "press",
   "select_file",
@@ -641,10 +654,12 @@ const STATEFUL_ACTION_KINDS = new Set([
 ]);
 
 function selectorForAction(kind, value) {
-  if (kind === "fill" || kind === "press" || kind === "select_file" || kind === "set_input_files" || kind === "upload") {
+  if (kind === "drag" || kind === "fill" || kind === "press" || kind === "select_file" || kind === "set_input_files" || kind === "upload") {
     return splitSelectorValue(value)[0];
   }
-  return kind === "click" ? value : "";
+  return kind === "click" || kind === "right_click" || kind === "context_click" || kind === "dblclick" || kind === "hover"
+    ? value
+    : "";
 }
 
 async function captureInteractionState(page, selector) {
@@ -665,6 +680,15 @@ async function captureInteractionState(page, selector) {
         target = null;
       }
     }
+    const targetRect = target ? target.getBoundingClientRect() : null;
+    const roundedRect = targetRect && targetRect.width > 0 && targetRect.height > 0
+      ? {
+          x: Math.round(targetRect.x),
+          y: Math.round(targetRect.y),
+          width: Math.round(targetRect.width),
+          height: Math.round(targetRect.height),
+        }
+      : null;
     const targetState = target
       ? {
           tag: target.tagName.toLowerCase(),
@@ -678,6 +702,7 @@ async function captureInteractionState(page, selector) {
           ariaPressed: target.getAttribute("aria-pressed") || "",
           ariaSelected: target.getAttribute("aria-selected") || "",
           dataState: target.getAttribute("data-state") || "",
+          rect: roundedRect,
         }
       : null;
     let externalDomFingerprint = "";
@@ -752,6 +777,40 @@ function parseCheckDirectives(input) {
     : parseDirective(line, "text"));
 }
 
+async function getElementRect(page, selector) {
+  const locator = page.locator(selector).first();
+  const count = await locator.count();
+  if (count === 0) return null;
+  const visible = await locator.isVisible().catch(() => false);
+  if (!visible) return null;
+  const box = await locator.boundingBox().catch(() => null);
+  if (!box || box.width <= 0 || box.height <= 0) return null;
+  return {
+    visible: true,
+    x: Math.round(box.x),
+    y: Math.round(box.y),
+    width: Math.round(box.width),
+    height: Math.round(box.height),
+  };
+}
+
+function parseNearSpec(value) {
+  const [selectorA, rawRight] = splitSelectorValue(value);
+  if (!selectorA || !rawRight) return null;
+  const maxMatch = rawRight.match(/^(.*?),\s*(\d+(?:\.\d+)?)\s*$/);
+  const selectorB = (maxMatch ? maxMatch[1] : rawRight).trim();
+  if (!selectorB) return null;
+  const rawMax = maxMatch ? Number(maxMatch[2]) : 240;
+  const maxPx = clampNumber(rawMax, 240, 1, 2000);
+  return { selectorA, selectorB, maxPx };
+}
+
+function rectEdgeDistance(a, b) {
+  const dx = Math.max(0, a.x - (b.x + b.width), b.x - (a.x + a.width));
+  const dy = Math.max(0, a.y - (b.y + b.height), b.y - (a.y + a.height));
+  return Math.round(Math.hypot(dx, dy));
+}
+
 async function evaluateCheck(page, result, check) {
   const { kind, value } = check;
   const consoleText = result.consoleMessages.map((item) => item.text).join("\n");
@@ -772,6 +831,84 @@ async function evaluateCheck(page, result, check) {
       passed: kind === "selector" ? count > 0 : count === 0,
       detail: `matched ${count} element(s)`,
     };
+  }
+  if (kind === "visible" || kind === "hidden") {
+    const rect = await getElementRect(page, value);
+    const isVisible = Boolean(rect);
+    return {
+      passed: kind === "visible" ? isVisible : !isVisible,
+      detail: JSON.stringify({ visible: isVisible, rect }),
+    };
+  }
+  if (kind === "in_viewport") {
+    const rect = await getElementRect(page, value);
+    const viewport = page.viewportSize();
+    if (!rect || !viewport) {
+      return { passed: false, detail: JSON.stringify({ visible: Boolean(rect), rect, viewport }) };
+    }
+    const inside = rect.x >= -1 && rect.y >= -1 &&
+      rect.x + rect.width <= viewport.width + 1 &&
+      rect.y + rect.height <= viewport.height + 1;
+    return {
+      passed: inside,
+      detail: JSON.stringify({ rect, viewport }),
+    };
+  }
+  if (kind === "near") {
+    const parsed = parseNearSpec(value);
+    if (!parsed) return { passed: false, detail: "near requires selectorA => selectorB[, maxPx]" };
+    const [rectA, rectB] = await Promise.all([
+      getElementRect(page, parsed.selectorA),
+      getElementRect(page, parsed.selectorB),
+    ]);
+    if (!rectA || !rectB) {
+      return {
+        passed: false,
+        detail: JSON.stringify({ distance: null, maxPx: parsed.maxPx, rectA, rectB }),
+      };
+    }
+    const distance = rectEdgeDistance(rectA, rectB);
+    return {
+      passed: distance <= parsed.maxPx,
+      detail: JSON.stringify({ distance, maxPx: parsed.maxPx, rectA, rectB }),
+    };
+  }
+  if (kind === "rect_changed") {
+    const before = check.initialRect ?? null;
+    const after = await getElementRect(page, value);
+    const changed = Boolean(before && after && (
+      Math.abs(after.x - before.x) >= 1 ||
+      Math.abs(after.y - before.y) >= 1 ||
+      Math.abs(after.width - before.width) >= 1 ||
+      Math.abs(after.height - before.height) >= 1
+    ));
+    return {
+      passed: changed,
+      detail: JSON.stringify({ before, after }),
+    };
+  }
+  if (kind === "media_ready") {
+    const locator = page.locator(value).first();
+    const count = await locator.count();
+    if (count === 0) return { passed: false, detail: "element not found" };
+    const info = await locator.evaluate((el) => {
+      const src = el.currentSrc || el.getAttribute?.("src") || "";
+      const readyState = Number(el.readyState ?? 0);
+      const networkState = Number(el.networkState ?? 0);
+      const duration = Number.isFinite(el.duration) ? el.duration : null;
+      const errorCode = el.error?.code ?? null;
+      return {
+        src: String(src).slice(0, 200),
+        readyState,
+        networkState,
+        duration,
+        paused: Boolean(el.paused),
+        currentTime: Number(el.currentTime || 0),
+        errorCode,
+      };
+    });
+    const passed = Boolean(info.src) && info.errorCode === null && info.readyState >= 1;
+    return { passed, detail: JSON.stringify(info) };
   }
   if (kind === "title") {
     const title = await page.title();
@@ -798,9 +935,15 @@ async function evaluateCheck(page, result, check) {
 async function createAssertionTrackers(page, input, result) {
   const trackers = [];
   for (const check of parseCheckDirectives(input)) {
-    const baseline = await evaluateCheck(page, result, check);
+    const initialRect = check.kind === "rect_changed"
+      ? await getElementRect(page, check.value)
+      : undefined;
+    const enriched = check.kind === "rect_changed"
+      ? { ...check, initialRect }
+      : check;
+    const baseline = await evaluateCheck(page, result, enriched);
     trackers.push({
-      ...check,
+      ...enriched,
       beforePassed: baseline.passed,
       currentPassed: baseline.passed,
       causalActionId: null,
@@ -833,6 +976,9 @@ function assertionEffectFieldsMatch(kind, changedFields) {
     return fields.has("bodyText") || fields.has("externalDomFingerprint") || fields.has("target.text");
   }
   if (kind === "selector" || kind === "not_selector") {
+    return fields.has("externalDomFingerprint") || [...fields].some((field) => field.startsWith("target."));
+  }
+  if (kind === "visible" || kind === "hidden" || kind === "in_viewport" || kind === "near" || kind === "rect_changed" || kind === "media_ready") {
     return fields.has("externalDomFingerprint") || [...fields].some((field) => field.startsWith("target."));
   }
   if (kind === "title") return fields.has("title");
@@ -887,6 +1033,78 @@ async function runActions(page, input, result, timeoutMs, workspace, assertionTr
 
       if (kind === "click") {
         await page.locator(value).first().click({ timeout: timeoutMs });
+      } else if (kind === "hover") {
+        await page.locator(value).first().hover({ timeout: timeoutMs });
+      } else if (kind === "right_click" || kind === "context_click") {
+        await page.locator(value).first().click({ button: "right", timeout: timeoutMs });
+      } else if (kind === "dblclick") {
+        await page.locator(value).first().dblclick({ timeout: timeoutMs });
+      } else if (kind === "drag") {
+        const [fromSelector, targetSpec] = splitSelectorValue(value);
+        if (!fromSelector || !targetSpec) {
+          throw createValidationSpecError({
+            code: "invalid_drag_syntax",
+            message: "drag requires fromSelector => dx,dy or fromSelector => targetSelector.",
+            phase: "action",
+            actionId: action.id,
+            actionIndex: action.index,
+            actionKind: kind,
+            actionValue: value,
+            actionFingerprint,
+            selector: fromSelector || selector,
+            selectorFingerprint,
+          });
+        }
+        const fromLocator = page.locator(fromSelector).first();
+        await fromLocator.waitFor({ state: "visible", timeout: timeoutMs });
+        const fromBox = await fromLocator.boundingBox();
+        if (!fromBox || fromBox.width <= 0 || fromBox.height <= 0) {
+          throw createValidationSpecError({
+            code: "drag_source_no_box",
+            message: `drag source has no visible bounding box: ${fromSelector}`,
+            phase: "action",
+            actionId: action.id,
+            actionIndex: action.index,
+            actionKind: kind,
+            actionValue: value,
+            actionFingerprint,
+            selector: fromSelector,
+            selectorFingerprint,
+          });
+        }
+        const startX = fromBox.x + fromBox.width / 2;
+        const startY = fromBox.y + fromBox.height / 2;
+        const offsetMatch = targetSpec.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+        let endX;
+        let endY;
+        if (offsetMatch) {
+          endX = startX + Number(offsetMatch[1]);
+          endY = startY + Number(offsetMatch[2]);
+        } else {
+          const toLocator = page.locator(targetSpec).first();
+          await toLocator.waitFor({ state: "visible", timeout: timeoutMs });
+          const toBox = await toLocator.boundingBox();
+          if (!toBox || toBox.width <= 0 || toBox.height <= 0) {
+            throw createValidationSpecError({
+              code: "drag_target_no_box",
+              message: `drag target has no visible bounding box: ${targetSpec}`,
+              phase: "action",
+              actionId: action.id,
+              actionIndex: action.index,
+              actionKind: kind,
+              actionValue: value,
+              actionFingerprint,
+              selector: targetSpec,
+              selectorFingerprint,
+            });
+          }
+          endX = toBox.x + toBox.width / 2;
+          endY = toBox.y + toBox.height / 2;
+        }
+        await page.mouse.move(startX, startY);
+        await page.mouse.down();
+        await page.mouse.move(endX, endY, { steps: 8 });
+        await page.mouse.up();
       } else if (kind === "fill") {
         const [selector, text] = splitSelectorValue(value);
         if (!selector) throw new Error("fill requires selector => text.");

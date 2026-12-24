@@ -29,6 +29,20 @@ export function isDeniedIsolatedProbe(event: {
     !event.effectKind && !event.isolatedTest && event.evidence?.length === 0;
 }
 
+/** An isolated probe rejected before execution (by policy or input/syntax
+ * preflight) neither invalidates an admitted pass nor earns coverage. */
+export function isUnexecutedIsolatedProbe(event: {
+  readonly type: string; readonly receiptOrigin?: string;
+  readonly status?: string; readonly failureKind?: string; readonly effectKind?: string;
+  readonly presentation?: { readonly toolName?: string }; readonly evidence?: readonly unknown[];
+  readonly isolatedTest?: unknown;
+}): boolean {
+  return event.type === "tool.completed" && event.presentation?.toolName === "run_isolated_test" &&
+    event.status === "blocked" &&
+    (event.failureKind === "not_authorized" || event.failureKind === "protocol_invalid" || event.failureKind === "not_executed") &&
+    event.receiptOrigin !== "replayed" && !event.effectKind && !event.isolatedTest && event.evidence?.length === 0;
+}
+
 /** Isolated execution has its own narrow receipt. A replay or denied request
  * supplies neither a fresh diagnostic nor a project validation verdict. */
 export function isIsolatedTestAttempt<T extends {

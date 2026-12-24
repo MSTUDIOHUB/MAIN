@@ -22,7 +22,10 @@ import {
   type HarnessRunMarker,
 } from "../../lib/harnessCrashTelemetry";
 import { PROVIDER_REQUEST_REJECTED } from "../../lib/providerRequestFailure";
-import { RUNTIME_CONTEXT_BUDGET_EXCEEDED } from "../../lib/runtimeContextBudgetError";
+import {
+  RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
+} from "../../lib/runtimeContextBudgetError";
 import { displaySkillMentions } from "../../lib/skillMentions";
 
 /** Mirror only an accepted canonical final to its exact outer crash marker. */
@@ -75,6 +78,21 @@ export function localizedRuntimeV2FinalProjection(
           partial ? "### 已部分完成" : "### 执行失败",
           "",
           "当前请求超过输入预算，无法继续发送模型请求。已保留完成的工具结果和修改。",
+        ].join("\n");
+    return { ...projection, markdown };
+  }
+  if (aggregate.terminalOutcome?.reason === RUNTIME_MEMORY_BUDGET_INSUFFICIENT) {
+    const partial = aggregate.terminalOutcome.resultKind === "partial";
+    const markdown = language === "en"
+      ? [
+          partial ? "### Partially completed" : "### Execution failed",
+          "",
+          "Available system memory is currently too low to fit this local model request. Wait for high-memory background tasks to finish or free some memory, then retry. Completed tool results and changes have been preserved.",
+        ].join("\n")
+      : [
+          partial ? "### 已部分完成" : "### 执行失败",
+          "",
+          "当前本机可用内存不足，无法容纳本次本地模型请求。请等待后台高内存任务结束或释放内存后重试；已保留完成的工具结果和修改。",
         ].join("\n");
     return { ...projection, markdown };
   }

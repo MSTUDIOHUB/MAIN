@@ -289,3 +289,91 @@ test("a disposable directory never grants command or read authority", () => {
     assert.ok(!fixture("/fixture", { strategy }).selected().includes("run_isolated_test"));
   }
 });
+
+test("investigationOnly execute omits and blocks workspace writes while keeping run_command and run_isolated_test", async () => {
+  const { resolveRuntimeV2ObjectiveAdmission } = load("src/store/runtimeV2/submissionContext.ts");
+  const { optionalImplementationTargets, authorizeRuntimeV2WriteDelegation } = load("src/lib/runtime-v2/planSubagentAuthorization.ts");
+
+  const investigateAdmission = resolveRuntimeV2ObjectiveAdmission({
+    runtimeRunIntent: "execute",
+    semanticIntent: {
+      objective: "Inspect alignment logs and benchmark performance",
+      workType: "investigate",
+      answerFormat: "report",
+      requiredCapabilities: ["workspace_read", "command"],
+      forbiddenCapabilities: [],
+      approvalRequiredCapabilities: [],
+    },
+  }, "Inspect logs and benchmark alignment speed");
+  assert.equal(investigateAdmission.completionRequirement?.kind, "requested_operation");
+  assert.equal(investigateAdmission.completionRequirement?.investigationOnly, true);
+
+  for (const [workType, requiredCapabilities] of [
+    ["operate", ["command"]],
+    ["implement", ["workspace_read", "workspace_write", "command"]],
+    ["investigate", ["workspace_read", "workspace_write", "command"]],
+  ]) {
+    const admission = resolveRuntimeV2ObjectiveAdmission({
+      runtimeRunIntent: "execute",
+      semanticIntent: {
+        objective: "Task",
+        workType,
+        answerFormat: "answer",
+        requiredCapabilities,
+        forbiddenCapabilities: [],
+        approvalRequiredCapabilities: [],
+      },
+    }, "Task");
+    assert.notEqual(admission.completionRequirement?.investigationOnly, true, `${workType}:${requiredCapabilities.join(",")}`);
+  }
+
+  const sessionKey = `investigation-only-${++ordinal}`;
+  sessions.push(sessionKey);
+  const turn = { workspaceKey: "/fixture", sessionKey, sessionEpoch: "epoch", clientSubmissionId: "sub", turnId: "turn" };
+  const run = { sessionKey, sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
+  let aggregate = runtime.transition(null, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "turn.admitted", sequence: 0, eventId: "admit", at: 1,
+    turn, strategy: "execute", objective: investigateAdmission.objective,
+    completionRequirement: investigateAdmission.completionRequirement, acceptanceCriteria: [], constraints: [],
+  });
+  aggregate = runtime.transition(aggregate, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "run.started", sequence: 1, eventId: "start", at: 2, run, phase: "observing",
+  });
+  const command = { run, kind: "request_model", idempotencyKey: "model", phase: "observing", payload: { mode: "execute" } };
+  aggregate = runtime.transition(aggregate, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "command.scheduled", sequence: 2, eventId: "request", at: 3, run, command,
+  });
+  const state = {
+    currentWorkspace: "/fixture", config: {}, webSearchEnabled: true, webSearchProvider: "bing",
+    mcpServers: [], mcpDiscoveredTools: [], mcpToolServerMap: {},
+    currentTurnExecutionConsent: { turnId: "turn", granted: true },
+    runtimeV2Checkpoints: { turn: runtime.createRuntimeV2Checkpoint({ aggregate, revision: 3, updatedAt: 3 }) },
+  };
+  const ports = {
+    get: () => state, live: createRuntimeV2LiveExecutionState(),
+    context: {
+      turnId: "turn", runWorkspace: "/fixture", runSessionKey: sessionKey, runtimeRunIntent: "execute", phaseLanguage: "en",
+      networkRead: { enabled: true, provider: "bing" },
+      turnInputContextSignals: { attachedFilePaths: [], mentionedFilePaths: [], imageParts: 0 },
+    },
+  };
+  const selected = auth.providerToolDefinitionsForCommand(ports, command).map(tool => tool.function.name);
+  for (const writeTool of ["write_file", "replace_in_file", "apply_patch", "delete_workspace_path", "record_execution_contract"]) {
+    assert.ok(!selected.includes(writeTool), `${writeTool} should be omitted`);
+    const denied = await authorizeToolForCurrentTurn(ports, writeTool, { path: "src/a.ts", content: "x" }, {
+      command: { ...command, kind: "execute_tool" }, target: "src/a.ts",
+    });
+    if (writeTool !== "record_execution_contract") {
+      assert.equal(denied.allowed, false, `${writeTool} should be rejected`);
+    }
+  }
+  assert.ok(selected.includes("run_command"));
+  assert.ok(selected.includes("run_isolated_test"));
+  assert.equal((await authorizeToolForCurrentTurn(ports, "run_command", { command: "ls" }, {
+    command: { ...command, kind: "execute_tool" }, target: "ls",
+  })).allowed, true);
+  assert.deepEqual(optionalImplementationTargets(aggregate), []);
+  assert.equal(authorizeRuntimeV2WriteDelegation({
+    aggregate, workspace: "/fixture", taskKind: "implement", accessMode: "write", allowedPaths: ["src/a.ts"],
+  }).allowed, false);
+});

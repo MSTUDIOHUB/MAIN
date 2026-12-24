@@ -49,6 +49,7 @@ export async function collectRuntimeV2WorkspaceObservation(
           {
             toolCatalog: authorizationFor(input).toolCatalog,
             skillCatalog: input.context.skillCatalog,
+            skipSessionToolUnlock: true,
           },
         ),
     });

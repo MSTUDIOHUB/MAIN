@@ -449,3 +449,80 @@ test("shows current approved Plan execution activity with earlier feedback kept 
   }
   assert.deepEqual(feedbackHistory, [{ key: "plan", at: 100, content: "我会先核对源码，再制定修复计划。" }]);
 });
+
+test("pendingCapsuleReply and executionBlocker distinguish unsettled follow-up actions from missing verification", () => {
+  const runtime = loadTranspiledModuleSync("src/lib/runtime-v2/index.ts");
+  const { createRuntimeV2ExecutionBlockerView, finishPendingExecutionVerification } = loadTranspiledModuleSync("src/store/runtimeV2/executionBlocker.ts");
+  const hash = (c) => `sha256-${c.repeat(64)}`;
+  const turn = { workspaceKey: "/repo", sessionKey: "s", sessionEpoch: "e", turnId: "t", clientSubmissionId: "sub" };
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const buildState = ({ withValidation = true, withTrailingBlock = true } = {}) => {
+    let state = runtime.transition(null, {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 0, eventId: "e0", at: 1,
+      type: "turn.admitted", turn, strategy: "execute", objective: "Fix alignment",
+      constraints: [], acceptanceCriteria: ["Fix alignment"], acceptanceCriterionIds: ["c1"],
+    });
+    state = runtime.transition(state, {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 1, eventId: "e1", at: 2,
+      type: "run.started", run, phase: "acting",
+    });
+    const editCmd = { run, kind: "execute_tool", idempotencyKey: "edit", phase: "acting",
+      payload: { toolCallId: "edit", toolName: "replace_in_file", arguments: { path: "app.py" } } };
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 2, eventId: "e2", at: 3, type: "command.scheduled", run, command: editCmd });
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 3, eventId: "e3", at: 4, type: "tool.completed", run, idempotencyKey: "edit", status: "succeeded", effectKind: "workspace_change",
+      evidence: [{ id: "m1", kind: "mutation", target: "app.py", version: hash("a") }] });
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 4, eventId: "e4", at: 5, type: "phase.changed", run, phase: "validating", reason: "mutation_committed" });
+    if (withValidation) {
+      const authority = runtime.resolveRuntimeV2DirectExecuteValidationAuthority({ aggregate: state, objective: state.objective, turnId: turn.turnId, validationId: "v1" });
+      const valCmd = { run, kind: "execute_validation", idempotencyKey: "val", phase: "validating",
+        payload: { toolName: "run_command", arguments: { command: "python3 -m py_compile app.py", cwd: "." }, validationAuthority: authority } };
+      state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: state.nextSequence, eventId: "ev1", at: 6, type: "command.scheduled", run, command: valCmd });
+      state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: state.nextSequence, eventId: "ev2", at: 7, type: "validation.completed", run, idempotencyKey: "val", passed: true,
+        authority, ...runtime.deriveRuntimeV2ValidationBoundary(state, authority.targetPaths),
+        presentation: { toolName: "run_command", target: "python3 -m py_compile app.py" },
+        evidence: [{ id: "val1", kind: "validation", target: "python3 -m py_compile app.py", version: hash("b") }] });
+    }
+    if (withTrailingBlock) {
+      const blockedCmd = { run, kind: "execute_tool", idempotencyKey: "blk", phase: "validating",
+        payload: { toolCallId: "blk", toolName: "run_command", arguments: { command: "cat ../../outside" } } };
+      state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: state.nextSequence, eventId: "eb1", at: 8, type: "command.scheduled", run, command: blockedCmd });
+      state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: state.nextSequence, eventId: "eb2", at: 9, type: "tool.completed", run, idempotencyKey: "blk", status: "blocked",
+        failureKind: "protocol_invalid", failureReasonCode: "shell_workspace_path_escape",
+        presentation: { toolName: "run_command", target: "cat ../../outside" }, evidence: [] });
+    }
+    return state;
+  };
+
+  const withUnsettled = buildState({ withValidation: true, withTrailingBlock: true });
+  const draftReq = { run, kind: "request_model", idempotencyKey: "draft", phase: "validating", payload: { mode: "validate" } };
+  const heldRunning = runtime.transition(
+    runtime.transition(withUnsettled, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: withUnsettled.nextSequence, eventId: "dr1", at: 10, type: "command.scheduled", run, command: draftReq }),
+    { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: withUnsettled.nextSequence + 1, eventId: "dr2", at: 11, type: "provider.responded", run, idempotencyKey: "draft", result: { visibleText: "Report", toolCalls: [], diagnostics: [], withheldReason: "awaiting_verification" } },
+  );
+  assert.equal(pendingCapsuleReply(heldRunning, "zh")?.statusTitle, "回复暂未发布，仍需处理未结算的后续操作");
+  assert.equal(pendingCapsuleReply(heldRunning, "en")?.statusTitle, "Reply on hold until the unsettled follow-up action is resolved");
+
+  const pausedWithUnsettled = runtime.transition(withUnsettled, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: withUnsettled.nextSequence, eventId: "pause", at: 12,
+    type: "run.paused", run,
+    blocker: { requestId: "req-1", reasonCode: "recovery_stalled", evidenceSequence: withUnsettled.nextSequence - 1, message: "stalled", options: ["recheck", "continue", "stop"], independentWork: ["report_pending_validation"] },
+  });
+  const viewZh = createRuntimeV2ExecutionBlockerView(pausedWithUnsettled, "zh", 1);
+  assert.doesNotMatch(viewZh.block.content, /当前修改仍缺与任务目标对应的自动验收结果/);
+  assert.match(viewZh.block.content, /最新修改已通过自动检查，但后续操作/);
+  const continued = runtime.transition(pausedWithUnsettled, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: pausedWithUnsettled.nextSequence, eventId: "dec", at: 13,
+    type: "run.decision_recorded", run, requestId: "req-1", choice: "continue",
+  });
+  const finishZh = finishPendingExecutionVerification(continued, "zh");
+  assert.doesNotMatch(finishZh.resultReason, /当前修改仍缺与任务目标对应的自动验收结果/);
+  assert.match(finishZh.resultReason, /最新修改已通过自动检查，但后续操作/);
+
+  const missingCheck = buildState({ withValidation: false, withTrailingBlock: false });
+  const pausedMissing = runtime.transition(missingCheck, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: missingCheck.nextSequence, eventId: "pause2", at: 12,
+    type: "run.paused", run,
+    blocker: { requestId: "req-2", reasonCode: "recovery_stalled", evidenceSequence: missingCheck.nextSequence - 1, message: "stalled", options: ["recheck", "continue", "stop"], independentWork: ["report_pending_validation"] },
+  });
+  assert.match(createRuntimeV2ExecutionBlockerView(pausedMissing, "zh", 2).block.content, /当前修改仍缺与任务目标对应的自动验收结果/);
+});

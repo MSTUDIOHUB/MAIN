@@ -44,6 +44,23 @@ function materialize(args: Args, base?: Fixture): Fixture {
     inputs.set(path, text.slice(0, index) + replacement + text.slice(index + search.length));
   }
   if (!inputs.size && !sources.length) throw new Error("Provide files, sources or retry_from for the isolated check.");
+  const sourceSet = new Set<string>();
+  const duplicateSources = new Set<string>();
+  for (const path of sources) {
+    if (sourceSet.has(path)) duplicateSources.add(path);
+    sourceSet.add(path);
+  }
+  if (duplicateSources.size) {
+    throw new Error(`Duplicate source path(s): ${[...duplicateSources].join(", ")}. List each workspace source once.`);
+  }
+  const overlapping = [...inputs.keys()].filter(path => sourceSet.has(path));
+  if (overlapping.length) {
+    throw new Error(
+      base
+        ? `Temporary file path(s) overlap with workspace sources inherited from retry_from: ${overlapping.join(", ")}. Omit copied workspace sources from files, or use edits only on temporary test scripts.`
+        : `Temporary file path(s) overlap with workspace sources: ${overlapping.join(", ")}. Keep staged sources and temporary files at distinct relative paths.`,
+    );
+  }
   const expected = args.expected_stdout === undefined ? base?.expectedStdout : args.expected_stdout;
   const timeout = args.timeout_ms === undefined ? base?.timeoutMs : args.timeout_ms;
   if ((expected !== undefined && typeof expected !== "string") ||

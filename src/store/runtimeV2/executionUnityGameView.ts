@@ -4,7 +4,7 @@ import { runtimeV2WorkspaceChangeReceipts, type RuntimeV2Command, type TurnAggre
 import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import type { UserContextItem } from "../../lib/userContextItems";
-import { resolveTurnVisualPayloadBinding, resolveVisualContextDeliveryStateFromReceipt, type VisualTransportReceipt } from "../../lib/visualContext";
+import { resolveTurnVisualPayloadBinding, resolveVisualContextDeliveryStateFromReceipt, type VisualTransportReceipt, type VisualTransportRequestBinding } from "../../lib/visualContext";
 import { createPersistedImageThumbnail } from "../../utils/imageUtils";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
@@ -151,13 +151,19 @@ export function runtimeV2GameViewRequestContext(ports: RuntimeV2ExecutionPortsIn
   const binding = resolveTurnVisualPayloadBinding(messages, { owner: command.run, expectedImageParts: 1 });
   return {
     messages,
+    binding,
     options: binding ? { visualTransportBinding: binding } : {},
     instruction: () => rejected
       ? "The selected model endpoint rejected the Game View image. Visual inspection is still pending. Report this explicitly and continue with any independent checks."
       : "",
-    record(transport: VisualTransportReceipt | undefined) {
+    record(
+      transport: VisualTransportReceipt | undefined,
+      override?: { expectedImageParts: number; expectedBinding: VisualTransportRequestBinding | null },
+    ) {
       if (!capture || !message) return;
-      const delivery = resolveVisualContextDeliveryStateFromReceipt({ expectedImageParts: 1, expectedBinding: binding, receipt: transport });
+      const expectedImageParts = override?.expectedImageParts ?? 1;
+      const expectedBinding = override ? override.expectedBinding : binding;
+      const delivery = resolveVisualContextDeliveryStateFromReceipt({ expectedImageParts, expectedBinding, receipt: transport });
       if (delivery.status === "delivered") capture.sent = true;
       logGameViewTransport(ports, command, capture, delivery.deliveredImageParts, transport?.omissionReason);
     },

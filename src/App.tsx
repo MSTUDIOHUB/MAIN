@@ -1696,6 +1696,14 @@ export default function App() {
     if (admissionPersistencePending) {
       return;
     }
+    // Runtime v2's checkpoint port already owns durable persistence for active runs.
+    // Avoid racing its bounded mutation lease with redundant full-snapshot debounced saves.
+    if (
+      harnessRunMarker?.sessionKey === autosaveSessionKey &&
+      harnessRunMarker?.status === "running"
+    ) {
+      return;
+    }
 
     const messages = sanitizeTaskBlocksForPersist(taskFlow);
     const cachedTranscript = activeSessionKey ? getCachedSessionTranscript(activeSessionKey) : null;
@@ -2560,10 +2568,69 @@ export default function App() {
       // for finishRestore without accepting a competing Session revision.
       refreshRestoreRevisionFence();
     };
-    const finishRestore = () => {
+    const finishRestore = (options?: { readonly needsPersist?: boolean }) => {
       if (!canPublishRestore("finish")) return;
       releaseRestoreAutosaveSuspension();
-      lastSessionRuntimeSignatureRef.current = "";
+      if (!options?.needsPersist && target?.storageStatus === "ok") {
+        const latest = useAppStore.getState();
+        const restoredMessages = sanitizeTaskBlocksForPersist(latest.taskFlow);
+        const restoredCachedTranscript = liveSessionKey ? getCachedSessionTranscript(liveSessionKey) : null;
+        const restoredLoadedTurnCount = Array.isArray(latest.conversationTurns)
+          ? latest.conversationTurns.length
+          : 0;
+        const restoredTranscriptMeta = resolveSessionTranscriptPageMetadata({
+          loadedTurns: restoredLoadedTurnCount,
+          totalTurns: Math.max(
+            Number(restoredCachedTranscript?.totalTurns) || 0,
+            Number(latest.transcriptTotalTurns) || 0,
+          ),
+          hasMore: restoredCachedTranscript?.hasMore === true || latest.transcriptPartial === true,
+        });
+        const sessionRecord = (latest.sessionsByWorkspace?.[scopeKey] || []).find(
+          (candidate: any) => candidate.id === id,
+        );
+        const restoredRuntimeSnapshot = {
+          ...buildSessionRuntimeSnapshotFromStoreState(latest),
+          runtimeEventSchemaVersion: MAIN_THREAD_EVENT_SCHEMA_VERSION,
+          runtimeEvents: latest.runtimeEvents,
+          harnessRunMarker: latest.harnessRunMarker,
+          activeActionRequest: latest.activeActionRequest,
+          taskFlow: restoredMessages,
+          agentMessages: sanitizeAgentMessagesForPersist(latest.agentMessages),
+          contextMemoryState: latest.contextMemoryState,
+          conversationTurns: latest.conversationTurns,
+          currentTurnId: latest.currentTurnId,
+          selectedMainModeKey: latest.selectedMainModeKey,
+          sessionModeAffinity: resolveSessionModeAffinity(
+            sessionRecord as SessionModeAffinityLike,
+            latest.selectedMainModeKey,
+          ),
+          planArtifacts: latest.planArtifacts,
+          planTasks: latest.planTasks,
+          planExecutionEvidenceLedger: latest.planExecutionEvidenceLedger,
+          planExecutionEvidenceCount: latest.planExecutionEvidenceCount,
+          planStage: latest.planStage,
+          isPlanApproved: latest.isPlanApproved,
+          showPlanPanel: latest.showPlanPanel,
+          showDiff: latest.showDiff,
+          showTerminal: latest.showTerminal,
+          showFilePanel: latest.showFilePanel,
+          rightPanelTab: normalizeStoredRightPanelTab(latest.rightPanelTab),
+          selectedDiffTaskId: latest.selectedDiffTaskId,
+          transcriptPartial: restoredTranscriptMeta.transcriptPartial,
+          transcriptLoadedTurns: restoredLoadedTurnCount,
+          transcriptTotalTurns: restoredTranscriptMeta.transcriptTotalTurns,
+        };
+        lastSessionRuntimeSignatureRef.current = `${scopeKey}:${id}:${stableRuntimeSignature({
+          messages: restoredMessages,
+          runtimeSnapshot: restoredRuntimeSnapshot,
+          transcriptPartial: restoredTranscriptMeta.transcriptPartial,
+          transcriptLoadedTurns: restoredLoadedTurnCount,
+          transcriptTotalTurns: restoredTranscriptMeta.transcriptTotalTurns,
+        })}`;
+      } else {
+        lastSessionRuntimeSignatureRef.current = "";
+      }
       if (isCurrentRestore()) {
         useAppStore.getState().markWorkspaceClearSubmissionReplayReady(scopeKey, id);
         void useAppStore.getState().reconcileCurrentPlanFiles();
@@ -2626,7 +2693,7 @@ export default function App() {
         mode: "live_runtime",
         elapsedMs: Math.round(performance.now() - startedAt),
       });
-      finishRestore();
+      finishRestore({ needsPersist: true });
       return;
     }
 
@@ -2813,12 +2880,16 @@ export default function App() {
     if (target?.runtimeSnapshot && hasPersistableSessionTranscript(target)) {
       const snapshot = target.runtimeSnapshot;
       const snapshotTaskFlow = hasArrayItems(snapshot.taskFlow) ? snapshot.taskFlow : target.messages;
+      const rawSnapshotTurns = hasArrayItems(snapshot.conversationTurns) ? snapshot.conversationTurns : [];
       const restoredTaskFlow = sanitizeTaskBlocksForPersist(snapshotTaskFlow || []);
       const restoredConversationTurns = normalizeInterruptedConversationTurnsForRestore(
-        hasArrayItems(snapshot.conversationTurns) ? snapshot.conversationTurns : [],
+        rawSnapshotTurns,
         restoredTaskFlow,
         scopeKey !== GLOBAL_CHAT_KEY,
       );
+      const restoreModifiedTranscript =
+        restoredConversationTurns.length !== rawSnapshotTurns.length ||
+        restoredConversationTurns.some((turn, index) => turn !== rawSnapshotTurns[index]);
       if (!canPublishRestore("runtime_snapshot")) return;
       useAppStore.setState(buildRestoredSessionRuntimePatch({
         snapshot: {
@@ -2844,7 +2915,7 @@ export default function App() {
         conversationTurns: restoredConversationTurns.length,
       });
       saveRestoredRuntimeToSession();
-      finishRestore();
+      finishRestore({ needsPersist: restoreModifiedTranscript });
       return;
     }
 
@@ -2905,7 +2976,7 @@ export default function App() {
         taskFlowBlocks: target.messages.length,
       });
       saveRestoredRuntimeToSession();
-      finishRestore();
+      finishRestore({ needsPersist: true });
       return;
     }
 

@@ -364,3 +364,132 @@ test("blocking browser and finite command processes stay off the Tauri UI thread
     /async fn run_command\([\s\S]{0,900}?tauri::async_runtime::spawn_blocking/,
   );
 });
+
+function createSilentWavDataUri() {
+  const sampleRate = 8000;
+  const numSamples = 800; // 0.1s
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataSize, 40);
+  return `data:audio/wav;base64,${buf.toString("base64")}`;
+}
+
+test("browser evaluator supports hover, right_click, dblclick, drag, geometry checks, and interactive rect", async (t) => {
+  const server = await startServer([
+    "<!doctype html><title>Rich interactions</title><style>",
+    "body{margin:0;font-family:sans-serif}",
+    "#row{position:absolute;left:40px;top:40px;width:200px;height:36px;background:#eee}",
+    "#menu{display:none;position:absolute;left:48px;top:78px;width:120px;height:60px;background:#ccc}",
+    "#panel{position:absolute;left:600px;top:40px;width:200px;height:120px;background:#ddd}",
+    "#handle{position:absolute;left:0;top:0;width:12px;height:120px;background:#999;cursor:ew-resize}",
+    "#drop-src{position:absolute;left:40px;top:240px;width:60px;height:40px;background:#bbf}",
+    "#drop-dst{position:absolute;left:180px;top:240px;width:80px;height:60px;background:#bfb}",
+    "#offscreen{position:absolute;left:3000px;top:40px;width:40px;height:40px}",
+    "</style>",
+    "<div id=row>Row</div><div id=menu>Context Menu</div>",
+    "<div id=hover-out>idle</div><div id=dbl-out>single</div><div id=drop-out>waiting</div>",
+    "<div id=panel><div id=handle></div></div>",
+    "<div id=drop-src>Src</div><div id=drop-dst>Dst</div><div id=offscreen>Off</div>",
+    "<script>",
+    "const row=document.querySelector('#row'),menu=document.querySelector('#menu');",
+    "row.addEventListener('mouseenter',()=>{document.querySelector('#hover-out').textContent='hovered';});",
+    "row.addEventListener('contextmenu',(e)=>{e.preventDefault();menu.style.display='block';});",
+    "row.addEventListener('dblclick',()=>{document.querySelector('#dbl-out').textContent='doubled';});",
+    "const handle=document.querySelector('#handle'),panel=document.querySelector('#panel');",
+    "let dragStart=null,startW=200;",
+    "handle.addEventListener('mousedown',(e)=>{dragStart=e.clientX;startW=panel.getBoundingClientRect().width;});",
+    "window.addEventListener('mousemove',(e)=>{if(dragStart===null)return;panel.style.width=(startW+(dragStart-e.clientX))+'px';});",
+    "window.addEventListener('mouseup',()=>{dragStart=null;});",
+    "const src=document.querySelector('#drop-src'),dst=document.querySelector('#drop-dst');",
+    "let dragging=false;",
+    "src.addEventListener('mousedown',()=>{dragging=true;});",
+    "dst.addEventListener('mouseup',()=>{if(dragging){document.querySelector('#drop-out').textContent='dropped';dragging=false;}});",
+    "</script>",
+  ].join(""));
+  t.after(server.close);
+
+  const result = await runBrowserEvaluate({
+    url: server.url,
+    actions: [
+      "hover: #row",
+      "right_click: #row",
+      "dblclick: #row",
+      "drag: #handle => -60,0",
+      "drag: #drop-src => #drop-dst",
+    ].join("\n"),
+    checks: [
+      "text: hovered",
+      "visible: #menu",
+      "near: #menu => #row, 40",
+      "in_viewport: #menu",
+      "text: doubled",
+      "rect_changed: #panel",
+      "text: dropped",
+      "no_console_errors",
+    ].join("\n"),
+    timeoutMs: 5000,
+    screenshot: false,
+  });
+
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.assertions.every((a) => a.passed === true), true, JSON.stringify(result.assertions));
+  assert.equal(result.assertions.find((a) => a.kind === "visible")?.causallyLinked, true);
+  assert.equal(result.assertions.find((a) => a.kind === "rect_changed")?.beforePassed, false);
+  assert.equal(result.assertions.find((a) => a.kind === "rect_changed")?.changedAfterAction, true);
+
+  const negative = await runBrowserEvaluate({
+    url: server.url,
+    actions: "right_click: #row",
+    checks: "hidden: #menu;;in_viewport: #offscreen;;near: #menu => #drop-dst, 40",
+    timeoutMs: 4000,
+    screenshot: false,
+  });
+  assert.equal(negative.ok, false);
+  assert.equal(negative.assertions.every((a) => a.passed === false), true, JSON.stringify(negative.assertions));
+
+  const rectCheck = await startServer("<!doctype html><button id=go style='margin:10px;width:80px;height:30px'>Go</button>");
+  t.after(rectCheck.close);
+  const inspected = await runBrowserEvaluate({ url: rectCheck.url, timeoutMs: 3000, screenshot: false });
+  const btn = inspected.interactiveElements.find((el) => el.id === "go");
+  assert.ok(btn?.rect && Number.isInteger(btn.rect.x) && btn.rect.width >= 78 && btn.rect.height >= 28, JSON.stringify(btn));
+});
+
+test("browser evaluator validates media_ready on valid and broken audio sources", async (t) => {
+  const wavUri = createSilentWavDataUri();
+  const server = await startServer(
+    `<!doctype html><title>Audio test</title><main>Audio Player</main><audio id=good preload=metadata src="${wavUri}"></audio><audio id=bad preload=metadata src="/missing.wav"></audio>`,
+  );
+  t.after(server.close);
+
+  const good = await runBrowserEvaluate({
+    url: server.url,
+    checks: "media_ready: #good",
+    failOnConsoleError: false,
+    timeoutMs: 4000,
+    screenshot: false,
+  });
+  assert.equal(good.ok, true, JSON.stringify(good));
+  assert.equal(good.assertions[0].passed, true);
+
+  const bad = await runBrowserEvaluate({
+    url: server.url,
+    checks: "media_ready: #bad",
+    failOnConsoleError: false,
+    timeoutMs: 4000,
+    screenshot: false,
+  });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.assertions[0].passed, false);
+});

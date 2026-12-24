@@ -4,6 +4,7 @@ import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, RUNTIME_V2_SOURCE_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { aggregateForCurrentTurn } from "./executionAggregate";
+import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
 
 /** Replay authority wins over mutable context. Missing legacy restrictions
  * retain the prior contract; model requirements never become permissions. */
@@ -36,7 +37,7 @@ export function runtimeV2ForbiddenToolCapability(input: {
   const opaque = !mutation && ["shell", "external_write", "browser_control", "desktop_control", "destructive"].includes(input.risk || "");
   for (const restriction of input.restrictions) {
     if (restriction === "workspace_read" && (
-      input.toolName === "read_command_output" || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(input.toolName) || RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(input.toolName) || input.editorObservation ||
+      input.toolName === "read_command_output" || input.toolName === "wait_command_job" || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(input.toolName) || RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(input.toolName) || input.editorObservation ||
       input.risk === "local_file_read" || opaque
     )) return restriction;
     if (restriction === "workspace_write" && (
@@ -65,4 +66,16 @@ export function runtimeV2KnowledgeMayFetch(
 ): boolean {
   return !runtimeV2BuiltinCapabilityRestriction(restrictions, "web_fetch") &&
     !runtimeV2BuiltinCapabilityRestriction(approvalRequired, "web_fetch");
+}
+
+export function runtimeV2InvestigationWriteRejection(
+  input: RuntimeV2ExecutionPortsInput,
+  hasScopedCall: boolean,
+  exposedName: string,
+): string | null {
+  if (!hasScopedCall || !isInvestigationOnlyExecute(aggregateForCurrentTurn(input))) return null;
+  if (!isWorkspaceMutationToolName(exposedName) && classifyKnownBuiltInTool(exposedName) !== "workspace_write") return null;
+  return input.context.phaseLanguage === "en"
+    ? "This turn is an investigation without workspace write scope. Report findings and recommendations without modifying workspace files."
+    : "本轮为调查分析任务，不包含工作区文件写入范围。请基于调查结果直接给出结论与建议，不要修改工作区文件。";
 }

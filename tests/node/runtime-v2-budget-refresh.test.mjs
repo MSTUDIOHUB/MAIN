@@ -37,7 +37,11 @@ test("a native zero-byte memory reading remains zero even when the rounded GB va
     getSystemMemory: async () => ({ ...memory, available_bytes: 0 }), requestJson: capability,
   });
   assert.equal(resolved.availableMemoryBytes, 0);
-  assert.equal(resolved.inputBudget, 0);
+  assert.equal(resolved.contextLimit, 4096);
+  assert.equal(resolved.outputBudget, 1024);
+  assert.equal(resolved.inputBudget, 3072);
+  assert.equal(resolved.totalMemoryBytes, 16 * GiB);
+  assert.equal(resolved.memoryPressureLevel, "normal");
 });
 
 test("one asynchronous remeasurement only affects future snapshots, including a small real capacity gain", async () => {

@@ -5,7 +5,10 @@ import type { UserChoiceActionRequest, UserChoiceResolutionIdentity } from "../.
 import { isExactUserChoiceResolutionIdentity } from "../../lib/actionRequest";
 import { renderUserChoiceAnswer, validateUserChoiceAnswer, type UserChoiceAnswer } from "../../lib/userQuestions";
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
-import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
+import { runtimeV2DirectExecuteContractCoverage, runtimeV2DirectExecuteReadyForConclusion } from "../../lib/runtime-v2/phaseTransition";
+import { runtimeV2PostValidationActions } from "../../lib/runtime-v2/completion";
+import { describeWorkspaceToolFailure } from "../../lib/workspaceToolFailure";
+import { describeCapsuleToolActivity } from "../../lib/capsuleToolActivity";
 import { deriveRuntimeV2PlanExecutionCoverage } from "../../lib/runtime-v2/planExecution";
 import { deriveRuntimeV2TerminalAcceptanceFacts, runtimeV2UnityVerificationStages, unityAcceptanceGap } from "../../lib/runtime-v2/terminalFacts";
 import { decodeSkillDraft, displaySkillMentions } from "../../lib/skillMentions";
@@ -109,8 +112,23 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
       ? (zh ? "已取得 Game View 截图，画面仍待验收" : "Game View captured, with visual acceptance still pending")
       : (zh ? "仍需取得可供核验的 Game View 截图" : "A usable Game View screenshot is pending")),
   ].filter(Boolean).join(separator);
-  const pendingSummary = [pending && `${pending}${zh ? "。" : "."}`, gap].filter(Boolean).join(zh ? "" : " ") ||
-    (zh ? "当前修改仍缺与任务目标对应的自动验收结果。" : "The current changes still need an automated result that covers the task goal.");
+  const fallbackPending = (() => {
+    if (!runtimeV2DirectExecuteReadyForConclusion(aggregate)) {
+      return zh ? "当前修改仍缺与任务目标对应的自动验收结果。" : "The current changes still need an automated result that covers the task goal.";
+    }
+    const unsettled = runtimeV2PostValidationActions(aggregate).unsettled;
+    if (unsettled) {
+      const label = describeCapsuleToolActivity({ toolName: unsettled.presentation?.toolName || "", language }).title;
+      const detail = describeWorkspaceToolFailure(unsettled.failureReasonCode, language, unsettled.presentation?.toolName)?.cardMessage;
+      return zh
+        ? `最新修改已通过自动检查，但后续操作（${label}）未正常结算。${detail || ""}`
+        : `Automated checks passed for the current changes, but a follow-up action (${label}) did not settle.${detail ? ` ${detail}` : ""}`;
+    }
+    return zh
+      ? "最新修改已通过自动检查，但本轮后续收尾停滞未能自动完成。"
+      : "Automated checks passed for the current changes, but follow-up completion stalled.";
+  })();
+  const pendingSummary = [pending && `${pending}${zh ? "。" : "."}`, gap].filter(Boolean).join(zh ? "" : " ") || fallbackPending;
   const scene = criteria.map((criterion) => zh ? `「${criterion}」` : `“${criterion}”`).join(zh ? "、" : ", ");
   return {
     verified: `${verified}${zh ? "。" : "."}`,

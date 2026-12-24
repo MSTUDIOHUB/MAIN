@@ -5,11 +5,16 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { engineManualFamilyId, getEngineManualDetails, isEngineManualIndexed } from "../lib/engineManualDetails";
 import {
   knowledgeBootstrapPreset,
+  knowledgeCancelImport,
   knowledgeCancelImportUrl,
   knowledgeCreateBase,
   knowledgeDeleteBase,
-  knowledgeImportSource,
+  knowledgeDeleteSource,
+  knowledgeGenerateEmbeddings,
+  knowledgeGetEmbeddingConfig,
+  knowledgeImportSources,
   knowledgeImportUrl,
+  knowledgeInspectSource,
   knowledgeListBases,
   knowledgeListPresets,
   knowledgeListSources,
@@ -17,19 +22,22 @@ import {
   knowledgeRefreshGodotVersions,
   knowledgeRefreshTuanjieVersions,
   knowledgeRefreshUnityVersions,
+  knowledgeReindexSource,
   knowledgeSearch,
   knowledgeSetBaseEnabled,
+  knowledgeSetEmbeddingConfig,
   type EngineManualPreset,
   type KnowledgeBase,
   type KnowledgeCatalogMatch,
   type KnowledgeSearchHit,
   type KnowledgeSource,
+  type KnowledgeSourceInspection,
 } from "../lib/ipc";
 import { useAppStore } from "../store/useAppStore";
 import ToggleSwitch from "./ToggleSwitch";
 import {
   IconBook, IconChevronDown, IconClose, IconCode, IconEllipsis,
-  IconExternalLink, IconFile, IconFolder, IconGlobe, IconPlus, IconRefresh, IconSearch, IconTrash,
+  IconExternalLink, IconFile, IconFileText, IconFolder, IconGlobe, IconPlus, IconRefresh, IconSearch, IconTrash,
 } from "./Icons";
 import "./KnowledgeModal.css";
 
@@ -39,9 +47,23 @@ const COPY = {
     create: "新建知识库", save: "创建", cancel: "取消", name: "名称", description: "描述（选填）", noBases: "还没有个人知识库",
     mentionHint: "聊天时输入 # 引用资料。", hidden: "已从 # 菜单隐藏", hide: "从 # 菜单隐藏", show: "在 # 菜单中显示",
     documents: "资料", sourceCount: (count: number) => `${count} 份资料`, noSources: "这个知识库还是空的", manage: "管理知识库",
-    import: "导入资料", importFile: "本地文件", importWeb: "网页链接", importFailed: "导入失败", url: "网页地址",
+    import: "导入资料", importFile: "本地文件", importFolder: "本地文件夹", importWeb: "网页链接", importFailed: "导入失败", url: "网页地址",
     webOptions: "抓取设置", followLinks: "同时导入子页面", maxDepth: "抓取层数", maxPages: "页数上限", importing: "正在导入…",
+    importSummary: (imported: number, deduped: number, failed: number) =>
+      `导入完成：新增 ${imported} 份${deduped ? `，跳过重复 ${deduped} 份` : ""}${failed ? `，失败 ${failed} 份` : ""}`,
     rebuild: "重建索引", delete: "删除知识库", confirmDelete: (name: string) => `删除「${name}」及其中的资料？`,
+    deleteSource: "删除资料", confirmDeleteSource: "确认删除", reindexSource: "重新索引", previewSource: "预览内容",
+    inspectTitle: "内容预览", inspectOutline: "章节目录", inspectChunks: "提取分块", inspectEmpty: "这份资料暂无可预览的分块内容。",
+    inspectStats: (chunks: number, chars: string, embedded: number) =>
+      `${chunks} 个分块 · ${chars} 字符${embedded ? ` · ${embedded} 块已向量化` : ""}`,
+    inspectPrev: "上一页", inspectNext: "下一页", closePreview: "关闭预览",
+    embeddingMenu: "语义向量检索", embeddingTitle: "语义向量检索（可选）",
+    embeddingHint: "支持 OpenAI 兼容 / Ollama / oMLX 的 /v1/embeddings 接口。未配置时继续使用本地 FTS5 BM25 词面检索。",
+    embeddingEnable: "启用混合语义检索", embeddingEndpoint: "接口地址（Endpoint）", embeddingModel: "模型名称",
+    embeddingApiKey: "API Key（选填）", embeddingKeySaved: "已保存 API Key（留空保持不变）", embeddingClearKey: "清除已保存的 Key",
+    embeddingSave: "保存配置", embeddingSaved: "向量配置已保存。", embeddingBuild: "为当前知识库生成向量",
+    embeddingBuilding: "正在生成向量…", embeddingDone: "向量索引已更新。",
+    hybridMatch: "语义融合", semanticMatch: "向量匹配",
     search: "搜索", searching: "正在搜索…", searchPersonal: "搜索这座知识库", searchApi: "搜索 API 名称", apiExample: (symbol: string) => `例如 ${symbol}`,
     noMatches: "没有找到匹配的资料。", noApiMatches: "当前文档中没有找到匹配的 API。", online: "联网查找",
     catalogOnly: "找到了目录条目，暂未读到官方正文。",
@@ -52,7 +74,8 @@ const COPY = {
     indexedSymbols: (count: string) => `${count} 个目录条目`, cachedPages: (count: string) => `${count} 个官方页面已缓存`,
     coverage: "目录用于定位 API，正文按需获取。", partial: "部分官方资料获取失败。",
     loading: "加载中…", noPresets: "没有可用的引擎 API 文档。",
-    needsOcr: "需 OCR", unverified: "待重新核验", needsIndex: "待索引", sourceError: "索引失败",
+    needsOcr: "需 OCR", garbled: "编码乱码", emptyDoc: "空文档", unverified: "待重新核验", needsIndex: "待索引", sourceError: "索引失败",
+    ocrRecovered: "OCR", partialPages: "部分页异常",
     desktopOnly: "请在 MAIN 桌面应用中管理知识库。",
   },
   en: {
@@ -60,9 +83,23 @@ const COPY = {
     create: "New knowledge base", save: "Create", cancel: "Cancel", name: "Name", description: "Description (optional)", noBases: "No personal knowledge bases yet",
     mentionHint: "Type # in chat to reference your sources.", hidden: "Hidden from the # menu", hide: "Hide from the # menu", show: "Show in the # menu",
     documents: "Sources", sourceCount: (count: number) => `${count} ${count === 1 ? "source" : "sources"}`, noSources: "This knowledge base is empty", manage: "Manage knowledge base",
-    import: "Import sources", importFile: "Local files", importWeb: "Web link", importFailed: "Import failed", url: "Web page URL",
+    import: "Import sources", importFile: "Local files", importFolder: "Local folder", importWeb: "Web link", importFailed: "Import failed", url: "Web page URL",
     webOptions: "Crawl options", followLinks: "Include linked pages", maxDepth: "Depth limit", maxPages: "Page limit", importing: "Importing…",
+    importSummary: (imported: number, deduped: number, failed: number) =>
+      `Imported ${imported}${deduped ? `, skipped ${deduped} duplicate(s)` : ""}${failed ? `, ${failed} failed` : ""}`,
     rebuild: "Rebuild index", delete: "Delete knowledge base", confirmDelete: (name: string) => `Delete “${name}” and its sources?`,
+    deleteSource: "Delete source", confirmDeleteSource: "Confirm delete", reindexSource: "Reindex", previewSource: "Preview",
+    inspectTitle: "Source preview", inspectOutline: "Outline", inspectChunks: "Indexed chunks", inspectEmpty: "No previewable chunks for this source.",
+    inspectStats: (chunks: number, chars: string, embedded: number) =>
+      `${chunks} chunks · ${chars} chars${embedded ? ` · ${embedded} embedded` : ""}`,
+    inspectPrev: "Previous", inspectNext: "Next", closePreview: "Close preview",
+    embeddingMenu: "Semantic embeddings", embeddingTitle: "Semantic embeddings (optional)",
+    embeddingHint: "Supports OpenAI-compatible, Ollama, or oMLX /v1/embeddings endpoints. Uses local FTS5 BM25 when disabled.",
+    embeddingEnable: "Enable hybrid semantic search", embeddingEndpoint: "Endpoint URL", embeddingModel: "Model name",
+    embeddingApiKey: "API key (optional)", embeddingKeySaved: "API key saved (leave blank to keep)", embeddingClearKey: "Clear saved key",
+    embeddingSave: "Save settings", embeddingSaved: "Embedding settings saved.", embeddingBuild: "Embed this library",
+    embeddingBuilding: "Generating embeddings…", embeddingDone: "Embeddings updated.",
+    hybridMatch: "Hybrid", semanticMatch: "Semantic",
     search: "Search", searching: "Searching…", searchPersonal: "Search this knowledge base", searchApi: "Search by API name", apiExample: (symbol: string) => `e.g. ${symbol}`,
     noMatches: "No matching sources found.", noApiMatches: "No matching API found in the available documentation.", online: "Search online",
     catalogOnly: "Index entries found. The official pages are unavailable.",
@@ -73,16 +110,18 @@ const COPY = {
     indexedSymbols: (count: string) => `${count} directory entries`, cachedPages: (count: string) => `${count} official pages cached`,
     coverage: "The index locates APIs. Pages are fetched as needed.", partial: "Some official sources could not be fetched.",
     loading: "Loading…", noPresets: "No engine API documentation available.",
-    needsOcr: "Needs OCR", unverified: "Verification needed", needsIndex: "Not indexed", sourceError: "Indexing failed",
+    needsOcr: "Needs OCR", garbled: "Garbled encoding", emptyDoc: "Empty", unverified: "Verification needed", needsIndex: "Not indexed", sourceError: "Indexing failed",
+    ocrRecovered: "OCR", partialPages: "Partial pages",
     desktopOnly: "Manage knowledge bases in the MAIN desktop app.",
   },
 };
 
 type Copy = typeof COPY.zh;
 type ModalProps = { isOpen: boolean; onClose: () => void; currentWorkspace?: string };
-type Progress = { kbId: string; presetId?: string; current: number; total: number };
+type Progress = { kbId: string; presetId?: string; fileName?: string; current: number; total: number };
 type SearchResult = { query: string; hits: KnowledgeSearchHit[]; catalogMatches: KnowledgeCatalogMatch[]; online: boolean };
 type VersionPicker = { testId: string; refresh: () => Promise<EngineManualPreset[]> };
+type SourceStatusBadge = { label: string; tone: "danger" | "warn" | "muted" };
 
 const versionPickers: Readonly<Partial<Record<string, VersionPicker>>> = {
   unity6: { testId: "unity", refresh: knowledgeRefreshUnityVersions },
@@ -90,7 +129,10 @@ const versionPickers: Readonly<Partial<Record<string, VersionPicker>>> = {
   tuanjie: { testId: "tuanjie", refresh: knowledgeRefreshTuanjieVersions },
 };
 
-const documentExtensions = ["pdf", "docx", "xlsx", "xls", "csv", "tsv", "txt", "md", "markdown", "rst", "html", "htm"];
+const documentExtensions = [
+  "epub", "pdf", "docx", "pptx", "xlsx", "xls", "csv", "tsv",
+  "md", "markdown", "txt", "rst", "html", "htm", "json", "yaml", "yml", "toml", "xml",
+];
 
 function presetGroupId(preset: EngineManualPreset): string {
   return engineManualFamilyId(preset.presetId) ?? preset.presetId;
@@ -112,11 +154,35 @@ function formatSize(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function getSourceStatus(source: KnowledgeSource, copy: Copy) {
-  if (source.provenance === "unverified_legacy") return copy.unverified;
-  if (source.status === "indexed") return null;
-  if (source.status === "needs_ocr") return copy.needsOcr;
-  return source.status === "error" ? copy.sourceError : copy.needsIndex;
+function getSourceMetaInner(source: KnowledgeSource): Record<string, unknown> | null {
+  const meta = source.metadata?.metadata;
+  return meta && typeof meta === "object" && !Array.isArray(meta) ? (meta as Record<string, unknown>) : null;
+}
+
+function getSourceStatusBadge(source: KnowledgeSource, copy: Copy): SourceStatusBadge | null {
+  if (source.provenance === "unverified_legacy") return { label: copy.unverified, tone: "warn" };
+  if (source.status === "failed" || source.status === "error") return { label: copy.sourceError, tone: "danger" };
+  if (source.status === "garbled") return { label: copy.garbled, tone: "danger" };
+  if (source.status === "needs_ocr") return { label: copy.needsOcr, tone: "warn" };
+  if (source.status === "empty") return { label: copy.emptyDoc, tone: "muted" };
+  if (source.status === "indexed") {
+    const inner = getSourceMetaInner(source);
+    const qs = inner?.qualitySummary;
+    const status = qs && typeof qs === "object" && !Array.isArray(qs) ? (qs as Record<string, unknown>).qualityStatus : inner?.qualityStatus;
+    if (status === "ocr_recovered") return { label: copy.ocrRecovered, tone: "muted" };
+    if (status === "partial") return { label: copy.partialPages, tone: "warn" };
+    return null;
+  }
+  return { label: copy.needsIndex, tone: "muted" };
+}
+
+function getSourceDiagnosticText(source: KnowledgeSource): string | null {
+  const inner = getSourceMetaInner(source);
+  const err = inner?.importError;
+  if (typeof err === "string" && err.trim()) return err.trim();
+  const warn = inner?.warning;
+  if (typeof warn === "string" && warn.trim() && source.status !== "indexed") return warn.trim();
+  return null;
 }
 
 function OfficialLink({ url, children, onError }: { url: string; children: ReactNode; onError: (error: unknown) => void }) {
@@ -237,12 +303,17 @@ function SearchBox({ copy, base, preset, disabled, onCacheUpdated }: {
         <p className="knowledge-muted" role="status">{copy.catalogOnly}</p>}
       {result.hits.map((hit) => <article key={`${hit.citation.sourceId}:${hit.citation.chunkId}`} className="knowledge-result">
         <div className="knowledge-result-heading">
-          <strong>{hit.citation.sourceTitle || hit.citation.sourceId}{hit.citation.page != null && ` · p.${hit.citation.page}`}</strong>
+          <strong>
+            {hit.citation.sourceTitle || hit.citation.sourceId}
+            {hit.citation.heading ? ` · ${hit.citation.heading}` : ""}
+            {hit.citation.page != null && ` · p.${hit.citation.page}`}
+          </strong>
           {hit.citation.sourceUrl && <OfficialLink url={hit.citation.sourceUrl} onError={(err) => setError(errorMessage(err, copy))}>{apiSearch ? copy.officialPage : copy.openSource}</OfficialLink>}
         </div>
-        {(hit.citation.sourceKind || hit.citation.documentationVersion) && <div className="knowledge-muted">
+        {(hit.citation.sourceKind || hit.citation.documentationVersion || hit.retrievalKind === "hybrid_match" || hit.retrievalKind === "semantic_match") && <div className="knowledge-muted">
           {[hit.citation.sourceKind === "builtin_summary" ? copy.builtinSummary : hit.citation.sourceKind === "official_document" ? copy.cachedApi : null,
-            hit.citation.documentationVersion].filter(Boolean).join(" · ")}
+            hit.citation.documentationVersion,
+            hit.retrievalKind === "hybrid_match" ? copy.hybridMatch : hit.retrievalKind === "semantic_match" ? copy.semanticMatch : null].filter(Boolean).join(" · ")}
         </div>}
         <p>{hit.excerpt || hit.text}</p>
       </article>)}
@@ -300,8 +371,18 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
   const [selectedPresetIds, setSelectedPresetIds] = useState<Record<string, string>>({});
   const [refreshedGroupId, setRefreshedGroupId] = useState("");
   const [presets, setPresets] = useState<EngineManualPreset[] | null>(null);
-  const [panel, setPanel] = useState<"create" | "web" | "delete" | null>(null);
+  const [panel, setPanel] = useState<"create" | "web" | "delete" | "embedding" | null>(null);
   const [sources, setSources] = useState<{ baseId: string; items: KnowledgeSource[] } | null>(null);
+  const [confirmDeleteSourceId, setConfirmDeleteSourceId] = useState<string | null>(null);
+  const [inspection, setInspection] = useState<KnowledgeSourceInspection | null>(null);
+  const [inspectOffset, setInspectOffset] = useState(0);
+  const [notice, setNotice] = useState("");
+  const [embEnabled, setEmbEnabled] = useState(false);
+  const [embEndpoint, setEmbEndpoint] = useState("http://127.0.0.1:11434/v1");
+  const [embModel, setEmbModel] = useState("");
+  const [embApiKey, setEmbApiKey] = useState("");
+  const [embHasKey, setEmbHasKey] = useState(false);
+  const [embClearKey, setEmbClearKey] = useState(false);
   const [busy, setBusy] = useState<string | null>("load");
   const [error, setError] = useState("");
   const [progress, setProgress] = useState<Progress | null>(null);
@@ -378,12 +459,15 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
   }, [baseId, baseRevision, copy, view]);
 
   useEffect(() => {
-    const progressOwner = busy === "web" ? baseId : busy === "sync" ? selectedPreset?.presetId : undefined;
+    const isImport = busy === "web" || busy === "files" || busy === "folder";
+    const isEmbed = busy === "embedding";
+    const progressOwner = isImport || isEmbed ? baseId : busy === "sync" ? selectedPreset?.presetId : undefined;
     if (!progressOwner) return;
+    const eventName = isEmbed ? "knowledge-embedding-progress" : "knowledge-import-progress";
     let active = true;
     let dispose: (() => void) | undefined;
-    void import("@tauri-apps/api/event").then(({ listen }) => listen<Progress>("knowledge-import-progress", ({ payload }) => {
-      if (active && (busy === "web" ? payload.kbId === progressOwner : payload.presetId === progressOwner)) setProgress(payload);
+    void import("@tauri-apps/api/event").then(({ listen }) => listen<Progress>(eventName, ({ payload }) => {
+      if (active && ((isImport || isEmbed) ? payload.kbId === progressOwner : payload.presetId === progressOwner)) setProgress(payload);
     })).then((unlisten) => {
       if (active) dispose = unlisten;
       else unlisten();
@@ -394,7 +478,10 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
   function navigate(nextView: typeof view, id?: string) {
     if (busy) return;
     setError("");
+    setNotice("");
     setPanel(null);
+    setConfirmDeleteSourceId(null);
+    setInspection(null);
     setView(nextView);
     if (id && nextView === "personal") setPersonalId(id);
     if (id && nextView === "engines") setEngineGroupId(id);
@@ -403,6 +490,7 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
   async function perform(action: string, fn: () => Promise<void>) {
     if (busy) return;
     setError("");
+    setNotice("");
     setProgress(null);
     setBusy(action);
     try {
@@ -431,13 +519,100 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
     void perform("files", async () => {
       try {
         const selected = await open({ multiple: true, filters: [{ name: copy.documents, extensions: documentExtensions }] });
-        for (const file of typeof selected === "string" ? [selected] : selected ?? []) {
-          const result = await knowledgeImportSource(base.id, file, currentWorkspace || undefined);
-          upsertBase(result.base);
-        }
+        const paths = typeof selected === "string" ? [selected] : selected ?? [];
+        if (!paths.length) return;
+        const result = await knowledgeImportSources(base.id, paths, currentWorkspace || undefined);
+        upsertBase(result.base);
+        setSources({ baseId: base.id, items: await knowledgeListSources(base.id) });
+        setNotice(copy.importSummary(result.imported, result.deduped, result.failed));
+        if (result.errors.length) setError(result.errors.join("；"));
       } catch (err) {
         throw new Error(`${copy.importFailed} · ${errorMessage(err, copy)}`);
       }
+    });
+  }
+
+  function importFolder(base: KnowledgeBase) {
+    void perform("folder", async () => {
+      try {
+        const selected = await open({ directory: true });
+        if (typeof selected !== "string" || !selected) return;
+        const result = await knowledgeImportSources(base.id, [selected], currentWorkspace || undefined);
+        upsertBase(result.base);
+        setSources({ baseId: base.id, items: await knowledgeListSources(base.id) });
+        setNotice(copy.importSummary(result.imported, result.deduped, result.failed));
+        if (result.errors.length) setError(result.errors.join("；"));
+      } catch (err) {
+        throw new Error(`${copy.importFailed} · ${errorMessage(err, copy)}`);
+      }
+    });
+  }
+
+  function openSourcePreview(base: KnowledgeBase, sourceId: string, offset = 0) {
+    void perform("inspect", async () => {
+      const data = await knowledgeInspectSource(base.id, sourceId, offset, 8);
+      setInspectOffset(offset);
+      setInspection(data);
+    });
+  }
+
+  function reindexSingleSource(base: KnowledgeBase, sourceId: string) {
+    void perform("reindex", async () => {
+      const result = await knowledgeReindexSource(base.id, sourceId);
+      upsertBase(result.base);
+      setSources({ baseId: base.id, items: await knowledgeListSources(base.id) });
+      if (inspection?.source.id === sourceId) {
+        setInspection(await knowledgeInspectSource(base.id, sourceId, inspectOffset, 8));
+      }
+    });
+  }
+
+  function deleteSingleSource(base: KnowledgeBase, sourceId: string) {
+    void perform("delete-source", async () => {
+      const updated = await knowledgeDeleteSource(base.id, sourceId);
+      upsertBase(updated);
+      setConfirmDeleteSourceId(null);
+      if (inspection?.source.id === sourceId) setInspection(null);
+      setSources({ baseId: base.id, items: await knowledgeListSources(base.id) });
+    });
+  }
+
+  function openEmbeddingPanel() {
+    setError("");
+    setNotice("");
+    setPanel("embedding");
+    void knowledgeGetEmbeddingConfig().then((cfg) => {
+      setEmbEnabled(cfg.enabled);
+      setEmbEndpoint(cfg.endpoint || "http://127.0.0.1:11434/v1");
+      setEmbModel(cfg.model);
+      setEmbHasKey(cfg.hasApiKey);
+      setEmbApiKey("");
+      setEmbClearKey(false);
+    }).catch((err) => setError(errorMessage(err, copy)));
+  }
+
+  function saveEmbeddingSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void perform("embedding-save", async () => {
+      const saved = await knowledgeSetEmbeddingConfig({
+        enabled: embEnabled,
+        endpoint: embEndpoint,
+        model: embModel,
+        apiKey: embApiKey || undefined,
+        clearApiKey: embClearKey,
+      });
+      setEmbHasKey(saved.hasApiKey);
+      setEmbApiKey("");
+      setEmbClearKey(false);
+      setNotice(copy.embeddingSaved);
+    });
+  }
+
+  function buildEmbeddings(base: KnowledgeBase) {
+    void perform("embedding", async () => {
+      const updated = await knowledgeGenerateEmbeddings(base.id, false);
+      upsertBase(updated);
+      setNotice(copy.embeddingDone);
     });
   }
 
@@ -530,6 +705,7 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
         </aside>
         <section className="knowledge-main" aria-busy={busy === "load" || undefined}>
           {error && <p className="knowledge-error" role="alert">{error}</p>}
+          {notice && <p className="knowledge-notice" role="status">{notice}</p>}
           {busy === "load" ? <p className="knowledge-empty" role="status">{copy.loading}</p>
             : view === "personal" ? panel === "create" ? <>
               <div className="knowledge-main-heading"><h3>{copy.create}</h3></div>
@@ -553,11 +729,15 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
                     <IconPlus className="h-4 w-4" aria-hidden="true" />{copy.import}<IconChevronDown className="h-3 w-3" aria-hidden="true" />
                   </>}>
                     <button type="button" onClick={() => importFiles(personalBase)}><IconFile className="h-4 w-4" aria-hidden="true" />{copy.importFile}</button>
+                    <button type="button" onClick={() => importFolder(personalBase)}><IconFolder className="h-4 w-4" aria-hidden="true" />{copy.importFolder}</button>
                     <button type="button" onClick={() => selectPanel("web")}><IconGlobe className="h-4 w-4" aria-hidden="true" />{copy.importWeb}</button>
                   </ActionMenu>
                   <ActionMenu key={`manage:${personalBase.id}`} disabled={!!busy} label={copy.manage} trigger={<IconEllipsis className="h-4 w-4" aria-hidden="true" />}>
                     <button type="button" onClick={() => void perform("enabled", async () => upsertBase(await knowledgeSetBaseEnabled(personalBase.id, !personalBase.enabled)))}>
                       <span aria-hidden="true">#</span>{personalBase.enabled ? copy.hide : copy.show}
+                    </button>
+                    <button type="button" onClick={openEmbeddingPanel}>
+                      <IconSearch className="h-4 w-4" aria-hidden="true" />{copy.embeddingMenu}
                     </button>
                     <button type="button" disabled={!personalBase.sourceCount} onClick={() => void perform("rebuild", async () => upsertBase(await knowledgeRebuildBase(personalBase.id)))}>
                       <IconRefresh className="h-4 w-4" aria-hidden="true" />{copy.rebuild}
@@ -566,14 +746,38 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
                   </ActionMenu>
                 </div>
               </div>
+              {panel === "embedding" && <form className="knowledge-form" onSubmit={saveEmbeddingSettings}>
+                <h4 className="knowledge-section-label">{copy.embeddingTitle}</h4>
+                <p className="knowledge-muted">{copy.embeddingHint}</p>
+                <label className="knowledge-checkbox-row">
+                  <input type="checkbox" checked={embEnabled} onChange={(e) => setEmbEnabled(e.target.checked)} />
+                  <span>{copy.embeddingEnable}</span>
+                </label>
+                <label>{copy.embeddingEndpoint}<input type="url" value={embEndpoint} placeholder="http://127.0.0.1:11434/v1" onChange={(e) => setEmbEndpoint(e.target.value)} /></label>
+                <label>{copy.embeddingModel}<input value={embModel} placeholder="bge-m3 / nomic-embed-text" onChange={(e) => setEmbModel(e.target.value)} /></label>
+                <label>{copy.embeddingApiKey}<input type="password" value={embApiKey} placeholder={embHasKey ? copy.embeddingKeySaved : ""} onChange={(e) => setEmbApiKey(e.target.value)} /></label>
+                {embHasKey && <label className="knowledge-checkbox-row">
+                  <input type="checkbox" checked={embClearKey} onChange={(e) => setEmbClearKey(e.target.checked)} />
+                  <span>{copy.embeddingClearKey}</span>
+                </label>}
+                <div className="knowledge-form-actions">
+                  <button type="button" className="knowledge-button" disabled={!!busy} onClick={() => selectPanel(null)}>{copy.cancel}</button>
+                  <button type="submit" className="knowledge-button" disabled={!!busy}>{copy.embeddingSave}</button>
+                  <button type="button" className="knowledge-button knowledge-primary" disabled={!!busy || !personalBase.sourceCount || !embEnabled || !embModel.trim()} onClick={() => buildEmbeddings(personalBase)}>{copy.embeddingBuild}</button>
+                </div>
+              </form>}
               {panel === "web" && busy !== "web" && <WebImportForm key={personalBase.id} copy={copy} onCancel={() => selectPanel(null)}
                 onImport={(url, recursive, depth, limit) => void perform("web", async () => {
                   upsertBase(await knowledgeImportUrl(personalBase.id, url, recursive, depth, limit));
                   setPanel(null);
                 })} />}
-              {busy === "web" && <div className="knowledge-progress">
-                <p role="status">{copy.importing}{progress?.total ? ` ${progress.current}/${progress.total}` : ""}</p>
-                <button type="button" className="knowledge-button" onClick={() => void knowledgeCancelImportUrl(personalBase.id).catch((err) => setError(errorMessage(err, copy)))}>{copy.cancel}</button>
+              {(busy === "web" || busy === "files" || busy === "folder" || busy === "embedding") && <div className="knowledge-progress">
+                <p role="status">
+                  {busy === "embedding" ? copy.embeddingBuilding : copy.importing}
+                  {progress?.total ? ` ${progress.current}/${progress.total}` : ""}
+                  {progress?.fileName ? ` · ${progress.fileName}` : ""}
+                </p>
+                <button type="button" className="knowledge-button" onClick={() => void (busy === "web" ? knowledgeCancelImportUrl(personalBase.id) : knowledgeCancelImport(personalBase.id)).catch((err) => setError(errorMessage(err, copy)))}>{copy.cancel}</button>
               </div>}
               {panel === "delete" && <div className="knowledge-form">
                 <p>{copy.confirmDelete(personalBase.name)}</p>
@@ -592,14 +796,78 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
                 <h4 className="knowledge-section-label">{copy.sourceCount(personalBase.sourceCount)}</h4>
                 {personalBase.sourceCount === 0 ? <p className="knowledge-empty knowledge-empty-small">{copy.noSources}</p>
                   : currentSources ? <ul>{currentSources.map((source) => {
-                    const status = getSourceStatus(source, copy);
-                    return <li key={source.id}>
+                    const badge = getSourceStatusBadge(source, copy);
+                    const diagnostic = getSourceDiagnosticText(source);
+                    const confirming = confirmDeleteSourceId === source.id;
+                    return <li key={source.id} data-source-id={source.id}>
                       <IconFile className="h-4 w-4" aria-hidden="true" />
-                      <span title={source.title}>{source.title}{status && <small>{status}</small>}</span>
-                      <small>{formatSize(source.size)}</small>
+                      <div className="knowledge-source-main">
+                        <div className="knowledge-source-title" title={source.title}>
+                          <strong>{source.title}</strong>
+                          {badge && <span className={`knowledge-badge${badge.tone === "danger" ? " knowledge-badge-danger" : badge.tone === "warn" ? " knowledge-badge-warn" : ""}`}>{badge.label}</span>}
+                        </div>
+                        {diagnostic && <span className="knowledge-source-diag">{diagnostic}</span>}
+                      </div>
+                      <small className="knowledge-source-size">{formatSize(source.size)}</small>
+                      <div className="knowledge-source-actions">
+                        <button type="button" className="knowledge-button knowledge-icon-button" disabled={!!busy} aria-label={`${copy.previewSource} ${source.title}`} title={copy.previewSource} onClick={() => openSourcePreview(personalBase, source.id, 0)}>
+                          <IconFileText className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button type="button" className="knowledge-button knowledge-icon-button" disabled={!!busy} aria-label={`${copy.reindexSource} ${source.title}`} title={copy.reindexSource} onClick={() => reindexSingleSource(personalBase, source.id)}>
+                          <IconRefresh className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button type="button" className="knowledge-button knowledge-icon-button knowledge-danger" disabled={!!busy} aria-label={`${copy.deleteSource} ${source.title}`} title={copy.deleteSource} onClick={() => setConfirmDeleteSourceId(confirming ? null : source.id)}>
+                          <IconTrash className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                      {confirming && <div className="knowledge-source-confirm">
+                        <button type="button" className="knowledge-button" disabled={!!busy} onClick={() => setConfirmDeleteSourceId(null)}>{copy.cancel}</button>
+                        <button type="button" className="knowledge-button knowledge-danger" disabled={!!busy} onClick={() => deleteSingleSource(personalBase, source.id)}>{copy.confirmDeleteSource}</button>
+                      </div>}
                     </li>;
                   })}</ul> : <p className="knowledge-muted" role="status">{copy.loading}</p>}
               </div>
+              {inspection && <section className="knowledge-inspector" aria-label={`${copy.inspectTitle} ${inspection.source.title}`}>
+                <div className="knowledge-inspector-head">
+                  <div>
+                    <h4>{copy.inspectTitle} · {inspection.source.title}</h4>
+                    <p className="knowledge-muted">{copy.inspectStats(inspection.totalChunks, inspection.totalChars.toLocaleString(locale), inspection.embeddedChunks)}</p>
+                  </div>
+                  <button type="button" className="knowledge-button knowledge-icon-button" aria-label={copy.closePreview} title={copy.closePreview} onClick={() => setInspection(null)}>
+                    <IconClose className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+                {inspection.outline.length > 0 && <div>
+                  <h5 className="knowledge-section-label" style={{ marginBottom: 6 }}>{copy.inspectOutline}</h5>
+                  <div className="knowledge-outline">
+                    {inspection.outline.slice(0, 40).map((entry) => (
+                      <button key={entry.chunkId} type="button" onClick={() => openSourcePreview(personalBase, inspection.source.id, entry.chunkIndex)}>
+                        {entry.heading}{entry.page != null ? ` · p.${entry.page}` : ""}
+                      </button>
+                    ))}
+                  </div>
+                </div>}
+                <div>
+                  <h5 className="knowledge-section-label" style={{ marginBottom: 6 }}>{copy.inspectChunks}</h5>
+                  {inspection.chunks.length === 0 ? <p className="knowledge-muted">{copy.inspectEmpty}</p> : <div className="knowledge-chunk-list">
+                    {inspection.chunks.map((chunk) => (
+                      <article key={chunk.chunkId} className="knowledge-chunk">
+                        <div className="knowledge-chunk-meta">
+                          <span>#{chunk.chunkIndex + 1}</span>
+                          {chunk.heading && <span>{chunk.heading}</span>}
+                          {chunk.page != null && <span>p.{chunk.page}</span>}
+                          {chunk.embeddingStatus === "ready" && <span>{copy.semanticMatch}</span>}
+                        </div>
+                        <pre>{chunk.text}</pre>
+                      </article>
+                    ))}
+                  </div>}
+                </div>
+                {inspection.totalChunks > 8 && <div className="knowledge-form-actions">
+                  <button type="button" className="knowledge-button" disabled={!!busy || inspectOffset === 0} onClick={() => openSourcePreview(personalBase, inspection.source.id, Math.max(0, inspectOffset - 8))}>{copy.inspectPrev}</button>
+                  <button type="button" className="knowledge-button" disabled={!!busy || inspectOffset + 8 >= inspection.totalChunks} onClick={() => openSourcePreview(personalBase, inspection.source.id, inspectOffset + 8)}>{copy.inspectNext}</button>
+                </div>}
+              </section>}
             </> : <div className="knowledge-empty">
               <span className="knowledge-glyph"><IconFolder className="h-5 w-5" aria-hidden="true" /></span>
               <h3>{copy.noBases}</h3>

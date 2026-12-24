@@ -56,6 +56,7 @@ interface ModelLaneState {
   maxConfirmedActiveRequests: number;
   maxConfirmedOverlappingChildren: number;
   concurrencyConfirmed: boolean;
+  laneWarm: boolean;
   lastAdmittedAt: number;
   pressureReducedLimit: number | null;
   lastPressureEventAt: number;
@@ -623,12 +624,16 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
     waiter.entry.agentKind === "parent" &&
     state.active.every((entry) => entry.optionalOverlap);
   if (!usingParentReserve) {
-    if (!state.concurrencyConfirmed) {
+    if (!state.concurrencyConfirmed && !state.laneWarm) {
       if (!state.active.every((entry) => entry.firstTokenSeen)) {
         state.lastQueueReason = "cold_start_first_token";
         return false;
       }
-    } else if (staggerAdmissionMs > 0 && state.lastAdmittedAt > 0) {
+    } else if (
+      staggerAdmissionMs > 0 &&
+      state.lastAdmittedAt > 0 &&
+      (state.concurrencyConfirmed || !state.active.every((entry) => entry.firstTokenSeen))
+    ) {
       const elapsedMs = nowReader() - state.lastAdmittedAt;
       if (elapsedMs < staggerAdmissionMs) {
         state.lastQueueReason = "stagger_launch";
@@ -850,6 +855,7 @@ export async function acquireModelLane(input: {
     maxConfirmedActiveRequests: 0,
     maxConfirmedOverlappingChildren: 0,
     concurrencyConfirmed: false,
+    laneWarm: false,
     lastAdmittedAt: 0,
     pressureReducedLimit: null,
     lastPressureEventAt: 0,
@@ -952,6 +958,7 @@ export async function acquireModelLane(input: {
     markFirstToken: () => {
       if (entry.firstTokenSeen) return;
       entry.firstTokenSeen = true;
+      state.laneWarm = true;
       recordConfirmedOverlap(state);
       void drainLane(state);
     },

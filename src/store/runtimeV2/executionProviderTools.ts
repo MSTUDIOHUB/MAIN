@@ -1,6 +1,6 @@
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
+import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
-import { preferInitialSplit } from "./preferredDelegation";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { isGlobalFileTool } from "../../lib/workspaceToolScope";
 import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
@@ -29,6 +29,9 @@ import {
   WORKSPACE_SESSION_READ_TOOL_NAMES,
   WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
+
+export { isInvestigationOnlyExecute };
 import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { aggregateForCurrentTurn } from "./executionAggregate";
@@ -61,14 +64,14 @@ export function subagentSpawnTool(
     (request.mode === "execute" || request.mode === "validate");
   const parameters = source.function.parameters;
   const properties = { ...parameters.properties };
-  const readDescription = requiresProposal && request && preferInitialSplit(request)
-    ? "User-enabled parallel investigation. Use this first for an independent component, dependency or test check while you handle another part. Assign files and a focused read-only question. The child reports evidence, you own edits."
-    : "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
+  const readDescription =
+    "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
   if (!implementationAllowed) properties.objective = {
     type: "string", description: "只读调查或复核的问题。子任务返回有依据的结论，文件修改由父任务完成。",
   };
-  if (requiresProposal && !implementationAllowed && request?.modelDelegationAllowed === true &&
-      !(Array.isArray(request.delegationHints) && request.delegationHints.length)) {
+  if (requiresProposal && !implementationAllowed &&
+      (request?.modelDelegationAllowed === true || request?.collaborationRequiresProposal === true) &&
+      !(Array.isArray(request?.delegationHints) && request.delegationHints.length)) {
     const { required_paths, objective } = properties;
     return { ...source, function: {
       ...source.function,
@@ -141,8 +144,18 @@ function runtimeV2CollaborationProviderToolNames(input: {
     return names;
   }
   const freshProposalDuringRecovery = input.actionWindow && input.command.payload.modelDelegationAllowed === true;
-  if (!freshProposalDuringRecovery && runtimeV2CanAdvertiseSubagentSpawn(input.command.payload)) names.add("spawn_subagent");
-  if (active.length > 0) names.add("wait_subagents");
+  const canSpawn = !freshProposalDuringRecovery && runtimeV2CanAdvertiseSubagentSpawn(input.command.payload);
+  const hasSettledChildren = Number(input.command.payload.settledSubagentCount) > 0 || input.command.payload.allSubagentsSettled === true;
+  const slotsTemporarilyFull = !freshProposalDuringRecovery && (
+    input.command.payload.proactiveSkipReason === "slots_in_use" ||
+    (active.length > 0 && Number(input.command.payload.remainingSubagentCapacity) > 0)
+  );
+  if (canSpawn || slotsTemporarilyFull || (!freshProposalDuringRecovery && hasSettledChildren)) {
+    names.add("spawn_subagent");
+  }
+  if (active.length > 0 || canSpawn || hasSettledChildren) {
+    names.add("wait_subagents");
+  }
   return names;
 }
 
@@ -187,7 +200,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       risk === "destructive";
   };
   const collaboration = runtimeV2CollaborationProviderToolNames(input);
-  const proposal = input.command.payload.modelDelegationAllowed === true;
+  const proposal = input.command.payload.modelDelegationAllowed === true ||
+    input.command.payload.collaborationRequiresProposal === true;
   const available = proposal || mode === "analyze"
     ? input.available.map(tool => subagentSpawnTool(tool, proposal, input.command.payload)) : input.available;
   const aggregate = typeof input.ports.get === "function"
@@ -270,6 +284,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const unitySceneApproved = aggregate?.workPlan?.status === "approved" &&
     aggregate.sealedWorkPlan?.draft.steps.some(step => step.operation === "create" &&
       step.targets.some(target => target.endsWith(".unity")));
+  const investigationOnly = isInvestigationOnlyExecute(aggregate);
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
@@ -279,23 +294,26 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
     if (name === READ_COMMAND_OUTPUT) return (mode === "execute" || mode === "validate") && hasWorkspace &&
       hasCommandDiagnostics(input.ports, input.command, aggregate);
+    if (name === WAIT_COMMAND_JOB) return (mode === "execute" || mode === "validate") && hasWorkspace &&
+      (input.ports.live?.activeCommandJobs?.size ?? 0) > 0;
     if (name === "run_isolated_test") return hasWorkspace && aggregate?.strategy === "execute";
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
     if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
-      return aggregate?.strategy === "execute";
+      return aggregate?.strategy === "execute" &&
+        (!investigationOnly || name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME);
     }
     return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name) ||
       (hasWorkspace && WORKSPACE_SESSION_READ_TOOL_NAMES.has(name)) ||
-      name === CREATE_SKILL_TOOL_NAME ||
-      (hasWorkspace && WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name)) ||
+      (!investigationOnly && name === CREATE_SKILL_TOOL_NAME) ||
+      (!investigationOnly && hasWorkspace && WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name)) ||
       ((!hasWorkspace || fullAccess) && RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name)) ||
       knowledgeTool(name) ||
       RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
       RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name) ||
-      isWorkspaceMutationToolName(name) ||
+      (!investigationOnly && isWorkspaceMutationToolName(name)) ||
       VALIDATION_TOOL_NAMES.has(name) ||
       isMcpObservation(name) || isBoundEditorObservation(name) ||
-      isMcpEffect(name) ||
+      (isMcpEffect(name) && (!investigationOnly || !["workspace_write", "destructive"].includes(mcpRiskFor(name) || ""))) ||
       collaboration.has(name);
   });
 
@@ -325,7 +343,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, READ_COMMAND_OUTPUT, ...planTools,
+    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, READ_COMMAND_OUTPUT,
+      ...(input.ports.live?.activeCommandJobs?.size ? [WAIT_COMMAND_JOB] : []), ...planTools,
       ...(contract || needsDelegationContract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
@@ -353,6 +372,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
         directCli && "connected Unity CLI commands searchable by name or function without rescanning",
         deferred(ENABLE_UNITY_OFFICIAL_MCP_TOOL) && "Unity Official MCP activation with approval",
+        deferred("browser_evaluate") && "browser_evaluate runs local Playwright UI checks with optional managed start_command server and screenshots",
+        deferred("computer_use") && "computer_use controls a real macOS desktop app with per-call approval",
       ].filter(Boolean);
       if (!hints.length) return definition;
       return { ...definition, function: { ...definition.function,

@@ -855,3 +855,122 @@ test("lossless Run pressure rejects an oversized latest evidence packet instead 
   assert.throws(() => budget.boundRuntimeMessageGroupsToInputBudget(messages, 100), /RUNTIME_CONTEXT_BUDGET_EXCEEDED/);
   assert.equal(messages.at(-1).content, "const a = 1;\r\n".repeat(1_200));
 });
+
+test("zero available memory preserves a usable minimum context split and caps provider output downward only", () => {
+  const zeroMemory = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 131_072,
+    providerContextLimit: 262_144,
+    modelLoaded: true,
+    availableMemoryBytes: 0,
+    totalMemoryBytes: 64 * GIB,
+    memoryPressureLevel: "normal",
+  });
+  assert.equal(zeroMemory.contextLimit, 4_096);
+  assert.equal(zeroMemory.outputBudget, 1_024);
+  assert.equal(zeroMemory.inputBudget, 3_072);
+  assert.equal(zeroMemory.capabilityContextLimit, 262_144);
+  assert.equal(zeroMemory.totalMemoryBytes, 64 * GIB);
+  assert.equal(zeroMemory.memoryPressureLevel, "normal");
+
+  const largeProviderOutput4k = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 131_072,
+    providerContextLimit: 262_144,
+    providerOutputLimit: 16_384,
+    modelLoaded: true,
+    availableMemoryBytes: 0,
+  });
+  assert.equal(largeProviderOutput4k.contextLimit, 4_096);
+  assert.equal(largeProviderOutput4k.outputBudget, 1_024);
+  assert.equal(largeProviderOutput4k.inputBudget, 3_072);
+
+  const largeProviderOutput8k = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 131_072,
+    providerContextLimit: 262_144,
+    providerOutputLimit: 16_384,
+    modelLoaded: true,
+    availableMemoryBytes: 2.5 * GIB,
+  });
+  assert.equal(largeProviderOutput8k.contextLimit, 8_192);
+  assert.equal(largeProviderOutput8k.outputBudget, 2_048);
+  assert.equal(largeProviderOutput8k.inputBudget, 6_144);
+});
+
+test("memory-constrained budget errors reclassify only when memory shrank the window", () => {
+  const inputError = new budget.RuntimeContextBudgetExceededError(
+    "RUNTIME_CONTEXT_BUDGET_EXCEEDED: complete provider request exceeds the Run input budget",
+  );
+
+  const constrainedProvider = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 32_768,
+    providerContextLimit: 131_072,
+    modelLoaded: true,
+    availableMemoryBytes: 0,
+    totalMemoryBytes: 64 * GIB,
+    memoryPressureLevel: "normal",
+  });
+  assert.equal(budget.isMemoryConstrainedRuntimeBudget(constrainedProvider), true);
+  const reclassifiedProvider = budget.reclassifyMemoryConstrainedBudgetError(inputError, constrainedProvider);
+  assert.ok(reclassifiedProvider instanceof budget.RuntimeMemoryBudgetInsufficientError);
+  assert.equal(reclassifiedProvider.code, budget.RUNTIME_MEMORY_BUDGET_INSUFFICIENT);
+
+  const constrainedConfigured = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 32_768,
+    providerContextLimit: null,
+    modelLoaded: null,
+    availableMemoryBytes: 1.5 * GIB,
+    memoryPressureLevel: "normal",
+  });
+  assert.equal(constrainedConfigured.contextLimit, 4_096);
+  assert.equal(budget.isMemoryConstrainedRuntimeBudget(constrainedConfigured), true);
+  assert.ok(
+    budget.reclassifyMemoryConstrainedBudgetError(inputError, constrainedConfigured) instanceof
+      budget.RuntimeMemoryBudgetInsufficientError,
+  );
+
+  for (const pressure of ["warning", "critical"]) {
+    const pressured = budget.computeRuntimeContextBudget({
+      configuredContextLimit: 32_768,
+      providerContextLimit: 262_144,
+      modelLoaded: true,
+      availableMemoryBytes: 12 * GIB,
+      memoryPressureLevel: pressure,
+    });
+    assert.ok(pressured.contextLimit > 8_192);
+    assert.ok(pressured.contextLimit < pressured.capabilityContextLimit);
+    assert.equal(budget.isMemoryConstrainedRuntimeBudget(pressured), true);
+    assert.ok(
+      budget.reclassifyMemoryConstrainedBudgetError(inputError, pressured) instanceof
+        budget.RuntimeMemoryBudgetInsufficientError,
+    );
+  }
+
+  const configured4k = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 4_096,
+    providerContextLimit: null,
+    modelLoaded: null,
+    availableMemoryBytes: 32 * GIB,
+    memoryPressureLevel: "normal",
+  });
+  assert.equal(budget.isMemoryConstrainedRuntimeBudget(configured4k), false);
+  assert.equal(budget.reclassifyMemoryConstrainedBudgetError(inputError, configured4k), inputError);
+
+  const normalLargeReduced = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 32_768,
+    providerContextLimit: 262_144,
+    modelLoaded: true,
+    availableMemoryBytes: 12 * GIB,
+    memoryPressureLevel: "normal",
+  });
+  assert.ok(normalLargeReduced.contextLimit > 8_192);
+  assert.equal(budget.isMemoryConstrainedRuntimeBudget(normalLargeReduced), false);
+  assert.equal(budget.reclassifyMemoryConstrainedBudgetError(inputError, normalLargeReduced), inputError);
+
+  const noMemorySample = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 4_096,
+    providerContextLimit: 131_072,
+    modelLoaded: false,
+    availableMemoryBytes: null,
+  });
+  assert.equal(budget.isMemoryConstrainedRuntimeBudget(noMemorySample), false);
+  assert.equal(budget.reclassifyMemoryConstrainedBudgetError(inputError, noMemorySample), inputError);
+});

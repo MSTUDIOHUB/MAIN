@@ -497,3 +497,19 @@ fn concurrent_tests_share_no_directory_or_cancellation_state() {
     assert_eq!(second.output.stdout.trim(), "independent");
     example.assert_clean();
 }
+
+#[test]
+fn validate_layout_distinguishes_invalid_path_duplicate_and_source_overlap() {
+    let example = Example::new();
+    let mut overlap = example.request("echo ok");
+    overlap.files[0].path = SOURCE.to_string();
+    let err = inspect(&example.workspace, &overlap).err().unwrap();
+    assert!(err.starts_with("ISOLATED_TEST_INVALID_PATH:"), "{err}");
+    assert!(err.contains(SOURCE) && err.contains("overlaps workspace source"), "{err}");
+
+    let mut invalid = example.request("echo ok");
+    invalid.files[0].path = "../escape".to_string();
+    let err = inspect(&example.workspace, &invalid).err().unwrap();
+    assert!(err.starts_with("ISOLATED_TEST_INVALID_PATH:"), "{err}");
+    assert!(err.contains("invalid relative path"), "{err}");
+}

@@ -154,6 +154,8 @@ export interface CreateRuntimeV2CheckpointInput {
  * the incremental CAS path without replaying the whole ledger on every event.
  */
 const trustedRuntimeV2Checkpoints = new WeakSet<object>();
+const verifiedPersistableCheckpoints = new WeakSet<object>();
+const persistedCheckpointCache = new WeakMap<RuntimeV2CheckpointV3, RuntimeV2PersistedCheckpointV5>();
 const serializedRuntimeV2Checkpoints = new WeakMap<object, RuntimeV2CheckpointV3>();
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -261,6 +263,7 @@ function checkpointWithDigest(input: CreateRuntimeV2CheckpointInput, digest: str
 export function assertRuntimeV2CheckpointPersistable(
   checkpoint: RuntimeV2CheckpointV3,
 ): void {
+  if (verifiedPersistableCheckpoints.has(checkpoint)) return;
   if (checkpoint.events.length > MAX_RUNTIME_V2_CHECKPOINT_EVENTS) {
     throw new RuntimeV2CheckpointWriteBoundaryError(
       "checkpoint_event_budget_exceeded",
@@ -291,6 +294,7 @@ export function assertRuntimeV2CheckpointPersistable(
       "checkpoint_size_budget_exceeded",
     );
   }
+  verifiedPersistableCheckpoints.add(checkpoint);
 }
 
 function migratedObjective(
@@ -617,26 +621,20 @@ export function serializeRuntimeV2CheckpointMap(
   options: RuntimeV2CheckpointNormalizationOptions = {},
 ): RuntimeV2PersistedCheckpointMap {
   const normalized = normalizeRuntimeV2CheckpointMap(value, expectedOwner, { ...options, rejectInvalid: true });
-  const persisted = Object.fromEntries(
-    Object.entries(normalized).map(([turnId, checkpoint]) => [
-      turnId,
-      {
-        schemaVersion: RUNTIME_V2_CHECKPOINT_SCHEMA_VERSION,
-        engineVersion: RUNTIME_V2_ENGINE_VERSION,
-        revision: checkpoint.revision,
-        owner: checkpoint.owner,
-        events: checkpoint.events,
-        aggregateDigest: checkpoint.aggregateDigest,
-        updatedAt: checkpoint.updatedAt,
-        ...(checkpoint.migratedFrom
-          ? { migratedFrom: checkpoint.migratedFrom }
-          : {}),
-        ...(checkpoint.migrationDisposition
-          ? { migrationDisposition: checkpoint.migrationDisposition }
-          : {}),
-      } satisfies RuntimeV2PersistedCheckpointV5,
-    ]),
-  );
+  const persisted = Object.fromEntries(Object.entries(normalized).map(([turnId, checkpoint]) => {
+    let entry = persistedCheckpointCache.get(checkpoint);
+    if (!entry) {
+      entry = {
+        schemaVersion: RUNTIME_V2_CHECKPOINT_SCHEMA_VERSION, engineVersion: RUNTIME_V2_ENGINE_VERSION,
+        revision: checkpoint.revision, owner: checkpoint.owner, events: checkpoint.events,
+        aggregateDigest: checkpoint.aggregateDigest, updatedAt: checkpoint.updatedAt,
+        ...(checkpoint.migratedFrom ? { migratedFrom: checkpoint.migratedFrom } : {}),
+        ...(checkpoint.migrationDisposition ? { migrationDisposition: checkpoint.migrationDisposition } : {}),
+      } satisfies RuntimeV2PersistedCheckpointV5;
+      persistedCheckpointCache.set(checkpoint, entry);
+    }
+    return [turnId, entry];
+  }));
   for (const [turnId, checkpoint] of Object.entries(normalized)) {
     const saved = persisted[turnId];
     assertRuntimeV2CheckpointPersistable(checkpoint);

@@ -276,6 +276,8 @@ export interface ToolExecutionOptions {
   /** Captured message scope; model-supplied kb/source ids cannot widen it. */
   knowledgeReferences?: readonly import("./knowledgeReferences").KnowledgeReference[];
   knowledgeLookup?: { allowOfficialDocuments: boolean; signal?: AbortSignal };
+  /** Do not add this tool to the parent session's unlocked schema list (e.g. child/internal reads). */
+  readonly skipSessionToolUnlock?: boolean;
 }
 
 async function prepareExternalLocalReadArgs(
@@ -435,7 +437,9 @@ export async function executeTool(
       workspace, path: args.path, rootName: args.root_name, scriptPath: args.script_path,
     }, authority.signal, Math.min(Date.now() + 175_000, authority.lifecycleDeadlineAt ?? Infinity));
   }
-  unlockToolsForSession(sessionKey, [executionName]);
+  if (!options.skipSessionToolUnlock) {
+    unlockToolsForSession(sessionKey, [executionName]);
+  }
 
   // ── MCP tool routing ────────────────────────────────────────
   // If the tool was discovered from an MCP server, forward the call
@@ -949,6 +953,10 @@ export async function executeTool(
             ? false
             : undefined,
         timeoutMs: parseOptionalNumber(args.timeout_ms) ?? parseOptionalNumber(args.timeoutMs),
+        startCommand: parseOptionalString(args.start_command) ?? parseOptionalString(args.startCommand),
+        startCwd: parseOptionalString(args.start_cwd) ?? parseOptionalString(args.startCwd),
+        readyTimeoutMs: parseOptionalNumber(args.ready_timeout_ms) ?? parseOptionalNumber(args.readyTimeoutMs),
+        permissionApproval: options.shellPermissionApproval,
       }, workspace);
     }
 

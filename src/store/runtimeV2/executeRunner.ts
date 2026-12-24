@@ -1,5 +1,6 @@
 import { latestRuntimeV2Answer } from "../../lib/runtime-v2/providerAnswer";
 import { inspectUnitySourceFragment } from "../../lib/ipc";
+import { cancelActiveRuntimeV2CommandJobs } from "./executionCommandJob";
 import {
   abortedAgentLoopOutcome,
 } from "../../lib/runOutcome";
@@ -788,6 +789,7 @@ export async function runSubmitRuntimeV2Execute(
     }
     throw error;
   } finally {
+    cancelActiveRuntimeV2CommandJobs(live, identity);
     for (const close of live.childProgress?.values() ?? []) close();
     cancellation.dispose();
     clearInterval(input.context.timerInterval as ReturnType<typeof setInterval>);

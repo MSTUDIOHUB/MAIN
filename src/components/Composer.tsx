@@ -7,7 +7,9 @@ import ComposerEngineManual from "./ComposerEngineManual";
 import ComposerPermissions from "./ComposerPermissions";
 import ComposerSkillPicker, { skillPickerListId, skillPickerOptionId } from "./ComposerSkillPicker";
 import MainOnboardingPanel from "./MainOnboardingPanel";
+import OmlxSsdCacheSection from "./OmlxSsdCacheSection";
 import ProjectInitReviewModal from "./ProjectInitReviewModal";
+import { isOmlxLocalProvider } from "../lib/omlxSsdCache";
 import KnowledgePicker from "./KnowledgePicker";
 import { getKnowledgePickerSession, applyKnowledgePickerSelection } from "../lib/knowledgePicker";
 import { knowledgeReferenceIdentity, type KnowledgeReference } from "../lib/knowledgeReferences";
@@ -193,6 +195,9 @@ export default function Composer({
   const [isUsageFocused, setIsUsageFocused] = useState(false);
   const [isUsagePinned, setIsUsagePinned] = useState(false);
   const [usageDismissed, setUsageDismissed] = useState(false);
+  const [usageOwnerProfile, setUsageOwnerProfile] = useState<"local" | "cloud">("local");
+  const [isOmlxCacheConfirming, setIsOmlxCacheConfirming] = useState(false);
+  const [isOmlxCacheClearing, setIsOmlxCacheClearing] = useState(false);
   const [allFiles, setAllFiles] = useState<string[]>([]);
   const [isFilesLoading, setIsFilesLoading] = useState(false);
   const [isSubmitPending, setIsSubmitPending] = useState(false);
@@ -210,6 +215,16 @@ export default function Composer({
   const webSearchPanelRef = useRef<HTMLDivElement>(null);
   const webSearchToggleRef = useRef<HTMLButtonElement>(null);
   const usageRef = useRef<HTMLDivElement>(null);
+  const usageTriggerRef = useRef<HTMLButtonElement>(null);
+  const suppressNextUsageFocusRef = useRef(false);
+  const omlxClearButtonRef = useRef<HTMLButtonElement>(null);
+  const omlxFocusTransitionRef = useRef(false);
+  const beginOmlxFocusTransition = useCallback(() => {
+    omlxFocusTransitionRef.current = true;
+    requestAnimationFrame(() => {
+      omlxFocusTransitionRef.current = false;
+    });
+  }, []);
   const helpButtonRef = useRef<HTMLButtonElement>(null);
   const slashAnchorRef = useRef(-1);
   const slashSelectionCaretRef = useRef<number | null>(null);
@@ -233,6 +248,9 @@ export default function Composer({
   const activeProfile = useAppStore((s) => s.config.activeProfile);
   const themeMode = useEffectiveThemeMode();
   const contextLimit = useAppStore((s) => s.config.local.contextLimit);
+  const localProvider = useAppStore((s) => s.config.local.provider);
+  const localEndpoint = useAppStore((s) => s.config.local.endpoint);
+  const localApiKey = useAppStore((s) => s.config.local.apiKey);
   const language = useAppStore((s) => s.config.language);
   const usageSessionKey = useAppStore((s) => resolveSessionRuntimeKey(s.currentWorkspace, s.currentSessionId));
   const usageTurnId = useAppStore(selectUsageTurnId);
@@ -779,40 +797,72 @@ export default function Composer({
   }, [agentMessages, debouncedInput, pendingImages]);
 
   const isCloudProfile = activeProfile === "cloud";
-  const showUsageTooltip = !usageDismissed && (isUsageHovered || isUsageFocused || isUsagePinned);
+  const isOmlxLocalProfile = !isCloudProfile && isOmlxLocalProvider(localProvider);
+  const showUsageTooltip =
+    usageOwnerProfile === activeProfile &&
+    !usageDismissed &&
+    (isUsageHovered || isUsageFocused || isUsagePinned || isOmlxCacheClearing);
   const usageTooltipId = isCloudProfile ? "composer-cloud-usage-tooltip" : "composer-local-context-tooltip";
 
   useEffect(() => {
+    setUsageOwnerProfile(activeProfile);
+    suppressNextUsageFocusRef.current = false;
     setIsUsageHovered(false);
     setIsUsageFocused(false);
     setIsUsagePinned(false);
     setUsageDismissed(false);
+    setIsOmlxCacheConfirming(false);
     setShowWebSearchPanel(false);
   }, [activeProfile]);
+
+  useEffect(() => {
+    if (!showUsageTooltip || !isOmlxLocalProfile) {
+      setIsOmlxCacheConfirming(false);
+    }
+  }, [showUsageTooltip, isOmlxLocalProfile, localProvider, localEndpoint]);
 
   useEffect(() => {
     if (!showUsageTooltip) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (isOmlxCacheClearing) {
+          event.stopPropagation();
+          return;
+        }
+        if (isOmlxCacheConfirming) {
+          event.stopPropagation();
+          beginOmlxFocusTransition();
+          setIsOmlxCacheConfirming(false);
+          requestAnimationFrame(() => omlxClearButtonRef.current?.focus());
+          return;
+        }
         event.stopPropagation();
+        const shouldRestoreTriggerFocus =
+          Boolean(usageRef.current?.contains(document.activeElement)) &&
+          document.activeElement !== usageTriggerRef.current;
         setUsageDismissed(true);
         setIsUsagePinned(false);
+        if (shouldRestoreTriggerFocus) {
+          suppressNextUsageFocusRef.current = true;
+          usageTriggerRef.current?.focus();
+        }
       }
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [showUsageTooltip]);
+  }, [showUsageTooltip, isOmlxCacheClearing, isOmlxCacheConfirming, beginOmlxFocusTransition]);
 
   useEffect(() => {
     if (!isUsagePinned) return;
     const handlePointerDown = (event: MouseEvent) => {
+      if (isOmlxCacheClearing) return;
       if (usageRef.current && !usageRef.current.contains(event.target as Node)) {
         setIsUsagePinned(false);
       }
     };
     document.addEventListener("mousedown", handlePointerDown);
     return () => document.removeEventListener("mousedown", handlePointerDown);
-  }, [isUsagePinned]);
+  }, [isUsagePinned, isOmlxCacheClearing]);
 
   const rawUsagePercent = contextLimit > 0 ? (currentTokens / contextLimit) * 100 : 0;
   const usagePercent = Math.min(100, Math.round(rawUsagePercent * 10) / 10);
@@ -1966,7 +2016,7 @@ export default function Composer({
         />
       )}
       <div
-        className="absolute chat-overlay-inset z-20 has-[.composer-permissions-panel]:z-50 pointer-events-none flex justify-center"
+        className={`absolute chat-overlay-inset ${showUsageTooltip ? "z-50" : "z-20 has-[.composer-permissions-panel]:z-50"} pointer-events-none flex justify-center`}
         style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem - ${COMPOSER_BOTTOM_EXTENSION_PX}px)` }}
       >
         <div
@@ -2037,7 +2087,7 @@ export default function Composer({
 
         <div
           data-testid="composer-input-shell"
-          className={`relative z-20 has-[.composer-permissions-panel]:z-50 flex flex-col bg-[var(--surface-2)] ${activeDiffTask ? "rounded-b-xl" : "rounded-xl"}`}
+          className={`relative ${showUsageTooltip ? "z-50" : "z-20 has-[.composer-permissions-panel]:z-50"} flex flex-col bg-[var(--surface-2)] ${activeDiffTask ? "rounded-b-xl" : "rounded-xl"}`}
           style={{ paddingBottom: COMPOSER_BOTTOM_EXTENSION_PX }}
         >
 
@@ -2443,6 +2493,7 @@ export default function Composer({
                 ref={usageRef}
                 className="relative flex items-center"
                 onMouseEnter={() => {
+                  setUsageOwnerProfile(activeProfile);
                   setIsUsageHovered(true);
                   setUsageDismissed(false);
                 }}
@@ -2451,6 +2502,7 @@ export default function Composer({
                   if (!isUsageFocused) setUsageDismissed(false);
                 }}
                 onBlur={(event) => {
+                  if (omlxFocusTransitionRef.current || isOmlxCacheClearing) return;
                   if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
                     setIsUsageFocused(false);
                     setIsUsagePinned(false);
@@ -2459,18 +2511,26 @@ export default function Composer({
                 }}
               >
                 <button
+                  ref={usageTriggerRef}
                   type="button"
                   data-testid={isCloudProfile ? "composer-cloud-usage-trigger" : "composer-local-context-usage"}
                   aria-label={usageTriggerLabel}
                   aria-expanded={showUsageTooltip}
-                  aria-describedby={showUsageTooltip ? usageTooltipId : undefined}
+                  aria-controls={isOmlxLocalProfile && showUsageTooltip ? usageTooltipId : undefined}
+                  aria-describedby={!isOmlxLocalProfile && showUsageTooltip ? usageTooltipId : undefined}
                   onFocus={() => {
+                    if (suppressNextUsageFocusRef.current) {
+                      suppressNextUsageFocusRef.current = false;
+                      return;
+                    }
+                    setUsageOwnerProfile(activeProfile);
                     setIsUsageFocused(true);
                     setUsageDismissed(false);
                   }}
                   onClick={() => {
                     setShowWebSearchPanel(false);
                     setShowMainOnboarding(false);
+                    setUsageOwnerProfile(activeProfile);
                     const shouldPin = usageDismissed || !isUsagePinned;
                     setIsUsagePinned(shouldPin);
                     setUsageDismissed(!shouldPin);
@@ -2486,7 +2546,8 @@ export default function Composer({
                 {showUsageTooltip && (
                   <div
                     id={usageTooltipId}
-                    role="tooltip"
+                    role={isOmlxLocalProfile ? "region" : "tooltip"}
+                    aria-label={isOmlxLocalProfile ? (usageEnglish ? "Local context and oMLX disk cache" : "本地上下文与 oMLX 硬盘缓存") : undefined}
                     data-testid={usageTooltipId}
                     className="absolute bottom-full left-0 z-50 pb-2 select-text"
                   >
@@ -2521,7 +2582,28 @@ export default function Composer({
                           )}
                         </div>
                       ) : (
-                        <div className="mt-1 font-mono text-[var(--surface-text-muted)]">{localContextEstimate}</div>
+                        <>
+                          <div className="mt-1 font-mono text-[var(--surface-text-muted)]">{localContextEstimate}</div>
+                          {isOmlxLocalProfile && (
+                            <OmlxSsdCacheSection
+                              endpoint={localEndpoint}
+                              apiKey={localApiKey}
+                              language={usageEnglish ? "en" : "zh"}
+                              themeMode={themeMode}
+                              composerRunActive={composerRunActive}
+                              isConfirming={isOmlxCacheConfirming}
+                              isClearing={isOmlxCacheClearing}
+                              onConfirmingChange={setIsOmlxCacheConfirming}
+                              onClearingChange={setIsOmlxCacheClearing}
+                              onRequestPin={() => {
+                                setIsUsagePinned(true);
+                                setUsageDismissed(false);
+                              }}
+                              onFocusTransitionStart={beginOmlxFocusTransition}
+                              clearButtonRef={omlxClearButtonRef}
+                            />
+                          )}
+                        </>
                       )}
                     </div>
                   </div>

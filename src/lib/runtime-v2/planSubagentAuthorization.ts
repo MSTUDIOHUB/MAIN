@@ -5,6 +5,7 @@ import {
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2SubagentJob } from "./contracts";
 import { deriveRuntimeV2ExecutionContractRevisions } from "./executionContract";
+import { isInvestigationOnlyExecute } from "./completionRequirement";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import {
   deriveRuntimeV2PlanExecutionFrontier,
@@ -128,6 +129,7 @@ export function optionalImplementationTargets(state: TurnAggregateV1, excludeJob
   const restrictions = [...state.objective.capabilityRestrictions || [], ...state.objective.approvalRequiredCapabilities || []];
   const run = state.run;
   if (run?.status !== "running" || !["observing", "acting", "validating"].includes(state.phase) ||
+    isInvestigationOnlyExecute(state) ||
     restrictions.includes("workspace_write") || restrictions.includes("workspace_read")) return [];
   const jobs = state.subagents.filter(job => job.parentRunId === run.identity.runId &&
     job.id !== excludeJobId && (job.status === "queued" || job.status === "running"));
@@ -190,6 +192,15 @@ export function authorizeRuntimeV2WriteDelegation(input: {
       allowed: true,
       reasonCode: null,
       message: "",
+      readySteps,
+      readyTargets,
+    };
+  }
+  if (isInvestigationOnlyExecute(aggregate)) {
+    return {
+      allowed: false,
+      reasonCode: "invalid_write_contract",
+      message: "Investigation-only turns cannot delegate workspace writes.",
       readySteps,
       readyTargets,
     };

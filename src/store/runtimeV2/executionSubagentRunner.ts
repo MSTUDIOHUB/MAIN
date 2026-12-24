@@ -535,6 +535,7 @@ async function runRuntimeV2Child(input: {
             {
               toolCatalog: authorizationFor(ports).toolCatalog,
               skillCatalog: ports.context.skillCatalog,
+              skipSessionToolUnlock: true,
               ...(call.name === "read_file" ? { sourceReadIntent: sourceReadIntent(call.arguments) } : {}),
             },
           );

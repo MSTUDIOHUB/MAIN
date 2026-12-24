@@ -4958,3 +4958,102 @@ test("runtime_context_budget_exceeded atomically derives context exhaustion from
   assert.match(zhPartialProj.markdown, /已部分完成/);
   assert.match(zhPartialProj.markdown, /当前请求超过输入预算/);
 });
+
+test("runtime_memory_budget_insufficient atomically stops with low-memory projection and telemetry", async () => {
+  const {
+    RuntimeContextBudgetExceededError,
+    RuntimeMemoryBudgetInsufficientError,
+    RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
+  } = loadTs("src/lib/runtimeContextBudgetError.ts");
+  const { computeRuntimeContextBudget } = loadTs("src/lib/runtimeContextBudget.ts");
+  const { localizedRuntimeV2FinalProjection } = loadTs(
+    "src/store/runtimeV2/projectionTerminal.ts",
+  );
+  const { classifyAndRecordRuntimeV2ProviderAttemptError } = loadTs(
+    "src/store/runtimeV2/executionProviderErrorClassification.ts",
+  );
+
+  const memErr = new RuntimeMemoryBudgetInsufficientError();
+  assert.equal(
+    runtime.runtimeV2RecoveryScopeForCommandFailure({ kind: "request_model" }, memErr),
+    "context",
+  );
+  const state = executeAggregate();
+  const cmd = commandFor(state, "request_model", "req-low-mem", { mode: "execute" });
+  assert.deepEqual(
+    runtime.decideRuntimeV2CommandFailureRecovery({
+      aggregate: state,
+      command: cmd,
+      error: memErr,
+    }),
+    {
+      kind: "hard_stop",
+      scope: "context",
+      fingerprint: `context:${runtime.runtimeV2ActionFingerprint(cmd)}`,
+      reason: RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
+      publish: true,
+    },
+  );
+
+  const logs = [];
+  const constrainedBudget = computeRuntimeContextBudget({
+    configuredContextLimit: 32_768,
+    providerContextLimit: 131_072,
+    modelLoaded: true,
+    availableMemoryBytes: 0,
+    totalMemoryBytes: 64 * 1024 ** 3,
+    memoryPressureLevel: "critical",
+  });
+  const classified = classifyAndRecordRuntimeV2ProviderAttemptError({
+    error: new RuntimeContextBudgetExceededError(),
+    textEnvelope: false,
+    attemptVariant: "native_auto",
+    command: cmd,
+    live: { messages: [] },
+    budget: constrainedBudget,
+    logStoreEvent: (eventName, payload) => logs.push({ eventName, payload }),
+  });
+  assert.ok(classified.lastError instanceof RuntimeMemoryBudgetInsufficientError);
+  assert.equal(classified.protocolFallbackAllowed, false);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].eventName, "runtime_v2_provider_memory_budget_insufficient");
+  assert.equal(logs[0].payload.contextLimit, 4_096);
+  assert.equal(logs[0].payload.capabilityContextLimit, 131_072);
+  assert.equal(logs[0].payload.inputBudget, 3_072);
+  assert.equal(logs[0].payload.availableMemoryBytes, 0);
+  assert.equal(logs[0].payload.totalMemoryBytes, 64 * 1024 ** 3);
+  assert.equal(logs[0].payload.memoryPressureLevel, "critical");
+
+  let requests = 0;
+  const fixture = providerRecoveryFixture(async () => {
+    requests += 1;
+    throw classified.lastError;
+  });
+  await fixture.controller.driveOnce();
+  const stopped = fixture.controller.snapshot().aggregate;
+  assert.equal(requests, 1);
+  assert.equal(
+    stopped.events.findLast((e) => e.type === "command.completed")?.failureReasonCode,
+    RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
+  );
+  assert.equal(stopped.events.some((e) => e.type === "recovery.exhausted"), false);
+
+  const replayed = runtime.replayRuntimeV2Events(stopped.events);
+  assert.equal(replayed.recovery.exhausted?.scope, "context");
+  assert.equal(replayed.recovery.exhausted?.reason, RUNTIME_MEMORY_BUDGET_INSUFFICIENT);
+
+  const resumed = fixture.restart();
+  await resumed.driveOnce();
+  const finished = resumed.snapshot().aggregate;
+  assert.equal(requests, 1);
+  assert.equal(finished.terminalOutcome?.resultKind, "error");
+  assert.equal(finished.terminalOutcome?.reason, RUNTIME_MEMORY_BUDGET_INSUFFICIENT);
+
+  const finalProjection = finished.events.findLast(
+    (e) => e.type === "projection.published" && e.audience === "final",
+  ).projection;
+  const zhProj = localizedRuntimeV2FinalProjection(finished, finalProjection, "zh");
+  const enProj = localizedRuntimeV2FinalProjection(finished, finalProjection, "en");
+  assert.match(zhProj.markdown, /当前本机可用内存不足/);
+  assert.match(enProj.markdown, /Available system memory is currently too low/);
+});

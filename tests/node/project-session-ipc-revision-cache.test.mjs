@@ -622,3 +622,38 @@ test("a lost save response cannot poison the IPC owner queue or reuse its stale 
     "save_project_session",
   ]);
 });
+
+test("saveProjectSession requests compactResponse and merges envelope metadata with queued payload", async () => {
+  const workspace = "/workspace/compact-save";
+  const sessionId = 41;
+  let capturedArgs = null;
+  const ipc = await loadIpcWithInvoke(async (command, args) => {
+    if (command === "save_project_session") {
+      capturedArgs = args;
+      return {
+        id: sessionId,
+        workspaceRoot: workspace,
+        storageRevision: 5,
+        storageStatus: "ok",
+        updatedAtMs: 12345,
+        turnCount: 2,
+        messageCount: 2,
+      };
+    }
+    throw new Error(`Unexpected IPC command: ${command}`);
+  });
+  const saved = await ipc.saveProjectSession(workspace, {
+    id: sessionId,
+    storageRevision: 4,
+    messages: [{ id: 1, content: "a" }, { id: 2, content: "b" }],
+    runtimeSnapshot: {
+      conversationTurns: [{ id: "t1" }, { id: "t2" }],
+    },
+  });
+  assert.equal(capturedArgs.compactResponse, true);
+  assert.equal(saved.storageRevision, 5);
+  assert.equal(saved.storageStatus, "ok");
+  assert.equal(saved.turnCount, 2);
+  assert.equal(saved.messages.length, 2);
+  assert.equal(saved.runtimeSnapshot.conversationTurns.length, 2);
+});

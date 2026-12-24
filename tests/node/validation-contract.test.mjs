@@ -42,6 +42,8 @@ function loadTranspiledModuleSync(sourcePath) {
 
 const {
   analyzeValidationCommand,
+  checkedSourceFiles,
+  commandContainsFiniteValidator,
   createValidationCommandSpec,
   commandContainsShellExecutable,
   evaluateValidationSpec,
@@ -352,5 +354,44 @@ test("a conditional Python exit is a local check without proof of project covera
     'print("PASS") # assert x', 'import sys; sys.exit(0 if ok else 256)']) {
     assert.equal(analyzeValidationCommand("python3 -c '" + code + "'").rejectionReason,
       "inline_assertion_missing_failure_semantics", code);
+  }
+});
+
+test("fail-fast literal status epilogues keep finite validation and source scoping intact", () => {
+  for (const [command, capability] of [
+    ["python3 -m py_compile app.py && echo OK", "check"],
+    ['cargo check && echo "DONE"', "check"],
+    ["npm test && printf 'ok\\n'", "test"],
+    ["tsc --noEmit 2>&1", "typecheck"],
+  ]) {
+    const analysis = analyzeValidationCommand(command);
+    assert.equal(analysis.rejectionReason, null, command);
+    assert.equal(analysis.spec?.kind, "finite_command", command);
+    assert.equal(analysis.spec?.capability, capability, command);
+  }
+  assert.deepEqual(
+    checkedSourceFiles("python3 -m py_compile a.py b.py && echo OK", ".", "/workspace"),
+    ["a.py", "b.py"],
+  );
+  for (const rejected of [
+    "python3 -m py_compile a.py && echo x > out.txt",
+    "python3 -m py_compile a.py && echo $STATUS",
+    "echo 'npm test'",
+    "npm test; echo OK",
+    "npm test || echo OK",
+    "cargo check 2>&1 | tail -20",
+  ]) {
+    assert.equal(analyzeValidationCommand(rejected).spec, null, rejected);
+  }
+  for (const command of [
+    "cargo check 2>&1 | tail -20",
+    "pnpm typecheck 2>&1 | tail -20",
+    "tsc --noEmit 2>&1 | head -20",
+    "python3 -m py_compile app.py && echo OK",
+  ]) {
+    assert.equal(commandContainsFiniteValidator(command), true, command);
+  }
+  for (const command of ["ls -la | head -20", "echo 'npm test'", "grep foo bar.txt | head -5"]) {
+    assert.equal(commandContainsFiniteValidator(command), false, command);
   }
 });

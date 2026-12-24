@@ -1,6 +1,7 @@
 import { RuntimeV2InputRebuild } from "./executionInputRecovery";
 import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
 import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
+import { reclassifyMemoryConstrainedBudgetError } from "../../lib/runtimeContextBudget";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { compilerHandoffStatus } from "./executionCompilerHandoff";
@@ -31,7 +32,8 @@ import {
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { runtimeV2UnityRouteGuidance, runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
 import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepairLoop";
-import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
+import { runtimeV2TurnVisualRequestContext, withRuntimeV2VisualFallbacks } from "./executionValidationVisual";
+import { runtimeV2VerificationObstacleHandoffReady } from "./executionVerificationGuidance";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
   runtimeV2PublicProgressCommentary,
@@ -78,6 +80,7 @@ import {
   RUNTIME_V2_EXECUTION_REQUIRED_ACTIONLESS_CHAR_LIMIT,
   beginRuntimeV2ActionReasoningScope,
   buildRuntimeV2ConcludePrompt,
+  buildRuntimeV2TruncationRecoveryFeedback,
   canRuntimeV2RequestConcludeWithProse,
   providerMessageChars,
   runtimeV2ExecutionEffectiveToolChoice,
@@ -131,7 +134,7 @@ export async function requestRuntimeV2ProviderOnce(
   try {
     let result: RuntimeV2ProviderRequestResult;
     try {
-      result = await withRuntimeV2GameViewFallback(input.ports, input.command, input.signal,
+      result = await withRuntimeV2VisualFallbacks(input.ports, input.command, input.signal,
         () => performRuntimeV2ProviderRequest(input, activity));
     } catch (error) {
       input.signal.throwIfAborted();
@@ -181,7 +184,7 @@ async function performRuntimeV2ProviderRequest(
   const requestMode = String(input.command.payload.mode || "").trim();
   let streamedText = "";
   const aggregate = aggregateForCurrentTurn(input.ports);
-  const gameView = runtimeV2GameViewRequestContext(input.ports, input.command, aggregate);
+  const visualContext = runtimeV2TurnVisualRequestContext(input.ports, input.command, aggregate);
   const approvedPlan = recordApprovedPlanContext(input.ports, aggregate, new Set(input.tools.map(tool => tool.function.name)));
   const projectValidationReceipt = projectValidationRecoveryReceipt(aggregate);
   const compilerDecision = runtimeV2UnityCompilerDecision(aggregate);
@@ -262,7 +265,8 @@ async function performRuntimeV2ProviderRequest(
   // closed until the runner checks the response against the latest ledger.
   const canReportPartial = !!(executing && !canConcludeWithProse && aggregate && !editorRepair &&
     (runtimeV2CommandFailureForReport(aggregate) ||
-      compilerHandoffStatus(aggregate, true)?.delivered && !projectFiniteValidationCommands(input.ports, aggregate).length));
+      (compilerHandoffStatus(aggregate, true)?.delivered || runtimeV2VerificationObstacleHandoffReady(aggregate)) &&
+        !projectFiniteValidationCommands(input.ports, aggregate).length));
   const canReportValidation = executing && (canConcludeWithProse || canReportPartial);
   const structuredActionRequired = !readOnly && !canReportValidation && (
     trailingRepetitionFeedback ||
@@ -323,6 +327,7 @@ async function performRuntimeV2ProviderRequest(
     globalChatRoot: input.ports.context.globalChatRoot,
     aggregate,
     preferredValidation,
+    hasBaselineTopology: Boolean(input.ports.context.projectBaselineContext?.topology.length),
     approvedPlan,
     editorInstruction: [editorGuidance.instruction, runtimeV2UnityRouteGuidance(
       aggregate, toolNames, runtimeV2WorkspaceMcpSnapshot(input.ports), input.ports.context.runWorkspace,
@@ -336,7 +341,7 @@ async function performRuntimeV2ProviderRequest(
     canReportPartial,
     projectValidationCommands,
     phaseLanguage: input.ports.context.phaseLanguage,
-    gameViewInstruction: gameView.instruction,
+    gameViewInstruction: visualContext.instruction,
   };
   const decisionInstructionFor = prepareRuntimeV2DecisionInstruction({
     ...decisionContextBase, command: input.command, tools: providerTools,
@@ -389,18 +394,25 @@ async function performRuntimeV2ProviderRequest(
     pruneStaleExamplesForAlternativeRecovery,
     decisionInstructionFor,
     protocolInstructions: [...textEnvelopeInstructions, ...concludeInstructions],
-    visualMessages: gameView.messages,
+    visualMessages: visualContext.messages,
     projectHistory,
     measureMessages,
     projectMessages,
     clearCoverage: () => { input.live.latestProviderRequestSourceCoverage = []; },
   });
-  const executeRequest = readOnly ? null : assembleExecuteRequest(canonicalDecisionConversation);
+  let executeRequest: ReturnType<typeof assembleExecuteRequest> | null = null;
+  if (!readOnly) {
+    try {
+      executeRequest = assembleExecuteRequest(canonicalDecisionConversation);
+    } catch (error) {
+      throw reclassifyMemoryConstrainedBudgetError(error, budget);
+    }
+  }
   const nextRequestReadBudget = input.tools.length === 0 ? undefined : buildRuntimeV2NextRequestReadBudget({
     ports: input.ports, command: input.command, aggregate, providerTools,
     canonicalDecisionConversation, providerEffectFacts, pruneStaleExamplesForAlternativeRecovery,
     readOnly, preferredValidation, budget, inputBudget, maxOutputTokens, needsConcludePrompt,
-    toolSchemaTokens, textEnvelope: input.textEnvelope, concludeInstructions, gameView,
+    toolSchemaTokens, textEnvelope: input.textEnvelope, concludeInstructions, gameView: visualContext,
     projectHistory, measureMessages, decisionBase: decisionContextBase, decisionInstructionFor,
   });
   const standardConversation = executeRequest?.standard || canonicalDecisionConversation;
@@ -412,7 +424,7 @@ async function performRuntimeV2ProviderRequest(
     ...standardConversation,
     ...(directChat ? [] : [decisionInstruction]),
     ...textEnvelopeInstructions,
-    ...gameView.messages,
+    ...visualContext.messages,
   ];
   const boundedMessages = readOnly && budget ? boundReadOnlyHistory(unboundedMessages, {
     contextLimit: budget.contextLimit,
@@ -592,7 +604,10 @@ async function performRuntimeV2ProviderRequest(
     contextAudit: runtimeV2MainProviderContextAudit(input.command, input.ports, input.live.authorization?.toolCatalog, removedDecisionMessages > 0),
     // Transient native prose can be shown while the request runs. Only
     // commentary attached to an admitted action reaches the durable history.
-    allowPublicText: !input.textEnvelope && (readOnly || requestMode === "conclude" || providerTools.length > 0),
+    // Avoid streaming repeated unaccepted prose during non_actionable_response recovery.
+    allowPublicText: !input.textEnvelope &&
+      !(executing && !canReportValidation && recoveryPressure?.reason === "non_actionable_response") &&
+      (readOnly || requestMode === "conclude" || providerTools.length > 0),
     phaseLanguage: input.ports.context.phaseLanguage,
     appendStreamedText: (token) => {
       streamedText += token;
@@ -610,7 +625,7 @@ async function performRuntimeV2ProviderRequest(
       {
         usageOwner: input.command.run,
         ...(effectiveToolChoice ? { toolChoice: effectiveToolChoice } : {}),
-        ...gameView.options,
+        ...visualContext.options,
         timeoutMs: input.timeoutMs,
         contextOwnership: "caller",
         reasoningOnlyCharLimit,
@@ -679,22 +694,11 @@ async function performRuntimeV2ProviderRequest(
       appendRuntimeV2ProviderFeedbackHistory(input.live, {
         visibleText: truncatedVisibleText,
         code: "output_truncated",
-        feedback: recoveryRequiresAction
-          ? [
-              result.clientStopReason
-                ? `CLIENT_OUTPUT_GUARD_REACHED: the client's ${result.clientStopReason} guard ended the previous decision before a tool call.`
-                : "ACTION_OUTPUT_BUDGET_EXHAUSTED: the previous attempt spent the bounded action output on reasoning or visible prose without producing a tool call.",
-              "Do not repeat or explain the analysis. Submit the next required structured tool call(s) now without prose preamble.",
-            ].join(" ")
-          : [
-              result.clientStopReason
-                ? `CLIENT_OUTPUT_GUARD_REACHED: the client's ${result.clientStopReason} guard ended the previous incomplete answer.`
-                : "ANSWER_OUTPUT_BUDGET_EXHAUSTED: the previous attempt reached the output limit without a complete answer. Its draft is incomplete and is not an accepted conclusion.",
-              "Do not repeat the analysis or continue the unfinished draft. Return one complete concise answer from the available evidence, stating any uncertainty.",
-              toolsClosed
-                ? "No tools are available in this decision."
-                : "If a specific missing fact still requires verification, the currently advertised tools remain available.",
-            ].join(" "),
+        feedback: buildRuntimeV2TruncationRecoveryFeedback({
+          recoveryRequiresAction,
+          clientStopReason: result.clientStopReason,
+          toolsClosed,
+        }),
       });
       const recoveryMessages = rebuildRetryMessages(recoveryHistoryStart);
       result = await streamChatCompletion(
@@ -713,7 +717,7 @@ async function performRuntimeV2ProviderRequest(
         {
           usageOwner: input.command.run,
           ...(effectiveToolChoice ? { toolChoice: effectiveToolChoice } : {}),
-          ...gameView.options,
+          ...visualContext.options,
           timeoutMs: input.timeoutMs,
           contextOwnership: "caller",
           reasoningOnlyCharLimit,
@@ -734,7 +738,7 @@ async function performRuntimeV2ProviderRequest(
     const rejection = explicitProviderInputOverflow(error);
     if (rejection === null) throw error;
     if (rebuild || input.allowInputRebuild === false || readOnly || responseStarted || dispatchCount > 1 ||
-        reasoningFallbackApplied || gameView.messages.length || input.live.unityGameViewImageRejected ||
+        reasoningFallbackApplied || visualContext.messages.length || input.live.unityGameViewImageRejected || input.live.validationVisualImageRejected ||
         (requestMode !== "execute" && requestMode !== "validate" && requestMode !== "conclude")) {
       throw new RuntimeContextBudgetExceededError("RUNTIME_CONTEXT_BUDGET_EXCEEDED: provider rejected the request input");
     }
@@ -745,7 +749,7 @@ async function performRuntimeV2ProviderRequest(
   } finally {
     lane.release();
   }
-  gameView.record(result.visualTransportReceipt);
+  visualContext.record(result.visualTransportReceipt);
   const protocolContent = result.actionableContent || result.content || streamedText;
   const visibleText = result.semanticContent || streamedText;
   input.ports.logStoreEvent("runtime_v2_provider_wire_shape", {

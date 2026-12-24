@@ -66,6 +66,8 @@ function describeElement(element, index) {
   var description = compact(safe(function () { return element.description(); }, ""), 120);
   var sensitive = isProtectedAccessibilityElement(element) ||
     isSensitiveElementMetadata(role, subrole, name, title, description);
+  var position = safe(function () { return element.position(); }, null);
+  var size = safe(function () { return element.size(); }, null);
   var described = {
     index: index,
     role: role,
@@ -75,6 +77,12 @@ function describeElement(element, index) {
     description: description,
     enabled: Boolean(safe(function () { return element.enabled(); }, true)),
   };
+  if (Array.isArray(position) && position.length >= 2 && Number.isFinite(Number(position[0])) && Number.isFinite(Number(position[1]))) {
+    described.position = [Math.round(Number(position[0])), Math.round(Number(position[1]))];
+  }
+  if (Array.isArray(size) && size.length >= 2 && Number.isFinite(Number(size[0])) && Number.isFinite(Number(size[1]))) {
+    described.size = [Math.round(Number(size[0])), Math.round(Number(size[1]))];
+  }
   if (sensitive) {
     described.valueRedacted = true;
   } else {
@@ -117,8 +125,21 @@ function confirmFrontmost(proc, appName) {
 }
 
 function collectBoundedElements(proc, maxElements) {
-  const roots = safe(function () { return proc.uiElements(); }, []);
-  const queue = roots.slice(0, maxElements);
+  const windowRoots = safe(function () { return proc.windows(); }, []);
+  const allRoots = safe(function () { return proc.uiElements(); }, []);
+  const queue = [];
+  for (let i = 0; i < windowRoots.length && queue.length < maxElements; i += 1) {
+    queue.push(windowRoots[i]);
+  }
+  const hasWindowRoots = queue.length > 0;
+  for (let i = 0; i < allRoots.length && queue.length < maxElements; i += 1) {
+    const candidate = allRoots[i];
+    if (hasWindowRoots) {
+      const candidateRole = compact(safe(function () { return candidate.role(); }, ""), 80);
+      if (candidateRole === "AXMenuBar") continue;
+    }
+    queue.push(candidate);
+  }
   const collected = [];
   while (queue.length > 0 && collected.length < maxElements) {
     const element = queue.shift();
@@ -203,7 +224,7 @@ function run(argv) {
     return JSON.stringify({ ok: true, operation: operation, frontmost: true, matched: { role: "file", name: target } });
   }
 
-  const rawElements = operation === "window_snapshot" ? [] : collectBoundedElements(proc, 180);
+  const rawElements = operation === "window_snapshot" ? [] : collectBoundedElements(proc, 400);
   const described = rawElements.map(describeElement);
   const snapshot = processSnapshot(proc, rawElements, described);
 
@@ -252,6 +273,12 @@ function run(argv) {
       }
     } catch (_) {}
     if (!pressed) element.click();
+  } else if (operation === "right_click") {
+    const menuAction = safe(function () { return element.actions.byName("AXShowMenu"); }, null);
+    if (!menuAction || !safe(function () { return menuAction.exists(); }, false)) {
+      throw new Error("ACTION_NOT_SUPPORTED: AXShowMenu unavailable on " + target);
+    }
+    menuAction.perform();
   } else if (operation === "fill") {
     element.value = value;
   } else {
@@ -287,6 +314,12 @@ function sanitizeAccessibilityItem(item) {
     description: compact(item.description, 120),
     enabled: item.enabled !== false,
   };
+  if (Array.isArray(item.position) && item.position.length >= 2 && Number.isFinite(Number(item.position[0])) && Number.isFinite(Number(item.position[1]))) {
+    sanitized.position = [Math.round(Number(item.position[0])), Math.round(Number(item.position[1]))];
+  }
+  if (Array.isArray(item.size) && item.size.length >= 2 && Number.isFinite(Number(item.size[0])) && Number.isFinite(Number(item.size[1]))) {
+    sanitized.size = [Math.round(Number(item.size[0])), Math.round(Number(item.size[1]))];
+  }
   if (isSensitiveAccessibilityItem(sanitized) || item.valueRedacted === true) {
     return { ...sanitized, valueRedacted: true };
   }
@@ -421,6 +454,12 @@ function classifyRuntimeError(error) {
   if (/APP_NOT_RUNNING/i.test(message)) {
     return { failureType: "app_not_running", error: message, detail: message };
   }
+  if (/DESKTOP_LAUNCH_FAILED/i.test(message)) {
+    return { failureType: "desktop_launch_failed", error: message, detail: message };
+  }
+  if (/ACTION_NOT_SUPPORTED/i.test(message)) {
+    return { failureType: "validation_spec_error", error: message, detail: message };
+  }
   if (/TARGET_PROCESS_NOT_FRONTMOST/i.test(message)) {
     return { failureType: "target_not_frontmost", error: message, detail: message };
   }
@@ -530,7 +569,7 @@ function parseActionLine(line, workspace) {
     if (!rest) throw new Error(`INVALID_CHOOSE_FILE_ACTION: ${line}`);
     return { kind, target: resolveExistingWorkspacePath(workspace, rest, "file") };
   }
-  if (!["click", "press", "wait_for"].includes(kind) || !rest || rest.length > MAX_CONTROL_TARGET_CHARS) {
+  if (!["click", "right_click", "press", "wait_for"].includes(kind) || !rest || rest.length > MAX_CONTROL_TARGET_CHARS) {
     throw new Error(`UNSUPPORTED_ACTION: ${line}`);
   }
   return { kind, target: rest };
@@ -638,7 +677,7 @@ async function captureWindowScreenshot(workspace, snapshot, timeoutMs) {
   if (!fs.existsSync(screenshotPath) || fs.statSync(screenshotPath).size === 0) {
     throw new Error("SCREENSHOT_NOT_CREATED");
   }
-  return screenshotPath;
+  return path.relative(workspaceReal, screenshotPath).replace(/\\/g, "/");
 }
 
 function emit(payload) {
@@ -685,10 +724,14 @@ try {
   }
 
   if (shouldLaunch) {
-    if (resolvedAppPath) {
-      await runProcess("/usr/bin/open", [resolvedAppPath], remainingBudgetMs(deadline, "launch", 15_000));
-    } else {
-      await runProcess("/usr/bin/open", ["-a", appName], remainingBudgetMs(deadline, "launch", 15_000));
+    try {
+      if (resolvedAppPath) {
+        await runProcess("/usr/bin/open", [resolvedAppPath], remainingBudgetMs(deadline, "launch", 15_000));
+      } else {
+        await runProcess("/usr/bin/open", ["-a", appName], remainingBudgetMs(deadline, "launch", 15_000));
+      }
+    } catch (error) {
+      throw new Error(`DESKTOP_LAUNCH_FAILED: ${compact(error instanceof Error ? error.message : error, 500)}`);
     }
     await sleepWithinBudget(700, deadline, "launch_settle");
   }
@@ -716,7 +759,7 @@ try {
   if (shouldActivate) {
     await runJxa("activate", appName, "", "", remainingBudgetMs(deadline, "activate", 8_000));
   }
-  const inventoryRequired = actions.some((action) => ["click", "fill", "wait_for", "choose_file"].includes(action.kind)) ||
+  const inventoryRequired = actions.some((action) => ["click", "right_click", "fill", "wait_for", "choose_file"].includes(action.kind)) ||
     checks.some((check) => ["text", "not_text", "role", "not_role", "dialog"].includes(check.kind));
   const initialSnapshot = await inspect(
     appName,
@@ -768,7 +811,7 @@ try {
         kind: action.kind,
         target: action.target,
         ok: true,
-        interaction: ["click", "fill", "press", "choose_file"].includes(action.kind),
+        interaction: ["click", "fill", "press", "choose_file"].includes(action.kind) || action.kind === "right_click",
         beforeState,
         afterState,
         stateChanged,
@@ -782,7 +825,7 @@ try {
         kind: action.kind,
         target: action.target,
         ok: false,
-        interaction: ["click", "fill", "press", "choose_file"].includes(action.kind),
+        interaction: ["click", "fill", "press", "choose_file"].includes(action.kind) || action.kind === "right_click",
         error: classified.error,
         failureType: classified.failureType,
         beforeState: compactSnapshot(before),

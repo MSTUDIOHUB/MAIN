@@ -1592,3 +1592,105 @@ test("a different check, ambiguous directories and an uncommitted git action sta
   finish(f, "success");
   assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["pending", "pending", "pending", "pending"]);
 });
+
+test("post-validation shell preflight rejections and failed isolated probes are superseded by corrected runs while real denials stay blocked", () => {
+  const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
+  const answer = (f, text = "Alignment benchmark complete.") => {
+    const reqId = `req-${f.state.nextSequence}`;
+    f.emit("command.scheduled", { command: { kind: "request_model", idempotencyKey: reqId, phase: f.state.phase, run, payload: { mode: "validate" } } });
+    f.emit("provider.responded", { idempotencyKey: reqId, result: { toolCalls: [], diagnostics: [], visibleText: text } });
+  };
+
+  // Wave 2: py_compile passes -> shell_workspace_path_escape -> corrected run_command succeeds.
+  const wave2 = start(commandOperation);
+  wave2.edit("workers/asr-worker/asr_engine.py", hash("1"));
+  wave2.edit("workers/asr-worker/_test/bench_align.py", hash("2"));
+  validationReceipt(wave2, "python3 -m py_compile workers/asr-worker/asr_engine.py workers/asr-worker/_test/bench_align.py");
+  commandReceipt(wave2, "python3 _test/bench_align.py ../../artifacts/clip.wav", {
+    status: "blocked", failureKind: "protocol_invalid", failureReasonCode: "shell_workspace_path_escape", effectKind: undefined, evidence: [],
+  });
+  commandReceipt(wave2, "python3 workers/asr-worker/_test/bench_align.py artifacts/clip.wav");
+  answer(wave2);
+  assert.equal(runtime.runtimeV2PostValidationActions(wave2.state).allSettled, true);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(wave2.state), true);
+  const wave2Outcome = runtimeV2ExecuteTerminalDecision({ aggregate: wave2.state, signal: new AbortController().signal, language: "zh" });
+  assert.equal(wave2Outcome?.resultKind, "success");
+
+  // Wave 1: py_compile passes -> failed isolated probe -> trusted_execution_rejected shell -> blocked isolated probe -> passing isolated probe on current sources.
+  const wave1 = start(commandOperation);
+  wave1.edit("workers/asr-worker/asr_engine.py", hash("1"));
+  validationReceipt(wave1, "python3 -m py_compile workers/asr-worker/asr_engine.py");
+  wave1.execute("run_isolated_test", { command: "python3 probe.py" }, {
+    status: "failed", failureKind: "execution_failed", effectKind: "observation", evidence: [],
+    presentation: { toolName: "run_isolated_test", target: "python3 probe.py" },
+    isolatedTest: { sources: [], sourcesCurrent: true, outcome: "process_failed", exitCode: 1, cleanup: { verified: true } },
+  });
+  commandReceipt(wave1, "TMPD=$(mktemp -d) && python3 probe.py", {
+    status: "blocked", failureKind: "protocol_invalid", failureReasonCode: "trusted_execution_rejected", effectKind: undefined, evidence: [],
+  });
+  wave1.execute("run_isolated_test", { command: "python3 ../probe.py" }, {
+    status: "blocked", failureKind: "not_authorized", failureReasonCode: "shell_workspace_path_escape", effectKind: undefined, evidence: [],
+    presentation: { toolName: "run_isolated_test", target: "python3 ../probe.py" },
+  });
+  wave1.execute("run_isolated_test", { command: "python3 probe_fixed.py" }, {
+    status: "succeeded", effectKind: "observation", evidence: [],
+    presentation: { toolName: "run_isolated_test", target: "python3 probe_fixed.py" },
+    isolatedTest: { sources: [], sourcesCurrent: true, outcome: "exited_zero", exitCode: 0, cleanup: { verified: true } },
+  });
+  answer(wave1);
+  assert.equal(runtime.runtimeV2PostValidationActions(wave1.state).allSettled, true);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(wave1.state), true);
+  const wave1Outcome = runtimeV2ExecuteTerminalDecision({ aggregate: wave1.state, signal: new AbortController().signal, language: "zh" });
+  assert.equal(wave1Outcome?.resultKind, "success");
+
+  // Negative 1: trailing blocked run_command (shell_workspace_path_escape) with no succeeding command/probe stays unsettled.
+  const trailingBlock = start(commandOperation);
+  trailingBlock.edit("workers/asr-worker/asr_engine.py", hash("1"));
+  validationReceipt(trailingBlock, "python3 -m py_compile workers/asr-worker/asr_engine.py");
+  commandReceipt(trailingBlock, "python3 _test/bench_align.py ../../artifacts/clip.wav", {
+    status: "blocked", failureKind: "protocol_invalid", failureReasonCode: "shell_workspace_path_escape", effectKind: undefined, evidence: [],
+  });
+  assert.equal(runtime.runtimeV2PostValidationActions(trailingBlock.state).allSettled, false);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(trailingBlock.state), false);
+
+  // Negative 2: trailing failed run_isolated_test stays unsettled.
+  const trailingIsoFail = start(commandOperation);
+  trailingIsoFail.edit("workers/asr-worker/asr_engine.py", hash("1"));
+  validationReceipt(trailingIsoFail, "python3 -m py_compile workers/asr-worker/asr_engine.py");
+  trailingIsoFail.execute("run_isolated_test", { command: "python3 probe.py" }, {
+    status: "failed", failureKind: "execution_failed", effectKind: "observation", evidence: [],
+    presentation: { toolName: "run_isolated_test", target: "python3 probe.py" },
+    isolatedTest: { sources: [], sourcesCurrent: true, outcome: "process_failed", exitCode: 1, cleanup: { verified: true } },
+  });
+  assert.equal(runtime.runtimeV2PostValidationActions(trailingIsoFail.state).allSettled, false);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(trailingIsoFail.state), false);
+
+  // Negative 3: explicit permission denial is never superseded even after later passing command/validation.
+  const permDenied = start(commandOperation);
+  permDenied.execute("run_command", { command: "python3 blocked_by_user.py" }, {
+    status: "blocked", failureKind: "not_authorized", failureReasonCode: "permission", effectKind: undefined, evidence: [],
+  });
+  permDenied.edit("workers/asr-worker/asr_engine.py", hash("1"));
+  validationReceipt(permDenied, "python3 -m py_compile workers/asr-worker/asr_engine.py");
+  commandReceipt(permDenied, "python3 workers/asr-worker/asr_engine.py");
+  answer(permDenied);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(permDenied.state), false);
+  assert.equal(runtimeV2ExecuteTerminalDecision({ aggregate: permDenied.state, signal: new AbortController().signal, language: "zh" }), null);
+
+  // Negative 4: run_isolated_test with sourcesCurrent: false does NOT supersede an earlier failed probe.
+  const staleIso = start(commandOperation);
+  staleIso.edit("workers/asr-worker/asr_engine.py", hash("1"));
+  validationReceipt(staleIso, "python3 -m py_compile workers/asr-worker/asr_engine.py");
+  staleIso.execute("run_isolated_test", { command: "python3 probe.py" }, {
+    status: "failed", failureKind: "execution_failed", effectKind: "observation", evidence: [],
+    presentation: { toolName: "run_isolated_test", target: "python3 probe.py" },
+    isolatedTest: { sources: [], sourcesCurrent: true, outcome: "process_failed", exitCode: 1, cleanup: { verified: true } },
+  });
+  staleIso.execute("run_isolated_test", { command: "python3 probe_stale.py" }, {
+    status: "succeeded", effectKind: "observation", evidence: [],
+    presentation: { toolName: "run_isolated_test", target: "python3 probe_stale.py" },
+    isolatedTest: { sources: [], sourcesCurrent: false, outcome: "exited_zero", exitCode: 0, cleanup: { verified: true } },
+  });
+  assert.equal(runtime.runtimeV2PostValidationActions(staleIso.state).allSettled, false);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(staleIso.state), false);
+});

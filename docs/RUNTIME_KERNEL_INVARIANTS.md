@@ -21,7 +21,7 @@
 
 ## 目标与操作范围
 
-工作区提交经[异步提交](../src/store/submitAsyncWorkflowRun.ts)交给[运行分发](../src/store/submitRuntimeRunner.ts)。生产任务由 TypeScript Runtime v2 驱动。缺少有效的接纳标识时不回退到旧执行器。Rust Harness 的诊断循环供回放和评测使用，原生工具与存储仍承担实际执行职责。
+工作区提交经[异步提交](../src/store/submitAsyncWorkflowRun.ts)交给[运行分发](../src/store/submitRuntimeRunner.ts)。生产任务由 [TypeScript Runtime v3](ARCHITECTURE.md) 驱动，沿用 `runtime-v2`、`runtimeV2` 目录与 `v2` 持久化标记。缺少有效的接纳标识时不回退到旧执行器。Rust Harness 的诊断循环供回放和评测使用，原生工具与存储仍承担实际执行职责。
 
 - [语义预检](SEMANTIC_INTENT_ROUTING.md)区分请求的结果、答复形式和操作限制。普通 Chat 已有合格回答时可以直接采用。首批读取建议仍按本轮目录、预算、权限和路径检查。解析失败、历史措辞和模型建议都不能替用户授权。
 - 用户要求分析、建议或聊天内文稿时，可以在当前回合完成。要求“修好并说明原因”时，要保留实施和验收目标。选中了工作区、开启自动审批或请求包含代码词汇，都不能单独决定是否写入。启用网络只影响已获准的能力。

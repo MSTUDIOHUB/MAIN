@@ -1024,3 +1024,62 @@ test('initial scratch-only checks and targeted retries survive real schema valid
     f.restore();
   }
 });
+
+test('acting phase reports Shell result only for piped validators after edits, and ignores non-validators', async () => {
+  const f = fixture({});
+  try {
+    await f.execute({ id: 'new', name: 'write_file', arguments: { path: 'src/app.ts', content: 'export const ok = true;\n' } });
+    f.append({ type: 'phase.changed', run: f.run, phase: 'acting', reason: 'pending_mutation_call' });
+    assert.equal(f.aggregate().phase, 'acting');
+    f.action({ name: 'run_command', arguments: { command: 'cargo check 2>&1 | tail -20', cwd: '.', description: 'Check Rust build.' } });
+    const pipedValidator = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(pipedValidator.status, 'succeeded');
+    assert.match(pipedValidator.modelContent, /Shell result only \(pipeline_exit_status_ambiguous\)/);
+    f.action({ name: 'run_command', arguments: { command: 'ls -la | head -20', cwd: '.', description: 'List files.' } });
+    const ordinaryShell = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(ordinaryShell.status, 'succeeded');
+    assert.doesNotMatch(ordinaryShell.modelContent, /Shell result only/);
+  } finally {
+    f.restore();
+  }
+});
+
+test('isolated test output_mismatch reports exact stdout diff and inherited retry expectation', async () => {
+  const f = fixture({ objective: 'Check stdout mismatch details.' });
+  const previous = { isolatedTestPreflight: ipc.isolatedTestPreflight, runIsolatedTest: ipc.runIsolatedTest };
+  try {
+    f.state.autoApproveTools = true;
+    f.state.autoApproveToolScopes = ['shell'];
+    const name = 'run_isolated_test';
+    ipc.isolatedTestPreflight = async (_workspace, request) => ({
+      command: request.command, decision: 'ask', segmentDecisions: [], requiresApproval: true,
+      requestDigest: runtime.runtimeV2EvidenceVersion(request),
+    });
+    ipc.runIsolatedTest = async (_workspace, request, approval) => ({
+      requestDigest: approval.requestDigest, success: true, exitCode: 0, timedOut: false, canceled: false,
+      stdout: 'ALL_OK\n', stderr: '',
+      sources: request.sources, stdoutTruncated: false, stderrTruncated: false, sourcesCurrent: true, cleanup: { verified: true },
+    });
+    f.action({ name, arguments: { description: 'Run check', command: 'python3 check.py',
+      files: [{ path: 'check.py', content: 'print("ALL_OK")' }], expected_stdout: 'ALL_OK' } });
+    const first = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(first.isolatedTest?.outcome, 'output_mismatch');
+    const firstHeader = JSON.parse(first.modelContent.split('\n')[1]);
+    assert.deepEqual(firstHeader.output_mismatch, {
+      expected_stdout: 'ALL_OK',
+      actual_stdout: 'ALL_OK\n',
+      trailing_newline_only: true,
+      inherited_from_retry: false,
+    });
+    assert.match(first.modelContent, /trailing newline/);
+    f.action({ name, arguments: { description: 'Retry check', command: 'python3 check.py',
+      retry_from: first.isolatedTest.fixtureId } });
+    const second = await f.execute((await f.request()).toolCalls[0]);
+    const secondHeader = JSON.parse(second.modelContent.split('\n')[1]);
+    assert.equal(secondHeader.output_mismatch.inherited_from_retry, true);
+    assert.match(second.modelContent, /inherited from retry_from/);
+  } finally {
+    Object.assign(ipc, previous);
+    f.restore();
+  }
+});

@@ -1,12 +1,18 @@
 import {
   RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
   RuntimeContextBudgetExceededError,
+  RuntimeMemoryBudgetInsufficientError,
   isRuntimeContextBudgetExceededError,
+  isRuntimeMemoryBudgetInsufficientError,
 } from "./runtimeContextBudgetError";
 export {
   RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
   RuntimeContextBudgetExceededError,
+  RuntimeMemoryBudgetInsufficientError,
   isRuntimeContextBudgetExceededError,
+  isRuntimeMemoryBudgetInsufficientError,
 };
 
 import { invoke } from "@tauri-apps/api/core";
@@ -25,6 +31,7 @@ import {
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
 const MIN_CONTEXT_TOKENS = 4_096;
+const LOW_MEMORY_CONSTRAINED_CONTEXT_TOKENS = 8_192;
 const MAX_DISCOVERED_CONTEXT_TOKENS = 1_048_576;
 const CONTEXT_TOKEN_QUANTUM = 4_096;
 
@@ -46,10 +53,13 @@ export interface RuntimeContextBudget {
     | "configured"
     | "memory"
     | "provider_and_memory";
+  readonly capabilityContextLimit?: number;
   readonly providerContextLimit: number | null;
   readonly providerOutputLimit: number | null;
   readonly preserveAssistantReasoning: boolean | null;
   readonly availableMemoryBytes: number | null;
+  readonly totalMemoryBytes?: number | null;
+  readonly memoryPressureLevel?: SystemMemoryInfo["pressure_level"] | null;
 }
 
 export interface OpenAiLocalModelCapability {
@@ -229,6 +239,8 @@ export function computeRuntimeContextBudget(input: {
   readonly modelLoaded: boolean | null;
   readonly preserveAssistantReasoning?: boolean | null;
   readonly availableMemoryBytes: number | null;
+  readonly totalMemoryBytes?: number | null;
+  readonly memoryPressureLevel?: SystemMemoryInfo["pressure_level"] | null;
   readonly reservedOutputTokens?: number;
 }): RuntimeContextBudget {
   const configured = normalizeConfiguredContextLimit(
@@ -247,6 +259,18 @@ export function computeRuntimeContextBudget(input: {
       Number.isFinite(input.availableMemoryBytes)
       ? Math.max(0, input.availableMemoryBytes)
       : null;
+  const totalMemoryBytes =
+    typeof input.totalMemoryBytes === "number" &&
+      Number.isFinite(input.totalMemoryBytes) &&
+      input.totalMemoryBytes > 0
+      ? input.totalMemoryBytes
+      : null;
+  const memoryPressureLevel =
+    input.memoryPressureLevel === "normal" ||
+      input.memoryPressureLevel === "warning" ||
+      input.memoryPressureLevel === "critical"
+      ? input.memoryPressureLevel
+      : null;
   const contextLimit = availableMemoryBytes === null
     ? capabilityLimit
     : Math.min(
@@ -256,13 +280,18 @@ export function computeRuntimeContextBudget(input: {
   const providerOutputLimit = outputLimitFromModelRecord({
     max_output_tokens: input.providerOutputLimit,
   });
+  const defaultBudgets = computeContextBudgets(contextLimit);
   const requestedOutputBudget =
     input.reservedOutputTokens === undefined
-      ? providerOutputLimit ?? undefined
+      ? providerOutputLimit === null
+        ? undefined
+        : Math.min(defaultBudgets.outputBudget, providerOutputLimit)
       : providerOutputLimit === null
         ? input.reservedOutputTokens
         : Math.min(input.reservedOutputTokens, providerOutputLimit);
-  const budgets = computeContextBudgets(contextLimit, requestedOutputBudget);
+  const budgets = requestedOutputBudget === undefined
+    ? defaultBudgets
+    : computeContextBudgets(contextLimit, requestedOutputBudget);
   const source = canUseProviderCapacity
     ? "provider_and_memory"
     : contextLimit < configured
@@ -275,6 +304,7 @@ export function computeRuntimeContextBudget(input: {
     inputBudget: budgets.inputBudget,
     readWindowChars: readWindowCharsForInputBudget(budgets.inputBudget),
     source,
+    capabilityContextLimit: capabilityLimit,
     providerContextLimit,
     providerOutputLimit,
     preserveAssistantReasoning:
@@ -282,7 +312,40 @@ export function computeRuntimeContextBudget(input: {
         ? input.preserveAssistantReasoning
         : null,
     availableMemoryBytes,
+    totalMemoryBytes,
+    memoryPressureLevel,
   };
+}
+
+export function isMemoryConstrainedRuntimeBudget(
+  budget: RuntimeContextBudget | null | undefined,
+): boolean {
+  if (!budget || budget.availableMemoryBytes === null) return false;
+  const capabilityLimit = budget.capabilityContextLimit ?? budget.providerContextLimit;
+  if (typeof capabilityLimit !== "number" || !(budget.contextLimit < capabilityLimit)) {
+    return false;
+  }
+  return (
+    budget.memoryPressureLevel === "critical" ||
+    budget.memoryPressureLevel === "warning" ||
+    budget.contextLimit <= LOW_MEMORY_CONSTRAINED_CONTEXT_TOKENS
+  );
+}
+
+export function reclassifyMemoryConstrainedBudgetError(
+  error: unknown,
+  budget: RuntimeContextBudget | null | undefined,
+): unknown {
+  if (!isRuntimeContextBudgetExceededError(error) || !isMemoryConstrainedRuntimeBudget(budget)) {
+    return error;
+  }
+  const availableGb = budget && budget.availableMemoryBytes !== null
+    ? `${(budget.availableMemoryBytes / GIB).toFixed(2)} GiB`
+    : "unknown";
+  const pressure = budget?.memoryPressureLevel ?? "unknown";
+  return new RuntimeMemoryBudgetInsufficientError(
+    `RUNTIME_MEMORY_BUDGET_INSUFFICIENT: available system memory (${availableGb}, pressure=${pressure}) constrained local context to ${budget?.contextLimit ?? 0} tokens (model/config capability ${budget?.capabilityContextLimit ?? budget?.providerContextLimit ?? 0}) and cannot fit the Run request`,
+  );
 }
 
 /**
@@ -684,6 +747,18 @@ export async function resolveRuntimeContextBudget(
   const availableMemoryBytes = memory.status === "fulfilled"
     ? memory.value.available_bytes ?? Number(memory.value.available_gb) * GIB
     : null;
+  const rawTotalMemoryBytes = memory.status === "fulfilled"
+    ? memory.value.total_bytes ?? Number(memory.value.total_gb) * GIB
+    : null;
+  const totalMemoryBytes =
+    typeof rawTotalMemoryBytes === "number" &&
+      Number.isFinite(rawTotalMemoryBytes) &&
+      rawTotalMemoryBytes > 0
+      ? rawTotalMemoryBytes
+      : null;
+  const memoryPressureLevel = memory.status === "fulfilled"
+    ? memory.value.pressure_level ?? null
+    : null;
   const modelCapability = capability.status === "fulfilled" ? capability.value : null;
   if (refreshFrom && (
     !modelCapability?.loaded || !modelCapability.providerContextLimit ||
@@ -698,5 +773,7 @@ export async function resolveRuntimeContextBudget(
     preserveAssistantReasoning:
       modelCapability?.preserveAssistantReasoning ?? refreshFrom?.preserveAssistantReasoning,
     availableMemoryBytes,
+    totalMemoryBytes,
+    memoryPressureLevel,
   });
 }

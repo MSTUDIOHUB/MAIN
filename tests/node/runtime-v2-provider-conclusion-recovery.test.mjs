@@ -1053,3 +1053,30 @@ test("Editor tasks receive the workspace CLI route without naming a tool, loadin
     });
   }
 });
+
+test("non_actionable_response recovery suppresses live public prose streaming when prose cannot conclude the turn", async () => {
+  await withStreamFixture("omlx", (_count, callbacks) => {
+    callbacks.onPublicText?.("Repeated unaccepted report that should not flash in UI");
+    return completedStream();
+  }, async (fixture) => {
+    const tools = [{ type: "function", function: { name: "run_command", description: "run", parameters: { type: "object", properties: {} } } }];
+    const cmd = command("validate", {
+      recoveryPressure: { schemaVersion: "runtime-v2-provider-recovery.v1", reason: "non_actionable_response", occurrence: 2, stage: "alternative" },
+    });
+    const publicTexts = [];
+    const originalStream = streaming.streamChatCompletion;
+    streaming.streamChatCompletion = async (_messages, _settings, callbacks) => {
+      publicTexts.push(typeof callbacks.onPublicText === "function");
+      callbacks.onPublicText?.("Should not be emitted");
+      return completedStream();
+    };
+    try {
+      await request.requestRuntimeV2ProviderOnce({
+        live: fixture.live, ports: fixture, command: cmd, tools, textEnvelope: false, toolChoice: null, signal: new AbortController().signal,
+      });
+      assert.deepEqual(publicTexts, [false]);
+    } finally {
+      streaming.streamChatCompletion = originalStream;
+    }
+  });
+});

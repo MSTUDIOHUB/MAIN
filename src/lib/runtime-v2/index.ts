@@ -17,6 +17,7 @@ export * from "./planContinuationBaseline";
 export * from "./planExecution";
 export * from "./planSubagentAuthorization";
 export * from "./ports";
+export * from "./progressCommentary";
 export * from "./projection";
 export * from "./providerAnswer";
 export * from "./providerLane";

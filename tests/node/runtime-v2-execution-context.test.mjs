@@ -392,7 +392,7 @@ test("optional collaboration advertises only tools actionable in this request", 
     const hint = { primaryEvidence: [{ id: "E1", path: "src/branch.ts" }] };
     const selected = collaborationSurfaceFixture(mode, { delegationHints: [hint] });
     assert.ok(selected.includes("spawn_subagent"), `${mode} exposes the evidenced proposal`);
-    assert.ok(!selected.includes("wait_subagents"), `${mode} has no task to join`);
+    assert.ok(selected.includes("wait_subagents"), `${mode} stabilizes wait_subagents alongside spawn_subagent`);
     assert.ok(!selected.includes("browser_evaluate"), "ordinary extensions still require discovery");
     assert.ok(selected.includes("read_file"));
     assert.equal(selected.includes("write_file"), mode !== "analyze", "analysis remains read-only");
@@ -413,8 +413,49 @@ test("compact collaboration tools honor eligible scope, active children, and wor
     assert.ok(!baseline.includes("wait_subagents"));
     assert.deepEqual(collaborationSurfaceFixture(mode, { collaborationPreferred: false, collaborationRequiresProposal: true }), baseline,
       "allowed optional collaboration still needs a proposal scope");
-    assert.deepEqual(collaborationSurfaceFixture(mode, { activeSubagents: [{ id: "active-child" }] }).filter(name => /subagent/.test(name)), ["wait_subagents"]);
-    assert.deepEqual(collaborationSurfaceFixture(mode, { collaborationRequired: true }).filter(name => /subagent/.test(name)), ["spawn_subagent"]);
+    assert.deepEqual(collaborationSurfaceFixture(mode, { activeSubagents: [{ id: "active-child" }] }).filter(name => /subagent/.test(name)), ["spawn_subagent", "wait_subagents"]);
+    assert.deepEqual(collaborationSurfaceFixture(mode, { activeSubagents: [{ id: "active-child" }], remainingSubagentCapacity: 0 }).filter(name => /subagent/.test(name)), ["wait_subagents"]);
+    assert.deepEqual(collaborationSurfaceFixture(mode, { collaborationRequired: true }).filter(name => /subagent/.test(name)), ["spawn_subagent", "wait_subagents"]);
+    const baseSpawnChoice = {
+      collaborationRequiresProposal: true,
+      modelDelegationAllowed: true,
+      remainingSubagentCapacity: 1,
+      delegationSourceTargets: [{ path: "a.ts", id: "a" }, { path: "b.ts", id: "b" }],
+    };
+    const spawnDef = executionToolDefinitions.runtimeV2ToolDefinitions().find(tool => tool.function.name === "spawn_subagent");
+    const waitDef = executionToolDefinitions.runtimeV2ToolDefinitions().find(tool => tool.function.name === "wait_subagents");
+    const toolsAtOpen = providerTools.selectRuntimeV2ProviderToolDefinitions({
+      ports: { context: { runWorkspace: "/fixture" } },
+      command: { ...command("observing"), payload: { ...baseSpawnChoice, mode, collaborationAllowed: true } },
+      available: [spawnDef, waitDef],
+    }).filter(tool => /subagent/.test(tool.function.name));
+    const toolsWhileFull = providerTools.selectRuntimeV2ProviderToolDefinitions({
+      ports: { context: { runWorkspace: "/fixture" } },
+      command: { ...command("observing"), payload: {
+        ...baseSpawnChoice,
+        mode,
+        collaborationAllowed: true,
+        modelDelegationAllowed: false,
+        proactiveSkipReason: "slots_in_use",
+        activeSubagents: [{ id: "active-child" }],
+      } },
+      available: [spawnDef, waitDef],
+    }).filter(tool => /subagent/.test(tool.function.name));
+    const toolsAfterSettled = providerTools.selectRuntimeV2ProviderToolDefinitions({
+      ports: { context: { runWorkspace: "/fixture" } },
+      command: { ...command("observing"), payload: {
+        ...baseSpawnChoice,
+        mode,
+        collaborationAllowed: true,
+        modelDelegationAllowed: false,
+        allSubagentsSettled: true,
+        settledSubagentCount: 1,
+      } },
+      available: [spawnDef, waitDef],
+    }).filter(tool => /subagent/.test(tool.function.name));
+    assert.deepEqual(toolsAtOpen.map(t => t.function.name), ["spawn_subagent", "wait_subagents"]);
+    assert.deepEqual(toolsWhileFull, toolsAtOpen, `${mode} keeps identical collaboration schema while slots are in use`);
+    assert.deepEqual(toolsAfterSettled, toolsAtOpen, `${mode} keeps identical collaboration schema after children settle`);
   }
   for (const [mode, options] of [
     ["chat", { workspace: "" }],
@@ -8261,7 +8302,8 @@ test("parent requests receive the exact live project-rule snapshot, not legacy m
   assert.match(runtimeSystem, /directory "src"/);
   const projected = providerHistory.providerHistory(live, ports, null, true);
   const afterEdit = projected.messages[0].content;
-  assert.doesNotMatch(afterEdit, /SHALLOW TOPOLOGY|directory "src"/);
+  assert.equal(afterEdit, runtimeSystem, "messages[0] stays byte-immutable after workspace mutations for KV cache stability");
+  assert.match(afterEdit, /SHALLOW TOPOLOGY|directory "src"/);
   assert.match(afterEdit, /language="TypeScript"/);
   assert.match(afterEdit, /Keep the toolbar public API stable/);
   assert.equal(live.messages[0].content, runtimeSystem, "the admission transcript remains unchanged");
@@ -12601,4 +12643,108 @@ test("verifiedUnchangedWorkspaceVersions preserves matching source lease across 
     }],
   });
   assert.equal(drifted.invalidatedSourceReadToolCallIds.has("call-read-ignore"), true);
+});
+
+test("latestSameRunCreatedFileVersion allows deleting same-Run created files and rejects pre-existing or shell-mutated files", () => {
+  const { latestSameRunCreatedFileVersion } = loadTs("src/store/runtimeV2/executionMutationPreflight.ts");
+  const run = { sessionKey: "/tmp/ws:1", sessionEpoch: "e1", turnId: "t1", runId: "r1", parentRunId: null, attemptId: "a1" };
+  const v1 = `sha256-${"a".repeat(64)}`;
+  const v2 = `sha256-${"b".repeat(64)}`;
+  const ws = "/tmp/ws";
+
+  // Created in this Run -> returns exact version even without source read lease.
+  const created = {
+    run: { identity: run, phase: "acting", status: "running" },
+    events: [{
+      type: "tool.completed", sequence: 1, run, idempotencyKey: "w1", status: "succeeded",
+      effectKind: "workspace_change",
+      mutationRequests: [{ target: "tmp/_helper.py", operation: "create" }],
+      evidence: [{ id: "M1", kind: "mutation", target: "tmp/_helper.py", version: v1 }],
+    }],
+  };
+  assert.equal(latestSameRunCreatedFileVersion(created, "tmp/_helper.py", ws), v1);
+
+  // Modified later in this Run -> returns updated version.
+  const modified = {
+    ...created,
+    events: [...created.events, {
+      type: "tool.completed", sequence: 2, run, idempotencyKey: "w2", status: "succeeded",
+      effectKind: "workspace_change",
+      mutationRequests: [{ target: "tmp/_helper.py", operation: "modify" }],
+      evidence: [{ id: "M2", kind: "mutation", target: "tmp/_helper.py", version: v2 }],
+    }],
+  };
+  assert.equal(latestSameRunCreatedFileVersion(modified, "tmp/_helper.py", ws), v2);
+
+  // Pre-existing file modified (not created) in this Run -> undefined (still requires visible source lease).
+  const preExisting = {
+    run: { identity: run, phase: "acting", status: "running" },
+    events: [{
+      type: "tool.completed", sequence: 1, run, idempotencyKey: "w1", status: "succeeded",
+      effectKind: "workspace_change",
+      mutationRequests: [{ target: "src/app.ts", operation: "modify" }],
+      evidence: [{ id: "M1", kind: "mutation", target: "src/app.ts", version: v1 }],
+    }],
+  };
+  assert.equal(latestSameRunCreatedFileVersion(preExisting, "src/app.ts", ws), undefined);
+
+  // External shell changed it -> invalidated back to undefined.
+  const shellChanged = {
+    ...created,
+    events: [...created.events, {
+      type: "tool.completed", sequence: 3, run, idempotencyKey: "sh1", status: "succeeded",
+      effectKind: "external_operation", evidence: [],
+      observedWorkspaceVersions: [{ target: "tmp/_helper.py", previousVersion: v1, version: v2 }],
+    }],
+  };
+  assert.equal(latestSameRunCreatedFileVersion(shellChanged, "tmp/_helper.py", ws), undefined);
+
+  // Already deleted -> undefined.
+  const deleted = {
+    ...created,
+    events: [...created.events, {
+      type: "tool.completed", sequence: 4, run, idempotencyKey: "d1", status: "succeeded",
+      effectKind: "workspace_change",
+      mutationRequests: [{ target: "tmp/_helper.py", operation: "delete" }],
+      evidence: [],
+    }],
+  };
+  assert.equal(latestSameRunCreatedFileVersion(deleted, "tmp/_helper.py", ws), undefined);
+});
+
+test("buildRuntimeV2DecisionView folds superseded wait_command_job polls per job_id", () => {
+  const { buildRuntimeV2DecisionView } = loadTs("src/store/runtimeV2/executionProviderDecisionView.ts");
+  const msgs = [
+    { role: "system", content: "[MAIN RUNTIME V2] test" },
+    { role: "user", content: "Download model and verify." },
+    { role: "assistant", content: "", tool_calls: [{ id: "wait-1", type: "function", function: { name: "wait_command_job", arguments: JSON.stringify({ job_id: "job-A" }) } }] },
+    { role: "tool", tool_call_id: "wait-1", content: "job_id: job-A\nstatus: running\nbytes_delta: 100" },
+    { role: "assistant", content: "", tool_calls: [{ id: "wait-2", type: "function", function: { name: "wait_command_job", arguments: JSON.stringify({ job_id: "job-B" }) } }] },
+    { role: "tool", tool_call_id: "wait-2", content: "job_id: job-B\nstatus: running\nbytes_delta: 50" },
+    { role: "assistant", content: "", tool_calls: [{ id: "wait-3", type: "function", function: { name: "wait_command_job", arguments: JSON.stringify({ job_id: "job-A" }) } }] },
+    { role: "tool", tool_call_id: "wait-3", content: "job_id: job-A\nstatus: running\nbytes_delta: 500" },
+    { role: "assistant", content: "", tool_calls: [{ id: "read-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "src/a.ts" }) } }] },
+    { role: "tool", tool_call_id: "read-1", content: "ok" },
+  ];
+  const projected = buildRuntimeV2DecisionView(msgs);
+  const retainedCallIds = projected.flatMap((m) => m.role === "tool" ? [m.tool_call_id] : []);
+  assert.equal(retainedCallIds.includes("wait-1"), false, "earlier poll for job-A should be folded");
+  assert.equal(retainedCallIds.includes("wait-2"), true, "latest poll for job-B should be kept");
+  assert.equal(retainedCallIds.includes("wait-3"), true, "latest poll for job-A should be kept");
+});
+
+test("wait_command_job is dynamically gated on activeCommandJobs", () => {
+  const { selectRuntimeV2ProviderToolDefinitions } = loadTs("src/store/runtimeV2/executionProviderTools.ts");
+  const { runtimeV2ToolDefinitions } = loadTs("src/store/runtimeV2/executionToolDefinitions.ts");
+  const { createRuntimeV2LiveExecutionState } = loadTs("src/store/runtimeV2/executionTypes.ts");
+  const available = runtimeV2ToolDefinitions({}, null);
+  const live = createRuntimeV2LiveExecutionState();
+  const baseCommand = { kind: "request_model", phase: "acting", run: { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" }, payload: { mode: "execute" } };
+  const ports = { context: { runWorkspace: "/tmp/ws", runSessionKey: "s", phaseLanguage: "en" }, live, get: () => ({}), now: () => 1, nextId: (s) => s, logStoreEvent() {} };
+  const idleNames = selectRuntimeV2ProviderToolDefinitions({ ports, command: baseCommand, available, aggregate: { strategy: "execute", objective: { text: "run dl" }, subagents: [], events: [] }, hasWorkspace: true, sessionKey: "s", objectiveText: "run dl" }).map((t) => t.function.name);
+  assert.equal(idleNames.includes("wait_command_job"), false, "wait_command_job must not add idle schema tax");
+
+  live.activeCommandJobs.set("job-1", { command: "uv run dl.py", startedAt: 1 });
+  const activeNames = selectRuntimeV2ProviderToolDefinitions({ ports, command: baseCommand, available, aggregate: { strategy: "execute", objective: { text: "run dl" }, subagents: [], events: [] }, hasWorkspace: true, sessionKey: "s", objectiveText: "run dl" }).map((t) => t.function.name);
+  assert.equal(activeNames.includes("wait_command_job"), true, "wait_command_job must appear once a background job is active");
 });

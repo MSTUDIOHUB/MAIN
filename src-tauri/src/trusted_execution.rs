@@ -203,6 +203,15 @@ pub(crate) fn inspect_shell_command_with_access(
     workspace_root: Option<&Path>,
     access: FileSystemAccess,
 ) -> Result<TrustedShellInspection, ShellValidationError> {
+    inspect_shell_command_with_context(command, workspace_root, None, access)
+}
+
+pub(crate) fn inspect_shell_command_with_context(
+    command: &str,
+    workspace_root: Option<&Path>,
+    working_directory: Option<&Path>,
+    access: FileSystemAccess,
+) -> Result<TrustedShellInspection, ShellValidationError> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err(ShellValidationError::critical(
@@ -225,7 +234,7 @@ pub(crate) fn inspect_shell_command_with_access(
     let mut overall_risk = TrustedExecutionRisk::Low;
     for (raw, connector_after) in raw_segments {
         let (words, redirections) = parse_segment_words_and_redirections(&raw, access)?;
-        validate_segment_semantics(&raw, &words, workspace_root, access)?;
+        validate_segment_semantics(&raw, &words, workspace_root, working_directory, access)?;
         let risk = if !redirections.is_empty() {
             TrustedExecutionRisk::High
         } else if connector_after.is_some() {
@@ -625,7 +634,7 @@ fn parse_segment_words_and_redirections(
             } else {
                 // Redirects are checked separately during execution. Keeping
                 // them out of argv preserves the executable in ">log rm file".
-                validate_workspace_path_token(&target, segment, true, None, access)?;
+                validate_workspace_path_token(&target, segment, true, None, None, access)?;
                 source_fd
             };
             redirections.push(ShellRedirection {
@@ -755,6 +764,7 @@ fn validate_segment_semantics(
     segment: &str,
     words: &[String],
     workspace_root: Option<&Path>,
+    working_directory: Option<&Path>,
     access: FileSystemAccess,
 ) -> Result<(), ShellValidationError> {
     let executable_index = executable_index(words);
@@ -804,11 +814,13 @@ fn validate_segment_semantics(
         ));
     }
 
-    for word in words {
-        if is_delete_switch(access, &words[executable_index], word) {
+    for (index, word) in words.iter().enumerate() {
+        if is_delete_switch(access, &words[executable_index], word)
+            || is_null_device_output_argument(words, index)
+        {
             continue;
         }
-        validate_workspace_path_token(word, segment, false, workspace_root, access)?;
+        validate_workspace_path_token(word, segment, false, workspace_root, working_directory, access)?;
     }
     Ok(())
 }
@@ -860,6 +872,7 @@ fn validate_workspace_path_token(
     segment: &str,
     redirection: bool,
     workspace_root: Option<&Path>,
+    working_directory: Option<&Path>,
     access: FileSystemAccess,
 ) -> Result<(), ShellValidationError> {
     if redirection && is_null_device_redirection(word) {
@@ -876,6 +889,12 @@ fn validate_workspace_path_token(
         return Ok(());
     }
     let path = Path::new(&candidate);
+    let has_parent_dir = candidate
+        .split(['/', '\\'])
+        .any(|component| component == "..")
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir));
     let trusted_absolute = match access {
         FileSystemAccess::Full => is_local_absolute(path),
         FileSystemAccess::Workspace => {
@@ -886,15 +905,20 @@ fn validate_workspace_path_token(
                 })
         }
     };
+    let trusted_relative_parent = access == FileSystemAccess::Workspace
+        && !redirection
+        && !path.is_absolute()
+        && !is_windows_absolute_path(&candidate)
+        && !candidate.starts_with('~')
+        && has_parent_dir
+        && workspace_root.zip(working_directory).is_some_and(|(root, cwd)| {
+            resolve_relative_path_within_workspace(root, cwd, path, WorkspacePathMode::AllowMissing)
+                .is_ok()
+        });
     let escapes = ((path.is_absolute() || is_windows_absolute_path(&candidate))
         && !trusted_absolute)
         || candidate.starts_with('~')
-        || candidate
-            .split(['/', '\\'])
-            .any(|component| component == "..")
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
+        || (has_parent_dir && !trusted_relative_parent)
         || (!trusted_absolute
             && path
                 .components()
@@ -934,11 +958,51 @@ fn is_null_device_redirection(target: &str) -> bool {
     }
 }
 
+/// Allow the platform null device only when explicitly paired with an output
+/// sink flag (e.g. `curl -o /dev/null`, `--output=/dev/null`). Positional
+/// reads such as `cat /dev/null` remain subject to workspace containment.
+fn is_null_device_output_argument(words: &[String], index: usize) -> bool {
+    let Some(word) = words.get(index) else {
+        return false;
+    };
+    if let Some(value) = long_option_value(word) {
+        let name = word
+            .strip_prefix("--")
+            .and_then(|rest| rest.split_once('='))
+            .map(|(flag, _)| flag);
+        return matches!(name, Some("output")) && is_null_device_redirection(value);
+    }
+    if let Some(attached) = word.strip_prefix("-o") {
+        if !attached.is_empty() {
+            return is_null_device_redirection(attached);
+        }
+    }
+    if is_null_device_redirection(word) && index > 0 {
+        return matches!(words[index - 1].as_str(), "-o" | "--output");
+    }
+    false
+}
+
+fn long_option_value(word: &str) -> Option<&str> {
+    let rest = word.strip_prefix("--")?;
+    let (flag, value) = rest.split_once('=')?;
+    if flag.is_empty()
+        || !flag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return None;
+    }
+    Some(value)
+}
+
 fn normalized_workspace_path_candidate(word: &str) -> Option<String> {
-    let mut candidate = word
-        .strip_prefix("--")
-        .and_then(|value| value.split_once('=').map(|(_, path)| path))
-        .or_else(|| word.split_once('=').map(|(_, value)| value))
+    let mut candidate = long_option_value(word)
+        .or_else(|| {
+            is_environment_assignment(word)
+                .then(|| word.split_once('=').map(|(_, value)| value))
+                .flatten()
+        })
         .unwrap_or(word);
     if candidate.starts_with('-') {
         // For compact short options such as `-Cpath` or `-Ipath`, remove only
@@ -1134,6 +1198,122 @@ pub fn resolve_workspace_working_directory(
     Ok(trusted)
 }
 
+pub(crate) fn resolve_relative_path_within_workspace(
+    workspace_root: &Path,
+    working_directory: &Path,
+    relative_arg: &Path,
+    mode: WorkspacePathMode,
+) -> Result<TrustedWorkspacePath, WorkspacePathError> {
+    let canonical_root = canonical_workspace_root(workspace_root)?;
+    let canonical_cwd = resolve_workspace_working_directory(&canonical_root, working_directory)?
+        .path()
+        .to_path_buf();
+    let arg_text = relative_arg.to_string_lossy();
+    if relative_arg.is_absolute()
+        || is_windows_absolute_path(&arg_text)
+        || arg_text.starts_with('~')
+    {
+        return Err(WorkspacePathError::Escape {
+            path: relative_arg.to_path_buf(),
+        });
+    }
+    let mut current = canonical_cwd;
+    let mut missing = false;
+    for component in relative_arg.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(WorkspacePathError::Escape {
+                    path: relative_arg.to_path_buf(),
+                });
+            }
+            Component::ParentDir => {
+                if current == canonical_root {
+                    return Err(WorkspacePathError::Escape {
+                        path: relative_arg.to_path_buf(),
+                    });
+                }
+                if !current.pop() {
+                    return Err(WorkspacePathError::Escape {
+                        path: relative_arg.to_path_buf(),
+                    });
+                }
+                ensure_path_within_root(&canonical_root, &current)?;
+                if !missing {
+                    match fs::symlink_metadata(&current) {
+                        Ok(_) => {
+                            current = fs::canonicalize(&current).map_err(|error| {
+                                WorkspacePathError::Io {
+                                    path: current.clone(),
+                                    message: error.to_string(),
+                                }
+                            })?;
+                            ensure_path_within_root(&canonical_root, &current)?;
+                        }
+                        Err(error) if is_absent_metadata_error(&error) => {
+                            missing = true;
+                        }
+                        Err(error) => {
+                            return Err(WorkspacePathError::Io {
+                                path: current,
+                                message: error.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            Component::Normal(part) => {
+                current.push(part);
+                if !missing {
+                    if is_absent_path_component(part) {
+                        missing = true;
+                    } else {
+                        match fs::symlink_metadata(&current) {
+                            Ok(_) => {
+                                current = fs::canonicalize(&current).map_err(|error| {
+                                    WorkspacePathError::Io {
+                                        path: current.clone(),
+                                        message: error.to_string(),
+                                    }
+                                })?;
+                                ensure_path_within_root(&canonical_root, &current)?;
+                            }
+                            Err(error) if is_absent_metadata_error(&error) => {
+                                missing = true;
+                            }
+                            Err(error) => {
+                                return Err(WorkspacePathError::Io {
+                                    path: current,
+                                    message: error.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if mode == WorkspacePathMode::Existing && missing {
+        return Err(WorkspacePathError::Missing { path: current });
+    }
+    ensure_path_within_root(&canonical_root, &current)?;
+    Ok(TrustedWorkspacePath {
+        canonical_root,
+        resolved_path: current,
+        mode,
+    })
+}
+
+fn is_absent_path_component(part: &std::ffi::OsStr) -> bool {
+    part.len() > 255
+}
+
+fn is_absent_metadata_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || error.kind() == std::io::ErrorKind::InvalidFilename
+        || matches!(error.raw_os_error(), Some(36 | 63 | 206))
+}
+
 // The caller has already rejected parent, root and prefix components.
 // Resolve existing ancestors from the root. Once an ancestor is absent,
 // the remaining text cannot point through a workspace symlink, and may be
@@ -1146,8 +1326,12 @@ fn resolve_missing_workspace_path(
     let mut components = relative.components();
     while let Some(part) = components.next() {
         resolved.push(part);
+        if is_absent_path_component(part.as_os_str()) {
+            resolved.extend(components);
+            break;
+        }
         match fs::symlink_metadata(&resolved) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if is_absent_metadata_error(&error) => {
                 resolved.extend(components);
                 break;
             }
@@ -1264,16 +1448,34 @@ pub(crate) fn prepare_shell_execution_with_access(
     command: &str,
     access: FileSystemAccess,
 ) -> Result<PreparedTrustedShellExecution, TrustedExecutionError> {
-    let inspection = inspect_shell_command_with_access(command, Some(workspace_root), access)?;
     let trusted_working_directory = resolve_workspace_working_directory(
         access.root_for(workspace_root, working_directory),
         working_directory,
+    )?;
+    let inspection = inspect_shell_command_with_context(
+        command,
+        Some(workspace_root),
+        Some(trusted_working_directory.path()),
+        access,
     )?;
     // Relative paths keep their existing containment checks. A caller can
     // select another directory explicitly, without changing the workspace.
     let cwd = trusted_working_directory.path();
     let validate_path = |argument: &str| {
         let path = Path::new(argument);
+        if access == FileSystemAccess::Workspace
+            && !path.is_absolute()
+            && path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return resolve_relative_path_within_workspace(
+                workspace_root,
+                cwd,
+                path,
+                WorkspacePathMode::AllowMissing,
+            );
+        }
         let root = if access == FileSystemAccess::Full
             && !path.is_absolute()
             && !cwd.starts_with(workspace_root)
@@ -1287,7 +1489,9 @@ pub(crate) fn prepare_shell_execution_with_access(
     for segment in &inspection.segments {
         let executable_index = executable_index(&segment.words);
         for (index, word) in segment.words.iter().enumerate() {
-            if is_delete_switch(access, &segment.words[executable_index], word) {
+            if is_delete_switch(access, &segment.words[executable_index], word)
+                || is_null_device_output_argument(&segment.words, index)
+            {
                 continue;
             }
             let Some(candidate) = normalized_workspace_path_candidate(word) else {
@@ -2223,5 +2427,96 @@ for item in json.load(sys.stdin)['data']['items']:
             0,
             "timed-out descendant process must not survive its execution group"
         );
+    }
+
+    #[test]
+    fn subdirectory_relative_parent_paths_within_workspace_are_allowed_and_escapes_rejected() {
+        let temp = workspace();
+        let root = temp.path().join("project");
+        let sub = root.join("workers/asr-worker");
+        let resources = root.join("resources");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&resources).unwrap();
+        fs::write(resources.join("glossary.json"), "{}").unwrap();
+
+        let cmd = "python3 main.py --glossary ../../resources/glossary.json";
+        inspect_shell_command(cmd).expect_err("unbound inspection must stay strict");
+        prepare_trusted_shell_execution(&root, &sub, cmd)
+            .expect("relative parent path resolving inside workspace should be allowed");
+
+        let guard = crate::harness::permissions::PermissionGuard::for_run_command(
+            &root,
+            FileSystemAccess::Workspace,
+        )
+        .unwrap()
+        .with_working_directory(Some(fs::canonicalize(&sub).unwrap()));
+        let decision = guard.inspect(cmd);
+        assert_ne!(
+            decision.decision,
+            crate::harness::permissions::PermissionDecisionKind::Deny,
+            "PermissionGuard with subdir cwd must allow workspace-contained .."
+        );
+
+        prepare_trusted_shell_execution(&root, &sub, "cat ../../../outside.txt")
+            .expect_err("relative escape beyond workspace root must be rejected");
+        prepare_trusted_shell_execution(&root, &root, "cat ../outside.txt")
+            .expect_err("root-level parent traversal must be rejected");
+        prepare_trusted_shell_execution(&root, &sub, "echo ok > ../../resources/out.txt")
+            .expect_err("parent traversal in redirections must remain rejected");
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), sub.join("link")).unwrap();
+            prepare_trusted_shell_execution(&root, &sub, "cat link/../secret.txt")
+                .expect_err("symlink pointing outside workspace before .. must be rejected");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn null_device_argument_is_allowed_while_lookalikes_stay_rejected() {
+        let temp = workspace();
+        let root = temp.path();
+        for cmd in [
+            "curl -s -o /dev/null https://example.com",
+            "curl -s --output=/dev/null https://example.com",
+        ] {
+            prepare_trusted_shell_execution(root, root, cmd)
+                .unwrap_or_else(|error| panic!("{cmd}: {error}"));
+        }
+        prepare_trusted_shell_execution(root, root, "curl -s -o /dev/null/extra https://example.com")
+            .expect_err("subpath under /dev/null must be rejected");
+        prepare_trusted_shell_execution(root, root, "cat /dev/zero")
+            .expect_err("non-null device must be rejected");
+    }
+
+    #[test]
+    fn inline_python_with_equals_and_long_lines_is_not_misparsed_as_workspace_path() {
+        let temp = workspace();
+        let root = temp.path();
+        let py_eq = r#"python3 -c "
+import os
+for base in ['a/b', 'c/d']:
+    print('==', base)
+    if not os.path.isdir(base):
+        continue
+""#;
+        prepare_trusted_shell_execution(root, root, py_eq)
+            .expect("inline python containing == and / must not be split on =");
+
+        let long_line = format!("x = '{}' ; path = 'a/b'", "a".repeat(350));
+        let py_long = format!("python3 -c \"{long_line}\"");
+        prepare_trusted_shell_execution(root, root, &py_long)
+            .expect("long inline python line (>255 bytes) must not fail with ENAMETOOLONG");
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("esc")).unwrap();
+            let escape_cmd = format!("python3 -c \"esc/{}\"", "a".repeat(350));
+            prepare_trusted_shell_execution(root, root, &escape_cmd)
+                .expect_err("symlink prefix escape before a >255 byte tail must still fail");
+        }
     }
 }

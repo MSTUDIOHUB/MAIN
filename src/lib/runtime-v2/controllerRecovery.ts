@@ -16,7 +16,9 @@ import { deriveRuntimeV2ProviderRecoveryWindow } from "./decision";
 import {
   canRecordRuntimeV2Recovery,
   isRuntimeContextBudgetExceededError,
+  isRuntimeMemoryBudgetInsufficientError,
   RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
   runtimeV2ActionFingerprint,
   runtimeV2RecoveryScopeForCommandFailure,
 } from "./recovery";
@@ -192,7 +194,8 @@ export type RuntimeV2FailureRecoveryDecision =
       readonly reason:
         | "provider_transports_unavailable"
         | typeof PROVIDER_REQUEST_REJECTED
-        | typeof RUNTIME_CONTEXT_BUDGET_EXCEEDED;
+        | typeof RUNTIME_CONTEXT_BUDGET_EXCEEDED
+        | typeof RUNTIME_MEMORY_BUDGET_INSUFFICIENT;
       readonly publish: true;
     };
 
@@ -220,6 +223,18 @@ export function decideRuntimeV2CommandFailureRecovery(input: {
       scope: "context",
       fingerprint: `context:${runtimeV2ActionFingerprint(input.command)}`,
       reason: RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+      publish: true,
+    };
+  }
+  if (
+    input.command.kind === "request_model" &&
+    isRuntimeMemoryBudgetInsufficientError(input.error)
+  ) {
+    return {
+      kind: "hard_stop",
+      scope: "context",
+      fingerprint: `context:${runtimeV2ActionFingerprint(input.command)}`,
+      reason: RUNTIME_MEMORY_BUDGET_INSUFFICIENT,
       publish: true,
     };
   }
@@ -311,6 +326,7 @@ export async function applyRuntimeV2CommandFailure(input: {
   const failureReasonCode = typeof rawFailureCode === "string" && rawFailureCode.trim() ? rawFailureCode.trim() : undefined;
   const requestRejected = decision.kind === "hard_stop" && decision.reason === PROVIDER_REQUEST_REJECTED;
   const contextBudgetExceeded = decision.kind === "hard_stop" && decision.reason === RUNTIME_CONTEXT_BUDGET_EXCEEDED;
+  const memoryBudgetInsufficient = decision.kind === "hard_stop" && decision.reason === RUNTIME_MEMORY_BUDGET_INSUFFICIENT;
   const transientFailure = command.kind === "request_model" && decision.kind !== "lifecycle_boundary" &&
     !isRuntimeV2ProviderProtocolError(error) ? classifyProviderRequestFailure(error) : null;
   const providerRetryDelay = transientFailure?.kind === "transient" ? providerRetryDelayMs(
@@ -322,6 +338,7 @@ export async function applyRuntimeV2CommandFailure(input: {
     decision.kind === "lifecycle_boundary" ? undefined
       : requestRejected ? PROVIDER_REQUEST_REJECTED
       : contextBudgetExceeded ? RUNTIME_CONTEXT_BUDGET_EXCEEDED
+      : memoryBudgetInsufficient ? RUNTIME_MEMORY_BUDGET_INSUFFICIENT
       : providerRetryDelay !== undefined ? PROVIDER_REQUEST_TRANSIENT
       : failureReasonCode,
     providerRetryDelay,
@@ -333,7 +350,7 @@ export async function applyRuntimeV2CommandFailure(input: {
   } else if (decision.kind === "record") {
     await input.commit({ type: "recovery.recorded", run: state.run.identity,
       scope: decision.scope, fingerprint: decision.fingerprint });
-  } else if (decision.kind === "hard_stop" && !requestRejected && !contextBudgetExceeded) {
+  } else if (decision.kind === "hard_stop" && !requestRejected && !contextBudgetExceeded && !memoryBudgetInsufficient) {
     await input.commit({ type: "recovery.exhausted", run: state.run.identity,
       scope: decision.scope, fingerprint: decision.fingerprint, reason: decision.reason });
   }

@@ -142,3 +142,20 @@ test("recursive traces retain the original distinct frames and partial final cyc
   const unique = "at A\nat B\nat A\nat C\nat B\nOther\nOther";
   assert.equal(compactRecursiveTrace(unique), unique);
 });
+
+test("bindIsolatedTestRequest rejects overlapping files with retry_from sources and duplicate sources with actionable paths", () => {
+  const f = fixture();
+  const first = f.record(inputs);
+  assert.throws(
+    () => bindIsolatedTestRequest(f.state, { ...common, retry_from: first, files: [{ path, content: "dup" }] }),
+    /inherited from retry_from: lib\/queue\.js/,
+  );
+  assert.throws(
+    () => bindIsolatedTestRequest(f.state, { ...common, sources: [path], files: [{ path, content: "dup" }] }),
+    /overlap with workspace sources: lib\/queue\.js/,
+  );
+  assert.throws(
+    () => bindIsolatedTestRequest(f.state, { ...common, sources: [path, path] }),
+    /Duplicate source path\(s\): lib\/queue\.js/,
+  );
+});

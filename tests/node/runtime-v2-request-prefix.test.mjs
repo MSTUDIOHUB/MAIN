@@ -123,3 +123,100 @@ test("queued guidance reaches only the next v2 request and is retained once duri
   assert.deepEqual(requests.slice(1).map(request => request.filter(message => message.role === "user" && message.content === text).length), [1, 1]);
   assert.equal(live.messages.filter(message => message.content === text).length, 1);
 });
+
+test("workspace mutations preserve messages[0] baseline topology and report staleness at the frontier", () => {
+  const { providerHistory } = loadTs(path.join(process.cwd(), "src/store/runtimeV2/executionProviderHistory.ts"), new Map());
+  const { providerModeInstruction } = loadTs(path.join(process.cwd(), "src/store/runtimeV2/executionProviderInstruction.ts"), new Map());
+  const { createRuntimeV2LiveExecutionState } = loadTs(path.join(process.cwd(), "src/store/runtimeV2/executionTypes.ts"), new Map());
+  const live = createRuntimeV2LiveExecutionState();
+  const ports = {
+    get: () => ({ config: {}, conversationTurns: [{ id: "turn", userPrompt: "Update src/app.ts" }], agentMessages: [] }),
+    context: {
+      turnId: "turn",
+      runWorkspace: "/fixture",
+      phaseLanguage: "en",
+      runtimeRunIntent: "execute",
+      projectBaselineContext: {
+        kind: "project_baseline_context",
+        schemaVersion: 1,
+        parserVersion: 1,
+        fingerprints: { overall: "fp-1" },
+        workspace: { identity: "ws-1", canonicalPath: "/fixture", vcs: null },
+        anchors: [],
+        facts: { languages: [], packageManagers: [], runtimes: [], packages: [], scripts: [] },
+        topology: [{ path: "src/app.ts", kind: "file" }],
+        truncated: { anchors: false, topology: false, scripts: false },
+        omissions: [],
+        diagnostics: [],
+      },
+    },
+    live,
+  };
+  const before = providerHistory(live, ports, null, false).messages[0].content;
+  const after = providerHistory(live, ports, null, true).messages[0].content;
+  assert.equal(after, before, "workspaceMayHaveChanged must not mutate messages[0]");
+  assert.match(before, /\[SHALLOW TOPOLOGY\]/);
+  const frontier = providerModeInstruction(
+    { kind: "request_model", payload: { mode: "execute" } },
+    "",
+    { hasReadFile: true, hasMutation: true, hasSpawnSubagent: false, hasWaitSubagents: false, workspaceChange: "started", hasBaselineTopology: true },
+  );
+  assert.match(frontier, /Workspace files have changed since the turn-start baseline snapshot/i);
+});
+
+test("skipSessionToolUnlock prevents child tool execution from altering parent unlocked tool schemas", async () => {
+  const mocks = new Map([
+    ["@tauri-apps/api/core", { invoke: async () => [{ name: "a.ts", path: "a.ts", is_dir: false }] }],
+  ]);
+  const cache = new Map();
+  const { executeTool } = loadTs(path.join(process.cwd(), "src/lib/toolExecutor.ts"), mocks, cache);
+  const { filterToCoreAndUnlockedTools, clearUnlockedToolsForSession } = loadTs(path.join(process.cwd(), "src/lib/toolSearch.ts"), mocks, cache);
+  const sessionKey = "prefix-stability-child-session";
+  clearUnlockedToolsForSession(sessionKey);
+  const defs = [
+    "read_file", "write_file", "replace_in_file", "apply_patch", "grep_search", "glob_search", "run_command", "run_isolated_test", "tool_search", "list_directory",
+  ].map(name => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } } }));
+  const before = filterToCoreAndUnlockedTools(defs, { sessionKey }).map(d => d.function.name);
+  await executeTool("list_directory", { path: "." }, "/fixture", sessionKey, { skipSessionToolUnlock: true });
+  const afterChild = filterToCoreAndUnlockedTools(defs, { sessionKey }).map(d => d.function.name);
+  assert.deepEqual(afterChild, before, "skipSessionToolUnlock must keep parent tool list unchanged");
+  await executeTool("list_directory", { path: "." }, "/fixture", sessionKey);
+  const afterParent = filterToCoreAndUnlockedTools(defs, { sessionKey }).map(d => d.function.name);
+  assert.ok(afterParent.includes("list_directory"), "parent calls still unlock as before");
+  clearUnlockedToolsForSession(sessionKey);
+});
+
+test("boundRuntimeV2ProviderConversation keeps invalidated post-write source under budget and strips it on compaction", () => {
+  const { boundRuntimeV2ProviderConversation } = loadTs(path.join(process.cwd(), "src/store/runtimeV2/executionProviderDecisionView.ts"), new Map());
+  const { materializedRuntimeV2SourceCoverage } = loadTs(path.join(process.cwd(), "src/store/runtimeV2/executionProviderSourceCoverage.ts"), new Map());
+  const postWrite = "Updated file.\nREAD_FILE_RESULT\npath: src/a.ts\ncontentVersion: v1\ntruncated: false\ntotalLines: 1\ntotalChars: 5\nreturnedLines: 1-1\nreturnedChars: 5\n---CONTENT START---\nhello\n---CONTENT END---";
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2]" },
+    { role: "user", content: "Edit src/a.ts" },
+    { role: "assistant", content: "", tool_calls: [{ id: "m1", type: "function", function: { name: "replace_in_file", arguments: JSON.stringify({ path: "src/a.ts" }) } }] },
+    { role: "tool", tool_call_id: "m1", content: postWrite },
+  ];
+  const effects = {
+    committedMutationTargetsByToolCallId: new Map([["m1", "src/a.ts"]]),
+    replayedToolCallIds: new Set(),
+    sourceReadVersionsByToolCallId: new Map([["m1", { target: "src/a.ts", version: "v1" }]]),
+    invalidatedSourceReadToolCallIds: new Set(["m1"]),
+    failedValidationToolCallIds: new Set(),
+    rejectedActionIdentities: new Set(),
+  };
+  const underBudget = boundRuntimeV2ProviderConversation(messages, {
+    contextLimit: 32768,
+    reservedOutputTokens: 4096,
+    inputBudget: 10000,
+    measureMessages: (list) => list.reduce((sum, m) => sum + String(m.content || "").length, 0),
+  }, effects);
+  assert.equal(underBudget[3].content, postWrite, "under-budget fast path keeps cached bytes untouched");
+  assert.deepEqual(materializedRuntimeV2SourceCoverage(underBudget, "/fixture", effects), [], "invalidated source still grants no edit coverage");
+  const compacted = boundRuntimeV2ProviderConversation(messages, {
+    contextLimit: 32768,
+    reservedOutputTokens: 4096,
+    inputBudget: 120,
+    measureMessages: (list) => list.reduce((sum, m) => sum + String(m.content || "").length, 0),
+  }, effects);
+  assert.doesNotMatch(String(compacted.find(m => m.tool_call_id === "m1")?.content || ""), /READ_FILE_RESULT/);
+});

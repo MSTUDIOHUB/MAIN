@@ -94,19 +94,47 @@ fn validate_layout(request: &Request) -> Result<(), String> {
     if request.sources.is_empty() && request.files.is_empty() {
         return Err("ISOLATED_TEST_NO_INPUT".into());
     }
-    let mut paths = HashSet::new();
-    for path in request
-        .sources
-        .iter()
-        .map(|s| &s.path)
-        .chain(request.files.iter().map(|f| &f.path))
-    {
+    let mut source_paths = HashSet::new();
+    for path in request.sources.iter().map(|s| &s.path) {
         if path.contains(['\\', ':'])
             || path.chars().any(char::is_control)
             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || !paths.insert(Path::new(path))
         {
-            return Err("ISOLATED_TEST_INVALID_PATH: expected distinct relative paths".into());
+            return Err(format!(
+                "ISOLATED_TEST_INVALID_PATH: invalid relative path {:?}; expected distinct relative paths",
+                path
+            ));
+        }
+        if !source_paths.insert(Path::new(path)) {
+            return Err(format!(
+                "ISOLATED_TEST_INVALID_PATH: duplicate relative path {:?}; expected distinct relative paths",
+                path
+            ));
+        }
+    }
+    let mut paths = source_paths.clone();
+    for path in request.files.iter().map(|f| &f.path) {
+        if path.contains(['\\', ':'])
+            || path.chars().any(char::is_control)
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(format!(
+                "ISOLATED_TEST_INVALID_PATH: invalid relative path {:?}; expected distinct relative paths",
+                path
+            ));
+        }
+        let parsed = Path::new(path);
+        if source_paths.contains(parsed) {
+            return Err(format!(
+                "ISOLATED_TEST_INVALID_PATH: temporary file {:?} overlaps workspace source; expected distinct relative paths",
+                path
+            ));
+        }
+        if !paths.insert(parsed) {
+            return Err(format!(
+                "ISOLATED_TEST_INVALID_PATH: duplicate relative path {:?}; expected distinct relative paths",
+                path
+            ));
         }
     }
     if paths
