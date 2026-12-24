@@ -3,6 +3,7 @@ import { compilerRepairDiagnostics } from "../../lib/runtime-v2/compilerRepairSc
 import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
 import { userWriteDirectoryRejection } from "../../lib/runtime-v2/userWriteDirectory";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
+import { comparableMutationVersion, runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
 import type { WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
 import { isWorkspaceMutationToolCall, resolveWorkspaceMutationRequests } from "../../lib/workspaceMutationTools";
 import { normalizeWorkspacePathIdentity } from "../../lib/workspacePaths";
@@ -31,17 +32,39 @@ export function directMutationScopeRejection(
     allowed: false, reason: restriction, failureKind: "not_authorized", reasonCode: "user_write_directory",
   };
   const identity = (path: string) => normalizeWorkspacePathIdentity(normalizeRuntimeV2WorkspacePath(path, workspace));
-  const matchesOperation = (operation: string, requested: string | null) => {
+  const createdInTurn = new Set<string>();
+  for (const receipt of runtimeV2WorkspaceChangeReceipts(aggregate)) {
+    if (receipt.run.turnId !== aggregate.turn.turnId || receipt.run.sessionEpoch !== aggregate.turn.sessionEpoch ||
+        receipt.run.sessionKey !== aggregate.turn.sessionKey) continue;
+    for (const item of receipt.evidence) {
+      if (item.kind !== "mutation") continue;
+      const targetId = identity(item.target);
+      if (!targetId) continue;
+      const nextVersion = comparableMutationVersion(item.version);
+      const prevVersion = comparableMutationVersion(item.previousVersion);
+      const createdByRequest = receipt.type === "tool.completed" &&
+        Boolean(receipt.mutationRequests?.some(request => request.operation === "create" && identity(request.target) === targetId));
+      if (nextVersion === "deleted") createdInTurn.delete(targetId);
+      else if (prevVersion === "deleted" || createdByRequest) createdInTurn.add(targetId);
+    }
+  }
+  const matchesOperation = (operation: string, requested: string | null, targetId: string) => {
+    if (operation === "create" && createdInTurn.has(targetId)) {
+      if (input.toolName === "write_file") return true;
+      return requested === "create" || requested === "modify";
+    }
     if (input.toolName !== "write_file") return operation === requested;
     if (!input.writeFileTarget) return operation === "modify" || operation === "create";
     return operation === (input.writeFileTarget.exists ? "modify" : "create");
   };
 
   if (contract) {
-    const inside = requests.length > 0 && requests.every(request =>
-      contract.changes.some(change => change.operation !== "preserve" &&
-        matchesOperation(change.operation, request.operation) &&
-        change.targets.some(target => identity(target) === identity(request.target))));
+    const inside = requests.length > 0 && requests.every(request => {
+      const targetId = identity(request.target);
+      return contract.changes.some(change => change.operation !== "preserve" &&
+        matchesOperation(change.operation, request.operation, targetId) &&
+        change.targets.some(target => identity(target) === targetId));
+    });
     return inside ? null : {
       allowed: false,
       reason: "The recorded execution contract does not authorize this exact file operation. Revise the contract from new evidence before broadening its scope.",
@@ -54,7 +77,7 @@ export function directMutationScopeRejection(
   for (const request of requests) {
     const repair = diagnostics.find(item => identity(request.target) === identity(item.path));
     if (!repair) continue;
-    const modify = matchesOperation("modify", request.operation);
+    const modify = matchesOperation("modify", request.operation, identity(request.target));
     if (!repair.ready || !modify) return {
       allowed: false,
       reason: repair.allowed && modify

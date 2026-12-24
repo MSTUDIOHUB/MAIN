@@ -1180,6 +1180,117 @@ test("Execute contract revisions retain current file effects and require the rev
   assert.equal(runtime.decideNextCommands(drifted)[0].payload.mode, "validate");
 });
 
+test("retroactive rev-1 contract retains verified pre-contract edits and same-Turn create-then-modify refinements", () => {
+  const createdTarget = "src/new.rs";
+  const modifiedTarget = "src/existing.tsx";
+  const v1 = `sha256-${"1".repeat(64)}`;
+  const v2 = `sha256-${"2".repeat(64)}`;
+  const v3 = `sha256-${"3".repeat(64)}`;
+  const v4 = `sha256-${"4".repeat(64)}`;
+  const { runtimeV2DirectExecuteContractCoverage, decideRuntimeV2ExecutePhaseTransition } = loadTs("src/lib/runtime-v2/phaseTransition.ts");
+  const { deriveRuntimeV2ExecutionContractMutationCoverage } = loadTs("src/lib/runtime-v2/executionContractCoverage.ts");
+  const { directMutationScopeRejection } = loadTs("src/store/runtimeV2/executionDirectMutationScope.ts");
+
+  const recordContract = (state, key, changes, validations) => {
+    const cmd = commandFor(state, "execute_tool", key, {
+      toolName: "record_execution_contract",
+      arguments: {
+        summary: "Cover created and modified targets",
+        root_causes: ["Missing module and button wiring"],
+        changes,
+        validations: validations.map(command => ({ kind: "finite_command", command, expected_outcome: "Passes" })),
+      },
+    });
+    state = schedule(state, cmd);
+    return runtime.transition(state, event(state, "tool.completed", {
+      run: baseRun, idempotencyKey: key, status: "succeeded", evidence: [],
+    }));
+  };
+  const runValidation = (state, command, passed = true, failureKind) => {
+    const cmd = commandFor(state, "execute_validation", `val-${state.nextSequence}`, {
+      toolCallId: `val-call-${state.nextSequence}`,
+      toolName: "run_command",
+      arguments: { command, cwd: "." },
+      validationAuthority: runtime.resolveRuntimeV2DirectExecuteValidationAuthority({
+        aggregate: state, turnId: baseTurn.turnId, objective: state.objective, validationId: `val-call-${state.nextSequence}`,
+      }),
+    });
+    state = schedule(state, cmd);
+    return runtime.transition(state, event(state, "validation.completed", {
+      run: baseRun, idempotencyKey: cmd.idempotencyKey, passed,
+      evidence: [{ id: `val-ev-${state.nextSequence}`, kind: "validation", target: command, version: passed ? "passed" : "failed" }],
+      presentation: { toolName: "run_command", target: command },
+      authority: cmd.payload.validationAuthority,
+      ...runtime.deriveRuntimeV2ValidationBoundary(state, cmd.payload.validationAuthority.targetPaths),
+      ...(failureKind ? { failureKind } : {}),
+    }));
+  };
+  const commitMutation = (state, id, toolName, args, target, version, previousVersion, mutationRequests) => {
+    state = providerResult(state, { toolCalls: [{ id, name: toolName, arguments: args }] });
+    return executePendingTool(state, {
+      type: "tool.completed", status: "succeeded", effectKind: "workspace_change",
+      ...(mutationRequests ? { mutationRequests } : {}),
+      evidence: [{ id: `mut-${id}`, kind: "mutation", target, version, previousVersion }],
+    });
+  };
+
+  // (a) Retroactive rev-1 after create -> modify refinement on file A and modify on file B.
+  let retro = executeAggregate("acting", [null]);
+  retro = commitMutation(retro, "create-a", "write_file", { path: createdTarget, content: "pub fn a() {}\n" }, createdTarget, v1, "deleted", [{ operation: "create", target: createdTarget }]);
+  retro = commitMutation(retro, "refine-a", "replace_in_file", { path: createdTarget, search_text: "a", replace_text: "b" }, createdTarget, v2, v1);
+  retro = commitMutation(retro, "modify-b", "apply_patch", { patch: `*** Begin Patch\n*** Update File: ${modifiedTarget}\n@@\n-old\n+new\n*** End Patch` }, modifiedTarget, v4, v3);
+  retro = runtime.transition(retro, event(retro, "phase.changed", { run: baseRun, phase: "validating", reason: "mutation committed" }));
+  retro = runValidation(retro, "cargo check", true);
+  retro = recordContract(retro, "retro-contract", [
+    { operation: "create", targets: [createdTarget], change: "Create module", expected_outcome: "Compiles" },
+    { operation: "modify", targets: [modifiedTarget], change: "Wire button", expected_outcome: "Typechecks" },
+  ], ["cargo test", "pnpm typecheck"]);
+  assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(retro).committedTargets, [createdTarget, modifiedTarget]);
+  assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(retro).pendingTargets, []);
+  assert.equal(decideRuntimeV2ExecutePhaseTransition(retro, { isMutationToolName: name => ["write_file", "replace_in_file", "apply_patch", "delete_workspace_path"].includes(name) }), null);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(retro).missingValidationIndexes, [0, 1]);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(retro), false);
+  retro = runValidation(retro, "cargo test", true);
+  retro = runValidation(retro, "pnpm typecheck", true);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(retro), { complete: true, pendingTargets: [], missingValidationIndexes: [] });
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(retro), true);
+  assert.equal(runtime.decideNextCommands(retro)[0].payload.mode, "conclude");
+
+  // (b) Negative: unresolved pre-contract validation failure keeps target pending on rev-1.
+  let failedRetro = executeAggregate("acting", [null]);
+  failedRetro = commitMutation(failedRetro, "modify-b-fail", "apply_patch", { patch: "*** Begin Patch" }, modifiedTarget, v4, v3);
+  failedRetro = runValidation(failedRetro, "pnpm typecheck", false, "assertion_failed");
+  failedRetro = recordContract(failedRetro, "retro-after-fail", [
+    { operation: "modify", targets: [modifiedTarget], change: "Wire button", expected_outcome: "Typechecks" },
+  ], ["pnpm typecheck"]);
+  assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(failedRetro).committedTargets, []);
+  assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(failedRetro).pendingTargets, [modifiedTarget]);
+
+  // (c) Normal create contract permits refining same-Turn created file, rejects delete and pre-existing modify under create.
+  let normalCreate = executeAggregate("acting", [null]);
+  normalCreate = recordContract(normalCreate, "create-contract", [
+    { operation: "create", targets: [createdTarget], change: "Create module", expected_outcome: "Works" },
+    { operation: "create", targets: [modifiedTarget], change: "Invalid create on existing", expected_outcome: "Blocked" },
+  ], ["cargo test"]);
+  normalCreate = commitMutation(normalCreate, "create-new", "write_file", { path: createdTarget, content: "pub fn a() {}\n" }, createdTarget, v1, "deleted", [{ operation: "create", target: createdTarget }]);
+  assert.equal(directMutationScopeRejection(normalCreate, {
+    toolName: "replace_in_file", args: { path: createdTarget, search_text: "a", replace_text: "b" }, target: createdTarget,
+  }, baseTurn.workspaceKey), null);
+  assert.equal(directMutationScopeRejection(normalCreate, {
+    toolName: "write_file", args: { path: createdTarget, content: "pub fn b() {}\n" }, target: createdTarget,
+    writeFileTarget: { exists: true, version: v1 },
+  }, baseTurn.workspaceKey), null);
+  assert.equal(directMutationScopeRejection(normalCreate, {
+    toolName: "delete_workspace_path", args: { path: createdTarget }, target: createdTarget,
+  }, baseTurn.workspaceKey)?.reasonCode, "execution_contract_mutation_scope");
+  assert.equal(directMutationScopeRejection(normalCreate, {
+    toolName: "replace_in_file", args: { path: modifiedTarget, search_text: "x", replace_text: "y" }, target: modifiedTarget,
+  }, baseTurn.workspaceKey)?.reasonCode, "execution_contract_mutation_scope");
+  normalCreate = commitMutation(normalCreate, "refine-new", "replace_in_file", { path: createdTarget, search_text: "a", replace_text: "b" }, createdTarget, v2, v1);
+  assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(normalCreate).committedTargets, [createdTarget]);
+  assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(normalCreate).pendingTargets, [modifiedTarget]);
+});
+
 async function assertSingleAcceptanceConclusion(state, decision) {
   const fixture = providerRecoveryFixture(async () => assert.fail("acceptance is settled"), undefined,
     runtime.replayRuntimeV2Events(state.events));

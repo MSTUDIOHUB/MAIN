@@ -4,6 +4,11 @@ import { runtimeV2WorkspaceChangeReceipts, type RuntimeV2Command, type TurnAggre
 import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import type { UserContextItem } from "../../lib/userContextItems";
+import {
+  buildValidationVisualEvidence,
+  VALIDATION_VISUAL_THUMBNAIL_DIMENSIONS,
+  type ValidationVisualEvidence,
+} from "../../lib/validationVisual";
 import { resolveTurnVisualPayloadBinding, resolveVisualContextDeliveryStateFromReceipt, type VisualTransportReceipt, type VisualTransportRequestBinding } from "../../lib/visualContext";
 import { createPersistedImageThumbnail } from "../../utils/imageUtils";
 import { aggregateForCurrentTurn } from "./executionAggregate";
@@ -22,6 +27,7 @@ export interface RuntimeV2UnityGameViewCapture {
   readonly command: Pick<RuntimeV2Command, "run" | "idempotencyKey">;
   readonly imageDataUrl: string;
   readonly thumbnailDataUrl?: string;
+  readonly evidence?: ValidationVisualEvidence;
   sent?: true;
 }
 
@@ -48,11 +54,26 @@ export async function captureRuntimeV2UnityGameView(
       !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
     return { status: "unavailable", message: result?.message || "The Unity Editor did not return a usable Game View frame." };
   }
-  const thumbnailDataUrl = await createPersistedImageThumbnail(imageDataUrl, [512, 256, 96]).catch(() => null);
+  const thumbnailDataUrl = await createPersistedImageThumbnail(
+    imageDataUrl,
+    VALIDATION_VISUAL_THUMBNAIL_DIMENSIONS,
+  ).catch(() => null);
   signal.throwIfAborted();
+  const evidence = buildValidationVisualEvidence({
+    toolName: UNITY_GAME_VIEW_TOOL,
+    toolCallId: command.idempotencyKey,
+    output: { width, height },
+    capturedAtMs: ports.now(),
+    language: ports.context.phaseLanguage === "en" ? "en" : "zh",
+  });
   // Full pixels are live data. A separate bounded thumbnail can be saved by
   // the chat projection. The model-facing receipt and checkpoint stay text-only.
-  ports.live.unityGameViewCapture = { command, imageDataUrl, thumbnailDataUrl: thumbnailDataUrl || undefined };
+  ports.live.unityGameViewCapture = {
+    command,
+    imageDataUrl,
+    thumbnailDataUrl: thumbnailDataUrl || undefined,
+    evidence,
+  };
   return {
     status: "captured", width, height,
     message: "A Game View frame was captured. Inspect the image attached to the model request when available. A file path or this receipt alone does not show the pixels. Re-capture if the image is unavailable after resuming.",
@@ -77,7 +98,7 @@ export function runtimeV2UnityGameViewAttachment(
   run: RuntimeV2Command["run"],
   capture: RuntimeV2UnityGameViewCapture | undefined,
   language: "zh" | "en",
-): { toolCallId: string; image: UserContextItem } | undefined {
+): { toolCallId: string; image: UserContextItem; validationVisual?: ValidationVisualEvidence } | undefined {
   const receipt = runtimeV2UnityGameViewReceipt(aggregate, run, capture);
   if (!capture || !receipt || receipt.type !== "tool.completed") return;
   return {
@@ -90,6 +111,7 @@ export function runtimeV2UnityGameViewAttachment(
       previewDataUrl: capture.imageDataUrl,
       thumbnailDataUrl: capture.thumbnailDataUrl,
     },
+    ...(capture.evidence ? { validationVisual: capture.evidence } : {}),
   };
 }
 

@@ -13,6 +13,7 @@ export interface TurnTaskChecklistItem {
   title: string;
   status: TurnTaskChecklistStatus;
   validationStatus?: TurnTaskValidationStatus;
+  statusReason?: string;
 }
 
 export interface ExplicitTurnTaskInput {
@@ -20,6 +21,7 @@ export interface ExplicitTurnTaskInput {
   text: string;
   status: string;
   validationStatus?: TurnTaskValidationStatus;
+  statusReason?: string;
 }
 
 export interface TurnTaskProgressModel {
@@ -115,6 +117,9 @@ export function buildTurnTaskProgressModel(input: {
         title: stripInlineMarkdown(task.text),
         status,
         validationStatus: task.validationStatus ?? "none",
+        ...(status !== "completed" && task.statusReason?.trim()
+          ? { statusReason: task.statusReason.trim() }
+          : {}),
       };
     })
     .filter((item) => item.title.length > 0);

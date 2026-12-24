@@ -144,6 +144,8 @@ export interface RuntimeV2LiveExecutionState {
   } | null;
   /** Request-adapter decoding preference for this action scope only. */
   actionReasoningScope?: string;
+  /** Sticky compaction decisions for read-only/analyze transcripts to preserve KV prefix cache. */
+  readOnlyCompaction?: import("./readOnlyHistory").ReadOnlyHistoryCompactionState;
   /** Consecutive reasoning-only output truncations observed in this run. */
   consecutiveReasoningTruncations: number;
   /** Process-local truth used only if persisting the mutation completion

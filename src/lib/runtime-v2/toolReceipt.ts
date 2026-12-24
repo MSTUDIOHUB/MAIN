@@ -1,4 +1,4 @@
-import { isReadOnlyShellInspectionToolCall } from "../repetitionGuard";
+import { isReadOnlyHttpProbeShellCommand, isReadOnlyShellInspectionToolCall } from "../repetitionGuard";
 import type { RuntimeV2Command } from "./contracts";
 import type { RuntimeV2EventDraft } from "./events";
 
@@ -29,7 +29,9 @@ export function runtimeV2ToolMayChangeWorkspace(
   if (receipt.failureReasonCode === "workspace_rollback_incomplete") return true;
   if (command.payload.toolName !== "run_command") return false;
   if (receipt.effectKind) return receipt.effectKind === "external_operation" && receipt.operationName === "run_command";
-  return !isReadOnlyShellInspectionToolCall("run_command", command.payload.arguments as Record<string, unknown> || {});
+  const shellArgs = command.payload.arguments as Record<string, unknown> || {};
+  return !isReadOnlyShellInspectionToolCall("run_command", shellArgs) &&
+    !isReadOnlyHttpProbeShellCommand("run_command", shellArgs);
 }
 
 export const RESERVED_READ_RECEIPT_UNAVAILABLE = "reserved_read_receipt_unavailable";

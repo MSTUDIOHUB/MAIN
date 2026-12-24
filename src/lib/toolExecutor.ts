@@ -271,6 +271,7 @@ export interface ToolExecutionOptions {
   toolCatalog?: ToolCatalog;
   availableToolNames?: ReadonlySet<string>;
   advertisedToolNames?: ReadonlySet<string>;
+  readOnlyMode?: boolean;
   workspaceMcpSnapshot?: import("./workspaceMcp").WorkspaceMcpSnapshot | null;
   skillCatalog?: SkillCatalogSnapshot | null;
   /** Captured message scope; model-supplied kb/source ids cannot widen it. */
@@ -426,6 +427,7 @@ export async function executeTool(
       toolCatalog: options.toolCatalog,
       availableToolNames: options.availableToolNames,
       advertisedToolNames: options.advertisedToolNames,
+      readOnlyMode: options.readOnlyMode,
       unityCliCatalog: workspace && options.workspaceMcpSnapshot?.workspace === normalizeMcpWorkspace(workspace)
         ? options.workspaceMcpSnapshot.unityCliCatalog : undefined,
     });

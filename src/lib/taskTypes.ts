@@ -170,8 +170,10 @@ export type TaskBlock =
         | "plan_execution_checkpoint"
         | "execution_checkpoint"
         | "unity_game_view_capture"
+        | "validation_visual_capture"
         | "game_studio_local_markdown";
       image?: UserContextItem;
+      validationVisual?: import("./validationVisual").ValidationVisualEvidence;
       planExecutionProgress?: PlanExecutionProgressSnapshot;
       contextCompression?: {
         reason: "proactive" | "reactive" | "execute_recovery";

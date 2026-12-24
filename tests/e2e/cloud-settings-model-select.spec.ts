@@ -77,6 +77,26 @@ test.beforeEach(async ({ page }) => {
         });
         const requestUrl = String(args?.url ?? "");
         const method = String(args?.method ?? "GET").toUpperCase();
+        if (method === "GET" && requestUrl.includes("/models/status")) {
+          return JSON.stringify({
+            models: [
+              {
+                id: "Muse-Glimmer-1.5-30B-oQ4e",
+                config_model_type: "muse_glimmer",
+                thinking_default: null,
+                reasoning_efforts: ["low", "medium", "high", "xhigh"],
+                reasoning_levels: ["low", "medium", "high", "xhigh"],
+              },
+              {
+                id: "Qwen4-35B-A3B-oQ4e-mtp",
+                config_model_type: "qwen4_moe",
+                thinking_default: null,
+                reasoning_efforts: null,
+                reasoning_levels: ["off", "low", "high", "xhigh"],
+              },
+            ],
+          });
+        }
         if (method === "POST") {
           const body = args?.body ? JSON.parse(String(args.body)) : {};
           const behavior = (window as any).__CLOUD_TEST_BEHAVIOR__ ?? "success";
@@ -121,7 +141,9 @@ test.beforeEach(async ({ page }) => {
         }
         const responseModels = requestUrl.includes("second-gateway.example")
           ? ["second-alpha", "second-beta"]
-          : seededModels;
+          : requestUrl.includes("127.0.0.1:8000")
+            ? ["Muse-Glimmer-1.5-30B-oQ4e", "Qwen4-35B-A3B-oQ4e-mtp"]
+            : seededModels;
         return JSON.stringify({
           data: responseModels.map((id: string) => ({ id })),
         });
@@ -251,6 +273,45 @@ test("local settings resets endpoint/model and provider-neutral auto protocol on
   await expect(page.getByTestId("local-tool-protocol-select")).toHaveValue("auto");
   await expect(page.getByTestId("local-model-select")).toHaveValue("");
   await expect(firstResponse).toHaveCount(0);
+});
+
+test("local settings configures thinking mode, reasoning effort, and displays oMLX capability badge", async ({ page }) => {
+  await page.goto("/?e2eScenario=cloud-settings-model-select");
+
+  await page.getByTestId("settings-tab-local").click();
+  await page.getByTestId("local-provider-select").selectOption("OMLX");
+  await expect(page.getByTestId("local-model-select")).toBeEnabled();
+  await page.getByTestId("local-model-select").selectOption("Muse-Glimmer-1.5-30B-oQ4e");
+
+  const advanced = page.getByTestId("local-advanced-compatibility");
+  await advanced.locator("summary").click();
+
+  await expect(page.getByTestId("local-reasoning-mode-auto")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("local-reasoning-effort-auto")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("local-reasoning-capability-badge")).toContainText("Low / Medium / High / XHigh");
+
+  await page.getByTestId("local-reasoning-mode-on").click();
+  await expect(page.getByTestId("local-reasoning-mode-on")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("local-reasoning-effort-medium")).toBeEnabled();
+  await page.getByTestId("local-reasoning-effort-medium").click();
+  await expect(page.getByTestId("local-reasoning-effort-medium")).toHaveAttribute("aria-pressed", "true");
+
+  await page.evaluate(() => (window as any).__CODELY_E2E__?.setModelRuntimeLock?.({ activeProfile: "local", status: "running" }));
+  await expect(page.getByTestId("local-reasoning-mode-on")).toBeDisabled();
+  await expect(page.getByTestId("local-reasoning-effort-medium")).toBeDisabled();
+  await page.evaluate(() => (window as any).__CODELY_E2E__?.clearModelRuntimeLock?.());
+  await expect(page.getByTestId("local-reasoning-mode-on")).toBeEnabled();
+  await expect(page.getByTestId("local-reasoning-effort-medium")).toBeEnabled();
+
+  await page.getByTestId("local-reasoning-mode-off").click();
+  await expect(page.getByTestId("local-reasoning-mode-off")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("local-reasoning-effort-medium")).toBeDisabled();
+  await expect(page.getByTestId("local-reasoning-mode-group")).toContainText("thinking_budget=0");
+
+  await page.getByTestId("local-provider-select").selectOption("LM Studio");
+  await expect(page.getByTestId("local-reasoning-mode-auto")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("local-reasoning-effort-auto")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("local-reasoning-capability-badge")).toHaveCount(0);
 });
 
 test("model runtime lock disables current model switching while allowing non-running cloud config edits", async ({ page }) => {

@@ -7,7 +7,7 @@ import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { compilerHandoffStatus } from "./executionCompilerHandoff";
 import { runtimeV2CommandFailureForReport } from "../../lib/runtime-v2/completion";
 import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
-import { boundReadOnlyHistory } from "./readOnlyHistory";
+import { boundReadOnlyHistory, createReadOnlyHistoryCompactionState } from "./readOnlyHistory";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { buildCapsuleModelActivityContext } from "../../lib/capsuleModelContext";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
@@ -26,6 +26,7 @@ import {
 import { acquireModelLane } from "../../lib/modelLaneCoordinator";
 import { buildCompactRuntimeV2ConcludeConversation } from "./executionConcludeContext";
 import {
+  isLocalProfile,
   streamChatCompletion,
   type OpenAiToolChoice,
 } from "../../lib/streaming";
@@ -289,7 +290,7 @@ async function performRuntimeV2ProviderRequest(
     forceStructuredAction,
   });
   const actionOnlyCharLimit =
-    requestMode === "execute" || requestMode === "validate"
+    (requestMode === "execute" || requestMode === "validate") && !canConcludeWithProse
       ? structuredActionRequired
         ? RUNTIME_V2_EXECUTION_REQUIRED_ACTIONLESS_CHAR_LIMIT
         : RUNTIME_V2_EXECUTION_ACTIONLESS_CHAR_LIMIT
@@ -322,6 +323,7 @@ async function performRuntimeV2ProviderRequest(
         reasoningRequest,
         preserveAssistantReasoning: false,
       };
+  const omitMaxTokens = !budget && !isLocalProfile(requestSettings);
   const decisionContextBase = {
     fullAccess: runtimeV2FullAccess(input.ports, input.command),
     globalChatRoot: input.ports.context.globalChatRoot,
@@ -432,6 +434,7 @@ async function performRuntimeV2ProviderRequest(
     tools: providerTools,
     measureMessages,
     preserveUserMessages: unboundedMessages.some(message => "runtimeGuidanceId" in message && !!message.runtimeGuidanceId),
+    stickyState: (input.live.readOnlyCompaction ??= createReadOnlyHistoryCompactionState()),
   }) : unboundedMessages;
   const preparedMessages = executeRequest?.preparedMessages || (
     needsConcludePrompt && boundedMessages[boundedMessages.length - 1]?.content !== concludePrompt
@@ -631,6 +634,7 @@ async function performRuntimeV2ProviderRequest(
         reasoningOnlyCharLimit,
         reasoningOnlyTimeoutMs,
         actionOnlyCharLimit,
+        ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
       },
     );
     if (
@@ -725,6 +729,7 @@ async function performRuntimeV2ProviderRequest(
             actionOnlyCharLimit === undefined
               ? undefined
               : Math.min(actionOnlyCharLimit, 1_000),
+          ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
         },
       );
     } else if (result.toolCalls.length > 0 || (result.semanticContent || result.content).trim()) {

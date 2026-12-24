@@ -112,17 +112,18 @@ const truncatedResult = () => ({
 test("conclusion output respects the Run allocation instead of the action recovery cap", () => {
   assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command(), false, { outputBudget: 8192 }), 8192);
   assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command(), false, { outputBudget: 1024 }), 1024);
-  assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command(), false, { outputBudget: 32768 }), 8192);
+  assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command(), false, { outputBudget: 32768 }), 32768);
   assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command("conclude", { recoveryPressure: { reason: "output_truncated" } }), false, { outputBudget: 8192 }), 8192);
-  assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command("execute"), false, { outputBudget: 8192 }), requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS);
-  assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command("execute", { recoveryPressure: { reason: "output_truncated" } }), false, { outputBudget: 8192 }), requestPolicy.RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS);
+  assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command("execute"), false, { outputBudget: 32768 }), requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS);
+  assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command("execute", { recoveryPressure: { reason: "output_truncated" } }), false, { outputBudget: 32768 }), requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS);
+  assert.equal(request.runtimeV2ExecutionProviderOutputTokenLimit(command("execute", { recoveryPressure: { reason: "empty_response" } }), false, { outputBudget: 32768 }), requestPolicy.RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS);
   for (const mode of ["execute", "validate", "conclude"]) {
     for (const outputBudget of [1, 512, 32_768]) {
       const limit = request.runtimeV2ExecutionProviderOutputTokenLimit(command(mode), false, { outputBudget });
-      assert.ok(limit > 0 && limit <= outputBudget && limit <= 8_192, `${mode} must honor both the Run budget and parent-request ceiling`);
+      assert.ok(limit > 0 && limit <= outputBudget && limit <= requestPolicy.RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS, `${mode} must honor both the Run budget and parent-request ceiling`);
     }
   }
-  assert.ok(requestPolicy.RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS <= requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS);
+  assert.ok(requestPolicy.RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS < requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS);
 
 });
 
@@ -449,7 +450,7 @@ test("Execute action recovery still submits an advertised tool after a reasoning
     assert.match(feedback.content, /Submit the next required structured tool call\(s\) now/);
     assert.equal(calls[1].messages.at(-1), authority, "the actual tool surface is the final phase instruction");
     assert.match(authority.content, /CURRENT_TOOL_SURFACE: this decision exposes exactly 1 tool: read_file/);
-    assert.equal(calls[1].maxOutputTokens, requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS);
+    assert.equal(calls[1].maxOutputTokens, Math.min(fixture.context.runtimeContextBudget.outputBudget, requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS));
     assert.deepEqual(calls[1].tools, [tool]);
     assert.equal(result.toolCalls[0].name, "read_file");
   });
@@ -570,7 +571,7 @@ test("visible required-action recovery preserves settings for an adapter without
     assert.equal(calls[1].messages.at(-1), authority, "required-action authority follows the causal draft/feedback pair");
     assert.match(authority.content, /exactly 1 tool: read_file.*requires a structured tool call/);
     assert.doesNotMatch(authority.content, /exactly one structured action/);
-    assert.equal(calls[1].maxOutputTokens, requestPolicy.RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS);
+    assert.equal(calls[1].maxOutputTokens, Math.min(fixture.context.runtimeContextBudget.outputBudget, requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS));
     assert.equal(result.toolCalls[0].name, "read_file");
   });
 });
@@ -713,7 +714,7 @@ test(`complete ${mode} replies retain causal feedback on the actual wire without
     await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command(mode, { recoveryPressure: { schemaVersion: "runtime-v2-provider-recovery.v1", reason: "non_actionable_response", occurrence: 1, stage: "reconsider" }, effectPressure: { reason: "source_only_frontier" } }), tools, textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].options.toolChoice, undefined, "a complete no-action reply is a soft strategy signal");
-    assert.equal(calls[0].maxOutputTokens, requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS);
+    assert.equal(calls[0].maxOutputTokens, Math.min(fixture.context.runtimeContextBudget.outputBudget, requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS));
     assert.equal(requestPolicy.runtimeV2ExecutionProviderOutputTokenLimit(command("validate"), false), requestPolicy.RUNTIME_V2_EXECUTION_VALIDATION_MAX_OUTPUT_TOKENS);
     assert.deepEqual(new Set(calls[0].tools.map((tool) => tool.function.name)), new Set(["read_file", "apply_patch"]));
     const feedbackIndex = calls[0].messages.findIndex((message) => message.role === "system" && message.content.startsWith("[runtime-v2 provider feedback: non_actionable_response]"));
@@ -1002,7 +1003,7 @@ test("consecutive reasoning_without_action truncations auto-downgrade reasoning 
     requestPolicy.runtimeV2ExecutionProviderOutputTokenLimit(
       command("validate"),
       false,
-      { outputBudget: 16_384 },
+      { outputBudget: 32_768 },
       null,
       { reasoningActive: true },
     ),
@@ -1078,5 +1079,84 @@ test("non_actionable_response recovery suppresses live public prose streaming wh
     } finally {
       streaming.streamChatCompletion = originalStream;
     }
+  });
+});
+
+test("output_truncated carries failureReasonCode and pauses after the first failed alternative attempt", () => {
+  const err = requestPolicy.runtimeV2ProviderProtocolError({
+    ports: ports(),
+    command: command("execute"),
+    code: "output_truncated",
+    requestedToolNames: [],
+    allowedToolNames: [],
+  });
+  assert.equal(err.code, "output_truncated");
+  assert.equal(err.failureReasonCode, "output_truncated");
+
+  const runtime = loadTs("src/lib/runtime-v2/index.ts");
+  const owner = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "trunc-turn" };
+  const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId: owner.turnId, runId: "trunc-run", parentRunId: null, attemptId: "attempt" };
+  let state = null;
+  const apply = (draft) => {
+    const sequence = state?.nextSequence ?? 0;
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence, eventId: `tr-${sequence}`, at: (sequence + 1) * 1000, ...draft });
+  };
+  apply({ type: "turn.admitted", turn: owner, strategy: "execute", objective: "Repair file", constraints: [], acceptanceCriteria: ["Done"] });
+  apply({ type: "run.started", run, phase: "acting" });
+
+  const failAttempt = (index, stage) => {
+    const idempotencyKey = `req-${index}`;
+    apply({ type: "command.scheduled", run, command: { idempotencyKey, run, kind: "request_model", phase: "acting",
+      payload: { mode: "execute", ...(stage ? { recoveryPressure: { schemaVersion: "runtime-v2-provider-recovery.v1", reason: "output_truncated", occurrence: index - 1, stage } } : {}) } } });
+    apply({ type: "command.completed", run, idempotencyKey, status: "failed", failureReasonCode: "output_truncated" });
+  };
+
+  failAttempt(1);
+  failAttempt(2, "reconsider");
+  failAttempt(3, "reframe");
+  const p3 = runtime.deriveRuntimeV2ProviderRecoveryPressure(state);
+  assert.equal(p3.reason, "output_truncated");
+  assert.equal(p3.stage, "alternative");
+  assert.equal(outcome.isPostAlternativeRepetitionStall(state, p3), false);
+
+  failAttempt(4, "alternative");
+  const p4 = runtime.deriveRuntimeV2ProviderRecoveryPressure(state);
+  assert.equal(p4.reason, "output_truncated");
+  assert.equal(p4.stage, "alternative");
+  assert.equal(outcome.isPostAlternativeRepetitionStall(state, p4), true, "first failed alternative output_truncated stops immediately");
+
+  const blocker = outcome.runtimeV2ExecutionRecoveryBlocker({
+    aggregate: state, pressure: p4, lease: { startedAt: 1000, reason: "output_truncated", latestOccurrence: 4 },
+    now: 20_000, language: "zh",
+  });
+  assert.equal(blocker?.reason, "output_truncated");
+  assert.match(blocker?.blocker.message || "", /输出上限/);
+});
+
+test("local analyze with tools enables reasoningOnlyTimeoutMs=60000 while no-tool analyze and cloud stay unbounded", async () => {
+  const tool = { type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: {} } } };
+  await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
+    await request.requestRuntimeV2ProviderOnce({
+      live: fixture.live, ports: fixture, command: command("analyze"), tools: [tool], textEnvelope: false, toolChoice: null, signal: new AbortController().signal,
+    });
+    await request.requestRuntimeV2ProviderOnce({
+      live: fixture.live, ports: fixture, command: command("analyze"), tools: [], textEnvelope: false, toolChoice: null, signal: new AbortController().signal,
+    });
+    assert.equal(calls[0].options.reasoningOnlyTimeoutMs, 60_000);
+    assert.equal(calls[1].options.reasoningOnlyTimeoutMs, undefined);
+  });
+  await withStreamFixture("openai", completedStream, async (fixture, calls) => {
+    const cloudPorts = {
+      ...fixture,
+      get: () => ({ agentMessages: [], conversationTurns: [], config: {
+        activeProfile: "cloud",
+        cloud: { provider: "OpenAI", endpoint: "https://api.openai.com/v1", model: "gpt-5", toolProtocol: "native" },
+      } }),
+    };
+    await request.requestRuntimeV2ProviderOnce({
+      live: fixture.live, ports: cloudPorts, command: command("analyze"), tools: [tool], textEnvelope: false, toolChoice: null, signal: new AbortController().signal,
+    });
+    assert.equal(calls[0].options.reasoningOnlyTimeoutMs, undefined);
   });
 });

@@ -55,9 +55,14 @@ test('native Ollama maps JSON mode to its format string', async () => {
   const { bodies } = await nativeRequest({ settings: { provider: 'Ollama', baseUrl: 'http://127.0.0.1:11434' } });
   assert.equal(bodies[0].format, 'json'); assert.equal(bodies[0].options.num_predict, 512); assert.equal(bodies[0].response_format, undefined);
 });
-test('adapter advertises JSON options without widening unsupported cloud protocols', async () => {
+test('adapter advertises JSON options without widening unsupported cloud protocols or oMLX Muse-Glimmer', async () => {
   const api = loadStreaming(async () => {}, async () => () => {});
   assert.deepEqual(api.resolveJsonObjectOutputOptions(settings), { responseFormat: { type: 'json_object' } });
+  assert.equal(api.omitsStructuredOutputResponseFormat({ provider: 'OMLX', model: 'Muse-Glimmer-1.5-30B-oQ4e' }), true);
+  assert.deepEqual(api.resolveJsonObjectOutputOptions({ ...settings, provider: 'OMLX', model: 'Muse-Glimmer-1.5-30B-oQ4e' }), {});
+  assert.equal(api.omitsStructuredOutputResponseFormat({ provider: 'OMLX', model: 'Qwen4-35B-A3B-oQ4e-mtp' }), false);
+  assert.deepEqual(api.resolveJsonObjectOutputOptions({ ...settings, provider: 'OMLX', model: 'Qwen4-35B-A3B-oQ4e-mtp' }), { responseFormat: { type: 'json_object' } });
+  assert.equal(api.omitsStructuredOutputResponseFormat({ provider: 'LM Studio', model: 'Muse-Glimmer-1.5-30B-oQ4e' }), false);
   for (const apiProtocol of ['anthropic', 'gemini']) assert.deepEqual(api.resolveJsonObjectOutputOptions({ ...settings, apiProtocol }), {});
 });
 
@@ -160,6 +165,8 @@ test('optional thinking, assistant reasoning, and json_schema fallback matchers 
     isUnsupportedJsonSchemaResponseFormat,
   } = loadStreaming(async () => {}, async () => () => {}, 'src/lib/streamResponseFormat.ts');
   assert.equal(isUnsupportedThinkingOption('HTTP 400: Unsupported parameter: thinking'), true);
+  assert.equal(isUnsupportedThinkingOption('HTTP 400: Unsupported parameter: think'), true);
+  assert.equal(isUnsupportedThinkingOption('HTTP 400: Unsupported parameter: chat_template_kwargs.reasoning_effort'), true);
   assert.equal(isUnsupportedThinkingOption('HTTP 422: {"detail":[{"type":"extra_forbidden","loc":["body","thinking_budget"]}]}'), true);
   assert.equal(isUnsupportedThinkingOption('HTTP 400: thinking mode error'), false);
   assert.equal(isUnsupportedAssistantReasoningOption('HTTP 400: Unknown field messages[1].reasoning_content'), true);

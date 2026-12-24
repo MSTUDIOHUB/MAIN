@@ -353,7 +353,7 @@ export function deriveProactiveCollaboration(input: {
       });
       sourceTargets.push({ path, id: file.evidenceId, version: file.version, ...(assigned ? { parentOnly: true } : {}) });
     }
-    if (sourceTargets.length > 1 && sourceTargets.some(target => !target.parentOnly)) {
+    if ((sourceTargets.length > 1 || (activeJobs.length > 0 && sourceTargets.length > 0)) && sourceTargets.some(target => !target.parentOnly)) {
       return { sourceTargets };
     }
   }

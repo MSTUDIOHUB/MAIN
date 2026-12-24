@@ -188,6 +188,7 @@ export function executeToolSearch(
     readonly toolCatalog?: ToolCatalog;
     readonly availableToolNames?: ReadonlySet<string>;
     readonly advertisedToolNames?: ReadonlySet<string>;
+    readonly readOnlyMode?: boolean;
     readonly unityCliCatalog?: UnityCliCatalog;
   } = {},
 ): string {
@@ -259,6 +260,7 @@ export function executeToolSearch(
 
   const cliMatches = unityCli && searchUnityCliCatalog(unityCli, rawQuery, limit);
   const matchedDefs = scored.map((item) => item.def);
+  const matchedCount = matchedDefs.length + (cliMatches?.commands.length || 0);
   const matchedNames = matchedDefs.map((def) => def.function.name);
   const matchedAdvertised = matchedNames.filter((name) => advertised?.has(name));
   const alreadyAvailable = matchedNames.filter(isAlreadyAvailable);
@@ -269,7 +271,11 @@ export function executeToolSearch(
     {
       type: "tool_search.result",
       query: rawQuery,
-      matchedCount: matchedDefs.length + (cliMatches?.commands.length || 0),
+      matchedCount,
+      ...(options.readOnlyMode === true && matchedCount === 0 ? {
+        readOnlyMode: true,
+        note: "This turn is read-only; workspace write and shell execution tools are disabled.",
+      } : {}),
       ...(cliMatches ? { unityCli: cliMatches } : {}),
       newlyUnlocked,
       ...(advertised ? { matchedAdvertised, alreadyAvailable } : {}),

@@ -30,6 +30,9 @@ function describe(answer: CanvasAnswer, zh: boolean) {
         : `${answer.rows.length} rows · ${answer.columns.length} columns. Select a row to discuss it.`;
     case "mermaid":
       return zh ? "放大查看图中的细节，或进入完整画布编辑。" : "Zoom in for details or open Full canvas to edit the diagram.";
+    case "validation_visual":
+      return zh ? `共 ${answer.frames.length} 张验证截图，可在画布中检视回执与对比细节。`
+        : `${answer.frames.length} validation screenshot(s). Inspect receipts or compare in Canvas.`;
   }
 }
 

@@ -513,14 +513,56 @@ test("deriveRuntimeV2TurnTasks and buildTurnTaskProgressModel settle lingering i
 
   const cardModel = buildTurnTaskProgressModel({
     tasks: [
-      { id: "task-1", text: "Step 1", status: "completed" },
-      { id: "task-2", text: "Step 2", status: "in_progress" },
+      { id: "task-1", text: "Step 1", status: "completed", statusReason: "Should be omitted" },
+      { id: "task-2", text: "Step 2", status: "in_progress", statusReason: "Turn stopped before this task ran" },
+      { id: "task-3", text: "Step 3", status: "failed", statusReason: "Command failed: npm test" },
+      { id: "task-4", text: "Step 4", status: "blocked", statusReason: "Verification check is blocked or unavailable" },
+      { id: "task-5", text: "Step 5", status: "applied", statusReason: "Changes applied, awaiting final verification" },
     ],
     turnStatus: "done",
     isLive: false,
   });
   assert.notEqual(cardModel.overallStatus, "in_progress");
+  assert.equal(cardModel.items[0].statusReason, undefined);
   assert.equal(cardModel.items[1].status, "pending");
+  assert.equal(cardModel.items[1].statusReason, "Turn stopped before this task ran");
+  assert.equal(cardModel.items[2].statusReason, "Command failed: npm test");
+  assert.equal(cardModel.items[3].statusReason, "Verification check is blocked or unavailable");
+  assert.equal(cardModel.items[4].statusReason, "Changes applied, awaiting final verification");
+
+  // Also check localized terminal reasons for canceled / partial / error turns in deriveRuntimeV2TurnTasks.
+  for (const [resultKind, expectedZh, expectedEn] of [
+    ["canceled", "本轮已停止，未继续执行", "Turn stopped before this task ran"],
+    ["partial", "本轮部分交付结束，此项尚未完成", "Turn ended with partial delivery"],
+    ["error", "本轮执行出错中断", "Turn stopped due to an execution error"],
+  ]) {
+    let ordinal = 0;
+    let aggregate = null;
+    const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "e", turnId: `t-${resultKind}`, clientSubmissionId: `s-${resultKind}` };
+    const run = { ...turn, runId: `r-${resultKind}`, parentRunId: null, attemptId: "a" };
+    const append = (draft) => {
+      aggregate = runtime.transition(aggregate, {
+        schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+        sequence: aggregate?.nextSequence || 0,
+        eventId: `ev-${resultKind}-${++ordinal}`,
+        at: 5000 + ordinal,
+        ...draft,
+      });
+    };
+    append({ type: "turn.admitted", turn, strategy: "execute", objective: "Fix", constraints: [], acceptanceCriteria: [] });
+    append({ type: "run.started", run, phase: "acting" });
+    const payload = { tasks: [{ id: "step-1", title: "Finish work", status: "in_progress" }] };
+    append({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "cmd", payload: { toolName: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, toolCallId: "tc", arguments: payload } } });
+    append({ type: "tool.completed", run, idempotencyKey: "cmd", status: "succeeded", effectKind: "observation", modelContent: executeUpdateTurnTasksReceiptJson(payload), evidence: [] });
+    if (resultKind === "canceled") append({ type: "run.aborted", run, reason: "user_cancelled" });
+    else append({ type: "phase.changed", run, phase: "finalizing", reason: "done" });
+    const outcome = { resultKind, reason: resultKind, completedAt: 5100, finalProjectionId: `p-${resultKind}` };
+    append({ type: "run.completed", run, outcome });
+    append({ type: "projection.published", run, audience: "final", projectionId: `p-${resultKind}`, projection: { id: `p-${resultKind}`, audience: "final", markdown: resultKind, kind: "final", dedupeKey: `p-${resultKind}` } });
+    append({ type: "turn.completed", turn, runId: run.runId, outcome });
+    assert.equal(deriveRuntimeV2TurnTasks(aggregate, "zh")[0].statusReason, expectedZh);
+    assert.equal(deriveRuntimeV2TurnTasks(aggregate, "en")[0].statusReason, expectedEn);
+  }
 });
 
 test("normalizeStudioHexStatus preserves applied state for step-by-step checkmarks before terminal completion", () => {

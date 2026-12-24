@@ -730,7 +730,8 @@ test('a contracted delete is exposed for its exact target and writes only the re
       assert.equal((await f.recordContract('delete', target)).status, 'succeeded');
       const definitions = providerToolDefinitionsForCommand(f.ports, f.command('request_model', { mode: 'execute' }));
       const deletionTool = definitions.find((definition) => definition.function.name === 'delete_workspace_path');
-      assert.deepEqual(deletionTool.function.parameters.properties.path.enum, [target]);
+      assert.ok(deletionTool);
+      assert.equal(deletionTool.function.parameters.properties.path.enum, undefined);
       f.action({ name: 'delete_workspace_path', arguments: { path: target } });
       const call = (await f.request()).toolCalls[0];
       assert.match(f.wires.at(-1).at(-1).content, /Use delete_workspace_path for each pending contracted deletion/);
@@ -856,7 +857,7 @@ test('write_file requires proved absence and create_new preserves a file appeari
   }
 });
 
-test('a preserve-only contract advertises no mutation tools while retaining read, revision and validation capabilities', async () => {
+test('a preserve-only contract keeps tool schemas stable while rejecting forged writes at execution', async () => {
   const f = fixture();
   try {
     await f.readTarget('src/existing-controller.ts');
@@ -864,7 +865,7 @@ test('a preserve-only contract advertises no mutation tools while retaining read
     const tools = loadTs(path.join(root, 'src/store/runtimeV2/executionAuthorizationContext.ts')).providerToolDefinitionsForCommand(f.ports, f.command('request_model', { mode: 'execute' }));
     const names = tools.map(item => item.function.name);
     assert.ok(names.includes('read_file') && names.includes('run_command') && names.includes('record_execution_contract'));
-    assert.ok(!names.some(name => ['write_file', 'replace_in_file', 'apply_patch', 'delete_workspace_path'].includes(name)));
+    assert.ok(names.includes('write_file') && names.includes('delete_workspace_path'), 'mutation tool definitions stay advertised for KV prefix stability');
     assert.ok(tools.every(item => !Object.values(item.function.parameters.properties || {}).some(property => Array.isArray(property.enum) && property.enum.length === 0)));
     const forged = await f.execute({ id: 'forged-preserve-write', name: 'write_file', arguments: { path: 'src/existing-controller.ts', content: 'forged' } });
     assert.notEqual(forged.status, 'succeeded'); assert.deepEqual(f.writes, []);

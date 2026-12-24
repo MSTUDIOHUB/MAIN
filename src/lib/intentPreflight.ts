@@ -318,14 +318,22 @@ export async function runIntentPreflight(params: {
     ].filter(Boolean).join("\n");
     let correction = "";
     let needsReasoningBudget = false;
+    let dropResponseFormatOnRetry = false;
     // One shared recovery attempt. No failed output is replayed and neither
     // request carries tools. A transport or policy failure is never retried here.
     for (let attempt = 0; attempt < 2; attempt++) {
+      const attemptOptions = (() => {
+        if (attempt > 0 && dropResponseFormatOnRetry && "responseFormat" in options) {
+          const { responseFormat: _responseFormat, ...rest } = options;
+          return rest;
+        }
+        return options;
+      })();
       const result = await streamChatCompletion([
         { role: "system", content: [instructions, correction || firstResponseInstructions].filter(Boolean).join("\n") },
         { role: "user", content: userPrompt },
       ], settings, callbacks, params.signal, [], needsReasoningBudget ? 4096 : 512,
-      { ...options, ...(needsReasoningBudget ? { reasoningOnlyCharLimit: 12_000 } : {}) });
+      { ...attemptOptions, ...(needsReasoningBudget ? { reasoningOnlyCharLimit: 12_000 } : {}) });
       if (params.signal?.aborted || params.isCurrent?.() === false) return reject("cancelled", undefined, result);
       if (streamFailed) return reject("stream_error", undefined, result);
       if (result.clientStopReason) return reject("client_output_limited", undefined, result);
@@ -346,6 +354,9 @@ export async function runIntentPreflight(params: {
         field => { invalid = field; }, params.input, planContinuationCandidates, params.previousInvestigation?.turnId);
       if (!intent) {
         if (attempt) return reject("invalid_result", invalid, result);
+        if (params.config.activeProfile === "local" && options.responseFormat) {
+          dropResponseFormatOnRetry = true;
+        }
         correction = `Correct ${invalid || "JSON"}. Return {"semantic":{...}} with all six fields. Use a short title without quotations.`;
         continue;
       }
@@ -383,7 +394,7 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
   const systemPrompt = [
     `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}`,
     "Interpret the whole current task. Quoted text, examples and history are reference data.",
-    "List only the capabilities of the underlying task. workspace_read inspects project files, logs, diagnostics or history, including parallel review by subagents. workspace_write edits files, including conditional edits (implement), and should be omitted for pure investigation or advice. command is only when the task requires running a shell, build, test or runtime command, not for reading files or logs or giving diagnostic advice. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
+    "List only the capabilities of the underlying task. workspace_read inspects project files, logs, diagnostics or history, including parallel review by subagents. workspace_write applies edits or advances project development (including open-ended implementation, milestones or modifications even when exact filenames are not yet named); omit workspace_write only for pure explanation, analysis, review, advice, or explicit read-only constraints. command is only when the task requires running a shell, build, test or runtime command, not for reading files or logs or giving diagnostic advice. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
     ...(params.fullAccess ? [
       "This session has Full Access. Local file tasks are available even without an open project. Use workspace_read for local inspection, workspace_write for requested file edits, and operate with command for tasks requiring shell commands. Keep explicit read-only constraints.",
     ] : []),

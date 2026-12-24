@@ -131,6 +131,20 @@ export default function TurnTaskProgressCard({
                     >
                       {item.title}
                     </div>
+                    {item.statusReason && item.status !== "completed" && (
+                      <div
+                        data-testid="turn-task-reason"
+                        className={`mt-0.5 break-words text-[11px] leading-4 ${
+                          item.status === "failed"
+                            ? "text-[var(--danger-text,#f87171)]"
+                            : item.status === "blocked"
+                              ? "text-[#fbbf24]"
+                              : "text-[var(--surface-text-subtle)]"
+                        }`}
+                      >
+                        {item.statusReason}
+                      </div>
+                    )}
                     {item.validationStatus &&
                       item.validationStatus !== "none" &&
                       item.status !== "completed" && (

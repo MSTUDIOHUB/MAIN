@@ -96,6 +96,7 @@ export interface CanvasAssetMeta {
 
 export interface CanvasAssetNode extends CanvasNodeBase {
   kind: "asset";
+  source?: CanvasReplySource;
   assetId: string;
   fileName: string;
   mime: string;

@@ -19,6 +19,8 @@ export type OpenAiReasoningEffort = "none" | "minimal" | "low" | "medium" | "hig
 export type CloudToolProtocol = "auto" | "native" | "xml";
 export type CloudAuthMode = "api_key" | "openai_chatgpt_oauth" | "gemini_google_oauth";
 export type ModelReasoningMode = "disabled" | "passive_hidden" | "native_enabled";
+export type LocalReasoningMode = "auto" | "on" | "off";
+export type LocalReasoningEffort = "auto" | "low" | "medium" | "high" | "xhigh";
 export type ReasoningDisplayMode = "hidden" | "debug_summary" | "raw_debug";
 export type ReasoningRequestMode = "auto" | "off" | "explicit";
 
@@ -458,6 +460,28 @@ export function normalizeLocalToolProtocol(value: unknown, provider: unknown): C
   return value === "native" || value === "xml" || value === "auto"
     ? value
     : getDefaultLocalToolProtocol(provider);
+}
+
+export function normalizeLocalReasoningMode(
+  value: unknown,
+  fallback: LocalReasoningMode = "auto",
+): LocalReasoningMode {
+  return value === "auto" || value === "on" || value === "off"
+    ? value
+    : fallback;
+}
+
+export function normalizeLocalReasoningEffort(
+  value: unknown,
+  fallback: LocalReasoningEffort = "auto",
+): LocalReasoningEffort {
+  return value === "auto" ||
+    value === "low" ||
+    value === "medium" ||
+    value === "high" ||
+    value === "xhigh"
+    ? value
+    : fallback;
 }
 
 export function normalizeCloudAuthMode(value: unknown): CloudAuthMode {

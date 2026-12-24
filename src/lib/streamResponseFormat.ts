@@ -44,8 +44,8 @@ export function isUnsupportedPromptProgressOption(message: string): boolean {
 export function isUnsupportedThinkingOption(message: string): boolean {
   return isRejectedOptionalStreamField(
     message,
-    "(?:thinking(?:\\.type)?|reasoning_effort|chat_template_kwargs(?:\\.enable_thinking)?|enable_thinking|thinking_budget)",
-    ["thinking", "thinking.type", "reasoning_effort", "chat_template_kwargs", "chat_template_kwargs.enable_thinking", "enable_thinking", "thinking_budget"],
+    "(?:thinking(?:\\.type)?|think|reasoning_effort|chat_template_kwargs(?:\\.(?:enable_thinking|reasoning_effort))?|enable_thinking|thinking_budget)",
+    ["thinking", "thinking.type", "think", "reasoning_effort", "chat_template_kwargs", "chat_template_kwargs.enable_thinking", "chat_template_kwargs.reasoning_effort", "enable_thinking", "thinking_budget"],
   );
 }
 

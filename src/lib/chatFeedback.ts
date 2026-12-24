@@ -28,7 +28,7 @@ export interface ChatErrorClassification {
   title: string;
   detail: string;
   actionLabel?: string;
-  settingsTab?: "local" | "cloud" | "general" | "context" | "mcp";
+  settingsTab?: "local" | "cloud" | "general" | "mcp";
 }
 
 type ChatErrorCopy = Omit<ChatErrorClassification, "category">;
@@ -104,16 +104,16 @@ function buildCopy(language: ChatFeedbackLanguage, category: ChatErrorCategory, 
     case "context_length":
       return {
         title: isZh ? "上下文过长" : "Context is too long",
-        detail: isZh ? "当前请求超过了模型上下文限制，需要压缩历史、减少附件或调低上下文窗口。" : "The request exceeds the model context window. Compress history, reduce attachments, or lower the context window.",
-        actionLabel: isZh ? "打开上下文设置" : "Open context settings",
-        settingsTab: "context",
+        detail: isZh ? "当前请求超过了模型上下文限制，可精简历史、减少附件或切换更大上下文的模型。" : "The request exceeds the model context window. Compress history, reduce attachments, or switch to a model with a larger context window.",
+        actionLabel: openProvider,
+        settingsTab: providerTab,
       };
     case "payload":
       return {
         title: isZh ? "请求内容过大" : "Request is too large",
         detail: isZh ? "发送给模型的正文、图片或工具结果过大，服务端拒绝处理。" : "The prompt, image payload, or tool result is too large for the provider to accept.",
-        actionLabel: isZh ? "打开上下文设置" : "Open context settings",
-        settingsTab: "context",
+        actionLabel: openProvider,
+        settingsTab: providerTab,
       };
     case "network":
       return {

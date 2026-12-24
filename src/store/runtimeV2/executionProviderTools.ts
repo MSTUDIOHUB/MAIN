@@ -35,12 +35,10 @@ export { isInvestigationOnlyExecute };
 import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { aggregateForCurrentTurn } from "./executionAggregate";
-import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
   deriveRuntimeV2ExecutionContract,
-  runtimeV2ExecutionContractMutationTargets,
 } from "./executionContract";
 import type {
   RuntimeV2ExecutionPortsInput,
@@ -58,18 +56,21 @@ export function subagentSpawnTool(
   source: ToolDefinition,
   requiresProposal: boolean,
   request?: RuntimeV2Command["payload"],
+  options?: { readonly canUnlockImplementation?: boolean; readonly preserveImplementationSurface?: boolean },
 ): ToolDefinition {
   if (source.function.name !== "spawn_subagent") return source;
   const implementationAllowed = request?.modelImplementationAllowed === true &&
     (request.mode === "execute" || request.mode === "validate");
+  const implementationSurface = implementationAllowed || options?.preserveImplementationSurface === true;
   const parameters = source.function.parameters;
   const properties = { ...parameters.properties };
   const readDescription =
-    "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
-  if (!implementationAllowed) properties.objective = {
+    "Delegate a focused read-only question about the assigned files, even before you read them. You can issue multiple non-overlapping spawn_subagent calls in the same turn up to the free child slots; children return findings in parallel." +
+    (options?.canUnlockImplementation ? "" : " You handle the edits.");
+  if (!implementationSurface) properties.objective = {
     type: "string", description: "只读调查或复核的问题。子任务返回有依据的结论，文件修改由父任务完成。",
   };
-  if (requiresProposal && !implementationAllowed &&
+  if (requiresProposal && !implementationSurface &&
       (request?.modelDelegationAllowed === true || request?.collaborationRequiresProposal === true) &&
       !(Array.isArray(request?.delegationHints) && request.delegationHints.length)) {
     const { required_paths, objective } = properties;
@@ -85,12 +86,12 @@ export function subagentSpawnTool(
     for (const key of ["task_key", "scope", "depends_on", "delegation_reason", "independent_review_of", "goal_slice_id"]) {
       delete properties[key];
     }
-    if (request && !(Array.isArray(request.delegationHints) && request.delegationHints.length)) delete properties.evidence_refs;
-    if (!implementationAllowed && !(Array.isArray(request?.delegationSourceTargets) && request.delegationSourceTargets.length)) {
+    if (!implementationSurface && request && !(Array.isArray(request.delegationHints) && request.delegationHints.length)) delete properties.evidence_refs;
+    if (!implementationSurface && !(Array.isArray(request?.delegationSourceTargets) && request.delegationSourceTargets.length)) {
       delete properties.parent_paths;
     }
   }
-  if (!implementationAllowed) {
+  if (!implementationSurface) {
     delete properties.implementation_operation;
     delete properties.implementation_plan;
     properties.task_kind = { type: "string", enum: [...READ_ONLY_SUBAGENT_TASK_KINDS] };
@@ -101,8 +102,10 @@ export function subagentSpawnTool(
   return { ...source, function: {
     ...source.function,
     description: [
-      implementationAllowed
-        ? 'Delegate an independent read or staged edit. For an edit include task_kind="implement", access_mode="write", required_paths (one pending file), implementation_operation, implementation_plan and parent_work (what you will do on a different file). Join before validation.'
+      implementationSurface
+        ? options?.canUnlockImplementation === true
+          ? 'Delegate an independent read or staged edit. You can issue multiple non-overlapping spawn_subagent calls in the same turn up to the free child slots. For a read-only question, pass objective and required_paths (no contract needed). For parallel staged edits on non-overlapping files, first call record_execution_contract to record parent changes and checks (unlisted files stay read-only and do not need preserve; parent-only edits do not need a contract), then pass task_kind="implement", access_mode="write", required_paths (one pending file), implementation_operation, implementation_plan, and parent_work (what you will do on a different file). Join before validation.'
+          : 'Delegate an independent read or staged edit. You can issue multiple non-overlapping spawn_subagent calls in the same turn up to the free child slots. For an edit include task_kind="implement", access_mode="write", required_paths (one pending file), implementation_operation, implementation_plan and parent_work (what you will do on a different file). Join before validation.'
         : readDescription,
       requiresProposal
         ? "Pass objective and required_paths, e.g. a dependency check on another component."
@@ -111,8 +114,8 @@ export function subagentSpawnTool(
     ].join(" "),
     parameters: {
       ...parameters,
-      required: requiresProposal && implementationAllowed
-        ? ["task_kind", "access_mode", "required_paths", "parent_work", "objective"]
+      required: requiresProposal && implementationSurface
+        ? ["objective", "required_paths"]
         : parameters.required,
       properties,
     },
@@ -202,8 +205,6 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const collaboration = runtimeV2CollaborationProviderToolNames(input);
   const proposal = input.command.payload.modelDelegationAllowed === true ||
     input.command.payload.collaborationRequiresProposal === true;
-  const available = proposal || mode === "analyze"
-    ? input.available.map(tool => subagentSpawnTool(tool, proposal, input.command.payload)) : input.available;
   const aggregate = typeof input.ports.get === "function"
     ? aggregateForCurrentTurn(input.ports)
     : null;
@@ -211,6 +212,38 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const objectiveText = aggregate?.objective?.text || "";
   const fullAccess = runtimeV2FullAccess(input.ports, input.command);
   const hasWorkspace = !!String(input.ports.context.runWorkspace || "").trim();
+  const investigationOnly = isInvestigationOnlyExecute(aggregate);
+  const contract = deriveRuntimeV2ExecutionContract(aggregate);
+  const hasMutationCandidate = !investigationOnly && input.available.some(tool => isWorkspaceMutationToolName(tool.function.name));
+  const hasContractCandidate = !investigationOnly && input.available.some(tool => tool.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME);
+  const canDelegateDirectExecuteWrites =
+    (mode === "execute" || mode === "validate") &&
+    collaboration.has("spawn_subagent") &&
+    hasWorkspace &&
+    hasMutationCandidate &&
+    hasContractCandidate &&
+    aggregate?.strategy === "execute" &&
+    !aggregate.workPlan &&
+    !aggregate.sealedWorkPlan &&
+    (
+      Boolean(contract) ||
+      (!proposal && aggregate.subagentRequirement === "required") ||
+      input.command.payload.collaborationPreferred === true
+    );
+  const canDelegateApprovedPlanWrites =
+    (mode === "execute" || mode === "validate") &&
+    collaboration.has("spawn_subagent") &&
+    hasWorkspace &&
+    hasMutationCandidate &&
+    aggregate?.strategy === "plan" &&
+    aggregate.workPlan?.status === "approved" &&
+    Boolean(aggregate.sealedWorkPlan?.draft.steps.some(step => step.operation !== "preserve"));
+  const available = proposal || mode === "analyze" || canDelegateDirectExecuteWrites || canDelegateApprovedPlanWrites
+    ? input.available.map(tool => subagentSpawnTool(tool, proposal, input.command.payload, {
+        canUnlockImplementation: canDelegateDirectExecuteWrites,
+        preserveImplementationSurface: canDelegateDirectExecuteWrites || canDelegateApprovedPlanWrites,
+      }))
+    : input.available;
   // The frozen catalog may outlive a grant. Recheck it for both the model
   // request and tool_search, including tools already unlocked by the session.
   const globalFileTool = (name: string) => fullAccess && isGlobalFileTool(name, mode === "execute" || mode === "validate") &&
@@ -284,7 +317,6 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const unitySceneApproved = aggregate?.workPlan?.status === "approved" &&
     aggregate.sealedWorkPlan?.draft.steps.some(step => step.operation === "create" &&
       step.targets.some(target => target.endsWith(".unity")));
-  const investigationOnly = isInvestigationOnlyExecute(aggregate);
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
@@ -321,18 +353,6 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const directCli = editor?.unityCliCatalog && executeCandidates.some(tool => tool.function.name === "run_command");
   const deferMcpActivation = (directCli || editor?.unityCliIssue) &&
     executeCandidates.some(tool => tool.function.name === TOOL_SEARCH_TOOL_NAME);
-  const contract = deriveRuntimeV2ExecutionContract(aggregate);
-  // A direct staged edit needs a recorded contract unless a failed check
-  // already opened a correction window. Never infer permission from this hint.
-  const needsDelegationContract = !contract && !proposal && collaboration.has("spawn_subagent") &&
-    aggregate?.strategy === "execute" && aggregate.subagentRequirement === "required" &&
-    !aggregate.workPlan && !aggregate.sealedWorkPlan &&
-    executeCandidates.some(tool => isWorkspaceMutationToolName(tool.function.name)) &&
-    executeCandidates.some(tool => tool.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) &&
-    !deriveRuntimeV2ValidationCorrectionWindow(aggregate).active;
-  const contractDeleteTargets = contract
-    ? [...new Set(contract.changes.filter(change => change.operation === "delete").flatMap(change => change.targets))]
-    : [];
   // Required validation tools already have an explicit purpose. Only promote
   // schemas in the authorized catalog, leaving per-call consent unchanged.
   const planTools = aggregate?.workPlan?.status === "approved"
@@ -345,24 +365,14 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     prompt: objectiveText,
     alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, READ_COMMAND_OUTPUT,
       ...(input.ports.live?.activeCommandJobs?.size ? [WAIT_COMMAND_JOB] : []), ...planTools,
-      ...(contract || needsDelegationContract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
+      ...(contract || canDelegateDirectExecuteWrites ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
       ...(!deferMcpActivation && executeCandidates.some(tool => tool.function.name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) ? [ENABLE_UNITY_OFFICIAL_MCP_TOOL] : []),
       ...(unitySceneApproved ? [UNITY_CREATE_SCENE_TOOL] : [])]),
   });
-  const contractMutationTargets = runtimeV2ExecutionContractMutationTargets(contract);
-  return selected.filter(definition => !contract || (
-    definition.function.name === "delete_workspace_path" ? contractDeleteTargets.length > 0
-      : contractMutationTargets.length > 0 || !isWorkspaceMutationToolName(definition.function.name)
-  )).map((definition) => {
-    if (needsDelegationContract && definition.function.name === "spawn_subagent") {
-      return { ...definition, function: { ...definition.function,
-        description: definition.function.description +
-          " 委派写入前用 record_execution_contract 记录父任务的改动和验收方式。未列出的文件默认不可改，不必列为 preserve。只读分工和父任务自行修改无需此步骤。",
-      } };
-    }
+  return selected.map((definition) => {
     if (definition.function.name === TOOL_SEARCH_TOOL_NAME && !input.discovery) {
       const deferred = (name: string) => executeCandidates.some(
         tool => tool.function.name === name && !selected.includes(tool),
@@ -379,23 +389,6 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       return { ...definition, function: { ...definition.function,
         description: definition.function.description + " Optional tools include " + hints.join(", ") + ".",
       } };
-    }
-    if (contract && isWorkspaceMutationToolName(definition.function.name) && definition.function.parameters.properties?.path) {
-      const contractedDelete = definition.function.name === "delete_workspace_path";
-      return {
-        ...definition,
-        function: {
-          ...definition.function,
-          ...(contractedDelete ? { description: "Delete one exact file listed for deletion in the current contract. Use this tool for contracted deletes. MAIN confirms the current file version with the user before deleting it. An already absent target settles without a write." } : {}),
-          parameters: {
-            ...definition.function.parameters,
-            properties: {
-              ...definition.function.parameters.properties,
-              path: { ...definition.function.parameters.properties.path, enum: contractedDelete ? contractDeleteTargets : contractMutationTargets },
-            },
-          },
-        },
-      };
     }
     if (definition.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME && contract && aggregate) {
       const repairs = compilerRepairCandidates(aggregate, deriveUnityCompilation(aggregate)).filter(item => item.ready);

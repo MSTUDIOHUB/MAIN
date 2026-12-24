@@ -16,13 +16,13 @@ import type {
   RuntimeV2ProviderActionWindow,
 } from "./executionTypes";
 
-export const RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS = 8_192;
-export const RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS = 8_192;
-export const RUNTIME_V2_EXECUTION_REASONING_MAX_OUTPUT_TOKENS = 12_288;
-export const RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS = 4_096;
-export const RUNTIME_V2_EXECUTION_VALIDATION_MAX_OUTPUT_TOKENS = 4_096;
-export const RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS = 4_096;
-export const RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT = 32_000;
+export const RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS = 32_768;
+export const RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS = 32_768;
+export const RUNTIME_V2_EXECUTION_REASONING_MAX_OUTPUT_TOKENS = 32_768;
+export const RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS = 16_384;
+export const RUNTIME_V2_EXECUTION_VALIDATION_MAX_OUTPUT_TOKENS = 16_384;
+export const RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS = 16_384;
+export const RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT = 96_000;
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS = 60_000;
 
 export function runtimeV2ProviderWireShape(result: StreamResult, protocolContent: string, reasoningFallbackApplied: boolean) {
@@ -64,7 +64,7 @@ export function beginRuntimeV2ActionReasoningScope(input: {
   // A stalled local action can retry without thinking. Only a stable plan or
   // compiler decision can carry that preference into another request.
   const guardReasoningOnly = eligible && settings.reasoningRequest === "auto" &&
-    (mode === "execute" || mode === "validate");
+    (mode === "execute" || mode === "validate" || mode === "analyze");
   const reasoningActionScope = boundary && guardReasoningOnly ? JSON.stringify([
       run.runId, run.attemptId, boundary, settings.provider, settings.baseUrl, settings.model, settings.toolProtocol, textEnvelope,
     ]) : undefined;
@@ -188,9 +188,11 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
   options?: { readonly reasoningActive?: boolean },
 ): number {
   const mode = String(command.payload.mode || "").trim();
-  const recovering = runtimeV2RecoveryRequiresStructuredAction(
-    command.payload.recoveryPressure as RuntimeV2ProviderRecoveryPressure | undefined,
-  );
+  const recoveryPressure = command.payload.recoveryPressure as RuntimeV2ProviderRecoveryPressure | undefined;
+  const shrinkForRecovery =
+    !!actionWindow ||
+    (runtimeV2RecoveryRequiresStructuredAction(recoveryPressure) &&
+      recoveryPressure?.reason !== "output_truncated");
   const answering = mode === "chat" || mode === "analyze" || mode === "conclude";
   // Answer synthesis uses the Run's output allocation, bounded by the same
   // parent-request ceiling as an ordinary observation. An action recovery
@@ -200,7 +202,7 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
     ? mode === "conclude" && !budget
       ? RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS
       : RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS
-    : actionWindow || recovering
+    : shrinkForRecovery
     ? RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS
     : mode === "validate"
       ? RUNTIME_V2_EXECUTION_VALIDATION_MAX_OUTPUT_TOKENS
@@ -210,8 +212,7 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
   const modeLimit =
     options?.reasoningActive &&
     !answering &&
-    !actionWindow &&
-    !recovering &&
+    !shrinkForRecovery &&
     (mode === "execute" || mode === "validate") &&
     (budget?.outputBudget ?? 0) > baseModeLimit
       ? RUNTIME_V2_EXECUTION_REASONING_MAX_OUTPUT_TOKENS
@@ -279,7 +280,11 @@ export function runtimeV2ProviderProtocolError(input: {
         ? "The previous response reached the provider output limit before it produced a complete action or conclusion."
       : `The previous response requested unavailable tools: ${input.requestedToolNames.join(", ") || "unknown"}.`
   );
-  return new RuntimeV2ProviderProtocolError(input.code, message);
+  return new RuntimeV2ProviderProtocolError(
+    input.code,
+    message,
+    input.code === "output_truncated" ? "output_truncated" : undefined,
+  );
 }
 
 

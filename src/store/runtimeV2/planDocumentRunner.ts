@@ -24,6 +24,7 @@ import { DOCUMENT_SAVE_BLOCKER, planDocumentSaveInput, resolvePlanDocumentSaveRe
 import { recoverPlanDocumentInvocations } from "./planDocumentRecovery";
 import { resolveRuntimeV2PlanSubmissionLifecycle } from "./planSubmissionRepair";
 import { appendPlanToolResult, restorePlanHistory } from "./planHistory";
+import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import { latestPlanProviderRequestRejected, PLAN_PROVIDER_RECOVERY_STALLED, waitForPlanProviderRetry } from "./planProviderFailure";
 import { handlePlanQuestionTool } from "./planQuestionControl";
 import type { RuntimeV2PlanRunnerInput } from "./planRunnerTypes";
@@ -125,6 +126,51 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
       }
     }
     const recovery = deriveReadOnlyRecoveryWindow(ledger.snapshot()!, { finalTextIsProgress: false });
+    const requiresInterviewBeforeSubmit = requiresInterviewConfirmation && !hasConfirmedDecision();
+    const unconfirmedSubmissionRejections = recovery && requiresInterviewBeforeSubmit
+      ? ledger.snapshot()!.events.filter((event) =>
+          event.sequence >= recovery.startedSequence &&
+          event.type === "tool.completed" &&
+          event.run.runId === run.runId &&
+          event.status === "failed" &&
+          String(event.modelContent || "").includes("No user confirmation has been received"),
+        ).length
+      : 0;
+    const nonNovelLoopNarrow = !recoveryCalls &&
+      recovery?.pressure.reason === "non_novel_evidence" &&
+      recovery.pressure.occurrence >= 6 &&
+      (askOnly || requiresInterviewBeforeSubmit || evidence.length > 0);
+    const unconfirmedSubmissionNarrow = !recoveryCalls && unconfirmedSubmissionRejections >= 2;
+    const narrowToSubmission = narrowRejectionSynthesis || nonNovelLoopNarrow || unconfirmedSubmissionNarrow;
+    if ((nonNovelLoopNarrow || unconfirmedSubmissionNarrow) && collaboration.activeChildCount() > 0) {
+      await collaboration.joinActive("plan_document_repeated_recovery_narrow", true);
+      continue;
+    }
+    if (recovery) {
+      const streak = recovery.pressure.occurrence;
+      const nextAction = narrowToSubmission
+        ? askOnly
+          ? answered
+            ? "Discovery tools are paused because recent reads added no new evidence. Call ask_plan_questions only if a consequential decision remains, or reply directly with the confirmed scope and acceptance criteria."
+            : "Discovery tools are paused because recent reads added no new evidence. Call ask_plan_questions with the highest-leverage user decisions now."
+          : requiresInterviewBeforeSubmit
+            ? "Discovery tools are paused because recent actions added no new evidence. Call ask_plan_questions to confirm user-owned decisions before saving a plan document."
+            : "Discovery tools are paused because recent actions added no new evidence. Call ask_plan_questions or submit_plan_document from retained evidence."
+        : askOnly
+          ? answered
+            ? "Do not repeat unchanged reads; call ask_plan_questions for any remaining decision or reply directly with the confirmed scope and acceptance criteria."
+            : "Do not repeat unchanged reads; read one concrete missing path/range or call ask_plan_questions with the highest-leverage user decisions."
+          : requiresInterviewBeforeSubmit
+            ? "Do not repeat unchanged reads; read one concrete missing fact or call ask_plan_questions to confirm user-owned decisions before saving the plan document."
+            : "Name one concrete missing path, range, or fact before another read; otherwise ask one consequential user question or submit the document via submit_plan_document.";
+      upsertRuntimeV2ContextAnchor(collaboration.live, {
+        key: "plan-recovery",
+        content: `The last request did not add new evidence (${recovery.pressure.reason}, streak ${streak}). ${nextAction} Cached or unchanged results are not progress.`,
+      });
+    } else {
+      const index = messages.findIndex((message) => message.role === "system" && String(message.content).startsWith("[runtime-v2 context: plan-recovery]"));
+      if (index >= 0) messages.splice(index, 1);
+    }
     if (recovery && runtimeV2ProviderRecoveryStallExpired({ startedAt: recovery.startedAt, reason: recovery.pressure.reason, latestOccurrence: recovery.pressure.occurrence }, Date.now())) {
       if (runtimeV2ProviderRetryState(ledger.snapshot()!)) {
         await collaboration.abortAndDrain("plan_provider_recovery_stalled");
@@ -138,7 +184,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
     const recovered = recoveryCalls;
     recoveryCalls = null;
     const baseDocumentTools = planDocumentTools({ ...input.context, networkRead: ledger.snapshot()?.networkRead, knowledgeContext: ledger.snapshot()?.knowledgeContext });
-    const documentCustomTools = narrowRejectionSynthesis
+    const documentCustomTools = narrowToSubmission
       ? narrowedPlanSubmissionTools(baseDocumentTools, { submissionRepairPending: false })
           .filter(tool => tool.function.name !== SUBMIT_PLAN_DOCUMENT || !requiresInterviewConfirmation || hasConfirmedDecision())
       : baseDocumentTools;
@@ -147,7 +193,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
       if (!recovered && !await waitForPlanProviderRetry({ aggregate: ledger.snapshot()!, deadlineAt,
         recoveryStartedAt: recovery?.startedAt, signal: input.context.abortCtrl.signal })) continue;
       response = recovered ? { visibleText: "", toolCalls: recovered.calls } : await requestPlanModel({ get: input.get, context: input.context, ledger, run, messages, deadlineAt,
-        stage: narrowRejectionSynthesis && !askOnly ? "synthesis" : "discovery", allowInterviewAnswer: answered, compactRecovery: narrowRejectionSynthesis, evidence, evidenceContents, collaboration: collaborationPayload,
+        stage: narrowToSubmission && !askOnly && !requiresInterviewBeforeSubmit ? "synthesis" : "discovery", allowInterviewAnswer: answered, compactRecovery: narrowRejectionSynthesis, evidence, evidenceContents, collaboration: collaborationPayload,
         submissionRepairPending: false, customTools: documentCustomTools.length > 0 ? documentCustomTools : baseDocumentTools, logStoreEvent: input.logStoreEvent });
     } catch (error) {
       if (runtimeV2CheckpointWriteFailureReason(error) ||

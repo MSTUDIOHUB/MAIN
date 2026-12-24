@@ -1195,7 +1195,7 @@ test("a .NET compiler scope repair appends only the exact diagnosed file after a
   assert.match(guide(), /read_file/);
   assert.equal(repairCatalog(f.state)("record_execution_contract").properties.repair_target, undefined);
   repairRead(f);
-  assert.deepEqual(repairCatalog(f.state)("replace_in_file").properties.path.enum, targets);
+  assert.equal(repairCatalog(f.state)("replace_in_file").properties.path.enum, undefined);
   assert.deepEqual(repairCatalog(f.state)("record_execution_contract").properties.repair_target.enum, [diagnostic.file]);
   assert.match(guide(), /repair_target/);
   assert.equal(proposal(f).allowed, true);
@@ -1211,7 +1211,7 @@ test("a .NET compiler scope repair appends only the exact diagnosed file after a
   assert.deepEqual(contract.changes.slice(0, -1), previous.changes);
   assert.equal(contract.changes.at(-1).operation, "modify");
   assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(replay).pendingTargets, [diagnostic.file]);
-  assert.deepEqual(repairCatalog(replay)("replace_in_file").properties.path.enum, [...targets, diagnostic.file]);
+  assert.equal(repairCatalog(replay)("replace_in_file").properties.path.enum, undefined);
   assert.equal(proposal(f).allowed, false);
   f.edit(diagnostic.file, hash("d"), hash("e"));
   assert.equal(deriveUnityCompilation(f.state).receipt, undefined);
@@ -1693,4 +1693,345 @@ test("post-validation shell preflight rejections and failed isolated probes are 
   });
   assert.equal(runtime.runtimeV2PostValidationActions(staleIso.state).allSettled, false);
   assert.equal(runtime.runtimeV2NaturalConclusionReady(staleIso.state), false);
+});
+
+test("post-validation read-only inspection and HTTP GET/HEAD probe non-zero exits settle without invalidating passes", () => {
+  const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
+  const { runtimeV2ToolMayChangeWorkspace } = load("src/lib/runtime-v2/toolReceipt.ts");
+  const answer = (f, text = "Implementation verified.") => {
+    const reqId = `req-${f.state.nextSequence}`;
+    f.emit("command.scheduled", { command: { kind: "request_model", idempotencyKey: reqId, phase: f.state.phase, run, payload: { mode: "validate" } } });
+    f.emit("provider.responded", { idempotencyKey: reqId, result: { toolCalls: [], diagnostics: [], visibleText: text } });
+  };
+  const baseWithPass = (objective = "Implement M4") => {
+    const f = start(objective);
+    f.edit("apps/desktop/src-tauri/src/services/llm_refine.rs", hash("1"));
+    validationReceipt(f, "cargo test --lib services::llm_refine");
+    return f;
+  };
+  const lastPair = (f) => {
+    const receipt = f.state.events.findLast(ev => ev.type === "tool.completed");
+    const cmd = f.state.events.findLast(ev => ev.type === "command.scheduled" && ev.command.idempotencyKey === receipt?.idempotencyKey)?.command;
+    return { cmd, receipt };
+  };
+
+  for (const probeCommand of [
+    "curl -sS --max-time 3 http://127.0.0.1:11434/v1/models",
+    "curl -I -X HEAD --connect-timeout 2 http://127.0.0.1:11434/health",
+    'rg "TODO" src/',
+  ]) {
+    const f = baseWithPass();
+    commandReceipt(f, probeCommand, {
+      status: "failed", failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero", effectKind: undefined, evidence: [],
+    });
+    const { cmd, receipt } = lastPair(f);
+    assert.equal(runtimeV2ToolMayChangeWorkspace(cmd, receipt), false, probeCommand);
+    assert.equal(runtime.runtimeV2PostValidationActions(f.state).allSettled, true, probeCommand);
+    assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), true, probeCommand);
+    answer(f);
+    assert.equal(runtimeV2ExecuteTerminalDecision({ aggregate: f.state, signal: new AbortController().signal, language: "zh" })?.resultKind, "success", probeCommand);
+  }
+
+  for (const [label, probeCommand, opts] of [
+    ["curl POST", "curl -X POST http://127.0.0.1:11434/api -d '{}'", {}],
+    ["curl output file", "curl -sS http://127.0.0.1:11434/v1/models -o out.json", {}],
+    ["piped validator", "cargo test 2>&1 | tail -12", {}],
+    ["arbitrary script", "python3 bench.py", {}],
+    ["timed out curl", "curl -sS http://127.0.0.1:11434/v1/models", { failureReasonCode: "command_timed_out" }],
+    ["blocked curl", "curl -sS http://127.0.0.1:11434/v1/models", { status: "blocked", failureKind: "not_authorized", failureReasonCode: "permission" }],
+    ["observed change", "curl -sS http://127.0.0.1:11434/v1/models", { observedWorkspaceVersions: [{ target: "out.json", previousVersion: "deleted", version: hash("2") }] }],
+  ]) {
+    const f = baseWithPass();
+    commandReceipt(f, probeCommand, {
+      status: "failed", failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero", effectKind: undefined, evidence: [], ...opts,
+    });
+    assert.equal(runtime.runtimeV2PostValidationActions(f.state).allSettled, false, label);
+    assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false, label);
+  }
+
+  const commandTurn = baseWithPass(commandOperation);
+  commandReceipt(commandTurn, "curl -sS --max-time 3 http://127.0.0.1:11434/v1/models", {
+    status: "failed", failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero", effectKind: undefined, evidence: [],
+  });
+  assert.equal(runtime.runtimeV2PostValidationActions(commandTurn.state).allSettled, false, "requested command turn stays unsettled");
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(commandTurn.state), false);
+});
+
+test("composite capability verification waits for every named check and stays completed across multiple passes", () => {
+  const f = start();
+  const tasks = [{ id: "t6", title: "typecheck 与构建验证", kind: "verify", status: "pending" }];
+  f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  f.edit("src/app.ts", hash("1"));
+  validationReceipt(f, "pnpm run typecheck");
+  assert.deepEqual(statuses(f.state), ["pending"]);
+
+  const buildCmdKey = "running-build";
+  const buildAuth = runtime.resolveRuntimeV2DirectExecuteValidationAuthority({
+    aggregate: f.state, objective: f.state.objective, turnId: turn.turnId, validationId: buildCmdKey,
+  });
+  f.emit("command.scheduled", { command: { run, kind: "execute_validation", phase: f.state.phase, idempotencyKey: buildCmdKey,
+    payload: { toolName: "run_command", arguments: { command: "pnpm run build", cwd: "." }, ...(buildAuth && { validationAuthority: buildAuth }) } } });
+  assert.deepEqual(statuses(f.state), ["in_progress"]);
+  f.emit("validation.completed", { idempotencyKey: buildCmdKey, passed: true,
+    ...(buildAuth && { authority: buildAuth, ...runtime.deriveRuntimeV2ValidationBoundary(f.state, buildAuth.targetPaths) }),
+    presentation: { toolName: "run_command", target: "pnpm run build" },
+    evidence: [{ kind: "validation", id: buildCmdKey, target: "pnpm run build", version: hash("b") }],
+  });
+  assert.deepEqual(statuses(f.state), ["completed"]);
+
+  const doneTasks = [{ id: "t6", title: "typecheck 与构建验证", kind: "verify", status: "completed" }];
+  f.execute("update_tasks", { tasks: doneTasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: doneTasks }) });
+  assert.deepEqual(statuses(f.state), ["completed"]);
+
+  f.edit("src/app.ts", hash("2"), hash("1"));
+  assert.deepEqual(statuses(f.state), ["pending"]);
+  validationReceipt(f, "pnpm run typecheck");
+  validationReceipt(f, "pnpm run build");
+  assert.deepEqual(statuses(f.state), ["completed"]);
+  finish(f, "success");
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["completed"]);
+
+  // Failed receipt on one capability keeps composite task failed even when the other passes.
+  const partialFail = start();
+  partialFail.execute("update_tasks", { tasks });
+  partialFail.edit("src/app.ts", hash("1"));
+  validationReceipt(partialFail, "pnpm run typecheck");
+  validationReceipt(partialFail, "pnpm run build", { passed: false, failureKind: "execution_failed" });
+  assert.deepEqual(statuses(partialFail.state), ["failed"]);
+
+  // Compound command satisfies both capabilities at once.
+  const compound = start();
+  compound.execute("update_tasks", { tasks });
+  compound.edit("src/app.ts", hash("1"));
+  validationReceipt(compound, "pnpm run typecheck && pnpm run build");
+  assert.deepEqual(statuses(compound.state), ["completed"]);
+
+  // Two same-capability checks at root "." satisfy a single capability without false ambiguity.
+  const sameRoot = start();
+  sameRoot.execute("update_tasks", { tasks: [{ id: "t1", title: "TypeScript 类型检查", kind: "verify", status: "pending" }] });
+  sameRoot.edit("src/app.ts", hash("1"));
+  validationReceipt(sameRoot, "pnpm --filter @app/web typecheck");
+  validationReceipt(sameRoot, "pnpm run typecheck");
+  assert.deepEqual(statuses(sameRoot.state), ["completed"]);
+
+  // Ambiguous non-root cwds without a passing root "." check stay pending.
+  const ambiguousCwd = start(commandOperation);
+  ambiguousCwd.execute("update_tasks", { tasks: [{ id: "t1", title: "运行测试", kind: "verify", status: "pending" }] });
+  validationReceipt(ambiguousCwd, "go test ./...", {}, "client");
+  validationReceipt(ambiguousCwd, "go test ./...", {}, "server");
+  assert.deepEqual(statuses(ambiguousCwd.state), ["pending"]);
+
+  // Two distinct non-command tasks sharing the same capability stay pending.
+  const sharedCap = start(commandOperation);
+  sharedCap.execute("update_tasks", { tasks: [
+    { id: "t1", title: "Client tests", kind: "verify", status: "pending" },
+    { id: "t2", title: "Server tests", kind: "verify", status: "pending" },
+  ] });
+  validationReceipt(sharedCap, "pnpm test");
+  assert.deepEqual(statuses(sharedCap.state), ["pending", "pending"]);
+});
+
+test("unedited change targets report the missing file in the task anchor and settle once targets are trimmed", () => {
+  const f = start();
+  const edited = "apps/desktop/src/components/TranscriptEditor.tsx";
+  const inspectedOnly = "apps/desktop/src/lib/audioSrc.ts";
+  const initialTasks = [{ id: "t5", title: "P1 修复波形装饰化", kind: "change", targets: [edited, inspectedOnly], status: "pending" }];
+  f.execute("update_tasks", { tasks: initialTasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: initialTasks }) });
+  f.execute("read_file", { path: inspectedOnly }, {
+    evidence: [{ id: "src-audio", kind: "source", target: inspectedOnly, version: hash("0") }],
+  });
+  f.edit(edited, hash("1"));
+
+  const staleDone = [{ id: "t5", title: "P1 修复波形装饰化", kind: "change", targets: [edited, inspectedOnly], status: "completed" }];
+  f.execute("update_tasks", { tasks: staleDone }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: staleDone }) });
+  assert.deepEqual(statuses(f.state), ["pending"]);
+  const anchor = runtime.formatRuntimeV2TurnTasksAnchor(f.state);
+  assert.match(anchor, /Unedited change targets kept pending \(t5: apps\/desktop\/src\/lib\/audioSrc\.ts\)/);
+  assert.match(anchor, /remove files confirmed unchanged after inspection/);
+  assert.match(anchor, /Do not call update_tasks again unless the work, targets, or a task status changes\./);
+
+  const trimmed = [{ id: "t5", title: "P1 修复波形装饰化", kind: "change", targets: [edited], status: "completed" }];
+  f.execute("update_tasks", { tasks: trimmed }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: trimmed }) });
+  assert.deepEqual(statuses(f.state), ["applied"]);
+  assert.doesNotMatch(runtime.formatRuntimeV2TurnTasksAnchor(f.state), /Unedited change targets/);
+
+  validationReceipt(f, "pnpm run typecheck");
+  finish(f, "success");
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["completed"]);
+});
+
+test("contract-superseded pre-inspection targets reconcile to completed while warning at contract revision", () => {
+  const { recordAdmittedRuntimeV2Contract } = load("src/store/runtimeV2/executionContract.ts");
+  const f = start();
+  const storePath = "apps/desktop/src/store/useProjectStore.ts";
+  const editorPath = "apps/desktop/src/components/TranscriptEditor.tsx";
+  const droppedPath = "apps/desktop/src/components/PipelineProgress.tsx";
+  const initialTasks = [
+    { id: "task-1", title: "读取当前字幕区与主控栏代码", kind: "inspect", targets: [editorPath, droppedPath, storePath], status: "in_progress" },
+    { id: "task-2", title: "实现字幕说话人下拉切换", kind: "change", targets: [editorPath, storePath], status: "pending" },
+    { id: "task-3", title: "实现主持人设置面板", kind: "change", targets: [droppedPath, storePath], status: "pending" },
+    { id: "task-4", title: "验证构建与类型检查", kind: "verify", command: "pnpm run typecheck && pnpm run build", status: "pending" },
+  ];
+  f.execute("update_tasks", { tasks: initialTasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: initialTasks }) });
+  for (const file of [editorPath, droppedPath, storePath]) {
+    f.execute("read_file", { path: file }, {
+      evidence: [{ id: `src-${file}`, kind: "source", target: file, version: hash("0") }],
+    });
+  }
+  const rev1Args = {
+    summary: "Initial contract",
+    root_causes: ["Missing speaker management"],
+    changes: [
+      { operation: "modify", targets: [storePath], change: "Add actions", expected_outcome: "Actions added" },
+      { operation: "modify", targets: [editorPath], change: "Add UI", expected_outcome: "UI added" },
+      { operation: "modify", targets: [droppedPath], change: "No edit needed", expected_outcome: "Kept pure" },
+    ],
+    validations: [{ kind: "finite_command", command: "pnpm run typecheck && pnpm run build", expected_outcome: "Build passes" }],
+  };
+  const rev1 = recordAdmittedRuntimeV2Contract(f.state, rev1Args);
+  assert.equal(rev1.modelContent.includes("checklistSyncNeeded"), false);
+  f.execute("record_execution_contract", rev1Args, { executionContractReceipt: rev1.receipt, modelContent: rev1.modelContent });
+  f.edit(storePath, hash("1"));
+  f.edit(editorPath, hash("2"));
+  const rev2Args = {
+    summary: "Revised contract",
+    revision_reason: "Panel implemented inline in TranscriptEditor.tsx",
+    root_causes: ["Missing speaker management"],
+    changes: [
+      { operation: "modify", targets: [storePath], change: "Add actions", expected_outcome: "Actions added" },
+      { operation: "modify", targets: [editorPath], change: "Add UI", expected_outcome: "UI added" },
+    ],
+    validations: [{ kind: "finite_command", command: "pnpm run typecheck && pnpm run build", expected_outcome: "Build passes" }],
+  };
+  const rev2 = recordAdmittedRuntimeV2Contract(f.state, rev2Args);
+  const rev2Json = JSON.parse(rev2.modelContent);
+  assert.deepEqual(rev2Json.checklistSyncNeeded, [`task-3: ${droppedPath}`]);
+  assert.match(rev2Json.next, /update_tasks.*PipelineProgress\.tsx/);
+  f.execute("record_execution_contract", rev2Args, { executionContractReceipt: rev2.receipt, modelContent: rev2.modelContent });
+
+  const anchor = runtime.formatRuntimeV2TurnTasksAnchor(f.state);
+  assert.match(anchor, /Unedited change targets kept pending \(task-3: apps\/desktop\/src\/components\/PipelineProgress\.tsx\)/);
+
+  validationReceipt(f, "pnpm run typecheck && pnpm run build");
+  finish(f, "success");
+  const replayed = runtime.replayRuntimeV2Events(f.state.events);
+  const finalTasks = runtime.deriveRuntimeV2TurnTasks(replayed, "zh");
+  assert.deepEqual(finalTasks.map(task => task.status), ["completed", "completed", "completed", "completed"]);
+});
+
+test("single dropped target stays pending with contract-removal reason while partial unedited target warns when pending", () => {
+  const { recordAdmittedRuntimeV2Contract } = load("src/store/runtimeV2/executionContract.ts");
+  const f = start();
+  const kept = "src/kept.ts";
+  const dropped = "src/dropped.ts";
+  const tasks = [
+    { id: "only-dropped", title: "Modify dropped file", kind: "change", targets: [dropped], status: "pending" },
+  ];
+  f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  f.execute("read_file", { path: dropped }, {
+    evidence: [{ id: "src-d", kind: "source", target: dropped, version: hash("0") }],
+  });
+  const contractArgs = {
+    summary: "Only edit kept",
+    root_causes: ["Need kept"],
+    changes: [{ operation: "modify", targets: [kept], change: "Edit kept", expected_outcome: "Updated" }],
+    validations: [{ kind: "finite_command", command: "pnpm test", expected_outcome: "Pass" }],
+  };
+  const recorded = recordAdmittedRuntimeV2Contract(f.state, contractArgs);
+  f.execute("record_execution_contract", contractArgs, { executionContractReceipt: recorded.receipt, modelContent: recorded.modelContent });
+  f.edit(kept, hash("1"));
+  validationReceipt(f, "pnpm test");
+  finish(f, "success");
+
+  const zh = runtime.deriveRuntimeV2TurnTasks(f.state, "zh");
+  const en = runtime.deriveRuntimeV2TurnTasks(f.state, "en");
+  assert.equal(zh[0].status, "pending");
+  assert.equal(zh[0].statusReason, "目标文件未修改（已从执行契约移除）：dropped.ts");
+  assert.equal(en[0].statusReason, "Target not modified (removed from execution contract): dropped.ts");
+
+  // Without a contract, a pending partial change task still warns in the anchor and shows inspected-unedited reason on completion.
+  const g = start();
+  const edited = "apps/desktop/src/components/TranscriptEditor.tsx";
+  const unedited = "apps/desktop/src/lib/audioSrc.ts";
+  const partialTasks = [{ id: "t5", title: "P1 修复波形", kind: "change", targets: [edited, unedited], status: "pending" }];
+  g.execute("update_tasks", { tasks: partialTasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: partialTasks }) });
+  g.execute("read_file", { path: unedited }, {
+    evidence: [{ id: "src-u", kind: "source", target: unedited, version: hash("0") }],
+  });
+  g.edit(edited, hash("1"));
+  assert.match(runtime.formatRuntimeV2TurnTasksAnchor(g.state), /Unedited change targets kept pending \(t5: apps\/desktop\/src\/lib\/audioSrc\.ts\)/);
+  validationReceipt(g, "pnpm run typecheck");
+  finish(g, "success");
+  const gZh = runtime.deriveRuntimeV2TurnTasks(g.state, "zh");
+  assert.equal(gZh[0].status, "pending");
+  assert.equal(gZh[0].statusReason, "已检查但未修改目标文件：audioSrc.ts");
+});
+
+test("failed, stale, and unrun verification tasks report exact receipt-backed status reasons", () => {
+  const f = start();
+  const tasks = [
+    { id: "v-fail", title: "Run lint", kind: "verify", command: "pnpm lint", status: "pending" },
+    { id: "v-stale", title: "Run tests", kind: "verify", command: "pnpm test", status: "pending" },
+    { id: "v-unrun", title: "Run build", kind: "verify", command: "pnpm build", status: "pending" },
+  ];
+  f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  validationReceipt(f, "pnpm test");
+  f.edit("src/app.ts", hash("1"));
+  validationReceipt(f, "pnpm lint", { passed: false, status: "failed" });
+  finish(f, "partial");
+
+  const zh = runtime.deriveRuntimeV2TurnTasks(f.state, "zh");
+  assert.equal(zh[0].status, "failed");
+  assert.equal(zh[0].statusReason, "命令执行失败：pnpm lint");
+  assert.equal(zh[1].status, "pending");
+  assert.equal(zh[1].statusReason, "最新修改后未重新执行：pnpm test");
+  assert.equal(zh[2].status, "pending");
+  assert.equal(zh[2].statusReason, "未执行命令：pnpm build");
+});
+
+test("open_workspace execute turn concludes in prose when unchanged, then enforces validation after mutation", () => {
+  const { executeToolSearch } = load("src/lib/toolSearch.ts");
+  const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
+  const roSearch = JSON.parse(executeToolSearch(
+    { query: "apply_patch write_file" },
+    { readOnlyMode: true, availableToolNames: new Set(["read_file", "tool_search"]), toolCatalog: { toolDefinitions: [], lookup: () => ({ status: "missing" }) } },
+  ));
+  assert.equal(roSearch.matchedCount, 0);
+  assert.equal(roSearch.readOnlyMode, true);
+  assert.match(roSearch.note, /read-only/i);
+
+  const answer = (f, text = "Based on README.md, the project is configured.") => {
+    const reqId = `req-${f.state.nextSequence}`;
+    f.emit("command.scheduled", { command: { kind: "request_model", idempotencyKey: reqId, phase: f.state.phase, run, payload: { mode: "execute" } } });
+    f.emit("provider.responded", { idempotencyKey: reqId, result: { toolCalls: [], diagnostics: [], visibleText: text } });
+  };
+  const open = start({ completionRequirement: { kind: "open_workspace" } });
+  open.execute("read_file", { path: "README.md" }, {
+    evidence: [{ id: "src-r", kind: "source", target: "README.md", version: hash("0") }],
+  });
+  answer(open);
+  assert.equal(runtime.isRuntimeV2OpenWorkspaceProseReady(open.state), true);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(open.state), true);
+  assert.equal(
+    runtimeV2ExecuteTerminalDecision({ aggregate: open.state, signal: new AbortController().signal, language: "zh" })?.resultKind,
+    "success",
+  );
+
+  // Once a file mutation is committed, strict execute validation applies.
+  const mutated = start({ completionRequirement: { kind: "open_workspace" } });
+  mutated.edit("src/app.ts", hash("1"));
+  answer(mutated);
+  assert.equal(runtime.isRuntimeV2OpenWorkspaceProseReady(mutated.state), false);
+  assert.equal(
+    runtimeV2ExecuteTerminalDecision({ aggregate: mutated.state, signal: new AbortController().signal, language: "zh" }),
+    null,
+  );
+  assert.equal(
+    runtime.decideRuntimeV2TerminalOutcome(mutated.state, {
+      canceled: false, mutationCount: 1, passedValidationCount: 0, hasAcceptanceValidation: false,
+      failedValidationCount: 0, stalledValidationCount: 0, failedOperationCount: 0,
+      failedProviderRequestCount: 0, hasProviderConclusion: true,
+    })?.resultKind,
+    "partial",
+  );
 });

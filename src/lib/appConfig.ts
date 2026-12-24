@@ -26,6 +26,8 @@ export const DEFAULT_LOCAL_CONFIG: LocalConfig = {
   contextLimit: 16384,
   apiKey: "",
   toolProtocol: "auto",
+  reasoningMode: "auto",
+  reasoningEffort: "auto",
 };
 
 export function createDefaultAppConfig(): AppConfig {

@@ -46,7 +46,7 @@ function loadTsWithMocks(sourcePath, mocks, cache = new Map()) {
   return module.exports;
 }
 
-const { isStreamOutputLimited } = loadTsWithMocks(
+const { isLocalProfile, isStreamOutputLimited } = loadTsWithMocks(
   path.join(workspaceRoot, "src/lib/streaming.ts"), new Map(),
 );
 const { ModelLaneResourceInterruption } = loadTsWithMocks(
@@ -222,7 +222,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
     ["../../lib/sanitize", {
       sanitizeAssistantDisplayContent: (value) => String(value || ""),
     }],
-    ["../../lib/streaming", { streamChatCompletion, isStreamOutputLimited }],
+    ["../../lib/streaming", { streamChatCompletion, isLocalProfile, isStreamOutputLimited }],
     ["../../lib/toolSchemas", {
       TOOL_DEFINITIONS: [{
         type: "function",
@@ -379,7 +379,7 @@ test("a child step is bounded to the parent request ceiling and still reports ci
     result.report?.findings[0]?.evidenceIds,
     [reportedEvidenceId],
   );
-  assert.deepEqual(requestedOutputBudgets, [8_192, 8_192]);
+  assert.deepEqual(requestedOutputBudgets, [16_384, 16_384]);
   assert.equal(modelProgressMarks, 2);
   assert.ok(
     requestedOutputBudgets.every((budget) =>
@@ -453,7 +453,7 @@ test("a truncated child final or partial call is capacity evidence, never an acc
       assert.ok(requestedTools.every((names) => names.includes("read_file")));
       const truncated = logs.find((entry) => entry.eventName === "runtime_v2_subagent_output_truncated");
       assert.equal(truncated?.data?.finishReason, "length");
-      assert.equal(truncated?.data?.maxOutputTokens, 8_192);
+      assert.equal(truncated?.data?.maxOutputTokens, 16_384);
       assert.ok(truncated?.data?.visibleTextChars > 0);
       assert.equal(logs.some((entry) => entry.eventName === "runtime_v2_subagent_protocol_drift"), false);
     }
@@ -499,7 +499,7 @@ test("a child pins the shared budget through reasoning retries and tool receipts
   assert.equal(result.status, "completed");
   assert.equal(handoffBudget, cold);
   assert.deepEqual(snapshots, [cold, cold, warm, warm]);
-  assert.deepEqual(requestedOutputBudgets, [4_096, 4_096, 4_096, 8_192, 8_192]);
+  assert.deepEqual(requestedOutputBudgets, [4_096, 4_096, 4_096, warm.outputBudget, warm.outputBudget]);
   assert.deepEqual(settingsHistory.map(s => s.contextLimit), [20_480, 20_480, 20_480, 49_152, 49_152]);
   assert.deepEqual(laneRequests.map(r => r.contextLimit), settingsHistory.map(s => s.contextLimit));
   assert.deepEqual(toolArguments.map(args => args.max_chars), [cold.readWindowChars, cold.readWindowChars, warm.readWindowChars]);
@@ -538,7 +538,7 @@ test("an oversized child summary can yield to the exact latest call and receipt 
   const { result, requestedMessages, laneRequests } = await runChildFixture({
     ...options,
     contextBudgetRefresh: { snapshot: () => ({
-      contextLimit, inputBudget: contextLimit - 8_192, outputBudget: 8_192, readWindowChars: 4_000,
+      contextLimit, inputBudget: contextLimit - 16_384, outputBudget: 16_384, readWindowChars: 4_000,
     }) },
   });
   assert.equal(result.status, "completed");
@@ -560,7 +560,7 @@ test("a review that has read all six sources gets a fresh cited decision after r
   assert.equal(executedTools, 6);
   assert.equal(result.evidence.length, 6);
   assert.deepEqual(result.report.findings[0].evidenceIds, [result.evidence[0].id]);
-  assert.deepEqual(requestedOutputBudgets, [8_192, 8_192, 8_192]);
+  assert.deepEqual(requestedOutputBudgets, [16_384, 16_384, 16_384]);
   assert.deepEqual(settingsHistory.map(s => s.reasoningRequest), ["auto", "auto", "off"]);
   assert.equal(settingsHistory[2].preserveAssistantReasoning, false);
   assert.ok(settingsHistory.every(s => s.usageOwner === result.job.run));
@@ -728,6 +728,7 @@ test("a legacy report request uses the admitted child budget and preserves lengt
         sanitizeAssistantDisplayContent: (value) => String(value || ""),
       }],
       ["../../lib/streaming", {
+        isLocalProfile,
         isStreamOutputLimited,
         streamChatCompletion: async (
           messages,
@@ -994,6 +995,7 @@ test("a missing native child report falls back to a required text envelope", asy
         sanitizeAssistantDisplayContent: (value) => String(value || ""),
       }],
       ["../../lib/streaming", {
+        isLocalProfile,
         isStreamOutputLimited,
         streamChatCompletion: async (
           messages,
@@ -1201,6 +1203,7 @@ test("a required tool_choice compatibility rejection falls directly back to the 
         sanitizeAssistantDisplayContent: (value) => String(value || ""),
       }],
       ["../../lib/streaming", {
+        isLocalProfile,
         isStreamOutputLimited,
         streamChatCompletion: async (
           messages,
@@ -1396,6 +1399,7 @@ test("a child provider request hard-stops when the transport ignores abort", asy
         sanitizeAssistantDisplayContent: (value) => String(value || ""),
       }],
       ["../../lib/streaming", {
+        isLocalProfile,
         isStreamOutputLimited,
         streamChatCompletion: async (
           _messages,
@@ -2511,22 +2515,25 @@ test("resolveSubagentCapacityPolicy scales up to 7 subagents on high memory and 
   const configuredConfig = {
     ...config,
     local: configSlice.normalizeLocalConfig(
-      { ...config.local, maxActiveRequests: 8 },
+      { ...config.local, maxActiveRequests: 1 },
       config.local,
     ),
   };
+  assert.equal("maxActiveRequests" in configuredConfig.local, false);
   const configuredPolicy = subagents.resolveSubagentCapacityPolicy(configuredConfig);
-  assert.equal(configuredPolicy.maxTotalRequests, 8);
-  assert.equal(configuredPolicy.maxActiveRequests, 7);
-  assert.equal(configuredPolicy.capacitySource, "configured");
+  assert.equal(configuredPolicy.maxTotalRequests, 7);
+  assert.equal(configuredPolicy.maxActiveRequests, 6);
+  assert.equal(configuredPolicy.capacitySource, "observed");
+  assert.equal(configuredPolicy.modelRequestMode, "parallel");
 
   const clearedConfig = {
     ...configuredConfig,
     local: configSlice.normalizeLocalConfig(
       { ...configuredConfig.local, maxActiveRequests: undefined },
-      configuredConfig.local,
+      { ...configuredConfig.local, maxActiveRequests: 1 },
     ),
   };
+  assert.equal("maxActiveRequests" in clearedConfig.local, false);
   const revertedPolicy = subagents.resolveSubagentCapacityPolicy(clearedConfig);
   assert.equal(revertedPolicy.maxTotalRequests, 7);
   assert.equal(revertedPolicy.maxActiveRequests, 6);
@@ -2574,4 +2581,215 @@ for (const taskKind of ["review", "explore"]) test(`a read-only ${taskKind} chil
     assert.equal(blocked.requestedMessages.length, 2);
     assert.equal(blocked.executedTools, 1);
   }
+});
+
+test("cross-stage subagent re-dispatch allows write retry and post-mutation reads while blocking active overlap and repeated failures", () => {
+  const runtime = loadTsWithMocks("src/lib/runtime-v2/index.ts", new Map());
+  const { sha256Hex } = loadTsWithMocks("src/lib/sha256.ts", new Map());
+  const owner = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "redispatch-turn" };
+  const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId: owner.turnId, runId: "redispatch-run", parentRunId: null, attemptId: "attempt" };
+  const target = "src/llm_refine.rs";
+  const other = "src/other.rs";
+  const v1 = `sha256-${sha256Hex("v1")}`;
+  const v2 = `sha256-${sha256Hex("v2")}`;
+  let state = null;
+  const apply = (draft) => {
+    const sequence = state?.nextSequence ?? 0;
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence, eventId: `rd-${sequence}`, at: sequence + 1, ...draft });
+  };
+  apply({ type: "turn.admitted", turn: owner, strategy: "execute", objective: "Repair llm_refine.rs", constraints: [], acceptanceCriteria: ["Done"] });
+  apply({ type: "run.started", run, phase: "acting" });
+  const contractCmd = { idempotencyKey: "contract", run, kind: "execute_tool", phase: "acting", payload: { toolName: "record_execution_contract", arguments: {} } };
+  apply({ type: "command.scheduled", run, command: contractCmd });
+  apply({ type: "tool.completed", run, idempotencyKey: "contract", status: "succeeded", evidence: [], executionContractReceipt: {
+    schemaVersion: "runtime-v2-execution-contract-receipt.v2", revision: 1, contract: {
+      summary: "Repair files", rootCauses: [], revisionReason: null,
+      changes: [
+        { operation: "modify", targets: [target], change: "Fix refine", expectedOutcome: "Refine works" },
+        { operation: "modify", targets: [other], change: "Fix other", expectedOutcome: "Other works" },
+      ],
+      validations: [],
+    },
+  } });
+  const spawnReq = (key, payload) => {
+    const cmd = { idempotencyKey: key, run, kind: "request_model", phase: "acting", payload: {
+      mode: "execute", collaborationAllowed: true, modelDelegationAllowed: true, modelImplementationAllowed: true,
+      collaborationPreferred: true, collaborationRequiresProposal: true, ...payload,
+    } };
+    apply({ type: "command.scheduled", run, command: cmd });
+    return cmd;
+  };
+  const writeArgs = {
+    access_mode: "write", task_kind: "implement", implementation_operation: "modify",
+    required_paths: target, allowed_paths: target, implementation_plan: "Update refine logic",
+    objective: "Fix refine", parent_work: `Update ${other}`, success_criteria: "Refine works",
+  };
+  const r1 = spawnReq("req-1", {});
+  apply({ type: "provider.responded", run, idempotencyKey: r1.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "w1", name: "spawn_subagent", arguments: writeArgs }] } });
+  const collab = { sourceTargets: [{ path: target, id: "e1", version: v1 }, { path: other, id: "e2", version: v1 }] };
+  const p1 = runtime.runtimeV2OptionalDelegationProposal({ state, collaboration: collab, toolCallId: "w1", arguments: writeArgs });
+  assert.equal(p1.optionalImplementation, true);
+  const wJob1 = runtime.scheduleRuntimeV2Subagents({
+    parentRun: run, maxActiveJobs: 2, requestedAt: 10, nextId: () => "write-job-1",
+    candidates: [{ scopeKey: p1.arguments.task_key, taskKind: "implement", accessMode: "write",
+      implementationOperation: "modify", implementationPlan: writeArgs.implementation_plan,
+      objective: writeArgs.objective, successCriteria: writeArgs.success_criteria, allowedPaths: [target] }],
+  }).jobs[0];
+  assert.ok(wJob1);
+  apply({ type: "subagents.scheduled", run, maxActiveSubagents: 2, jobs: [wJob1] });
+
+  // Active write job still blocks overlapping write and read.
+  const rActive = spawnReq("req-active", {});
+  apply({ type: "provider.responded", run, idempotencyKey: rActive.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [
+    { id: "w-overlap", name: "spawn_subagent", arguments: writeArgs },
+    { id: "r-overlap", name: "spawn_subagent", arguments: { required_paths: target, objective: "Read target" } },
+  ] } });
+  assert.equal(runtime.runtimeV2OptionalDelegationProposal({ state, collaboration: collab, toolCallId: "w-overlap", arguments: writeArgs }).optionalDelegationRejected, "invalid_implementation_scope");
+  assert.equal(runtime.runtimeV2OptionalDelegationProposal({ state, collaboration: collab, toolCallId: "r-overlap", arguments: { required_paths: target, objective: "Read target" } }).optionalDelegationRejected, "overlapping_scope");
+
+  const completeJob = (job, status, summary, extra = {}) => {
+    for (const phase of ["request_opened", "first_token", "closed"]) {
+      apply({ type: "subagent.telemetry", run, telemetry: { jobId: job.id, phase, at: 20 + state.nextSequence } });
+    }
+    apply({ type: "subagent.completed", run, jobId: job.id, status, summary, evidence: [], ...extra });
+  };
+
+  // First write child fails with output_truncated -> retry 2 succeeds with a fresh task_key!
+  completeJob(wJob1, "failed", "output_truncated");
+  const r2 = spawnReq("req-2", {});
+  apply({ type: "provider.responded", run, idempotencyKey: r2.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "w2", name: "spawn_subagent", arguments: writeArgs }] } });
+  const p2 = runtime.runtimeV2OptionalDelegationProposal({ state, collaboration: collab, toolCallId: "w2", arguments: writeArgs });
+  assert.equal(p2.optionalImplementation, true);
+  assert.notEqual(p2.arguments.task_key, p1.arguments.task_key);
+  const wJob2 = runtime.scheduleRuntimeV2Subagents({
+    parentRun: run, maxActiveJobs: 2, requestedAt: 20, nextId: () => "write-job-2", existingJobs: state.subagents,
+    candidates: [{ scopeKey: p2.arguments.task_key, taskKind: "implement", accessMode: "write",
+      implementationOperation: "modify", implementationPlan: writeArgs.implementation_plan,
+      objective: writeArgs.objective, successCriteria: writeArgs.success_criteria, allowedPaths: [target] }],
+  }).jobs[0];
+  assert.ok(wJob2, "single retry of failed write job must be admitted");
+  apply({ type: "subagents.scheduled", run, maxActiveSubagents: 2, jobs: [wJob2] });
+
+  // Second write child also fails -> 3rd attempt without new mutation is blocked!
+  completeJob(wJob2, "failed", "output_truncated");
+  const r3 = spawnReq("req-3", {});
+  apply({ type: "provider.responded", run, idempotencyKey: r3.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "w3", name: "spawn_subagent", arguments: writeArgs }] } });
+  const p3 = runtime.runtimeV2OptionalDelegationProposal({ state, collaboration: collab, toolCallId: "w3", arguments: writeArgs });
+  assert.equal(p3.optionalDelegationRejected, "already_delegated");
+  const blocked3 = runtime.scheduleRuntimeV2Subagents({
+    parentRun: run, maxActiveJobs: 2, requestedAt: 30, nextId: () => "write-job-3", existingJobs: state.subagents,
+    candidates: [{ scopeKey: "manual-attempt-3", taskKind: "implement", accessMode: "write",
+      implementationOperation: "modify", implementationPlan: writeArgs.implementation_plan,
+      objective: writeArgs.objective, successCriteria: writeArgs.success_criteria, allowedPaths: [target] }],
+  });
+  assert.deepEqual(blocked3.jobs, []);
+  assert.deepEqual(blocked3.rejectedScopeKeys, ["manual-attempt-3"]);
+
+  // Closed write jobs do NOT block a subsequent read/review child on the same path.
+  const rRead1 = spawnReq("req-read-1", {});
+  apply({ type: "provider.responded", run, idempotencyKey: rRead1.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "rd1", name: "spawn_subagent", arguments: { required_paths: target, objective: "Inspect refine" } }] } });
+  const readP1 = runtime.runtimeV2OptionalDelegationProposal({ state, collaboration: { reason: "no_independent_scope" }, toolCallId: "rd1", arguments: { required_paths: target, objective: "Inspect refine" } });
+  assert.ok(readP1.arguments?.task_key, "closed write jobs must not blacklist read subagents");
+  const rJob1 = runtime.scheduleRuntimeV2Subagents({
+    parentRun: run, maxActiveJobs: 2, requestedAt: 40, nextId: () => "read-job-1", existingJobs: state.subagents,
+    candidates: [{ scopeKey: readP1.arguments.task_key, taskKind: "explore", accessMode: "read", objective: "Inspect refine", allowedPaths: [target] }],
+  }).jobs[0];
+  apply({ type: "subagents.scheduled", run, maxActiveSubagents: 2, jobs: [rJob1] });
+  const rdEvidenceId = loadTsWithMocks("src/lib/runtime-v2/subagentEvidence.ts", new Map()).runtimeV2ChildEvidenceId(rJob1, 1);
+  completeJob(rJob1, "completed", "Done reading", {
+    evidence: [{ id: rdEvidenceId, kind: "subagent", target, version: v1 }],
+    report: { schemaVersion: "runtime-v2-subagent-report.v1", summary: "Done reading", unresolved: [],
+      findings: [{ statement: "Refine needs a fix.", evidenceIds: [rdEvidenceId] }] },
+  });
+
+  // Without mutation, repeating read is rejected.
+  const rReadBlocked = spawnReq("req-read-blocked", {});
+  apply({ type: "provider.responded", run, idempotencyKey: rReadBlocked.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "rd-dup", name: "spawn_subagent", arguments: { required_paths: target, objective: "Re-read unchanged" } }] } });
+  assert.equal(runtime.runtimeV2OptionalDelegationProposal({ state, collaboration: { reason: "no_independent_scope" }, toolCallId: "rd-dup", arguments: { required_paths: target, objective: "Re-read unchanged" } }).optionalDelegationRejected, "already_delegated");
+
+  // After a confirmed workspace mutation on target, read can be re-dispatched with a fresh scopeKey!
+  const writeTool = { idempotencyKey: "mut-1", run, kind: "execute_tool", phase: "acting", payload: { toolName: "replace_in_file", arguments: { path: target } } };
+  apply({ type: "command.scheduled", run, command: writeTool });
+  apply({ type: "tool.completed", run, idempotencyKey: "mut-1", status: "succeeded", effectKind: "workspace_change",
+    evidence: [{ id: "m1", kind: "mutation", target, version: v2, previousVersion: v1 }] });
+  const rRead2 = spawnReq("req-read-2", {});
+  apply({ type: "provider.responded", run, idempotencyKey: rRead2.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "rd2", name: "spawn_subagent", arguments: { required_paths: target, objective: "Review post-edit refine" } }] } });
+  const readP2 = runtime.runtimeV2OptionalDelegationProposal({ state, collaboration: { reason: "no_independent_scope" }, toolCallId: "rd2", arguments: { required_paths: target, objective: "Review post-edit refine" } });
+  assert.ok(readP2.arguments?.task_key, "post-mutation read must be allowed");
+  assert.notEqual(readP2.arguments.task_key, readP1.arguments.task_key);
+
+  // When a validation check fails after commit, optionalImplementationTargets re-offers committed targets for repair.
+  apply({ type: "phase.changed", run, phase: "validating", reason: "Validate edits" });
+  const valCmd = { idempotencyKey: "val-1", run, kind: "execute_validation", phase: "validating", payload: { toolName: "run_command", arguments: { command: "cargo test" } } };
+  apply({ type: "command.scheduled", run, command: valCmd });
+  apply({ type: "validation.completed", run, idempotencyKey: "val-1", passed: false, failureKind: "assertion_failed",
+    presentation: { toolName: "run_command", target: "cargo test", message: "test failed" }, evidence: [] });
+  const repairTargets = runtime.optionalImplementationTargets(state);
+  assert.equal(repairTargets.some(item => item.target === target && item.operation === "modify"), true);
+});
+
+test("local subagents enable reasoningOnlyTimeoutMs=90000 and recover elided timeout while cloud subagents stay unbounded", async () => {
+  const captured = [];
+  let profile = "local";
+  let nextWire = { content: "", semanticContent: "", actionableContent: "", reasoningContent: "", finishReason: null, clientStopReason: "reasoning_only_timeout", toolCalls: [] };
+  const subagentProvider = loadTsWithMocks(
+    path.join(workspaceRoot, "src/store/runtimeV2/executionSubagentProvider.ts"),
+    new Map([
+      ["../../lib/providerLaneSettings", {
+        deriveStreamSettings: () => ({}),
+        deriveBudgetedStreamSettings: (_config, budget) => profile === "local"
+          ? { provider: "OMLX", baseUrl: "http://127.0.0.1:8000/v1", model: "qwen4", reasoningRequest: "auto", preserveAssistantReasoning: true, contextLimit: budget?.contextLimit }
+          : { provider: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-5", reasoningRequest: "auto", preserveAssistantReasoning: true, contextLimit: budget?.contextLimit },
+        deriveProviderAdapterCapabilities: () => ({ reasoningToggle: true }),
+      }],
+      ["../../lib/modelLaneCoordinator", {
+        ModelLaneResourceInterruption,
+        acquireModelLane: async () => ({ markFirstToken() {}, release() {}, reportFailure() { return false; }, setPressureHandler() {} }),
+      }],
+      ["../../lib/streaming", {
+        isLocalProfile,
+        isStreamOutputLimited,
+        streamChatCompletion: async (_m, settings, _cb, _sig, _t, _max, opts) => {
+          captured.push({ settings, opts });
+          return nextWire;
+        },
+      }],
+      ["./executionSubagentPolicy", {
+        normalizeRuntimeV2ChildToolCalls: (calls) => calls,
+        runtimeV2ChildOutputTokenLimit: () => 20_480,
+      }],
+    ]),
+  );
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "c", parentRunId: "p", attemptId: "a" };
+  const ports = {
+    get: () => ({ config: { activeProfile: profile } }),
+    context: { turnId: "t", runWorkspace: "/fixture", phaseLanguage: "en", runtimeContextBudget: null },
+    live: { childTelemetry: new Map(), provenStructuredToolTransports: new Set(), authorization: null },
+    now: () => 1000,
+    nextId: (prefix) => `${prefix}-1`,
+    logStoreEvent: () => {},
+  };
+  const job = { id: "c1", run, parentRunId: "p", scopeKey: "src/a.ts", taskKind: "explore", accessMode: "read", objective: "Inspect", allowedPaths: ["src/a.ts"], status: "running" };
+  const first = await subagentProvider.requestRuntimeV2ChildStep({
+    job, ports, messages: [{ role: "user", content: "Inspect" }], tools: [], responseMode: "action_or_final",
+    signal: new AbortController().signal, deadlineAt: Date.now() + 30_000, recoveryOccurrence: 0,
+  });
+  assert.equal(captured[0].opts.reasoningOnlyTimeoutMs, 90_000);
+  assert.ok(first.retryWithoutReasoning, "elided reasoning_only_timeout must trigger retryWithoutReasoning");
+
+  nextWire = { content: "done", semanticContent: "done", actionableContent: "done", finishReason: "stop", toolCalls: [] };
+  await subagentProvider.requestRuntimeV2ChildStep({
+    job, ports, messages: [{ role: "user", content: "Inspect" }], tools: [], responseMode: "action_or_final",
+    signal: new AbortController().signal, deadlineAt: Date.now() + 30_000, recoveryOccurrence: 0,
+    retryWithoutReasoning: first.retryWithoutReasoning,
+  });
+  assert.equal(captured[1].opts.reasoningOnlyTimeoutMs, undefined);
+
+  profile = "cloud";
+  await subagentProvider.requestRuntimeV2ChildStep({
+    job, ports, messages: [{ role: "user", content: "Inspect" }], tools: [], responseMode: "action_or_final",
+    signal: new AbortController().signal, deadlineAt: Date.now() + 30_000, recoveryOccurrence: 0,
+  });
+  assert.equal(captured[2].opts.reasoningOnlyTimeoutMs, undefined);
 });

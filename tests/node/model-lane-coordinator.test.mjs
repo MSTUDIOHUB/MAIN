@@ -605,12 +605,12 @@ test("estimateLocalConcurrencyFromMemory scales across 16G/32G/64G/128G, overrid
   assert.equal(configured.recommendedSubagents, 7);
 
   const withOverride = configSlice.normalizeLocalConfig({ maxActiveRequests: 6 });
-  assert.equal(withOverride.maxActiveRequests, 6);
-  const preserved = configSlice.normalizeLocalConfig({ model: "other" }, withOverride);
-  assert.equal(preserved.maxActiveRequests, 6);
+  assert.equal("maxActiveRequests" in withOverride, false);
+  const preserved = configSlice.normalizeLocalConfig({ model: "other" }, { ...withOverride, maxActiveRequests: 6 });
+  assert.equal("maxActiveRequests" in preserved, false);
   const cleared = configSlice.normalizeLocalConfig(
     { ...withOverride, maxActiveRequests: undefined },
-    withOverride,
+    { ...withOverride, maxActiveRequests: 6 },
   );
   assert.equal("maxActiveRequests" in cleared, false);
 

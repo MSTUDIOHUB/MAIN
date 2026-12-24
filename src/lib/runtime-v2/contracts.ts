@@ -116,6 +116,7 @@ export type RuntimeV2CompletionRequirement =
   | { readonly kind: "requested_operation"; readonly channel: "network";
       /** Omitted when web access is a means to answer, not a requested operation on a particular source. */
       readonly toolName?: "web_search" | "web_fetch"; readonly targetUrls?: readonly string[] }
+  | { readonly kind: "open_workspace" }
   | { readonly kind: "unspecified" };
 
 export type RuntimeV2ToolEffectKind = "observation" | "workspace_change" | "external_operation";

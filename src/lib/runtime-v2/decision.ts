@@ -329,7 +329,9 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
     ) {
       occurrence += 1;
       startedAt = event.at;
-      latestReason ||= "provider_request_failed";
+      latestReason ||= event.failureReasonCode === "output_truncated"
+        ? "output_truncated"
+        : "provider_request_failed";
       continue;
     }
     if (event.type === "tool.completed" || event.type === "validation.completed") {

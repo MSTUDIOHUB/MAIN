@@ -390,12 +390,12 @@ export async function executeReadOnlyPlanTool(input: {
           ].filter(Boolean).join("\n\n"),
       );
     }
-    // Keep the trusted Skill receipt intact in the ledger. An outbound replay
-    // pointer is valid only while its covering receipt survived context trim.
-    const modelContent = !existingEvidence && repeatedObservation ? content
-      : existingEvidence && repeatedObservation && !skillRead
-        ? `[${evidenceEntry.id}] ${evidenceTarget}\nRuntime v2 reused this unchanged source and observation.`
-        : `[${evidenceEntry.id}] ${evidenceTarget}\n${content}`;
+    // Keep verified receipt bodies intact in the ledger and canonical transcript.
+    // Outbound replay pointers are projected after context trim so an evicted
+    // predecessor never leaves a dangling reuse stub.
+    const modelContent = !existingEvidence && repeatedObservation
+      ? content
+      : `[${evidenceEntry.id}] ${evidenceTarget}\n${content}`;
     const commandKey = await settlePlanTool({
       ledger: input.ledger,
       run: input.run,

@@ -16,7 +16,7 @@ export type ActivityStep = Pick<TurnArchiveStep, "kind" | "status" | "intent" | 
 
 const turnNotices = new Set([
   "context_compression", "plan_quality_gate", "plan_execution_checkpoint",
-  "execution_checkpoint", "unity_game_view_capture", "game_studio_local_markdown",
+  "execution_checkpoint", "unity_game_view_capture", "validation_visual_capture", "game_studio_local_markdown",
 ]);
 
 function isActivity(block: RemoteTaskBlock, index: number, blocks: RemoteTaskBlock[], hasTools: boolean, hasFinal: boolean) {

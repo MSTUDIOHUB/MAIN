@@ -14,6 +14,8 @@ import {
 } from "./planExecution";
 import { userWriteDirectoryRejection } from "./userWriteDirectory";
 import { isApprovedSameTurnDefectCorrection } from "./reviewFindings";
+import { runtimeV2DirectExecuteReadyForConclusion } from "./executeEvidence";
+import { pendingValidationFailures } from "./validationRetry";
 import type {
   RuntimeV2PlanReviewCommit,
   SealedWorkPlanV1,
@@ -146,11 +148,30 @@ export function optionalImplementationTargets(state: TurnAggregateV1, excludeJob
   const revisions = deriveRuntimeV2ExecutionContractRevisions(state);
   const contract = revisions[revisions.length - 1];
   if (!contract) return [];
-  const { pendingTargets } = deriveRuntimeV2ExecutionContractMutationCoverage(state, revisions);
-  return contract.changes.flatMap(change => change.operation === "preserve" ? [] :
-    change.targets.filter(target => pendingTargets.includes(target) && free(target)).map(target => ({
-      target, operation: change.operation, assignment: change.targets.length === 1 ? change : undefined,
-    })));
+  const { pendingTargets, committedTargets } = deriveRuntimeV2ExecutionContractMutationCoverage(state, revisions);
+  const validationCorrectionActive = pendingValidationFailures(state).length > 0 &&
+    !runtimeV2DirectExecuteReadyForConclusion(state);
+  const targets: { target: string; operation: Exclude<WorkPlanOperation, "preserve">; assignment: typeof contract.changes[number] | undefined }[] = [];
+  const seen = new Set<string>();
+  for (const change of contract.changes) {
+    if (change.operation === "preserve") continue;
+    const assignment = change.targets.length === 1 ? change : undefined;
+    for (const target of change.targets) {
+      if (!free(target) || seen.has(target)) continue;
+      if (pendingTargets.includes(target)) {
+        seen.add(target);
+        targets.push({ target, operation: change.operation, assignment });
+      } else if (
+        validationCorrectionActive &&
+        committedTargets.includes(target) &&
+        (change.operation === "modify" || change.operation === "create")
+      ) {
+        seen.add(target);
+        targets.push({ target, operation: "modify", assignment });
+      }
+    }
+  }
+  return targets;
 }
 
 export function authorizeRuntimeV2WriteDelegation(input: {

@@ -20,6 +20,14 @@ import MarkdownRenderer from "./MarkdownRenderer";
 import StreamingCursor from "./StreamingCursor";
 import ExecutionCapsule from "./ExecutionCapsule";
 import CanvasAnswerCapsule from "./canvas/CanvasAnswerCapsule";
+import ValidationVisualStrip from "./ValidationVisualStrip";
+import {
+  extractValidationVisualFromBlock,
+  extractValidationVisualModelObservation,
+  isValidationVisualSystemBlock,
+  validationVisualCanvasIdentity,
+  type ValidationVisualFrame,
+} from "../lib/validationVisual";
 import { parseCanvasDocument, streamingAnswerText } from "../lib/canvasAnswerMarkdown";
 import KnowledgeEvidence from "./KnowledgeEvidence";
 import PlanDocumentCard from "./PlanDocumentCard";
@@ -3343,8 +3351,11 @@ export default function ChatArea({
       pauseAutoScrollUntilRef.current = performance.now() + 250;
       const table = Array.from(target.querySelectorAll<HTMLButtonElement>("[data-testid=markdown-table-canvas]"))
         .find(button => button.dataset.blockId === canvasReturn.answer.id);
+      const trigger = table
+        ?? target.querySelector<HTMLButtonElement>("[data-testid=open-canvas-answer]")
+        ?? target.querySelector<HTMLButtonElement>("[data-testid=open-validation-visual-canvas]");
       (table ?? target).scrollIntoView({ block: "center" });
-      (table ?? target.querySelector("[data-testid=open-canvas-answer]"))?.focus({ preventScroll: true });
+      trigger?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
   }, [activeSessionKey, canvasReturn]);
@@ -3462,7 +3473,16 @@ export default function ChatArea({
     openRightPanelTab(tab);
   }, [canvasMode, closeFilePanel, closeRightPanel, currentWorkspace, openFileTreePanel, openRightPanelTab, openSubagentsPanel, rightPanelTab, showDiff, showFilePanel, showPlanPanel, showTerminal]);
 
-  const renderBlock = (block, index, ownerTurn?: ConversationTurn) => {
+  const renderBlock = (
+    block,
+    index,
+    ownerTurn?: ConversationTurn,
+    turnValidationVisuals?: {
+      readonly entries: readonly { readonly blockIndex: number; readonly frame: ValidationVisualFrame }[];
+      readonly lastBlockIndex: number;
+      readonly openInCanvas?: (selectedFrameId: string) => void;
+    },
+  ) => {
     if (block.type === "user") {
       const { text: userText, skills } = decodeSkillDraft(block.content || "");
       const existingContextItems = Array.isArray(block.contextItems) ? block.contextItems : [];
@@ -3579,27 +3599,40 @@ export default function ChatArea({
     }
 
     if (block.type === "system") {
-      if (block.variant === "unity_game_view_capture") {
-        const image = block.image;
-        const fullImage = typeof image?.previewDataUrl === "string" && image.previewDataUrl.startsWith("data:image/png;base64,")
-          ? image.previewDataUrl : undefined;
-        const thumbnail = typeof image?.thumbnailDataUrl === "string" && image.thumbnailDataUrl.startsWith("data:image/jpeg;base64,")
-          ? image.thumbnailDataUrl : undefined;
-        const preview = fullImage || thumbnail;
-        if (!preview) return null;
-        const label = language === "zh" ? "Unity 游戏画面" : "Unity Game View";
+      if (isValidationVisualSystemBlock(block)) {
+        if (turnValidationVisuals && turnValidationVisuals.entries.length > 0) {
+          if (index !== turnValidationVisuals.lastBlockIndex) return null;
+          const frames = turnValidationVisuals.entries.map((entry) => entry.frame);
+          const { messageId } = validationVisualCanvasIdentity(block.turnId, frames);
+          const activeBlockId =
+            activeCanvasAnswer?.source.turnId === block.turnId &&
+            activeCanvasAnswer?.source.messageId === messageId
+              ? activeCanvasAnswer.answer.id
+              : undefined;
+          return (
+            <ValidationVisualStrip
+              key={`validation-visual-${block.turnId || block.id}-${frames.length}`}
+              turnId={block.turnId}
+              frames={frames}
+              language={language}
+              workspace={currentWorkspace}
+              activeCanvasBlockId={activeBlockId}
+              onPreviewImage={(item) => setPreviewImageItem(item)}
+              onOpenInCanvas={turnValidationVisuals.openInCanvas}
+            />
+          );
+        }
+        const singleFrame = extractValidationVisualFromBlock(block, language, index);
+        if (!singleFrame) return null;
         return (
-          <figure key={block.id} data-testid="unity-game-view-capture" className="w-fit max-w-full">
-            <button
-              type="button"
-              aria-label={language === "zh" ? "预览 Unity 游戏画面" : "Preview Unity Game View"}
-              className="theme-subtle-border block max-w-full overflow-hidden rounded-lg border focus-visible:outline-2 focus-visible:outline-offset-2"
-              onClick={() => setPreviewImageItem({ ...image, label, previewDataUrl: preview })}
-            >
-              <img alt={label} src={thumbnail || preview} loading="lazy" className="block h-auto max-h-64 max-w-full object-contain" />
-            </button>
-            <figcaption className="mt-1 text-xs text-[var(--surface-text-muted)]">{label}</figcaption>
-          </figure>
+          <ValidationVisualStrip
+            key={`validation-visual-${block.id}`}
+            turnId={block.turnId}
+            frames={[singleFrame]}
+            language={language}
+            workspace={currentWorkspace}
+            onPreviewImage={(item) => setPreviewImageItem(item)}
+          />
         );
       }
       if (block.variant === "context_compression") {
@@ -3794,7 +3827,15 @@ export default function ChatArea({
     return null;
   };
 
-  const renderBlockItem = (item) => {
+  const renderBlockItem = (
+    item,
+    ownerTurn?: ConversationTurn,
+    turnValidationVisuals?: {
+      readonly entries: readonly { readonly blockIndex: number; readonly frame: ValidationVisualFrame }[];
+      readonly lastBlockIndex: number;
+      readonly openInCanvas?: (selectedFrameId: string) => void;
+    },
+  ) => {
     if (item.kind === "operationCluster") {
       return (
         <ChatOperationClusterBlock
@@ -3827,7 +3868,7 @@ export default function ChatArea({
       );
     }
 
-    return renderBlock(item.block, item.index);
+    return renderBlock(item.block, item.index, ownerTurn, turnValidationVisuals);
   };
 
   const renderTurn = (entry, index: number) => {
@@ -3991,7 +4032,7 @@ export default function ChatArea({
           block.variant !== "plan_quality_gate" &&
           block.variant !== "plan_execution_checkpoint" &&
           block.variant !== "execution_checkpoint" &&
-          block.variant !== "unity_game_view_capture" &&
+          !isValidationVisualSystemBlock(block) &&
           block.variant !== "game_studio_local_markdown";
       }
       if (block.type === "tool") {
@@ -4030,9 +4071,54 @@ export default function ChatArea({
     const shouldFoldUpdate = (block, index: number) => (isCapsuleActiveForTurn || shouldArchiveCompletedProcess) &&
       isTurnInterimFeedbackBlock(block) &&
       !(anchorPositions.length > 1 && index > anchorPositions[0] && index < anchorPositions[anchorPositions.length - 1]);
+    const rawTurnValidationVisuals = blocks.flatMap((block, blockIndex) => {
+      const frame = extractValidationVisualFromBlock(block, language, blockIndex);
+      return frame ? [{ block, blockIndex, frame }] : [];
+    });
+    const turnValidationVisualEntries = rawTurnValidationVisuals.map((entry, entryIndex) => {
+      const nextBlockIndex = rawTurnValidationVisuals[entryIndex + 1]?.blockIndex;
+      const modelObservation = extractValidationVisualModelObservation(blocks, entry.blockIndex, nextBlockIndex);
+      return {
+        blockIndex: entry.blockIndex,
+        frame: modelObservation ? { ...entry.frame, modelObservation } : entry.frame,
+      };
+    });
+    const turnValidationVisuals = turnValidationVisualEntries.length > 0
+      ? {
+          entries: turnValidationVisualEntries,
+          lastBlockIndex: turnValidationVisualEntries[turnValidationVisualEntries.length - 1].blockIndex,
+          openInCanvas: onOpenCanvasAnswer && activeSessionKey
+            ? (selectedFrameId: string) => {
+                const frames = turnValidationVisualEntries.map((item) => item.frame);
+                const selected = frames.find((item) => item.id === selectedFrameId) ?? frames[frames.length - 1];
+                const { messageId, blockId } = validationVisualCanvasIdentity(turn.id, frames);
+                openVisual({
+                  source: { sessionKey: activeSessionKey, turnId: turn.id, messageId },
+                  answer: {
+                    id: blockId,
+                    view: "validation_visual",
+                    title: frames.length > 1
+                      ? (language === "zh" ? `验证截图 (${frames.length})` : `Validation Screenshots (${frames.length})`)
+                      : selected.evidence.title,
+                    summary: selected.evidence.summary,
+                    frames: frames.map((item) => ({
+                      id: item.id,
+                      evidence: item.evidence,
+                      ...(item.previewDataUrl ? { previewDataUrl: item.previewDataUrl } : {}),
+                      ...(item.thumbnailDataUrl ? { thumbnailDataUrl: item.thumbnailDataUrl } : {}),
+                      ...(item.modelObservation ? { modelObservation: item.modelObservation } : {}),
+                    })),
+                    initialFrameId: selected.id,
+                    language,
+                  },
+                });
+              }
+            : undefined,
+        }
+      : undefined;
     const publicTurnUpdates = [
       ...publicAssistantUpdates.filter(({ block, blockIndex }) => !shouldFoldUpdate(block, blockIndex)),
-      ...blocks.flatMap((block, blockIndex) => block.type === "system" && block.variant === "unity_game_view_capture"
+      ...blocks.flatMap((block, blockIndex) => isValidationVisualSystemBlock(block)
         ? [{ block, blockIndex }]
         : []),
     ].sort((left, right) => left.blockIndex - right.blockIndex);
@@ -4154,6 +4240,7 @@ export default function ChatArea({
           text: task.title,
           status: task.status,
           validationStatus: "none",
+          ...(task.statusReason ? { statusReason: task.statusReason } : {}),
         }));
       }
       if (!isPlanTurn) {
@@ -4228,7 +4315,7 @@ export default function ChatArea({
       }
       if (item.kind === "block" && shouldSuppressAgentToolEcho(blocks, item.index)) return null;
 
-      return renderBlockItem(item);
+      return renderBlockItem(item, turn, turnValidationVisuals);
     };
     const renderArchivedBlockItem = (item) => {
       if (item.kind !== "readContextGroup" && item.kind !== "operationCluster" && item.block?.type === "thought") return null;
@@ -4282,7 +4369,7 @@ export default function ChatArea({
           block.variant !== "plan_quality_gate" &&
           block.variant !== "plan_execution_checkpoint" &&
           block.variant !== "execution_checkpoint" &&
-          block.variant !== "unity_game_view_capture" &&
+          !isValidationVisualSystemBlock(block) &&
           block.variant !== "game_studio_local_markdown");
     };
     const phaseLabels = {
@@ -4554,7 +4641,7 @@ export default function ChatArea({
             <>
               {!isTurnExpanded && additionalVisibleUserBlocks.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
               {renderWithQuestionHistory(publicTurnUpdates.map(({ block, blockIndex }) => ({ block, index: blockIndex })),
-                ({ block, index }) => renderBlock(block, index))}
+                ({ block, index }) => renderBlock(block, index, turn, turnValidationVisuals))}
               {finalVisibleAgentBlock ? renderBlock(finalVisibleAgentBlock, finalVisibleAgentIndex) : null}
             </>
           ) : renderWithQuestionHistory(

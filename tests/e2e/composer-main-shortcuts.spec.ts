@@ -31,6 +31,26 @@ test.beforeEach(async ({ page }) => {
       if (["list_project_sessions", "list_all_session_snapshots", "list_legacy_session_files"].includes(cmd)) return [];
       if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "finalize_legacy_session_import") return 0;
+      if (cmd === "proxy_request") {
+        const url = String(args?.url ?? "");
+        const method = String(args?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.includes("/models/status")) {
+          return JSON.stringify({
+            models: [
+              {
+                id: "Muse-Glimmer-1.5-30B-oQ4e",
+                config_model_type: "muse_glimmer",
+                thinking_default: null,
+                reasoning_efforts: ["low", "medium", "high", "xhigh"],
+                reasoning_levels: ["low", "medium", "high", "xhigh"],
+              },
+            ],
+          });
+        }
+        if (method === "GET" && url.includes("/models")) {
+          return JSON.stringify({ data: [{ id: "Muse-Glimmer-1.5-30B-oQ4e" }] });
+        }
+      }
       return null;
     };
   });
@@ -802,3 +822,83 @@ for (const [command, purpose] of [["/计划", null], ["/规则", "rules"]] as co
     await expect(textarea).toHaveValue("");
   });
 }
+
+test("composer reasoning menu combines thinking mode and effort beside send button", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.getState().setConfig((prev) => ({
+      ...prev,
+      activeProfile: "local",
+      local: {
+        ...prev.local,
+        provider: "OMLX",
+        endpoint: "http://127.0.0.1:8000/v1",
+        model: "Muse-Glimmer-1.5-30B-oQ4e",
+        reasoningMode: "auto",
+        reasoningEffort: "auto",
+      },
+    }));
+  });
+
+  const trigger = page.getByTestId("composer-reasoning-trigger");
+  const send = page.getByTestId("composer-send-button");
+  const panel = page.getByTestId("composer-reasoning-panel");
+  const readLocalReasoning = () => page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { reasoningMode, reasoningEffort } = useAppStore.getState().config.local;
+    return { reasoningMode, reasoningEffort };
+  });
+
+  await expect(trigger).toBeVisible();
+  await expect(send).toBeVisible();
+  const [triggerBox, sendBox] = await Promise.all([trigger.boundingBox(), send.boundingBox()]);
+  expect(triggerBox).not.toBeNull();
+  expect(sendBox).not.toBeNull();
+  expect(triggerBox!.x + triggerBox!.width).toBeLessThanOrEqual(sendBox!.x);
+
+  await expect(trigger).toHaveText("思考");
+  await trigger.click();
+  await expect(panel).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-capability-badge")).toContainText("Low / Medium / High / XHigh");
+  await expect(page.getByTestId("composer-reasoning-mode-auto")).toBeFocused();
+
+  await page.getByTestId("composer-reasoning-effort-medium").click();
+  await expect(trigger).toHaveText("Medium");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "medium" });
+
+  await page.getByTestId("composer-reasoning-mode-off").click();
+  await expect(trigger).toHaveText("关闭");
+  await expect(panel).toContainText("thinking_budget=0");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "off", reasoningEffort: "medium" });
+
+  await page.getByTestId("composer-reasoning-effort-high").click();
+  await expect(trigger).toHaveText("High");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "high" });
+
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(panel).toBeVisible();
+  }
+
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  await trigger.click();
+  await expect(panel).toBeVisible();
+  await page.getByTestId("composer-reasoning-open-settings").click();
+  await expect(panel).toBeHidden();
+  const advanced = page.getByTestId("local-advanced-compatibility");
+  await expect(advanced).toBeVisible();
+  await advanced.locator("summary").click();
+  await expect(page.getByTestId("local-reasoning-mode-on")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("local-reasoning-effort-high")).toHaveAttribute("aria-pressed", "true");
+  await page.getByTestId("settings-close").click();
+
+  await trigger.click();
+  await page.getByTestId("composer-reasoning-mode-auto").click();
+  await expect(trigger).toHaveText("思考");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "auto", reasoningEffort: "auto" });
+});

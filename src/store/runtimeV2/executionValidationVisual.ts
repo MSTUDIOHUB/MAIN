@@ -1,47 +1,53 @@
 import { readWorkspaceImage } from "../../lib/ipc";
 import { isProviderImageContentCompatibilityErrorMessage, type CompatibilityMessage } from "../../lib/providerCompatibility";
 import { runtimeV2WorkspaceChangeReceipts, type RuntimeV2Command, type TurnAggregateV1 } from "../../lib/runtime-v2";
+import type { UserContextItem } from "../../lib/userContextItems";
+import {
+  buildValidationVisualEvidence,
+  getValidationVisualSourceByTool,
+  normalizeValidationScreenshotPath,
+  VALIDATION_VISUAL_THUMBNAIL_DIMENSIONS,
+  type ValidationVisualEvidence,
+} from "../../lib/validationVisual";
 import {
   resolveTurnVisualPayloadBinding,
   resolveVisualContextDeliveryStateFromReceipt,
   type VisualTransportReceipt,
   type VisualTransportRequestBinding,
 } from "../../lib/visualContext";
+import { createPersistedImageThumbnail } from "../../utils/imageUtils";
 import { aggregateForCurrentTurn } from "./executionAggregate";
-import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
-import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
+import type { RuntimeV2ExecutionPortsInput, RuntimeV2LiveExecutionState } from "./executionTypes";
+import {
+  runtimeV2GameViewRequestContext,
+  runtimeV2UnityGameViewAttachment,
+  withRuntimeV2GameViewFallback,
+} from "./executionUnityGameView";
 
-const ALLOWED_SCREENSHOT_PATH_RE = /^\.MAIN\/(?:browser-validation|desktop-validation)\/[A-Za-z0-9._-]+\.png$/;
 const MAX_VISUAL_DATA_URL_CHARS = 7_000_000;
-const VALIDATION_VISUAL_TOOLS = new Set(["browser_evaluate", "computer_use"]);
+
+export interface RuntimeV2ProjectedVisualAttachment {
+  readonly variant: "unity_game_view_capture" | "validation_visual_capture";
+  readonly toolCallId: string;
+  readonly image: UserContextItem;
+  readonly validationVisual?: ValidationVisualEvidence;
+}
 
 export interface RuntimeV2ValidationVisualCapture {
   readonly command: Pick<RuntimeV2Command, "run" | "idempotencyKey">;
   readonly sourceTool: "browser_evaluate" | "computer_use";
   readonly screenshotPath: string;
   readonly imageDataUrl: string;
+  readonly thumbnailDataUrl?: string;
+  readonly evidence?: ValidationVisualEvidence;
   sent?: true;
 }
 
-function normalizeScreenshotRelativePath(rawPath: string, workspace: string): string | null {
-  const trimmed = rawPath.trim().replace(/\\/g, "/");
-  if (!trimmed) return null;
-  let relative = trimmed;
-  const normalizedWorkspace = workspace.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-  if (normalizedWorkspace && trimmed.startsWith(`${normalizedWorkspace}/`)) {
-    relative = trimmed.slice(normalizedWorkspace.length + 1);
-  }
-  relative = relative.replace(/^\.\//, "");
-  if (!ALLOWED_SCREENSHOT_PATH_RE.test(relative) || relative.includes("..")) {
-    return null;
-  }
-  return relative;
-}
-
 /**
- * Load a bounded PNG screenshot produced by `browser_evaluate` or
- * `computer_use` into process-local live state only. Screenshots are never
- * written into checkpoints, `live.messages`, durable receipts, or debug logs.
+ * Load a bounded PNG screenshot produced by a registered validation tool
+ * (`browser_evaluate`, `computer_use`) into process-local live state only.
+ * Screenshots are never written into checkpoints, `live.messages`, durable
+ * receipts, or debug logs.
  */
 export async function captureRuntimeV2ValidationVisual(
   ports: RuntimeV2ExecutionPortsInput,
@@ -49,13 +55,16 @@ export async function captureRuntimeV2ValidationVisual(
   toolName: string,
   output: unknown,
   signal: AbortSignal,
+  args?: Readonly<Record<string, unknown>>,
 ): Promise<boolean> {
-  if (toolName !== "browser_evaluate" && toolName !== "computer_use") return false;
+  const descriptor = getValidationVisualSourceByTool(toolName);
+  if (!descriptor || !descriptor.allowedRelativeDir) return false;
+  if (descriptor.kind !== "browser_evaluate" && descriptor.kind !== "computer_use") return false;
   const workspace = ports.context.runWorkspace;
   if (!workspace || !output || typeof output !== "object" || Array.isArray(output)) return false;
   const rawScreenshotPath = (output as Record<string, unknown>).screenshotPath;
   if (typeof rawScreenshotPath !== "string") return false;
-  const screenshotPath = normalizeScreenshotRelativePath(rawScreenshotPath, workspace);
+  const screenshotPath = normalizeValidationScreenshotPath(rawScreenshotPath, workspace, descriptor.kind);
   if (!screenshotPath) return false;
 
   ports.live.validationVisualCapture = undefined;
@@ -73,11 +82,27 @@ export async function captureRuntimeV2ValidationVisual(
   ) {
     return false;
   }
+  const thumbnailDataUrl = await createPersistedImageThumbnail(
+    imageDataUrl,
+    VALIDATION_VISUAL_THUMBNAIL_DIMENSIONS,
+  ).catch(() => null);
+  signal.throwIfAborted();
+  const evidence = buildValidationVisualEvidence({
+    toolName: descriptor.toolName,
+    toolCallId: command.idempotencyKey,
+    output,
+    args,
+    screenshotPath,
+    capturedAtMs: ports.now(),
+    language: ports.context.phaseLanguage === "en" ? "en" : "zh",
+  });
   ports.live.validationVisualCapture = {
     command: { run: command.run, idempotencyKey: command.idempotencyKey },
-    sourceTool: toolName,
+    sourceTool: descriptor.kind,
     screenshotPath,
     imageDataUrl,
+    thumbnailDataUrl: thumbnailDataUrl || undefined,
+    evidence,
   };
   return true;
 }
@@ -99,7 +124,7 @@ function runtimeV2ValidationVisualReceipt(
     return undefined;
   }
   return aggregate.events.find(
-    (event) =>
+    (event): event is Extract<typeof event, { type: "tool.completed" | "validation.completed" }> =>
       (event.type === "tool.completed" || event.type === "validation.completed") &&
       event.run.runId === run.runId &&
       event.idempotencyKey === capture.command.idempotencyKey,
@@ -123,7 +148,7 @@ export function runtimeV2ValidationVisualMessage(
       laterEvents.flatMap((event) => {
         if (event.type !== "command.scheduled") return [];
         const toolName = String(event.command.payload.toolName || "");
-        return VALIDATION_VISUAL_TOOLS.has(toolName) || toolName === "run_command"
+        return Boolean(getValidationVisualSourceByTool(toolName)?.allowedRelativeDir) || toolName === "run_command"
           ? [event.command.idempotencyKey]
           : [];
       }),
@@ -237,6 +262,58 @@ export function withRuntimeV2VisualFallbacks<T>(
 ): Promise<T> {
   return withRuntimeV2GameViewFallback(ports, command, signal,
     () => withRuntimeV2ValidationVisualFallback(ports, command, signal, request));
+}
+
+export function runtimeV2ValidationVisualAttachment(
+  aggregate: TurnAggregateV1,
+  run: RuntimeV2Command["run"],
+  capture: RuntimeV2ValidationVisualCapture | undefined,
+  language: "zh" | "en",
+): RuntimeV2ProjectedVisualAttachment | undefined {
+  const receipt = runtimeV2ValidationVisualReceipt(aggregate, run, capture);
+  if (!capture || !receipt) return undefined;
+  const evidence = capture.evidence ?? buildValidationVisualEvidence({
+    toolName: capture.sourceTool,
+    toolCallId: receipt.idempotencyKey,
+    output: receipt.type === "validation.completed" ? { ok: receipt.passed } : { ok: receipt.status === "succeeded" },
+    screenshotPath: capture.screenshotPath,
+    language,
+  });
+  return {
+    variant: "validation_visual_capture",
+    toolCallId: receipt.idempotencyKey,
+    image: {
+      id: evidence.id,
+      kind: "image",
+      label: evidence.title,
+      path: capture.screenshotPath,
+      status: "ready",
+      previewDataUrl: capture.imageDataUrl,
+      ...(capture.thumbnailDataUrl ? { thumbnailDataUrl: capture.thumbnailDataUrl } : {}),
+    },
+    validationVisual: evidence,
+  };
+}
+
+export function runtimeV2TurnVisualAttachments(
+  aggregate: TurnAggregateV1,
+  run: RuntimeV2Command["run"],
+  live: Pick<RuntimeV2LiveExecutionState, "unityGameViewCapture" | "validationVisualCapture">,
+  language: "zh" | "en",
+): RuntimeV2ProjectedVisualAttachment[] {
+  const attachments: RuntimeV2ProjectedVisualAttachment[] = [];
+  const unity = runtimeV2UnityGameViewAttachment(aggregate, run, live.unityGameViewCapture, language);
+  if (unity) {
+    attachments.push({
+      variant: "unity_game_view_capture",
+      ...unity,
+    });
+  }
+  const validation = runtimeV2ValidationVisualAttachment(aggregate, run, live.validationVisualCapture, language);
+  if (validation) {
+    attachments.push(validation);
+  }
+  return attachments;
 }
 
 export function runtimeV2TurnVisualRequestContext(

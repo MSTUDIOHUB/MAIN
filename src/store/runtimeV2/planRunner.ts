@@ -23,6 +23,7 @@ import type { RuntimeV2PlanRunnerInput } from "./planRunnerTypes";
 import { assessPlanSubmission } from "./planSubmissionAssessment";
 import { createRuntimeV2PlanSubmissionLifecycle, recoverPlanSubmission } from "./planSubmissionRepair";
 import { isRuntimeV2LifecycleDeadlineError, runtimeV2ProviderRecoveryStallExpired } from "../../lib/runtime-v2/lifecycle";
+import { hasConfirmedPlanInterview } from "../../lib/planDecisionJournal";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import { resolveWorkspacePlanInterview, runRuntimeV2PlanInterview } from "./planInterview";
 import { handlePlanQuestionTool, prioritizePlanQuestionTool, recoverPlanQuestion, rejectUnconfirmedPlanSubmission } from "./planQuestionControl";
@@ -159,11 +160,42 @@ export async function runSubmitRuntimeV2Plan(
         };
         break;
       }
-      if (recovery) upsertRuntimeV2ContextAnchor(planCollaboration.live, {
-        key: "plan-recovery",
-        content: `The last request did not add new evidence or a valid WorkPlan (${recovery.pressure.reason}). Name one concrete missing path, range or fact before another read; otherwise submit the plan from retained evidence. Cached or unchanged results are not progress.`,
-      });
-      else {
+      const requiresInterviewBeforeSubmit =
+        ledger.snapshot()?.planInterviewMode === "grill_then_plan" &&
+        !hasConfirmedPlanInterview(ledger.snapshot()!);
+      const unconfirmedSubmissionRejections = recovery && requiresInterviewBeforeSubmit
+        ? (ledger.snapshot()?.events || []).filter((entry) =>
+            entry.sequence >= recovery.startedSequence &&
+            entry.type === "tool.completed" &&
+            entry.run.runId === identity.run.runId &&
+            entry.status === "blocked" &&
+            String(entry.modelContent || "").includes("requested interview needs a confirmed user answer"),
+          ).length
+        : 0;
+      const nonNovelLoopNarrow = Boolean(
+        recovery &&
+        recovery.pressure.reason === "non_novel_evidence" &&
+        recovery.pressure.occurrence >= 8 &&
+        !submissionRepairPending &&
+        !validationRepair &&
+        !validationDiscoveryFocus &&
+        (requiresInterviewBeforeSubmit || evidence.length > 0),
+      );
+      const unconfirmedSubmissionNarrow = requiresInterviewBeforeSubmit && unconfirmedSubmissionRejections >= 2;
+      if (recovery) {
+        const streak = recovery.pressure.occurrence;
+        const nextAction = requiresInterviewBeforeSubmit
+          ? (nonNovelLoopNarrow || unconfirmedSubmissionNarrow)
+            ? "Discovery and WorkPlan submission are paused until the required interview is answered. Call ask_plan_questions now."
+            : "Name one concrete missing path, range or fact before another read; otherwise call ask_plan_questions to confirm user-owned decisions before submitting the WorkPlan."
+          : nonNovelLoopNarrow
+            ? "Discovery tools are paused because recent reads added no new evidence. Submit the complete WorkPlan from retained evidence or call ask_plan_questions if a consequential user decision remains."
+            : "Name one concrete missing path, range or fact before another read; otherwise submit the plan from retained evidence.";
+        upsertRuntimeV2ContextAnchor(planCollaboration.live, {
+          key: "plan-recovery",
+          content: `The last request did not add new evidence or a valid WorkPlan (${recovery.pressure.reason}, streak ${streak}). ${nextAction} Cached or unchanged results are not progress.`,
+        });
+      } else {
         const index = messages.findIndex((message) => message.role === "system" && String(message.content).startsWith("[runtime-v2 context: plan-recovery]"));
         if (index >= 0) messages.splice(index, 1);
       }
@@ -188,22 +220,30 @@ export async function runSubmitRuntimeV2Plan(
           recovery && entry.at >= recovery.startedAt && entry.type === "provider.responded" &&
           entry.result.diagnostics?.some((diagnostic) => diagnostic.code === "tool_arguments_rejected")).length >= 2;
         const narrowRejectionSynthesis = admissionRecovery.action === "narrow_to_synthesis" && !submissionRepairPending && !validationRepair;
-        if (narrowRejectionSynthesis && planCollaboration.activeChildCount() > 0) { await planCollaboration.joinActive("plan_recovery_waits_for_active_children"); continue; }
-        if (narrowRejectionSynthesis) stage = "synthesis";
-        compactRecovery = stage === "synthesis" &&
+        const narrowPlanTools = narrowRejectionSynthesis || nonNovelLoopNarrow || unconfirmedSubmissionNarrow;
+        if (narrowPlanTools && planCollaboration.activeChildCount() > 0) { await planCollaboration.joinActive("plan_recovery_waits_for_active_children"); continue; }
+        if (narrowPlanTools && !requiresInterviewBeforeSubmit) stage = "synthesis";
+        compactRecovery = !requiresInterviewBeforeSubmit && stage === "synthesis" &&
           (compactRecoveryStarted || (!submissionRepairPending && synthesisRecoveryCount > 0) || repeatedArgumentRejections || narrowRejectionSynthesis);
         if (compactRecovery && !compactRecoveryStarted) { synthesisTransport = "structured_response"; compactRecoveryStarted = true; }
-        if (narrowRejectionSynthesis && admissionRecovery.consecutiveRejections >= 3) synthesisTransport = "native_tool";
-        const narrowedTools = narrowRejectionSynthesis && synthesisTransport === "native_tool"
-          ? narrowedPlanSubmissionTools(planModelTools({ ...input.context, networkRead: ledger.snapshot()?.networkRead, knowledgeContext: ledger.snapshot()?.knowledgeContext }), { submissionRepairPending: false })
+        if ((narrowRejectionSynthesis && admissionRecovery.consecutiveRejections >= 3) || ((nonNovelLoopNarrow || unconfirmedSubmissionNarrow) && !narrowRejectionSynthesis) || requiresInterviewBeforeSubmit) {
+          synthesisTransport = "native_tool";
+        }
+        const narrowedTools = narrowPlanTools && (requiresInterviewBeforeSubmit || synthesisTransport === "native_tool")
+          ? narrowedPlanSubmissionTools(
+              planModelTools({ ...input.context, networkRead: ledger.snapshot()?.networkRead, knowledgeContext: ledger.snapshot()?.knowledgeContext }),
+              { submissionRepairPending: false },
+            ).filter(tool => !requiresInterviewBeforeSubmit || tool.function.name !== SUBMIT_WORK_PLAN_TOOL_NAME)
           : undefined;
         if (repetition?.kind === "alternate" || validationRepair) {
-          stage = "synthesis";
-          compactRecovery = compactRecoveryStarted = true;
-          explicitFallback = true;
+          if (!requiresInterviewBeforeSubmit) stage = "synthesis";
+          compactRecovery = compactRecoveryStarted = !requiresInterviewBeforeSubmit;
+          explicitFallback = !requiresInterviewBeforeSubmit;
           const collaborationPending = collaboration.collaborationRequired === true && collaboration.collaborationRequirementMet !== true;
           const repeatFrom = repetition?.kind === "alternate" ? repetition.from : "native_tool";
-          synthesisTransport = collaborationPending ? "native_tool" : repetition?.kind === "alternate" && !validationRepair ? repetition.to : "structured_response";
+          synthesisTransport = (collaborationPending || requiresInterviewBeforeSubmit)
+            ? "native_tool"
+            : repetition?.kind === "alternate" && !validationRepair ? repetition.to : "structured_response";
           input.logStoreEvent(validationRepair ? "runtime_v2_plan_validation_repair" : collaborationPending ? "runtime_v2_plan_provider_failed" : "runtime_v2_plan_provider_transport_fallback", {
             turnId: identity.turn.turnId, runId: identity.run.runId, round,
             evidenceCount: evidence.length, stage,
@@ -219,7 +259,7 @@ export async function runSubmitRuntimeV2Plan(
             reason: validation.reason,
           });
         }
-        effectiveTransport = stage === "synthesis" && !validationDiscoveryFocus ? synthesisTransport : "native_tool";
+        effectiveTransport = !requiresInterviewBeforeSubmit && stage === "synthesis" && !validationDiscoveryFocus ? synthesisTransport : "native_tool";
         const recoveredResponse = recoveredQuestion?.result ?? recoveredSubmission?.result;
         if (!recoveredResponse && !await waitForPlanProviderRetry({ aggregate: ledger.snapshot()!, deadlineAt,
           recoveryStartedAt: recovery?.startedAt, signal: input.context.abortCtrl.signal })) continue;
@@ -303,6 +343,15 @@ export async function runSubmitRuntimeV2Plan(
         await ledger.recordSoftSignal(identity.run, "protocol_drift");
         if (isPlanStreamRepetition(error) || repetition?.kind === "alternate" || validationRepair || validationDiscoveryFocus) continue;
         if (!isPlanSubmissionStage(stage)) {
+          if (requiresInterviewBeforeSubmit) {
+            stage = "discovery";
+            synthesisTransport = "native_tool";
+            messages.push({
+              role: "system",
+              content: "The discovery request failed without proving the provider unavailable. Continue from retained evidence by calling ask_plan_questions or reading one concrete missing fact.",
+            });
+            continue;
+          }
           stage = "synthesis";
           synthesisRecoveryCount += 1;
           synthesisTransport = "structured_response";
@@ -391,6 +440,13 @@ export async function runSubmitRuntimeV2Plan(
           continue;
         }
         if (stage === "discovery") {
+          if (requiresInterviewBeforeSubmit) {
+            messages.push({
+              role: "system",
+              content: "Discovery narration is not a terminal result. Call ask_plan_questions to confirm user-owned decisions before drafting the WorkPlan, or read one missing fact.",
+            });
+            continue;
+          }
           stage = "synthesis";
           messages.push({
             role: "system",

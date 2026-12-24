@@ -67,7 +67,7 @@ import {
   settleExecuteCheckpointBoundary,
 } from "./executeCheckpointRecovery";
 import { verifyRuntimeV2TerminalProjectionPublished } from "./terminalViewPublication";
-import { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
+import { runtimeV2TurnVisualAttachments } from "./executionValidationVisual";
 import { restoreRuntimeV2SkillHistory } from "./executionSkillHistory";
 import { appendRuntimeV2ToolResultHistory, restoreRuntimeV2ExecutionHistory } from "./executionProviderHistory";
 import { UNCERTAIN_EFFECT_NOTICE } from "../../lib/runtime-v2/effectDispatch";
@@ -151,8 +151,8 @@ export async function runSubmitRuntimeV2Execute(
     nextTaskId: () => input.get()._nextTaskId(),
     language: input.context.phaseLanguage,
     logStoreEvent: input.logStoreEvent,
-    getUnityGameViewAttachment: (aggregate) => runtimeV2UnityGameViewAttachment(
-      aggregate, identity.run, live.unityGameViewCapture, input.context.phaseLanguage,
+    getValidationVisualAttachments: (aggregate) => runtimeV2TurnVisualAttachments(
+      aggregate, identity.run, live, input.context.phaseLanguage,
     ),
   });
   const recoveryInput = {

@@ -220,6 +220,13 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   if (network) return network;
   if (required.includes("command")) return { kind: "requested_operation", channel: "command", ...investigationScope };
   if (required.includes("external_interaction")) return { kind: "requested_operation", channel: "external", ...investigationScope };
+  if (
+    context.semanticIntent &&
+    context.semanticIntent.workType !== "implement" &&
+    context.semanticIntent.workType !== "operate"
+  ) {
+    return { kind: "open_workspace" };
+  }
   return { kind: "unspecified" };
 }
 

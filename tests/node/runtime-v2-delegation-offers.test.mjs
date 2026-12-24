@@ -28,19 +28,23 @@ test("ordinary execution reads keep the preferred split visible alongside the ac
   assert.match(instruction(), /prefers collaboration.*spawn_subagent alongside/i);
   const prefetch = { recoveryPressure: { reason: "non_novel_evidence", occurrence: 1, stage: "reconsider" } };
   assert.match(instruction(prefetch, "zh"), /优先协作.*spawn_subagent.*只读调查.*required_paths/);
-  assert.match(planDelegationOffer(null, "run", payload, "zh").guidance, /优先协作.*约束或依赖/);
-  assert.match(tool().description, /one focused read-only question about the assigned files/i);
+  assert.match(planDelegationOffer(null, "run", payload, "zh").guidance, /优先协作.*约束、模块或依赖/);
+  assert.match(tool().description, /multiple non-overlapping spawn_subagent calls/i);
   assert.deepEqual(Object.keys(tool().parameters.properties).sort(), ["objective", "required_paths"]);
   assert.equal(definition.function.description, "original");
   const stableDescription = tool().description;
   for (const change of [{ collaborationPreferred: false }, { remainingSubagentCapacity: 0 },
-    { recoveryPressure: { reason: "repeated_action_rejected" } }, { allSubagentsSettled: true },
+    { recoveryPressure: { reason: "repeated_action_rejected" } },
     { recoveryPressure: { reason: "non_novel_evidence", occurrence: 3, stage: "alternative" } },
     { activeSubagents: [{ id: "reader" }] }, { collaborationRequestMode: "serialized" }]) {
     assert.doesNotMatch(instruction(change), /prefers collaboration/i);
     assert.doesNotMatch(instruction(change, "zh"), /优先协作/);
     assert.equal(tool(change).description, stableDescription);
   }
+  assert.match(instruction({ remainingSubagentCapacity: 3, activeSubagents: [{ id: "reader" }] }), /prefers collaboration.*spawn_subagent/i);
+  assert.match(instruction({ remainingSubagentCapacity: 3, activeSubagents: [{ id: "reader" }] }, "zh"), /优先协作.*2 个空槽/);
+  assert.match(instruction({ remainingSubagentCapacity: 2, allSubagentsSettled: true }), /prefers collaboration.*spawn_subagent/i);
+  assert.match(instruction({ remainingSubagentCapacity: 2, allSubagentsSettled: true }, "zh"), /优先协作.*2 个空槽/);
 });
 
 test("preferred parallel work gives a usable first split even when the parent already sees every source", () => {
@@ -66,9 +70,15 @@ test("preferred parallel work gives a usable first split even when the parent al
   for (const override of [
     { collaborationPreferred: false }, { modelDelegationAllowed: false }, { collaborationAllowed: false },
     { collaborationRequestMode: "serialized" }, { activeSubagents: [{ id: "reader" }] },
-    { remainingSubagentCapacity: 0 }, { mode: "conclude" }, { allSubagentsSettled: true },
+    { remainingSubagentCapacity: 0 }, { mode: "conclude" },
     { collaborationRequired: true }, { recoveryPressure: { reason: "repeated_action_rejected" } },
   ]) assert.doesNotMatch(prompt(override), /speed or quality|independent read-only check/);
+  const midLoop = prompt({ remainingSubagentCapacity: 3, activeSubagents: [{ id: "reader" }] });
+  assert.match(midLoop, /speed or quality.*2 free slots.*spawn_subagent/i);
+  assert.match(midLoop, /Known paths for read-only delegation/);
+  const afterJoin = prompt({ remainingSubagentCapacity: 2, allSubagentsSettled: true });
+  assert.match(afterJoin, /speed or quality.*2 free slots.*spawn_subagent/i);
+  assert.match(afterJoin, /Known paths for read-only delegation/);
   assert.doesNotMatch(prompt({}, { hasSpawnSubagent: false }), /spawn_subagent/);
   assert.doesNotMatch(prompt({}, { validationOutcome: "publish" }), /spawn_subagent/);
   assert.doesNotMatch(planDelegationOffer(null, "run", { ...payload, collaborationPreferred: false }).guidance,
@@ -168,4 +178,103 @@ test("the parent takes over a failed read without blocking other work or new ver
     primaryEvidence: [{ path: "src/a.rs", id: "E4" }, first.primaryEvidence[1]] };
   assert.equal(propose({ evidence_refs: "E4,E2" }, { ...state, offered: { candidate: updated } })
     .proactiveKey, updated.proactiveKey);
+});
+
+test("parallel read spawns keep the second observed source target bindable while the first child runs", () => {
+  const { deriveProactiveCollaboration } = load("src/store/runtimeV2/proactiveSubagents.ts");
+  const { ensureVersionedReadFileResultForModel, formatReadFileWindowForModel } = load("src/lib/readFileWindow.ts");
+  const { sha256Hex } = load("src/lib/sha256.ts");
+  const workspace = "/fixture";
+  const pathA = "src/a.ts";
+  const pathB = "src/b.ts";
+  const textA = "export const a = 1;\n";
+  const textB = "export const b = 2;\n";
+  const versionA = `sha256-${sha256Hex(textA)}`;
+  const versionB = `sha256-${sha256Hex(textB)}`;
+  const fullRun = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "run", parentRunId: null, attemptId: "a" };
+  const sourceTargets = [
+    { path: pathA, id: "ev-a", version: versionA },
+    { path: pathB, id: "ev-b", version: versionB },
+  ];
+  const req = {
+    kind: "request_model",
+    idempotencyKey: "req-1",
+    payload: {
+      mode: "execute",
+      collaborationAllowed: true,
+      collaborationPreferred: true,
+      collaborationRequiresProposal: true,
+      modelDelegationAllowed: true,
+      remainingSubagentCapacity: 2,
+      collaborationRequestMode: "parallel",
+      delegationSourceTargets: sourceTargets,
+    },
+  };
+  const readCmd = (key, target) => ({
+    kind: "execute_tool",
+    idempotencyKey: key,
+    payload: { toolName: "read_file", arguments: { path: target, view: "source" } },
+  });
+  const readDone = (seq, key, id, target, text, version) => ({
+    sequence: seq,
+    type: "tool.completed",
+    run: fullRun,
+    idempotencyKey: key,
+    status: "succeeded",
+    evidence: [{ id, kind: "source", target, version }],
+    modelContent: `[${id}] ${target}\n${ensureVersionedReadFileResultForModel(target, formatReadFileWindowForModel(target, text), version)}`,
+  });
+  const spawnA = { id: "spawn-a", name: "spawn_subagent", arguments: { required_paths: pathA, objective: "Check a" } };
+  const spawnB = { id: "spawn-b", name: "spawn_subagent", arguments: { required_paths: pathB, objective: "Check b" } };
+  const state = {
+    turn: { workspaceKey: workspace },
+    strategy: "execute",
+    phase: "observing",
+    subagentRequirement: "optional",
+    objective: { text: "Inspect a and b", capabilityRestrictions: [], approvalRequiredCapabilities: [] },
+    run: { identity: fullRun, status: "running" },
+    evidence: [
+      { id: "ev-a", kind: "source", target: pathA, version: versionA },
+      { id: "ev-b", kind: "source", target: pathB, version: versionB },
+    ],
+    events: [
+      { sequence: 1, type: "command.scheduled", run: fullRun, command: readCmd("read-a", pathA) },
+      readDone(2, "read-a", "ev-a", pathA, textA, versionA),
+      { sequence: 3, type: "command.scheduled", run: fullRun, command: readCmd("read-b", pathB) },
+      readDone(4, "read-b", "ev-b", pathB, textB, versionB),
+      { sequence: 5, type: "command.scheduled", run: fullRun, command: req },
+      { sequence: 6, type: "provider.responded", run: fullRun, idempotencyKey: "req-1", result: { toolCalls: [spawnA, spawnB] } },
+    ],
+    subagents: [
+      {
+        id: "child-a",
+        parentRunId: fullRun.runId,
+        status: "running",
+        accessMode: "read",
+        taskKind: "explore",
+        allowedPaths: [pathA],
+        scopeKey: "child-a",
+        proactiveKey: "k".repeat(64),
+      },
+    ],
+  };
+  const collab = deriveProactiveCollaboration({
+    state,
+    preference: "preferred",
+    capacity: 2,
+    requestMode: "parallel",
+    workspace,
+    now: 1_000,
+  });
+  assert.ok(collab && "sourceTargets" in collab, "expected remaining sourceTarget to stay offered while first child runs");
+  assert.deepEqual(collab.sourceTargets.map(target => target.path), [pathB]);
+  const second = runtime.runtimeV2OptionalDelegationProposal({
+    state,
+    collaboration: collab,
+    toolCallId: "spawn-b",
+    arguments: spawnB.arguments,
+  });
+  assert.equal(second.optionalDelegationRejected, undefined);
+  assert.equal(second.arguments.required_paths, pathB);
+  assert.equal(second.arguments.evidence_refs, "ev-b");
 });

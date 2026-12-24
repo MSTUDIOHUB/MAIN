@@ -69,6 +69,13 @@ export interface OpenAiLocalModelCapability {
   readonly preserveAssistantReasoning: boolean | null;
 }
 
+export interface OmlxModelReasoningCapability {
+  readonly configModelType: string | null;
+  readonly thinkingDefault: boolean | null;
+  readonly reasoningLevels: readonly string[];
+  readonly reasoningEfforts: readonly string[];
+}
+
 export interface RuntimeContextConfigLike {
   readonly activeProfile?: string;
   readonly local?: {
@@ -191,6 +198,54 @@ export function parseOpenAiLocalModelCapability(input: {
     loaded,
     preserveAssistantReasoning,
   };
+}
+
+function normalizeStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const normalized = item.trim().toLowerCase();
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+  }
+  return result;
+}
+
+export function parseOmlxModelReasoningCapabilities(
+  statusPayload: unknown,
+): Record<string, OmlxModelReasoningCapability> {
+  const root =
+    statusPayload && typeof statusPayload === "object" && !Array.isArray(statusPayload)
+      ? statusPayload as { models?: unknown; data?: unknown }
+      : null;
+  const records = Array.isArray(root?.models)
+    ? root.models
+    : Array.isArray(root?.data)
+      ? root.data
+      : [];
+  const capabilities: Record<string, OmlxModelReasoningCapability> = {};
+  for (const entry of records) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const id = modelId(record.id);
+    if (!id) continue;
+    const configModelType = typeof record.config_model_type === "string" && record.config_model_type.trim()
+      ? record.config_model_type.trim()
+      : null;
+    const thinkingDefault = typeof record.thinking_default === "boolean"
+      ? record.thinking_default
+      : null;
+    capabilities[id] = {
+      configModelType,
+      thinkingDefault,
+      reasoningLevels: normalizeStringList(record.reasoning_levels),
+      reasoningEfforts: normalizeStringList(record.reasoning_efforts),
+    };
+  }
+  return capabilities;
 }
 
 function normalizeConfiguredContextLimit(value: unknown): number {

@@ -7,6 +7,7 @@ import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { projectEditorPlayModeFilter } from "../../lib/unityValidation";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
+import { latestTurnTaskReceipt, taskChangeTargets } from "../../lib/runtime-v2/turnTaskReceipt";
 import { finiteValidationCommandRejection } from "./executionValidationCommand";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
@@ -416,14 +417,35 @@ export function recordAdmittedRuntimeV2Contract(aggregate: TurnAggregateV1 | nul
   const repair = "repair_target" in args ? validateRuntimeV2ExecutionContractSubmission({ aggregate, args }) : undefined;
   if (repair && !repair.allowed) throw new Error(repair.reason);
   const contract = repair?.contract ?? parseRuntimeV2ExecutionContractArguments(args);
+  const contractMutationTargets = contract.changes.flatMap((change) =>
+    change.operation === "preserve" ? [] : change.targets,
+  );
+  const latestTasks = latestTurnTaskReceipt(aggregate);
+  const checklistSyncNeeded = latestTasks
+    ? latestTasks.tasks.flatMap((task) => {
+        if (task.status === "skipped") return [];
+        const targets = taskChangeTargets(task);
+        if (!targets?.length) return [];
+        const dropped = targets.filter(
+          (target) => !contractMutationTargets.some((allowed) => workspacePathsReferToSameFile(allowed, target)),
+        );
+        return dropped.length ? [`${task.id}: ${dropped.join(", ")}`] : [];
+      })
+    : [];
+  const baseNext = repair
+    ? "Modify only the diagnosed location using the current source. MAIN will recompile and recheck the existing validations."
+    : "Advance a listed change or validation. Revise the contract if evidence changes its scope.";
+  const syncNote = checklistSyncNeeded.length
+    ? ` Your update_tasks checklist still lists change target(s) outside this execution contract (${checklistSyncNeeded.join("; ")}). Call update_tasks to remove unchanged targets or align targets with this contract.`
+    : "";
   return {
     receipt: { schemaVersion: RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION, revision, contract },
     modelContent: JSON.stringify({
       status: "execution_contract_recorded", revision,
       changeCount: contract.changes.length, validationCount: contract.validations.length,
       effect: "no_workspace_change",
-      next: repair ? "Modify only the diagnosed location using the current source. MAIN will recompile and recheck the existing validations." :
-        "Advance a listed change or validation. Revise the contract if evidence changes its scope.",
+      ...(checklistSyncNeeded.length ? { checklistSyncNeeded } : {}),
+      next: `${baseNext}${syncNote}`,
     }),
   };
 }

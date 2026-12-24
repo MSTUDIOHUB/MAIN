@@ -161,11 +161,12 @@ export function providerModeInstruction(
     0,
     Math.floor(Number(command.payload.remainingSubagentCapacity) || 0),
   );
+  const freeSlots = Math.max(0, remainingSubagentCapacity - activeSubagents.length);
   const allSubagentsSettled =
     command.payload.allSubagentsSettled === true &&
     activeSubagents.length === 0;
-  const suggestInvestigation = mode !== "validate" && toolSurface.workspaceChange !== "started" && !allSubagentsSettled;
-  const preference = toolSurface.hasSpawnSubagent && !activeSubagents.length && !allSubagentsSettled
+  const suggestInvestigation = mode !== "validate" && toolSurface.workspaceChange !== "started";
+  const preference = toolSurface.hasSpawnSubagent && freeSlots > 0
     ? preferredDelegation(command.payload, mode === "validate" ? "verify" : suggestInvestigation ? "investigate" : "implement",
       toolSurface.phaseLanguage)
     : "";
@@ -195,7 +196,7 @@ export function providerModeInstruction(
     offered.length
       ? `Optional read-only assignments: ${JSON.stringify(delegationScopeArguments(offered))}. Select one per call using its exact task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work. Mention one path from parent_work_paths in parent_work when listed. For a fresh investigation omit evidence_refs.`
       : "",
-    toolSurface.hasSpawnSubagent && !allSubagentsSettled && delegationSourceTargets.length
+    toolSurface.hasSpawnSubagent && freeSlots > 0 && delegationSourceTargets.length
       ? `Known paths for read-only delegation: ${JSON.stringify(delegationSourceTargets.slice(0, preference ? 6 : 24).map(target =>
           target.parentOnly ? { parentOnly: target.path } : target.path))}. Use required_paths to select files. Evidence is matched by path.${preference ? " New paths are also allowed for investigation." : ""}`
       : "",
@@ -207,13 +208,14 @@ export function providerModeInstruction(
           // Capacity counts child requests after the lane reserves the parent.
           // A single child slot can still run concurrently with that parent.
           const serializedLane = requestMode === "serialized";
-          const freeSlots = Math.max(0, remainingSubagentCapacity - activeSubagents.length);
           return [
             serializedLane
               ? "The current lane runs requests sequentially. Continue directly."
               : freeSlots === 0
                 ? "0 free child request slots; wait for an active child to settle before calling spawn_subagent."
-                : `${freeSlots} free child request slot${freeSlots === 1 ? "" : "s"}.`,
+                : freeSlots === 1
+                  ? "1 free child request slot."
+                  : `${freeSlots} free child request slots (you may issue multiple non-overlapping spawn_subagent calls in the same turn).`,
           ].filter(Boolean).join(" ");
         })()
       : toolSurface.hasSpawnSubagent && remainingSubagentCapacity === 0

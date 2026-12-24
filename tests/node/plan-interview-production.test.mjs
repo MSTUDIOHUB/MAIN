@@ -1457,3 +1457,109 @@ test("a historical pending document save retains its exact original title for lo
   assert.equal(recovery.saveInput.markdown, h.saves[0].markdown);
   assert.deepEqual(recovery.saveInput.owner, h.saves[0].owner);
 });
+
+test("/grill-me injects immediate plan-recovery, preserves re-read body in ledger, and narrows on chronic non-novel loop", async () => {
+  const h = harness({
+    workspace: "/fixture",
+    purpose: null,
+    versionedReads: true,
+    responses: [
+      { content: "", toolCalls: [readinessRead("r1", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r2", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r3", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r4", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r5", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r6", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r7", "src/main.js")], protocolViolation: null },
+      questionCall(),
+    ],
+  });
+  h.context.planInterviewMode = "grill";
+  assert.equal((await h.run()).outcome.status, "paused");
+  assert.equal(h.get().activeActionRequest.kind, "user_choice");
+
+  const thirdMessages = h.calls[2][0].map(message => String(message.content || "")).join("\n");
+  assert.match(thirdMessages, /\[runtime-v2 context: plan-recovery\]/);
+  assert.match(thirdMessages, /non_novel_evidence, streak 1/);
+
+  const eighthTools = h.calls[7][4].map(tool => tool.function.name);
+  assert.deepEqual(eighthTools, ["ask_plan_questions"]);
+  assert.match(h.calls[7][0].map(message => String(message.content || "")).join("\n"), /Discovery tools are paused/);
+
+  const { events } = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  const readCommandKeys = new Set(events
+    .filter(event => event.type === "command.scheduled" && event.command.payload.toolName === "read_file")
+    .map(event => event.command.idempotencyKey));
+  const completedReads = events.filter(event => event.type === "tool.completed" && event.status === "succeeded" && readCommandKeys.has(event.idempotencyKey));
+  assert.equal(completedReads.length, 7);
+  assert.doesNotMatch(completedReads[1].modelContent, /Runtime v2 reused this unchanged source and observation\./);
+  assert.match(completedReads[1].modelContent, /Observed project facts\./);
+  assert.deepEqual(completedReads[1].evidence, []);
+});
+
+test("workspace grill_then_plan keeps ask_plan_questions on recovery, no_tool_call, and repeated premature submissions", async () => {
+  const h = harness({
+    workspace: "/fixture",
+    purpose: null,
+    versionedReads: true,
+    responses: [
+      { content: "", toolCalls: [readinessRead("r1", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r2", "src/main.js")], protocolViolation: null },
+      { content: "Thinking before asking.", toolCalls: [], protocolViolation: null },
+      readinessSubmission("early-1", executableReadinessCheck),
+      readinessSubmission("early-2", executableReadinessCheck),
+      questionCall(),
+      readinessSubmission("confirmed", executableReadinessCheck),
+    ],
+  });
+  h.context.planInterviewMode = "grill_then_plan";
+  assert.equal((await h.run()).outcome.status, "paused");
+  assert.equal(h.get().activeActionRequest.questionnaire.purpose, "plan_interview");
+
+  const recoveryText = h.calls[2][0].map(message => String(message.content || "")).join("\n");
+  assert.match(recoveryText, /non_novel_evidence, streak 1/);
+  assert.match(recoveryText, /ask_plan_questions/);
+  assert.doesNotMatch(recoveryText, /submit the plan from retained evidence/);
+
+  const afterNoToolText = h.calls[3][0].map(message => String(message.content || "")).join("\n");
+  assert.match(afterNoToolText, /ask_plan_questions to confirm user-owned decisions/);
+  assert.doesNotMatch(afterNoToolText, /structured synthesis contract/);
+  assert.equal(h.calls[3][6].responseFormat, undefined);
+  assert.ok(h.calls[3][4].some(tool => tool.function.name === "ask_plan_questions"));
+
+  assert.deepEqual(h.calls[5][4].map(tool => tool.function.name), ["ask_plan_questions"]);
+  assert.equal(h.calls[5][6].responseFormat, undefined);
+
+  assert.equal((await h.answer()).ok, true);
+  h.context.planInterviewMode = undefined;
+  assert.equal((await h.run()).outcome.status, "paused");
+  const aggregate = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  assert.equal(aggregate.workPlan.status, "pending_review");
+});
+
+test("ordinary workspace Plan narrows tools after 8 consecutive non-novel reads and submits cleanly", async () => {
+  const h = harness({
+    workspace: "/fixture",
+    purpose: null,
+    versionedReads: true,
+    responses: [
+      { content: "", toolCalls: [readinessRead("r1", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r2", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r3", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r4", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r5", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r6", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r7", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r8", "src/main.js")], protocolViolation: null },
+      { content: "", toolCalls: [readinessRead("r9", "src/main.js")], protocolViolation: null },
+      readinessSubmission("narrowed-submit", executableReadinessCheck),
+    ],
+  });
+  h.context.allowVoluntaryPlanQuestions = true;
+  assert.equal((await h.run()).outcome.status, "paused");
+  assert.equal(h.calls[8][4].some(tool => tool.function.name === "read_file"), true);
+  const tenthTools = h.calls[9][4].map(tool => tool.function.name);
+  assert.equal(tenthTools.includes("read_file"), false);
+  assert.equal(tenthTools.includes("submit_runtime_v2_work_plan"), true);
+  assert.equal(h.get().runtimeV2Checkpoints[h.context.turnId].aggregate.workPlan.status, "pending_review");
+});

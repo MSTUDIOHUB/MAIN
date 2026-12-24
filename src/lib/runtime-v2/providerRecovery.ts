@@ -7,6 +7,7 @@ export interface RuntimeV2ProviderRecoveryPressure {
     | "provider_response_rejected"
     | "tool_execution_failed"
     | "provider_request_failed"
+    | "output_truncated"
     | "non_novel_evidence";
   readonly occurrence: number;
   readonly stage: "reconsider" | "reframe" | "alternative";

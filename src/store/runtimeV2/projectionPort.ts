@@ -24,7 +24,9 @@ import type {
 import { runtimeV2ExecutionContractLogFields } from "./executionContractAdvance";
 import { reconcileRuntimeV2SubagentEvents, subagentCommandTarget } from "./subagentProjection";
 import { reconcileRuntimeV2TimelineBlocks } from "./projectionTimeline";
+import { isValidationVisualSystemBlock } from "../../lib/validationVisual";
 import type { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
+import type { RuntimeV2ProjectedVisualAttachment } from "./executionValidationVisual";
 import {
   closeRuntimeV2CapsuleEvents,
   reconcileRuntimeV2FinalStoreProjection,
@@ -41,6 +43,7 @@ export interface RuntimeV2ProjectionStoreAdapterInput {
   readonly language: "zh" | "en";
   readonly logStoreEvent: (event: string, data?: Record<string, unknown>) => void;
   readonly getUnityGameViewAttachment?: (aggregate: TurnAggregateV1) => ReturnType<typeof runtimeV2UnityGameViewAttachment>;
+  readonly getValidationVisualAttachments?: (aggregate: TurnAggregateV1) => readonly RuntimeV2ProjectedVisualAttachment[];
 }
 
 function phaseFor(aggregate: TurnAggregateV1): ProgressTaskBlock["phase"] {
@@ -364,28 +367,54 @@ export function createRuntimeV2ProjectionPort(
         // effect adapter. Raw provider/tool transport payloads remain outside
         // TaskFlow, while real targets, summaries and diffs stay inspectable.
         taskFlow = reconcileRuntimeV2TimelineBlocks(taskFlow, aggregate, timestampMs, input.language);
-        const attachment = input.getUnityGameViewAttachment?.(aggregate);
-        if (attachment && !taskFlow.some((block: TaskBlock) =>
-          block.type === "system" && block.variant === "unity_game_view_capture" &&
-          block.turnId === run.turnId && block.image?.id === attachment.image.id)) {
+        const visualAttachments: RuntimeV2ProjectedVisualAttachment[] = [
+          ...(input.getValidationVisualAttachments?.(aggregate) ?? []),
+        ];
+        const legacyUnityAttachment = input.getUnityGameViewAttachment?.(aggregate);
+        if (legacyUnityAttachment && !visualAttachments.some((item) => item.image.id === legacyUnityAttachment.image.id)) {
+          visualAttachments.push({
+            variant: "unity_game_view_capture",
+            ...legacyUnityAttachment,
+          });
+        }
+        for (const attachment of visualAttachments) {
+          if (taskFlow.some((block: TaskBlock) =>
+            isValidationVisualSystemBlock(block) &&
+            block.turnId === run.turnId &&
+            block.type === "system" &&
+            block.image?.id === attachment.image.id)) {
+            continue;
+          }
           const toolIndex = taskFlow.findIndex((block: TaskBlock) =>
             block.type === "tool" && block.turnId === run.turnId &&
             block.runId === run.runId && block.toolCallId === attachment.toolCallId);
-          if (toolIndex >= 0) {
+          let insertTaskIndex = toolIndex >= 0 ? toolIndex + 1 : -1;
+          if (insertTaskIndex < 0) {
+            let lastTurnIndex = -1;
+            for (let idx = taskFlow.length - 1; idx >= 0; idx -= 1) {
+              if (taskFlow[idx]?.turnId === run.turnId) {
+                lastTurnIndex = idx;
+                break;
+              }
+            }
+            if (lastTurnIndex >= 0) insertTaskIndex = lastTurnIndex + 1;
+          }
+          if (insertTaskIndex >= 0) {
             const captureBlock: TaskBlock = {
               id: input.nextTaskId(),
               turnId: run.turnId,
               type: "system",
-              variant: "unity_game_view_capture",
+              variant: attachment.variant,
               content: "",
               image: attachment.image,
+              ...(attachment.validationVisual ? { validationVisual: attachment.validationVisual } : {}),
             };
-            const toolId = taskFlow[toolIndex].id;
-            taskFlow = [...taskFlow.slice(0, toolIndex + 1), captureBlock, ...taskFlow.slice(toolIndex + 1)];
+            const anchorId = toolIndex >= 0 ? taskFlow[toolIndex].id : null;
+            taskFlow = [...taskFlow.slice(0, insertTaskIndex), captureBlock, ...taskFlow.slice(insertTaskIndex)];
             conversationTurns = conversationTurns.map((turn: any) => {
               if (turn.id !== run.turnId) return turn;
-              const toolBlockIndex = turn.blockIds.indexOf(toolId);
-              const insertAt = toolBlockIndex >= 0 ? toolBlockIndex + 1 : turn.blockIds.length;
+              const anchorBlockIndex = anchorId !== null ? turn.blockIds.indexOf(anchorId) : -1;
+              const insertAt = anchorBlockIndex >= 0 ? anchorBlockIndex + 1 : turn.blockIds.length;
               return {
                 ...turn,
                 blockIds: [...turn.blockIds.slice(0, insertAt), captureBlock.id, ...turn.blockIds.slice(insertAt)],

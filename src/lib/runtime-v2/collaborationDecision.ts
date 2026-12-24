@@ -269,6 +269,48 @@ function sourceDelegationProposal(input: {
   };
 }
 
+function latestSubagentEventSequence(
+  state: TurnAggregateV1,
+  runId: string,
+  jobId: string,
+): number {
+  for (let index = state.events.length - 1; index >= 0; index -= 1) {
+    const event = state.events[index]!;
+    if (!("run" in event) || event.run.runId !== runId) continue;
+    if (event.type === "subagent.completed" && event.jobId === jobId) {
+      return event.sequence;
+    }
+    if (
+      event.type === "subagents.scheduled" &&
+      event.jobs.some((job) => job.id === jobId)
+    ) {
+      return event.sequence;
+    }
+  }
+  return 0;
+}
+
+function latestOverlappingMutationSequence(
+  state: TurnAggregateV1,
+  runId: string,
+  scope: readonly string[],
+): number {
+  let latest = 0;
+  for (const receipt of runtimeV2WorkspaceChangeReceipts(state)) {
+    if (receipt.run.runId !== runId || receipt.sequence <= latest) continue;
+    const overlaps = receipt.evidence.some((item) => {
+      if (item.kind !== "mutation") return false;
+      const target = normalizeValidationWorkspaceCwd(
+        item.target,
+        state.turn.workspaceKey,
+      );
+      return !!target && !areRuntimeV2SubagentWriteScopesDisjoint([target], scope);
+    });
+    if (overlaps) latest = receipt.sequence;
+  }
+  return latest;
+}
+
 /** The child can collect its own first evidence. No source receipt or write
  * capability is inferred from the model's proposed paths. */
 function modelReadProposal(
@@ -286,13 +328,26 @@ function modelReadProposal(
       !paths.every(path => scope.includes(path))) return reject("invalid_source_scope");
   if (parent.length && !areRuntimeV2SubagentWriteScopesDisjoint(paths, parent)) return reject("overlapping_parent_scope");
   const primary = paths.map(path => path.toLowerCase()).sort();
-  const scopeKey = `model-read:${sha256Hex(JSON.stringify(primary))}`;
-  const proactiveKey = sha256Hex(JSON.stringify([runId, scopeKey]));
+  const baseScopeKey = `model-read:${sha256Hex(JSON.stringify(primary))}`;
   const jobs = state.subagents.filter(job => job.parentRunId === runId);
-  if (jobs.some(job => job.scopeKey === scopeKey || (job.status !== "queued" && job.status !== "running" &&
-      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, scope)))) return reject("already_delegated");
-  if (jobs.some(job => (job.status === "queued" || job.status === "running") &&
-      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [...scope, ...parent]))) return reject("overlapping_scope");
+  const activeJobs = jobs.filter(job => job.status === "queued" || job.status === "running");
+  if (activeJobs.some(job => job.scopeKey === baseScopeKey)) return reject("already_delegated");
+  if (activeJobs.some(job => !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [...scope, ...parent]))) {
+    return reject("overlapping_scope");
+  }
+  const latestMutationSeq = latestOverlappingMutationSequence(state, runId, scope);
+  const closedReadJobs = jobs.filter(
+    job => job.status !== "queued" && job.status !== "running" && job.accessMode !== "write" &&
+      (job.scopeKey === baseScopeKey || !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, scope)),
+  );
+  if (closedReadJobs.some(job => latestMutationSeq <= latestSubagentEventSequence(state, runId, job.id))) {
+    return reject("already_delegated");
+  }
+  const scopeKey = latestMutationSeq > 0
+    ? `model-read:${sha256Hex(JSON.stringify([primary, latestMutationSeq]))}`
+    : baseScopeKey;
+  if (jobs.some(job => job.scopeKey === scopeKey)) return reject("already_delegated");
+  const proactiveKey = sha256Hex(JSON.stringify([runId, scopeKey]));
   const fresh = scope.filter(path => !observed.some(item => item.path === path));
   if (versionedTargets.length && !areRuntimeV2SubagentWriteScopesDisjoint(versionedTargets, fresh)) {
     return reject("source_evidence_mismatch");
@@ -353,10 +408,32 @@ export function runtimeV2OptionalDelegationProposal(input: {
     const parent = proposedList(args.parent_paths);
     if (parent.some(path => normalizeValidationWorkspaceCwd(path) !== path) ||
         (parent.length && !areRuntimeV2SubagentWriteScopesDisjoint(paths, parent))) return reject("overlapping_parent_scope");
+    const runId = input.state.run?.identity.runId;
+    const runWriteJobs = runId
+      ? input.state.subagents.filter(job => job.parentRunId === runId && job.accessMode === "write")
+      : [];
+    if (runWriteJobs.some(job =>
+      (job.status === "queued" || job.status === "running") &&
+      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [target])
+    )) return reject("overlapping_scope");
+    const priorTargetWrites = runWriteJobs.filter(job =>
+      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [target]),
+    );
+    const latestMutationSeq = runId ? latestOverlappingMutationSequence(input.state, runId, [target]) : 0;
+    const recentFailedWrites = priorTargetWrites.filter(job =>
+      (job.status === "failed" || job.status === "degraded") &&
+      runId !== undefined &&
+      latestSubagentEventSequence(input.state, runId, job.id) >= latestMutationSeq,
+    ).length;
+    if (recentFailedWrites >= 2) return reject("already_delegated");
+    const attempt = priorTargetWrites.length + 1;
+    const taskKey = attempt === 1
+      ? `model-write:${sha256Hex(JSON.stringify([args.implementation_operation, target]))}`
+      : `model-write:${sha256Hex(JSON.stringify([args.implementation_operation, target, attempt]))}`;
     // The choice is optional, but an admitted writer owns a real dependency.
     // Never mark it with the disposable proactiveKey used by advisory readers.
     return { optionalImplementation: true, arguments: {
-      ...args, task_key: `model-write:${sha256Hex(JSON.stringify([args.implementation_operation, target]))}`,
+      ...args, task_key: taskKey,
       required_paths: target, allowed_paths: target, success_criteria: criterion,
     } };
   }

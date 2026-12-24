@@ -37,6 +37,7 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
     sequence: number;
     operation?: WorkspaceMutationOperation | null;
     version: string | null;
+    createdInTurn: boolean;
   }>();
   for (const receipt of runtimeV2WorkspaceChangeReceipts(state)) {
     if (receipt.run.turnId !== state.turn.turnId || receipt.run.sessionEpoch !== state.turn.sessionEpoch ||
@@ -54,12 +55,17 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
       const path = pathFor(item.target);
       if (!path) continue;
       let operation = childOperation ?? requests?.find(request => pathFor(request.target) === path)?.operation;
+      const prev = mutations.get(path);
+      const previousVersion = comparableMutationVersion(item.previousVersion);
+      const nextVersion = comparableMutationVersion(item.version);
       if (receipt.type === "tool.completed" && toolName === "write_file" && !receipt.mutationRequests) {
         // A historical write_file may either create a path or overwrite it.
-        const previousVersion = comparableMutationVersion(item.previousVersion);
         operation = previousVersion === "deleted" ? "create" : previousVersion ? "modify" : undefined;
       }
-      mutations.set(path, { sequence: receipt.sequence, operation, version: item.version });
+      const isDelete = operation === "delete" || nextVersion === "deleted";
+      const isCreate = !isDelete && (operation === "create" || previousVersion === "deleted");
+      const createdInTurn = isDelete ? false : (isCreate || Boolean(prev?.createdInTurn));
+      mutations.set(path, { sequence: receipt.sequence, operation, version: item.version, createdInTurn });
     }
   }
 
@@ -99,6 +105,24 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
     }
   }
 
+  const firstContractSequence = revisions[0]!.recordedAtSequence;
+  const latestPreContractMutationSequence = [...mutations.values()].reduce(
+    (max, item) => item.sequence < firstContractSequence ? Math.max(max, item.sequence) : max,
+    -1,
+  );
+  const preContractValidationFailed = latestPreContractMutationSequence >= 0 && (() => {
+    const preContractValidations = state.events.filter(
+      (event): event is ValidationReceipt =>
+        isRuntimeV2ValidationAttempt(event) &&
+        event.sequence > latestPreContractMutationSequence &&
+        event.sequence < firstContractSequence,
+    );
+    if (!preContractValidations.length) return false;
+    const latest = preContractValidations[preContractValidations.length - 1]!;
+    return !latest.passed &&
+      (latest.failureKind === "assertion_failed" || latest.failureKind === "execution_failed");
+  })();
+
   const targetOperations = contract.changes.flatMap(change => change.operation === "preserve" ? [] :
     change.targets.map(target => ({ target, operation: change.operation })));
   for (const { target, operation } of targetOperations) {
@@ -109,9 +133,13 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
       continue;
     }
     let admittedAt = contract.recordedAtSequence;
+    let carriedFromFirstRevision = true;
     for (let index = revisions.length - 2; index >= 0; index -= 1) {
       const prior = revisions[index]!;
-      if (!prior.changes.some(item => item.operation === operation && item.targets.some(candidate => pathFor(candidate) === path))) break;
+      if (!prior.changes.some(item => item.operation === operation && item.targets.some(candidate => pathFor(candidate) === path))) {
+        carriedFromFirstRevision = false;
+        break;
+      }
       admittedAt = prior.recordedAtSequence;
     }
     const mutation = mutations.get(path);
@@ -119,8 +147,38 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
     const version = mutation && isRuntimeV2FileVersion(mutation.version) ? comparableMutationVersion(mutation.version) : null;
     const drifted = Boolean(mutation && version && observation && observation.sequence > mutation.sequence && observation.version !== version);
     const effective = !version || (delivered.has(path) && (version === "deleted") === (operation === "delete"));
-    const committed = mutation && mutation.sequence > admittedAt && (!mutation.operation || mutation.operation === operation) &&
-      !drifted && effective && (mutation.sequence >= contract.recordedAtSequence || (version && mutation.operation === operation));
+    const operationMatches = Boolean(
+      mutation && (
+        (operation === "create" && mutation.createdInTurn) ||
+        !mutation.operation ||
+        mutation.operation === operation
+      ),
+    );
+    const explicitOperationMatches = Boolean(
+      mutation && (
+        (operation === "create" && mutation.createdInTurn) ||
+        mutation.operation === operation
+      ),
+    );
+    const preContractCommitted = Boolean(
+      mutation &&
+      carriedFromFirstRevision &&
+      !preContractValidationFailed &&
+      mutation.sequence < firstContractSequence &&
+      Boolean(version) &&
+      explicitOperationMatches &&
+      !drifted &&
+      effective,
+    );
+    const postContractCommitted = Boolean(
+      mutation &&
+      mutation.sequence > admittedAt &&
+      operationMatches &&
+      !drifted &&
+      effective &&
+      (mutation.sequence >= contract.recordedAtSequence || (Boolean(version) && explicitOperationMatches)),
+    );
+    const committed = preContractCommitted || postContractCommitted;
     const absentAt = absentDeleteObservations.get(path);
     if (!committed && operation === "delete" && absentAt !== undefined && absentAt > admittedAt && observation?.sequence === absentAt &&
         (!mutation || absentAt > mutation.sequence)) {

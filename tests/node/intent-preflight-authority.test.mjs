@@ -737,3 +737,21 @@ test("preflight failure diagnostics name invalid fields and preserve stream reje
   aborted.abort();
   assert.equal(await loadPreflight(null, async () => { throw new Error("must not call transport"); })({ ...params, signal: aborted.signal, onDiagnostic: () => { throw new Error("Diagnostics cannot alter authority"); } }), null);
 });
+
+test("local preflight drops responseFormat on recovery retry after malformed first output", async () => {
+  const calls = [];
+  const result = await loadPreflight(null, async (_messages, _settings, _callbacks, _signal, _tools, _maxTokens, options) => {
+    calls.push(options);
+    if (calls.length === 1) {
+      return { content: '{"currentRequest":"degenerate"}', finishReason: "stop", toolCalls: [] };
+    }
+    return { content: JSON.stringify(candidate()), finishReason: "stop", toolCalls: [] };
+  })({
+    ...params,
+    config: { activeProfile: "local", local: { provider: "OMLX", endpoint: "http://127.0.0.1:8000/v1", model: "local-test" } },
+  });
+  assert.equal(result?.intent, "respond");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].responseFormat, { type: "json_object" });
+  assert.equal("responseFormat" in calls[1], false);
+});

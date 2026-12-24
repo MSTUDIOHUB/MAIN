@@ -8,6 +8,8 @@ import {
   normalizeToolFeedbackFormat,
 } from "../../lib/turnEvents";
 import {
+  normalizeLocalReasoningEffort,
+  normalizeLocalReasoningMode,
   normalizeLocalToolProtocol,
   type ReasoningDisplayMode,
 } from "../../lib/cloudProtocol";
@@ -43,22 +45,8 @@ export function normalizeLocalConfig(
     : fallback.contextLimit;
   const apiKey = typeof input?.apiKey === "string" ? input.apiKey : fallback.apiKey;
   const hasStoredToolProtocol = !!input && Object.prototype.hasOwnProperty.call(input, "toolProtocol");
-  const hasStoredMaxActiveRequests = !!input && Object.prototype.hasOwnProperty.call(input, "maxActiveRequests");
-  const normalizedInputMaxActiveRequests = Number(input?.maxActiveRequests);
-  const normalizedFallbackMaxActiveRequests = Number(fallback.maxActiveRequests);
-  const maxActiveRequests = hasStoredMaxActiveRequests
-    ? (
-        Number.isSafeInteger(normalizedInputMaxActiveRequests) &&
-          normalizedInputMaxActiveRequests > 0
-          ? normalizedInputMaxActiveRequests
-          : undefined
-      )
-    : (
-        Number.isSafeInteger(normalizedFallbackMaxActiveRequests) &&
-          normalizedFallbackMaxActiveRequests > 0
-          ? normalizedFallbackMaxActiveRequests
-          : undefined
-      );
+  const hasStoredReasoningMode = !!input && Object.prototype.hasOwnProperty.call(input, "reasoningMode");
+  const hasStoredReasoningEffort = !!input && Object.prototype.hasOwnProperty.call(input, "reasoningEffort");
 
   return {
     provider,
@@ -70,7 +58,14 @@ export function normalizeLocalConfig(
       hasStoredToolProtocol ? input?.toolProtocol : undefined,
       provider,
     ),
-    ...(maxActiveRequests !== undefined ? { maxActiveRequests } : {}),
+    reasoningMode: normalizeLocalReasoningMode(
+      hasStoredReasoningMode ? input?.reasoningMode : undefined,
+      normalizeLocalReasoningMode(fallback.reasoningMode),
+    ),
+    reasoningEffort: normalizeLocalReasoningEffort(
+      hasStoredReasoningEffort ? input?.reasoningEffort : undefined,
+      normalizeLocalReasoningEffort(fallback.reasoningEffort),
+    ),
   };
 }
 

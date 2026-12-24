@@ -32,6 +32,8 @@ import {
   type CloudApiProtocol,
   type CloudAuthMode,
   type CloudToolProtocol,
+  type LocalReasoningEffort,
+  type LocalReasoningMode,
   type OpenAiApiFormat,
   type OpenAiReasoningEffort,
   type OpenAiResponsesTerminalStatus,
@@ -157,6 +159,8 @@ export interface StreamSettings {
   disableResponseStorage?: boolean;
   reasoningEffort?: OpenAiReasoningEffort;
   reasoningRequest?: ReasoningRequestMode;
+  localReasoningMode?: LocalReasoningMode;
+  localReasoningEffort?: LocalReasoningEffort;
   /** Provider capability discovered at Run admission. When true, replay the
    * provider's hidden assistant reasoning only to that provider across native
    * tool turns. It is never display or durable conversation content. */
@@ -180,6 +184,10 @@ export interface StreamRequestOptions {
   responseFormat?: Record<string, unknown>;
   /** Include stream_options: { include_usage: true } on OpenAI-compatible SSE requests (defaults true). */
   includeStreamUsage?: boolean;
+  /** When true, omit max_tokens (OpenAI-compatible Chat Completions) and
+   * max_output_tokens (OpenAI Responses API) so cloud providers use their
+   * native model output ceiling. Anthropic still requires explicit max_tokens. */
+  omitMaxTokens?: boolean;
   /** Opt out after an endpoint rejects oMLX's optional prefill telemetry. */
   includePromptProgress?: boolean;
   /** Opt out after an endpoint rejects provider-specific thinking request controls. */
@@ -460,7 +468,7 @@ export function extractProviderTokenUsage(payload: unknown): StreamResult["usage
   };
 }
 
-const REASONING_ONLY_STREAM_GUARD_CHAR_LIMIT = 12_000;
+const REASONING_ONLY_STREAM_GUARD_CHAR_LIMIT = 96_000;
 const STREAM_NO_VISIBLE_PROGRESS_TIMEOUT_MS = 120_000;
 
 export function isLocalProfile(settings: StreamSettings): boolean {
@@ -603,6 +611,44 @@ function reportOutputCounts(callbacks: StreamCallbacks, progress: SemanticStream
 export function computeInitialMaxTokens(contextLimit?: number): number {
   if (!contextLimit) return 4096;
   return Math.max(4096, computeContextBudgets(contextLimit).outputBudget);
+}
+
+/** Parse a provider HTTP 400/422 error rejecting an oversized output token cap
+ * and return a safe lower max_tokens limit to retry, or null if unrelated. */
+export function parseProviderMaxTokensExceededLimit(
+  errorMessage: string,
+  currentMaxTokens: number,
+): number | null {
+  if (!Number.isFinite(currentMaxTokens) || currentMaxTokens <= 1_024) return null;
+  if (!/(?:max_tokens|max_output_tokens|max_completion_tokens|maxOutputTokens|output\s+tokens?|completion\s+tokens?)/i.test(errorMessage)) {
+    return null;
+  }
+  if (!/(?:range|at most|maximum|exceed|too large|<=|>|less than or equal|must be|invalid|limit|supported)/i.test(errorMessage)) {
+    return null;
+  }
+  if (/maximum context length|context_length_exceeded|prompt is too long|input\s+tokens?/i.test(errorMessage)) {
+    return null;
+  }
+  const rangeMatch = errorMessage.match(/\[\s*\d+\s*,\s*(\d+)\s*\]/);
+  if (rangeMatch) {
+    const upper = Number(rangeMatch[1]);
+    if (Number.isInteger(upper) && upper >= 512 && upper < currentMaxTokens) {
+      return upper;
+    }
+  }
+  const limitMatch = errorMessage.match(
+    /(?:at most|maximum(?:\s+(?:allowed|value|is|of|limit)){0,2}|max(?:imum)?(?:\s+(?:output|completion))?\s+tokens?(?:\s+(?:is|of))?|cannot\s+exceed|exceeds?(?:\s+the)?(?:\s+(?:maximum|limit))?(?:\s+of)?|must\s+be\s+(?:<=|less\s+than\s+or\s+equal\s+to)|<=|>)\s*[:=]?\s*(\d+)/i,
+  );
+  if (limitMatch) {
+    const upper = Number(limitMatch[1]);
+    if (Number.isInteger(upper) && upper >= 512 && upper < currentMaxTokens) {
+      return upper;
+    }
+  }
+  if (currentMaxTokens > 16_384) return 16_384;
+  if (currentMaxTokens > 8_192) return 8_192;
+  if (currentMaxTokens > 4_096) return 4_096;
+  return null;
 }
 
 // ── Multimodal Content Helpers ───────────────────────────────────────
@@ -1142,6 +1188,38 @@ function isOmlxProvider(settings: StreamSettings): boolean {
   return String(settings.provider || "").trim().toLowerCase() === "omlx";
 }
 
+function isMuseGlimmerModel(model: string | undefined): boolean {
+  return /muse[-_\s]?glimmer/i.test(String(model || "").trim());
+}
+
+/** oMLX currently corrupts Muse-Glimmer output when response_format is attached. */
+export function omitsStructuredOutputResponseFormat(
+  settings: Pick<StreamSettings, "provider" | "model">,
+): boolean {
+  return isOmlxProvider(settings as StreamSettings) && isMuseGlimmerModel(settings.model);
+}
+
+export function buildOllamaReasoningRequestExtras(
+  settings: StreamSettings,
+  includeThinkingControl = true,
+): Record<string, unknown> {
+  if (!includeThinkingControl || !isOllamaProvider(settings)) return {};
+  if (settings.reasoningRequest === "off") {
+    return settings.localReasoningMode === "off" ? { think: false } : {};
+  }
+  if (settings.localReasoningEffort && settings.localReasoningEffort !== "auto") {
+    return {
+      think: settings.localReasoningEffort === "xhigh"
+        ? "high"
+        : settings.localReasoningEffort,
+    };
+  }
+  if (settings.localReasoningMode === "on") {
+    return { think: true };
+  }
+  return {};
+}
+
 export function buildOpenAiCompatibleReasoningRequestExtras(
   settings: StreamSettings,
   maxOutputTokens: number,
@@ -1155,7 +1233,21 @@ export function buildOpenAiCompatibleReasoningRequestExtras(
   if (supportsOpenAiThinkingToggle(settings)) {
     return settings.reasoningRequest === "off" ? { thinking: { type: "disabled" } } : {};
   }
-  if (!isOmlxProvider(settings)) return {};
+  if (!isOmlxProvider(settings)) {
+    if (settings.reasoningRequest === "off") {
+      return settings.localReasoningMode === "off"
+        ? { chat_template_kwargs: { enable_thinking: false } }
+        : {};
+    }
+    const extras: Record<string, unknown> = {};
+    if (settings.localReasoningMode === "on") {
+      extras.chat_template_kwargs = { enable_thinking: true };
+    }
+    if (settings.localReasoningEffort && settings.localReasoningEffort !== "auto") {
+      extras.reasoning_effort = settings.localReasoningEffort;
+    }
+    return extras;
+  }
   // oMLX exposes this as a documented ChatCompletionRequest capability. Do
   // not send it to arbitrary OpenAI-compatible endpoints: many reject
   // unknown top-level request keys.
@@ -1168,14 +1260,23 @@ export function buildOpenAiCompatibleReasoningRequestExtras(
       chat_template_kwargs: { enable_thinking: false },
     };
   }
+  const extras: Record<string, unknown> = {};
   // "auto" means the selected model/provider owns its advertised default.
   // Sending a positive budget here would force thinking on models whose OMLX
   // metadata declares thinking_default=false.
-  if (settings.reasoningRequest !== "explicit") return {};
-  const budget = Math.floor(Number(maxOutputTokens) / 2);
-  return Number.isFinite(budget) && budget > 0
-    ? { thinking_budget: budget }
-    : {};
+  if (settings.reasoningRequest === "explicit") {
+    const budget = Math.floor(Number(maxOutputTokens) / 2);
+    if (Number.isFinite(budget) && budget > 0) {
+      extras.thinking_budget = budget;
+    }
+  }
+  if (settings.localReasoningMode === "on") {
+    extras.chat_template_kwargs = { enable_thinking: true };
+  }
+  if (settings.localReasoningEffort && settings.localReasoningEffort !== "auto") {
+    extras.reasoning_effort = settings.localReasoningEffort;
+  }
+  return extras;
 }
 
 function isOpenAiResponsesApi(settings: StreamSettings): boolean {
@@ -1584,7 +1685,7 @@ async function requestOpenAiNonStreaming(
           const explicitOutputCap = Math.floor(Number(maxTokensOverride));
           const formattedBody = applyStreamResponseFormat({
             ...candidate.body,
-            ...(Number.isFinite(explicitOutputCap) && explicitOutputCap > 0
+            ...(options.omitMaxTokens !== true && Number.isFinite(explicitOutputCap) && explicitOutputCap > 0
               ? { max_output_tokens: explicitOutputCap } : {}),
           }, "openai_responses", options.responseFormat);
           const candidateBody = settings.authMode === "openai_chatgpt_oauth"
@@ -1701,7 +1802,7 @@ async function requestOpenAiNonStreaming(
         messages: mapOpenAiChatMessages(messages, settings, nativeTools, true, options.includeAssistantReasoningReplay !== false),
         stream: false,
         ...(nativeTools ? { tools: normalizeToolDefinitions(tools!) } : {}),
-        ...(!minimalCompatibilityMode ? { max_tokens: maxTokens } : {}),
+        ...(!minimalCompatibilityMode && options.omitMaxTokens !== true ? { max_tokens: maxTokens } : {}),
         ...(!minimalCompatibilityMode && settings.sendSamplingParameters === true && settings.temperature != null ? { temperature: settings.temperature } : {}),
         ...(!minimalCompatibilityMode && settings.sendSamplingParameters === true && settings.topP != null ? { top_p: settings.topP } : {}),
         ...(!minimalCompatibilityMode
@@ -1885,6 +1986,7 @@ function buildStreamingTransportRequest(
         })),
         stream: true,
         options: buildOllamaOptions(settings, maxTokens),
+        ...buildOllamaReasoningRequestExtras(settings, options.includeThinkingControl !== false),
       }
     : isAnthropic
       ? buildAnthropicRequestBody({
@@ -1909,7 +2011,7 @@ function buildStreamingTransportRequest(
             stream: true,
             ...(options.includeStreamUsage !== false ? { stream_options: { include_usage: true } } : {}),
             ...(isOmlxProvider(settings) && options.includePromptProgress !== false ? { return_progress: true } : {}),
-            max_tokens: maxTokens,
+            ...(options.omitMaxTokens !== true ? { max_tokens: maxTokens } : {}),
             ...(settings.sendSamplingParameters === true && settings.temperature != null ? { temperature: settings.temperature } : {}),
             ...(settings.sendSamplingParameters === true && settings.topP != null ? { top_p: settings.topP } : {}),
             ...buildOpenAiCompatibleReasoningRequestExtras(
@@ -2763,7 +2865,7 @@ async function streamViaRustProxy(
 
 /** JSON mode support belongs to the adapter, not semantic routing. */
 export function resolveJsonObjectOutputOptions(settings: StreamSettings): Pick<StreamRequestOptions, "responseFormat"> {
-  return isAnthropicProvider(settings) || isGeminiProvider(settings)
+  return isAnthropicProvider(settings) || isGeminiProvider(settings) || omitsStructuredOutputResponseFormat(settings)
     ? {} : { responseFormat: { type: "json_object" } };
 }
 
@@ -2816,18 +2918,25 @@ export async function streamChatCompletion(
   const needsResponseFormatGuard = !anthropic && !gemini && Boolean(options.responseFormat);
   const needsStreamUsageGuard = !ollama && !anthropic && !gemini && !openAiResponses && !transcriptCompat && options.includeStreamUsage !== false;
   const needsPromptProgressGuard = isOmlxProvider(settings) && !openAiResponses && !transcriptCompat && options.includePromptProgress !== false;
-  const needsThinkingControlGuard = !ollama && !anthropic && !gemini && !openAiResponses && !transcriptCompat && options.includeThinkingControl !== false &&
-    Object.keys(buildOpenAiCompatibleReasoningRequestExtras(settings, maxTok, true)).length > 0;
+  const needsThinkingControlGuard = !anthropic && !gemini && !openAiResponses && !transcriptCompat && options.includeThinkingControl !== false && (
+    ollama
+      ? Object.keys(buildOllamaReasoningRequestExtras(settings, true)).length > 0
+      : Object.keys(buildOpenAiCompatibleReasoningRequestExtras(settings, maxTok, true)).length > 0
+  );
   const needsReasoningReplayGuard = options.includeAssistantReasoningReplay !== false &&
     requestSendsAssistantReasoningReplay(messages, settings, tools);
   const needsForcedToolChoiceGuard = !openAiResponses &&
     (options.toolChoice === "required" || typeof options.toolChoice === "object") &&
     shouldAttachOpenAiToolChoice(settings, tools, options.toolChoice, transcriptCompat);
   const needsAnthropicPromptCacheGuard = anthropic && options.includeAnthropicPromptCache !== false;
-  if ((!needsResponseFormatGuard && !needsStreamUsageGuard && !needsPromptProgressGuard &&
-       !needsThinkingControlGuard && !needsReasoningReplayGuard && !needsForcedToolChoiceGuard &&
-       !needsAnthropicPromptCacheGuard) ||
-      gemini) {
+  const needsMaxTokensGuard = !ollama && !options.omitMaxTokens && maxTok > 4_096;
+  if (
+    !needsMaxTokensGuard &&
+    ((!needsResponseFormatGuard && !needsStreamUsageGuard && !needsPromptProgressGuard &&
+      !needsThinkingControlGuard && !needsReasoningReplayGuard && !needsForcedToolChoiceGuard &&
+      !needsAnthropicPromptCacheGuard) ||
+      gemini)
+  ) {
     return requestAttempt(callbacks);
   }
   let outputStarted = false;
@@ -2851,6 +2960,14 @@ export async function streamChatCompletion(
     const requestFailure = classifyProviderRequestFailure(error);
     const canDowngradePreOutput = !signal?.aborted && !outputStarted && requestFailure?.kind !== "transient" &&
       (requestFailure?.status === undefined || requestFailure.status === 400 || requestFailure.status === 422);
+    if (canDowngradePreOutput && needsMaxTokensGuard) {
+      const clampedMaxTokens = parseProviderMaxTokensExceededLimit(errorMessage, maxTok);
+      if (clampedMaxTokens !== null && clampedMaxTokens < maxTok) {
+        emitStreamingConsole("streaming", "info", `max_tokens ${maxTok} exceeded provider limit; retrying with ${clampedMaxTokens}`);
+        callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "max_tokens_clamped" });
+        return streamChatCompletion(messages, settings, callbacks, signal, tools, clampedMaxTokens, options);
+      }
+    }
     if (canDowngradePreOutput && options.responseFormat && isUnsupportedStreamResponseFormat(errorMessage)) {
       emitStreamingConsole("streaming", "info", "optional response format unsupported; retrying the same request without that field");
       callbacks.onLifecycle?.({ phase: "response_format_downgraded", status: "unsupported_response_format" });
