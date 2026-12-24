@@ -9,6 +9,7 @@ import {
 } from "../../lib/visualContext";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
+import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
 
 const ALLOWED_SCREENSHOT_PATH_RE = /^\.MAIN\/(?:browser-validation|desktop-validation)\/[A-Za-z0-9._-]+\.png$/;
 const MAX_VISUAL_DATA_URL_CHARS = 7_000_000;
@@ -224,6 +225,58 @@ export function runtimeV2ValidationVisualRequestContext(
       });
       if (delivery.status === "delivered") capture.sent = true;
       logValidationVisualTransport(ports, command, capture, delivery.deliveredImageParts, transport?.omissionReason);
+    },
+  };
+}
+
+export function withRuntimeV2VisualFallbacks<T>(
+  ports: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  signal: AbortSignal,
+  request: () => Promise<T>,
+): Promise<T> {
+  return withRuntimeV2GameViewFallback(ports, command, signal,
+    () => withRuntimeV2ValidationVisualFallback(ports, command, signal, request));
+}
+
+export function runtimeV2TurnVisualRequestContext(
+  ports: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  aggregate: TurnAggregateV1 | null,
+) {
+  const gameView = runtimeV2GameViewRequestContext(ports, command, aggregate);
+  const validationVisual = runtimeV2ValidationVisualRequestContext(ports, command, aggregate);
+  const combinedVisualMessages: typeof gameView.messages =
+    gameView.messages.length > 0 && validationVisual.messages.length > 0
+      ? [{
+          role: "user",
+          runtimeTurnId: command.run.turnId,
+          content: [
+            ...(Array.isArray(gameView.messages[0]!.content) ? gameView.messages[0]!.content : []),
+            ...(Array.isArray(validationVisual.messages[0]!.content) ? validationVisual.messages[0]!.content : []),
+          ],
+        }]
+      : gameView.messages.length > 0
+        ? gameView.messages
+        : validationVisual.messages;
+  const combinedExpectedImageParts = gameView.messages.length + validationVisual.messages.length;
+  const combinedVisualBinding = combinedExpectedImageParts > 0
+    ? resolveTurnVisualPayloadBinding(combinedVisualMessages, {
+        owner: command.run,
+        expectedImageParts: combinedExpectedImageParts,
+      })
+    : null;
+  return {
+    messages: combinedVisualMessages,
+    binding: combinedVisualBinding,
+    options: combinedVisualBinding ? { visualTransportBinding: combinedVisualBinding } : {},
+    instruction: () => [gameView.instruction(), validationVisual.instruction()].filter(Boolean).join("\n"),
+    record(transport: VisualTransportReceipt | undefined) {
+      const override = combinedExpectedImageParts > 1
+        ? { expectedImageParts: combinedExpectedImageParts, expectedBinding: combinedVisualBinding }
+        : undefined;
+      gameView.record(transport, override);
+      validationVisual.record(transport, override);
     },
   };
 }

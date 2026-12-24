@@ -32,9 +32,7 @@ import {
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { runtimeV2UnityRouteGuidance, runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
 import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepairLoop";
-import { resolveTurnVisualPayloadBinding, type VisualTransportReceipt } from "../../lib/visualContext";
-import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
-import { runtimeV2ValidationVisualRequestContext, withRuntimeV2ValidationVisualFallback } from "./executionValidationVisual";
+import { runtimeV2TurnVisualRequestContext, withRuntimeV2VisualFallbacks } from "./executionValidationVisual";
 import { runtimeV2VerificationObstacleHandoffReady } from "./executionVerificationGuidance";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
@@ -82,6 +80,7 @@ import {
   RUNTIME_V2_EXECUTION_REQUIRED_ACTIONLESS_CHAR_LIMIT,
   beginRuntimeV2ActionReasoningScope,
   buildRuntimeV2ConcludePrompt,
+  buildRuntimeV2TruncationRecoveryFeedback,
   canRuntimeV2RequestConcludeWithProse,
   providerMessageChars,
   runtimeV2ExecutionEffectiveToolChoice,
@@ -135,9 +134,8 @@ export async function requestRuntimeV2ProviderOnce(
   try {
     let result: RuntimeV2ProviderRequestResult;
     try {
-      result = await withRuntimeV2GameViewFallback(input.ports, input.command, input.signal,
-        () => withRuntimeV2ValidationVisualFallback(input.ports, input.command, input.signal,
-          () => performRuntimeV2ProviderRequest(input, activity)));
+      result = await withRuntimeV2VisualFallbacks(input.ports, input.command, input.signal,
+        () => performRuntimeV2ProviderRequest(input, activity));
     } catch (error) {
       input.signal.throwIfAborted();
       if (!(error instanceof RuntimeV2InputRebuild)) throw error;
@@ -186,41 +184,7 @@ async function performRuntimeV2ProviderRequest(
   const requestMode = String(input.command.payload.mode || "").trim();
   let streamedText = "";
   const aggregate = aggregateForCurrentTurn(input.ports);
-  const gameView = runtimeV2GameViewRequestContext(input.ports, input.command, aggregate);
-  const validationVisual = runtimeV2ValidationVisualRequestContext(input.ports, input.command, aggregate);
-  const combinedVisualMessages: typeof gameView.messages =
-    gameView.messages.length > 0 && validationVisual.messages.length > 0
-      ? [{
-          role: "user",
-          runtimeTurnId: input.command.run.turnId,
-          content: [
-            ...(Array.isArray(gameView.messages[0]!.content) ? gameView.messages[0]!.content : []),
-            ...(Array.isArray(validationVisual.messages[0]!.content) ? validationVisual.messages[0]!.content : []),
-          ],
-        }]
-      : gameView.messages.length > 0
-        ? gameView.messages
-        : validationVisual.messages;
-  const combinedExpectedImageParts = gameView.messages.length + validationVisual.messages.length;
-  const combinedVisualBinding = combinedExpectedImageParts > 0
-    ? resolveTurnVisualPayloadBinding(combinedVisualMessages, {
-        owner: input.command.run,
-        expectedImageParts: combinedExpectedImageParts,
-      })
-    : null;
-  const visualContext = {
-    messages: combinedVisualMessages,
-    binding: combinedVisualBinding,
-    options: combinedVisualBinding ? { visualTransportBinding: combinedVisualBinding } : {},
-    instruction: () => [gameView.instruction(), validationVisual.instruction()].filter(Boolean).join("\n"),
-    record(transport: VisualTransportReceipt | undefined) {
-      const override = combinedExpectedImageParts > 1
-        ? { expectedImageParts: combinedExpectedImageParts, expectedBinding: combinedVisualBinding }
-        : undefined;
-      gameView.record(transport, override);
-      validationVisual.record(transport, override);
-    },
-  };
+  const visualContext = runtimeV2TurnVisualRequestContext(input.ports, input.command, aggregate);
   const approvedPlan = recordApprovedPlanContext(input.ports, aggregate, new Set(input.tools.map(tool => tool.function.name)));
   const projectValidationReceipt = projectValidationRecoveryReceipt(aggregate);
   const compilerDecision = runtimeV2UnityCompilerDecision(aggregate);
@@ -730,22 +694,11 @@ async function performRuntimeV2ProviderRequest(
       appendRuntimeV2ProviderFeedbackHistory(input.live, {
         visibleText: truncatedVisibleText,
         code: "output_truncated",
-        feedback: recoveryRequiresAction
-          ? [
-              result.clientStopReason
-                ? `CLIENT_OUTPUT_GUARD_REACHED: the client's ${result.clientStopReason} guard ended the previous decision before a tool call.`
-                : "ACTION_OUTPUT_BUDGET_EXHAUSTED: the previous attempt spent the bounded action output on reasoning or visible prose without producing a tool call.",
-              "Do not repeat or explain the analysis. Submit the next required structured tool call(s) now without prose preamble.",
-            ].join(" ")
-          : [
-              result.clientStopReason
-                ? `CLIENT_OUTPUT_GUARD_REACHED: the client's ${result.clientStopReason} guard ended the previous incomplete answer.`
-                : "ANSWER_OUTPUT_BUDGET_EXHAUSTED: the previous attempt reached the output limit without a complete answer. Its draft is incomplete and is not an accepted conclusion.",
-              "Do not repeat the analysis or continue the unfinished draft. Return one complete concise answer from the available evidence, stating any uncertainty.",
-              toolsClosed
-                ? "No tools are available in this decision."
-                : "If a specific missing fact still requires verification, the currently advertised tools remain available.",
-            ].join(" "),
+        feedback: buildRuntimeV2TruncationRecoveryFeedback({
+          recoveryRequiresAction,
+          clientStopReason: result.clientStopReason,
+          toolsClosed,
+        }),
       });
       const recoveryMessages = rebuildRetryMessages(recoveryHistoryStart);
       result = await streamChatCompletion(

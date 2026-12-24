@@ -371,3 +371,27 @@ export function normalizeRuntimeV2ExecutionResponse(
     ? { ...normalized, providerAssistantReplay: result.providerAssistantReplay }
     : normalized;
 }
+
+export function buildRuntimeV2TruncationRecoveryFeedback(input: {
+  readonly recoveryRequiresAction: boolean;
+  readonly clientStopReason?: string | null;
+  readonly toolsClosed: boolean;
+}): string {
+  if (input.recoveryRequiresAction) {
+    return [
+      input.clientStopReason
+        ? `CLIENT_OUTPUT_GUARD_REACHED: the client's ${input.clientStopReason} guard ended the previous decision before a tool call.`
+        : "ACTION_OUTPUT_BUDGET_EXHAUSTED: the previous attempt spent the bounded action output on reasoning or visible prose without producing a tool call.",
+      "Do not repeat or explain the analysis. Submit the next required structured tool call(s) now without prose preamble.",
+    ].join(" ");
+  }
+  return [
+    input.clientStopReason
+      ? `CLIENT_OUTPUT_GUARD_REACHED: the client's ${input.clientStopReason} guard ended the previous incomplete answer.`
+      : "ANSWER_OUTPUT_BUDGET_EXHAUSTED: the previous attempt reached the output limit without a complete answer. Its draft is incomplete and is not an accepted conclusion.",
+    "Do not repeat the analysis or continue the unfinished draft. Return one complete concise answer from the available evidence, stating any uncertainty.",
+    input.toolsClosed
+      ? "No tools are available in this decision."
+      : "If a specific missing fact still requires verification, the currently advertised tools remain available.",
+  ].join(" ");
+}

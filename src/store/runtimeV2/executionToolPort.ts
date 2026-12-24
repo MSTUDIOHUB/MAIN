@@ -1,15 +1,13 @@
 import { resolveRuntimeV2ToolNativeRoot, runtimeV2FullAccessOption } from "./executionFullAccess";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
-import { formatCommandJobReceipt, WAIT_COMMAND_JOB } from "../../lib/commandJobs";
-import { cancelTurnCommandJobs, startCommandJob, waitCommandJob } from "../../lib/ipc";
-import { getShellToolCwd } from "../../lib/toolExecutionContract";
+import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
+import { executeBackgroundRunCommand, executeWaitCommandJob } from "./executionCommandJob";
+import { handleRuntimeV2ToolExecutionFailure } from "./executionToolFailure";
 import { captureCommandFailure, commandReceiptLimit, executeCommandLookup } from "./executionCommandDiagnostics";
 import { executeIsolatedTest } from "./executionIsolatedTest";
-import { compactDebugString } from "../../lib/debugLog";
 import { analyzeValidationCommand, commandContainsFiniteValidator } from "../../lib/validationContract";
 import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
 import { sha256Hex } from "../../lib/sha256";
-import { classifyWorkspaceReadFailure, describeWorkspaceToolFailure, readFailureReasonCode } from "../../lib/workspaceToolFailure";
 import { withToolPresentation } from "./executionEvidence";
 import { knowledgeSearchTraceFields } from "../../lib/knowledgeReferences";
 import {
@@ -25,7 +23,6 @@ import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { RESERVED_READ_RECEIPT_UNAVAILABLE } from "../../lib/runtime-v2/toolReceipt";
 import {
   executeUpdateTurnTasksReceiptJson,
-  isRuntimeV2LifecycleDeadlineError,
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   type RuntimeV2ExecutionValidationAuthority,
@@ -63,8 +60,7 @@ import {
   runtimeV2ProviderToolCallIdentity,
 } from "./providerToolSurface";
 import { runtimeV2MutationFailureContextTarget } from "./correctiveMutationPolicy";
-import { applyRuntimeV2PostWriteSourceReceipt, MUTATION_SOURCE_CHANGED_REASON, runtimeV2MutationSourceRefreshInstruction } from "./executionMutationRejection";
-import { WorkspaceMutationSourceMismatch } from "../../lib/workspaceMutationPreflight";
+import { applyRuntimeV2PostWriteSourceReceipt } from "./executionMutationRejection";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
   recordAdmittedRuntimeV2Contract,
@@ -78,12 +74,12 @@ import { runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./ex
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2UnityTool } from "./executionUnityRepair";
 import { ASK_USER_QUESTIONS, settleExecutionQuestion } from "./executionQuestionControl";
-import { boundRuntimeV2UnityPlayMode, executeManagedUnityPlayMode, rejectedUnityPlayModeBinding, unityPlayModeConsoleFailure, unityPlayModePrerequisiteFailureReason } from "./executionUnityPlayMode";
+import { boundRuntimeV2UnityPlayMode, executeManagedUnityPlayMode, rejectedUnityPlayModeBinding, unityPlayModeConsoleFailure } from "./executionUnityPlayMode";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorConsoleDebugSummary, type RuntimeV2PipelineConsoleSample } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { captureRuntimeV2UnityGameView } from "./executionUnityGameView";
 import { RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "../../lib/runtime-v2/executionContract";
 import { executeRuntimeV2FileAssertions } from "./executionFileAssertions";
-import { isTrustedValidationPreflightRejection, preflightRuntimeV2ContractValidators, validationCommandFixHint, TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE, TRUSTED_VALIDATION_PREFLIGHT_REASON } from "./executionValidationCommand";
+import { preflightRuntimeV2ContractValidators, validationCommandFixHint } from "./executionValidationCommand";
 
 export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
   return withRuntimeV2ModelReceipt(ports, {
@@ -200,62 +196,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         return executeCommandLookup(input, command, args, commandReceiptLimit(input, parallelReadCount, admittedReadWindowChars), signal);
       }
       if (toolName === WAIT_COMMAND_JOB) {
-        const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
-        if (!jobId) {
-          const message = "INVALID_WAIT_COMMAND_JOB: missing required string parameter 'job_id'.";
-          recordToolResultHistory({ ports: input, command, toolName, target: toolName, status: "failed", content: message });
-          return toolCompletionFor(input, command, toolName, args, toolName, message, "failed", "protocol_invalid", undefined, undefined, "invalid_command_job_input");
-        }
-        const action: "wait" | "cancel" = args.action === "cancel" ? "cancel" : "wait";
-        const rawWait = typeof args.wait_ms === "string" ? Number(args.wait_ms.trim()) : args.wait_ms;
-        const waitMs = typeof rawWait === "number" && Number.isFinite(rawWait) && rawWait > 0
-          ? Math.max(1_000, Math.min(300_000, Math.floor(rawWait)))
-          : 60_000;
-        const rawStall = typeof args.stall_timeout_ms === "string" ? Number(args.stall_timeout_ms.trim()) : args.stall_timeout_ms;
-        const stallTimeoutMs = typeof rawStall === "number" && Number.isFinite(rawStall) && rawStall > 0
-          ? Math.max(5_000, Math.min(180_000, Math.floor(rawStall)))
-          : 45_000;
-        const owner = { sessionKey: command.run.sessionKey, turnId: command.run.turnId, runId: command.run.runId };
-        const onAbort = () => {
-          if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-            void cancelTurnCommandJobs(owner).catch(() => {});
-          }
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        try {
-          const snapshot = await executeRuntimeV2ToolWithDeadline({
-            toolName: WAIT_COMMAND_JOB,
-            toolTimeoutMs: action === "cancel" ? 10_000 : waitMs + 5_000,
-            activity: activity(WAIT_COMMAND_JOB, jobId),
-            logStoreEvent: input.logStoreEvent,
-            ...deadline(WAIT_COMMAND_JOB),
-            task: () => waitCommandJob({ jobId, owner, waitMs, stallTimeoutMs, action }),
-          });
-          if (snapshot.status !== "running") {
-            input.live.activeCommandJobs?.delete(jobId);
-          }
-          const outcome = runtimeV2StructuredToolOutcome(WAIT_COMMAND_JOB, snapshot, args);
-          const formatted = formatCommandJobReceipt(snapshot, commandReceiptLimit(input, parallelReadCount, admittedReadWindowChars));
-          recordToolResultHistory({ ports: input, command, toolName: WAIT_COMMAND_JOB, target: jobId, status: outcome.status, content: formatted });
-          return withToolPresentation(
-            toolCompletionFor(
-              input, command, WAIT_COMMAND_JOB, args, jobId, formatted,
-              outcome.status, outcome.failureKind, undefined, undefined, outcome.failureReasonCode,
-            ),
-            WAIT_COMMAND_JOB, formatted, input.context.phaseLanguage, false, null,
-          );
-        } catch (error) {
-          signal.throwIfAborted();
-          const detail = error instanceof Error ? error.message : String(error);
-          if (detail.includes("COMMAND_JOB_NOT_FOUND")) {
-            input.live.activeCommandJobs?.delete(jobId);
-          }
-          const message = `COMMAND_JOB_WAIT_FAILED: ${detail}`;
-          recordToolResultHistory({ ports: input, command, toolName: WAIT_COMMAND_JOB, target: jobId, status: "failed", content: message });
-          return toolCompletionFor(input, command, WAIT_COMMAND_JOB, args, jobId, message, "failed", "execution_failed", undefined, undefined, "command_job_wait_failed");
-        } finally {
-          signal.removeEventListener("abort", onAbort);
-        }
+        return executeWaitCommandJob({ input, command, args, parallelReadCount, admittedReadWindowChars, signal, activity, deadline });
       }
       const receiptDigest = command.payload.reusedReadReceiptDigest;
       const cachedSourceReceipt = cachedReceipt ?? (typeof receiptDigest === "string"
@@ -344,57 +285,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         if (toolName === "run_isolated_test") return await executeIsolatedTest(input, command, args, target, authorization, signal,
           { parallelReadCount, maxWindowChars: admittedReadWindowChars });
         if (toolName === "run_command" && args.background === true) {
-          if (command.kind === "execute_validation") {
-            const message = "background: true is only supported for non-validation run_command calls; use timeout_ms up to 600000 for synchronous validation.";
-            recordToolResultHistory({ ports: input, command, toolName, target, status: "blocked", content: message });
-            return toolCompletionFor(input, command, toolName, args, target, message, "blocked", "protocol_invalid", undefined, undefined, "background_validation_not_supported");
-          }
-          const commandText = String(args.command || "").trim();
-          const rawInitial = typeof args.initial_wait_ms === "string" ? Number(args.initial_wait_ms.trim()) : args.initial_wait_ms;
-          const initialWaitMs = typeof rawInitial === "number" && Number.isFinite(rawInitial) && rawInitial > 0
-            ? Math.max(500, Math.min(30_000, Math.floor(rawInitial)))
-            : 5_000;
-          const owner = { sessionKey: command.run.sessionKey, turnId: command.run.turnId, runId: command.run.runId };
-          const fullAccessOption = runtimeV2FullAccessOption(input, command, signal);
-          const snapshot = await executeRuntimeV2ToolWithDeadline({
-            toolName: "run_command",
-            toolTimeoutMs: initialWaitMs + 5_000,
-            activity: activity("run_command", target),
-            logStoreEvent: input.logStoreEvent,
-            ...deadline("run_command"),
-            task: () => startCommandJob({
-              command: commandText,
-              input: typeof args.input === "string" ? args.input : undefined,
-              initialWaitMs,
-              workspace: nativeRoot,
-              permissionApproval: authorization.shellPermissionApproval,
-              workingDirectory: getShellToolCwd(args),
-              fullAccess: fullAccessOption.fullAccess?.(),
-              owner,
-            }),
-          });
-          if (snapshot.status === "running") {
-            if (input.live.activeCommandJobs) {
-              input.live.activeCommandJobs.set(snapshot.jobId, { command: commandText, startedAt: input.now() });
-            } else {
-              (input.live as { activeCommandJobs?: Map<string, { readonly command: string; readonly startedAt: number }> }).activeCommandJobs =
-                new Map([[snapshot.jobId, { command: commandText, startedAt: input.now() }]]);
-            }
-          }
-          const outcome = runtimeV2StructuredToolOutcome("run_command", snapshot, args);
-          const formatted = formatCommandJobReceipt(snapshot, commandReceiptLimit(input, parallelReadCount, admittedReadWindowChars));
-          recordToolResultHistory({ ports: input, command, toolName: "run_command", target, status: outcome.status, content: formatted });
-          const completion = withToolPresentation(
-            toolCompletionFor(
-              input, command, "run_command", args, target, formatted,
-              outcome.status, outcome.failureKind, undefined, undefined, outcome.failureReasonCode,
-            ),
-            "run_command", formatted, input.context.phaseLanguage, false, null,
-          );
-          if (snapshot.status === "running" && completion.type === "tool.completed") {
-            return { ...completion, effectKind: "observation" };
-          }
-          return completion;
+          return await executeBackgroundRunCommand({ input, command, args, target, nativeRoot, shellPermissionApproval: authorization.shellPermissionApproval, parallelReadCount, admittedReadWindowChars, signal, activity, deadline });
         }
         const unityTimeout = unityValidationToolTimeoutMs(toolName, args);
         const browserTimeout = browserEvaluateToolTimeoutMs(toolName, args);
@@ -634,45 +525,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         });
         return completion;
       } catch (error) {
-        signal.throwIfAborted();
-        if (isRuntimeV2LifecycleDeadlineError(error)) throw error;
-        const rawErr = error instanceof Error ? error.message : String(error);
-        const expiredBeforeLaunch = toolName === "run_command" && rawErr.startsWith("RUN_COMMAND_NOT_STARTED:");
-        const rejectedBeforeLaunch = toolName === "run_command" && isTrustedValidationPreflightRejection(rawErr);
-        const rejectedBeforeValidation = command.kind === "execute_validation" && rejectedBeforeLaunch;
-        const consoleFallback = (toolName === UNITY_OFFICIAL_MCP_CONSOLE_TOOL || toolName === UNITY_CLI_CONSOLE_TOOL) && !Object.keys(args).length
-          ? await recoverRuntimeV2UnityConsole(input, toolName, rawErr, signal) : undefined;
-        signal.throwIfAborted();
-        const sourceMismatch = error instanceof WorkspaceMutationSourceMismatch ? error : null;
-        const isReadTool = RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName) || /^(?:list_directory|glob_search|grep_search|get_file_outline|get_project_skeleton)$/.test(toolName);
-        const classified = isReadTool ? classifyWorkspaceReadFailure(rawErr) : undefined;
-        const described = classified ? describeWorkspaceToolFailure(classified.code, input.context.phaseLanguage) : undefined;
-        const failureTarget = sourceMismatch?.target || failureContextTarget;
-        const playModeUnavailable = playMode && unityPlayModePrerequisiteFailureReason(rawErr);
-        const blocked = rejectedBeforeLaunch || expiredBeforeLaunch;
-        const failureReasonCode = expiredBeforeLaunch ? "command_expired_before_launch"
-          : rejectedBeforeLaunch ? TRUSTED_VALIDATION_PREFLIGHT_REASON
-          : playModeUnavailable ? playMode.kind === "direct_execute" ? playModeUnavailable : "unity_playmode_prerequisite_unavailable"
-          : sourceMismatch ? MUTATION_SOURCE_CHANGED_REASON : classified?.code ?? readFailureReasonCode(error);
-        const failureContent = expiredBeforeLaunch ? `TOOL_NOT_EXECUTED: ${rawErr}`
-          : rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`
-          : rejectedBeforeLaunch ? `TOOL_NOT_EXECUTED: ${rawErr}` : sourceMismatch
-          ? `MUTATION_SOURCE_CHANGED: ${rawErr} The edit was rejected before writing.\n${runtimeV2MutationSourceRefreshInstruction(sourceMismatch)}`
-          : classified ? `TOOL_ERROR: [code=${classified.code}] ${rawErr}${described?.modelHint ? ` (${described.modelHint})` : ""}`
-            : `TOOL_ERROR: ${rawErr}${consoleFallback ? `\nThe Editor Console is available through ${consoleFallback}.` : ""}`;
-        recordToolResultHistory({ ports: input, command, toolName, target: failureTarget, status: "failed", content: failureContent });
-        input.logStoreEvent("runtime_v2_tool_execution_failed", {
-          turnId: command.run.turnId, runId: command.run.runId, commandKind: command.kind, toolName, commandKey: command.idempotencyKey,
-          sessionKey: command.run.sessionKey, target: /^(?:run_command|run_isolated_test|knowledge_search|web_search|web_fetch)$/.test(toolName) ? null : target || null,
-          errorType: error instanceof Error ? error.name : typeof error, errorMessage: compactDebugString(rawErr, 320), ...(failureReasonCode ? { failureReasonCode } : {}),
-        });
-        return attachRuntimeV2WorkspaceObservations(input, command, toolCompletionFor(
-          input, command, toolName, args, failureTarget, failureContent,
-          blocked ? "blocked" : "failed",
-          rejectedBeforeLaunch || playModeUnavailable || (expiredBeforeLaunch && command.kind === "execute_validation") ? "not_executed"
-            : sourceMismatch ? "source_mismatch" : classified?.failureKind || "execution_failed",
-          undefined, undefined, failureReasonCode,
-        ));
+        return handleRuntimeV2ToolExecutionFailure({ input, command, toolName, args, target, failureContextTarget, playMode, signal, error });
       }
     },
   });
