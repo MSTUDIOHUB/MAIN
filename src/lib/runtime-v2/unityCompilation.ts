@@ -8,7 +8,7 @@ import { FILE_EDIT_TOOL_NAMES, resolveWorkspaceMutationRequests, UNITY_CREATE_SC
 import type { TurnAggregateV1 } from "./aggregate";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { freshRuntimeV2PipelineConsoleSample, hasRuntimeV2ConsoleSourceRead, runtimeV2EditorDiagnosticScope, isRuntimeV2EditorDiagnosticRepair, sameRuntimeV2ConsoleEditor } from "./editorConsoleEvidence";
-import { comparableMutationVersion, deriveRuntimeV2ValidationBoundary, isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2ValidationHasObservedDrift, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
+import { comparableMutationVersion, deriveRuntimeV2ValidationBoundary, isRuntimeV2FileVersion, isRuntimeV2FileVersionSourceReceipt, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2ValidationHasObservedDrift, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import { pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "./toolReceipt";
 import { extractExactReadFileWindow } from "../readFileWindow";
@@ -138,9 +138,11 @@ function shaderImportsCoveringTargets(state: TurnAggregateV1, targets: readonly 
   const shaders = targets.filter(path => /\.(?:shader|compute)$/i.test(path) && versions.get(path) !== null);
   if (!shaders.length) return;
   if (shaders.length === targets.length) return shaders;
+  const commands = scheduledCommandsByKey(state);
   const includes = new Set<string>();
   for (const event of state.events) {
-    if (event.type !== "tool.completed" || event.status !== "succeeded" || !event.modelContent) continue;
+    if (event.type !== "tool.completed" || event.status !== "succeeded" || !event.modelContent ||
+        !isRuntimeV2FileVersionSourceReceipt(event, commands)) continue;
     const source = extractExactReadFileWindow(event.modelContent);
     const path = source && normalizeValidationWorkspaceCwd(source.metadata.path, state.turn.workspaceKey);
     const hash = source?.metadata.contentVersion?.replace(/^sha256-/, "");
@@ -202,8 +204,13 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
         ? continuation.continuation.carriedTargets.map(item => ({ target: item.target, version: item.version ?? "deleted" })) : [];
     const descriptorChanges = changed.map(item => unityDescriptorRoot(item.target, workspace)).filter(root => root !== undefined);
     const negativeRoot = notUnityProjectReceipt?.result.projectRoot ?? ".";
-    const observedSources = event.type === "observation.recorded" ? [event.evidence]
-      : event.type === "tool.completed" && event.status === "succeeded" ? event.evidence : [];
+    const observedSources = isRuntimeV2FileVersionSourceReceipt(event, scheduled)
+      ? event.type === "observation.recorded"
+        ? [event.evidence]
+        : event.type === "tool.completed" && event.status === "succeeded"
+          ? event.evidence
+          : []
+      : [];
     const discoveredDescriptor = notUnityProjectReceipt && observedSources.some(item =>
       item.kind === "source" && isRuntimeV2FileVersion(item.version) && !item.version?.startsWith("deleted") &&
       unityDescriptorRoot(item.target, workspace) === negativeRoot);
@@ -411,13 +418,15 @@ export function hasRuntimeV2UnityProjectFragment(aggregate: TurnAggregateV1 | nu
   if (checks.some(check => check?.receipt && check.receipt.result.status !== "unavailable" &&
       (check.receipt.result.projectRoot ?? ".") === ".")) return false;
   const { runId } = aggregate.run.identity;
+  const commands = scheduledCommandsByKey(aggregate);
   for (let index = aggregate.events.length - 1; index >= 0; index--) {
     const event = aggregate.events[index]!;
     if (!("run" in event) || event.run.runId !== runId) continue;
     if (event.type === "observation.recorded" && event.unityProjectFragment) return true;
     const evidence = event.type === "tool.completed" || event.type === "subagent.completed" ? event.evidence
       : event.type === "observation.recorded" ? [event.evidence] : [];
-    if (evidence.some(item => (item.kind === "mutation" || item.kind === "source") && isRuntimeV2FileVersion(item.version) &&
+    const allowSourceVersion = event.type === "subagent.completed" || isRuntimeV2FileVersionSourceReceipt(event, commands);
+    if (evidence.some(item => (item.kind === "mutation" || (item.kind === "source" && allowSourceVersion)) && isRuntimeV2FileVersion(item.version) &&
         !item.version?.startsWith("deleted") &&
         unityDescriptorRoot(item.target, aggregate.turn.workspaceKey) === ".")) return false;
   }

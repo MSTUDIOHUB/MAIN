@@ -10,6 +10,7 @@ import { resolveWorkspaceMutationRequests, type WorkspaceMutationOperation } fro
 import {
   comparableMutationVersion,
   isRuntimeV2FileVersion,
+  isRuntimeV2FileVersionSourceReceipt,
   runtimeV2DirectExecuteAuthorityDigest,
   runtimeV2DeliveredWorkspacePaths,
   runtimeV2ValidationBoundaryMatchesCurrent,
@@ -82,11 +83,13 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
     }
     if (event.type !== "observation.recorded" && (event.type !== "tool.completed" || event.status !== "succeeded" ||
         event.receiptOrigin === "replayed")) continue;
-    const evidence = event.type === "observation.recorded" ? [event.evidence] : event.evidence;
-    for (const item of evidence) {
-      const path = pathFor(item.target);
-      if (path && item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version)) {
-        observations.set(path, { sequence: event.sequence, version: comparableMutationVersion(item.version) ?? item.version });
+    if (isRuntimeV2FileVersionSourceReceipt(event, commands)) {
+      const evidence = event.type === "observation.recorded" ? [event.evidence] : event.evidence;
+      for (const item of evidence) {
+        const path = pathFor(item.target);
+        if (path && item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version)) {
+          observations.set(path, { sequence: event.sequence, version: comparableMutationVersion(item.version) ?? item.version });
+        }
       }
     }
     if (event.type === "tool.completed") {
@@ -254,10 +257,12 @@ export function runtimeV2ContractValidationAttempts(state: TurnAggregateV1, cont
   const testObservations = new Map<string, { readonly sequence: number; readonly version: string }>();
   if (slots.some(({ check }) => check.kind === "unity_playmode")) {
     for (const event of state.events) {
+      if (!isRuntimeV2FileVersionSourceReceipt(event, commands)) continue;
       const evidence = event.type === "observation.recorded" ? [event.evidence]
         : event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ? event.evidence : [];
       for (const item of evidence) {
-        const path = item.kind === "source" && item.version && normalizeValidationWorkspaceCwd(item.target, workspace);
+        const path = item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version) &&
+          normalizeValidationWorkspaceCwd(item.target, workspace);
         if (path && item.version) testObservations.set(path, { sequence: event.sequence, version: item.version.replace(/^sha256-/, "") });
       }
     }
