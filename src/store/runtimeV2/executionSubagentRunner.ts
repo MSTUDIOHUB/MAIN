@@ -53,6 +53,7 @@ import {
 } from "./executionSubagentStaging";
 import {
   normalizedRuntimeV2SubagentPath,
+  runtimeV2SubagentPathsOverlap,
 } from "./executionSubagentWriteScope";
 import {
   completedRuntimeV2ProviderToolCallIdentities,
@@ -283,9 +284,7 @@ async function runRuntimeV2Child(input: {
           ...input,
           ports,
           messages,
-          tools: allAllowedTargetsStaged(input.job.allowedPaths, stagedMutations)
-            ? []
-            : tools,
+          tools,
           responseMode: "action_or_final",
           retryWithoutReasoning,
           deadlineAt,
@@ -498,7 +497,18 @@ async function runRuntimeV2Child(input: {
             `${stagedEvidence.kind}:${stagedEvidence.target}:${stagedEvidence.version}`,
           );
           progressed = true;
-          appendToolResult(call.id, stage.message);
+          const allStaged = allAllowedTargetsStaged(input.job.allowedPaths, stagedMutations);
+          const remainingTargets = input.job.allowedPaths.filter((allowed) =>
+            !stagedMutations.some((staged) =>
+              staged.targets.some((target) => runtimeV2SubagentPathsOverlap(allowed, target)),
+            ),
+          );
+          const frontierNote = allStaged
+            ? "All assigned target files are now staged. Do not call additional tools unless correcting a defect in a staged target; return your concise final summary now citing the staged evidence id(s)."
+            : remainingTargets.length > 0
+              ? `Remaining un-staged allowed targets: ${remainingTargets.join(", ")}. Stage them or conclude with your staged evidence id(s).`
+              : "";
+          appendToolResult(call.id, frontierNote ? `${stage.message}\n${frontierNote}` : stage.message);
           input.ports.logStoreEvent(
             "runtime_v2_subagent_mutation_staged",
             {
