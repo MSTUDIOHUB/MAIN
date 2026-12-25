@@ -28,6 +28,22 @@ export function closeNoActiveSubagentWaitCall(
   closeCollaborationToolCall(input, command, SUBAGENT_WAIT_NO_ACTIVE_RESPONSE);
 }
 
+/** Close an explicit wait_subagents call when every requested handle already settled. */
+export function closeAlreadySettledSubagentWaitCall(
+  input: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  settledJobs: readonly RuntimeV2SubagentJob[],
+): void {
+  const handles = settledJobs
+    .map((job) => `${runtimeV2SubagentModelHandle(job)} (${job.status})`)
+    .join(", ");
+  closeCollaborationToolCall(
+    input,
+    command,
+    `SUBAGENT_WAIT_ALREADY_SETTLED: Requested subagent handle(s) have already settled and been collected above: ${handles}. Do not call wait_subagents again for these handle(s); use their delivered results above and continue directly.`,
+  );
+}
+
 /** Write the batch-level settled summary anchor when all children in the Run have settled. */
 export function writeRuntimeV2SettledBatchAnchor(
   live: RuntimeV2ExecutionPortsInput["live"],

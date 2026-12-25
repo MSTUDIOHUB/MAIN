@@ -28,6 +28,7 @@ import { assertRuntimeV2SubagentScheduleRunway, closeCollaborationToolCall } fro
 import { runtimeV2ModelSelectedSubagentCandidate, runtimeV2SubagentCapacityFromCommand } from "./executionSubagentCandidate";
 import { startRuntimeV2Child } from "./executionSubagentRunner";
 import {
+  closeAlreadySettledSubagentWaitCall,
   closeNoActiveSubagentWaitCall,
   commitCompletedRuntimeV2ChildTransaction,
   formatRuntimeV2SubagentJoinResults,
@@ -387,6 +388,32 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
           : [];
         const automaticJoinReason = typeof command.payload.automaticJoinReason === "string" ? command.payload.automaticJoinReason : "";
         if (requestedJobIds.length > 0 && jobIds.length === 0) {
+          const alreadySettledJobIds = Array.isArray(command.payload.alreadySettledJobIds)
+            ? command.payload.alreadySettledJobIds
+                .map((value) => String(value || "").trim())
+                .filter((jobId) => !!jobId && runSubagentIds.has(jobId))
+            : [];
+          const rawUnresolvedJobIds = command.payload.unresolvedJobIds;
+          const hasUnresolvedList = Array.isArray(rawUnresolvedJobIds);
+          const unresolvedJobIds = hasUnresolvedList
+            ? rawUnresolvedJobIds
+                .map((value) => String(value || "").trim())
+                .filter(Boolean)
+            : [];
+          if (
+            alreadySettledJobIds.length > 0 &&
+            unresolvedJobIds.length === 0 &&
+            (hasUnresolvedList || alreadySettledJobIds.length >= requestedJobIds.length)
+          ) {
+            const settledJobs = alreadySettledJobIds
+              .map((jobId) => runSubagents.find((job) => job.id === jobId))
+              .filter((job): job is RuntimeV2SubagentJob => Boolean(job));
+            closeAlreadySettledSubagentWaitCall(input, command, settledJobs);
+            input.logStoreEvent("runtime_v2_subagent_wait_already_settled", {
+              turnId: command.run.turnId, runId: command.run.runId, requestedJobIds, alreadySettledJobIds,
+            });
+            return [];
+          }
           const activeTaskHandles = runSubagents
             .filter((job) => job.status === "queued" || job.status === "running")
             .map(runtimeV2SubagentModelHandle);

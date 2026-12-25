@@ -605,6 +605,7 @@ export async function runSubmitRuntimeV2Execute(
       const tests = projectValidators.filter(option => option.capability === "test");
       const sameProject = new Set(projectValidators.map(check => check.manifestPath)).size === 1;
       const preferred = sameProject && tests.length === 1 ? tests[0] : projectValidators.length === 1 ? projectValidators[0] : undefined;
+      const settledJobIds = [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id);
       const drove = await controller.driveOnce({
         projectValidationRecovery: preferred,
         subagentPreference,
@@ -615,7 +616,8 @@ export async function runSubmitRuntimeV2Execute(
           capacity: subagentPolicy.maxActiveRequests, requestMode: subagentPolicy.modelRequestMode,
           baseline: input.context.projectBaselineContext, workspace: input.context.runWorkspace,
           language: input.context.phaseLanguage, now: Date.now() }),
-        settledProactiveJobIds: [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id),
+        settledSubagentJobIds: settledJobIds,
+        settledProactiveJobIds: settledJobIds,
       });
       if (!drove) {
         if (before.phase === "reviewing") {

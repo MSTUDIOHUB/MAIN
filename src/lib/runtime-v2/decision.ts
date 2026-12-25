@@ -52,6 +52,7 @@ export interface RuntimeV2DecisionInput {
   /** Whether the admitted parent/child provider requests can really overlap. */
   readonly subagentRequestMode?: "parallel" | "serialized";
   readonly proactiveCollaboration?: RuntimeV2ProactiveCollaboration;
+  readonly settledSubagentJobIds?: readonly string[];
   readonly settledProactiveJobIds?: readonly string[];
   readonly checkUnityCompilation?: boolean;
   readonly unityProjectDetected?: boolean;
@@ -92,6 +93,16 @@ function admittedMaxChildRuns(
     : currentCapacity;
 }
 
+function isSubagentSettledForJoin(
+  job: { readonly id: string; readonly proactiveKey?: string },
+  input: RuntimeV2DecisionInput,
+): boolean {
+  return Boolean(
+    input.settledSubagentJobIds?.includes(job.id) ||
+    (job.proactiveKey && input.settledProactiveJobIds?.includes(job.id)),
+  );
+}
+
 export function runtimeV2CollaborationPayload(
   state: TurnAggregateV1,
   input: RuntimeV2DecisionInput,
@@ -117,6 +128,7 @@ export function runtimeV2CollaborationPayload(
       accessMode: job.accessMode || "read",
       objective: job.objective,
       allowedPaths: job.allowedPaths,
+      ...(isSubagentSettledForJoin(job, input) ? { readyToCollect: true } : {}),
     }));
   const failedSubagents = runSubagents
     .filter((job) =>
@@ -622,12 +634,30 @@ function nextCommandCandidates(
         ...commaSeparatedValues(toolCall.arguments.subagent_ids),
         ...commaSeparatedValues(toolCall.arguments.collaboration_task_ids),
       ];
-      const activeJobs = runtimeV2SubagentsForCurrentRun(state)
-        .filter((job) => job.status === "queued" || job.status === "running")
+      const runSubagents = runtimeV2SubagentsForCurrentRun(state);
+      const activeJobs = runSubagents
+        .filter((job) => job.status === "queued" || job.status === "running");
+      const settledJobs = runSubagents
+        .filter((job) => job.status !== "queued" && job.status !== "running");
       const resolution = resolveRuntimeV2SubagentReferences({
         jobs: activeJobs,
         requested,
       });
+      const alreadySettledJobIds: string[] = [];
+      const unresolvedJobIds: string[] = [];
+      for (const reference of resolution.unresolved) {
+        const settledMatches = settledJobs.filter(
+          (job) => job.id === reference || job.scopeKey === reference,
+        );
+        if (settledMatches.length === 1) {
+          const settledId = settledMatches[0]!.id;
+          if (!alreadySettledJobIds.includes(settledId)) {
+            alreadySettledJobIds.push(settledId);
+          }
+        } else {
+          unresolvedJobIds.push(reference);
+        }
+      }
       const dependency = typeof toolCall.arguments.dependency === "string" && toolCall.arguments.dependency.trim();
       const requestedIds = requested.length > 0 ? resolution.jobIds : activeJobs.map(job => job.id);
       const jobIds = activeJobs.filter(job => requestedIds.includes(job.id) &&
@@ -637,8 +667,9 @@ function nextCommandCandidates(
         arguments: toolCall.arguments,
         requestedJobIds: requested,
         jobIds,
+        ...(alreadySettledJobIds.length > 0 ? { alreadySettledJobIds } : {}),
         optionalJoinRejected: requestedIds.length > 0 && jobIds.length === 0,
-        unresolvedJobIds: resolution.unresolved,
+        unresolvedJobIds,
       })];
     }
     const kind = isRuntimeV2ValidationToolCall(toolCall)
@@ -709,9 +740,13 @@ function nextCommandCandidates(
     return [command];
   }
 
-  const settledProactive = runtimeV2SubagentsForCurrentRun(state).filter(job => job.proactiveKey &&
-    (job.status === "queued" || job.status === "running") && input.settledProactiveJobIds?.includes(job.id));
-  if (settledProactive.length) return [boundedCommand(state, "join_subagents", { jobIds: settledProactive.map(job => job.id) })];
+  const settled = runtimeV2SubagentsForCurrentRun(state).filter(job =>
+    (job.status === "queued" || job.status === "running") &&
+    isSubagentSettledForJoin(job, input));
+  if (settled.length) return [boundedCommand(state, "join_subagents", {
+    jobIds: settled.map(job => job.id),
+    automaticJoinReason: "child_settled",
+  })];
   const unityPlayMode = nextRuntimeV2UnityPlayModeValidation(state);
   if (unityPlayMode) return [boundedCommand(state, "execute_validation", { ...unityPlayMode })];
   const contracted = nextDirectContractValidation(state);

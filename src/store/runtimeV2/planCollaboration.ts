@@ -233,6 +233,7 @@ export function createRuntimeV2PlanCollaboration(input: {
             subagentCapacityReason: undefined,
             modelRequestMode: "serialized" as const,
           };
+      const settledJobIds = [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id);
       const decision = {
         subagentPreference: effectivePreference,
         subagentCapacity: subagentPolicy.maxActiveRequests,
@@ -244,7 +245,8 @@ export function createRuntimeV2PlanCollaboration(input: {
           language: input.runner.context.phaseLanguage, lifecycleDeadlineAt: collaborationDeadlineAt,
           revisionTargetPaths: input.revisionTargetPaths,
           planningHasExecutableChoice: hasExecutablePlanChoice(aggregate), now: ports.now() }),
-        settledProactiveJobIds: [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id),
+        settledSubagentJobIds: settledJobIds,
+        settledProactiveJobIds: settledJobIds,
       } as const;
       const requirementMet = aggregate.subagents.some((job) =>
         job.parentRunId === input.run.runId

@@ -255,6 +255,7 @@ export async function runSubmitRuntimeV2ReadOnly(
         const policy = resolveSubagentCapacityPolicy(input.get().config);
         const preference = input.context.turnInputContextSignals.subagentPreference;
         const startedAt = state.events.find((event) => event.type === "run.started")?.at;
+        const settledJobIds = [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id);
         return {
           subagentPreference: preference,
           subagentCapacity: policy.maxActiveRequests, subagentRequestMode: policy.modelRequestMode,
@@ -264,7 +265,8 @@ export async function runSubmitRuntimeV2ReadOnly(
             baseline: input.context.projectBaselineContext, workspace, language: input.context.phaseLanguage, now: now(),
             lifecycleDeadlineAt: input.deadlineMs === undefined || startedAt === undefined ? undefined : startedAt + input.deadlineMs,
           }),
-          settledProactiveJobIds: [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id),
+          settledSubagentJobIds: settledJobIds,
+          settledProactiveJobIds: settledJobIds,
         };
       },
     });

@@ -120,30 +120,41 @@ export function providerModeInstruction(
   },
 ): string {
   const mode = String(command.payload.mode || "").trim();
-  const activeSubagents = Array.isArray(command.payload.activeSubagents)
+  const rawActiveSubagents = Array.isArray(command.payload.activeSubagents)
     ? command.payload.activeSubagents
-        .map((entry) => {
-          if (!entry || typeof entry !== "object") return "";
-          const record = entry as Record<string, unknown>;
-          const id = String(record.id || "").trim();
-          const name = String(record.name || "").trim();
-          const objective = String(record.objective || "").trim();
-          const allowedPaths = Array.isArray(record.allowedPaths)
-            ? record.allowedPaths
-                .map((value) => String(value || "").trim())
-                .filter(Boolean)
-            : [];
-          const pathSuffix = allowedPaths.length > 0
-            ? ` [paths: ${allowedPaths.join(", ")}]`
-            : "";
-          const handle = name && name !== id ? `${name} (${id})` : id;
-          const access = record.accessMode === "write" ? "staged edit" : "read-only";
-          // The assignment participates in the request budget as a whole.
-          // Splitting a path here can hide both the scope and the entire goal.
-          return id ? `${access} ${handle}${pathSuffix}: ${objective}` : "";
-        })
-        .filter(Boolean)
     : [];
+  const formatSubagentEntry = (entry: unknown): string => {
+    if (!entry || typeof entry !== "object") return "";
+    const record = entry as Record<string, unknown>;
+    const id = String(record.id || "").trim();
+    const name = String(record.name || "").trim();
+    const objective = String(record.objective || "").trim();
+    const allowedPaths = Array.isArray(record.allowedPaths)
+      ? record.allowedPaths
+          .map((value) => String(value || "").trim())
+          .filter(Boolean)
+      : [];
+    const pathSuffix = allowedPaths.length > 0
+      ? ` [paths: ${allowedPaths.join(", ")}]`
+      : "";
+    const handle = name && name !== id ? `${name} (${id})` : id;
+    const access = record.accessMode === "write" ? "staged edit" : "read-only";
+    // The assignment participates in the request budget as a whole.
+    // Splitting a path here can hide both the scope and the entire goal.
+    return id ? `${access} ${handle}${pathSuffix}: ${objective}` : "";
+  };
+  const runningSubagents: string[] = [];
+  const readyToCollectSubagents: string[] = [];
+  for (const entry of rawActiveSubagents) {
+    const formatted = formatSubagentEntry(entry);
+    if (!formatted) continue;
+    if ((entry as Record<string, unknown>).readyToCollect === true) {
+      readyToCollectSubagents.push(formatted);
+    } else {
+      runningSubagents.push(formatted);
+    }
+  }
+  const activeSubagentCount = runningSubagents.length + readyToCollectSubagents.length;
   const failedSubagents = Array.isArray(command.payload.failedSubagents)
     ? command.payload.failedSubagents
         .map((entry) => {
@@ -161,10 +172,10 @@ export function providerModeInstruction(
     0,
     Math.floor(Number(command.payload.remainingSubagentCapacity) || 0),
   );
-  const freeSlots = Math.max(0, remainingSubagentCapacity - activeSubagents.length);
+  const freeSlots = Math.max(0, remainingSubagentCapacity - activeSubagentCount);
   const allSubagentsSettled =
     command.payload.allSubagentsSettled === true &&
-    activeSubagents.length === 0;
+    activeSubagentCount === 0;
   const suggestInvestigation = mode !== "validate" && toolSurface.workspaceChange !== "started";
   const preference = toolSurface.hasSpawnSubagent && freeSlots > 0
     ? preferredDelegation(command.payload, mode === "validate" ? "verify" : suggestInvestigation ? "investigate" : "implement",
@@ -180,9 +191,17 @@ export function providerModeInstruction(
     failedSubagents.length > 0
       ? `Take over any unfinished work still needed: ${failedSubagents.join("; ")}.`
       : "",
-    activeSubagents.length > 0
+    readyToCollectSubagents.length > 0
       ? [
-          `Child work is active:\n${activeSubagents.join("\n")}`,
+          `Child work has finished and is awaiting collection:\n${readyToCollectSubagents.join("\n")}`,
+          toolSurface.hasWaitSubagents
+            ? "Call wait_subagents with these subagent_ids to collect their results and commit any staged changes."
+            : "",
+        ].filter(Boolean).join("\n")
+      : "",
+    runningSubagents.length > 0
+      ? [
+          `Child work is active:\n${runningSubagents.join("\n")}`,
           toolSurface.hasWaitSubagents
             ? "Continue independent work in parallel. Use wait_subagents only when blocked on an active child. Optional read-only work needs exact subagent_ids and the dependent action in dependency." : "",
         ].filter(Boolean).join("\n")
