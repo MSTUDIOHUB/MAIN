@@ -31,10 +31,13 @@ function loadTs(sourcePath, mocks, cache = new Map()) {
 
 test("changing decision guidance leaves the canonical conversation as a stable request prefix", async () => {
   const requests = [];
-  const { isStreamOutputLimited } = loadTs(path.join(process.cwd(), "src/lib/streaming.ts"), new Map());
+  const { isLocalProfile, isStreamOutputLimited } = loadTs(path.join(process.cwd(), "src/lib/streaming.ts"), new Map());
   const mocks = new Map([
-    ["../../lib/modelLaneCoordinator", { acquireModelLane: async () => ({ markFirstToken() {}, release() {}, reportFailure() {} }) }],
-    ["../../lib/streaming", { isStreamOutputLimited, streamChatCompletion: async (messages, _settings, _callbacks, _signal, _tools, _limit, options) => {
+    ["../../lib/modelLaneCoordinator", {
+      acquireModelLane: async () => ({ markFirstToken() {}, release() {}, reportFailure() {} }),
+      getModelLaneActiveRequestCount: () => 1,
+    }],
+    ["../../lib/streaming", { isLocalProfile, isStreamOutputLimited, streamChatCompletion: async (messages, _settings, _callbacks, _signal, _tools, _limit, options) => {
       requests.push({ messages: structuredClone(messages), options });
       return { content: "Answer", semanticContent: "Answer", toolCalls: [], finishReason: "stop", protocolViolation: null };
     } }],
@@ -73,10 +76,13 @@ test("changing decision guidance leaves the canonical conversation as a stable r
 test("queued guidance reaches only the next v2 request and is retained once during protocol retry", async () => {
   const requests = [];
   const runtime = loadTs("src/lib/runtime-v2/index.ts", new Map());
-  const { isStreamOutputLimited } = loadTs("src/lib/streaming.ts", new Map());
+  const { isLocalProfile, isStreamOutputLimited } = loadTs("src/lib/streaming.ts", new Map());
   const mocks = new Map([
-    ["../../lib/modelLaneCoordinator", { acquireModelLane: async () => ({ markFirstToken() {}, release() {}, reportFailure() {} }) }],
-    ["../../lib/streaming", { isStreamOutputLimited, streamChatCompletion: async (messages) => {
+    ["../../lib/modelLaneCoordinator", {
+      acquireModelLane: async () => ({ markFirstToken() {}, release() {}, reportFailure() {} }),
+      getModelLaneActiveRequestCount: () => 1,
+    }],
+    ["../../lib/streaming", { isLocalProfile, isStreamOutputLimited, streamChatCompletion: async (messages) => {
       requests.push(structuredClone(messages));
       return { content: "Answer", semanticContent: "Answer", toolCalls: [], finishReason: "stop", protocolViolation: null };
     } }],

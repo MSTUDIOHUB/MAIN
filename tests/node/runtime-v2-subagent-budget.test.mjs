@@ -2746,6 +2746,7 @@ test("local subagents enable reasoningOnlyTimeoutMs=90000 and recover elided tim
       ["../../lib/modelLaneCoordinator", {
         ModelLaneResourceInterruption,
         acquireModelLane: async () => ({ markFirstToken() {}, release() {}, reportFailure() { return false; }, setPressureHandler() {} }),
+        getModelLaneActiveRequestCount: () => 1,
       }],
       ["../../lib/streaming", {
         isLocalProfile,
@@ -2773,7 +2774,7 @@ test("local subagents enable reasoningOnlyTimeoutMs=90000 and recover elided tim
   const job = { id: "c1", run, parentRunId: "p", scopeKey: "src/a.ts", taskKind: "explore", accessMode: "read", objective: "Inspect", allowedPaths: ["src/a.ts"], status: "running" };
   const first = await subagentProvider.requestRuntimeV2ChildStep({
     job, ports, messages: [{ role: "user", content: "Inspect" }], tools: [], responseMode: "action_or_final",
-    signal: new AbortController().signal, deadlineAt: Date.now() + 30_000, recoveryOccurrence: 0,
+    signal: new AbortController().signal, deadlineAt: Date.now() + 180_000, recoveryOccurrence: 0,
   });
   assert.equal(captured[0].opts.reasoningOnlyTimeoutMs, 90_000);
   assert.ok(first.retryWithoutReasoning, "elided reasoning_only_timeout must trigger retryWithoutReasoning");

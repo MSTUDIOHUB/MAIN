@@ -155,9 +155,12 @@ test("Execute budgets projected notes before granting leases for the source pair
       listeners.set(event, handler);
       return () => listeners.delete(event);
     } },
-    "../../lib/modelLaneCoordinator": { acquireModelLane: async () => ({
-      markFirstToken() {}, release() {}, reportFailure() {},
-    }) },
+    "../../lib/modelLaneCoordinator": {
+      acquireModelLane: async () => ({
+        markFirstToken() {}, release() {}, reportFailure() {},
+      }),
+      getModelLaneActiveRequestCount: () => 1,
+    },
   });
   const { requestRuntimeV2ProviderOnce } = load("src/store/runtimeV2/executionProviderRequest.ts");
   const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
