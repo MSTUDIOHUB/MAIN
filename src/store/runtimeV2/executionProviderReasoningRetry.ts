@@ -112,7 +112,7 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
       ...input.visualOptions,
       timeoutMs: input.timeoutMs,
       contextOwnership: "caller",
-      reasoningOnlyCharLimit: input.reasoningOnlyCharLimit ?? undefined,
+      reasoningOnlyCharLimit: input.reasoningOnlyCharLimit,
       actionOnlyCharLimit:
         input.actionOnlyCharLimit === undefined
           ? undefined
