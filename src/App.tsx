@@ -871,14 +871,14 @@ export default function App() {
     setCanvasReturn(activeCanvasTarget);
     selectWorkbenchSurface(false);
   }, [activeCanvasTarget, selectWorkbenchSurface]);
-  const draftCanvasAnswer = useCallback((snapshot: string) => {
+  const draftCanvasAnswer = useCallback((snapshot: string, options?: { images?: Array<{ path: string; dataUrl: string }> }) => {
     const owner = useAppStore.getState();
     if (!activeCanvasTarget || activeCanvasTarget.source.sessionKey !==
         resolveSessionRuntimeKey(owner.currentWorkspace, owner.currentSessionId)) return;
     setCanvasDraft({
       id: String(++canvasDraftRequestId.current), workspace: owner.currentWorkspace, sessionId: owner.currentSessionId,
       prompt: [canvasLanguage === "zh" ? "引用画布" : "Canvas reference", snapshot].join("\n"),
-      files: [], images: [], unavailable: [], append: true,
+      files: [], images: options?.images ?? [], unavailable: [], append: true,
     });
     setCanvasFocused(false);
   }, [activeCanvasTarget, canvasLanguage]);

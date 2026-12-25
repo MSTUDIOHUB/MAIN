@@ -303,8 +303,13 @@ test("explicit collaboration exposes the parent contract only where a direct sta
     assert.ok(direct.spawn_subagent.parameters.properties.task_kind.enum.includes("implement"));
     assert.ok(direct.replace_in_file, "direct edits stay available");
     assert.ok(!offered(mode, {}, { collaborationAllowed: false })[contract]);
+    const preferred = offered(mode, { requirement: "optional" }, {
+      collaborationPreferred: true, collaborationRequiresProposal: true, modelDelegationAllowed: true,
+    });
+    assert.ok(preferred[contract], "preferred collaboration exposes the contract to unlock parallel write delegation");
+    assert.match(preferred.spawn_subagent.description, /record_execution_contract/);
     assert.ok(!offered(mode, { requirement: "optional" }, {
-      collaborationRequiresProposal: true, modelDelegationAllowed: true,
+      collaborationPreferred: false, collaborationRequiresProposal: true, modelDelegationAllowed: true,
     })[contract]);
     const restricted = offered(mode, { available: available.filter(tool => tool.function.name !== contract) });
     assert.ok(!restricted[contract]);
@@ -316,6 +321,50 @@ test("explicit collaboration exposes the parent contract only where a direct sta
   assert.ok(!read.spawn_subagent.parameters.properties.implementation_plan);
   assert.doesNotMatch(read.spawn_subagent.description, /WorkPlan|record_execution_contract/);
   assert.ok(available.find(tool => tool.function.name === "spawn_subagent").function.parameters.properties.implementation_plan);
+  const stableTurn = {
+    workspaceKey: "/fixture", sessionKey: "s-stable", sessionEpoch: "epoch",
+    clientSubmissionId: "sub-stable", turnId: "t-stable",
+  };
+  const stableAggregate = runtime.transition(null, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 0,
+    eventId: "admit-stable", at: 1, type: "turn.admitted", turn: stableTurn,
+    strategy: "execute",
+    objective: "Implement two independent modules.",
+    constraints: [], acceptanceCriteria: ["Both modules verified."],
+    acceptanceCriterionIds: ["criterion-user-objective"],
+  });
+  const stableCheckpoint = runtime.createRuntimeV2Checkpoint({
+    revision: 1,
+    updatedAt: 1,
+    aggregate: stableAggregate,
+  });
+  const stableWithContract = (extraPayload = {}) => providerTools.selectRuntimeV2ProviderToolDefinitions({
+    ports: {
+      context: { runWorkspace: "/fixture", turnId: "t-stable", runtimeRunIntent: "execute" },
+      get: () => ({ runtimeV2Checkpoints: { "t-stable": stableCheckpoint } }),
+    },
+    command: { ...command("acting"), payload: {
+      mode: "execute",
+      collaborationAllowed: true,
+      collaborationPreferred: true,
+      collaborationRequiresProposal: true,
+      modelDelegationAllowed: true,
+      remainingSubagentCapacity: 2,
+      ...extraPayload,
+    } },
+    available,
+  });
+  const basePreferredTools = stableWithContract();
+  assert.deepEqual(
+    stableWithContract({ modelDelegationAllowed: false, proactiveSkipReason: "slots_in_use", activeSubagents: [{ id: "c1" }] }),
+    basePreferredTools,
+    "preferred collaboration keeps identical tool definitions while slots are in use",
+  );
+  assert.deepEqual(
+    stableWithContract({ modelImplementationAllowed: true, delegationHints: [{ primaryEvidence: [{ path: "a.ts", id: "e1" }] }] }),
+    basePreferredTools,
+    "preferred collaboration keeps identical tool definitions when implementation hints activate",
+  );
 });
 
 test("subagent instructions survive candidate preparation and scheduling with their final constraints intact", () => {
@@ -382,7 +431,7 @@ test("optional collaboration advertises only tools actionable in this request", 
     assert.deepEqual(optional.function.parameters.required.toSorted(), ["objective", "required_paths"]);
     assert.ok(optional.function.parameters.required.every(key => key in optional.function.parameters.properties));
     assert.deepEqual(spawn.function.parameters.required, canonical.function.parameters.required);
-    assert.match(optional.function.description, /one focused.*assigned files/i);
+    assert.match(optional.function.description, /focused read-only question.*assigned files/i);
     assert.match(optional.function.parameters.properties.required_paths.description, /相对路径/);
     assert.ok(spawn.function.parameters.properties.task_kind.enum.includes("implement"), "the canonical tool remains unchanged");
     assert.ok(collaborationSurfaceFixture(mode, choice).includes("spawn_subagent"));
@@ -2947,10 +2996,8 @@ test("multi-owner direct Execute may edit directly while a recorded contract rem
   const replace = reopened.find((tool) =>
     tool.function.name === "replace_in_file"
   );
-  assert.deepEqual(replace.function.parameters.properties.path.enum, [
-    "src/main.js",
-    "src/components/editor.js",
-  ]);
+  assert.equal(replace.function.parameters.properties.path.enum, undefined,
+    "mutation tool schemas stay stable across contract recording to preserve KV prefix cache");
 
   const rejectedRevisionCommand = {
     ...contractCommand,
@@ -3410,11 +3457,11 @@ test("multi-owner direct Execute may edit directly while a recorded contract rem
     "diagnostic locations guide the model but do not become a project-specific path lock",
   );
   for (const toolName of ["replace_in_file", "apply_patch"]) {
-    assert.deepEqual(
+    assert.equal(
       correctionReadTools.find((tool) => tool.function.name === toolName)
         .function.parameters.properties.path?.enum,
-      toolName === "replace_in_file" ? ["src/main.js", "src/components/editor.js"] : undefined,
-      "a failed check cannot silently broaden the recorded operation scope; explicit revision stays available",
+      undefined,
+      "mutation tool schemas stay stable across contract recording and failed checks; execution scope enforces allowed targets",
     );
   }
   const correctionClosedTools =
@@ -3442,12 +3489,12 @@ test("multi-owner direct Execute may edit directly while a recorded contract rem
     correctionClosedTools.map((tool) => tool.function.name),
     correctionReadTools.map(tool => tool.function.name),
   );
-  assert.deepEqual(
+  assert.equal(
     correctionClosedTools.find((tool) =>
       tool.function.name === "replace_in_file"
     ).function.parameters.properties.path.enum,
-    ["src/main.js", "src/components/editor.js"],
-    "legacy recovery hints cannot discard the recorded exact scope",
+    undefined,
+    "mutation tool schemas remain stable without dynamic path enums",
   );
 
   const unavailableValidationCommand = {
@@ -7203,7 +7250,7 @@ test("preferred collaboration keeps the user's deliverable authoritative instead
   assert.match(prompt, /a\.ts.*b\.ts/);
   assert.doesNotMatch(prompt, /long-internal-ledger-id|other-internal-id/);
   assert.match(prompt, /required_paths.*matched by path/i);
-  assert.match(prompt, /independent work.*spawn_subagent alongside your own reads/i);
+  assert.match(prompt, /independent work.*spawn_subagent.*alongside your own reads/i);
   assert.doesNotMatch(prompt, /Read-only children can investigate/, "the spawn tool already explains the read scope");
   assert.doesNotMatch(prompt, /prioritize issuing|up to 2 spawn_subagent calls|as many|must delegate/i);
 });
@@ -7229,7 +7276,7 @@ test("the assembled execution request describes optional delegation only through
     { payload: { ...payload, ...extra } }, "", { ...surface, hasSpawnSubagent: available });
   assert.doesNotMatch(prompt({}, false), /prefers parallel|prefers collaboration|spawn_subagent|COLLABORATION METHOD/i);
   assert.match(prompt({}, true), /prefers collaboration.*spawn_subagent alongside your own reads/i);
-  assert.doesNotMatch(prompt({ allSubagentsSettled: true }, true), /prefers parallel|prefers collaboration|investigate new paths|spawn_subagent alongside/i);
+  assert.match(prompt({ allSubagentsSettled: true }, true), /prefers collaboration.*spawn_subagent.*alongside your own reads/i);
   assert.match(system("forbidden"), /explicitly disabled subagents/i);
   assert.match(system("preferred", "required"), /explicitly requires delegation/i);
 });
@@ -7284,10 +7331,11 @@ test("a single available child slot runs in parallel with the parent", () => {
   assert.match(occupied, /0 free child request slots/i);
   assert.doesNotMatch(occupied, /delegate independent work early|spawn_subagent alongside/i);
   const overlap = providerRequest.providerModeInstruction({ payload: { ...command.payload,
+    modelDelegationAllowed: true,
     remainingSubagentCapacity: 2, activeSubagents: [{ id: "source-review", objective: "Check an independent component" }],
   } }, "", surface);
   assert.match(overlap, /1 free child request slot\b/i);
-  assert.doesNotMatch(overlap, /delegate independent work early|spawn_subagent alongside/i);
+  assert.match(overlap, /prefers collaboration/i);
 });
 
 test("execution prompt stops asking for the same source after versioned evidence exists", () => {
@@ -7676,8 +7724,8 @@ test("child lifecycle uses only the parent lifecycle deadline", () => {
   );
   assert.equal(
     subagentRunner.runtimeV2ChildOutputTokenLimit({ outputBudget: 32_768 }),
-    8_192,
-    "one child provider step must not monopolize the local lane with the full Run output budget",
+    32_768,
+    "child provider steps honor the full admitted output budget up to the raised ceiling",
   );
   assert.equal(
     subagentRunner.runtimeV2ChildOutputTokenLimit({ outputBudget: 2_048 }),
@@ -7685,7 +7733,7 @@ test("child lifecycle uses only the parent lifecycle deadline", () => {
   );
   assert.equal(
     subagentRunner.runtimeV2ChildOutputTokenLimit(null),
-    4_096,
+    32_768,
   );
   assert.doesNotMatch(
     runtime.runtimeV2SubagentFailureSummary({
@@ -11269,7 +11317,7 @@ test("requestRuntimeV2ProviderOnce in conclude mode with context budget preserve
         turnId: "t1",
         runtimeContextBudget: {
           contextLimit: 16000,
-          maxOutputTokens: 2000,
+          outputBudget: 2000,
         },
         runWorkspace: "/fixture",
         phaseLanguage: "en",
@@ -12264,7 +12312,8 @@ test("providerModeInstruction gates collaboration hints on live activeSubagents,
   assert.match(settledInstruction, /No active subagents remain.*use relevant findings directly/i);
   assert.doesNotMatch(settledInstruction, /call wait_subagents|must.*verify each/i);
   assert.match(settledInstruction, /2 free child request slots/i);
-  assert.doesNotMatch(settledInstruction, /prefers collaboration|delegate independent work early|spawn_subagent alongside|earlier-source.ts/i);
+  assert.match(settledInstruction, /earlier-source\.ts/);
+  assert.doesNotMatch(settledInstruction, /prefers collaboration|delegate independent work early/i);
 });
 
 test("executionSchedulerPort logs rejected spawns in catch, returns empty on wait with no active children, and writes batch-settled anchor on finalJoin", async () => {

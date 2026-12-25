@@ -1,7 +1,7 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import { estimateMessagesTokens, estimateTokens } from "../../lib/contextTrim";
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
-import { acquireModelLane, ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
+import { acquireModelLane, getModelLaneActiveRequestCount, ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
 import type { SubagentLiveProgressHandle } from "../../lib/subagentLiveProgress";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { isPromptPrefillComplete } from "./executionProviderStream";
@@ -12,7 +12,7 @@ import {
   isRuntimeMemoryBudgetInsufficientError,
 } from "../../lib/runtimeContextBudgetError";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
-import { isStreamOutputLimited, streamChatCompletion } from "../../lib/streaming";
+import { isLocalProfile, isStreamOutputLimited, streamChatCompletion } from "../../lib/streaming";
 import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
@@ -42,6 +42,7 @@ import {
   normalizeRuntimeV2ChildToolCalls,
   runtimeV2ChildOutputTokenLimit,
 } from "./executionSubagentPolicy";
+import { deriveRuntimeV2ReasoningOnlyTimeoutMs } from "./executionProviderRequestPolicy";
 import {
   scopeRuntimeV2ProviderToolCallIds,
 } from "./providerToolSurface";
@@ -51,6 +52,7 @@ import { runtimeV2ProviderContextAudit } from "./providerContextAudit";
 
 const RUNTIME_V2_SUBAGENT_PROVIDER_TIMEOUT_ERROR =
   "RUNTIME_V2_SUBAGENT_PROVIDER_REQUEST_TIMEOUT";
+const RUNTIME_V2_SUBAGENT_LOCAL_REASONING_ONLY_TIMEOUT_MS = 90_000;
 
 export type RuntimeV2ChildResponseMode =
   | "action_or_final"
@@ -160,6 +162,8 @@ export async function requestRuntimeV2ChildStep(input: {
       let streamedText = "";
       const state = input.ports.get();
       const settings = deriveBudgetedStreamSettings(state.config, budget);
+      const localProfile = isLocalProfile(settings);
+      const omitMaxTokens = !budget && !localProfile;
       const requestTokenBudget = Math.max(2_048, estimatedInputTokens + maxOutputTokens);
       const requestController = new AbortController();
       let output = input.progress?.beginRequest();
@@ -230,6 +234,20 @@ export async function requestRuntimeV2ChildStep(input: {
               1,
               Math.min(remainingMs, input.deadlineAt - Date.now()),
             );
+            const localReasoningTimeoutMs =
+              localProfile &&
+              !input.retryWithoutReasoning &&
+              settings.reasoningRequest === "auto" &&
+              deriveProviderAdapterCapabilities(settings).reasoningToggle
+                ? deriveRuntimeV2ReasoningOnlyTimeoutMs({
+                    baseTimeoutMs: RUNTIME_V2_SUBAGENT_LOCAL_REASONING_ONLY_TIMEOUT_MS,
+                    isLocal: localProfile,
+                    activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config)),
+                    estimatedInputTokens,
+                    contextLimit: budget?.contextLimit,
+                    remainingDeadlineMs: streamTimeoutMs,
+                  })
+                : undefined;
             try {
               return await streamChatCompletion(
                 boundedRequestMessages,
@@ -289,6 +307,9 @@ export async function requestRuntimeV2ChildStep(input: {
                     : {}),
                   timeoutMs: streamTimeoutMs,
                   contextOwnership: "caller",
+                  reasoningOnlyCharLimit: localProfile ? 96_000 : null,
+                  ...(localReasoningTimeoutMs ? { reasoningOnlyTimeoutMs: localReasoningTimeoutMs } : {}),
+                  ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
                 },
               );
             } catch (error) {
@@ -362,7 +383,8 @@ export async function requestRuntimeV2ChildStep(input: {
         ).trim();
         const actionText = (wire.actionableContent ?? wire.content ?? streamedText).trim();
         const interruptedReasoning = outputTruncated && wire.clientStopReason !== "action_char_limit" &&
-          !!wire.reasoningContent?.trim() && !wire.protocolViolation &&
+          (!!wire.reasoningContent?.trim() || wire.clientStopReason === "reasoning_only_timeout") &&
+          !wire.protocolViolation &&
           !wire.toolCalls.length && !wire.protocolActualToolCalls?.length &&
           wire.streamDiagnostics?.firstToolElapsedMs == null;
         const reasoningOnly = interruptedReasoning && !visibleText && !actionText;
@@ -383,7 +405,8 @@ export async function requestRuntimeV2ChildStep(input: {
             finishReason: wire.finishReason || null,
             clientStopReason: wire.clientStopReason || null,
             stopSource: wire.clientStopReason ? "client_guard" : "provider",
-            maxOutputTokens,
+            maxOutputTokens: omitMaxTokens ? null : maxOutputTokens,
+            providerManagedOutput: omitMaxTokens,
             visibleTextChars: visibleText.length,
             reasoningChars: String(wire.reasoningContent || "").length,
             reasoningOnly,
@@ -439,7 +462,8 @@ export async function requestRuntimeV2ChildStep(input: {
           finishReason: wire.finishReason || null,
           clientStopReason: wire.clientStopReason || null,
           stopSource: wire.clientStopReason ? "client_guard" : outputTruncated ? "provider" : null,
-          maxOutputTokens,
+          maxOutputTokens: omitMaxTokens ? null : maxOutputTokens,
+          providerManagedOutput: omitMaxTokens,
           visibleTextChars: visibleText.length,
           reasoningChars: String(wire.reasoningContent || "").length,
           diagnosticCodes: normalized.diagnostics.map((item) => item.code),

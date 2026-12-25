@@ -203,6 +203,8 @@ struct RemoteSecrets {
     bark_url: String,
     ntfy_url: String,
     ntfy_token: String,
+    #[serde(default)]
+    pub(super) cloudflare_api_token: String,
 }
 
 impl RemoteSecrets {
@@ -281,6 +283,7 @@ impl Drop for RemoteSecrets {
         self.bark_url.zeroize();
         self.ntfy_url.zeroize();
         self.ntfy_token.zeroize();
+        self.cloudflare_api_token.zeroize();
     }
 }
 
@@ -306,6 +309,7 @@ pub struct RemoteStateView {
     pub has_bark_url: bool,
     pub has_ntfy_url: bool,
     pub has_ntfy_token: bool,
+    pub has_cloudflare_api_token: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +328,7 @@ pub struct RemoteUpdateConfigInput {
     pub clear_ntfy_url: Option<bool>,
     pub ntfy_token: Option<String>,
     pub clear_ntfy_token: Option<bool>,
+    pub clear_cloudflare_api_token: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1756,6 +1761,7 @@ impl RemoteControlManager {
             has_bark_url: !inner.secrets.bark_url.trim().is_empty(),
             has_ntfy_url: !inner.secrets.ntfy_url.trim().is_empty(),
             has_ntfy_token: !inner.secrets.ntfy_token.trim().is_empty(),
+            has_cloudflare_api_token: !inner.secrets.cloudflare_api_token.trim().is_empty(),
         }
     }
 
@@ -2664,6 +2670,7 @@ pub fn remote_control_update_config(
         || input.enabled == Some(true)
         || input.invite_code.is_some()
         || input.clear_invite_code.is_some()
+        || input.clear_cloudflare_api_token.is_some()
     {
         Some(manager.deployment.try_lock().map_err(|_| "deploy_busy")?)
     } else {
@@ -2767,6 +2774,11 @@ pub fn remote_control_update_config(
                 keys.ntfy_token = trimmed;
                 secret_changed = true;
             }
+        }
+        if input.clear_cloudflare_api_token == Some(true) {
+            keys.cloudflare_api_token.zeroize();
+            keys.cloudflare_api_token.clear();
+            secret_changed = true;
         }
 
         let clear_pairing =
@@ -3486,6 +3498,24 @@ mod tests {
         assert!(stored.relays[b].invite_code.is_empty());
         assert!(stored.configure_relay("", Some("unused"), false).is_err());
         assert!(validate_relay_http_url("https://token@first.example").is_err());
+    }
+
+    #[test]
+    fn cloudflare_api_token_defaults_empty_and_reports_only_presence_in_view() {
+        let mut legacy = decode_secrets(
+            br#"{"desktopToken":"t","inviteCode":"","phoneKeys":{},"phoneAuthTokens":{},"barkUrl":"","ntfyUrl":"","ntfyToken":""}"#,
+        )
+        .unwrap();
+        assert!(legacy.cloudflare_api_token.is_empty());
+        let mut fixture = paired_fixture();
+        fixture.secrets.cloudflare_api_token = "cfat_secret_value".into();
+        let view = RemoteControlManager::build_view(&fixture);
+        assert!(view.has_cloudflare_api_token);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(!serialized.contains("cfat_secret_value"));
+        legacy.cloudflare_api_token = "cfat_roundtrip".into();
+        let decoded = decode_secrets(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(decoded.cloudflare_api_token, "cfat_roundtrip");
     }
 
     #[tokio::test]

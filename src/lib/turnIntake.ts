@@ -168,7 +168,7 @@ export function buildSubagentDelegationGuidance(input: {
           : input.requirement === "required"
           ? "Delegate implementation with an evidence-backed solution, operation, implementation_plan and every exact non-overlapping file target. Do not grant a directory. Runtime revalidates staged changes at join."
           : input.scope === "execution"
-          ? "Children can gather initial evidence. When implement is available, assign one independent file from the contract or approved plan."
+          ? "Children can gather initial evidence. When implement is available, assign independent non-overlapping files across parallel children from the contract or approved plan whenever free slots remain."
           : "Optional children are read-only and can gather initial evidence.",
         "The parent continues independent work, waits only when a child result becomes a dependency, integrates and verifies.",
       ].filter(Boolean).join(" ")
@@ -179,7 +179,7 @@ export function buildSubagentDelegationGuidance(input: {
           : input.requirement === "required"
           ? "父线程已形成证据化方案后，委派实现时指定操作、implementation_plan 和每个精确且互不重叠的文件目标，不能只授权目录。暂存修改在汇合时重新校验并提交。"
           : input.scope === "execution"
-          ? "工具提供 implement 时，可从实施契约或已批准计划分配一个独立文件。"
+          ? "工具提供 implement 时，有空槽即可从实施契约或已批准计划将多个互不重叠的独立文件并行分配给多个子任务。"
           : "只读子任务可自行收集证据。",
         "父线程继续推进独立工作，依赖子任务结果时再等待，负责汇合和验证。",
       ].join("");

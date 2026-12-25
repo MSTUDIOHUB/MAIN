@@ -7,6 +7,7 @@ import {
   type OmlxSsdCacheErrorKind,
   type OmlxSsdCacheStats,
 } from "../lib/omlxSsdCache";
+import "./ComposerUsagePopover.css";
 
 interface OmlxSsdCacheSectionProps {
   endpoint: string;
@@ -65,7 +66,6 @@ export default function OmlxSsdCacheSection({
   endpoint,
   apiKey,
   language,
-  themeMode,
   composerRunActive,
   isConfirming,
   isClearing,
@@ -158,11 +158,10 @@ export default function OmlxSsdCacheSection({
     usageLabel = en ? "Unavailable" : "未获取";
   }
 
-  const isLightTheme = themeMode === "light";
-  let barColorClass = "bg-[var(--accent)]";
+  let barStateClass = "";
   if (usagePercent !== null) {
-    if (usagePercent > 90) barColorClass = isLightTheme ? "bg-[#dc2626]" : "bg-[#ef4444]";
-    else if (usagePercent >= 75) barColorClass = isLightTheme ? "bg-[#b45309]" : "bg-[#eab308]";
+    if (usagePercent > 90) barStateClass = " is-danger";
+    else if (usagePercent >= 75) barStateClass = " is-warn";
   }
 
   const handleOpenConfirm = () => {
@@ -240,15 +239,15 @@ export default function OmlxSsdCacheSection({
   };
 
   return (
-    <div className="mt-2 border-t border-[var(--surface-border)] pt-2">
-      <div className="flex items-center justify-between gap-3">
-        <span className="shrink-0 text-[var(--surface-text-muted)]">
+    <div className="composer-usage-cache">
+      <div className="composer-usage-cache-head">
+        <span className="composer-usage-label shrink-0">
           {en ? "oMLX SSD cache" : "oMLX 硬盘缓存"}
         </span>
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="composer-usage-cache-value-wrap">
           <span
             data-testid="composer-omlx-cache-usage"
-            className="truncate font-mono font-semibold text-[var(--surface-text)]"
+            className="composer-usage-value truncate"
           >
             {usageLabel}
           </span>
@@ -263,7 +262,7 @@ export default function OmlxSsdCacheSection({
               setFeedback(null);
               void loadStats();
             }}
-            className="panel-tab-icon-button flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] p-0 transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+            className="panel-tab-icon-button flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] p-0 transition-colors disabled:cursor-not-allowed disabled:opacity-45"
           >
             <IconRefresh
               className={`h-3 w-3 ${isLoadingStats ? "animate-spin" : ""}`}
@@ -274,18 +273,18 @@ export default function OmlxSsdCacheSection({
       </div>
 
       {stats && !stats.unavailable && (
-        <div className="mt-1.5">
+        <div>
           {usagePercent !== null && (
-            <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--surface-3)]">
+            <div className="composer-usage-bar is-thin">
               <div
-                className={`h-full rounded-full transition-all duration-300 ${barColorClass}`}
+                className={`composer-usage-bar__fill${barStateClass}`}
                 style={{ width: `${usagePercent}%` }}
               />
             </div>
           )}
           <div
             data-testid="composer-omlx-cache-meta"
-            className="mt-1 text-[10px] text-[var(--surface-text-muted)]"
+            className="composer-usage-cache-meta"
           >
             {stats.totalNumFiles > 0
               ? (en
@@ -298,7 +297,7 @@ export default function OmlxSsdCacheSection({
         </div>
       )}
 
-      <div className="mt-2">
+      <div className="composer-usage-cache-actions">
         {!isConfirming ? (
           <>
             <button
@@ -307,7 +306,7 @@ export default function OmlxSsdCacheSection({
               data-testid="composer-omlx-clear-cache-button"
               disabled={clearDisabled}
               onClick={handleOpenConfirm}
-              className="workbench-panel-chip-button is-danger w-full justify-center"
+              className="composer-usage-danger-btn"
             >
               <IconTrash className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
@@ -317,7 +316,7 @@ export default function OmlxSsdCacheSection({
               </span>
             </button>
             {isBusy && !isClearing && (
-              <p className="mt-1 text-[10px] leading-snug text-[var(--surface-text-muted)]">
+              <p className="composer-usage-note">
                 {en
                   ? "Wait for active requests to finish before clearing."
                   : "模型运行中，等待请求完成后可删除"}
@@ -327,19 +326,19 @@ export default function OmlxSsdCacheSection({
         ) : (
           <div
             data-testid="composer-omlx-clear-cache-confirm"
-            className="rounded-lg border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-2"
+            className="composer-usage-confirm"
           >
-            <p className="text-[11px] leading-snug text-[var(--surface-text)]">
+            <p className="composer-usage-confirm-text">
               {en ? "Clear oMLX SSD cache?" : "确认删除 oMLX 硬盘缓存？"}
             </p>
-            <div className="mt-1.5 flex items-center justify-end gap-1.5">
+            <div className="composer-usage-confirm-actions">
               <button
                 ref={cancelButtonRef}
                 type="button"
                 data-testid="composer-omlx-clear-cache-cancel-button"
                 disabled={isClearing}
                 onClick={handleCancelConfirm}
-                className="workbench-panel-chip-button"
+                className="composer-usage-confirm-cancel"
               >
                 {en ? "Cancel" : "取消"}
               </button>
@@ -348,7 +347,7 @@ export default function OmlxSsdCacheSection({
                 data-testid="composer-omlx-clear-cache-confirm-button"
                 disabled={clearDisabled}
                 onClick={() => void handleConfirmClear()}
-                className="inline-flex h-6 min-h-6 items-center justify-center rounded-[7px] bg-[#b91c1c] px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-[#991b1b] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+                className="composer-usage-confirm-submit"
               >
                 {en ? "Confirm" : "确认删除"}
               </button>
@@ -362,13 +361,7 @@ export default function OmlxSsdCacheSection({
           data-testid="composer-omlx-cache-feedback"
           role={feedback.type === "error" ? "alert" : "status"}
           aria-live={feedback.type === "error" ? "assertive" : "polite"}
-          className={`mt-2 break-words rounded-md px-2 py-1 text-[10px] leading-snug ${
-            feedback.type === "error"
-              ? (isLightTheme
-                  ? "bg-[#dc2626]/10 text-[#b91c1c]"
-                  : "bg-[#ef4444]/15 text-[#fca5a5]")
-              : "bg-[var(--surface-2)] text-[var(--surface-text-muted)]"
-          }`}
+          className={`composer-usage-feedback${feedback.type === "error" ? " is-error" : ""}`}
         >
           {feedback.text}
         </div>

@@ -289,9 +289,34 @@ export function scheduleRuntimeV2Subagents(input: {
   const rejectedScopeKeys: string[] = [];
   const existingJobs = input.existingJobs || [];
   const seenScopeKeys = new Set(existingJobs.map((job) => job.scopeKey));
-  const seenSemanticIdentities = new Set(
-    existingJobs.map(runtimeV2SubagentSemanticIdentity),
-  );
+  const failedWriteIdentityCounts = new Map<string, number>();
+  for (const job of existingJobs) {
+    if (
+      job.accessMode === "write" &&
+      job.status !== "queued" &&
+      job.status !== "running" &&
+      job.status !== "completed"
+    ) {
+      const identity = runtimeV2SubagentSemanticIdentity(job);
+      failedWriteIdentityCounts.set(
+        identity,
+        (failedWriteIdentityCounts.get(identity) || 0) + 1,
+      );
+    }
+  }
+  const blockedSemanticIdentities = new Set<string>();
+  for (const job of existingJobs) {
+    const identity = runtimeV2SubagentSemanticIdentity(job);
+    const active = job.status === "queued" || job.status === "running";
+    if (
+      active ||
+      job.status === "completed" ||
+      job.accessMode !== "write" ||
+      (failedWriteIdentityCounts.get(identity) || 0) >= 2
+    ) {
+      blockedSemanticIdentities.add(identity);
+    }
+  }
   const activeExistingJobs = existingJobs.filter(
     (job) => job.status === "queued" || job.status === "running",
   );
@@ -326,13 +351,13 @@ export function scheduleRuntimeV2Subagents(input: {
         candidate.accessMode !== "write"
       ) ||
       seenScopeKeys.has(scopeKey) ||
-      seenSemanticIdentities.has(semanticIdentity)
+      blockedSemanticIdentities.has(semanticIdentity)
     ) {
       if (scopeKey) rejectedScopeKeys.push(scopeKey);
       continue;
     }
     seenScopeKeys.add(scopeKey);
-    seenSemanticIdentities.add(semanticIdentity);
+    blockedSemanticIdentities.add(semanticIdentity);
     if (maxActiveJobs <= 0) {
       rejectedScopeKeys.push(scopeKey);
       continue;

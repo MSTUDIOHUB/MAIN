@@ -359,3 +359,224 @@ test("two-phase atomic join commit preserves externally created/modified files a
   assert.deepEqual(joined.evidence, []);
   assert.equal(fs.existsSync(path.join(workspace, "Assets/Core/M1.cs")), true);
 });
+
+test("implement child keeps non-empty tool schema stable after all targets are staged and across report repair", async (t) => {
+  const workspace = makeWorkspace(t);
+  const stepTools = [];
+  const stepMessages = [];
+  const events = [];
+  const stagedEvidenceIds = [];
+
+  const load = createTsModuleLoader({
+    "../../lib/ipc": {
+      getFileMetadata: async (target) => {
+        const full = path.join(workspace, target);
+        if (!fs.existsSync(full)) throw new Error(`FILE_METADATA_NOT_FOUND: ${target}`);
+        return { path: target, sizeBytes: fs.statSync(full).size };
+      },
+      checkSourceSyntax: async () => ({ ok: true, diagnostics: [] }),
+      findSymbolReferences: async () => ({ references: [] }),
+    },
+    "../../lib/toolExecutor": {
+      executeTool: async () => {
+        throw new Error("Staging must not write to or execute tools against the live workspace");
+      },
+    },
+    "./executionAuthorization": {
+      authorizationFor: () => ({ toolCatalog: {} }),
+      authorizeToolForCurrentTurn: async () => ({ allowed: true, reason: null, approvalRequired: false }),
+    },
+    "./executionSubagentProvider": {
+      async requestRuntimeV2ChildStep({ tools, messages }) {
+        stepTools.push(structuredClone(tools));
+        stepMessages.push(structuredClone(messages));
+        const round = stepTools.length;
+        if (round === 1) {
+          return {
+            visibleText: "",
+            diagnostics: [],
+            toolCalls: [{ id: "c1", name: "write_file", arguments: { path: "Assets/Pool/Only.cs", content: "public class Only {}\n" } }],
+          };
+        }
+        const toolMsg = messages.findLast((m) => m.role === "tool");
+        const evId = toolMsg?.content.match(/evidenceId: (\S+)/)?.[1];
+        if (evId && !stagedEvidenceIds.includes(evId)) stagedEvidenceIds.push(evId);
+        if (round === 2) {
+          // Force one report repair retry to verify tools remain stable there too.
+          return { visibleText: "Staged the target file.", diagnostics: [], toolCalls: [] };
+        }
+        return { visibleText: `Staged Assets/Pool/Only.cs (${stagedEvidenceIds[0]}).`, diagnostics: [], toolCalls: [] };
+      },
+    },
+  });
+
+  const { startRuntimeV2Child } = load("src/store/runtimeV2/executionSubagentRunner.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
+  const run = { sessionKey: `${workspace}:1`, sessionEpoch: "e1", turnId: "t1", runId: "r1", parentRunId: null, attemptId: "a1" };
+  const job = {
+    id: "child-single-cache",
+    run: { ...run, runId: "child-single-run", parentRunId: "r1" },
+    parentRunId: "r1",
+    scopeKey: "pool-only",
+    taskKind: "implement",
+    accessMode: "write",
+    implementationOperation: "create",
+    implementationPlan: "Create Only.cs",
+    objective: "Create Assets/Pool/Only.cs",
+    successCriteria: "Only.cs is staged",
+    allowedPaths: ["Assets/Pool/Only.cs"],
+    status: "running",
+    requestedAt: 1,
+    firstTokenAt: null,
+    closedAt: null,
+    summary: null,
+  };
+  let idSeq = 0;
+  const ports = {
+    context: { turnId: "t1", runWorkspace: workspace, runSessionKey: run.sessionKey, phaseLanguage: "en" },
+    live: createRuntimeV2LiveExecutionState(),
+    get: () => ({ config: {}, currentTurnExecutionConsent: { turnId: "t1", granted: true }, runtimeV2Checkpoints: {} }),
+    now: () => 1_000,
+    nextId: (prefix) => `${prefix}-${++idSeq}`,
+    lifecycleDeadlineAt: Date.now() + 30_000,
+    logStoreEvent: (type, payload) => events.push({ type, payload }),
+  };
+
+  const result = await startRuntimeV2Child(ports, job, new AbortController().signal);
+  assert.equal(result.status, "completed");
+  assert.equal(result.stagedMutations.length, 1);
+  assert.equal(stepTools.length, 3);
+  assert.ok(stepTools[0].length > 0);
+  assert.ok(stepTools[0].some((tool) => tool.function.name === "write_file"));
+  // Tool schema prefix must stay 100% identical across initial, post-all-staged conclusion, and report repair.
+  assert.deepEqual(stepTools[1], stepTools[0]);
+  assert.deepEqual(stepTools[2], stepTools[0]);
+
+  const stagedReceipt = stepMessages[1].findLast((m) => m.role === "tool").content;
+  assert.match(stagedReceipt, /CHILD_MUTATION_STAGED/);
+  assert.match(
+    stagedReceipt,
+    /All assigned target files are now staged\. Do not call additional tools unless correcting a defect in a staged target; return your concise final summary now citing the staged evidence id\(s\)\./,
+  );
+  assert.doesNotMatch(stagedReceipt, /Remaining un-staged allowed targets:/);
+  assert.doesNotMatch(stagedReceipt, /stage another un-staged target/i);
+  assert.equal(events.filter((e) => e.type === "runtime_v2_subagent_report_repair_requested").length, 1);
+  assert.equal(fs.existsSync(path.join(workspace, "Assets/Pool/Only.cs")), false);
+});
+
+test("multi-target implement child reports remaining un-staged targets until all targets are staged without dropping tools", async (t) => {
+  const workspace = makeWorkspace(t);
+  const targets = ["Assets/Pool/A.cs", "Assets/Pool/B.cs", "Assets/Pool/C.cs"];
+  const stepTools = [];
+  const stagedReceipts = [];
+  const stagedEvidenceIds = [];
+
+  const load = createTsModuleLoader({
+    "../../lib/ipc": {
+      getFileMetadata: async (target) => {
+        const full = path.join(workspace, target);
+        if (!fs.existsSync(full)) throw new Error(`FILE_METADATA_NOT_FOUND: ${target}`);
+        return { path: target, sizeBytes: fs.statSync(full).size };
+      },
+      checkSourceSyntax: async () => ({ ok: true, diagnostics: [] }),
+      findSymbolReferences: async () => ({ references: [] }),
+    },
+    "../../lib/toolExecutor": {
+      executeTool: async () => {
+        throw new Error("Staging must not write to the live workspace");
+      },
+    },
+    "./executionAuthorization": {
+      authorizationFor: () => ({ toolCatalog: {} }),
+      authorizeToolForCurrentTurn: async () => ({ allowed: true, reason: null, approvalRequired: false }),
+    },
+    "./executionSubagentProvider": {
+      async requestRuntimeV2ChildStep({ tools, messages }) {
+        stepTools.push(structuredClone(tools));
+        const round = stepTools.length;
+        if (round > 1) {
+          const lastTool = messages.findLast((m) => m.role === "tool");
+          stagedReceipts.push(lastTool.content);
+          const evId = lastTool.content.match(/evidenceId: (\S+)/)?.[1];
+          if (evId) stagedEvidenceIds.push(evId);
+        }
+        if (round <= targets.length) {
+          const target = targets[round - 1];
+          const className = path.basename(target, ".cs");
+          return {
+            visibleText: "",
+            diagnostics: [],
+            toolCalls: [{ id: `c${round}`, name: "write_file", arguments: { path: target, content: `public class ${className} {}\n` } }],
+          };
+        }
+        return {
+          visibleText: `Staged all targets (${stagedEvidenceIds.join(", ")}).`,
+          diagnostics: [],
+          toolCalls: [],
+        };
+      },
+    },
+  });
+
+  const { startRuntimeV2Child } = load("src/store/runtimeV2/executionSubagentRunner.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
+  const run = { sessionKey: `${workspace}:1`, sessionEpoch: "e1", turnId: "t1", runId: "r1", parentRunId: null, attemptId: "a1" };
+  const job = {
+    id: "child-multi-cache",
+    run: { ...run, runId: "child-multi-run", parentRunId: "r1" },
+    parentRunId: "r1",
+    scopeKey: "pool-abc",
+    taskKind: "implement",
+    accessMode: "write",
+    implementationOperation: "create",
+    implementationPlan: "Create A.cs, B.cs, and C.cs",
+    objective: "Create A.cs, B.cs, and C.cs",
+    successCriteria: "All three files staged",
+    allowedPaths: targets,
+    status: "running",
+    requestedAt: 1,
+    firstTokenAt: null,
+    closedAt: null,
+    summary: null,
+  };
+  let idSeq = 0;
+  const ports = {
+    context: { turnId: "t1", runWorkspace: workspace, runSessionKey: run.sessionKey, phaseLanguage: "en" },
+    live: createRuntimeV2LiveExecutionState(),
+    get: () => ({ config: {}, currentTurnExecutionConsent: { turnId: "t1", granted: true }, runtimeV2Checkpoints: {} }),
+    now: () => 1_000,
+    nextId: (prefix) => `${prefix}-${++idSeq}`,
+    lifecycleDeadlineAt: Date.now() + 30_000,
+    logStoreEvent() {},
+  };
+
+  const result = await startRuntimeV2Child(ports, job, new AbortController().signal);
+  assert.equal(result.status, "completed");
+  assert.equal(result.stagedMutations.length, 3);
+  assert.equal(stepTools.length, 4);
+  assert.ok(stepTools[0].length > 0);
+  for (let i = 1; i < stepTools.length; i += 1) {
+    assert.deepEqual(stepTools[i], stepTools[0], `step ${i + 1} tool schemas drifted`);
+  }
+
+  assert.equal(stagedReceipts.length, 3);
+  assert.match(
+    stagedReceipts[0],
+    /Remaining un-staged allowed targets: Assets\/Pool\/B\.cs, Assets\/Pool\/C\.cs\. Stage them or conclude with your staged evidence id\(s\)\./,
+  );
+  assert.doesNotMatch(stagedReceipts[0], /All assigned target files are now staged/);
+  assert.match(
+    stagedReceipts[1],
+    /Remaining un-staged allowed targets: Assets\/Pool\/C\.cs\. Stage them or conclude with your staged evidence id\(s\)\./,
+  );
+  assert.doesNotMatch(stagedReceipts[1], /All assigned target files are now staged/);
+  assert.match(
+    stagedReceipts[2],
+    /All assigned target files are now staged\. Do not call additional tools unless correcting a defect in a staged target; return your concise final summary now citing the staged evidence id\(s\)\./,
+  );
+  assert.doesNotMatch(stagedReceipts[2], /Remaining un-staged allowed targets:/);
+  assert.doesNotMatch(stagedReceipts[2], /stage another un-staged target/i);
+  for (const target of targets) {
+    assert.equal(fs.existsSync(path.join(workspace, target)), false);
+  }
+});

@@ -159,7 +159,7 @@ export async function stageRuntimeV2ChildMutation(input: {
       `evidenceId: ${input.evidenceId}`,
       `targets: ${targets.join(", ")}`,
       "effect: staged_only",
-      "The live workspace is unchanged. Conclude with this evidence id (or stage another un-staged target in your allowed_paths); the parent Runtime will revalidate and commit at join.",
+      "The live workspace is unchanged; the parent Runtime will revalidate and commit at join.",
     ].join("\n"),
     staged: {
       schemaVersion: "runtime-v2-staged-child-mutation.v1",

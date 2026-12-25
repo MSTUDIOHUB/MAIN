@@ -24,6 +24,8 @@ export interface RuntimeV2TurnTaskItem {
   /** Display link to an actual run_command receipt. Never scheduled or replayed. */
   readonly command?: string;
   readonly cwd?: string;
+  /** Factual runtime-derived explanation when an item is not completed. */
+  readonly statusReason?: string;
 }
 
 const VALID_TASK_STATUSES = new Set<RuntimeV2TurnTaskStatus>([

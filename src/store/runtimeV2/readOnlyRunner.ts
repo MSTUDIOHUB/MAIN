@@ -15,7 +15,7 @@ import {
   type RuntimeV2RunIdentity,
   type RuntimeV2TurnIdentity,
 } from "../../lib/runtime-v2";
-import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
+import { resolveFreshSubagentCapacityPolicy } from "../../lib/subagents";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import { resolveRuntimeV2VisibleRunnerKind } from "../../lib/runtimeEngineSelection";
 import type { ConversationTurn } from "../../lib/workflowModels";
@@ -27,7 +27,7 @@ import {
   createRuntimeV2ToolPort,
 } from "./executionPorts";
 import { createRuntimeV2ProjectionPort } from "./projectionPort";
-import { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
+import { runtimeV2TurnVisualAttachments } from "./executionValidationVisual";
 import { deriveProactiveCollaboration } from "./proactiveSubagents";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
 import { resolveRuntimeV2SessionEpoch } from "./sessionIdentity";
@@ -216,8 +216,8 @@ export async function runSubmitRuntimeV2ReadOnly(
       nextTaskId: () => input.get()._nextTaskId(),
       language: input.context.phaseLanguage,
       logStoreEvent: input.logStoreEvent,
-      getUnityGameViewAttachment: (aggregate) => runtimeV2UnityGameViewAttachment(
-        aggregate, identity.run, live.unityGameViewCapture, input.context.phaseLanguage,
+      getValidationVisualAttachments: (aggregate) => runtimeV2TurnVisualAttachments(
+        aggregate, identity.run, live, input.context.phaseLanguage,
       ),
     }),
     clockId: {
@@ -250,11 +250,12 @@ export async function runSubmitRuntimeV2ReadOnly(
       now, deadlineMs: input.deadlineMs,
       initial: existing ? { aggregate: existing.aggregate, revision: existing.revision } : undefined,
       blocked: () => live.permissionRejection,
-      decisionInput: (state) => {
+      decisionInput: async (state) => {
         if (strategy === "chat") return {};
-        const policy = resolveSubagentCapacityPolicy(input.get().config);
+        const policy = await resolveFreshSubagentCapacityPolicy(input.get().config);
         const preference = input.context.turnInputContextSignals.subagentPreference;
         const startedAt = state.events.find((event) => event.type === "run.started")?.at;
+        const settledJobIds = [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id);
         return {
           subagentPreference: preference,
           subagentCapacity: policy.maxActiveRequests, subagentRequestMode: policy.modelRequestMode,
@@ -264,7 +265,8 @@ export async function runSubmitRuntimeV2ReadOnly(
             baseline: input.context.projectBaselineContext, workspace, language: input.context.phaseLanguage, now: now(),
             lifecycleDeadlineAt: input.deadlineMs === undefined || startedAt === undefined ? undefined : startedAt + input.deadlineMs,
           }),
-          settledProactiveJobIds: [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id),
+          settledSubagentJobIds: settledJobIds,
+          settledProactiveJobIds: settledJobIds,
         };
       },
     });

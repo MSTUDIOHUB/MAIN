@@ -605,12 +605,12 @@ test("estimateLocalConcurrencyFromMemory scales across 16G/32G/64G/128G, overrid
   assert.equal(configured.recommendedSubagents, 7);
 
   const withOverride = configSlice.normalizeLocalConfig({ maxActiveRequests: 6 });
-  assert.equal(withOverride.maxActiveRequests, 6);
-  const preserved = configSlice.normalizeLocalConfig({ model: "other" }, withOverride);
-  assert.equal(preserved.maxActiveRequests, 6);
+  assert.equal("maxActiveRequests" in withOverride, false);
+  const preserved = configSlice.normalizeLocalConfig({ model: "other" }, { ...withOverride, maxActiveRequests: 6 });
+  assert.equal("maxActiveRequests" in preserved, false);
   const cleared = configSlice.normalizeLocalConfig(
     { ...withOverride, maxActiveRequests: undefined },
-    withOverride,
+    { ...withOverride, maxActiveRequests: 6 },
   );
   assert.equal("maxActiveRequests" in cleared, false);
 
@@ -1297,4 +1297,104 @@ test("executionProviderStream marks first token on completed prompt_progress wit
   callbacks.onLifecycle?.({ phase: "model_progress" });
   assert.equal(markCount, 2);
   assert.ok(timings.includes("first_model_progress"));
+});
+
+test("memory snapshot stays valid across a 10s turn without falling back to the 2-request fallback limit", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, parent, child, capacity } = pressureFixture({ available: 21 });
+  const config = localConfig();
+  const main = await parent();
+  const first = await child("warm-confirm");
+  first.markFirstToken();
+  assert.equal(capacity(), 6);
+  first.release();
+  main.release();
+  // Let the post-release background refresh settle before simulating a 10s gap between turns.
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Wait 10s between turns (below MEMORY_SNAPSHOT_TTL_MS = 15s, above old 4s TTL).
+  state.now += 10_000;
+  assert.equal(lanes.getModelLaneCapacityObservation(config).maxActiveRequests, 7);
+  assert.equal(capacity(), 6);
+  const readsBefore = state.reads;
+
+  await lanes.ensureFreshModelLaneMemorySnapshot(config);
+  assert.equal(state.reads, readsBefore, "fresh snapshot within 15s must not re-probe");
+  assert.equal(lanes.getModelLaneCapacityObservation(config).maxActiveRequests, 7);
+
+  // Past 15s TTL, snapshot expires and falls back until refreshed.
+  state.now += 5_001;
+  assert.equal(lanes.getModelLaneCapacityObservation(config).maxActiveRequests, 2);
+  await lanes.ensureFreshModelLaneMemorySnapshot(config);
+  assert.equal(state.reads, readsBefore + 1);
+  assert.equal(lanes.getModelLaneCapacityObservation(config).maxActiveRequests, 7);
+});
+
+test("ensureFreshModelLaneMemorySnapshot refreshes stale local snapshots, no-ops for fresh or cloud, and never throws", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, capacity } = pressureFixture({ available: 24, level: "normal" });
+  const config = localConfig();
+  const cloud = { ...config, activeProfile: "cloud" };
+
+  await lanes.ensureFreshModelLaneMemorySnapshot(null);
+  await lanes.ensureFreshModelLaneMemorySnapshot(undefined);
+  await lanes.ensureFreshModelLaneMemorySnapshot(cloud);
+  assert.equal(state.reads, 0);
+
+  await lanes.ensureFreshModelLaneMemorySnapshot(config);
+  assert.equal(state.reads, 1);
+  assert.equal(capacity(), 1);
+
+  // Still fresh at 10s -> no-op.
+  state.now += 10_000;
+  await lanes.ensureFreshModelLaneMemorySnapshot(config);
+  assert.equal(state.reads, 1);
+
+  // Stale at 15.001s -> refreshes even if probe fails, without throwing.
+  state.now += 5_001;
+  let failedReads = 0;
+  lanes.setModelLaneMemoryReaderForTests(async () => {
+    failedReads += 1;
+    throw new Error("probe unavailable");
+  });
+  await assert.doesNotReject(() => lanes.ensureFreshModelLaneMemorySnapshot(config));
+  assert.equal(failedReads, 1);
+
+  // Valid recovery afterward.
+  lanes.setModelLaneMemoryReaderForTests(async () => ({
+    total_bytes: 64 * 1024 ** 3,
+    available_bytes: 24 * 1024 ** 3,
+    pressure_level: "normal",
+  }));
+  await lanes.ensureFreshModelLaneMemorySnapshot(config);
+  assert.equal(capacity(), 1);
+});
+
+test("parent admission refreshes missing local memory and release refreshes stale local snapshots and updates active request count", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state } = pressureFixture({ available: 24, level: "normal" });
+  const config = localConfig();
+  assert.equal(lanes.getModelLaneActiveRequestCount(null), 0);
+  assert.equal(lanes.getModelLaneActiveRequestCount(undefined), 0);
+  assert.equal(lanes.getModelLaneActiveRequestCount(config), 0);
+
+  // Initially null snapshot: acquiring the sole parent must still kick off a background read.
+  const main = await lanes.acquireModelLane({
+    config,
+    contextLimit: 131_072,
+    requestTokenBudget: 10_000,
+    agentKind: "parent",
+    parentRunId: "r1",
+  });
+  assert.equal(lanes.getModelLaneActiveRequestCount(config), 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(state.reads, 1, "sole parent admission must refresh missing memory snapshot");
+
+  // Expire the snapshot while holding the parent lease, then release.
+  state.now += 15_001;
+  main.release();
+  assert.equal(lanes.getModelLaneActiveRequestCount(config), 0);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(state.reads, 2, "release of a local entry must refresh a stale memory snapshot");
+  assert.equal(lanes.getModelLaneCapacityObservation(config).maxActiveRequests, 2);
 });

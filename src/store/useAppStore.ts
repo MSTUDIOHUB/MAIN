@@ -336,6 +336,11 @@ import {
   stripRestoredUserChoiceControlText,
 } from "../lib/actionRequestRestore";
 import { getFilePreviewStrategy, isPreviewImage } from "../lib/filePreviewStrategy";
+import {
+  isValidationVisualSystemBlock,
+  sanitizeValidationVisualForPersist,
+  sanitizeValidationVisualImageForPersist,
+} from "../lib/validationVisual";
 import { normalizeExternalSkillSelections, type ExternalSkillSelection } from "../lib/externalSkillSelections";
 import { normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
 import {
@@ -7183,9 +7188,9 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
           ...(b.revertMessage ? { revertMessage: String(b.revertMessage) } : {}),
         };
       case "system": {
-        const [image] = b.variant === "unity_game_view_capture" && b.image?.kind === "image"
-          ? sanitizeUserContextItemsForPersist([b.image]) || []
-          : [];
+        const isValidationVisual = isValidationVisualSystemBlock(b);
+        const image = isValidationVisual ? sanitizeValidationVisualImageForPersist(b.image) : undefined;
+        const validationVisual = isValidationVisual ? sanitizeValidationVisualForPersist(b.validationVisual) : undefined;
         return {
           id: b.id,
           turnId: b.turnId,
@@ -7194,7 +7199,8 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
           content: String(b.content),
           ...(b.icon ? { icon: String(b.icon) } : {}),
           ...(b.variant ? { variant: b.variant } : {}),
-          ...(image?.thumbnailDataUrl?.startsWith("data:image/jpeg;base64,") ? { image } : {}),
+          ...(image ? { image } : {}),
+          ...(validationVisual ? { validationVisual } : {}),
           ...(b.planExecutionProgress
             ? { planExecutionProgress: normalizeStoredPlanExecutionProgressSnapshot(b.planExecutionProgress) || undefined }
             : {}),
@@ -9355,7 +9361,7 @@ const createAppState = (
   showFilePicker: false,
 
   setIsSettingsOpen: (v) => set({ isSettingsOpen: v }),
-  setSettingsTab: (tab) => set({ settingsTab: tab }),
+  setSettingsTab: (tab) => set({ settingsTab: tab === "context" ? "local" : tab }),
   setIsSkillsOpen: (v) => set({ isSkillsOpen: v }),
   setIsAddingSkill: (v) => set({ isAddingSkill: v }),
 
@@ -16476,7 +16482,7 @@ const createAppState = (
         });
       },
       startBlockingPreflight: (blockingPreflightEffect) => {
-        const hadFullAccess = state.fullAccess && !options?.suppressFullAccess && !remoteFeishu && !options?.remoteWebSubmission;
+        const hadFullAccess = state.fullAccess && !options?.suppressFullAccess && !remoteFeishu;
         const chatOwner = hadFullAccess && !blockingPreflightEffect.request.hasWorkspace
           ? resolveSubmissionSessionKey(state) : null;
         // A global resend has no durable FIFO claim. Only the same idle

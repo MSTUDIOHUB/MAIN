@@ -1,4 +1,5 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import { computeContextBudgets } from "../../lib/contextTrim";
 import { resolveReactiveContextLimit } from "../../lib/contextWindow";
 import { readWindowCharsForInputBudget, type RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
@@ -21,8 +22,15 @@ export class RuntimeV2InputRebuild extends Error {
     outputTokens: number; settings: StreamSettings; messages: AgentMessage[]; effects: RuntimeV2ProviderEffectFacts;
   }) {
     super("The provider rejected the request input.");
-    const { budget, tokens, outputTokens, settings, effects } = input;
+    const { budget, tokens, settings, effects } = input;
     const { contextLimit: reportedOrEstimate, reportedContextLimit } = resolveReactiveContextLimit(tokens, input.rejection);
+    // When no prior runtime budget existed (for example an unprobed cloud
+    // endpoint), scale the retry output reservation to the reported window so
+    // an unprobed 32k ceiling does not swallow a smaller provider context.
+    const outputTokens =
+      !budget && reportedContextLimit !== null
+        ? Math.min(input.outputTokens, computeContextBudgets(reportedContextLimit).outputBudget)
+        : input.outputTokens;
     // The fallback estimate is a fraction of the rejected INPUT. A reported
     // context window, in contrast, must also accommodate the entire answer.
     const inputBudget = Math.min(

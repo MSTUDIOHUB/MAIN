@@ -1,9 +1,15 @@
 import {
-  createCanvasNodeId, type CanvasBoard, type CanvasNode, type CanvasPoint, type CanvasReplySource,
+  createCanvasNodeId, type CanvasAssetMeta, type CanvasBoard, type CanvasNode, type CanvasPoint, type CanvasReplySource,
 } from "./canvasBoard";
 import { buildTable, tableToMarkdown } from "./canvasTable";
 import { isLocalNode, type LocalGraph } from "./canvasCompute";
 import { appendExperiment, experimentSnapshot, readComputation, readImpact, readStructure } from "./canvasExperiments";
+import {
+  formatValidationVisualFrameMarkdown,
+  formatValidationVisualMarkdown,
+  getValidationVisualSourceDescriptor,
+  type ValidationVisualEvidence,
+} from "./validationVisual";
 
 interface AnswerBase {
   /** Assigned by the Markdown projection, never by the provider. */
@@ -38,7 +44,27 @@ export interface CanvasExperiment extends AnswerBase {
   view: "compute" | "impact" | "structure";
   graph: LocalGraph;
 }
-export type CanvasAnswer = CanvasComparison | CanvasDiagram | CanvasAnswerTable | CanvasMermaid | CanvasExperiment;
+export interface CanvasValidationVisualFrame {
+  readonly id: string;
+  readonly evidence: ValidationVisualEvidence;
+  readonly previewDataUrl?: string;
+  readonly thumbnailDataUrl?: string;
+  readonly modelObservation?: string;
+  readonly assetMeta?: CanvasAssetMeta;
+}
+export interface CanvasValidationVisual extends AnswerBase {
+  view: "validation_visual";
+  frames: CanvasValidationVisualFrame[];
+  initialFrameId?: string;
+  language?: "zh" | "en";
+}
+export type CanvasAnswer =
+  | CanvasComparison
+  | CanvasDiagram
+  | CanvasAnswerTable
+  | CanvasMermaid
+  | CanvasExperiment
+  | CanvasValidationVisual;
 export interface CanvasAnswerTarget {
   source: CanvasReplySource;
   answer: CanvasAnswer;
@@ -132,6 +158,9 @@ export function canvasAnswerMarkdown(answer: CanvasAnswer, selected?: number, la
       break;
     case "mermaid":
       parts.push("```mermaid\n" + answer.code + "\n```");
+      break;
+    case "validation_visual":
+      return formatValidationVisualMarkdown(answer.title, answer.frames, selected, language);
   }
   return parts.filter(Boolean).join("\n\n");
 }
@@ -179,7 +208,7 @@ export function diagramPositions(diagram: CanvasDiagram, stepX = 338, stepY = 23
 }
 
 export function pinnedAnswerIds(board: CanvasBoard, source: CanvasReplySource, blockId: string): string[] {
-  return board.nodes.filter(node => (node.kind === "note" || node.kind === "table" || isLocalNode(node)) &&
+  return board.nodes.filter(node => (node.kind === "note" || node.kind === "table" || node.kind === "asset" || isLocalNode(node)) &&
     node.source?.sessionKey === source.sessionKey && node.source.turnId === source.turnId &&
     node.source.messageId === source.messageId && node.source.blockId === blockId).map(node => node.id);
 }
@@ -222,6 +251,64 @@ export function pinCanvasAnswer(
     visualEdges = [...(visualEdges ?? []), ...answer.edges.map(edge => ({
       id: createCanvasNodeId(), source: ids.get(edge.from)!, target: ids.get(edge.to)!, label: edge.label,
     }))];
+  } else if (answer.view === "validation_visual") {
+    const rowStepY = 340;
+    const noteOffsetX = 420;
+    const lang = answer.language ?? "zh";
+    answer.frames.forEach((frame, index) => {
+      const rowY = y + index * rowStepY;
+      const noteId = createCanvasNodeId();
+      const noteMarkdown = formatValidationVisualFrameMarkdown(frame, lang);
+      const sourceBadge = getValidationVisualSourceDescriptor(frame.evidence.source).badgeLabel[lang];
+      if (frame.assetMeta) {
+        const assetId = createCanvasNodeId();
+        added.push({
+          kind: "asset",
+          source,
+          id: assetId,
+          x,
+          y: rowY,
+          width: 380,
+          height: 280,
+          title: frame.evidence.title,
+          assetId: frame.assetMeta.assetId,
+          fileName: frame.assetMeta.fileName,
+          mime: frame.assetMeta.mime,
+          assetKind: frame.assetMeta.assetKind,
+          sizeBytes: frame.assetMeta.sizeBytes,
+          previewText: frame.assetMeta.previewText ?? null,
+        });
+        added.push({
+          kind: "note",
+          source,
+          id: noteId,
+          x: x + noteOffsetX,
+          y: rowY,
+          width: 380,
+          height: 280,
+          title: frame.evidence.title,
+          markdown: noteMarkdown,
+        });
+        visualEdges = [...(visualEdges ?? []), {
+          id: createCanvasNodeId(),
+          source: assetId,
+          target: noteId,
+          label: sourceBadge,
+        }];
+      } else {
+        added.push({
+          kind: "note",
+          source,
+          id: noteId,
+          x,
+          y: rowY,
+          width: 480,
+          height: 280,
+          title: frame.evidence.title,
+          markdown: noteMarkdown,
+        });
+      }
+    });
   } else {
     added.push({ kind: "note", id: createCanvasNodeId(), source, title: answer.title, x, y, width: 510, height: 340,
       markdown: "```mermaid\n" + answer.code + "\n```" });

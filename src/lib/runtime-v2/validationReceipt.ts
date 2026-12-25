@@ -28,6 +28,25 @@ export function isRuntimeV2FileVersion(version: string | null): boolean {
   return !!version && /^(?:(?:sha256-)?[a-f0-9]{64}|deleted(?::.+)?)$/.test(version);
 }
 
+/** Only `observation.recorded` and `read_file` tool receipts may supply a disk
+ * file version for `kind: "source"` evidence. Legacy checkpoints may carry bare
+ * `sha256-...` output hashes on non-`read_file` tools such as `grep_search`.
+ * When neither the scheduled command nor presentation records a tool name
+ * (legacy/synthetic fixtures), fall back to trusting the version check. */
+export function isRuntimeV2FileVersionSourceReceipt(
+  event: RuntimeV2Event,
+  commands?: ReadonlyMap<string, { readonly payload: Readonly<Record<string, unknown>> }>,
+): boolean {
+  if (event.type === "observation.recorded") return true;
+  if (event.type !== "tool.completed") return false;
+  const toolName = String(
+    commands?.get(event.idempotencyKey)?.payload.toolName ||
+      event.presentation?.toolName ||
+      "",
+  ).trim();
+  return !toolName || toolName === "read_file";
+}
+
 type WorkspaceChangeReceipt = Extract<RuntimeV2Event, { type: "tool.completed" | "subagent.completed" }>;
 const mutationReceiptsByLedger = new WeakMap<readonly RuntimeV2Event[], readonly WorkspaceChangeReceipt[]>();
 
@@ -99,11 +118,19 @@ export function deriveRuntimeV2WorkspaceNetChanges(
   const presentObservations = new Map<string, { version: string; sequence: number }>();
   const key = (target: string) => normalizeRuntimeV2FileIdentity(target, workspaceKey);
   const writes = new Set(runtimeV2WorkspaceChangeReceipts(aggregate));
+  const commands = new Map<string, { readonly payload: Readonly<Record<string, unknown>> }>();
+  for (const event of aggregate.events) {
+    if (event.type === "command.scheduled") commands.set(event.command.idempotencyKey, event.command);
+  }
   for (const receipt of aggregate.events) {
     if (receipt.sequence <= afterSequence) continue;
-    const observations = receipt.type === "observation.recorded" ? [receipt.evidence]
-      : receipt.type === "tool.completed" && receipt.status === "succeeded" && receipt.receiptOrigin !== "replayed"
-        ? receipt.evidence : [];
+    const observations = isRuntimeV2FileVersionSourceReceipt(receipt, commands)
+      ? receipt.type === "observation.recorded"
+        ? [receipt.evidence]
+        : receipt.type === "tool.completed" && receipt.status === "succeeded" && receipt.receiptOrigin !== "replayed"
+          ? receipt.evidence
+          : []
+      : [];
     for (const observation of observations) {
       if (observation.kind !== "source" || !isRuntimeV2FileVersion(observation.version)) continue;
       const path = key(observation.target);
@@ -259,7 +286,12 @@ export function runtimeV2ValidationHasObservedDrift(
 ): boolean {
   const pathFor = (target: string) => normalizeRuntimeV2FileIdentity(target, aggregate.turn?.workspaceKey);
   const validated = new Map(versions.map(version => [pathFor(version.target), version]));
+  const commands = new Map<string, { readonly payload: Readonly<Record<string, unknown>> }>();
+  for (const event of aggregate.events) {
+    if (event.type === "command.scheduled") commands.set(event.command.idempotencyKey, event.command);
+  }
   return aggregate.events.some(event => {
+    if (!isRuntimeV2FileVersionSourceReceipt(event, commands)) return false;
     const evidence = event.type === "observation.recorded" ? [event.evidence] :
       event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ? event.evidence : [];
     return evidence.some(item => {

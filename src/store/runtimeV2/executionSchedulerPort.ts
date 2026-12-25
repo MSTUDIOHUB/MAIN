@@ -31,13 +31,14 @@ import {
   closeNoActiveSubagentWaitCall,
   commitCompletedRuntimeV2ChildTransaction,
   formatRuntimeV2SubagentJoinResults,
+  handleEmptyRuntimeV2SubagentWait,
   recordRuntimeV2JoinedChildAnchor,
   writeRuntimeV2SettledBatchAnchor,
 } from "./executionSubagentJoin";
 import { runtimeV2ParentOverlapDiagnostics } from "./executionSubagentOverlap";
 import { directExecuteScopeForSubagent } from "./executionSubagentStaging";
 import type { RuntimeV2ChildResult } from "./executionTypes";
-import { promoteModelLaneSubagentDependency } from "../../lib/modelLaneCoordinator";
+import { ensureFreshModelLaneMemorySnapshot, promoteModelLaneSubagentDependency } from "../../lib/modelLaneCoordinator";
 import { canonicalJson } from "../../lib/canonicalJson";
 import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
@@ -180,7 +181,9 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
       if (!automaticReview && command.payload.proactiveKey && !command.payload.toolCallId) return null;
       if (typeof command.payload.optionalDelegationRejected === "string") rejectOptional(command, command.payload.optionalDelegationRejected);
       assertRuntimeV2SubagentScheduleRunway(input, command);
-      const automatic = automaticReview ? automaticReviewAdmission(command) : undefined;
+      const automatic = automaticReview
+        ? (await ensureFreshModelLaneMemorySnapshot(input.get().config), automaticReviewAdmission(command))
+        : undefined;
       if (automaticReview && !automatic) rejectOptional(command, "automatic_review_unavailable");
       const existingJobs = (aggregateForCurrentTurn(input)?.subagents || []).filter((job) =>
         job.parentRunId === command.run.runId
@@ -304,6 +307,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         const checkedSourceScope = checkedSourceScopes.delete(command.idempotencyKey);
         const unopenedJobs = jobs.filter(job => !input.live.childRuns.has(job.id));
         if (automaticReview && unopenedJobs.length) {
+          await ensureFreshModelLaneMemorySnapshot(input.get().config);
           const automatic = automaticReviewAdmission(command);
           const reason = !automatic ? "automatic_review_unavailable" :
             await defaultReadWorkspaceFileVersion(automatic.proof.target, automatic.workspace) !== automatic.proof.version ? "stale_source_evidence" : null;
@@ -387,15 +391,14 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
           : [];
         const automaticJoinReason = typeof command.payload.automaticJoinReason === "string" ? command.payload.automaticJoinReason : "";
         if (requestedJobIds.length > 0 && jobIds.length === 0) {
-          const activeTaskHandles = runSubagents
-            .filter((job) => job.status === "queued" || job.status === "running")
-            .map(runtimeV2SubagentModelHandle);
-          const detail = `wait_subagents did not match an active child task handle: ${requestedJobIds.join(", ")}. Active handles: ${activeTaskHandles.join(", ") || "none"}.`;
-          input.logStoreEvent("runtime_v2_subagent_reference_rejected", {
-            turnId: command.run.turnId, runId: command.run.runId, requestedJobIds, activeTaskHandles,
+          handleEmptyRuntimeV2SubagentWait({
+            ports: input,
+            command,
+            runSubagents,
+            runSubagentIds,
+            requestedJobIds,
           });
-          closeCollaborationToolCall(input, command, `SUBAGENT_WAIT_REJECTED [code=subagent_wait_handle_not_found]: ${detail} Continue independent parent work.`);
-          throw attachFailureReasonCode(new Error(detail), "subagent_wait_handle_not_found");
+          return [];
         }
         const hasToolCallId = typeof command.payload.toolCallId === "string" && command.payload.toolCallId.trim().length > 0;
         if (hasToolCallId && jobIds.length === 0 && requestedJobIds.length === 0) {

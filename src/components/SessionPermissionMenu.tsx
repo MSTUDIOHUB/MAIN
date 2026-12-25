@@ -43,7 +43,7 @@ const warningColor = "color-mix(in srgb, #e79416 55%, var(--surface-text-strong)
 // This component only presents choices. Each client confirms and applies its
 // own change against the current session, with the host as the authority.
 export function SessionPermissionMenu({
-  language, mode, globalChat, remote, running, disabledReason, open, onOpenChange, onSelect,
+  language, mode, globalChat, running, disabledReason, open, onOpenChange, onSelect,
 }: {
   language: "zh" | "en";
   mode: PermissionMode;
@@ -120,7 +120,6 @@ export function SessionPermissionMenu({
           <div className="permission-heading">{text.title}</div>
           {modes.map(option => {
             const [title, hint] = option === "full" && globalChat ? text.globalFull : text[option];
-            const desktopOnly = remote && option === "full";
             return (
               <button
                 key={option}
@@ -128,23 +127,23 @@ export function SessionPermissionMenu({
                 type="button"
                 data-testid={`composer-permissions-${option}`}
                 aria-pressed={option === mode}
-                disabled={desktopOnly || (running && option === "full")}
+                disabled={running && option === "full"}
                 onClick={() => {
                   dismiss();
                   if (option !== mode) onSelect(option);
                 }}
               >
                 <span>
-                  <strong style={option === "full" && !desktopOnly ? { color: warningColor } : undefined}>{title}</strong>
-                  <small>{desktopOnly ? text.desktopOnly : hint}</small>
+                  <strong style={option === "full" ? { color: warningColor } : undefined}>{title}</strong>
+                  <small>{hint}</small>
                 </span>
                 {option === mode && <IconCheck className="icon" aria-hidden="true" />}
               </button>
             );
           })}
           <div className="permission-note">
-            {globalChat && !remote && <div>{text.globalFolder}</div>}
-            {running && !remote && <div>{text.fullLocked}</div>}
+            {globalChat && <div>{text.globalFolder}</div>}
+            {running && <div>{text.fullLocked}</div>}
             {text.review}
           </div>
         </div>

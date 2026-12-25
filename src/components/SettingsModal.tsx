@@ -6,8 +6,8 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { RemoteControlSettings } from "./RemoteControlSettings";
 import WebSearchSettings from "./WebSearchSettings";
 import {
-  IconSettings, IconAppearance, IconClose, IconPlus, IconTrash, IconCloud, IconSave, IconCheck, IconGitHub, IconChevronDown, IconChevronUp,
-  IconParameter, IconTerminal, IconGauge, IconPackage, IconConnector, IconChat, IconPhone, IconFolder, IconFileText, IconInfo,
+  IconSettings, IconAppearance, IconClose, IconPlus, IconTrash, IconCloud, IconSave, IconCheck, IconGitHub, IconChevronDown, IconChevronUp, IconRefresh,
+  IconParameter, IconTerminal, IconPackage, IconConnector, IconChat, IconPhone, IconFolder, IconFileText, IconInfo,
 } from "./Icons";
 import "./SettingsModal.css";
 import {
@@ -68,7 +68,7 @@ import {
   copyDebugLogToClipboard,
   readDebugLogSnapshot,
 } from "../lib/debugLog";
-import { exportTextFile, getSystemMemory, spawnPty, type SystemMemoryInfo, writePty } from "../lib/ipc";
+import { exportTextFile, spawnPty, writePty } from "../lib/ipc";
 import { useAppStore } from "../store/useAppStore";
 import {
   createFeishuPairingCode,
@@ -86,10 +86,6 @@ import {
 } from "../lib/cloudServers";
 import { APP_ICON_ASSETS, applyAppIconVariant, normalizeAppIconVariant, type AppIconVariant } from "../lib/appIcon";
 import { CLOUD_EXPERIMENTAL_LOGIN_AVAILABLE } from "../lib/appConfig";
-import {
-  LOCAL_CONCURRENCY_HARD_CEILING,
-  estimateLocalConcurrencyFromMemory,
-} from "../lib/localConcurrencyEstimate";
 import ToggleSwitch from "./ToggleSwitch";
 import ManagedProjectRulesSettings from "./ManagedProjectRulesSettings";
 import AppearanceThemeSettings from "./AppearanceThemeSettings";
@@ -283,29 +279,18 @@ const SETTINGS_COPY = {
     viewReleaseNotes: "查看此版本发布说明",
     releaseNotesUnavailable: "此版本暂未提供更新说明，可打开发布页面查看。",
 
-    compressionLow: "省显存",
-    compressionBalanced: "均衡",
-    compressionLong: "长上下文",
-    compressionLowHint: "更早压缩，适合显存紧张",
-    compressionBalancedHint: "上下文与显存占用折中",
-    compressionLongHint: "更晚压缩，保留更多历史",
-    zoneLow: "省显存 / 更早压缩",
-    zoneBalanced: "均衡",
-    zoneLong: "长上下文 / 更晚压缩",
-    contextTriggerThreshold: "压缩触发阈值 (Token)",
-    estimatedContextVram: "预估上下文显存",
-    currentLimit: (tokens: string) => `当前上限约 ${tokens} Token`,
-    deviceMemory: "设备内存",
-    available: "可用",
-    maxBar: (value: string, hasSafety: boolean) => `满格约 ${value}${hasSafety ? "，已按当前可用内存预留安全余量" : ""}`,
-    contextTip: "此设置用于本地模型的背景压缩与上下文窗口。满格会参考当前可用内存动态计算，并预留约 1GB / 10% 安全余量。",
-
+    localConnectionTitle: "连接",
+    localConnectionDesc: "选择本地推理服务并指定要使用的模型。",
     providerEngine: "推理服务",
+    providerEngineDesc: "MAIN 通过该服务调用本地模型。",
     apiEndpoint: "API 地址",
+    apiEndpointDesc: "推理服务的 OpenAI 兼容接口地址。",
     apiKeyOptionalOmlx: "API Key",
     optionalOmlxAuth: "可选，OMLX 服务鉴权用",
     noAuthPlaceholder: "留空则不发送鉴权头",
     localModel: "本地模型",
+    localModelDesc: "从推理服务扫描已下载或已加载的模型。",
+    localExperimentalFirstResponseDesc: "识别意图的同时流式输出首轮回复，降低首字延迟。",
     localModelUnselected: "未选择模型",
     scanningModels: "正在扫描模型...",
     noModels: "未发现模型 — 请先启动本地推理服务",
@@ -387,6 +372,7 @@ const SETTINGS_COPY = {
     customHeadersCount: (count: number) => `当前将附加 ${count} 个自定义请求头`,
     advancedCompatibility: "详细设置",
     advancedCompatibilityDesc: "请求头、API format、工具协议、响应存储和推理强度等兼容项。",
+    localAdvancedCompatibilityDesc: "工具协议与流式兼容项。",
     reasoningEffort: "Reasoning Effort",
     reasoningEffortDesc: "建议保持 None，响应最快且不容易触发云端 524；只有复杂推理任务再手动切到 High / XHigh。",
     disableResponseStorage: "Disable Response Storage",
@@ -532,29 +518,18 @@ const SETTINGS_COPY = {
     viewReleaseNotes: "Open this version's release notes",
     releaseNotesUnavailable: "Release notes are not available for this version. Open its release page for details.",
 
-    compressionLow: "Memory Saver",
-    compressionBalanced: "Balanced",
-    compressionLong: "Long Context",
-    compressionLowHint: "Compress earlier for tighter VRAM budgets",
-    compressionBalancedHint: "Balance context retention and VRAM use",
-    compressionLongHint: "Compress later and keep more history",
-    zoneLow: "Memory saver / earlier compression",
-    zoneBalanced: "Balanced",
-    zoneLong: "Long context / later compression",
-    contextTriggerThreshold: "Compression Trigger (Tokens)",
-    estimatedContextVram: "Estimated Context VRAM",
-    currentLimit: (tokens: string) => `Current limit is about ${tokens} tokens`,
-    deviceMemory: "Device Memory",
-    available: "available",
-    maxBar: (value: string, hasSafety: boolean) => `Full scale is about ${value}${hasSafety ? ", with a safety margin reserved from current available memory" : ""}`,
-    contextTip: "This setting controls local-model background compression and context window size. Full scale is calculated from current available memory with about 1 GB / 10% reserved as a safety margin.",
-
+    localConnectionTitle: "Connection",
+    localConnectionDesc: "Choose a local inference service and the model to use.",
     providerEngine: "Provider Engine",
+    providerEngineDesc: "MAIN calls local models through this service.",
     apiEndpoint: "API Endpoint",
+    apiEndpointDesc: "OpenAI-compatible endpoint of the inference service.",
     apiKeyOptionalOmlx: "API Key",
     optionalOmlxAuth: "optional, for OMLX service auth",
     noAuthPlaceholder: "Leave blank to skip the auth header",
     localModel: "Local Model",
+    localModelDesc: "Models scanned from the inference service.",
+    localExperimentalFirstResponseDesc: "Streams the first reply while detecting intent to reduce time to first token.",
     localModelUnselected: "No model selected",
     scanningModels: "Scanning models...",
     noModels: "No models found - start the local inference service first",
@@ -636,6 +611,7 @@ const SETTINGS_COPY = {
     customHeadersCount: (count: number) => `${count} custom header(s) will be attached`,
     advancedCompatibility: "Detailed Settings",
     advancedCompatibilityDesc: "Headers, API format, tool protocol, response storage, and reasoning compatibility options.",
+    localAdvancedCompatibilityDesc: "Tool protocol and streaming compatibility options.",
     reasoningEffort: "Reasoning Effort",
     reasoningEffortDesc: "Keep this at None for the fastest responses and fewer cloud 524s. Switch to High / XHigh only for complex reasoning tasks.",
     disableResponseStorage: "Disable Response Storage",
@@ -2269,8 +2245,6 @@ export default function SettingsModal({
   } | null>(null);
   const [cloudSaveMsg, setCloudSaveMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [localFetchMsg, setLocalFetchMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
-  const [systemMemory, setSystemMemory] = useState<SystemMemoryInfo | null>(null);
-  const [systemMemoryLoading, setSystemMemoryLoading] = useState(false);
   const [draftAppIconVariant, setDraftAppIconVariant] = useState<AppIconVariant>(() => normalizeAppIconVariant(config.appIconVariant));
   const [appIconApplyMsg, setAppIconApplyMsg] = useState<{ text: string; type: 'warning' } | null>(null);
   const [isApplyingAppIcon, setIsApplyingAppIcon] = useState(false);
@@ -2393,29 +2367,10 @@ export default function SettingsModal({
     return () => clearTimeout(timer);
   }, [localFetchMsg]);
 
-  // Fetch system memory whenever settings opens or the context tab becomes active, so estimates reflect current memory.
-  useEffect(() => {
-    if (!isOpen) return;
-    let cancelled = false;
-    setSystemMemoryLoading(true);
-    getSystemMemory()
-      .then((memory) => {
-        if (!cancelled) setSystemMemory(memory);
-      })
-      .catch(() => {
-        if (!cancelled) setSystemMemory(null);
-      })
-      .finally(() => {
-        if (!cancelled) setSystemMemoryLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, settingsTab === "context"]);
-
   const handleProviderChange = (e) => {
     if (!canChangeCurrentModel) return;
     const provider = e.target.value;
+    if (provider === config.local.provider) return;
     skipNextLocalModelAutoPickRef.current = true;
     const endpoint = getDefaultLocalProviderEndpoint(provider, config.local.endpoint);
     setConfig({
@@ -2426,23 +2381,10 @@ export default function SettingsModal({
         endpoint,
         model: "",
         toolProtocol: getDefaultLocalToolProtocol(provider),
+        reasoningMode: "auto",
+        reasoningEffort: "auto",
       },
     });
-  };
-
-  const getVramEstimate = (tokens) => {
-    const mb = (tokens / 1000) * 130;
-    if (mb >= 1024) return { text: `~${(mb / 1024).toFixed(1)} GB`, value: mb };
-    return { text: `~${Math.round(mb)} MB`, value: mb };
-  };
-
-  const getTokensForKvCacheGb = (gb: number) => Math.max(4096, Math.floor((gb * 1024 / 130) * 1000 / 4096) * 4096);
-
-  // Get pressure color based on slider position (0 = blue/safe, 1 = red/danger)
-  const getPressureColor = (ratio: number) => {
-    if (ratio < 0.4) return { main: '#60a5fa', glow: 'rgba(96,165,250,0.3)' };
-    if (ratio < 0.7) return { main: '#a78bfa', glow: 'rgba(167,139,250,0.3)' };
-    return { main: '#f97316', glow: 'rgba(249,115,22,0.3)' };
   };
 
   const fetchModels = useCallback(async (endpointOverride?: string, providerOverride?: string) => {
@@ -3556,255 +3498,12 @@ export default function SettingsModal({
     updateCloudDraftServer,
   ]);
 
-  // ── VRAM slider calculations ──
-  const contextMin = 4096;
-  const defaultContextMax = 131072;
-  const absoluteContextMax = 262144;
-  const availableGb = systemMemory?.available_bytes
-    ? systemMemory.available_bytes / 1024 ** 3
-    : systemMemory?.available_gb;
-  const safeKvCacheGb = availableGb
-    ? Math.max(0.5, Math.min(Math.max(availableGb - 1, 0.5), availableGb * 0.9))
-    : null;
-  const memoryBasedContextMax = safeKvCacheGb
-    ? getTokensForKvCacheGb(safeKvCacheGb)
-    : defaultContextMax;
-  const contextMax = Math.max(contextMin, Math.min(absoluteContextMax, memoryBasedContextMax));
-  const displayedContextLimit = Math.min(config.local.contextLimit, contextMax);
-  const contextRatio = (displayedContextLimit - contextMin) / Math.max(1, contextMax - contextMin);
-  const pressure = getPressureColor(contextRatio);
-  const vramInfo = getVramEstimate(displayedContextLimit);
-  const maxTokensAtMax = contextMax;
-  const tokenReduction = Math.max(0, Math.round((1 - displayedContextLimit / maxTokensAtMax) * 100));
-  const maxVramInfo = getVramEstimate(contextMax);
-  const compressionLabel = contextRatio < 0.3 ? copy.compressionLow : contextRatio < 0.7 ? copy.compressionBalanced : copy.compressionLong;
-  const compressionHint = contextRatio < 0.3
-    ? copy.compressionLowHint
-    : contextRatio < 0.7
-      ? copy.compressionBalancedHint
-      : copy.compressionLongHint;
-  const vramGb = vramInfo.value / 1024;
-  const vramRatio = safeKvCacheGb ? Math.min(vramGb / safeKvCacheGb, 1) : Math.min(vramGb / 32, 1);
-
-  useEffect(() => {
-    if (!systemMemory || config.local.contextLimit <= contextMax) return;
-    setConfig({ ...config, local: { ...config.local, contextLimit: contextMax } });
-  }, [config, contextMax, setConfig, systemMemory]);
-
-  const totalMemoryBytes =
-    systemMemory?.total_bytes ??
-    (systemMemory?.total_gb ? systemMemory.total_gb * 1024 ** 3 : null);
-  const availableMemoryBytes =
-    systemMemory?.available_bytes ??
-    (systemMemory?.available_gb != null ? systemMemory.available_gb * 1024 ** 3 : null);
-  const concurrencyInputs = {
-    totalBytes: totalMemoryBytes,
-    availableBytes: availableMemoryBytes,
-    contextLimit: displayedContextLimit,
-    pressureLevel: systemMemory?.pressure_level,
-  };
-  const concurrencyEstimate = estimateLocalConcurrencyFromMemory({
-    ...concurrencyInputs,
-    configuredMaxActiveRequests: config.local.maxActiveRequests,
-  });
-  const autoConcurrencyEstimate = estimateLocalConcurrencyFromMemory(concurrencyInputs);
-  const configuredConcurrencyValue = config.local?.maxActiveRequests;
-  const localConcurrencySelectValue =
-    typeof configuredConcurrencyValue === "number" &&
-    Number.isSafeInteger(configuredConcurrencyValue) &&
-    configuredConcurrencyValue > 0
-      ? String(Math.min(LOCAL_CONCURRENCY_HARD_CEILING, configuredConcurrencyValue))
-      : "";
-  const localConcurrencyManualTotals = Array.from(
-    { length: LOCAL_CONCURRENCY_HARD_CEILING - 1 },
-    (_, index) => index + 2,
-  );
-  const formatSubagentUnit = (count: number) => (count === 1 ? "subagent" : "subagents");
-  const systemMemoryText =
-    concurrencyEstimate.availableGb !== null && concurrencyEstimate.totalGb !== null
-      ? language === "zh"
-        ? `可用 ${concurrencyEstimate.availableGb.toFixed(1)} GB / 总计 ${concurrencyEstimate.totalGb.toFixed(1)} GB`
-        : `${concurrencyEstimate.availableGb.toFixed(1)} GB avail / ${concurrencyEstimate.totalGb.toFixed(1)} GB total`
-      : concurrencyEstimate.availableGb !== null
-        ? language === "zh"
-          ? `可用 ${concurrencyEstimate.availableGb.toFixed(1)} GB`
-          : `${concurrencyEstimate.availableGb.toFixed(1)} GB avail`
-        : systemMemoryLoading
-          ? language === "zh"
-            ? "正在检测系统内存..."
-            : "Detecting system memory..."
-          : language === "zh"
-            ? "暂未获取到系统内存（使用保守默认）"
-            : "System memory unavailable (using default)";
-  const concurrencyEstimateText =
-    concurrencyEstimate.source === "configured"
-      ? language === "zh"
-        ? `手动上限 ${concurrencyEstimate.recommendedSubagents} 个并发子智能体（总模型并发 ${concurrencyEstimate.totalRequestsLimit} 路，含主体 1 路）`
-        : `Manual cap of ${concurrencyEstimate.recommendedSubagents} concurrent ${formatSubagentUnit(concurrencyEstimate.recommendedSubagents)} (${concurrencyEstimate.totalRequestsLimit} total model requests, incl. parent)`
-      : language === "zh"
-        ? `预估可并行 ${concurrencyEstimate.recommendedSubagents} 个子智能体（总模型并发 ${concurrencyEstimate.totalRequestsLimit} 路，含主体 1 路）`
-        : `Est. ${concurrencyEstimate.recommendedSubagents} concurrent ${formatSubagentUnit(concurrencyEstimate.recommendedSubagents)} (${concurrencyEstimate.totalRequestsLimit} total model requests, incl. parent)`;
-  const autoCount = autoConcurrencyEstimate.recommendedSubagents;
-  const manualNote = concurrencyEstimate.source !== "configured" ? ""
-    : language === "zh"
-      ? `自动模式当前预估 ${autoCount} 个子智能体。`
-      : `Auto currently estimates ${autoCount} ${formatSubagentUnit(autoCount)}. `;
-  const pressureLevel = systemMemory?.pressure_level;
-  const concurrencyNoteText = manualNote + (
-    pressureLevel === "warning" || pressureLevel === "critical"
-      ? language === "zh"
-        ? `系统内存压力已达${pressureLevel === "warning" ? "警告" : "严重"}级别。MAIN 暂停新增子智能体，压力恢复正常后会重新评估。`
-        : `Memory pressure is at the ${pressureLevel} level. MAIN will reassess concurrency when pressure returns to normal.`
-      : pressureLevel === "normal"
-        ? language === "zh"
-          ? "内存压力正常，自动模式可先尝试 1 个子智能体，再根据内存压力和实际用量变化调整并发。"
-          : "Memory pressure is normal. Auto can try one subagent first, then adjust concurrency as memory pressure and usage change."
-        : language === "zh"
-          ? "系统未提供内存压力等级。MAIN 优先按可用内存估算并发，运行时随实际用量调整。"
-          : "Memory pressure is unavailable. MAIN uses available memory when possible and adjusts concurrency as usage changes."
-  );
-  const handleLocalConcurrencyChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    if (isModelRuntimeLocked) return;
-    const rawValue = e.target.value;
-    const parsed = rawValue === "" ? undefined : Number(rawValue);
-    const nextMaxActiveRequests =
-      parsed !== undefined && Number.isSafeInteger(parsed) && parsed > 0
-        ? Math.min(LOCAL_CONCURRENCY_HARD_CEILING, parsed)
-        : undefined;
-    setConfig((prev: any) => ({
-      ...prev,
-      local: {
-        ...(prev.local || {}),
-        maxActiveRequests: nextMaxActiveRequests,
-      },
-    }));
-  };
-
-  // ── Context tab content (shared component) ──
-  const contextTabContent = (
-    <div className="settings-page">
-      <section className="settings-group">
-        <h4 className="settings-heading">{language === "zh" ? "上下文窗口" : "Context window"}</h4>
-        <div className="settings-card">
-          <div className="settings-row">
-            <div>
-              <p className="settings-help">{language === "zh" ? "当前模型的上下文上限" : "Current model context limit"}</p>
-              <p className="mt-1 text-base font-semibold tabular-nums text-[var(--surface-text-strong)]">≈ {displayedContextLimit.toLocaleString()} tokens</p>
-            </div>
-            <span className="settings-status is-success">{language === "zh" ? "自动管理" : "Managed automatically"}</span>
-          </div>
-          <div className="settings-block">
-            <div>
-              <p className="settings-label">{language === "zh" ? "文件读取" : "File reads"}</p>
-              <p className="settings-help">
-                {language === "zh" ? "根据剩余 Token 动态分页大文件，避免单次读取耗尽上下文预算。" : "Automatically windows large reads that would consume too much of the remaining context budget."}
-              </p>
-            </div>
-            <div>
-              <p className="settings-label">{language === "zh" ? "渐进压缩" : "Progressive compaction"}</p>
-              <p className="settings-help">
-                {language === "zh" ? "在上下文压力升高时自动精简工具日志与重复回显。" : "Strips redundant tool logs automatically as context pressure rises."}
-              </p>
-            </div>
-            <div>
-              <p className="settings-label">{language === "zh" ? "任务状态保留" : "Task state"}</p>
-              <p className="settings-help">
-                {language === "zh" ? "压缩旧记录时保留结构化任务状态，减少长回合丢失关键上下文。" : "Preserves structured task state while older history is compacted."}
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
-      <section className="settings-group">
-        <h4 className="settings-heading">{language === "zh" ? "本地子智能体并发" : "Local subagent concurrency"}</h4>
-        <div className="settings-card">
-          <div className="settings-block">
-            <div className="settings-columns">
-              <div>
-                <p className="settings-help">{language === "zh" ? "系统内存" : "System memory"}</p>
-                <p data-testid="context-system-memory" className="settings-label tabular-nums">{systemMemoryText}</p>
-              </div>
-              <div>
-                <p className="settings-help">{language === "zh" ? "并发估算" : "Estimated concurrency"}</p>
-                <p data-testid="context-concurrency-estimate" className="settings-label">{concurrencyEstimateText}</p>
-              </div>
-            </div>
-            <p data-testid="context-concurrency-note" className="settings-help">{concurrencyNoteText}</p>
-          </div>
-          <div className="settings-block">
-            <label htmlFor="local-concurrency-select" className="settings-label">
-              {language === "zh" ? "并发上限" : "Concurrency limit"}
-            </label>
-            <select
-              id="local-concurrency-select"
-              data-testid="local-concurrency-select"
-              value={localConcurrencySelectValue}
-              disabled={isModelRuntimeLocked}
-              title={isModelRuntimeLocked ? modelRuntimeLockText : undefined}
-              onChange={handleLocalConcurrencyChange}
-              className="settings-field"
-            >
-              <option value="">
-                {language === "zh"
-                  ? `自动（推荐，当前预估 ${autoConcurrencyEstimate.recommendedSubagents} 个子智能体）`
-                  : `Auto (Recommended, est. ${autoConcurrencyEstimate.recommendedSubagents} ${formatSubagentUnit(autoConcurrencyEstimate.recommendedSubagents)})`}
-              </option>
-              <option value="1">
-                {language === "zh"
-                  ? "仅串行（0 个并发子智能体 / 总并发 1）"
-                  : "Serialized only (0 concurrent subagents / 1 total)"}
-              </option>
-              {localConcurrencyManualTotals.map((total) => {
-                const concurrentSubagents = total - 1;
-                return (
-                  <option key={total} value={String(total)}>
-                    {language === "zh"
-                      ? `最多 ${concurrentSubagents} 个并发子智能体（总并发 ${total}）`
-                      : `Up to ${concurrentSubagents} concurrent ${formatSubagentUnit(concurrentSubagents)} (${total} total)`}
-                  </option>
-                );
-              })}
-            </select>
-            <p className="settings-help">
-              {language === "zh"
-                ? "内存压力达到警告或严重级别时，即使设置了手动上限，MAIN 也会暂停新增子智能体。"
-                : "MAIN pauses new subagents at warning or critical memory pressure, even with a manual cap."}
-            </p>
-            {isModelRuntimeLocked && (
-              <p data-testid="context-concurrency-lock-notice" className="settings-notice">
-                {modelRuntimeLockText}
-              </p>
-            )}
-            {config.activeProfile === "cloud" && (
-              <p data-testid="context-concurrency-cloud-note" className="settings-help">
-                {language === "zh"
-                  ? "提示：当前活跃配置为 Cloud，此并发设置仅在使用 Local 本地模型时生效。"
-                  : "Note: Cloud profile is active; this concurrency setting applies only to the Local profile."}
-              </p>
-            )}
-          </div>
-        </div>
-      </section>
-    </div>
-  );
-
   const navigationRef = useRef<HTMLElement>(null);
-  React.useLayoutEffect(() => {
-    const nav = navigationRef.current;
-    if (!nav) return;
-    const revealPage = () => nav.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    revealPage();
-    const observer = new ResizeObserver(revealPage);
-    observer.observe(nav);
-    return () => observer.disconnect();
-  }, [isOpen, settingsTab, language]);
-
   const tabs = [
     { id: "general", title: t.general, icon: IconParameter },
     { id: "appearance", title: language === "zh" ? "外观" : "Appearance", icon: IconAppearance },
     { id: "local", title: t.localSetup, icon: IconTerminal },
     { id: "cloud", title: t.cloudSetup, icon: IconCloud },
-    { id: "context", title: t.contextSetup, icon: IconGauge },
     { id: "unity", title: unityIntegrationTitle[language], icon: IconPackage, groupStart: true },
     { id: "mcp", title: copy.mcpServerTitle, icon: IconConnector },
     { id: "im", title: t.imAdapters, icon: IconChat },
@@ -3813,8 +3512,24 @@ export default function SettingsModal({
     { id: "debug", title: t.debugLog, icon: IconFileText },
     { id: "about", title: t.about, icon: IconInfo },
   ];
-  const isModelPage = settingsTab === "cloud" || settingsTab === "local";
-  const profileActive = config.activeProfile === settingsTab;
+  const resolvedSettingsTab = tabs.some(tab => tab.id === settingsTab) ? settingsTab : "local";
+  useEffect(() => {
+    if (isOpen && resolvedSettingsTab !== settingsTab) {
+      setSettingsTab(resolvedSettingsTab);
+    }
+  }, [isOpen, resolvedSettingsTab, setSettingsTab, settingsTab]);
+  React.useLayoutEffect(() => {
+    const nav = navigationRef.current;
+    if (!nav) return;
+    const revealPage = () => nav.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    revealPage();
+    const observer = new ResizeObserver(revealPage);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [isOpen, resolvedSettingsTab, language]);
+
+  const isModelPage = resolvedSettingsTab === "cloud" || resolvedSettingsTab === "local";
+  const profileActive = config.activeProfile === resolvedSettingsTab;
 
   return isOpen ? (
     <div className="settings-overlay">
@@ -3828,8 +3543,8 @@ export default function SettingsModal({
                 key={id}
                 data-testid={`settings-tab-${id}`}
                 data-group-start={groupStart}
-                aria-current={settingsTab === id ? "page" : undefined}
-                className={settingsTab === id ? "theme-bg" : undefined}
+                aria-current={resolvedSettingsTab === id ? "page" : undefined}
+                className={resolvedSettingsTab === id ? "theme-bg" : undefined}
                 onClick={() => setSettingsTab(id)}
               >
                 <Icon className="size-[17px]" aria-hidden="true" />
@@ -3838,13 +3553,13 @@ export default function SettingsModal({
             ))}
           </nav>
         </div>
-        <div className="settings-content" key={settingsTab} data-testid="settings-content" aria-labelledby="settings-page-title">
+        <div className="settings-content" key={resolvedSettingsTab} data-testid="settings-content" aria-labelledby="settings-page-title">
           <div className="settings-topbar">
-            <h3 id="settings-page-title">{tabs.find(tab => tab.id === settingsTab)?.title}</h3>
+            <h3 id="settings-page-title">{tabs.find(tab => tab.id === resolvedSettingsTab)?.title}</h3>
             {isModelPage && (
               <button
-                data-testid={`${settingsTab}-active-profile-button`}
-                onClick={() => canChangeCurrentModel && setConfig({ ...config, activeProfile: settingsTab })}
+                data-testid={`${resolvedSettingsTab}-active-profile-button`}
+                onClick={() => canChangeCurrentModel && setConfig({ ...config, activeProfile: resolvedSettingsTab })}
                 disabled={!canChangeCurrentModel}
                 aria-pressed={profileActive}
                 title={!canChangeCurrentModel ? modelRuntimeLockText : undefined}
@@ -3859,7 +3574,7 @@ export default function SettingsModal({
             </button>
           </div>
             {/* GENERAL SETTINGS */}
-            {settingsTab === 'general' && (
+            {resolvedSettingsTab === 'general' && (
               <div className="settings-page">
                 <section className="settings-card">
                   <div className="settings-row is-responsive">
@@ -3924,7 +3639,7 @@ export default function SettingsModal({
               </div>
             )}
 
-            {settingsTab === 'appearance' && (
+            {resolvedSettingsTab === 'appearance' && (
               <div className="settings-page">
                 <AppearanceThemeSettings
                   config={config}
@@ -3979,7 +3694,7 @@ export default function SettingsModal({
             )}
 
             {/* ABOUT / UPDATES */}
-            {settingsTab === 'about' && (
+            {resolvedSettingsTab === 'about' && (
               <div className="settings-page">
                 <p className="settings-help">{copy.aboutDesc}</p>
                 <div className="settings-card">
@@ -4053,141 +3768,207 @@ export default function SettingsModal({
             )}
 
             {/* LOCAL AI SETTINGS */}
-            {settingsTab === 'local' && (
+            {resolvedSettingsTab === 'local' && (
               <div className="settings-page">
                 {isModelRuntimeLocked && (
                   <p data-testid="model-runtime-lock-notice" className="settings-notice">
                     {modelRuntimeLockText}
                   </p>
                 )}
-                <section className="settings-card settings-block">
-                  <div>
-                    <label className="block settings-label mb-2">{copy.providerEngine}</label>
-                    <select aria-label={copy.providerEngine} data-testid="local-provider-select" value={config.local.provider} onChange={handleProviderChange} disabled={!canChangeCurrentModel} className="settings-field">
-                      <option value="LM Studio">LM Studio</option>
-                      <option value="Ollama">Ollama</option>
-                      <option value="OMLX">OMLX (MLX for Mac)</option>
-                    </select>
+                <div className="settings-group">
+                  <div className="settings-section-head">
+                    <h4 className="settings-heading">{copy.localConnectionTitle}</h4>
+                    <p className="settings-help">{copy.localConnectionDesc}</p>
                   </div>
-                  <div>
-                    <label className="block settings-label mb-2">{copy.apiEndpoint}</label>
-                    <input aria-label={copy.apiEndpoint} data-testid="local-endpoint-input" type="text" value={config.local.endpoint} disabled={!canChangeCurrentModel} onChange={(e) => setConfig({ ...config, local: { ...config.local, endpoint: e.target.value } })} className="settings-field font-mono" />
-                  </div>
-                  {config.local.provider === "OMLX" && (
-                    <div>
-                      <label className="block settings-label mb-2">{copy.apiKeyOptionalOmlx} <span className="text-[var(--settings-muted)] font-normal">({copy.optionalOmlxAuth})</span></label>
-                      <input aria-label={copy.apiKeyOptionalOmlx}
-                        type="password"
-                        value={config.local.apiKey || ""}
-                        disabled={!canChangeCurrentModel}
-                        onChange={(e) => setConfig({ ...config, local: { ...config.local, apiKey: e.target.value } })}
-                        placeholder={copy.noAuthPlaceholder}
-                        className="settings-field font-mono"
-                      />
+                  <section className="settings-card">
+                    <div className="settings-pref">
+                      <div className="settings-pref__info">
+                        <label htmlFor="local-provider-select" className="settings-pref__title">{copy.providerEngine}</label>
+                        <p className="settings-pref__desc">{copy.providerEngineDesc}</p>
+                      </div>
+                      <div className="settings-pref__control">
+                        <select
+                          id="local-provider-select"
+                          aria-label={copy.providerEngine}
+                          data-testid="local-provider-select"
+                          value={config.local.provider}
+                          onChange={handleProviderChange}
+                          disabled={!canChangeCurrentModel}
+                          className="settings-field"
+                        >
+                          <option value="LM Studio">LM Studio</option>
+                          <option value="Ollama">Ollama</option>
+                          <option value="OMLX">OMLX (MLX for Mac)</option>
+                        </select>
+                      </div>
                     </div>
-                  )}
-                  {/* Auto-detected model selector */}
-                  <div>
-                    <label className="block settings-label mb-2">{copy.localModel}</label>
-                    <div className="flex gap-2">
-                      <select
-                        aria-label={copy.localModel} data-testid="local-model-select"
-                        value={config.local.model || ""}
-                        onChange={(e) => setConfig({ ...config, local: { ...config.local, model: e.target.value } })}
-                        disabled={isFetchingModels || !canChangeCurrentModel}
-                        className="settings-field flex-1 basis-48"
-                      >
-                        {isFetchingModels ? (
-                          <option value="">{copy.scanningModels}</option>
-                        ) : availableModels.length === 0 ? (
-                          <option value="">{copy.noModels}</option>
-                        ) : (
-                          <>
-                            <option value="">{copy.localModelUnselected}</option>
-                            {availableModels.map(m => (<option key={m} value={m}>{m}</option>))}
-                          </>
-                        )}
-                      </select>
-                      <button
-                        onClick={() => fetchModels()}
-                        disabled={isFetchingModels || !canChangeCurrentModel}
-                        className="settings-button"
-                      >
-                        {isFetchingModels ? copy.mcpScanning : copy.scanModels}
-                      </button>
+
+                    <div className="settings-pref">
+                      <div className="settings-pref__info">
+                        <label htmlFor="local-endpoint-input" className="settings-pref__title">{copy.apiEndpoint}</label>
+                        <p className="settings-pref__desc">{copy.apiEndpointDesc}</p>
+                      </div>
+                      <div className="settings-pref__control">
+                        <input
+                          id="local-endpoint-input"
+                          aria-label={copy.apiEndpoint}
+                          data-testid="local-endpoint-input"
+                          type="text"
+                          value={config.local.endpoint}
+                          disabled={!canChangeCurrentModel}
+                          onChange={(e) => setConfig({ ...config, local: { ...config.local, endpoint: e.target.value } })}
+                          className="settings-field font-mono"
+                        />
+                      </div>
                     </div>
-                    {localFetchMsg && (
-                      <p className={`mt-2 text-[12px] ${localFetchMsg.type === 'error' ? 'text-[var(--settings-danger)]' : 'text-[var(--settings-success)]'}`}>
-                        {localFetchMsg.text}
-                      </p>
+
+                    {config.local.provider === "OMLX" && (
+                      <div className="settings-pref">
+                        <div className="settings-pref__info">
+                          <label htmlFor="local-api-key-input" className="settings-pref__title">{copy.apiKeyOptionalOmlx}</label>
+                          <p className="settings-pref__desc">{copy.optionalOmlxAuth}</p>
+                        </div>
+                        <div className="settings-pref__control">
+                          <input
+                            id="local-api-key-input"
+                            aria-label={copy.apiKeyOptionalOmlx}
+                            type="password"
+                            value={config.local.apiKey || ""}
+                            disabled={!canChangeCurrentModel}
+                            onChange={(e) => setConfig({ ...config, local: { ...config.local, apiKey: e.target.value } })}
+                            placeholder={copy.noAuthPlaceholder}
+                            className="settings-field font-mono"
+                          />
+                        </div>
+                      </div>
                     )}
-                  </div>
-                </section>
+
+                    {/* Auto-detected model selector */}
+                    <div className="settings-pref is-wide">
+                      <div className="settings-pref__info">
+                        <label htmlFor="local-model-select" className="settings-pref__title">{copy.localModel}</label>
+                        <p className="settings-pref__desc">{copy.localModelDesc}</p>
+                        {localFetchMsg && (
+                          <p className={`settings-pref__feedback ${localFetchMsg.type === 'error' ? 'is-error' : 'is-success'}`}>
+                            {localFetchMsg.text}
+                          </p>
+                        )}
+                      </div>
+                      <div className="settings-pref__control">
+                        <select
+                          id="local-model-select"
+                          aria-label={copy.localModel}
+                          data-testid="local-model-select"
+                          value={config.local.model || ""}
+                          onChange={(e) => setConfig({ ...config, local: { ...config.local, model: e.target.value } })}
+                          disabled={isFetchingModels || !canChangeCurrentModel}
+                          className="settings-field"
+                        >
+                          {isFetchingModels ? (
+                            <option value="">{copy.scanningModels}</option>
+                          ) : availableModels.length === 0 ? (
+                            <option value="">{copy.noModels}</option>
+                          ) : (
+                            <>
+                              <option value="">{copy.localModelUnselected}</option>
+                              {availableModels.map(m => (<option key={m} value={m}>{m}</option>))}
+                            </>
+                          )}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => fetchModels()}
+                          disabled={isFetchingModels || !canChangeCurrentModel}
+                          className="settings-button"
+                        >
+                          <IconRefresh className={`h-3.5 w-3.5 ${isFetchingModels ? "animate-spin" : ""}`} aria-hidden="true" />
+                          <span>{isFetchingModels ? copy.mcpScanning : copy.scanModels}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </section>
+                </div>
+
                 <details
                   data-testid="local-advanced-compatibility"
                   open={isLocalAdvancedOpen}
                   onToggle={(e) => setIsLocalAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
-                  className="settings-advanced"
+                  className="settings-disclosure"
                 >
                   <summary>
-                    <span className="min-w-0">
-                      <span className="block settings-label">{copy.advancedCompatibility}</span>
-                      <span className="mt-1 block settings-help">{copy.advancedCompatibilityDesc}</span>
+                    <span className="settings-pref__info">
+                      <span className="settings-pref__title">{copy.advancedCompatibility}</span>
+                      <span className="settings-pref__desc">{copy.localAdvancedCompatibilityDesc}</span>
                     </span>
-                    <span className="text-[var(--settings-muted)]">
-                      {isLocalAdvancedOpen ? <IconChevronUp className="h-4 w-4" /> : <IconChevronDown className="h-4 w-4" />}
-                    </span>
+                    <IconChevronDown className="settings-disclosure__chevron h-4 w-4" aria-hidden="true" />
                   </summary>
-                  <div className="mt-4 space-y-4">
-                    {config.local.provider === "OMLX" && (
-                      <label className="flex items-center justify-between gap-3 settings-label">
-                        {config.language === "en" ? "Stream the first reply with intent detection (experimental)" : "识别意图时流式生成首轮回复（实验）"}
-                        <ToggleSwitch
-                          checked={config.experimentalOmlxFirstResponse === true}
-                          disabled={!canChangeCurrentModel}
-                          onCheckedChange={(checked) => setConfig({ ...config, experimentalOmlxFirstResponse: checked })}
-                        />
-                      </label>
-                    )}
-                    <div>
-                      <label className="mb-2 block settings-label">{copy.toolProtocol}</label>
-                      <p className="mb-2 settings-help">
-                        {config.local.provider === "Ollama" ? copy.localToolProtocolOllamaHint : copy.toolProtocolDesc}
-                      </p>
-                      <select
-                        aria-label={copy.toolProtocol} data-testid="local-tool-protocol-select"
-                        value={normalizeLocalToolProtocol(config.local.toolProtocol, config.local.provider)}
-                        disabled={!canChangeCurrentModel}
-                        onChange={(e) => setConfig({
-                          ...config,
-                          local: {
-                            ...config.local,
-                            toolProtocol: normalizeLocalToolProtocol(e.target.value, config.local.provider),
-                          },
-                        })}
-                        className="settings-field"
-                      >
-                        <option value="auto">Auto</option>
-                        <option value="native">Native</option>
-                        <option value="xml">{config.local.provider === "Ollama" ? "XML / Text Tools" : "XML"}</option>
-                      </select>
-                    </div>
-                  </div>
+                  {(() => {
+                    const experimentalFirstResponseLabel = config.language === "en"
+                      ? "Stream the first reply with intent detection (experimental)"
+                      : "识别意图时流式生成首轮回复（实验）";
+                    return (
+                      <div>
+                        <div className="settings-pref">
+                          <div className="settings-pref__info">
+                            <label htmlFor="local-tool-protocol-select" className="settings-pref__title">{copy.toolProtocol}</label>
+                            <p className="settings-pref__desc">
+                              {config.local.provider === "Ollama" ? copy.localToolProtocolOllamaHint : copy.toolProtocolDesc}
+                            </p>
+                          </div>
+                          <div className="settings-pref__control">
+                            <select
+                              id="local-tool-protocol-select"
+                              aria-label={copy.toolProtocol}
+                              data-testid="local-tool-protocol-select"
+                              value={normalizeLocalToolProtocol(config.local.toolProtocol, config.local.provider)}
+                              disabled={!canChangeCurrentModel}
+                              onChange={(e) => setConfig({
+                                ...config,
+                                local: {
+                                  ...config.local,
+                                  toolProtocol: normalizeLocalToolProtocol(e.target.value, config.local.provider),
+                                },
+                              })}
+                              className="settings-field"
+                            >
+                              <option value="auto">Auto</option>
+                              <option value="native">Native</option>
+                              <option value="xml">{config.local.provider === "Ollama" ? "XML / Text Tools" : "XML"}</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        {config.local.provider === "OMLX" && (
+                          <div className="settings-pref">
+                            <div className="settings-pref__info">
+                              <span className="settings-pref__title">{experimentalFirstResponseLabel}</span>
+                              <p className="settings-pref__desc">{copy.localExperimentalFirstResponseDesc}</p>
+                            </div>
+                            <div className="settings-pref__control">
+                              <ToggleSwitch
+                                aria-label={experimentalFirstResponseLabel}
+                                checked={config.experimentalOmlxFirstResponse === true}
+                                disabled={!canChangeCurrentModel}
+                                onCheckedChange={(checked) => setConfig({ ...config, experimentalOmlxFirstResponse: checked })}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </details>
               </div>
             )}
 
-            {/* CONTEXT / COMPRESSION SETTINGS */}
-            {settingsTab === 'context' && contextTabContent}
-
-            {settingsTab === 'unity' && <UnityIntegrationSettings
+            {resolvedSettingsTab === 'unity' && <UnityIntegrationSettings
               language={language}
               mcpEnabled={config.unityOfficialMcpEnabled === true}
               onMcpEnabledChange={enabled => setConfig({ unityOfficialMcpEnabled: enabled })}
             />}
 
             {/* MCP SERVER SETTINGS */}
-            {settingsTab === 'mcp' && <McpServerPanel
+            {resolvedSettingsTab === 'mcp' && <McpServerPanel
               mcpServers={mcpServers}
               setMcpServers={setMcpServers}
               mcpDiscoveredTools={mcpDiscoveredTools}
@@ -4197,10 +3978,10 @@ export default function SettingsModal({
             />}
 
             {/* DATA MANAGEMENT */}
-            {settingsTab === 'data' && <DataManagerPanel t={t} language={language} />}
+            {resolvedSettingsTab === 'data' && <DataManagerPanel t={t} language={language} />}
 
             {/* DEBUG LOG */}
-            {settingsTab === 'debug' && (
+            {resolvedSettingsTab === 'debug' && (
               <DebugLogPanel
                 t={t}
                 language={language}
@@ -4210,13 +3991,13 @@ export default function SettingsModal({
             )}
 
             {/* IM ADAPTER SETTINGS */}
-            {settingsTab === 'im' && <FeishuAdapterPanel config={config} setConfig={setConfig} t={t} />}
+            {resolvedSettingsTab === 'im' && <FeishuAdapterPanel config={config} setConfig={setConfig} t={t} />}
 
             {/* MOBILE REMOTE CONTROL SETTINGS */}
-            {settingsTab === 'remote' && <RemoteControlSettings language={language} />}
+            {resolvedSettingsTab === 'remote' && <RemoteControlSettings language={language} />}
 
             {/* CLOUDED API SETTINGS */}
-            {settingsTab === 'cloud' && (
+            {resolvedSettingsTab === 'cloud' && (
               <div className="settings-page">
                 {cloudDraftServer && <p className="settings-help">{copy.cloudDesc}</p>}
                 {isModelRuntimeLocked && (

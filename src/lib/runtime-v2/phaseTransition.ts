@@ -1,6 +1,7 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import { requiresUnityCorrection } from "./unityCompilation";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { runtimeV2CommandTaskReadyForConclusion } from "./completion";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
@@ -121,17 +122,33 @@ export function decideRuntimeV2ExecutePhaseTransition(
 
   const continued = approvedRuntimeV2PlanContinuation(state.events);
   const committedMutation = latestRuntimeV2WorkspaceChange(state);
+  const contract = state.strategy === "execute" && !state.workPlan
+    ? deriveRuntimeV2ExecutionContract(state)
+    : null;
+  const contractMutationCoverage = contract
+    ? deriveRuntimeV2ExecutionContractMutationCoverage(state)
+    : null;
+  const contractBoundarySequence = contract
+    ? Math.max(contract.recordedAtSequence, contractMutationCoverage?.latestMutationSequence ?? -1)
+    : -1;
+  const latestValidationSequence = latestSequence(
+    state.events
+      .filter(isRuntimeV2ValidationAttempt)
+      .map((event) => event.sequence),
+  );
+  const contractValidationPending = Boolean(
+    contract &&
+    !implementationPending &&
+    contractBoundarySequence > latestValidationSequence &&
+    !runtimeV2DirectExecuteReadyForConclusion(state) &&
+    !runtimeV2CommandTaskReadyForConclusion(state),
+  );
   if (
     state.phase === "acting" ||
-    (state.phase === "observing" && (continued || committedMutation || (state.strategy === "plan" && approvedPlanCoverage?.allMutationTargetsCovered)))
+    (state.phase === "observing" && (continued || committedMutation || contractValidationPending || (state.strategy === "plan" && approvedPlanCoverage?.allMutationTargetsCovered)))
   ) {
     const latestPhaseMutationSequence = committedMutation && phaseEvents.includes(committedMutation) ? committedMutation.sequence : -1;
     const latestMutationSequence = Math.max(continued?.sequence ?? -1, committedMutation?.sequence ?? -1);
-    const latestValidationSequence = latestSequence(
-      state.events
-        .filter(isRuntimeV2ValidationAttempt)
-        .map((event) => event.sequence),
-    );
     if (
       latestMutationSequence > latestValidationSequence &&
       !implementationPending &&
@@ -148,6 +165,13 @@ export function decideRuntimeV2ExecutePhaseTransition(
         reason: latestPhaseMutationSequence >= 0
           ? "mutation_committed"
           : "unvalidated_mutation_pending",
+      };
+    }
+    if (contractValidationPending) {
+      return {
+        from: state.phase,
+        to: "validating",
+        reason: "contract_validation_pending",
       };
     }
     if (state.phase === "observing" && committedMutation && implementationPending) {

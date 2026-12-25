@@ -7,6 +7,7 @@ import { parseMainIntentShortcut } from "../../src/lib/runIntent";
 import { parseGrillMeCommand } from "../../src/lib/grillMe";
 import { useEngineManual } from "./EngineManual";
 import { AutoReviewButton } from "./AutoReviewButton";
+import { ComposerReasoningButton } from "./ComposerReasoningButton";
 import { useComposerPicker, type Request } from "./ComposerPicker";
 import { ComposerUsage } from "./ComposerUsage";
 import { iconLabel } from "./iconLabel";
@@ -75,7 +76,7 @@ interface ComposerProps {
   request: Request;
 }
 
-type Popup = "permissions" | "attachments" | "engine" | "mode" | "help" | "usage";
+type Popup = "permissions" | "attachments" | "engine" | "mode" | "help" | "usage" | "reasoning";
 
 // Measure the space left by the current run actions and optional usage ring.
 // Secondary tools move into + when the chat column narrows, including on folds.
@@ -415,6 +416,14 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
             {draft.intent && !shortcut && <button className="composer-mode" data-testid={"composer-mode-chip-" + draft.intent}
               aria-label={(zh ? "移除" : "Remove ") + modeLabel[draft.intent]} onClick={() => selectMode(undefined)}>
               {modeLabel[draft.intent]}<IconClose className="icon" /></button>}
+            <ComposerReasoningButton
+              snapshot={snapshot}
+              modelId={draft.modelId}
+              disabled={disabled}
+              open={popup === "reasoning"}
+              onOpenChange={open => open ? toggle("reasoning") : setPopup(previous => previous === "reasoning" ? undefined : previous)}
+              send={send}
+            />
             {isGenerating ? <>
               {canGuide && hasPayload && <button className="composer-guide" data-testid="composer-guidance-button"
                 {...iconLabel(zh ? "引导" : "Guide")} disabled={disabledSend} onClick={() => void submit("guide_run")}>

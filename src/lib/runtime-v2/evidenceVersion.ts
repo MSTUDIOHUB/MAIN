@@ -18,3 +18,13 @@ function canonicalEvidencePayload(value: unknown): string {
 export function runtimeV2EvidenceVersion(value: unknown): string {
   return `sha256-${sha256Hex(canonicalEvidencePayload(value))}`;
 }
+
+/**
+ * A deterministic digest for a non-file-content tool observation (such as a
+ * search result, directory listing, outline, or unverified window). Prefixing
+ * with `obs:` prevents callers from mistaking it for a disk file version via
+ * `isRuntimeV2FileVersion`, while preserving novelty/deduplication fingerprints.
+ */
+export function runtimeV2ObservationDigest(value: unknown): string {
+  return `obs:${runtimeV2EvidenceVersion(value)}`;
+}

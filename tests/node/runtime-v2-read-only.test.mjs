@@ -880,3 +880,34 @@ test("large Web receipts retain valid JSON and redirect identity for cold replay
   assert.equal(progress.readOnlyEvidenceVersion("web_fetch", data), progress.readOnlyEvidenceVersion("web_fetch", { ...data, url: "https://example.com/another-redirect" }));
   assert.deepEqual(progress.webEvidenceVersions("web_fetch", { content: "", truncated: false }), []);
 });
+
+test("boundReadOnlyHistory with stickyState compacts once with hysteresis and stabilizes the prefix", () => {
+  const stickyState = history.createReadOnlyHistoryCompactionState();
+  const makePair = (id, ch) => [
+    { role: "assistant", content: "", tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: `src/${id}.ts` }) } }] },
+    { role: "tool", tool_call_id: id, content: `[${id}] ${ch.repeat(4000)}` },
+  ];
+  const header = [
+    { role: "system", content: "Instructions" },
+    { role: "user", content: "Inspect modules." },
+  ];
+  const transcript = [...header];
+  for (let i = 1; i <= 10; i++) transcript.push(...makePair(`c${i}`, String.fromCharCode(64 + i)));
+  const measure = (msgs) => msgs.reduce((sum, m) => sum + (typeof m.content === "string" ? m.content.length : 100), 0);
+  // Budget just above 10 pairs? No, force compaction at 10 pairs (~40,000 chars) with budget 32,000 (> 8,192 so 72% hysteresis applies -> target 23,040).
+  const first = history.boundReadOnlyHistory(transcript, {
+    contextLimit: 32_000, reservedOutputTokens: 0, preserveUserMessages: true,
+    measureMessages: measure, stickyState,
+  });
+  assert.ok(measure(first) <= Math.floor(32_000 * 0.72), `expected hysteresis compaction <= 23040, got ${measure(first)}`);
+  assert.ok(stickyState.droppedCallIds.size >= 4);
+
+  // Append a new read pair (c11): must stay on fast path with identical compacted prefix!
+  transcript.push(...makePair("c11", "K"));
+  const second = history.boundReadOnlyHistory(transcript, {
+    contextLimit: 32_000, reservedOutputTokens: 0, preserveUserMessages: true,
+    measureMessages: measure, stickyState,
+  });
+  assert.equal(second.length, first.length + 2);
+  assert.deepEqual(second.slice(0, first.length), first, "prefix must remain byte-for-byte identical while inside hysteresis runway");
+});

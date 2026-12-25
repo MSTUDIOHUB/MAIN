@@ -62,7 +62,7 @@ function loadTsWithMocks(sourcePath, mocks, scopedCache = new Map()) {
   return module.exports;
 }
 
-const { isStreamOutputLimited } = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
+const { isLocalProfile, isStreamOutputLimited } = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
 const runtime = loadTs(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
 const adapter = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/workPlanAdapter.ts"));
 const approval = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/planApproval.ts"));
@@ -1086,7 +1086,7 @@ async function runProductionPlanScenario(
     ["../../lib/toolTarget", {
       getToolTarget: (_name, args) => String(args.path || args.query || ""),
     }],
-    ["../../lib/streaming", { isStreamOutputLimited, streamChatCompletion: (...args) => {
+    ["../../lib/streaming", { isLocalProfile, isStreamOutputLimited, streamChatCompletion: (...args) => {
       if (++mockProviderCalls > 50) { abortCtrl.abort("test mock did not converge"); throw new Error("test mock did not converge"); }
       return streamCompletion(...args);
     } }],
@@ -1100,6 +1100,11 @@ async function runProductionPlanScenario(
     }],
     ["../../lib/subagents", {
       resolveSubagentCapacityPolicy: () =>
+        options.subagentCapacityPolicy || {
+          maxActiveRequests: 0,
+          modelRequestMode: "serialized",
+        },
+      resolveFreshSubagentCapacityPolicy: async () =>
         options.subagentCapacityPolicy || {
           maxActiveRequests: 0,
           modelRequestMode: "serialized",
@@ -7616,4 +7621,44 @@ test("production Plan preserves a multiline objective while saving a valid singl
   const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(persisted)), turn);
   assert.deepEqual(restored.aggregate.sealedWorkPlan, resolved.plan);
   assert.deepEqual(restored.aggregate.planReviewCommit.artifact.documentRef, ref);
+});
+
+test("boundReadOnlyHistory keeps latest duplicate tool group and restores full Plan source body when original was evicted", () => {
+  const { boundReadOnlyHistory } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/readOnlyHistory.ts"));
+  const bodyA = `export const alpha = "${"a".repeat(3800)}";\n`;
+  const bodyB = `export const beta = "${"b".repeat(3800)}";\n`;
+  const readPair = (id, pathName, evidenceId, body) => [
+    { role: "assistant", content: "", tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: pathName }) } }] },
+    { role: "tool", tool_call_id: id, content: `[${evidenceId}] ${pathName}\n${body}` },
+  ];
+  const user = { role: "user", content: "Inspect alpha and beta." };
+  const messages = [
+    user,
+    ...readPair("read-a-1", "src/alpha.ts", "E14", bodyA),
+    ...readPair("read-b-1", "src/beta.ts", "E15", bodyB),
+    ...readPair("read-a-2", "src/alpha.ts", "E14", bodyA),
+  ];
+
+  const wide = boundReadOnlyHistory(messages, { contextLimit: 32_768, reservedOutputTokens: 0, preserveUserMessages: true });
+  assert.equal(wide.find(m => m.tool_call_id === "read-a-1").content, `[E14] src/alpha.ts\n${bodyA}`);
+  assert.match(wide.find(m => m.tool_call_id === "read-a-2").content, /reused this unchanged source already present above at tool_call_id=read-a-1/);
+
+  const tight = boundReadOnlyHistory(messages, { contextLimit: 2_600, reservedOutputTokens: 0, preserveUserMessages: true });
+  assert.equal(tight.some(m => m.tool_call_id === "read-a-1"), false, "earlier duplicate group must be evicted first");
+  assert.equal(tight.find(m => m.tool_call_id === "read-a-2")?.content, `[E14] src/alpha.ts\n${bodyA}`, "latest duplicate group keeps its full body once the original is evicted");
+
+  const triple = [
+    user,
+    ...readPair("dup-1", "src/alpha.ts", "E14", bodyA),
+    ...readPair("dup-2", "src/alpha.ts", "E14", bodyA),
+    ...readPair("dup-3", "src/alpha.ts", "E14", bodyA),
+  ];
+  const tightTriple = boundReadOnlyHistory(triple, {
+    contextLimit: 1_500,
+    reservedOutputTokens: 0,
+    preserveUserMessages: true,
+    measureMessages: (items) => items.filter(m => m.role === "tool").length * 1_000,
+  });
+  assert.deepEqual(tightTriple.filter(m => m.role === "tool").map(m => m.tool_call_id), ["dup-3"]);
+  assert.equal(tightTriple.find(m => m.tool_call_id === "dup-3").content, `[E14] src/alpha.ts\n${bodyA}`);
 });

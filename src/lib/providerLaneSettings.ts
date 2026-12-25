@@ -3,6 +3,8 @@ import type { RuntimeContextBudget } from "./runtimeContextBudget";
 import {
   normalizeCloudProtocol,
   normalizeCloudToolProtocol,
+  normalizeLocalReasoningEffort,
+  normalizeLocalReasoningMode,
   normalizeLocalToolProtocol,
   resolveEffectiveCloudApiFormat,
 } from "./cloudProtocol";
@@ -31,6 +33,8 @@ export function deriveProviderAdapterCapabilities(
 export function deriveStreamSettings(config: AppConfig): StreamSettings {
   if (config.activeProfile === "local") {
     const toolProtocol = normalizeLocalToolProtocol(config.local.toolProtocol, config.local.provider);
+    const localReasoningMode = normalizeLocalReasoningMode(config.local.reasoningMode);
+    const localReasoningEffort = normalizeLocalReasoningEffort(config.local.reasoningEffort);
     return {
       baseUrl: config.local.endpoint,
       apiKey: config.local.apiKey || "not-needed",
@@ -44,7 +48,9 @@ export function deriveStreamSettings(config: AppConfig): StreamSettings {
       // sends no provider-specific override, so a thinking model may use its
       // advertised/default template while a non-thinking model remains
       // unchanged. Runtime v2 must not globally disable local reasoning.
-      reasoningRequest: "auto",
+      reasoningRequest: localReasoningMode === "off" ? "off" : "auto",
+      localReasoningMode,
+      localReasoningEffort,
       // LM Studio / OMLX 的本地流式接口在桌面 WebView 中可能触发
       // “Load Failed”，统一交给 Tauri 后端请求，避开 WebView 限制。
       // Ollama 原生端点保留前端直连；配置成 /v1 时也走后端代理。

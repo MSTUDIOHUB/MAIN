@@ -82,7 +82,7 @@ export interface CanvasWorkspaceProps extends FocusProps {
   onToggleFiles: () => void;
   onCloseAnswer: () => void;
   onReturnToReply: () => void;
-  onDraftAnswer: (snapshot: string) => void;
+  onDraftAnswer: (snapshot: string, options?: { images?: Array<{ path: string; dataUrl: string }> }) => void;
   board: CanvasBoard | null;
   boardName: string;
   workspace?: string;

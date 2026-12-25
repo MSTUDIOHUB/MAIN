@@ -49,3 +49,147 @@ export function isReadOnlyShellInspectionToolCall(
       READ_ONLY_SHELL_COMMAND_RE.test(segment)
     );
 }
+
+const CURL_VALUE_LONG_FLAGS = new Set([
+  "--max-time",
+  "--connect-timeout",
+  "--header",
+  "--write-out",
+  "--retry",
+  "--retry-delay",
+  "--user-agent",
+]);
+const CURL_VALUE_SHORT_FLAGS = new Set(["-m", "-H", "-w", "-A"]);
+const CURL_BOOLEAN_LONG_FLAGS = new Set([
+  "--silent",
+  "--show-error",
+  "--fail",
+  "--fail-with-body",
+  "--head",
+  "--include",
+  "--location",
+  "--get",
+  "--http1.1",
+  "--http2",
+  "--ipv4",
+  "--ipv6",
+  "--no-progress-meter",
+  "--verbose",
+  "--insecure",
+]);
+const CURL_BOOLEAN_SHORT_FLAG_RE = /^-[sSfLiIvGk46]+$/;
+const CURL_READ_ONLY_METHOD_RE = /^(?:GET|HEAD)$/i;
+
+function tokenizeSimpleShellSegment(segment: string): string[] | null {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < segment.length; index += 1) {
+    const ch = segment[index]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (quote === '"' && ch === "\\" && index + 1 < segment.length) {
+        current += segment[index + 1]!;
+        index += 1;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\" && index + 1 < segment.length) {
+      current += segment[index + 1]!;
+      inToken = true;
+      index += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (quote) return null;
+  if (inToken) tokens.push(current);
+  return tokens;
+}
+
+/** Recognize a single strictly read-only HTTP GET/HEAD curl probe. */
+export function isReadOnlyHttpProbeShellCommand(
+  name: string,
+  args: Record<string, unknown>,
+): boolean {
+  if (!READ_ONLY_SHELL_TOOL_NAMES.has(name)) return false;
+  const command = getShellCommandArgument(args)
+    .replace(/(^|\s)(?:[12]>&[12]|[12]?>>?[ \t]*\/dev\/null)(?=\s|[;|&]|$)/g, "$1");
+  if (!command || /[\r\n`$<>]/.test(command)) return false;
+
+  const parsed = splitShellSegments(command, "inspection");
+  if (parsed.rejectionReason) return false;
+  const executableSegments = parsed.segments
+    .map(segment => normalizeShellInspectionSegment(segment.command))
+    .filter(Boolean)
+    .filter((segment) => !/^(?:cd|pushd|popd)\b/i.test(segment));
+  if (executableSegments.length !== 1) return false;
+  const segment = executableSegments[0]!;
+  if (looksDangerousShellCommand(segment)) return false;
+  const tokens = tokenizeSimpleShellSegment(segment);
+  if (!tokens || tokens.length < 2 || tokens[0]!.toLowerCase() !== "curl") return false;
+
+  let hasHttpUrl = false;
+  let afterDoubleDash = false;
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && token.startsWith("-")) {
+      if (token === "-X" || token === "--request") {
+        const method = tokens[index + 1];
+        if (!method || !CURL_READ_ONLY_METHOD_RE.test(method)) return false;
+        index += 1;
+        continue;
+      }
+      if (token.startsWith("--request=")) {
+        if (!CURL_READ_ONLY_METHOD_RE.test(token.slice("--request=".length))) return false;
+        continue;
+      }
+      if (token.startsWith("-X") && token.length > 2) {
+        if (!CURL_READ_ONLY_METHOD_RE.test(token.slice(2))) return false;
+        continue;
+      }
+      if (CURL_VALUE_LONG_FLAGS.has(token) || CURL_VALUE_SHORT_FLAGS.has(token)) {
+        if (index + 1 >= tokens.length) return false;
+        index += 1;
+        continue;
+      }
+      if (token.startsWith("--")) {
+        const eqIndex = token.indexOf("=");
+        if (eqIndex > 0) {
+          if (!CURL_VALUE_LONG_FLAGS.has(token.slice(0, eqIndex))) return false;
+          continue;
+        }
+        if (!CURL_BOOLEAN_LONG_FLAGS.has(token)) return false;
+        continue;
+      }
+      if (/^-m\d+(?:\.\d+)?$/.test(token)) continue;
+      if (CURL_BOOLEAN_SHORT_FLAG_RE.test(token)) continue;
+      return false;
+    }
+    if (token.startsWith("@")) return false;
+    if (/^https?:\/\/\S+/i.test(token)) hasHttpUrl = true;
+  }
+  return hasHttpUrl;
+}

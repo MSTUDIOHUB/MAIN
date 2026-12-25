@@ -1,8 +1,7 @@
 import { appendPlanToolResult } from "./planHistory";
 import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
-import { buildPlanDecisionJournal } from "../../lib/planDecisionJournal";
 import type { RuntimeRunSettlement } from "../../lib/runtimeRunSettlement";
-import { WORK_PLAN_V1_SCHEMA_VERSION, isRuntimeV2ProviderTransportsUnavailableError, type RuntimeV2NormalizedProviderResult, type SealedWorkPlanV1 } from "../../lib/runtime-v2";
+import { isRuntimeV2ProviderTransportsUnavailableError, type RuntimeV2NormalizedProviderResult, type SealedWorkPlanV1 } from "../../lib/runtime-v2";
 import { runtimeV2CheckpointWriteFailureReason } from "../../lib/runtime-v2/checkpoint";
 import { bootstrapRuntimeV2Plan } from "./planBootstrap";
 import { executeReadOnlyPlanTool, settlePlanTool } from "./planEvidencePort";
@@ -17,16 +16,15 @@ import { requiredPlanCollaborationFailure, type RuntimeV2PlanTerminalFailure } f
 import { handleRequiredPlanCollaborationProviderTimeout, requiredPlanCollaborationProviderTimeoutFailure, restoreRequiredPlanCollaborationProviderTimeoutGuidance } from "./planCollaborationAcquisition";
 import { createRuntimeV2PlanCollaboration } from "./planCollaboration";
 import { completeRuntimeV2Plan, recoverRuntimeV2PlanFailure, settleRuntimeV2PlanCompletion } from "./planCompletion";
-import { SUBMIT_WORK_PLAN_TOOL_NAME, isPlanSubmissionStage, decodeStructuredPlanArguments, planModelTools, type PlanModelStage, type PlanProviderTransport } from "./planModelProtocol";
+import { SUBMIT_WORK_PLAN_TOOL_NAME, isPlanSubmissionStage, planModelTools, type PlanModelStage, type PlanProviderTransport } from "./planModelProtocol";
 import { runtimeV2ParallelReadCount } from "./executionText";
 import type { RuntimeV2PlanRunnerInput } from "./planRunnerTypes";
-import { assessPlanSubmission } from "./planSubmissionAssessment";
 import { createRuntimeV2PlanSubmissionLifecycle, recoverPlanSubmission } from "./planSubmissionRepair";
 import { isRuntimeV2LifecycleDeadlineError, runtimeV2ProviderRecoveryStallExpired } from "../../lib/runtime-v2/lifecycle";
-import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
+import { processPlanSubmissionToolCall, resolvePlanAlternateRecoveryTransport, syncPlanRoundRecoveryAnchor } from "./planRunnerRecovery";
 import { resolveWorkspacePlanInterview, runRuntimeV2PlanInterview } from "./planInterview";
 import { handlePlanQuestionTool, prioritizePlanQuestionTool, recoverPlanQuestion, rejectUnconfirmedPlanSubmission } from "./planQuestionControl";
-import { handleWorkPlanDraftRejection, maybeRecoverExhaustedPlanValidationDraft, prepareAdaptiveWorkPlanCandidate, resolvePlanVerificationPolicyResume, workPlanRecoveryWindow } from "./planVerificationControl";
+import { maybeRecoverExhaustedPlanValidationDraft, resolvePlanVerificationPolicyResume, workPlanRecoveryWindow } from "./planVerificationControl";
 import { hasExecutablePlanChoice } from "./planQuestionTool";
 import { recoverPendingPlanReadBatch, replayPendingPlanReadBatch } from "./planReadRecovery";
 import { isPlanStreamRepetition, planRepetitionRecovery, restorePlanSynthesisTransport } from "./planRepetitionRecovery";
@@ -64,7 +62,7 @@ export async function runSubmitRuntimeV2Plan(
   try {
     if (!latestPlanProviderRequestRejected(ledger.snapshot(), identity.run)) await planCollaboration.restoreProactive();
     let sealedPlan: SealedWorkPlanV1 | null = null;
-    const initialCollaboration = planCollaboration.current().payload;
+    const initialCollaboration = (await planCollaboration.current()).payload;
     if (initialCollaboration.collaborationRequired === true && initialCollaboration.collaborationRequirementMet !== true) {
       restoreRequiredPlanCollaborationProviderTimeoutGuidance({ aggregate: ledger.snapshot(), run: identity.run, messages });
     }
@@ -159,14 +157,21 @@ export async function runSubmitRuntimeV2Plan(
         };
         break;
       }
-      if (recovery) upsertRuntimeV2ContextAnchor(planCollaboration.live, {
-        key: "plan-recovery",
-        content: `The last request did not add new evidence or a valid WorkPlan (${recovery.pressure.reason}). Name one concrete missing path, range or fact before another read; otherwise submit the plan from retained evidence. Cached or unchanged results are not progress.`,
+      const {
+        requiresInterviewBeforeSubmit,
+        nonNovelLoopNarrow,
+        unconfirmedSubmissionNarrow,
+      } = syncPlanRoundRecoveryAnchor({
+        aggregate: ledger.snapshot(),
+        run: identity.run,
+        recovery,
+        submissionRepairPending,
+        validationRepair,
+        validationDiscoveryFocus,
+        evidence,
+        live: planCollaboration.live,
+        messages,
       });
-      else {
-        const index = messages.findIndex((message) => message.role === "system" && String(message.content).startsWith("[runtime-v2 context: plan-recovery]"));
-        if (index >= 0) messages.splice(index, 1);
-      }
       round += 1;
       let response: Awaited<ReturnType<typeof requestPlanModel>>;
       let effectiveTransport: PlanProviderTransport = "native_tool";
@@ -175,7 +180,7 @@ export async function runSubmitRuntimeV2Plan(
       const questionReceiptAlreadySettled = recoveredQuestion?.settled;
       const draftOnlyRecovery = recoveredSubmission?.draftOnly;
       try {
-        const collaboration = planCollaboration.current().payload;
+        const collaboration = (await planCollaboration.current()).payload;
         const admissionRecovery = !(recoveredQuestion?.result ?? recoveredSubmission?.result)
           ? derivePlanAdmissionRejectionRecovery({ aggregate: ledger.snapshot(), run: identity.run, collaboration, submissionRepairPending })
           : { consecutiveRejections: 0, action: "none" as const };
@@ -188,29 +193,31 @@ export async function runSubmitRuntimeV2Plan(
           recovery && entry.at >= recovery.startedAt && entry.type === "provider.responded" &&
           entry.result.diagnostics?.some((diagnostic) => diagnostic.code === "tool_arguments_rejected")).length >= 2;
         const narrowRejectionSynthesis = admissionRecovery.action === "narrow_to_synthesis" && !submissionRepairPending && !validationRepair;
-        if (narrowRejectionSynthesis && planCollaboration.activeChildCount() > 0) { await planCollaboration.joinActive("plan_recovery_waits_for_active_children"); continue; }
-        if (narrowRejectionSynthesis) stage = "synthesis";
-        compactRecovery = stage === "synthesis" &&
+        const narrowPlanTools = narrowRejectionSynthesis || nonNovelLoopNarrow || unconfirmedSubmissionNarrow;
+        if (narrowPlanTools && planCollaboration.activeChildCount() > 0) { await planCollaboration.joinActive("plan_recovery_waits_for_active_children"); continue; }
+        if (narrowPlanTools && !requiresInterviewBeforeSubmit) stage = "synthesis";
+        compactRecovery = !requiresInterviewBeforeSubmit && stage === "synthesis" &&
           (compactRecoveryStarted || (!submissionRepairPending && synthesisRecoveryCount > 0) || repeatedArgumentRejections || narrowRejectionSynthesis);
         if (compactRecovery && !compactRecoveryStarted) { synthesisTransport = "structured_response"; compactRecoveryStarted = true; }
-        if (narrowRejectionSynthesis && admissionRecovery.consecutiveRejections >= 3) synthesisTransport = "native_tool";
-        const narrowedTools = narrowRejectionSynthesis && synthesisTransport === "native_tool"
-          ? narrowedPlanSubmissionTools(planModelTools({ ...input.context, networkRead: ledger.snapshot()?.networkRead, knowledgeContext: ledger.snapshot()?.knowledgeContext }), { submissionRepairPending: false })
+        if ((narrowRejectionSynthesis && admissionRecovery.consecutiveRejections >= 3) || ((nonNovelLoopNarrow || unconfirmedSubmissionNarrow) && !narrowRejectionSynthesis) || requiresInterviewBeforeSubmit) {
+          synthesisTransport = "native_tool";
+        }
+        const narrowedTools = narrowPlanTools && (requiresInterviewBeforeSubmit || synthesisTransport === "native_tool")
+          ? narrowedPlanSubmissionTools(
+              planModelTools({ ...input.context, networkRead: ledger.snapshot()?.networkRead, knowledgeContext: ledger.snapshot()?.knowledgeContext }),
+              { submissionRepairPending: false },
+            ).filter(tool => !requiresInterviewBeforeSubmit || tool.function.name !== SUBMIT_WORK_PLAN_TOOL_NAME)
           : undefined;
         if (repetition?.kind === "alternate" || validationRepair) {
-          stage = "synthesis";
-          compactRecovery = compactRecoveryStarted = true;
-          explicitFallback = true;
-          const collaborationPending = collaboration.collaborationRequired === true && collaboration.collaborationRequirementMet !== true;
-          const repeatFrom = repetition?.kind === "alternate" ? repetition.from : "native_tool";
-          synthesisTransport = collaborationPending ? "native_tool" : repetition?.kind === "alternate" && !validationRepair ? repetition.to : "structured_response";
-          input.logStoreEvent(validationRepair ? "runtime_v2_plan_validation_repair" : collaborationPending ? "runtime_v2_plan_provider_failed" : "runtime_v2_plan_provider_transport_fallback", {
-            turnId: identity.turn.turnId, runId: identity.run.runId, round,
-            evidenceCount: evidence.length, stage,
-            ...(collaborationPending ? { transport: repeatFrom } : { from: repeatFrom, to: synthesisTransport }),
-            reason: validationRepair ? validationRepair.reason ?? "repeated_rejected_candidate" : "visible_repetition", terminal: false,
-            action: collaborationPending ? "retry_required_collaboration_with_bounded_output" : "continue_with_alternate_transport",
+          const alternate = resolvePlanAlternateRecoveryTransport({
+            requiresInterviewBeforeSubmit, collaboration, repetition, validationRepair,
+            stage, turnId: identity.turn.turnId, runId: identity.run.runId, round,
+            evidenceCount: evidence.length, logStoreEvent: input.logStoreEvent,
           });
+          stage = alternate.stage;
+          compactRecovery = compactRecoveryStarted = alternate.compactRecovery;
+          explicitFallback = alternate.explicitFallback;
+          synthesisTransport = alternate.synthesisTransport;
         }
         if (validationDiscoveryFocus) {
           compactRecovery = false;
@@ -219,7 +226,7 @@ export async function runSubmitRuntimeV2Plan(
             reason: validation.reason,
           });
         }
-        effectiveTransport = stage === "synthesis" && !validationDiscoveryFocus ? synthesisTransport : "native_tool";
+        effectiveTransport = !requiresInterviewBeforeSubmit && stage === "synthesis" && !validationDiscoveryFocus ? synthesisTransport : "native_tool";
         const recoveredResponse = recoveredQuestion?.result ?? recoveredSubmission?.result;
         if (!recoveredResponse && !await waitForPlanProviderRetry({ aggregate: ledger.snapshot()!, deadlineAt,
           recoveryStartedAt: recovery?.startedAt, signal: input.context.abortCtrl.signal })) continue;
@@ -270,7 +277,7 @@ export async function runSubmitRuntimeV2Plan(
         const acquisitionTimeout = await handleRequiredPlanCollaborationProviderTimeout({
           error, aggregate: ledger.snapshot(), run: identity.run,
           turnId: identity.turn.turnId,
-          collaboration: planCollaboration.current().payload,
+          collaboration: (await planCollaboration.current()).payload,
           ledger, messages, logStoreEvent: input.logStoreEvent,
         });
         if (acquisitionTimeout) {
@@ -303,6 +310,15 @@ export async function runSubmitRuntimeV2Plan(
         await ledger.recordSoftSignal(identity.run, "protocol_drift");
         if (isPlanStreamRepetition(error) || repetition?.kind === "alternate" || validationRepair || validationDiscoveryFocus) continue;
         if (!isPlanSubmissionStage(stage)) {
+          if (requiresInterviewBeforeSubmit) {
+            stage = "discovery";
+            synthesisTransport = "native_tool";
+            messages.push({
+              role: "system",
+              content: "The discovery request failed without proving the provider unavailable. Continue from retained evidence by calling ask_plan_questions or reading one concrete missing fact.",
+            });
+            continue;
+          }
           stage = "synthesis";
           synthesisRecoveryCount += 1;
           synthesisTransport = "structured_response";
@@ -359,7 +375,7 @@ export async function runSubmitRuntimeV2Plan(
       explicitFallback = false;
       if (await handleRuntimeV2PlanProviderAdmissionRejection({
         ledger, run: identity.run, response,
-        collaboration: planCollaboration.current().payload,
+        collaboration: (await planCollaboration.current()).payload,
         round, stage, logStoreEvent: input.logStoreEvent,
       })) {
         if (compactRecovery) synthesisTransport = response.transport === "structured_response" ? "native_tool" : "structured_response";
@@ -391,6 +407,13 @@ export async function runSubmitRuntimeV2Plan(
           continue;
         }
         if (stage === "discovery") {
+          if (requiresInterviewBeforeSubmit) {
+            messages.push({
+              role: "system",
+              content: "Discovery narration is not a terminal result. Call ask_plan_questions to confirm user-owned decisions before drafting the WorkPlan, or read one missing fact.",
+            });
+            continue;
+          }
           stage = "synthesis";
           messages.push({
             role: "system",
@@ -463,74 +486,29 @@ export async function runSubmitRuntimeV2Plan(
           submissionRepairPending = joined;
           continue;
         }
-        const candidate = decodeStructuredPlanArguments(call.arguments);
-        if (!candidate || typeof candidate.planMarkdown !== "string" || !candidate.planMarkdown.trim()) {
-          await settlePlanTool({ ledger, run: identity.run, call, status: "failed" });
-          appendPlanToolResult(messages, call.id, "WORK_PLAN_REJECTED: submit one JSON object with a non-empty planMarkdown body.");
-          input.logStoreEvent("runtime_v2_plan_submission_rejected", {
-            turnId: identity.turn.turnId,
-            runId: identity.run.runId,
-            round,
-            detail: "submit one JSON object with a non-empty planMarkdown body",
-            submissionChars: String(call.arguments || "").length,
-          });
-          await ledger.recordSoftSignal(identity.run, "protocol_drift");
-          stage = "synthesis";
-          submissionRepairPending = true;
+        const outcome = await processPlanSubmissionToolCall({
+          runner: input, ledger, run: identity.run, call, messages, evidence,
+          objectiveText: objective.text, admittedCriterionIds, revisionOf: bootstrap.revisionOf,
+          executablePlanSelected, verificationPolicy, draftOnlyRecovery, round,
+        });
+        if (outcome.kind === "settled") return outcome.settlement;
+        if (outcome.kind === "retry") {
+          if (outcome.synthesisRepair) { stage = "synthesis"; submissionRepairPending = true; }
           continue;
         }
-        {
-          const decisionJournal = buildPlanDecisionJournal(ledger.snapshot());
-          const providerEvent = [...ledger.snapshot()!.events].reverse().find(event => event.type === "provider.responded" &&
-            event.result.toolCalls.some(item => item.id === call.id && item.name === call.name));
-          const priorReceipt = !!(providerEvent && ledger.snapshot()!.events.some(event => event.type === "tool.completed" && event.sequence > providerEvent.sequence &&
-            ledger.snapshot()!.events.some(command => command.type === "command.scheduled" && command.sequence > providerEvent.sequence &&
-              command.command.idempotencyKey === event.idempotencyKey && command.command.payload.toolCallId === call.id && command.command.payload.toolName === call.name)));
-          const adaptive = prepareAdaptiveWorkPlanCandidate({
-            candidate, aggregate: ledger.snapshot(), executablePlanSelected,
-            hasSourcePlanDraft: Boolean(input.context.sourcePlanDraft),
-            hasPlanPurpose: Boolean(input.context.planPurpose),
-            explicitAdmissionRequirements: input.context.executeAdmission?.acceptanceCriteria.map(item => item.evidenceRequirement),
-            verificationPolicy, phaseLanguage: input.context.phaseLanguage,
-          });
-          const assessment = assessPlanSubmission({
-            candidate: adaptive.candidate, evidence, objective: objective.text, criterionIds: admittedCriterionIds,
-            aggregate: ledger.snapshot(), decisionJournal, requireBehavioralValidation: adaptive.requireBehavioralValidation,
-            allowManualAdvisoryValidation: adaptive.allowManualAdvisoryValidation, revisionOf: bootstrap.revisionOf,
-            ...(providerEvent ? { createdAt: providerEvent.at } : {}),
-            collaborationRequired: (ledger.snapshot()?.subagentRequirement ?? input.context.turnInputContextSignals?.subagentRequirement) === "required",
-          });
-          if (draftOnlyRecovery && assessment.kind === "reviewable") continue;
-          if (assessment.normalizationReasons.length) {
-            input.logStoreEvent("runtime_v2_plan_submission_normalized", {
-              turnId: identity.turn.turnId, runId: identity.run.runId, round, evidenceCount: evidence.length, reasons: assessment.normalizationReasons,
-            });
-          }
-          if (assessment.kind === "draft") {
-            const draftSettlement = await handleWorkPlanDraftRejection({
-              runner: input, ledger, run: identity.run, call, candidate: adaptive.candidate,
-              diagnostics: assessment.diagnostics, normalizationReasons: assessment.normalizationReasons,
-              decisionJournal, verificationPolicy, messages, round, priorReceipt, executablePlanSelected,
-            });
-            if (draftSettlement) return draftSettlement;
-            if (!executablePlanSelected) { stage = "synthesis"; submissionRepairPending = true; }
-            continue;
-          }
-          sealedPlan = assessment.sealedPlan;
-          if (!priorReceipt) await settlePlanTool({ ledger, run: identity.run, call, status: "succeeded", evidence: [{ id: `work-plan:${sealedPlan.id}:${sealedPlan.revision}`, kind: "tool", target: WORK_PLAN_V1_SCHEMA_VERSION, version: sealedPlan.digest }] });
-          if (runtimeV2PendingGuidance(ledger.snapshot())) {
-            sealedPlan = null;
-            messages.push({ role: "system", content: "New user guidance arrived before Plan review. Consider it before submitting again." });
-            continue;
-          }
-          break;
+        sealedPlan = outcome.sealedPlan;
+        if (runtimeV2PendingGuidance(ledger.snapshot())) {
+          sealedPlan = null;
+          messages.push({ role: "system", content: "New user guidance arrived before Plan review. Consider it before submitting again." });
+          continue;
         }
+        break;
       }
       const parallelReadCount = runtimeV2ParallelReadCount(response.toolCalls);
       for (const call of response.toolCalls) {
         if (input.context.abortCtrl.signal.aborted) throw new Error("RUNTIME_V2_PLAN_ABORTED");
         if (call.name === "spawn_subagent" || call.name === "wait_subagents") {
-          await planCollaboration.executeProviderCall(call, planCollaboration.current().decision);
+          await planCollaboration.executeProviderCall(call, (await planCollaboration.current()).decision);
           continue;
         }
         await executeReadOnlyPlanTool({ context: input.context, ledger, run: identity.run, call, messages, evidence, evidenceContents, parallelReadCount,

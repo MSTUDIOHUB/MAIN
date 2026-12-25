@@ -1,13 +1,16 @@
 import type { TurnAggregateV1 } from "./aggregate";
-import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
+import { sameRuntimeV2File } from "./fileIdentity";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 
 import { projectExecutionTasks, taskVerificationStatus } from "./turnTaskEvidence";
 import { legacyTaskNamesCommand } from "./turnTaskCommands";
-import { latestTurnTaskReceipt, stripTaskMarkdown, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
+import { annotateTurnTaskReasons } from "./turnTaskReasons";
+import { latestTurnTaskReceipt, stripTaskMarkdown, taskChangeTargets, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
+import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 export * from "./turnTaskReceipt";
 
 function summarizeSentence(text: string, maxChars = 120): string {
@@ -72,7 +75,44 @@ export function formatRuntimeV2TurnTasksAnchor(
   const submission = completedCount === submitted.tasks.length
     ? "All checklist items are already marked done or skipped in your last submission."
     : `Your last submission marked ${completedCount}/${submitted.tasks.length} items done or skipped.`;
-  return `[turn_tasks_v1] ${submission} Current progress from linked receipts: ${JSON.stringify(projected)} MAIN tracks file targets and exact commands. Keep other steps current with update_tasks as work advances. Do not call update_tasks again unless the work or a task status changes. Never repeat successful actions for the list.`;
+  const contract = deriveRuntimeV2ExecutionContract(aggregate);
+  const contractMutationTargets = contract ? runtimeV2ExecutionContractMutationTargets(contract) : [];
+  const settled = contract
+    ? (() => {
+        const cov = deriveRuntimeV2ExecutionContractMutationCoverage(aggregate);
+        return [...cov.committedTargets, ...cov.satisfiedAbsentTargets];
+      })()
+    : runtimeV2DeliveredWorkspacePaths(aggregate);
+  const uneditedTargets = submitted.tasks.flatMap((task, index) => {
+    if (task.status === "skipped") return [];
+    const projectedStatus = projected[index]?.status;
+    const paths = taskChangeTargets(task);
+    if (!paths?.length) return [];
+    const missing = paths.filter(
+      (path) => !settled.some((item) => sameRuntimeV2File(path, item, aggregate.turn.workspaceKey)),
+    );
+    if (!missing.length) return [];
+    const outsideContract =
+      contract !== null &&
+      missing.some(
+        (path) => !contractMutationTargets.some((allowed) => sameRuntimeV2File(allowed, path, aggregate.turn.workspaceKey)),
+      );
+    const partiallySettled = paths.some((path) =>
+      settled.some((item) => sameRuntimeV2File(path, item, aggregate.turn.workspaceKey)),
+    );
+    const shouldWarn =
+      (projectedStatus === "pending" && (task.status === "completed" || outsideContract || partiallySettled)) ||
+      (projectedStatus === "in_progress" && (outsideContract || partiallySettled)) ||
+      (projectedStatus === "applied" && outsideContract);
+    return shouldWarn ? [`${task.id}: ${missing.join(", ")}`] : [];
+  });
+  const uneditedNotice = uneditedTargets.length
+    ? ` Unedited change targets kept pending (${uneditedTargets.join("; ")}): edit them, or call update_tasks to remove files confirmed unchanged after inspection instead of repeating reads.`
+    : "";
+  const updateRule = uneditedTargets.length
+    ? "Do not call update_tasks again unless the work, targets, or a task status changes."
+    : "Do not call update_tasks again unless the work or a task status changes.";
+  return `[turn_tasks_v1] ${submission} Current progress from linked receipts: ${JSON.stringify(projected)}${uneditedNotice} MAIN tracks file targets and exact commands. Keep other steps current with update_tasks as work advances. ${updateRule} Never repeat successful actions for the list.`;
 }
 
 function collectActiveExecutionTargets(aggregate: TurnAggregateV1): string[] {
@@ -140,7 +180,14 @@ export function deriveRuntimeV2TurnTasks(
 
   // Source A: Latest succeeded `update_tasks` receipt in aggregate.events
   const explicit = latestTurnTaskReceipt(aggregate);
-  if (explicit) return projectSubmittedTasks(aggregate, explicit);
+  if (explicit) {
+    return annotateTurnTaskReasons({
+      aggregate,
+      tasks: projectSubmittedTasks(aggregate, explicit),
+      submitted: explicit,
+      language,
+    });
+  }
 
   // Source B: Derive concise repair/verification tasks from RuntimeV2ExecutionContract when present
   if (aggregate.strategy === "execute") {
@@ -170,6 +217,8 @@ export function deriveRuntimeV2TurnTasks(
             id: `contract-change-${idx + 1}`,
             title,
             status,
+            kind: "change",
+            ...(change.targets.length ? { targets: change.targets } : {}),
           });
         }
       });
@@ -177,15 +226,24 @@ export function deriveRuntimeV2TurnTasks(
       if (contract.validations.length > 0) {
         const validationStatus = mutationCoverage.pendingTargets.length ? "pending"
           : taskVerificationStatus(aggregate, "verify", mutationCoverage.latestMutationSequence);
+        const singleCheck = contract.validations.length === 1 && contract.validations[0]!.kind === "finite_command"
+          ? contract.validations[0]!
+          : undefined;
         contractTasks.push({
           id: "contract-validation",
           title: language === "zh" ? "运行验证检查确认修改结果" : "Run verification checks",
           status: validationStatus,
+          kind: "verify",
+          ...(singleCheck?.command ? { command: singleCheck.command, ...(singleCheck.cwd && singleCheck.cwd !== "." ? { cwd: singleCheck.cwd } : {}) } : {}),
         });
       }
 
       if (contractTasks.length >= 2) {
-        return finalizeTaskStatusesOnTerminal(contractTasks, aggregate);
+        return annotateTurnTaskReasons({
+          aggregate,
+          tasks: finalizeTaskStatusesOnTerminal(contractTasks, aggregate),
+          language,
+        });
       }
     }
   }
@@ -204,7 +262,7 @@ export function deriveRuntimeV2TurnTasks(
       aggregate,
       coverage?.readyStepIndexes ?? [],
     );
-    return aggregate.sealedWorkPlan.draft.steps.flatMap((step, idx) => {
+    const planTasks: RuntimeV2TurnTaskItem[] = aggregate.sealedWorkPlan.draft.steps.flatMap((step, idx) => {
       if (step.operation === "preserve") return [];
       let status: RuntimeV2TurnTaskStatus = "pending";
       if (planSucceeded) {
@@ -218,8 +276,11 @@ export function deriveRuntimeV2TurnTasks(
         id: `workplan-step-${idx + 1}`,
         title: stripTaskMarkdown(step.title) || summarizeSentence(step.change),
         status,
+        kind: "change" as const,
+        ...(step.targets.length ? { targets: step.targets } : {}),
       }];
     });
+    return annotateTurnTaskReasons({ aggregate, tasks: planTasks, language });
   }
 
   // Model-assigned work is already structured. Show it when no parent

@@ -144,8 +144,14 @@ export interface RuntimeV2LiveExecutionState {
   } | null;
   /** Request-adapter decoding preference for this action scope only. */
   actionReasoningScope?: string;
+  /** Sticky compaction decisions for read-only/analyze transcripts to preserve KV prefix cache. */
+  readOnlyCompaction?: import("./readOnlyHistory").ReadOnlyHistoryCompactionState;
   /** Consecutive reasoning-only output truncations observed in this run. */
   consecutiveReasoningTruncations: number;
+  /** Latest non-empty tool schema array sent during execute/validate so
+   * execute `mode: "conclude"` can keep the wire tool prefix stable for KV
+   * cache reuse while still logically closing tools. */
+  lastExecutedProviderTools?: readonly ToolDefinition[];
   /** Process-local truth used only if persisting the mutation completion
    * itself fails. The normal completion event remains the durable authority. */
   hasExecutedMutationEffect: boolean;

@@ -1,4 +1,9 @@
-import type { CloudToolProtocol, ReasoningDisplayMode } from "./cloudProtocol";
+import type {
+  CloudToolProtocol,
+  LocalReasoningEffort,
+  LocalReasoningMode,
+  ReasoningDisplayMode,
+} from "./cloudProtocol";
 import type { CloudProfileConfig, CloudServerConfig } from "./cloudServers";
 import type { ImAdaptersConfig } from "./imAdapters";
 import type {
@@ -57,6 +62,8 @@ export interface LocalConfig {
   contextLimit: number;
   apiKey: string;
   toolProtocol?: CloudToolProtocol;
+  reasoningMode?: LocalReasoningMode;
+  reasoningEffort?: LocalReasoningEffort;
   /** Optional total provider-request capacity. MAIN reserves one request for
    * the parent before exposing the remainder to bounded child work. */
   maxActiveRequests?: number;

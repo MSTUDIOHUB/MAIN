@@ -57,6 +57,8 @@ export class RemoteStream {
         next.capsule = null;
         next.autoReview = null;
         next.composerPreferences = null;
+        next.reasoningControls = null;
+        next.subagents = null;
         next.planArtifacts = [];
         next.blocks = [];
         next.pendingWarning = next.language === "en"

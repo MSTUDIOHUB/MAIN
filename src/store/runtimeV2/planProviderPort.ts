@@ -14,9 +14,9 @@ import { normalizeNetworkRead } from "../../lib/networkRead";
 import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
 import { isOpenAiCloudChatCompletions, prefersJsonObjectStructuredOutput } from "../../lib/openAiChatReplay";
 import { mapProviderToolCallIds, providerAssistantHistory } from "./providerChatHistory";
-import { boundReadOnlyHistory } from "./readOnlyHistory";
+import { boundReadOnlyHistory, createReadOnlyHistoryCompactionState, referenceDuplicatePlanSourceReceipts, type ReadOnlyHistoryCompactionState } from "./readOnlyHistory";
 import { projectPlanSkillGuidance } from "./planSkillGuidance";
-import { isStreamOutputLimited } from "../../lib/streaming";
+import { isStreamOutputLimited, omitsStructuredOutputResponseFormat } from "../../lib/streaming";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   hasRuntimeV2ToolMarkup,
@@ -49,7 +49,7 @@ import {
 } from "./planModelProtocol";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
 import { formatRuntimeV2ToolSchemaHint, normalizeRuntimeV2ProviderToolCalls, runtimeV2ProviderToolArgumentViolation } from "./executionProviderTools";
-import { planRequestMetrics } from "./planRequestMetrics";
+import { buildPlanProviderResponseShapeEvent, planRequestMetrics } from "./planRequestMetrics";
 import { adaptPlanBlockingQuestions, admittedPlanQuestionPurpose, ASK_PLAN_QUESTIONS } from "./planQuestionTool";
 import { buildPlanToolAdmissionRejectionMessages, replaceTrailingPlanAdmissionRejectionGroup } from "./planProviderAdmission";
 import { executePlanProviderStream, type PlanProviderStreamMetrics } from "./planProviderStream";
@@ -59,6 +59,7 @@ import { planDelegationOffer } from "./planDelegationOffer";
 type StoreGet = () => any;
 type RuntimeV2PlanLog = (event: string, data?: Record<string, unknown>) => void;
 const PLAN_REASONING_ONLY_TIMEOUT_MS = 60_000;
+const planReadOnlyCompactionByLedger = new WeakMap<PlanLedger, ReadOnlyHistoryCompactionState>();
 export interface RuntimeV2PlanProviderResult extends RuntimeV2NormalizedProviderResult {
   /** Request-local admission surface shared by all provider transports. */
   readonly advertisedToolNames: readonly string[];
@@ -119,7 +120,8 @@ export async function requestPlanModel(input: {
       : requestedTransport;
   const structuredResponse = transport === "structured_response";
   const structuredFormat = input.validationRepair ? WORK_PLAN_VALIDATION_REPAIR_FORMAT : WORK_PLAN_STRUCTURED_RESPONSE_FORMAT;
-  const responseFormat = !structuredResponse ? undefined
+  const responseFormat = !structuredResponse || Boolean(omitsStructuredOutputResponseFormat?.(settings))
+    ? undefined
     : useJsonObject ? { type: "json_object" } : structuredFormat;
   const jsonObjectFallbackInstruction = structuredResponse
     ? `Return one complete JSON object matching ${structuredFormat.json_schema.name}: ${JSON.stringify(structuredFormat.json_schema.schema)}.`
@@ -220,7 +222,7 @@ export async function requestPlanModel(input: {
     appendRuntimeV2GuidanceHistory(input.messages, input.ledger.snapshot(), input.run, command.idempotencyKey);
     const planRequestMessages = input.validationRepair
       ? validationRepairTranscript({ ...input.validationRepair, objective: input.ledger.snapshot()?.objective, decisionJournal: buildPlanDecisionJournal(input.ledger.snapshot()) })
-      : submissionStage
+      : submissionStage && (advertisedToolNames.includes(SUBMIT_WORK_PLAN_TOOL_NAME) || structuredResponse)
       ? synthesisPlanTranscript({
           ...input,
           submissionRepairPending: input.submissionRepairPending,
@@ -247,6 +249,11 @@ export async function requestPlanModel(input: {
     const maxOutputTokens = input.compactRecovery
       ? Math.min(budget?.outputBudget ?? PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS, PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS)
       : budget?.outputBudget ?? (submissionStage ? PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS : undefined);
+    let planCompaction = planReadOnlyCompactionByLedger.get(input.ledger);
+    if (!planCompaction) {
+      planCompaction = createReadOnlyHistoryCompactionState();
+      planReadOnlyCompactionByLedger.set(input.ledger, planCompaction);
+    }
     const requestMessages = budget
       ? boundReadOnlyHistory(unboundedRequestMessages, {
           contextLimit: budget.contextLimit,
@@ -254,8 +261,9 @@ export async function requestPlanModel(input: {
           tools: offeredTools,
           preserveUserMessages: true,
           compactSkillGuidance: true,
+          stickyState: planCompaction,
         })
-      : projectPlanSkillGuidance(unboundedRequestMessages);
+      : projectPlanSkillGuidance(referenceDuplicatePlanSourceReceipts(unboundedRequestMessages));
     const requestMetrics = planRequestMetrics({ messages: requestMessages, tools: offeredTools, responseFormat });
     const requestTokenBudget = Math.max(2_048, requestMetrics.estimatedInputTokens + (maxOutputTokens || 4_096));
     activity.setContext(buildCapsuleModelActivityContext({
@@ -456,36 +464,13 @@ export async function requestPlanModel(input: {
       ...(replay ? { providerAssistantReplay: replay } : {}),
       ...(providerToolCallIds ? { providerToolCallIds } : {}),
     };
-    input.logStoreEvent("runtime_v2_plan_provider_response_shape", {
-      ...requestTrace,
-      streamId: streamMetrics.streamId,
-      dispatchCount: streamMetrics.dispatchCount,
-      dispatchElapsedMs: streamMetrics.dispatchedAt ? Date.now() - streamMetrics.dispatchedAt : null,
-      firstTransportMs: streamMetrics.firstTransportMs,
-      firstPromptProgressMs: streamMetrics.firstPromptProgressMs,
-      firstDecodedMs: streamMetrics.firstDecodedMs,
-      firstPublicTextMs: result.streamDiagnostics?.firstSemanticVisibleElapsedMs ?? null,
-      firstToolMs: result.streamDiagnostics?.firstToolElapsedMs ?? null,
-      providerUsage: result.usage,
-      promptProgress: streamMetrics.promptProgress,
-      stage: input.stage,
-      transport,
-      finishReason: result.finishReason || null,
-      clientStopReason: result.clientStopReason || null,
-      stopSource: result.clientStopReason ? "client_guard" : outputTruncated ? "provider" : null,
-      contentChars: String(rawVisibleText || "").length,
-      reasoningChars: String(result.reasoningContent || "").length,
-      publicTextChars: structuredCandidate ? 0 : result.semanticContent?.length ?? String(rawVisibleText || "").length,
-      nativeToolArgumentChars: result.toolCalls.reduce((sum, call) => sum + String(call.arguments || "").length, 0),
-      nativeToolCallCount: result.toolCalls.length,
+    input.logStoreEvent("runtime_v2_plan_provider_response_shape", buildPlanProviderResponseShapeEvent({
+      requestTrace, streamMetrics, result, rawVisibleText,
       normalizedToolCallCount: normalized.toolCalls.length,
       admittedToolCallCount: admitted.toolCalls.length,
-      unexpectedToolNames,
-      argumentViolation: argumentViolation?.reason || null,
-      argumentViolationToolName: argumentViolation?.call.name || null,
-      exactStructuredObject: !!structuredCandidate,
-      protocolViolation: result.protocolViolation || null,
-    });
+      stage: input.stage, transport, outputTruncated,
+      unexpectedToolNames, argumentViolation, structuredCandidate,
+    }));
     await input.ledger.settleCommand({
       type: "provider.responded",
       run: input.run,

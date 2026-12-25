@@ -1,0 +1,241 @@
+/* Align shared desktop SubagentsPanel + DocumentReader styles with mobile web globals. */
+.tool-content:has(> .sa-panel) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.sa-panel {
+  --workbench-header-height: 44px;
+  --turn-state-anchor-border: var(--accent-subtle-border);
+  flex: 1;
+  min-width: 0;
+}
+
+:is(.sa-panel, .document-reader) .truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:is(.sa-panel, .document-reader) .size-4 {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+:is(.sa-panel, .document-reader) .size-3\.5 {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+:is(.sa-panel, .document-reader) .size-\[18px\] {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+:is(.sa-panel, .document-reader) .size-7 {
+  width: 28px;
+  height: 28px;
+  flex: none;
+}
+
+/* Neutralize remote-web/src/styles.css global button min-height/padding/accent fill. */
+:is(.sa-panel, .document-reader) button {
+  min-height: 0;
+  border-radius: 0;
+  padding: 0;
+  gap: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: inherit;
+}
+
+:is(.sa-panel, .document-reader) button[aria-pressed="true"] {
+  background: transparent;
+  color: inherit;
+  font-weight: inherit;
+}
+
+:is(.sa-panel, .document-reader) button:hover:not(:disabled):not([aria-pressed="true"]) {
+  background: transparent;
+}
+
+.sa-panel .sa-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--surface-text-muted);
+}
+
+.sa-panel .sa-icon:hover,
+.sa-panel .sa-icon[aria-expanded="true"] {
+  background: var(--surface-3);
+  color: var(--surface-text-strong);
+}
+
+.sa-panel .sa-icon.sa-danger:hover {
+  color: var(--sa-red);
+  background: color-mix(in srgb, var(--sa-red) 13%, transparent);
+}
+
+.sa-panel .sa-fold {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 5px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--surface-text-muted);
+}
+
+.sa-panel .sa-fold:hover {
+  background: var(--surface-3);
+  color: var(--surface-text-strong);
+}
+
+.sa-panel .sa-folded-name {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+  padding: 7px 20px;
+  color: var(--surface-text-muted);
+}
+
+.sa-panel .sa-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 11px;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+}
+
+.sa-panel .sa-row:hover {
+  background: var(--sa-tint);
+}
+
+.sa-panel .sa-row[aria-pressed="true"] {
+  background: var(--sa-tint);
+  border-color: var(--turn-state-anchor-border);
+  color: var(--surface-text);
+  font-weight: 400;
+}
+
+.sa-panel .sa-tabs button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--surface-text-muted);
+}
+
+.sa-panel .sa-tabs button:hover {
+  color: var(--surface-text-strong);
+  background: transparent;
+}
+
+.sa-panel .sa-tabs button[aria-pressed="true"] {
+  color: var(--surface-text-strong);
+  font-weight: 600;
+  background: transparent;
+}
+
+.sa-panel .sa-switch button {
+  border: 1px solid var(--surface-border);
+  border-radius: 7px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  color: var(--surface-text-muted);
+}
+
+.sa-panel .sa-switch button[aria-pressed="true"] {
+  background: var(--sa-tint);
+  color: var(--sa-accent);
+  border-color: var(--accent-subtle-border);
+  font-weight: 500;
+}
+
+.sa-panel .sa-task-heading button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-left: 7px;
+  font-size: 12px;
+  color: var(--surface-text-muted);
+}
+
+:is(.sa-panel, .document-reader) .reader-actions button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--surface-text-muted);
+}
+
+:is(.sa-panel, .document-reader) .reader-actions button:hover,
+:is(.sa-panel, .document-reader) .reader-actions button[aria-expanded="true"] {
+  background: var(--surface-3);
+  color: var(--surface-text-strong);
+}
+
+:is(.sa-panel, .document-reader) .reader-contents button {
+  display: block;
+  text-align: left;
+  width: 100%;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  border-radius: 7px;
+  line-height: 1.6;
+  margin-bottom: 2px;
+}
+
+:is(.sa-panel, .document-reader) .reader-contents button:hover {
+  background: var(--surface-3);
+}
+
+:is(.sa-panel, .document-reader) .reader-contents button[aria-current] {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  color: color-mix(in srgb, var(--accent-light) 70%, var(--surface-text-strong));
+  font-weight: 500;
+}
+
+.document-reader {
+  width: min(96vw, 1100px);
+  height: min(92dvh, 960px);
+}
+
+.document-reader .reader-document .markdown-body h1,
+.document-reader .reader-document .markdown-body h2,
+.document-reader .reader-document .markdown-body h3,
+.sa-detail .reader-document .markdown-body h1,
+.sa-detail .reader-document .markdown-body h2,
+.sa-detail .reader-document .markdown-body h3 {
+  line-height: 1.45;
+}
+
+.sa-panel ol.sa-steps,
+.sa-panel ul.sa-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.sa-panel ol.sa-steps {
+  padding-left: 6px;
+}

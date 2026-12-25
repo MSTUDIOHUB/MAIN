@@ -976,3 +976,62 @@ test("5. Runtime v2 completion settles succeeded self-control operations with 0 
   });
   assert.deepEqual(okOutcome, { status: "succeeded" });
 });
+
+test("6. combined new-session + task prompt resolves self-control completion and exposes session tools without mutating session unlocks", () => {
+  const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, "src/store/runtimeV2/submissionContext.ts"));
+  const prompt = "OK 请在工作区开启新的会话执行M5-推进计划";
+  assert.equal(completionRequirement.isRuntimeV2WorkspaceSessionControlRequest(prompt), true);
+  assert.equal(completionRequirement.isRuntimeV2WorkspaceSessionControlRequest("请新开一个会话做构建检查"), true);
+  assert.equal(completionRequirement.isRuntimeV2WorkspaceSessionControlRequest("请问能否新建会话？"), false);
+  assert.deepEqual(
+    resolveRuntimeV2ObjectiveAdmission({
+      runtimeRunIntent: "execute",
+      effectiveCommandDirective: { kind: "file_modify" },
+      semanticIntent: { workType: "operate", requiredCapabilities: ["workspace_read", "workspace_write", "command"] },
+    }, prompt).completionRequirement,
+    { kind: "requested_operation", channel: "external" },
+  );
+
+  const key = sessionTypes.resolveSessionRuntimeKey("/repo", 99);
+  toolSearch.clearUnlockedToolsForSession(key);
+  const ports = makePorts({ sessionKey: key, strategy: "execute", objectiveText: prompt });
+  const auth = authContext.createRuntimeV2ExecutionAuthorization(ports.get(), null, undefined, "/repo");
+  const visible = executionProviderTools.selectRuntimeV2ProviderToolDefinitions({
+    ports,
+    command: {
+      kind: "request_model",
+      idempotencyKey: "req-session-create",
+      phase: "acting",
+      run: { sessionKey: key, sessionEpoch: "epoch-1", turnId: "turn-1", runId: "run-1", parentRunId: null, attemptId: "attempt-1" },
+      payload: { mode: "execute" },
+    },
+    available: authContext.runtimeV2ProviderToolDefinitionsForPrompt(auth, prompt, key),
+    capabilityRegistry: auth.capabilityRegistry,
+  }).map((t) => t.function.name);
+  assert.ok(visible.includes("create_workspace_session"));
+  assert.ok(visible.includes("send_workspace_session_message"));
+  assert.ok(visible.includes("cancel_workspace_session"));
+  assert.ok(visible.includes("list_workspace_sessions"));
+  assert.equal(toolSearch.getUnlockedToolsForSession(key).has("create_workspace_session"), false);
+
+  // Regular execute prompts keep session tools deferred, with discoverable tool_search hint.
+  const codingPrompt = "Fix the parser bug in src/index.ts";
+  const codingPorts = makePorts({ sessionKey: key, strategy: "execute", objectiveText: codingPrompt });
+  const codingAuth = authContext.createRuntimeV2ExecutionAuthorization(codingPorts.get(), null, undefined, "/repo");
+  const codingTools = executionProviderTools.selectRuntimeV2ProviderToolDefinitions({
+    ports: codingPorts,
+    command: {
+      kind: "request_model",
+      idempotencyKey: "req-coding-hints",
+      phase: "acting",
+      run: { sessionKey: key, sessionEpoch: "epoch-1", turnId: "turn-1", runId: "run-1", parentRunId: null, attemptId: "attempt-1" },
+      payload: { mode: "execute" },
+    },
+    available: authContext.runtimeV2ProviderToolDefinitionsForPrompt(codingAuth, codingPrompt, key),
+    capabilityRegistry: codingAuth.capabilityRegistry,
+  });
+  assert.equal(codingTools.some((t) => t.function.name === "create_workspace_session"), false);
+  const searchTool = codingTools.find((t) => t.function.name === "tool_search");
+  assert.ok(searchTool && searchTool.function.description.includes("create_workspace_session"));
+  toolSearch.clearUnlockedToolsForSession(key);
+});

@@ -5,9 +5,11 @@ import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMe
 import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconZap, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
 import ComposerEngineManual from "./ComposerEngineManual";
 import ComposerPermissions from "./ComposerPermissions";
+import ComposerReasoningMenu from "./ComposerReasoningMenu";
 import ComposerSkillPicker, { skillPickerListId, skillPickerOptionId } from "./ComposerSkillPicker";
 import MainOnboardingPanel from "./MainOnboardingPanel";
 import OmlxSsdCacheSection from "./OmlxSsdCacheSection";
+import "./ComposerUsagePopover.css";
 import ProjectInitReviewModal from "./ProjectInitReviewModal";
 import { isOmlxLocalProvider } from "../lib/omlxSsdCache";
 import KnowledgePicker from "./KnowledgePicker";
@@ -77,7 +79,7 @@ function ContextRing({ percentage, themeMode }: { percentage: number; themeMode:
   const isLightTheme = themeMode === "light";
   const isBlackTheme = themeMode === "black";
 
-  let stroke = isLightTheme ? "#2563eb" : isBlackTheme ? "#c4c4cc" : "#a1a1aa";
+  let stroke = isLightTheme ? "var(--accent)" : isBlackTheme ? "#c4c4cc" : "#a1a1aa";
   if (percentage > 90) stroke = isLightTheme ? "#dc2626" : "#ef4444";
   else if (percentage >= 75) stroke = isLightTheme ? "#b45309" : "#eab308";
 
@@ -182,6 +184,7 @@ export default function Composer({
   const [isSkillsLoading, setIsSkillsLoading] = useState(false);
   const [skillPickerError, setSkillPickerError] = useState(false);
   const [showMainOnboarding, setShowMainOnboarding] = useState(false);
+  const [showReasoningMenu, setShowReasoningMenu] = useState(false);
   const [projectInitReview, setProjectInitReview] = useState<{
     phase: ProjectInitReviewPhase;
     preview: ProjectInitPreview | null;
@@ -355,10 +358,10 @@ export default function Composer({
   const subagentPreferenceTitle = language === "en"
     ? preferSubagents
       ? "Collaboration on. MAIN prioritizes independent research, reviews and authorized edits in parallel. The lead agent integrates and verifies results. Simple tasks can run solo."
-      : "Prefer collaboration. A read-only agent can investigate a separate question while the lead agent works."
+      : "Enable collaboration. Independent research, reviews, and authorized file edits can run in parallel throughout the turn, pausing or stopping automatically under low memory. Subagents are disabled when off."
     : preferSubagents
       ? "已开启优先协作。独立调查、复核和已授权的独立修改优先分工，主智能体负责整合与验证。简单任务可以单独完成。"
-      : "开启优先协作。主智能体推进任务时，可同时让一个只读子智能体调查独立问题。";
+      : "开启优先协作。整个执行过程中，独立调查、复核与获准的独立代码修改可并行分工，内存不足时自动暂停或停止子智能体。关闭时不使用子智能体。";
   const subagentPreferenceLockedTitle = language === "en"
     ? "Subagent collaboration is captured for the current run and can be changed after it stops."
     : "本轮已捕获子智能体协作设置，执行停止后才能更改。";
@@ -689,6 +692,19 @@ export default function Composer({
     setStoreInput(next, { preserveLockedComposerIntent: true });
 
     if (request.append) {
+      if (availableImages.length > 0) {
+        const nextImages = [...pendingImages];
+        for (const image of availableImages) {
+          if (nextImages.length >= MAX_TURN_IMAGE_PARTS) break;
+          if (!nextImages.includes(image.dataUrl)) nextImages.push(image.dataUrl);
+        }
+        setPendingImages(nextImages);
+      }
+      if (unavailable.length > 0) {
+        setAttachmentNotice(
+          (language === "en" ? "Unavailable references: " : "无法加入的引用：") + unavailable.join(", "),
+        );
+      }
       textareaRef.current?.focus();
       return;
     }
@@ -1373,6 +1389,7 @@ export default function Composer({
     closeMentionMenu();
     closeSlashMenu();
     setShowWebSearchPanel(false);
+    setShowReasoningMenu(false);
     setIsUsagePinned(false);
     setShowMainOnboarding(true);
   }, [closeMentionMenu, closeSlashMenu, dismissMainOnboarding,  showMainOnboarding]);
@@ -1495,6 +1512,7 @@ export default function Composer({
     setKnowledgeSession(null);
     setShowWebSearchPanel(false);
     setShowMainOnboarding(false);
+    setShowReasoningMenu(false);
     setIsUsagePinned(false);
   };
 
@@ -1542,6 +1560,7 @@ export default function Composer({
   }, [setIsSettingsOpen, setSettingsTab]);
 
   const handleSubmitComposerMessage = useCallback(async () => {
+    setShowReasoningMenu(false);
     const { input: storeInputAtSubmit, currentSessionId: sessionAtSubmit, currentWorkspace: workspaceAtSubmit } = useAppStore.getState();
     const imagesToSend = [...pendingImages];
     const contextMentionsToSend = [...contextMentions];
@@ -2016,7 +2035,7 @@ export default function Composer({
         />
       )}
       <div
-        className={`absolute chat-overlay-inset ${showUsageTooltip ? "z-50" : "z-20 has-[.composer-permissions-panel]:z-50"} pointer-events-none flex justify-center`}
+        className={`absolute chat-overlay-inset ${showUsageTooltip ? "z-50" : "z-20 has-[.composer-permissions-panel,.composer-reasoning-panel]:z-50"} pointer-events-none flex justify-center`}
         style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem - ${COMPOSER_BOTTOM_EXTENSION_PX}px)` }}
       >
         <div
@@ -2087,7 +2106,7 @@ export default function Composer({
 
         <div
           data-testid="composer-input-shell"
-          className={`relative ${showUsageTooltip ? "z-50" : "z-20 has-[.composer-permissions-panel]:z-50"} flex flex-col bg-[var(--surface-2)] ${activeDiffTask ? "rounded-b-xl" : "rounded-xl"}`}
+          className={`relative ${showUsageTooltip ? "z-50" : "z-20 has-[.composer-permissions-panel,.composer-reasoning-panel]:z-50"} flex flex-col bg-[var(--surface-2)] ${activeDiffTask ? "rounded-b-xl" : "rounded-xl"}`}
           style={{ paddingBottom: COMPOSER_BOTTOM_EXTENSION_PX }}
         >
 
@@ -2530,6 +2549,7 @@ export default function Composer({
                   onClick={() => {
                     setShowWebSearchPanel(false);
                     setShowMainOnboarding(false);
+                    setShowReasoningMenu(false);
                     setUsageOwnerProfile(activeProfile);
                     const shouldPin = usageDismissed || !isUsagePinned;
                     setIsUsagePinned(shouldPin);
@@ -2551,39 +2571,66 @@ export default function Composer({
                     data-testid={usageTooltipId}
                     className="absolute bottom-full left-0 z-50 pb-2 select-text"
                   >
-                    <div className="w-max min-w-[236px] max-w-[320px] rounded-xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] px-3 py-2.5 text-[11px] text-[var(--surface-text)] shadow-2xl">
-                      <div
-                        data-testid="composer-context-estimate"
-                        className="flex items-baseline justify-between gap-4"
-                      >
-                        <span className="text-[var(--surface-text-muted)]">{contextLabel}</span>
-                        <span className="font-mono font-semibold">
-                          {isCloudProfile ? cloudContextEstimate : `${usagePercent.toFixed(1)}%`}
-                        </span>
-                      </div>
+                    <div className="composer-usage-card">
                       {isCloudProfile ? (
-                        <div className="mt-1.5 border-t border-[var(--surface-border)] pt-1.5">
+                        <>
+                          <div className="composer-usage-head">
+                            <span className="composer-usage-title">{usageTriggerLabel}</span>
+                          </div>
+                          <div
+                            data-testid="composer-context-estimate"
+                            className="composer-usage-row is-first"
+                          >
+                            <span className="composer-usage-label">{contextLabel}</span>
+                            <span className="composer-usage-value">{cloudContextEstimate}</span>
+                          </div>
+                          <div className="composer-usage-divider" />
                           <div
                             data-testid="composer-turn-api-usage"
-                            className="flex items-baseline justify-between gap-4"
+                            className="composer-usage-row is-first"
+                            style={{ marginTop: 0 }}
                           >
-                            <span className="text-[var(--surface-text-muted)]">{apiLabel}</span>
-                            <span className="font-mono font-semibold">{apiUsageValue}</span>
+                            <span className="composer-usage-label">{apiLabel}</span>
+                            <span className="composer-usage-value">{apiUsageValue}</span>
                           </div>
                           {apiExtraLines.length > 0 && (
                             <div
                               data-testid="composer-turn-api-usage-details"
-                              className="mt-1 space-y-0.5 font-mono text-[10px] leading-relaxed text-[var(--surface-text-muted)]"
+                              className="composer-usage-details"
                             >
                               {apiExtraLines.map((line) => (
                                 <div key={line}>{line}</div>
                               ))}
                             </div>
                           )}
-                        </div>
+                        </>
                       ) : (
                         <>
-                          <div className="mt-1 font-mono text-[var(--surface-text-muted)]">{localContextEstimate}</div>
+                          <div className="composer-usage-head">
+                            <span className="composer-usage-title">{usageEnglish ? "Context" : "上下文"}</span>
+                            <span
+                              className={`composer-usage-pill${
+                                usagePercent > 90 ? " is-danger" : usagePercent >= 75 ? " is-warn" : ""
+                              }`}
+                            >
+                              {usagePercent.toFixed(1)}%
+                            </span>
+                          </div>
+                          <div className="composer-usage-bar" aria-hidden="true">
+                            <div
+                              className={`composer-usage-bar__fill${
+                                usagePercent > 90 ? " is-danger" : usagePercent >= 75 ? " is-warn" : ""
+                              }`}
+                              style={{ width: `${usagePercent}%` }}
+                            />
+                          </div>
+                          <div
+                            data-testid="composer-context-estimate"
+                            className="composer-usage-row"
+                          >
+                            <span className="composer-usage-label">{contextLabel}</span>
+                            <span className="composer-usage-value is-compact">{localContextEstimate}</span>
+                          </div>
                           {isOmlxLocalProfile && (
                             <OmlxSsdCacheSection
                               endpoint={localEndpoint}
@@ -2790,6 +2837,24 @@ export default function Composer({
                   <IconClose className="h-2.5 w-2.5" aria-hidden="true" />
                 </button>
               ))}
+
+              {/* Reasoning mode & effort menu */}
+              {!activeDiffTask && (
+                <ComposerReasoningMenu
+                  language={language === "en" ? "en" : "zh"}
+                  open={showReasoningMenu}
+                  disabled={composerRunActive}
+                  onOpenChange={(next) => {
+                    if (next) handleOpenToolbarPanel();
+                    setShowReasoningMenu(next);
+                  }}
+                  onOpenSettings={(tab) => {
+                    setShowReasoningMenu(false);
+                    setSettingsTab(tab);
+                    setIsSettingsOpen(true);
+                  }}
+                />
+              )}
 
               {/* Send / Stop button */}
               {!activeDiffTask && (

@@ -17,7 +17,13 @@ export function requestedRuntimeV2NetworkRead(objective: string, networkRequired
 
 const SELF_CONTROL_QUESTION_EXCLUSION = /^(?:does|can|how|why|what|whether|if|explain|describe)\b|^(?:请问|是否|有没有|能不能|可不可以|怎么|如何|为什么|说明|解释)|[？?]\s*$/i;
 const SELF_CONTROL_SKILL_REQUEST = /\bcreate_skill\b|(?:请\s*|帮我\s*)?(?:创建|新建|添加|编写|保存|注册|生成)[^。.!！？?\n]{0,40}?(?:skill|技能)|\b(?:create|new|add|save|register|write)\s+(?:[a-z0-9_'"-]+\s+){0,4}?skill\b/i;
-const SELF_CONTROL_SESSION_REQUEST = /\b(?:create_workspace_session|send_workspace_session_message|cancel_workspace_session)\b|(?:(?:create|open|start|launch|spawn|send|stop|cancel)\s+(?:a\s+|new\s+|multiple\s+|parallel\s+)*(?:workspace\s+)?(?:sessions?|conversations?|threads?))|(?:创建|新建|开启|开|启动|派发|发送|取消|停止).{0,18}(?:多个|几个|并行|新的|子|工作区)?(?:对话|会话|线程)/i;
+const SELF_CONTROL_SESSION_REQUEST = /\b(?:create_workspace_session|send_workspace_session_message|cancel_workspace_session)\b|(?:(?:create|open|start|launch|spawn|send|stop|cancel)\s+(?:a\s+|new\s+|multiple\s+|parallel\s+)*(?:workspace\s+)?(?:sessions?|conversations?|threads?))|(?:创建|新建|新开|开启|开|启动|派发|发送|取消|停止).{0,18}(?:多个|几个|并行|新的|子|工作区)?(?:对话|会话|线程)/i;
+
+export function isRuntimeV2WorkspaceSessionControlRequest(objective: string): boolean {
+  const text = String(objective || "").trim();
+  if (!text || SELF_CONTROL_QUESTION_EXCLUSION.test(text)) return false;
+  return SELF_CONTROL_SESSION_REQUEST.test(text);
+}
 
 export function requestedRuntimeV2SelfControlOperation(
   objective: string,

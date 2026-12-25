@@ -35,11 +35,21 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light"
       if (cmd === "remote_control_read_audit_log") return [];
       if (cmd === "remote_control_get_state") return structuredClone(config);
       if (cmd === "remote_control_deploy_relay") {
-        host.deployments.push({ origin: args.origin, correctToken: args.apiToken === "test-only-token" });
+        const usedSaved = !args.apiToken && config.hasCloudflareApiToken === true;
+        host.deployments.push({
+          origin: args.origin,
+          correctToken: args.apiToken === "test-only-token",
+          usedSaved,
+          updateExisting: args.updateExisting === true,
+        });
         args.progress.onmessage("assets");
         if (host.failDeployment) throw host.failDeployment;
         if (host.pauseDeployment) await new Promise(resolve => { host.resumeDeployment = resolve; });
-        Object.assign(config, { relayUrl: args.origin, hasInviteCode: true });
+        Object.assign(config, {
+          relayUrl: args.origin,
+          hasInviteCode: true,
+          hasCloudflareApiToken: config.hasCloudflareApiToken || args.apiToken === "test-only-token",
+        });
         return structuredClone(config);
       }
       if (cmd === "remote_control_probe_relay") {
@@ -54,6 +64,10 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light"
       }
       if (cmd === "remote_control_update_config") {
         host.writes.push(args.input);
+        if (args.input.clearCloudflareApiToken) {
+          config.hasCloudflareApiToken = false;
+          return structuredClone(config);
+        }
         Object.assign(config, args.input, { connectionStatus: "connecting", pairingRegistered: false });
         return structuredClone(config);
       }
@@ -94,7 +108,7 @@ for (const theme of ["light", "dark", "black"] as const) {
     await guideButton.click();
     await expect(guide).toBeVisible();
     await expect(guide.getByRole("link", { name: "Cloudflare 控制台" })).toHaveAttribute("href", "https://dash.cloudflare.com/");
-    await expect(guide.getByRole("link", { name: "创建 API 令牌" })).toHaveAttribute("href", "https://dash.cloudflare.com/profile/api-tokens");
+    await expect(guide.getByRole("link", { name: "创建 API 令牌" })).toHaveAttribute("href", "https://dash.cloudflare.com/?to=/:account/api-tokens");
     await expect(guide).toContainText("仅限邀请码");
     await expect(guide).toContainText("填入地址，一键部署");
     await expect(guide.locator('a[href*="github.com"]')).toHaveCount(0);
@@ -200,7 +214,7 @@ test("Cloudflare deployment needs a separate confirmation and verifies a private
   await expect(token).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(dialog).toBeVisible();
-  expect(await deployments()).toEqual([{ origin, correctToken: true }]);
+  expect(await deployments()).toEqual([{ origin, correctToken: true, usedSaved: false, updateExisting: false }]);
   expect(await writes()).toEqual([]);
   await page.evaluate(() => (window as any).__TAURI_INTERNALS__.resumeDeployment());
   await expect(dialog).toBeHidden();
@@ -254,4 +268,69 @@ test("a published address that reports open registration never activates or gene
   await expect(address).toHaveValue("https://main.alice.workers.dev");
   await expect(qr).toHaveCount(0);
   expect(await writes()).toEqual([]);
+});
+
+test("existing MAIN relay can be updated via conflict fallback without losing invite code", async ({ page }) => {
+  const { panel, address, writes } = await setup(page, "dark");
+  const origin = "https://main.alice.workers.dev";
+  await address.fill("alice.workers.dev");
+  await panel.getByRole("button", { name: "一键部署" }).click();
+  const dialog = page.getByRole("dialog", { name: "部署到 Cloudflare" });
+  await page.evaluate(() => { (window as any).__TAURI_INTERNALS__.failDeployment = "deploy_conflict"; });
+  await dialog.getByLabel("Cloudflare API 令牌").fill("test-only-token");
+  await dialog.getByRole("button", { name: "确认发布并连接" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("已存在");
+  await dialog.getByRole("button", { name: "这是我已有的 MAIN 中继，改为一键更新" }).click();
+  await expect(page.getByRole("dialog", { name: "更新 Cloudflare 中继" })).toBeVisible();
+  await page.evaluate(() => { (window as any).__TAURI_INTERNALS__.failDeployment = ""; });
+  await page.getByLabel("Cloudflare API 令牌").fill("test-only-token");
+  await page.getByRole("button", { name: "确认更新并重连" }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__TAURI_INTERNALS__.deployments.at(-1))).toEqual({
+    origin, correctToken: true, usedSaved: false, updateExisting: true,
+  });
+  await expect.poll(writes).toEqual([{ relayUrl: origin, enabled: true }]);
+});
+
+test("saved Cloudflare API token enables one-click updates without re-entry and can be cleared", async ({ page }, info) => {
+  const { panel, address, writes } = await setup(page, "light");
+  const origin = "https://main.alice.workers.dev";
+  await address.fill("alice.workers.dev");
+  await panel.getByRole("button", { name: "一键部署" }).click();
+  const dialog = page.getByRole("dialog", { name: "部署到 Cloudflare" });
+  await dialog.getByLabel("Cloudflare API 令牌").fill("test-only-token");
+  await dialog.getByRole("button", { name: "确认发布并连接" }).click();
+  await expect(dialog).toBeHidden();
+  await expect.poll(writes).toEqual([{ relayUrl: origin, enabled: true }]);
+  await page.evaluate(() => { (window as any).__TAURI_INTERNALS__.emitRemote({ connectionStatus: "connected" }); });
+  await expect.poll(() => page.evaluate(() => (window as any).__TAURI_INTERNALS__.registrations)).toBe(1);
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.finishQr());
+  await panel.getByRole("button", { name: "一键更新中继" }).click();
+  const updateDialog = page.getByRole("dialog", { name: "更新 Cloudflare 中继" });
+  await expect(updateDialog).toContainText("已保存");
+  const submit = updateDialog.getByRole("button", { name: "确认更新并重连" });
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(updateDialog).toBeHidden();
+  await expect.poll(() => page.evaluate(() => (window as any).__TAURI_INTERNALS__.deployments.at(-1))).toEqual({
+    origin, correctToken: false, usedSaved: true, updateExisting: true,
+  });
+  await expect.poll(writes).toEqual([
+    { relayUrl: origin, enabled: true },
+    { enabled: false },
+    { relayUrl: origin, enabled: true },
+  ]);
+  await page.evaluate(() => {
+    (window as any).__TAURI_INTERNALS__.emitRemote({
+      connectionStatus: "connected",
+      pairedPhones: [{ phoneId: "phone_1", name: "Phone", platform: "ios", pairedAt: Date.now(), revoked: false }],
+    });
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__TAURI_INTERNALS__.registrations)).toBe(2);
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.finishQr());
+  await panel.getByRole("button", { name: "一键更新中继" }).click();
+  await updateDialog.screenshot({ path: info.outputPath("relay-saved-token.png") });
+  await updateDialog.getByRole("button", { name: "清除" }).click();
+  await expect(updateDialog.getByText("已保存")).toHaveCount(0);
+  await expect(updateDialog.getByRole("button", { name: "确认更新并重连" })).toBeDisabled();
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain("test-only-token");
 });

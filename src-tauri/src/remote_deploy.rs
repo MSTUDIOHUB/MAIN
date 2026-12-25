@@ -111,10 +111,19 @@ impl<'a> Cloudflare<'a> {
 
     // Providers and proxies can echo request fields. Return only local codes.
     async fn send(request: RequestBuilder, stage: &'static str) -> ResultCode<Value> {
+        Self::send_with_not_found(request, stage, None).await
+    }
+
+    async fn send_with_not_found(
+        request: RequestBuilder,
+        stage: &'static str,
+        not_found: Option<&'static str>,
+    ) -> ResultCode<Value> {
         let mut response = request.send().await.map_err(|_| "deploy_network")?;
         let status = response.status();
         match status.as_u16() {
             401 | 403 => return Err("deploy_token"),
+            404 if not_found.is_some() => return Err(not_found.unwrap()),
             409 | 412 => return Err("deploy_conflict"),
             429 => return Err("deploy_rate"),
             300..=399 => return Err("deploy_network"),
@@ -334,6 +343,148 @@ impl<'a> Cloudflare<'a> {
         identifier(&released["result"]["id"])?;
         Ok(())
     }
+
+    async fn update_existing(
+        &self,
+        target: &Target<'_>,
+        bundle: &Bundle,
+        progress: impl Fn(&'static str),
+    ) -> ResultCode<()> {
+        progress("account");
+        let account = self.account(target).await?;
+        let name = target.name;
+        let workers = format!("{account}/workers");
+        let deployments = format!("{account}/scripts/{name}/deployments");
+        progress("worker");
+        let current = Self::send_with_not_found(
+            self.get(&format!("{workers}/{name}")),
+            "deploy_version",
+            Some("deploy_not_found"),
+        )
+        .await?;
+        let worker = &current["result"];
+        if worker["name"] != name
+            || worker["subdomain"]["enabled"] != true
+            || worker["subdomain"]["url"]
+                .as_str()
+                .is_some_and(|url| url.trim_end_matches('/') != target.origin)
+        {
+            return Err("deploy_not_main_relay");
+        }
+        let worker_id = identifier(&worker["id"])?.to_owned();
+        let versions = format!("{workers}/{worker_id}/versions");
+        let list = Self::send(self.get(&versions), "deploy_version").await?;
+        let items = list["result"].as_array().ok_or("deploy_response")?;
+        let latest = items.first().ok_or("deploy_not_main_relay")?;
+        let latest_id = identifier(&latest["id"])?.to_owned();
+        let owned_bindings;
+        let existing_bindings = match latest["bindings"].as_array() {
+            Some(list) => list,
+            None => {
+                let detail =
+                    Self::send(self.get(&format!("{versions}/{latest_id}")), "deploy_version")
+                        .await?;
+                owned_bindings = detail["result"]["bindings"]
+                    .as_array()
+                    .cloned()
+                    .ok_or("deploy_not_main_relay")?;
+                &owned_bindings
+            }
+        };
+        let has_remote_room = existing_bindings.iter().any(|binding| {
+            binding["name"] == "REMOTE_ROOM"
+                && binding["type"] == "durable_object_namespace"
+                && binding["class_name"] == "RemoteRoom"
+        });
+        if !has_remote_room {
+            return Err("deploy_not_main_relay");
+        }
+        let plain_var = |key: &str, default: &str| {
+            existing_bindings
+                .iter()
+                .find(|b| b["name"] == key && b["type"] == "plain_text")
+                .and_then(|b| b["text"].as_str())
+                .unwrap_or(default)
+                .to_owned()
+        };
+        let mut bindings = vec![
+            json!({ "name": "ASSETS", "type": "assets" }),
+            json!({ "name": "REMOTE_ROOM", "type": "durable_object_namespace", "class_name": "RemoteRoom" }),
+            json!({ "name": "ALLOW_OPEN_REGISTRATION", "type": "plain_text", "text": plain_var("ALLOW_OPEN_REGISTRATION", "false") }),
+            json!({ "name": "MAX_PHONES_PER_ROOM", "type": "plain_text", "text": plain_var("MAX_PHONES_PER_ROOM", "5") }),
+        ];
+        let mut has_inherit = false;
+        for key in [
+            "RELAY_INVITE_CODES",
+            "VAPID_PUBLIC_KEY",
+            "VAPID_PRIVATE_KEY",
+            "VAPID_SUBJECT",
+        ] {
+            if let Some(existing) = existing_bindings.iter().find(|b| b["name"] == key) {
+                match existing["type"].as_str() {
+                    Some("secret_text" | "secret_key") => {
+                        bindings.push(json!({
+                            "name": key,
+                            "type": "inherit",
+                            "version_id": latest_id
+                        }));
+                        has_inherit = true;
+                    }
+                    Some("plain_text") => {
+                        if let Some(text) = existing["text"].as_str() {
+                            bindings.push(json!({
+                                "name": key,
+                                "type": "plain_text",
+                                "text": text
+                            }));
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        progress("assets");
+        let jwt = self.upload(&account, name, bundle).await?;
+        progress("version");
+        let version_url = if has_inherit {
+            format!("{versions}?bindings_inherit=strict")
+        } else {
+            versions
+        };
+        let created = Self::send(
+            self.post(
+                &version_url,
+                json!({
+                    "main_module": "index.js",
+                    "modules": [{
+                        "name": "index.js",
+                        "content_type": "application/javascript+module",
+                        "content_base64": STANDARD.encode(&bundle.worker)
+                    }],
+                    "compatibility_date": "2026-01-01",
+                    "assets": { "jwt": jwt, "config": { "run_worker_first": ["/ws", "/health", "/api/*"] } },
+                    "bindings": bindings
+                }),
+            ),
+            "deploy_version",
+        )
+        .await?;
+        let version_id = identifier(&created["result"]["id"])?.to_owned();
+        progress("publish");
+        let released = Self::send(
+            self.post(
+                &deployments,
+                json!({
+                    "strategy": "percentage",
+                    "versions": [{ "version_id": version_id, "percentage": 100 }]
+                }),
+            ),
+            "deploy_publish",
+        )
+        .await?;
+        identifier(&released["result"]["id"])?;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -342,53 +493,86 @@ pub async fn remote_control_deploy_relay(
     app: AppHandle,
     manager: State<'_, RemoteControlManager>,
     origin: String,
-    api_token: String,
+    api_token: Option<String>,
+    update_existing: Option<bool>,
     progress: tauri::ipc::Channel<&'static str>,
 ) -> Result<RemoteStateView, &'static str> {
-    let token = Zeroizing::new(api_token);
+    let provided = api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     if window.label() != "main" {
         return Err("deploy_desktop");
     }
     let _guard = manager.deployment.try_lock().map_err(|_| "deploy_busy")?;
     let target = target(&origin)?;
     let bundle: Bundle = serde_json::from_slice(BUNDLE).map_err(|_| "deploy_bundle")?;
-    let resume = {
+    let updating = update_existing == Some(true);
+    let (resume, token, supplied_new_token) = {
         let mut inner = manager.inner.lock().map_err(|_| "deploy_storage")?;
         RemoteControlManager::ensure_loaded(&mut inner, &app).map_err(|_| "deploy_storage")?;
         if inner.enabled() || manager.shutting_down.load(Ordering::SeqCst) {
             return Err("deploy_busy");
         }
-        inner.secrets.relays.get(&origin).and_then(|keys| {
-            keys.pending_deployment
-                .clone()
-                .map(|pending| (pending, Zeroizing::new(keys.invite_code.clone())))
-        })
+        let saved_token = Zeroizing::new(inner.secrets.cloudflare_api_token.trim().to_owned());
+        let (resolved_token, supplied) = match provided {
+            Some(raw) => (Zeroizing::new(raw), true),
+            None if !saved_token.is_empty() => (saved_token, false),
+            None => return Err("deploy_token"),
+        };
+        let resume = if updating {
+            None
+        } else {
+            inner.secrets.relays.get(&origin).and_then(|keys| {
+                keys.pending_deployment
+                    .clone()
+                    .map(|pending| (pending, Zeroizing::new(keys.invite_code.clone())))
+            })
+        };
+        (resume, resolved_token, supplied)
     };
+    let token_to_save = supplied_new_token.then(|| token.clone());
+    if updating {
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            remote_probe::verify_main_relay(&origin),
+        )
+        .await
+        .map_err(|_| "deploy_network")??;
+    }
     let api = Cloudflare::new("https://api.cloudflare.com/client/v4", token)?;
-    api.provision(
-        &target,
-        &bundle,
-        resume,
-        |pending, invite| {
-            let mut inner = manager.inner.lock().map_err(|_| "deploy_storage")?;
-            let mut keys = inner.secrets.clone();
-            keys.relays.insert(
-                origin.clone(),
-                RelayCredentials {
-                    desktop_token: random_b64url(32),
-                    invite_code: invite.to_owned(),
-                    pending_deployment: Some(pending.clone()),
-                },
-            );
-            save_secrets(&app, &keys).map_err(|_| "deploy_storage")?;
-            inner.secrets = keys;
-            Ok(())
-        },
-        |stage| {
+    if updating {
+        api.update_existing(&target, &bundle, |stage| {
             let _ = progress.send(stage);
-        },
-    )
-    .await?;
+        })
+        .await?;
+    } else {
+        api.provision(
+            &target,
+            &bundle,
+            resume,
+            |pending, invite| {
+                let mut inner = manager.inner.lock().map_err(|_| "deploy_storage")?;
+                let mut keys = inner.secrets.clone();
+                keys.relays.insert(
+                    origin.clone(),
+                    RelayCredentials {
+                        desktop_token: random_b64url(32),
+                        invite_code: invite.to_owned(),
+                        pending_deployment: Some(pending.clone()),
+                    },
+                );
+                save_secrets(&app, &keys).map_err(|_| "deploy_storage")?;
+                inner.secrets = keys;
+                Ok(())
+            },
+            |stage| {
+                let _ = progress.send(stage);
+            },
+        )
+        .await?;
+    }
     drop(api);
     // Remember the published origin while still disabled. The normal anonymous
     // probe must verify the relay before any credential or pairing is sent.
@@ -398,10 +582,25 @@ pub async fn remote_control_deploy_relay(
     }
     let mut state = inner.persisted.clone();
     let mut keys = inner.secrets.clone();
-    keys.relays
-        .get_mut(&origin)
-        .ok_or("deploy_storage")?
-        .pending_deployment = None;
+    if updating {
+        keys.relays
+            .entry(origin.clone())
+            .and_modify(|entry| entry.pending_deployment = None)
+            .or_insert_with(|| RelayCredentials {
+                desktop_token: random_b64url(32),
+                invite_code: String::new(),
+                pending_deployment: None,
+            });
+    } else {
+        keys.relays
+            .get_mut(&origin)
+            .ok_or("deploy_storage")?
+            .pending_deployment = None;
+    }
+    if let Some(new_token) = token_to_save {
+        keys.cloudflare_api_token.zeroize();
+        keys.cloudflare_api_token = new_token.as_str().to_owned();
+    }
     state.relay_url = origin;
     inner
         .commit_config(

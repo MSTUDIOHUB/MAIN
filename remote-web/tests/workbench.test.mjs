@@ -938,6 +938,117 @@ test("a rejected subagent stop remains visible until an explicit refresh", async
   assert.equal(await page.evaluate(() => window.fixture.frames.filter(m => m.action?.kind === "agents").length), 2);
 });
 
+test("real-time subagents panel renders live progress, ended reports with outline modal, and control actions", async t => {
+  const page = await connect(t);
+  const subagents = {
+    runs: [
+      {
+        id: "sa-active",
+        threadId: "session-1",
+        parentTurnId: "turn-sa",
+        parentRunId: "parent-1",
+        runId: "child-1",
+        name: "架构审查",
+        role: "reviewer",
+        objective: "核对协议兼容性与边界处理逻辑",
+        status: "running",
+        profile: "local",
+        provider: "OMLX",
+        model: "qwen",
+        createdAt: 1700000000000,
+        updatedAt: 1700000005000,
+        startedAt: 1700000001000,
+        findings: [],
+        readPaths: ["src/lib/remoteControl/protocol.ts"],
+        adoptedFindingRefs: [],
+        activities: [{ id: "act-1", timestampMs: 1700000002000, status: "running", title: "读取协议", tool: "read_file", target: "protocol.ts" }],
+        childEvidenceCount: 1,
+        returnedCount: 0,
+        deliveredCount: 0,
+        adoptedCount: 0,
+        adoptedFindingCount: 0,
+      },
+      {
+        id: "sa-done",
+        threadId: "session-1",
+        parentTurnId: "turn-sa",
+        parentRunId: "parent-1",
+        runId: "child-2",
+        name: "测试验证",
+        role: "tester",
+        objective: "运行单元测试并总结结果",
+        status: "completed",
+        profile: "local",
+        provider: "OMLX",
+        model: "qwen",
+        createdAt: 1700000000000,
+        updatedAt: 1700000010000,
+        completedAt: 1700000010000,
+        summary: "# 总览\n\n已检查核心链路。\n\n## 详细结论\n\n全部测试通过。",
+        findings: [
+          { ref: "F1", statement: "发现一：权限同步完整。", paths: ["src/store/remoteSessionHost.ts"], severity: "advisory" },
+          { ref: "F2", statement: "发现二：报告大纲可用。", paths: ["remote-web/src/MarkdownView.tsx"], severity: "advisory" },
+        ],
+        readPaths: ["src/store/remoteSessionHost.ts", "remote-web/src/MarkdownView.tsx"],
+        adoptedFindingRefs: ["F1"],
+        activities: [{ id: "act-2", timestampMs: 1700000008000, status: "completed", title: "完成验证" }],
+        childEvidenceCount: 2,
+        returnedCount: 1,
+        deliveredCount: 1,
+        adoptedCount: 1,
+        adoptedFindingCount: 1,
+      },
+    ],
+    liveById: {
+      "sa-active": {
+        jobId: "sa-active",
+        startedAt: 1700000001000,
+        lastOutputAt: Date.now(),
+        reasoningChars: 1280,
+        answerChars: 240,
+        tool: { name: "read_file", target: "src/lib/remoteControl/protocol.ts", startedAt: 1700000003000 },
+        recentTools: [{ name: "grep_search", target: "src/store/remoteWorkbench.ts", startedAt: 1700000002000 }],
+        completedToolCalls: 3,
+        sourcePaths: ["src/lib/remoteControl/bridge.ts"],
+        awaitingJoin: false,
+      },
+    },
+    stageById: { "sa-active": "receiving" },
+  };
+  await page.evaluate(data => window.fixture.socket.payload({
+    ...window.fixture.session, seq: 2, subagents: data,
+  }), subagents);
+  await page.getByTestId("top-agents-panel-button").click();
+  await expect(page.getByTestId("subagents-panel")).toBeVisible();
+  await expect(page.getByTestId("subagent-section-active")).toContainText("1");
+  await expect(page.getByTestId("subagent-section-done")).toContainText("1");
+  await expect(page.getByTestId("subagent-detail")).toContainText("read_file");
+  await page.getByTestId("stop-subagent-button").click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.kind === "agents" && m.action.stopId === "sa-active"));
+  await page.getByTestId("clear-ended-subagents-button").click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.kind === "agents" && m.action.clearEnded === true));
+  for (const [theme, width] of [["light", 390], ["dark", 360], ["black", 320]]) {
+    await page.setViewportSize({ width, height: 740 });
+    await page.evaluate(value => {
+      document.documentElement.dataset.theme = value;
+      localStorage.setItem("main.remote.theme.v2", value);
+    }, theme);
+    await page.getByTestId("subagent-list-item-sa-done").click();
+    await expect(page.getByTestId("subagent-detail")).toContainText("F1");
+    await page.getByRole("button", { name: "原文" }).click();
+    await expect(page.getByTestId("subagent-detail")).toContainText("全部测试通过");
+    await expect(page.getByTestId("subagent-outline")).toBeVisible();
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
+      await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "sa-panel-" + theme + ".png" });
+    }
+    await page.getByTestId("subagent-expand").click();
+    await expect(page.locator("dialog.document-reader")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("dialog.document-reader")).toBeHidden();
+    await page.getByRole("button", { name: "发现 2" }).click();
+  }
+});
+
 test("mobile Files renders typed previews, safe source, and versioned windows across themes", async t => {
   const page = await connect(t);
   const panel = page.locator(".file-pane");
@@ -1081,7 +1192,7 @@ test("the shield uses the selected session and confirmed host state, pending act
   await expect(shield).toBeEnabled();
   const auto = page.getByTestId("composer-permissions-auto");
   await shield.click();
-  await expect(page.getByTestId("composer-permissions-full")).toBeDisabled();
+  await expect(page.getByTestId("composer-permissions-full")).toBeEnabled();
   assert.ok(!await page.evaluate(() => window.fixture.frames.some(f => f.type === "set_auto_review")));
   page.once("dialog", dialog => dialog.dismiss());
   await auto.click();
@@ -1567,4 +1678,36 @@ test("phone Capsule keeps a focused answer visible when live status arrives unde
     await expect(answer).toHaveValue(draft);
     await expect(answer).toBeInViewport({ ratio: .95 });
   }
+});
+
+test("switching the mobile top model sends set_active_model and follows confirmed desktop active model", async t => {
+  const page = await connect(t);
+  await page.evaluate(() => window.fixture.socket.payload({
+    ...window.fixture.session,
+    seq: 2,
+    models: [
+      { id: "local", label: "qwen-local", active: false },
+      { id: "cloud:srv-1", label: "OpenAI · gpt-5", active: true },
+    ],
+  }));
+  const select = page.getByLabel("模型");
+  await expect(select).toHaveValue("cloud:srv-1");
+  await select.selectOption("local");
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.type === "set_active_model"));
+  const cmd = await page.evaluate(() => window.fixture.frames.findLast(m => m.type === "set_active_model"));
+  assert.equal(cmd.modelId, "local");
+  assert.deepEqual(cmd.target, await page.evaluate(() => window.fixture.session.sessionTarget));
+  await page.evaluate(async commandId => {
+    const { socket, session } = window.fixture;
+    await socket.payload({
+      ...session,
+      seq: 3,
+      models: [
+        { id: "local", label: "qwen-local", active: true },
+        { id: "cloud:srv-1", label: "OpenAI · gpt-5", active: false },
+      ],
+    });
+    await socket.payload({ type: "command_ack", commandId, ok: true });
+  }, cmd.commandId);
+  await expect(select).toHaveValue("local");
 });

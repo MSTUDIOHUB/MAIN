@@ -15,8 +15,8 @@ import {
   runtimeV2ProviderToolCallIdentity,
 } from "./providerToolSurface";
 
-const CHILD_STEP_MAX_OUTPUT_TOKENS = 8_192;
-const CHILD_STEP_FALLBACK_OUTPUT_TOKENS = 4_096;
+const CHILD_STEP_MAX_OUTPUT_TOKENS = 32_768;
+const CHILD_STEP_FALLBACK_OUTPUT_TOKENS = 32_768;
 
 export class RuntimeV2ChildDeadlineError extends Error {
   constructor(message = "Runtime v2 child deadline exceeded.") {

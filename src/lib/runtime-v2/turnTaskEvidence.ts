@@ -1,5 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
-import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "./executionContract";
+import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets, scheduledCommandsByKey } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import { runtimeV2DirectExecuteReadyForConclusion } from "./executeEvidence";
 import { deriveUnityCompilation, runtimeV2UnityCompilationValidationFallback, unresolvedUnityEditorCheck } from "./unityCompilation";
@@ -13,11 +13,8 @@ import { pendingTurnTaskTargets, taskChangeTargets, type latestTurnTaskReceipt, 
 
 type TaskReceipt = NonNullable<ReturnType<typeof latestTurnTaskReceipt>>;
 
-/** Display only. The controller still uses the admitted contract, never the
- * checklist, its prose, or these associations, to authorize and settle work. */
-function readProgress(state: TurnAggregateV1, list: TaskReceipt) {
+export function readSourcePaths(state: TurnAggregateV1): string[] {
   const commands = scheduledCommandsByKey(state);
-  const readCalls = new Set<string>();
   const sources: string[] = [];
   for (const event of state.events) {
     if (event.type !== "tool.completed" || event.status !== "succeeded") continue;
@@ -27,6 +24,64 @@ function readProgress(state: TurnAggregateV1, list: TaskReceipt) {
     if (!path || !event.evidence.some(item => item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version) &&
         sameRuntimeV2File(item.target, path, state.turn.workspaceKey))) continue;
     sources.push(path);
+  }
+  return sources;
+}
+
+export function latestRuntimeV2ContractSequence(state: TurnAggregateV1): number | null {
+  const runId = state.run?.identity.runId;
+  const commands = scheduledCommandsByKey(state);
+  for (let i = state.events.length - 1; i >= 0; i -= 1) {
+    const event = state.events[i];
+    if (event.type !== "tool.completed" || event.status !== "succeeded") continue;
+    if (runId && event.run.runId !== runId) continue;
+    const command = commands.get(event.idempotencyKey);
+    if (
+      command?.payload.toolName === "record_execution_contract" ||
+      Boolean(event.executionContractReceipt)
+    ) {
+      return event.sequence;
+    }
+  }
+  return null;
+}
+
+export function contractSupersededChangeTargets(input: {
+  readonly state: TurnAggregateV1;
+  readonly list: TaskReceipt;
+  readonly paths: readonly string[];
+  readonly settled: readonly string[];
+  readonly sources: readonly string[];
+}): readonly string[] {
+  const { state, list, paths, settled, sources } = input;
+  const contract = deriveRuntimeV2ExecutionContract(state);
+  if (!contract) return [];
+  const contractSeq = latestRuntimeV2ContractSequence(state);
+  if (contractSeq === null || contractSeq <= list.event.sequence) return [];
+  const contractMutationTargets = runtimeV2ExecutionContractMutationTargets(contract);
+  const preservedTargets = contract.changes
+    .filter(change => change.operation === "preserve")
+    .flatMap(change => change.targets);
+  return paths.filter(path =>
+    !settled.some(item => sameRuntimeV2File(path, item, state.turn.workspaceKey)) &&
+    !contractMutationTargets.some(item => sameRuntimeV2File(path, item, state.turn.workspaceKey)) &&
+    (preservedTargets.some(item => sameRuntimeV2File(path, item, state.turn.workspaceKey)) ||
+      sources.some(item => sameRuntimeV2File(path, item, state.turn.workspaceKey))),
+  );
+}
+
+/** Display only. The controller still uses the admitted contract, never the
+ * checklist, its prose, or these associations, to authorize and settle work. */
+function readProgress(state: TurnAggregateV1, list: TaskReceipt, sources: readonly string[]) {
+  const commands = scheduledCommandsByKey(state);
+  const readCalls = new Set<string>();
+  for (const event of state.events) {
+    if (event.type !== "tool.completed" || event.status !== "succeeded") continue;
+    const command = commands.get(event.idempotencyKey);
+    if (command?.payload.toolName !== "read_file") continue;
+    const path = (command.payload.arguments as { path?: string } | undefined)?.path;
+    if (!path || !event.evidence.some(item => item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version) &&
+        sameRuntimeV2File(item.target, path, state.turn.workspaceKey))) continue;
     if (event.run.runId === list.event.run.runId && typeof command.payload.toolCallId === "string") {
       readCalls.add(command.payload.toolCallId);
     }
@@ -113,7 +168,8 @@ export function taskVerificationStatus(
 }
 
 export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt): RuntimeV2TurnTaskItem[] {
-  const inspected = readProgress(state, list);
+  const sources = readSourcePaths(state);
+  const inspected = readProgress(state, list, sources);
   const contract = deriveRuntimeV2ExecutionContract(state);
   const coverage = contract ? deriveRuntimeV2ExecutionContractMutationCoverage(state) : {
     committedTargets: runtimeV2DeliveredWorkspacePaths(state), satisfiedAbsentTargets: [],
@@ -146,8 +202,18 @@ export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt)
       return { ...task, status: taskVerificationStatus(state, verify, coverage.latestMutationSequence) };
     }
     if (verify && coverage.pendingTargets.length && task.status === "completed") return { ...task, status: "pending" };
+    const explicitPaths = taskChangeTargets(task);
+    const superseded = explicitPaths?.length
+      ? contractSupersededChangeTargets({ state, list, paths: explicitPaths, settled, sources })
+      : [];
+    const effectiveExplicitPaths = superseded.length
+      ? explicitPaths!.filter(path => !superseded.includes(path))
+      : explicitPaths;
+    const resolvedExplicitPaths = effectiveExplicitPaths && effectiveExplicitPaths.length > 0
+      ? effectiveExplicitPaths
+      : explicitPaths;
     const target = legacy[index];
-    const paths = taskChangeTargets(task) ??
+    const paths = resolvedExplicitPaths ??
       (target && legacy.indexOf(target) === legacy.lastIndexOf(target) ? [target] : undefined);
     if (!paths?.length) return task;
     if (!paths.every(path => targets.some(t => sameRuntimeV2File(path, t, state.turn.workspaceKey)))) {

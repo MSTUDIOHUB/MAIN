@@ -7,10 +7,11 @@ import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
 import { hasRuntimeV2ValidationVerdict, isIsolatedTestAttempt } from "./validationAttempt";
 import { comparableMutationVersion } from "./validationReceipt";
 import { validationKey } from "./validationRetry";
-import { runtimeV2EvidenceVersion } from "./evidenceVersion";
+import { runtimeV2EvidenceVersion, runtimeV2ObservationDigest } from "./evidenceVersion";
 import { runtimeV2UnityRepairObservations, runtimeV2UnityRepairObservationKey } from "./unityRepairLoop";
 
 const EMPTY_SEARCH = runtimeV2EvidenceVersion([]);
+const EMPTY_SEARCH_OBSERVATION = runtimeV2ObservationDigest([]);
 
 /** A new receipt is useful only when it supplies a previously unseen fact. */
 export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregateV1): ReadonlySet<number> {
@@ -70,7 +71,7 @@ export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregate
         !runtimeV2ToolMayChangeWorkspace(shell, event));
     const window = tool === "read_file" && event.type === "tool.completed" ? extractReadFileWindowMetadata(event.modelContent ?? "") : null;
     for (const item of evidence) {
-      if (discovery && (!item.version || item.version === EMPTY_SEARCH)) continue;
+      if (discovery && (!item.version || item.version === EMPTY_SEARCH || item.version === EMPTY_SEARCH_OBSERVATION)) continue;
       if (window && item.kind === "source" && window.contentVersion === item.version) {
         if (recordReadWindowCoverage(coverage, JSON.stringify([item.target, item.version]), window)) {
           novelSequences.add(event.sequence);

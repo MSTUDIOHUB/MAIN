@@ -5,11 +5,15 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CanvasPoint } from "../../lib/canvasBoard";
 import { canvasAnswerMarkdown, diagramPositions, previewNodeSize, type CanvasAnswer, type CanvasAnswerTable, type CanvasDiagram } from "../../lib/canvasAnswer";
-import { IconArrowRight, IconArrowUp, IconCanvas, IconCheck, IconClose, IconConversation, IconExpand, IconPlus, IconRelations } from "../Icons";
+import { ingestCanvasAssetBytes } from "../../lib/canvasStorage";
+import { decodeImageDataUrlToAssetBytes, getValidationVisualSourceDescriptor } from "../../lib/validationVisual";
+import { loadValidationWorkspaceImage } from "../../lib/validationVisualImageCache";
+import { IconArrowRight, IconArrowUp, IconCanvas, IconCheck, IconClose, IconConversation, IconExpand, IconImageIcon, IconPlus, IconRelations } from "../Icons";
 import MermaidBlock from "../MermaidBlock";
 import { useEffectiveThemeMode } from "../useThemePalette";
 import { buildVisualEdges, visualEdgeTypes } from "./CanvasVisualEdge";
 import CanvasExperimentView from "./CanvasExperimentView";
+import CanvasValidationVisualView from "./CanvasValidationVisualView";
 import "./CanvasAnswerView.css";
 
 interface Props {
@@ -25,7 +29,7 @@ interface Props {
   onRetry: () => void;
   onClose: () => void;
   onReturn: () => void;
-  onDraft: (snapshot: string) => void;
+  onDraft: (snapshot: string, options?: { images?: Array<{ path: string; dataUrl: string }> }) => void;
 }
 
 type DiagramNode = Node<{ title: string; detail?: string; index: number }, "visual">;
@@ -144,20 +148,66 @@ export default function CanvasAnswerView(props: Props) {
   const noWorkspace = scanned && !props.workspace;
   const pending = scanned && !answer.graph.nodes.some(n => (n.kind === "impact" || n.kind === "structure") && n.snapshot);
   const zh = language === "zh";
-  const [selected, setSelected] = useState<number>();
+  const initialSelected = answer.view === "validation_visual"
+    ? Math.max(0, answer.frames.findIndex((frame) => frame.id === answer.initialFrameId))
+    : undefined;
+  const [selected, setSelected] = useState<number | undefined>(initialSelected);
   const [scale, setScale] = useState(1);
+  const [attachValidationImage, setAttachValidationImage] = useState(false);
+  const [resolvedVisualUrls, setResolvedVisualUrls] = useState<Readonly<Record<string, string>>>({});
   const titleRef = useRef<HTMLHeadingElement>(null);
   const layout = useRef<CanvasPoint[] | undefined>(undefined);
   useEffect(() => { titleRef.current?.focus({ preventScroll: true }); }, []);
   const option = answer.view === "compare" && selected !== undefined ? String.fromCharCode(65 + selected) : null;
   const node = answer.view === "diagram" && selected !== undefined ? answer.nodes[selected] : null;
+  const activeValidationFrame = answer.view === "validation_visual"
+    ? answer.frames[Math.min(Math.max(0, selected ?? 0), Math.max(0, answer.frames.length - 1))]
+    : null;
+  const activeValidationImageUrl = activeValidationFrame
+    ? resolvedVisualUrls[activeValidationFrame.id] || activeValidationFrame.previewDataUrl || activeValidationFrame.thumbnailDataUrl
+    : undefined;
   const metricKeys = answer.view === "compare"
     ? Array.from(new Set(answer.options.flatMap(item => Object.keys(item.metrics ?? {})))) : [];
   const boardAction = pinned
     ? (zh ? "继续编辑这条回答的独立草稿" : "Continue editing existing nodes in the answer draft")
     : (zh ? `在「${boardName}」中打开独立草稿，自动保存编辑` : `Open a separate, autosaved draft in ${boardName}`);
   const referenceLabel = option ? (zh ? `引用 ${option} 到会话` : `Quote ${option} in chat`)
+    : answer.view === "validation_visual"
+      ? (attachValidationImage
+        ? (zh ? "引用说明与当前截图" : "Quote notes & image")
+        : (zh ? "引用验证说明到会话" : "Quote notes in chat"))
     : selected === undefined ? (zh ? "引用到会话" : "Quote in chat") : (zh ? "引用所选内容" : "Quote selection");
+  const handleOpenFullCanvas = useCallback(async () => {
+    if (answer.view !== "validation_visual") {
+      onOpenFullCanvas(answer, layout.current);
+      return;
+    }
+    setBusy(true);
+    try {
+      const preparedFrames = await Promise.all(answer.frames.map(async (frame, idx) => {
+        if (frame.assetMeta) return frame;
+        let dataUrl = resolvedVisualUrls[frame.id] || frame.previewDataUrl;
+        if (!dataUrl && frame.evidence.screenshotPath && props.workspace) {
+          const loaded = await loadValidationWorkspaceImage(props.workspace, frame.evidence.screenshotPath);
+          if (loaded.status === "ready") dataUrl = loaded.dataUrl;
+        }
+        dataUrl = dataUrl || frame.thumbnailDataUrl;
+        if (!dataUrl) return frame;
+        const descriptor = getValidationVisualSourceDescriptor(frame.evidence.source);
+        const decoded = decodeImageDataUrlToAssetBytes(dataUrl, `${descriptor.filePrefix}-${idx + 1}`);
+        if (!decoded) return frame;
+        try {
+          const assetMeta = await ingestCanvasAssetBytes(decoded.fileName, decoded.mime, decoded.bytes);
+          return { ...frame, assetMeta };
+        } catch {
+          return frame;
+        }
+      }));
+      onOpenFullCanvas({ ...answer, frames: preparedFrames }, layout.current);
+    } finally {
+      setBusy(false);
+    }
+  }, [answer, onOpenFullCanvas, props.workspace, resolvedVisualUrls]);
   return <section className="canvas-answer-view" data-testid="canvas-answer-view" data-view={answer.view}
     onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}>
     <header className="canvas-answer-header" data-tauri-drag-region>
@@ -166,16 +216,19 @@ export default function CanvasAnswerView(props: Props) {
       </button>
       <span className="canvas-answer-scope">{boardName}</span>
       <button type="button" className="canvas-answer-board" title={boardAction} disabled={loading || Boolean(error) || busy || noWorkspace}
-        onClick={() => onOpenFullCanvas(answer, layout.current)} data-testid="open-full-canvas">
+        onClick={() => void handleOpenFullCanvas()} data-testid="open-full-canvas">
         <IconCanvas className="size-4" aria-hidden="true" /><span>{zh ? "完整画布" : "Full canvas"}</span>
       </button>
     </header>
     <div className="canvas-answer-intro">
       <div className="canvas-answer-kicker">
-        {answer.view === "diagram" ? <IconRelations className="size-4" /> : <IconCanvas className="size-4" />}
+        {answer.view === "diagram" ? <IconRelations className="size-4" />
+          : answer.view === "validation_visual" ? <IconImageIcon className="size-4" />
+          : <IconCanvas className="size-4" />}
         {zh ? "会话预览" : "Answer preview"}
         <span>·</span>
         {answer.view === "compare" ? (zh ? "方案对比" : "Comparison")
+          : answer.view === "validation_visual" ? (zh ? "验证视觉证据" : "Validation visual")
           : answer.view === "table" ? (zh ? "数据表" : "Table")
           : answer.view === "compute" ? (zh ? "本地试算" : "Local calculation")
           : reviewing ? (zh ? "变更与测试" : "Changes & tests")
@@ -183,9 +236,19 @@ export default function CanvasAnswerView(props: Props) {
           : answer.view === "impact" ? (zh ? "依赖分析" : "Dependencies") : (zh ? "关系图" : "Diagram")}
       </div>
       <h2 ref={titleRef} tabIndex={-1}>{answer.title}</h2>
-      {answer.summary && <p>{answer.summary}</p>}
+      {answer.summary && answer.view !== "validation_visual" && <p>{answer.summary}</p>}
     </div>
-    {answer.view === "diagram" ? <>
+    {answer.view === "validation_visual" ? (
+      <CanvasValidationVisualView
+        answer={answer}
+        selectedIndex={selected ?? 0}
+        onSelectIndex={setSelected}
+        language={language}
+        workspace={props.workspace}
+        onPreviewFile={props.onPreviewFile}
+        onResolvedUrlsChange={setResolvedVisualUrls}
+      />
+    ) : answer.view === "diagram" ? <>
       <ReactFlowProvider>
         <Diagram diagram={answer} layout={layout} zh={zh} selected={selected} onSelect={setSelected} />
       </ReactFlowProvider>
@@ -235,6 +298,8 @@ export default function CanvasAnswerView(props: Props) {
     </div>}
     <footer className="canvas-answer-footer">
       <span>{answer.view === "diagram" ? (zh ? "说明性连线，不参与执行" : "Illustrative links only")
+        : answer.view === "validation_visual"
+          ? (zh ? "仅按需展示；勾选后才将当前 1 张截图加入下次提问" : "View-only by default; opt in to attach this single screenshot")
         : interactive && pinned ? (zh ? "完整画布会定位已保存的节点" : "Full canvas returns to your saved nodes")
         : reviewing ? (zh ? "只追踪静态直接调用。测试记录对应扫描快照。" : "Static direct calls only. Results refer to the scanned snapshot.")
         : answer.view === "structure" ? (zh ? "静态分析可能遗漏动态调用，点击行号查看源码" : "Static analysis can miss dynamic calls. Select a line to see source.")
@@ -242,9 +307,31 @@ export default function CanvasAnswerView(props: Props) {
         : answer.view === "impact" ? (zh ? "仅统计静态引用，点击路径可查看源码" : "Static references only. Open a path to inspect its source.")
         : interactive ? (zh ? "本地即时计算，引用保留当前数值" : "Computed locally. Quotes capture current values.")
         : (zh ? "引用后可在会话中编辑" : "Edit the quote before sending")}</span>
+      {answer.view === "validation_visual" && activeValidationImageUrl && (
+        <label className="canvas-vv-attach-toggle" data-testid="canvas-vv-attach-image-toggle">
+          <input
+            type="checkbox"
+            checked={attachValidationImage}
+            onChange={(event) => setAttachValidationImage(event.target.checked)}
+          />
+          <span>{zh ? "附带当前截图（1 张）" : "Attach current image (1)"}</span>
+        </label>
+      )}
       <button type="button" className="canvas-answer-quote"
         disabled={busy || noWorkspace || pending}
-        onClick={() => onDraft(canvasAnswerMarkdown(answer, selected, language))}
+        onClick={() => {
+          const snapshot = canvasAnswerMarkdown(answer, selected, language);
+          if (answer.view === "validation_visual" && attachValidationImage && activeValidationFrame && activeValidationImageUrl) {
+            onDraft(snapshot, {
+              images: [{
+                path: activeValidationFrame.evidence.screenshotPath || activeValidationFrame.evidence.title,
+                dataUrl: activeValidationImageUrl,
+              }],
+            });
+            return;
+          }
+          onDraft(snapshot);
+        }}
         data-testid="quote-canvas-answer">
         <IconConversation className="size-4" />{referenceLabel}
       </button>

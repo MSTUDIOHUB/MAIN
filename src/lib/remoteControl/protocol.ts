@@ -2,6 +2,11 @@ import type { RemoteEngineManualBinding, RemoteWorkbenchAction, RemoteWorkbenchR
 import type { DerivedThemePalette } from "../themePresets";
 import type { ExplicitTurnTaskInput } from "../chat/turnTaskProgressModel";
 import type { CapsuleActivityLine, CapsuleModelFeedbackItem } from "../capsuleModelFeedback";
+import type { CapsuleModelStage } from "../capsuleLiveActivity";
+import type { SubagentLiveProgress } from "../subagentLiveProgress";
+import type { SubagentDisposition } from "../subagentPresentation";
+import type { SubagentRunRecord } from "../subagents";
+import type { LocalReasoningEffort, LocalReasoningMode, OpenAiReasoningEffort } from "../cloudProtocol";
 export type { RemoteEngineManualBinding, RemoteEngineManualPreset, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./workbench";
 
 export const REMOTE_PROTOCOL_VERSION = 1;
@@ -335,6 +340,8 @@ export interface RemoteComposerPreferences {
 export interface RemoteAutoReview {
   enabled: boolean;
   locked: boolean;
+  fullAccess?: boolean;
+  fullAccessLocked?: boolean;
 }
 
 // Preflight decisions have no persisted ActionRequest. Bind the UI to a
@@ -355,6 +362,25 @@ export interface RemoteModelOption {
   label: string;
   active: boolean;
 }
+
+export type RemoteReasoningControlModel =
+  | {
+      modelId: "local";
+      active: boolean;
+      kind: "local";
+      model: string;
+      provider: string;
+      reasoningMode: LocalReasoningMode;
+      reasoningEffort: LocalReasoningEffort;
+      advertisedLevels: string[];
+    }
+  | {
+      modelId: string;
+      active: boolean;
+      kind: "openai_responses" | "kimi_reasoning_effort";
+      model: string;
+      reasoningEffort: OpenAiReasoningEffort;
+    };
 
 export interface RemoteCanonicalRunIdentity {
   sessionKey: string;
@@ -467,6 +493,15 @@ export interface RemoteCapsule {
   systemPermission?: import("../systemPermission").SystemPermissionArea;
 }
 
+export type RemoteSubagentLiveProgress = Omit<SubagentLiveProgress, "run">;
+
+export interface RemoteSubagentsState {
+  runs: SubagentRunRecord[];
+  liveById: Record<string, RemoteSubagentLiveProgress>;
+  stageById: Record<string, CapsuleModelStage>;
+  disposition?: SubagentDisposition;
+}
+
 export interface RemoteSnapshotPayload {
   type: "snapshot";
   protocolVersion: typeof REMOTE_PROTOCOL_VERSION;
@@ -479,6 +514,7 @@ export interface RemoteSnapshotPayload {
   engineManual?: RemoteEngineManualBinding | null;
   capsule?: RemoteCapsule | null;
   models: RemoteModelOption[];
+  reasoningControls?: RemoteReasoningControlModel[] | null;
   sessionTarget: RemoteSessionTarget | null;
   stopTarget: RemoteCanonicalRunIdentity | null;
   sessions: RemoteSessionSummary[];
@@ -495,6 +531,7 @@ export interface RemoteSnapshotPayload {
   composerPreferences?: RemoteComposerPreferences | null;
   pendingRunDecision?: RemoteRunDecision | null;
   planArtifacts: RemotePlanArtifactSummary[];
+  subagents?: RemoteSubagentsState | null;
   reasoningVisible: boolean;
   pendingWarning: string | null;
   language: "zh" | "en";
@@ -512,6 +549,7 @@ export interface RemoteDeltaPayload {
   engineManual?: RemoteEngineManualBinding | null;
   capsule?: RemoteCapsule | null;
   models?: RemoteModelOption[];
+  reasoningControls?: RemoteReasoningControlModel[] | null;
   sessionTarget?: RemoteSessionTarget | null;
   stopTarget?: RemoteCanonicalRunIdentity | null;
   sessions?: RemoteSessionSummary[];
@@ -530,6 +568,7 @@ export interface RemoteDeltaPayload {
   composerPreferences?: RemoteComposerPreferences | null;
   pendingRunDecision?: RemoteRunDecision | null;
   planArtifacts?: RemotePlanArtifactSummary[];
+  subagents?: RemoteSubagentsState | null;
   reasoningVisible?: boolean;
   pendingWarning?: string | null;
   language?: "zh" | "en";
@@ -605,7 +644,21 @@ export type RemoteAppPhoneToDesktop =
     }
   | { type: "stop_generation"; commandId: string; target: RemoteCanonicalRunIdentity }
   | { type: "set_composer_preference"; commandId: string; target: RemoteSessionTarget; preference: keyof RemoteComposerPreferences; enabled: boolean }
-  | { type: "set_auto_review"; commandId: string; target: RemoteSessionTarget; enabled: boolean; confirmed?: true }
+  | {
+      type: "set_active_model";
+      commandId: string;
+      target: RemoteSessionTarget;
+      modelId: string;
+    }
+  | {
+      type: "set_reasoning_control";
+      commandId: string;
+      target: RemoteSessionTarget;
+      modelId: string;
+      reasoningMode?: LocalReasoningMode;
+      reasoningEffort?: LocalReasoningEffort | OpenAiReasoningEffort;
+    }
+  | { type: "set_auto_review"; commandId: string; target: RemoteSessionTarget; enabled: boolean; fullAccess?: boolean; confirmed?: true }
   | { type: "resolve_run_decision"; commandId: string; identity: RemoteRunDecision["identity"]; choice: string }
   | { type: "pin_workspace"; commandId: string; workspaceKey: string; pinned: boolean }
   | { type: "rename_session"; commandId: string; target: RemoteSessionTarget; title: string }

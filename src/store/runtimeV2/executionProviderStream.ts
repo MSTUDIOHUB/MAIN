@@ -156,6 +156,7 @@ export function createRuntimeV2RetryMessageRebuilder(input: {
             preserveUserMessages: unboundedRecoveryMessages.some(
               (message) => "runtimeGuidanceId" in message && !!message.runtimeGuidanceId,
             ),
+            ...(input.live.readOnlyCompaction ? { stickyState: input.live.readOnlyCompaction } : {}),
           })
         : unboundedRecoveryMessages);
     const recoveryMessages = recoveredExecuteRequest ? preparedMessages : input.projectMessages?.(preparedMessages) || preparedMessages;

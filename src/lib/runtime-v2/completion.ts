@@ -15,7 +15,7 @@ import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
 import { latestRuntimeV2DirectExecuteValidationSequence, runtimeV2DirectExecuteReadyForConclusion, summarizeRuntimeV2ExecuteEvidence } from "./executeEvidence";
 import { isWorkspaceMutationToolName } from "../workspaceMutationTools";
 import { hasExecutableLanguageValidationRule } from "../projectValidationOptions";
-import { pendingTurnTaskTargets } from "./turnTaskReceipt";
+import { hasPendingRuntimeV2ImplementationTasks, pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { unresolvedDirectChecks } from "./validationRetry";
 import {
   isRuntimeV2ReadOnlyToolName,
@@ -24,16 +24,16 @@ import {
   RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES,
 } from "./workspaceReadPolicy";
 import { getShellToolCwd } from "../toolExecutionContract";
-import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../validationContract";
+import { analyzeValidationCommand, commandContainsFiniteValidator, normalizeValidationWorkspaceCwd } from "../validationContract";
 import { isRuntimeV2ValidationAttempt, isUnexecutedIsolatedProbe } from "./validationAttempt";
-import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
+import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import { effectiveRuntimeV2CompletionRequirement } from "./completionRequirement";
 import { uncertainEffects } from "./effectDispatch";
 import { normalizedEvidenceUrl } from "./readOnlyProgress";
 import { runtimeV2PendingGuidance } from "./guidance";
 import { canReviewStaticUnityChanges, directUnityFailureForReport, requiresUnityCorrection } from "./unityCompilation";
 import { ASK_USER_QUESTIONS } from "../userQuestions";
-import { isReadOnlyShellInspectionToolCall } from "../repetitionGuard";
+import { isReadOnlyHttpProbeShellCommand, isReadOnlyShellInspectionToolCall } from "../repetitionGuard";
 
 /** Facts supplied by a store adapter after it has inspected actual tool and
  * validation receipts. Provider wording is intentionally reduced to a
@@ -162,6 +162,10 @@ function completedRuntimeV2ActionFacts(
     webSource?: number; webMiss?: number; failedLookup?: boolean; unusable?: boolean;
   }>();
   const webRequest = requirement?.channel === "network" && aggregate.networkRead?.enabled === true;
+  const effectiveRequirement = effectiveRuntimeV2CompletionRequirement(aggregate);
+  const isRequestedCommandTurn =
+    requirement?.channel === "command" ||
+    (effectiveRequirement?.kind === "requested_operation" && effectiveRequirement.channel === "command");
   for (const event of aggregate.events) {
     if (!("run" in event) || event.run.runId !== aggregate.run.identity.runId) continue;
     if (event.type === "command.scheduled") {
@@ -222,6 +226,28 @@ function completedRuntimeV2ActionFacts(
     const readOnlyShell =
       command.name === "run_command" &&
       isReadOnlyShellInspectionToolCall(command.name, command.args);
+    const rawShellCommand = command.name === "run_command"
+      ? String(command.args.command || command.args.cmd || "").trim()
+      : "";
+    const readOnlyProbeShell =
+      command.name === "run_command" &&
+      (readOnlyShell || isReadOnlyHttpProbeShellCommand(command.name, command.args));
+    const isValidationShell =
+      command.name === "run_command" &&
+      (analyzeValidationCommand(rawShellCommand).spec?.kind === "finite_command" ||
+        commandContainsFiniteValidator(rawShellCommand));
+    const supplementaryReadOnlyProbe =
+      afterSequence >= 0 &&
+      !isRequestedCommandTurn &&
+      event.type === "tool.completed" &&
+      command.name === "run_command" &&
+      executed &&
+      event.status === "failed" &&
+      event.failureKind === "execution_failed" &&
+      event.failureReasonCode === "command_exit_nonzero" &&
+      readOnlyProbeShell &&
+      !isValidationShell &&
+      !(event.observedWorkspaceVersions?.length || event.observedWorkspaceRemovals?.length);
     const passingIsolatedProbe =
       event.type === "tool.completed" &&
       command.name === "run_isolated_test" &&
@@ -238,10 +264,10 @@ function completedRuntimeV2ActionFacts(
       commandName: command.name,
       sequence: event.sequence,
       ...(recoverableCommandFailure ? { recoverableCommandFailure: true } : {}),
-      ...(readOnlyShell ? { readOnlyShell: true } : {}),
+      ...(readOnlyProbeShell ? { readOnlyShell: true } : {}),
       ...(passingIsolatedProbe ? { passingIsolatedProbe: true } : {}),
       ...(recoverableIsolatedProbe ? { recoverableIsolatedProbe: true } : {}),
-      settled: succeeded && (networkRead ? hasNetworkResult : readOnly || hasEffect),
+      settled: (succeeded && (networkRead ? hasNetworkResult : readOnly || hasEffect)) || supplementaryReadOnlyProbe,
       ...(webRequest && succeeded && hasNetworkResult ? { webSource: event.sequence } : {}),
       ...(webRequest && (failedLookup || emptyLookup) ? { webMiss: event.sequence, failedLookup } : {}),
       ...(webRequest && unusable ? { unusable: true } : {}),
@@ -496,6 +522,24 @@ export function runtimeV2CommandTaskReadyForConclusion(
   return facts.hasOperation && facts.allSettled;
 }
 
+export function isRuntimeV2OpenWorkspaceProseReady(
+  aggregate: TurnAggregateV1,
+): boolean {
+  return (
+    aggregate.strategy === "execute" &&
+    !aggregate.workPlan &&
+    !aggregate.sealedWorkPlan &&
+    aggregate.objective.completionRequirement?.kind === "open_workspace" &&
+    runtimeV2WorkspaceChangeReceipts(aggregate).length === 0 &&
+    !deriveRuntimeV2ExecutionContract(aggregate) &&
+    !hasPendingRuntimeV2ImplementationTasks(aggregate) &&
+    !(aggregate.subagents || []).some(
+      (job) => job.status === "queued" || job.status === "running",
+    ) &&
+    unresolvedDirectChecks(aggregate).length === 0
+  );
+}
+
 /** Share the evidence boundary with the provider without closing the action surface. */
 export function runtimeV2NaturalConclusionReady(aggregate: TurnAggregateV1): boolean {
   // The compiler failure already limits this outcome to partial. Once all
@@ -503,7 +547,8 @@ export function runtimeV2NaturalConclusionReady(aggregate: TurnAggregateV1): boo
   // remains in history without forcing a rewrite of the partial report.
   const partialUnityReport = !!directUnityFailureForReport(aggregate) ||
     canReviewStaticUnityChanges(aggregate) && runtimeV2DirectExecuteReadyForConclusion(aggregate);
-  return runtimeV2CommandTaskReadyForConclusion(aggregate) || (
+  return runtimeV2CommandTaskReadyForConclusion(aggregate) ||
+    isRuntimeV2OpenWorkspaceProseReady(aggregate) || (
     aggregate.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan &&
     (partialUnityReport || !deriveRuntimeV2ExecutionContract(aggregate) &&
       runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
@@ -628,6 +673,12 @@ export function decideRuntimeV2TerminalOutcome(
         resultReason: requirement?.kind === "workspace_change"
           ? "已检查指定文件，模型判断无需修改，未写入文件。"
           : "已取得所请求操作的成功回执，并根据实际结果生成报告。",
+      };
+    }
+    if (facts.mutationCount === 0 && isRuntimeV2OpenWorkspaceProseReady(aggregate)) {
+      return {
+        resultKind: "success",
+        resultReason: "已根据工作区证据直接完成回复。",
       };
     }
     return facts.mutationCount > 0

@@ -1966,6 +1966,80 @@ test("adapter-derived reasoning controls do not leak to unknown endpoints", asyn
   assert.equal(requests[4].body.thinking_budget, 2048);
 });
 
+test("local reasoningMode and reasoningEffort map cleanly across OMLX, LM Studio, and Ollama with 400 downgrade", async () => {
+  const requests = [];
+  const run = async (settingsOverride, failFirst) => {
+    let callCount = 0;
+    const listeners = new Map();
+    const listenMock = async (eventName, handler) => {
+      listeners.set(eventName, handler);
+      return () => listeners.delete(eventName);
+    };
+    const { streamChatCompletion } = await loadStreamingModule(async (command, args) => {
+      assert.equal(command, "start_chat_stream");
+      callCount += 1;
+      requests.push({ provider: settingsOverride.provider, body: JSON.parse(args.body) });
+      const streamId = args.streamId;
+      queueMicrotask(() => {
+        if (failFirst && callCount === 1) {
+          listeners.get("chat-stream-done")?.({
+            payload: { stream_id: streamId, status: "error", error: failFirst },
+          });
+          return;
+        }
+        const chunk = settingsOverride.provider === "Ollama"
+          ? `${JSON.stringify({ message: { content: "ok" }, done: true })}\n`
+          : `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`;
+        listeners.get("chat-stream-chunk")?.({ payload: { stream_id: streamId, chunk } });
+        listeners.get("chat-stream-done")?.({ payload: { stream_id: streamId, status: "success" } });
+      });
+      return undefined;
+    }, listenMock);
+    await streamChatCompletion(
+      [{ role: "user", content: "继续" }],
+      {
+        baseUrl: "http://127.0.0.1:8000/v1",
+        apiKey: "not-needed",
+        model: "Muse-Glimmer-1.5-30B-oQ4e",
+        useRustProxy: true,
+        ...settingsOverride,
+      },
+      { onToken: () => {}, onDone: () => {}, onError: (error) => { throw error; } },
+      undefined,
+      undefined,
+      4_096,
+    );
+  };
+
+  await run({ provider: "OMLX", reasoningRequest: "auto", localReasoningMode: "auto", localReasoningEffort: "auto" });
+  await run({ provider: "OMLX", reasoningRequest: "auto", localReasoningMode: "on", localReasoningEffort: "low" });
+  await run({ provider: "OMLX", reasoningRequest: "off", localReasoningMode: "on", localReasoningEffort: "xhigh" });
+  await run({ provider: "LM Studio", reasoningRequest: "auto", localReasoningMode: "on", localReasoningEffort: "medium" });
+  await run({ provider: "LM Studio", reasoningRequest: "off", localReasoningMode: "off", localReasoningEffort: "high" });
+  await run({ provider: "Ollama", baseUrl: "http://127.0.0.1:11434/v1", reasoningRequest: "auto", localReasoningMode: "on", localReasoningEffort: "xhigh" }, "HTTP 400: Unsupported parameter: think");
+  await run({ provider: "Ollama", baseUrl: "http://127.0.0.1:11434/v1", reasoningRequest: "off", localReasoningMode: "off" });
+
+  // OMLX auto / on+low / reasoningRequest=off precedence
+  assert.equal(requests[0].body.chat_template_kwargs, undefined);
+  assert.equal(requests[0].body.reasoning_effort, undefined);
+  assert.deepEqual(requests[1].body.chat_template_kwargs, { enable_thinking: true });
+  assert.equal(requests[1].body.reasoning_effort, "low");
+  assert.deepEqual(requests[2].body.chat_template_kwargs, { enable_thinking: false });
+  assert.equal(requests[2].body.thinking_budget, 0);
+  assert.equal(requests[2].body.reasoning_effort, "off");
+
+  // LM Studio explicit-only overrides
+  assert.deepEqual(requests[3].body.chat_template_kwargs, { enable_thinking: true });
+  assert.equal(requests[3].body.reasoning_effort, "medium");
+  assert.deepEqual(requests[4].body.chat_template_kwargs, { enable_thinking: false });
+  assert.equal(requests[4].body.reasoning_effort, undefined);
+
+  // Ollama think mapping + 400 downgrade + explicit off
+  assert.equal(requests[5].body.think, "high");
+  assert.equal(requests[6].body.think, undefined);
+  assert.equal(requests[7].body.think, false);
+});
+
 test("a failed Rust stream acknowledgement cancels the exact dispatched request and ignores late events", async () => {
   const listeners = new Map();
   const calls = [];
@@ -2632,5 +2706,147 @@ test("OpenAI Responses stops after bounded structured and transcript retries whe
   assert.equal(requests[1].tools, undefined);
   assert.equal(Array.isArray(requests[1].input), true);
   assert.equal(typeof requests[2].input, "string");
+});
+
+test("omitMaxTokens omits max_tokens/max_output_tokens for cloud OpenAI but preserves Anthropic max_tokens", async () => {
+  const seen = [];
+  const { streamChatCompletion } = await loadStreamingModule(async (_command, args) => {
+    const body = JSON.parse(args.body);
+    seen.push({ url: args.url, body });
+    return JSON.stringify({
+      id: "resp_1",
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+      choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      content: [{ type: "text", text: "ok" }],
+      stop_reason: "end_turn",
+    });
+  });
+
+  const noop = { onToken() {}, onDone() {}, onError(err) { throw err; } };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    seen.push({ url: String(url), body });
+    return new Response(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  };
+  try {
+    await streamChatCompletion(
+      [{ role: "user", content: "hi" }],
+      { baseUrl: "https://api.deepseek.com/v1", apiKey: "k", model: "deepseek-reasoner", useRustProxy: false },
+      noop,
+      undefined,
+      undefined,
+      32_768,
+      { omitMaxTokens: true },
+    );
+    await streamChatCompletion(
+      [{ role: "user", content: "hi" }],
+      { baseUrl: "https://api.openai.com/v1", apiKey: "k", model: "gpt-5", apiProtocol: "openai", apiFormat: "responses", useRustProxy: true },
+      noop,
+      undefined,
+      undefined,
+      32_768,
+      { omitMaxTokens: true },
+    );
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      seen.push({ url: String(url), body });
+      return new Response(
+        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: {} })}\n\nevent: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "ok" } })}\n\nevent: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    await streamChatCompletion(
+      [{ role: "user", content: "hi" }],
+      { baseUrl: "https://api.anthropic.com", apiKey: "k", model: "claude-sonnet-4", apiProtocol: "anthropic", useRustProxy: false },
+      noop,
+      undefined,
+      undefined,
+      16_384,
+      { omitMaxTokens: true },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal("max_tokens" in seen[0].body, false, "cloud OpenAI chat omits max_tokens when provider_managed");
+  assert.equal("max_output_tokens" in seen[1].body, false, "OpenAI Responses omits max_output_tokens when provider_managed");
+  assert.equal(seen[2].body.max_tokens, 16_384, "Anthropic always sends explicit max_tokens");
+});
+
+test("parseProviderMaxTokensExceededLimit and streamChatCompletion auto-clamp HTTP 400 max_tokens", async () => {
+  const { parseProviderMaxTokensExceededLimit, streamChatCompletion, shouldStopReasoningOnlyStream } =
+    await loadStreamingModule(async () => undefined);
+
+  assert.equal(parseProviderMaxTokensExceededLimit("Invalid max_tokens value, the valid range of max_tokens is [1, 8192]", 32_768), 8_192);
+  assert.equal(parseProviderMaxTokensExceededLimit("max_tokens is too large: 32768. This model supports at most 16384 completion tokens", 32_768), 16_384);
+  assert.equal(parseProviderMaxTokensExceededLimit("max_tokens: 32768 > 8192, which is the maximum allowed number of output tokens", 32_768), 8_192);
+  assert.equal(parseProviderMaxTokensExceededLimit("max_tokens is invalid or too large", 32_768), 16_384);
+  assert.equal(parseProviderMaxTokensExceededLimit("max_tokens is invalid or too large", 16_384), 8_192);
+  assert.equal(parseProviderMaxTokensExceededLimit("max_tokens is invalid or too large", 8_192), 4_096);
+  assert.equal(parseProviderMaxTokensExceededLimit("This model's maximum context length is 32768 tokens. However, your input tokens exceeded it", 32_768), null);
+
+  assert.equal(
+    shouldStopReasoningOnlyStream({
+      reasoningChars: 12_000,
+      visibleChars: 0,
+      toolCallCount: 0,
+      settings: { baseUrl: "https://api.deepseek.com/v1", apiKey: "k", model: "deepseek-reasoner" },
+    }),
+    false,
+    "cloud reasoning streams must not be cut off at 12,000 chars",
+  );
+  assert.equal(
+    shouldStopReasoningOnlyStream({
+      reasoningChars: 96_000,
+      visibleChars: 0,
+      toolCallCount: 0,
+      settings: { baseUrl: "https://api.deepseek.com/v1", apiKey: "k", model: "deepseek-reasoner" },
+    }),
+    true,
+  );
+
+  const sentMaxTokens = [];
+  const lifecycle = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    sentMaxTokens.push(body.max_tokens);
+    if (sentMaxTokens.length === 1) {
+      return new Response(
+        JSON.stringify({ error: { message: "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  };
+  try {
+    const result = await streamChatCompletion(
+      [{ role: "user", content: "hi" }],
+      { baseUrl: "https://api.deepseek.com/v1", apiKey: "k", model: "deepseek-chat", useRustProxy: false },
+      {
+        onToken() {},
+        onDone() {},
+        onError(err) { throw err; },
+        onLifecycle(event) { lifecycle.push(event); },
+      },
+      undefined,
+      undefined,
+      32_768,
+    );
+    assert.equal(result.content, "ok");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(sentMaxTokens, [32_768, 8_192]);
+  assert.equal(lifecycle.some(event => event.phase === "optional_field_downgraded" && event.status === "max_tokens_clamped"), true);
 });
 // #endregion

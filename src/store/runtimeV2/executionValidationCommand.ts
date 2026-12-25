@@ -67,7 +67,7 @@ export async function preflightRuntimeV2ContractValidators(
 export function validationCommandFixHint(rejectionReason: string): string {
   switch (rejectionReason) {
     case "pipeline_exit_status_ambiguous":
-      return "管道可能掩盖检查失败。直接运行检查以保留退出码。";
+      return "管道（如 | tail、| head）会掩盖真实退出码，本次结果未计入有效验收。请去掉管道直接运行检查命令（MAIN 会自动截断长输出并保留完整日志供按需查阅）。";
     case "non_fail_fast_connector":
       return "分开运行检查或用 && 串联，让失败及时返回。";
     case "unbounded_command_segment":

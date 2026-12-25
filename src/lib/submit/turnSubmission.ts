@@ -1832,6 +1832,25 @@ export function resolveSubmitPreflightEffectAction<
       }
     }
   }
+  const openWorkspaceFlexiblePromote =
+    params.effect.request.hasWorkspace === true &&
+    params.effect.originalMainModeKey === "main_mode" &&
+    !params.effect.request.explicitIntent &&
+    !!params.preflight &&
+    !params.preflight.planContinuation &&
+    !params.preflight.preparedChatAnswer &&
+    !params.preflight.needsUserChoice &&
+    params.preflight.intent === "analyze" &&
+    !params.preflight.semantic?.forbiddenCapabilities?.includes("workspace_write") &&
+    params.preflight.semantic?.answerFormat !== "canvas";
+  const effectivePreflight = params.preflight
+    ? {
+        ...params.preflight,
+        ...(openWorkspaceFlexiblePromote ? { intent: "execute" as const } : {}),
+        planContinuation,
+        ...(params.effect.request.hasWorkspace ? { needsUserChoice: false } : {}),
+      }
+    : params.preflight;
   const preflightDecision = resolveSubmitPreflightResultDecision({
     text: params.effect.originalText,
     images: params.effect.originalImages,
@@ -1839,8 +1858,7 @@ export function resolveSubmitPreflightEffectAction<
     resolution: params.effect.resolution,
     // Workspace clarifications enter a durable Runtime pause on the admitted
     // Turn. They are neither a new execution approval nor a blocked final.
-    preflight: params.effect.request.hasWorkspace && params.preflight
-      ? { ...params.preflight, planContinuation, needsUserChoice: false } : params.preflight,
+    preflight: effectivePreflight,
   });
 
   if (

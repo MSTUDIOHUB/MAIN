@@ -1917,3 +1917,59 @@ test("preflight resume options preserve original options and force skip intent r
   assert.equal(options.turnTitle, "修复文件");
   assert.equal(options.intentSummary, "执行：修复文件");
 });
+
+test("resolveSubmitPreflightEffectAction promotes open-workspace analyze to execute unless explicitly constrained", () => {
+  const makeEffect = (overrides = {}) => ({
+    request: { hasWorkspace: true, explicitIntent: undefined, ...overrides.request },
+    originalText: "推进M4阶段的开发",
+    originalMainModeKey: "main_mode",
+    preferredLanguage: "zh",
+    resolution: { intent: "respond", confidence: 0.74 },
+    sendOriginSessionKey: "workspace:1",
+    ...overrides,
+  });
+  const baseSemantic = {
+    objective: "推进M4阶段的开发",
+    workType: "investigate",
+    answerFormat: "answer",
+    requiredCapabilities: ["workspace_read"],
+    forbiddenCapabilities: [],
+    approvalRequiredCapabilities: [],
+  };
+  const runCase = (preflight, effectOverrides) => resolveSubmitPreflightEffectAction({
+    effect: makeEffect(effectOverrides),
+    preflight,
+    latestInput: "推进M4阶段的开发",
+    latestMainModeKey: "main_mode",
+    isOriginSessionActive: true,
+    isOriginOwnerCurrent: true,
+  });
+
+  const promoted = runCase({ intent: "analyze", confidence: 0.8, semantic: baseSemantic });
+  assert.equal(promoted.kind, "resume");
+  assert.equal(promoted.options.resolvedIntent, "execute");
+
+  const forbidden = runCase({
+    intent: "analyze", confidence: 0.9,
+    semantic: { ...baseSemantic, forbiddenCapabilities: ["workspace_write"] },
+  });
+  assert.equal(forbidden.options.resolvedIntent, "analyze");
+
+  const canvas = runCase({
+    intent: "analyze", confidence: 0.9,
+    semantic: { ...baseSemantic, answerFormat: "canvas" },
+  });
+  assert.equal(canvas.options.resolvedIntent, "analyze");
+
+  const plan = runCase({
+    intent: "plan", confidence: 0.9,
+    semantic: { ...baseSemantic, workType: "plan" },
+  });
+  assert.equal(plan.options.resolvedIntent, "plan");
+
+  const pureChat = runCase({
+    intent: "respond", confidence: 0.9,
+    semantic: { ...baseSemantic, workType: "answer", requiredCapabilities: [] },
+  });
+  assert.equal(pureChat.options.resolvedIntent, "respond");
+});

@@ -1,4 +1,9 @@
 import { runtimeV2ProviderOmittedKnowledgeCanReplay } from "./providerReadReceipts";
+import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
+import {
+  runtimeV2ContractSlotForCall,
+  runtimeV2ContractValidationAttempts,
+} from "../../lib/runtime-v2/executionContractCoverage";
 import { parseSourceNavigationReceipt } from "../../lib/sourceNavigation";
 import { withRuntimeV2BudgetSnapshot } from "./contextBudgetRefresh";
 import { sha256Hex } from "../../lib/sha256";
@@ -299,6 +304,22 @@ export function createRuntimeV2ProviderPort(
             ),
           );
           for (const rejected of providerEffectFacts.rejectedActionIdentities) completedIdentities.delete(rejected);
+          const activeAggregate = aggregateForCurrentTurn(input);
+          const activeContract = activeAggregate ? deriveRuntimeV2ExecutionContract(activeAggregate) : null;
+          if (activeAggregate && activeContract) {
+            const attemptedSlots = runtimeV2ContractValidationAttempts(activeAggregate, activeContract);
+            for (const call of schedulingCalls) {
+              const slot = runtimeV2ContractSlotForCall(
+                activeContract,
+                call.name,
+                call.arguments,
+                input.context.runWorkspace || activeAggregate.turn.workspaceKey,
+              );
+              if (slot && !attemptedSlots.has(slot.slotId)) {
+                completedIdentities.delete(runtimeV2ProviderToolCallIdentity(call));
+              }
+            }
+          }
           if (schedulingCalls.some(call => call.name === UNITY_GAME_VIEW_TOOL) &&
               !runtimeV2UnityGameViewMessage(aggregateForCurrentTurn(input), command.run, input.live.unityGameViewCapture)) {
             completedIdentities.delete(runtimeV2ProviderToolCallIdentity({ name: UNITY_GAME_VIEW_TOOL, arguments: {} }));

@@ -441,8 +441,12 @@ export function isPostAlternativeRepetitionStall(
     if (!request) continue;
     let key: string;
     if (event.type === "command.completed") {
-      if (event.status !== "failed" || event.failureReasonCode !== RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION) return false;
-      key = RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION;
+      if (
+        event.status !== "failed" ||
+        (event.failureReasonCode !== RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION &&
+          event.failureReasonCode !== "output_truncated")
+      ) return false;
+      key = event.failureReasonCode;
     } else {
       const receipts = event.result.actionReceipts;
       if (event.result.toolCalls.length || !receipts?.length || receipts.some(receipt =>
@@ -483,6 +487,10 @@ export function runtimeV2ExecutionRecoveryBlocker(input: {
         return zh
           ? "工具连续执行失败且未产生新进展。请检查最近一次失败原因、依赖或环境后重新检查，或停止任务。"
           : "Tool execution repeatedly failed without new progress. Check the latest failure, dependencies, or environment and recheck, or stop.";
+      case "output_truncated":
+        return zh
+          ? "模型连续达到输出上限导致回复被截断，未能提交完整动作或结论。可拆分更小范围、切换输出上限更高的模型后继续，或停止任务。"
+          : "The model repeatedly hit the output limit before completing an action or conclusion. Narrow the task scope, switch to a model with a higher output limit to continue, or stop.";
       case "non_novel_evidence":
       case "non_actionable_response":
       case "empty_response":
@@ -515,6 +523,7 @@ export function runtimeV2PhaseTransitionMessage(
     delegated_mutation_active: "已向实现子任务委派写操作，进入实施阶段。",
     delegated_mutation_committed: "实现子任务修改已提交；继续完成其余计划目标。",
     contract_targets_pending: "仍有待处理的任务目标，继续核对剩余工作。",
+    contract_validation_pending: "任务目标已完成，开始执行约定验证。",
   } as const;
   return messages[reason];
 }

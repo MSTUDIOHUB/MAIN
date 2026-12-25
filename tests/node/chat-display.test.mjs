@@ -606,7 +606,7 @@ test("chat feedback normalizes statuses and classifies common errors", () => {
 
   const context = classifyChatError("maximum context length exceeded", { language: "zh" });
   assert.equal(context.category, "context_length");
-  assert.equal(context.settingsTab, "context");
+  assert.equal(context.settingsTab, "local");
 
   const mcp = classifyChatError("MCP server did not respond", { language: "en" });
   assert.equal(mcp.category, "mcp");

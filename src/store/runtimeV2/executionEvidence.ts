@@ -3,6 +3,7 @@ import { knowledgeToolReceiptSummary } from "../../lib/knowledgeReferences";
 import { RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   runtimeV2EvidenceVersion,
+  runtimeV2ObservationDigest,
   type RuntimeV2Command,
   type RuntimeV2EvidenceReference,
   type RuntimeV2EventDraft,
@@ -477,7 +478,9 @@ export function toolCompletionFor(
             target: resolvedTarget,
             ...(previousVersion === undefined ? {} : { previousVersion }),
             version: version || (projection.kind === "source"
-              ? sourceVersion || runtimeV2EvidenceVersion(output)
+              ? sourceVersion || (toolName === "read_file"
+                  ? runtimeV2EvidenceVersion(output)
+                  : runtimeV2ObservationDigest(output))
               : projection.kind === "tool"
                 ? readOnlyEvidenceVersion(toolName, output) || runtimeV2ValidationEvidenceVersion(output)
                 : null),

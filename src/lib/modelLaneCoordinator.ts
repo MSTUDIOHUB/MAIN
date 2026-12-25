@@ -8,7 +8,7 @@ import {
 
 const GIB = 1024 ** 3;
 const PRESSURE_SAMPLE_MS = 2_000;
-const MEMORY_SNAPSHOT_TTL_MS = 2 * PRESSURE_SAMPLE_MS;
+const MEMORY_SNAPSHOT_TTL_MS = 15_000;
 const DEGRADE_DURATION_MS = 16_000;
 const RECOVERY_HOLD_MS = 16_000;
 const RECOVERY_HEALTHY_SAMPLES = 8;
@@ -161,6 +161,23 @@ export function primeModelLaneMemorySnapshot(
 function freshMemorySnapshot(): SystemMemoryInfo | null {
   const age = nowReader() - lastMemorySnapshotAt;
   return age >= 0 && age < MEMORY_SNAPSHOT_TTL_MS ? lastMemorySnapshot : null;
+}
+
+/** Ensure local lanes have a fresh memory snapshot before capacity observation. */
+export async function ensureFreshModelLaneMemorySnapshot(
+  config: AppConfig | null | undefined,
+): Promise<void> {
+  if (!config || config.activeProfile === "cloud") return;
+  if (freshMemorySnapshot()) return;
+  await refreshModelLaneMemorySnapshot().catch(() => {});
+}
+
+/** Return the current number of active in-flight requests on the resolved lane. */
+export function getModelLaneActiveRequestCount(
+  config: AppConfig | null | undefined,
+): number {
+  if (!config) return 0;
+  return lanes.get(resolveRuntimeLaneKey(config))?.active.length ?? 0;
 }
 
 /** Shared by the Run budget and lane admission. Never use a cached value as a
@@ -614,7 +631,7 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
   if (state.active.length === 0) {
     // Serial parent traffic must also refresh capacity. A slow or unavailable
     // probe must never hold the sole parent request hostage.
-    if (waiter.entry.agentKind === "parent" && lastMemorySnapshot && !freshMemorySnapshot()) {
+    if (waiter.entry.agentKind === "parent" && !freshMemorySnapshot()) {
       void refreshModelLaneMemorySnapshot().catch(() => {});
     }
     state.lastQueueReason = null;
@@ -977,8 +994,12 @@ export async function acquireModelLane(input: {
       if (released) return;
       released = true;
       const index = state.active.findIndex((candidate) => candidate.id === entry.id);
+      const wasOverlapping = index >= 0 && state.active.length > 1;
       if (index >= 0) state.active.splice(index, 1);
       stopMonitorIfIdle(state);
+      if (state.local && index >= 0 && (wasOverlapping || !freshMemorySnapshot())) {
+        void refreshModelLaneMemorySnapshot().catch(() => {});
+      }
       void drainLane(state);
     },
   };

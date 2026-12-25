@@ -31,6 +31,33 @@ test.beforeEach(async ({ page }) => {
       if (["list_project_sessions", "list_all_session_snapshots", "list_legacy_session_files"].includes(cmd)) return [];
       if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "finalize_legacy_session_import") return 0;
+      if (cmd === "proxy_request") {
+        const url = String(args?.url ?? "");
+        const method = String(args?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.includes("/models/status")) {
+          return JSON.stringify({
+            models: [
+              {
+                id: "Muse-Glimmer-1.5-30B-oQ4e",
+                config_model_type: "muse_glimmer",
+                thinking_default: null,
+                reasoning_efforts: ["low", "medium", "high", "xhigh"],
+                reasoning_levels: ["low", "medium", "high", "xhigh"],
+              },
+              {
+                id: "Qwen4-35B-A3B-oQ4e-mtp",
+                config_model_type: "qwen4_moe",
+                thinking_default: true,
+                reasoning_efforts: null,
+                reasoning_levels: ["off", "low", "high", "xhigh"],
+              },
+            ],
+          });
+        }
+        if (method === "GET" && url.includes("/models")) {
+          return JSON.stringify({ data: [{ id: "Muse-Glimmer-1.5-30B-oQ4e" }] });
+        }
+      }
       return null;
     };
   });
@@ -802,3 +829,171 @@ for (const [command, purpose] of [["/计划", null], ["/规则", "rules"]] as co
     await expect(textarea).toHaveValue("");
   });
 }
+
+test("composer reasoning menu combines thinking mode and effort beside send button", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.getState().setConfig((prev) => ({
+      ...prev,
+      activeProfile: "local",
+      local: {
+        ...prev.local,
+        provider: "OMLX",
+        endpoint: "http://127.0.0.1:8000/v1",
+        model: "Muse-Glimmer-1.5-30B-oQ4e",
+        reasoningMode: "auto",
+        reasoningEffort: "auto",
+      },
+    }));
+  });
+
+  const trigger = page.getByTestId("composer-reasoning-trigger");
+  const send = page.getByTestId("composer-send-button");
+  const panel = page.getByTestId("composer-reasoning-panel");
+  const readLocalReasoning = () => page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { reasoningMode, reasoningEffort } = useAppStore.getState().config.local;
+    return { reasoningMode, reasoningEffort };
+  });
+
+  await expect(trigger).toBeVisible();
+  await expect(send).toBeVisible();
+  const [triggerBox, sendBox] = await Promise.all([trigger.boundingBox(), send.boundingBox()]);
+  expect(triggerBox).not.toBeNull();
+  expect(sendBox).not.toBeNull();
+  expect(triggerBox!.x + triggerBox!.width).toBeLessThanOrEqual(sendBox!.x);
+
+  await expect(trigger).toHaveText("思考");
+  await trigger.click();
+  await expect(panel).toBeVisible();
+  const panelBox = await panel.boundingBox();
+  expect(panelBox).not.toBeNull();
+  expect(panelBox!.width).toBeLessThanOrEqual(232);
+  await expect(page.getByTestId("composer-reasoning-capability-badge")).toHaveCount(0);
+  const labelBox = await page.getByTestId("composer-reasoning-active-label").boundingBox();
+  const brainBox = await page.getByTestId("composer-reasoning-mode-off").boundingBox();
+  expect(labelBox).not.toBeNull();
+  expect(brainBox).not.toBeNull();
+  expect(brainBox!.x).toBeGreaterThan(labelBox!.x);
+  const autoCircle = page.getByTestId("composer-reasoning-mode-auto");
+  const initialCapsule = page.getByTestId("composer-reasoning-effort-capsule");
+  await expect(autoCircle).toBeFocused();
+  await expect(autoCircle).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("composer-reasoning-effort-low")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-medium")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-high")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-xhigh")).toBeVisible();
+  const [autoBox, initCapsuleBox] = await Promise.all([autoCircle.boundingBox(), initialCapsule.boundingBox()]);
+  expect(autoBox).not.toBeNull();
+  expect(initCapsuleBox).not.toBeNull();
+  expect(autoBox!.x + autoBox!.width).toBeLessThanOrEqual(initCapsuleBox!.x);
+
+  await page.getByTestId("composer-reasoning-effort-medium").click();
+  await expect(trigger).toHaveText("Medium");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "medium" });
+
+  await page.getByTestId("composer-reasoning-mode-off").click();
+  await expect(trigger).toHaveText("关闭");
+  await expect(page.getByTestId("composer-reasoning-mode-off")).toHaveAttribute("aria-pressed", "false");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "off", reasoningEffort: "medium" });
+
+  await page.getByTestId("composer-reasoning-mode-off").click();
+  await expect(trigger).toHaveText("Medium");
+  await expect(page.getByTestId("composer-reasoning-mode-off")).toHaveAttribute("aria-pressed", "true");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "medium" });
+
+  await page.getByTestId("composer-reasoning-effort-high").click();
+  await expect(trigger).toHaveText("High");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "high" });
+
+  const capsule = page.getByTestId("composer-reasoning-effort-capsule");
+  await expect(capsule).toBeVisible();
+  const lowBox = await page.getByTestId("composer-reasoning-effort-low").boundingBox();
+  const xhighBox = await page.getByTestId("composer-reasoning-effort-xhigh").boundingBox();
+  expect(lowBox).not.toBeNull();
+  expect(xhighBox).not.toBeNull();
+  const dragY = lowBox!.y + lowBox!.height / 2;
+  await page.mouse.move(lowBox!.x + lowBox!.width / 2, dragY);
+  await page.mouse.down();
+  await page.mouse.move(xhighBox!.x + xhighBox!.width / 2, dragY, { steps: 10 });
+  await page.mouse.up();
+  await expect(trigger).toHaveText("XHigh");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "xhigh" });
+
+  await page.keyboard.press("ArrowLeft");
+  await expect(trigger).toHaveText("High");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "high" });
+
+  await page.getByTestId("composer-reasoning-mode-off").click();
+  await expect(trigger).toHaveText("关闭");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "off", reasoningEffort: "high" });
+  const offLowBox = await page.getByTestId("composer-reasoning-effort-low").boundingBox();
+  const mediumBox = await page.getByTestId("composer-reasoning-effort-medium").boundingBox();
+  expect(offLowBox).not.toBeNull();
+  expect(mediumBox).not.toBeNull();
+  const offDragY = offLowBox!.y + offLowBox!.height / 2;
+  await page.mouse.move(offLowBox!.x + offLowBox!.width / 2, offDragY);
+  await page.mouse.down();
+  await page.mouse.move(mediumBox!.x + mediumBox!.width / 2, offDragY, { steps: 8 });
+  await page.mouse.up();
+  await expect(trigger).toHaveText("Medium");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "medium" });
+
+  await page.getByTestId("composer-reasoning-effort-high").click();
+  await expect(trigger).toHaveText("High");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "on", reasoningEffort: "high" });
+
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(panel).toBeVisible();
+  }
+
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  await trigger.click();
+  await expect(panel).toBeVisible();
+  await page.getByTestId("composer-reasoning-open-settings").click();
+  await expect(panel).toBeHidden();
+  await expect(page.getByTestId("local-model-select")).toBeVisible();
+  const advanced = page.getByTestId("local-advanced-compatibility");
+  await expect(advanced).toBeVisible();
+  await advanced.locator("summary").click();
+  await expect(page.getByTestId("local-reasoning-mode-group")).toHaveCount(0);
+  await expect(page.getByTestId("local-reasoning-effort-group")).toHaveCount(0);
+  await page.getByTestId("settings-close").click();
+
+  await trigger.click();
+  await page.getByTestId("composer-reasoning-mode-auto").click();
+  await expect(trigger).toHaveText("思考");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "auto", reasoningEffort: "auto" });
+
+  await page.getByTestId("composer-reasoning-effort-high").click();
+  await expect(trigger).toHaveText("High");
+  await autoCircle.click();
+  await expect(trigger).toHaveText("思考");
+  await expect(page.getByTestId("composer-reasoning-active-label")).toHaveText("默认");
+  expect(await readLocalReasoning()).toEqual({ reasoningMode: "auto", reasoningEffort: "auto" });
+
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.getState().setConfig((prev) => ({
+      ...prev,
+      local: {
+        ...prev.local,
+        model: "Qwen4-35B-A3B-oQ4e-mtp",
+        reasoningMode: "auto",
+        reasoningEffort: "auto",
+      },
+    }));
+  });
+  await expect(page.getByTestId("composer-reasoning-capability-badge")).toHaveCount(0);
+  await expect(page.getByTestId("composer-reasoning-mode-auto")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-low")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-high")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-xhigh")).toBeVisible();
+  await expect(page.getByTestId("composer-reasoning-effort-medium")).toHaveCount(0);
+});

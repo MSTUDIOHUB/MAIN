@@ -120,30 +120,41 @@ export function providerModeInstruction(
   },
 ): string {
   const mode = String(command.payload.mode || "").trim();
-  const activeSubagents = Array.isArray(command.payload.activeSubagents)
+  const rawActiveSubagents = Array.isArray(command.payload.activeSubagents)
     ? command.payload.activeSubagents
-        .map((entry) => {
-          if (!entry || typeof entry !== "object") return "";
-          const record = entry as Record<string, unknown>;
-          const id = String(record.id || "").trim();
-          const name = String(record.name || "").trim();
-          const objective = String(record.objective || "").trim();
-          const allowedPaths = Array.isArray(record.allowedPaths)
-            ? record.allowedPaths
-                .map((value) => String(value || "").trim())
-                .filter(Boolean)
-            : [];
-          const pathSuffix = allowedPaths.length > 0
-            ? ` [paths: ${allowedPaths.join(", ")}]`
-            : "";
-          const handle = name && name !== id ? `${name} (${id})` : id;
-          const access = record.accessMode === "write" ? "staged edit" : "read-only";
-          // The assignment participates in the request budget as a whole.
-          // Splitting a path here can hide both the scope and the entire goal.
-          return id ? `${access} ${handle}${pathSuffix}: ${objective}` : "";
-        })
-        .filter(Boolean)
     : [];
+  const formatSubagentEntry = (entry: unknown): string => {
+    if (!entry || typeof entry !== "object") return "";
+    const record = entry as Record<string, unknown>;
+    const id = String(record.id || "").trim();
+    const name = String(record.name || "").trim();
+    const objective = String(record.objective || "").trim();
+    const allowedPaths = Array.isArray(record.allowedPaths)
+      ? record.allowedPaths
+          .map((value) => String(value || "").trim())
+          .filter(Boolean)
+      : [];
+    const pathSuffix = allowedPaths.length > 0
+      ? ` [paths: ${allowedPaths.join(", ")}]`
+      : "";
+    const handle = name && name !== id ? `${name} (${id})` : id;
+    const access = record.accessMode === "write" ? "staged edit" : "read-only";
+    // The assignment participates in the request budget as a whole.
+    // Splitting a path here can hide both the scope and the entire goal.
+    return id ? `${access} ${handle}${pathSuffix}: ${objective}` : "";
+  };
+  const runningSubagents: string[] = [];
+  const readyToCollectSubagents: string[] = [];
+  for (const entry of rawActiveSubagents) {
+    const formatted = formatSubagentEntry(entry);
+    if (!formatted) continue;
+    if ((entry as Record<string, unknown>).readyToCollect === true) {
+      readyToCollectSubagents.push(formatted);
+    } else {
+      runningSubagents.push(formatted);
+    }
+  }
+  const activeSubagentCount = runningSubagents.length + readyToCollectSubagents.length;
   const failedSubagents = Array.isArray(command.payload.failedSubagents)
     ? command.payload.failedSubagents
         .map((entry) => {
@@ -161,11 +172,12 @@ export function providerModeInstruction(
     0,
     Math.floor(Number(command.payload.remainingSubagentCapacity) || 0),
   );
+  const freeSlots = Math.max(0, remainingSubagentCapacity - activeSubagentCount);
   const allSubagentsSettled =
     command.payload.allSubagentsSettled === true &&
-    activeSubagents.length === 0;
-  const suggestInvestigation = mode !== "validate" && toolSurface.workspaceChange !== "started" && !allSubagentsSettled;
-  const preference = toolSurface.hasSpawnSubagent && !activeSubagents.length && !allSubagentsSettled
+    activeSubagentCount === 0;
+  const suggestInvestigation = mode !== "validate" && toolSurface.workspaceChange !== "started";
+  const preference = toolSurface.hasSpawnSubagent && freeSlots > 0
     ? preferredDelegation(command.payload, mode === "validate" ? "verify" : suggestInvestigation ? "investigate" : "implement",
       toolSurface.phaseLanguage)
     : "";
@@ -179,9 +191,17 @@ export function providerModeInstruction(
     failedSubagents.length > 0
       ? `Take over any unfinished work still needed: ${failedSubagents.join("; ")}.`
       : "",
-    activeSubagents.length > 0
+    readyToCollectSubagents.length > 0
       ? [
-          `Child work is active:\n${activeSubagents.join("\n")}`,
+          `Child work has finished and is awaiting collection:\n${readyToCollectSubagents.join("\n")}`,
+          toolSurface.hasWaitSubagents
+            ? "Call wait_subagents with these subagent_ids to collect their results and commit any staged changes."
+            : "",
+        ].filter(Boolean).join("\n")
+      : "",
+    runningSubagents.length > 0
+      ? [
+          `Child work is active:\n${runningSubagents.join("\n")}`,
           toolSurface.hasWaitSubagents
             ? "Continue independent work in parallel. Use wait_subagents only when blocked on an active child. Optional read-only work needs exact subagent_ids and the dependent action in dependency." : "",
         ].filter(Boolean).join("\n")
@@ -195,7 +215,7 @@ export function providerModeInstruction(
     offered.length
       ? `Optional read-only assignments: ${JSON.stringify(delegationScopeArguments(offered))}. Select one per call using its exact task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work. Mention one path from parent_work_paths in parent_work when listed. For a fresh investigation omit evidence_refs.`
       : "",
-    toolSurface.hasSpawnSubagent && !allSubagentsSettled && delegationSourceTargets.length
+    toolSurface.hasSpawnSubagent && freeSlots > 0 && delegationSourceTargets.length
       ? `Known paths for read-only delegation: ${JSON.stringify(delegationSourceTargets.slice(0, preference ? 6 : 24).map(target =>
           target.parentOnly ? { parentOnly: target.path } : target.path))}. Use required_paths to select files. Evidence is matched by path.${preference ? " New paths are also allowed for investigation." : ""}`
       : "",
@@ -207,13 +227,14 @@ export function providerModeInstruction(
           // Capacity counts child requests after the lane reserves the parent.
           // A single child slot can still run concurrently with that parent.
           const serializedLane = requestMode === "serialized";
-          const freeSlots = Math.max(0, remainingSubagentCapacity - activeSubagents.length);
           return [
             serializedLane
               ? "The current lane runs requests sequentially. Continue directly."
               : freeSlots === 0
                 ? "0 free child request slots; wait for an active child to settle before calling spawn_subagent."
-                : `${freeSlots} free child request slot${freeSlots === 1 ? "" : "s"}.`,
+                : freeSlots === 1
+                  ? "1 free child request slot."
+                  : `${freeSlots} free child request slots (you may issue multiple non-overlapping spawn_subagent calls in the same turn).`,
           ].filter(Boolean).join(" ");
         })()
       : toolSurface.hasSpawnSubagent && remainingSubagentCapacity === 0

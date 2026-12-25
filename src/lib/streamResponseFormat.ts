@@ -42,11 +42,18 @@ export function isUnsupportedPromptProgressOption(message: string): boolean {
 }
 
 export function isUnsupportedThinkingOption(message: string): boolean {
-  return isRejectedOptionalStreamField(
-    message,
-    "(?:thinking(?:\\.type)?|reasoning_effort|chat_template_kwargs(?:\\.enable_thinking)?|enable_thinking|thinking_budget)",
-    ["thinking", "thinking.type", "reasoning_effort", "chat_template_kwargs", "chat_template_kwargs.enable_thinking", "enable_thinking", "thinking_budget"],
-  );
+  if (
+    isRejectedOptionalStreamField(
+      message,
+      "(?:thinking(?:\\.type)?|think|reasoning_effort|chat_template_kwargs(?:\\.(?:enable_thinking|reasoning_effort))?|enable_thinking|thinking_budget)",
+      ["thinking", "thinking.type", "think", "reasoning_effort", "chat_template_kwargs", "chat_template_kwargs.enable_thinking", "chat_template_kwargs.reasoning_effort", "enable_thinking", "thinking_budget"],
+    )
+  ) {
+    return true;
+  }
+  const text = String(message || "").toLowerCase();
+  return /^http\s+(?:400|422)\b/.test(text.trim()) &&
+    /\breasoning_effort\b[^.\r\n]{0,40}\b(?:must be|invalid|not allowed|expected)\b/.test(text);
 }
 
 export function isUnsupportedAssistantReasoningOption(message: string): boolean {

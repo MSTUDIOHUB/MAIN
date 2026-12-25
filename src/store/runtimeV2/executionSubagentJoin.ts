@@ -4,6 +4,7 @@ import {
   type RuntimeV2SubagentJob,
   type SchedulerPort,
 } from "../../lib/runtime-v2";
+import { attachFailureReasonCode } from "../../lib/workspaceToolFailure";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderAnchors";
 import { closeCollaborationToolCall } from "./executionSchedulerAdmission";
 import {
@@ -26,6 +27,68 @@ export function closeNoActiveSubagentWaitCall(
   command: RuntimeV2Command,
 ): void {
   closeCollaborationToolCall(input, command, SUBAGENT_WAIT_NO_ACTIVE_RESPONSE);
+}
+
+/** Close an explicit wait_subagents call when every requested handle already settled. */
+export function closeAlreadySettledSubagentWaitCall(
+  input: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  settledJobs: readonly RuntimeV2SubagentJob[],
+): void {
+  const handles = settledJobs
+    .map((job) => `${runtimeV2SubagentModelHandle(job)} (${job.status})`)
+    .join(", ");
+  closeCollaborationToolCall(
+    input,
+    command,
+    `SUBAGENT_WAIT_ALREADY_SETTLED: Requested subagent handle(s) have already settled and been collected above: ${handles}. Do not call wait_subagents again for these handle(s); use their delivered results above and continue directly.`,
+  );
+}
+
+/** Handle an explicit wait_subagents request that resolved to zero active children. */
+export function handleEmptyRuntimeV2SubagentWait(input: {
+  readonly ports: RuntimeV2ExecutionPortsInput;
+  readonly command: RuntimeV2Command;
+  readonly runSubagents: readonly RuntimeV2SubagentJob[];
+  readonly runSubagentIds: ReadonlySet<string>;
+  readonly requestedJobIds: readonly string[];
+}): void {
+  const { ports, command, runSubagents, runSubagentIds, requestedJobIds } = input;
+  const alreadySettledJobIds = Array.isArray(command.payload.alreadySettledJobIds)
+    ? command.payload.alreadySettledJobIds
+        .map((value) => String(value || "").trim())
+        .filter((jobId) => !!jobId && runSubagentIds.has(jobId))
+    : [];
+  const rawUnresolvedJobIds = command.payload.unresolvedJobIds;
+  const hasUnresolvedList = Array.isArray(rawUnresolvedJobIds);
+  const unresolvedJobIds = hasUnresolvedList
+    ? rawUnresolvedJobIds
+        .map((value) => String(value || "").trim())
+        .filter(Boolean)
+    : [];
+  if (
+    alreadySettledJobIds.length > 0 &&
+    unresolvedJobIds.length === 0 &&
+    (hasUnresolvedList || alreadySettledJobIds.length >= requestedJobIds.length)
+  ) {
+    const settledJobs = alreadySettledJobIds
+      .map((jobId) => runSubagents.find((job) => job.id === jobId))
+      .filter((job): job is RuntimeV2SubagentJob => Boolean(job));
+    closeAlreadySettledSubagentWaitCall(ports, command, settledJobs);
+    ports.logStoreEvent("runtime_v2_subagent_wait_already_settled", {
+      turnId: command.run.turnId, runId: command.run.runId, requestedJobIds, alreadySettledJobIds,
+    });
+    return;
+  }
+  const activeTaskHandles = runSubagents
+    .filter((job) => job.status === "queued" || job.status === "running")
+    .map(runtimeV2SubagentModelHandle);
+  const detail = `wait_subagents did not match an active child task handle: ${requestedJobIds.join(", ")}. Active handles: ${activeTaskHandles.join(", ") || "none"}.`;
+  ports.logStoreEvent("runtime_v2_subagent_reference_rejected", {
+    turnId: command.run.turnId, runId: command.run.runId, requestedJobIds, activeTaskHandles,
+  });
+  closeCollaborationToolCall(ports, command, `SUBAGENT_WAIT_REJECTED [code=subagent_wait_handle_not_found]: ${detail} Continue independent parent work.`);
+  throw attachFailureReasonCode(new Error(detail), "subagent_wait_handle_not_found");
 }
 
 /** Write the batch-level settled summary anchor when all children in the Run have settled. */

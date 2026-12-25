@@ -1,6 +1,7 @@
 import { runtimeV2PendingGuidance } from "./guidance";
-import type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 export type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
+import { deriveRuntimeV2ProviderRecoveryPressure } from "./providerRecoveryWindow";
+export { deriveRuntimeV2ProviderRecoveryPressure, deriveRuntimeV2ProviderRecoveryWindow } from "./providerRecoveryWindow";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
 import { canReviewStaticUnityChanges, directUnityFailureForReport, nextUnityEditorCheck, requiresCurrentUnityCompilation, requiresUnityCorrection, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
@@ -10,16 +11,12 @@ import { nextCSharpBaseline } from "./csharpCompilation";
 import { nextRuntimeV2UnityRepairStep } from "./unityRepairLoop";
 import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
 import { nextRuntimeV2UnityPlayModeValidation } from "./unityPlayMode";
-import { runtimeV2NovelExecutionObservationSequences } from "./executionObservationProgress";
-import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
 import { analyzeValidationCommand } from "../validationContract";
 import { deriveReadOnlyRecoveryWindow } from "./readOnlyProgress";
 import { exhaustedRuntimeV2ResultKind, unresolvedRuntimeV2WebAnswer } from "./completion";
-import { isRuntimeV2ProviderAnswerHandoff, runtimeV2ProviderAnswerText } from "./providerAnswer";
 import { RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT, type RuntimeV2Command, type RuntimeV2ExecutionValidationAuthority, type RuntimeV2ResultKind } from "./contracts";
-import type { RuntimeV2Event } from "./events";
 import { boundedCommand, makeCommand } from "./decisionCommand";
-import { hasRuntimeV2ValidationVerdict, isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { optionalImplementationTargets } from "./planSubagentAuthorization";
 import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
@@ -52,6 +49,7 @@ export interface RuntimeV2DecisionInput {
   /** Whether the admitted parent/child provider requests can really overlap. */
   readonly subagentRequestMode?: "parallel" | "serialized";
   readonly proactiveCollaboration?: RuntimeV2ProactiveCollaboration;
+  readonly settledSubagentJobIds?: readonly string[];
   readonly settledProactiveJobIds?: readonly string[];
   readonly checkUnityCompilation?: boolean;
   readonly unityProjectDetected?: boolean;
@@ -92,6 +90,16 @@ function admittedMaxChildRuns(
     : currentCapacity;
 }
 
+function isSubagentSettledForJoin(
+  job: { readonly id: string; readonly proactiveKey?: string },
+  input: RuntimeV2DecisionInput,
+): boolean {
+  return Boolean(
+    input.settledSubagentJobIds?.includes(job.id) ||
+    (job.proactiveKey && input.settledProactiveJobIds?.includes(job.id)),
+  );
+}
+
 export function runtimeV2CollaborationPayload(
   state: TurnAggregateV1,
   input: RuntimeV2DecisionInput,
@@ -117,6 +125,7 @@ export function runtimeV2CollaborationPayload(
       accessMode: job.accessMode || "read",
       objective: job.objective,
       allowedPaths: job.allowedPaths,
+      ...(isSubagentSettledForJoin(job, input) ? { readyToCollect: true } : {}),
     }));
   const failedSubagents = runSubagents
     .filter((job) =>
@@ -202,181 +211,6 @@ function executeReadyForConclusion(state: TurnAggregateV1): boolean {
   // a natural final; explicit implementation contracts retain their boundary.
   if (state.strategy === "execute" && !deriveRuntimeV2ExecutionContract(state)) return false;
   return runtimeV2DirectExecuteReadyForConclusion(state);
-}
-
-function providerRequestCommandKeys(
-  events: readonly RuntimeV2Event[],
-): ReadonlySet<string> {
-  return new Set(events.flatMap((event) =>
-    event.type === "command.scheduled" &&
-      event.command.kind === "request_model"
-      ? [event.command.idempotencyKey]
-      : []
-  ));
-}
-
-function providerRequestModesByCommandKey(
-  events: readonly RuntimeV2Event[],
-): ReadonlyMap<string, string> {
-  return new Map(events.flatMap((event) =>
-    event.type === "command.scheduled" &&
-      event.command.kind === "request_model"
-      ? [[
-          event.command.idempotencyKey,
-          String(event.command.payload.mode || "").trim(),
-        ] as const]
-      : []
-  ));
-}
-
-function providerToolCallProgress(
-  events: readonly RuntimeV2Event[],
-  novelSequences: ReadonlySet<number>,
-) {
-  const calls = new Map<string, RuntimeV2Command>();
-  const outcomes = new Map<string, "progress" | "checklist_updated" | "tool_execution_failed" | "non_novel_evidence">();
-  let latestProgress = -1;
-  let progressAtRequest = -1;
-  let reportedThrough = -1;
-  for (const event of events) {
-    if (event.type === "run.started" || event.type === "run.resumed") reportedThrough = event.sequence;
-    if (novelSequences.has(event.sequence)) latestProgress = event.sequence;
-    if (event.type === "command.scheduled") {
-      // A checklist can reflect evidence available at the decision, never
-      // a result from another call proposed in that same batch.
-      if (event.command.kind === "request_model") progressAtRequest = latestProgress;
-      if (event.command.payload.toolCallId) calls.set(event.command.idempotencyKey, event.command);
-      continue;
-    }
-    if (event.type !== "tool.completed" && event.type !== "validation.completed") continue;
-    const command = calls.get(event.idempotencyKey);
-    const id = String(command?.payload.toolCallId || "").trim();
-    if (!id || outcomes.get(id) === "progress") continue;
-    if (command?.kind === "execute_tool" && command.payload.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
-        event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" &&
-        progressAtRequest > reportedThrough) {
-      reportedThrough = progressAtRequest;
-      outcomes.set(id, "checklist_updated");
-      continue;
-    }
-    const settled = event.type === "tool.completed" ? event.status === "succeeded" : hasRuntimeV2ValidationVerdict(event);
-    outcomes.set(id, novelSequences.has(event.sequence) ? "progress"
-      : settled ? "non_novel_evidence" : "tool_execution_failed");
-  }
-  return outcomes;
-}
-
-/**
- * Derive one bounded recovery fact from the canonical ledger. The count is not
- * a completion or authorization rule: it selects a materially different next
- * decision prompt while the task remains open.
- */
-export function deriveRuntimeV2ProviderRecoveryWindow(
-  state: TurnAggregateV1,
-): RuntimeV2ProviderRecoveryWindow | null {
-  if (state.strategy === "chat" || state.strategy === "analyze") return deriveReadOnlyRecoveryWindow(state);
-  if (state.pendingToolCalls.length > 0) return null;
-  const providerRequestKeys = providerRequestCommandKeys(state.events);
-  const providerRequestModes = providerRequestModesByCommandKey(state.events);
-  let occurrence = 0;
-  let latestReason: RuntimeV2ProviderRecoveryPressure["reason"] | null = null;
-  let startedAt = 0;
-  const novelSequences = runtimeV2NovelExecutionObservationSequences(state);
-  const toolCallProgress = providerToolCallProgress(state.events, novelSequences);
-
-  for (let index = state.events.length - 1; index >= 0; index -= 1) {
-    const event = state.events[index]!;
-    if (event.type === "provider.responded") {
-      const requestMode = providerRequestModes.get(event.idempotencyKey) || "";
-      const executableProgressRequired =
-        requestMode === "execute" || requestMode === "validate";
-      const repeated = event.result.diagnostics.some((diagnostic) =>
-        diagnostic.code === "repeated_action_rejected"
-      );
-      const outcomes = event.result.toolCalls.map(call => toolCallProgress.get(call.id));
-      // Recording new work in a standalone checklist neither adds to the
-      // recovery window nor clears a prior failure or its stall deadline.
-      if (executableProgressRequired && outcomes.length === 1 && outcomes[0] === "checklist_updated" &&
-          !event.result.diagnostics.length && !event.result.actionReceipts?.length) continue;
-      const noProgress = outcomes.length > 0 && outcomes.every(outcome => outcome && outcome !== "progress");
-      const answerText = runtimeV2ProviderAnswerText(state, event);
-      const nonActionable =
-        (event.result.toolCalls.length === 0 || noProgress) &&
-        (
-          executableProgressRequired ||
-          !answerText
-        );
-      if (!nonActionable) break;
-      occurrence += 1;
-      startedAt = event.at;
-      if (!latestReason) {
-        latestReason = repeated
-          ? "repeated_action_rejected"
-          : noProgress
-            ? outcomes.includes("tool_execution_failed") ? "tool_execution_failed" : "non_novel_evidence"
-            : event.result.diagnostics.length > 0
-              ? "provider_response_rejected"
-              : answerText
-                ? "non_actionable_response"
-                : "empty_response";
-      }
-      continue;
-    }
-    if (
-      event.type === "command.completed" &&
-      event.status === "failed" &&
-      providerRequestKeys.has(event.idempotencyKey)
-    ) {
-      occurrence += 1;
-      startedAt = event.at;
-      latestReason ||= "provider_request_failed";
-      continue;
-    }
-    if (event.type === "tool.completed" || event.type === "validation.completed") {
-      if (novelSequences.has(event.sequence)) break;
-      continue;
-    }
-    if (
-      (event.type === "observation.recorded" && novelSequences.has(event.sequence)) ||
-      event.type === "work_plan.sealed" ||
-      event.type === "work_plan.approved" ||
-      event.type === "work_plan.invalidated" ||
-      (event.type === "subagent.completed" && novelSequences.has(event.sequence)) ||
-      (event.type === "subagent.handoff_applied" && !isRuntimeV2ProviderAnswerHandoff(event, state.events)) ||
-      event.type === "run.started" || event.type === "run.resumed"
-    ) {
-      break;
-    }
-  }
-
-  if (!latestReason || occurrence === 0) return null;
-  let waitStart: number | null = null;
-  let waited = 0;
-  for (const event of state.events) {
-    if (event.at < startedAt) continue;
-    if (event.type === "run.wait_started") waitStart ??= event.at;
-    if (event.type === "run.wait_ended" && waitStart !== null) { waited += event.at - waitStart; waitStart = null; }
-  }
-  if (waitStart !== null) waited += state.updatedAt - waitStart;
-  return {
-    startedAt: startedAt + waited,
-    pressure: {
-      schemaVersion: "runtime-v2-provider-recovery.v1",
-      reason: latestReason,
-      occurrence,
-      stage: occurrence === 1
-        ? "reconsider"
-        : occurrence === 2
-          ? "reframe"
-          : "alternative",
-    },
-  };
-}
-
-export function deriveRuntimeV2ProviderRecoveryPressure(
-  state: TurnAggregateV1,
-): RuntimeV2ProviderRecoveryPressure | null {
-  return deriveRuntimeV2ProviderRecoveryWindow(state)?.pressure || null;
 }
 
 /**
@@ -620,12 +454,30 @@ function nextCommandCandidates(
         ...commaSeparatedValues(toolCall.arguments.subagent_ids),
         ...commaSeparatedValues(toolCall.arguments.collaboration_task_ids),
       ];
-      const activeJobs = runtimeV2SubagentsForCurrentRun(state)
-        .filter((job) => job.status === "queued" || job.status === "running")
+      const runSubagents = runtimeV2SubagentsForCurrentRun(state);
+      const activeJobs = runSubagents
+        .filter((job) => job.status === "queued" || job.status === "running");
+      const settledJobs = runSubagents
+        .filter((job) => job.status !== "queued" && job.status !== "running");
       const resolution = resolveRuntimeV2SubagentReferences({
         jobs: activeJobs,
         requested,
       });
+      const alreadySettledJobIds: string[] = [];
+      const unresolvedJobIds: string[] = [];
+      for (const reference of resolution.unresolved) {
+        const settledMatches = settledJobs.filter(
+          (job) => job.id === reference || job.scopeKey === reference,
+        );
+        if (settledMatches.length === 1) {
+          const settledId = settledMatches[0]!.id;
+          if (!alreadySettledJobIds.includes(settledId)) {
+            alreadySettledJobIds.push(settledId);
+          }
+        } else {
+          unresolvedJobIds.push(reference);
+        }
+      }
       const dependency = typeof toolCall.arguments.dependency === "string" && toolCall.arguments.dependency.trim();
       const requestedIds = requested.length > 0 ? resolution.jobIds : activeJobs.map(job => job.id);
       const jobIds = activeJobs.filter(job => requestedIds.includes(job.id) &&
@@ -635,8 +487,9 @@ function nextCommandCandidates(
         arguments: toolCall.arguments,
         requestedJobIds: requested,
         jobIds,
+        ...(alreadySettledJobIds.length > 0 ? { alreadySettledJobIds } : {}),
         optionalJoinRejected: requestedIds.length > 0 && jobIds.length === 0,
-        unresolvedJobIds: resolution.unresolved,
+        unresolvedJobIds,
       })];
     }
     const kind = isRuntimeV2ValidationToolCall(toolCall)
@@ -707,9 +560,13 @@ function nextCommandCandidates(
     return [command];
   }
 
-  const settledProactive = runtimeV2SubagentsForCurrentRun(state).filter(job => job.proactiveKey &&
-    (job.status === "queued" || job.status === "running") && input.settledProactiveJobIds?.includes(job.id));
-  if (settledProactive.length) return [boundedCommand(state, "join_subagents", { jobIds: settledProactive.map(job => job.id) })];
+  const settled = runtimeV2SubagentsForCurrentRun(state).filter(job =>
+    (job.status === "queued" || job.status === "running") &&
+    isSubagentSettledForJoin(job, input));
+  if (settled.length) return [boundedCommand(state, "join_subagents", {
+    jobIds: settled.map(job => job.id),
+    automaticJoinReason: "child_settled",
+  })];
   const unityPlayMode = nextRuntimeV2UnityPlayModeValidation(state);
   if (unityPlayMode) return [boundedCommand(state, "execute_validation", { ...unityPlayMode })];
   const contracted = nextDirectContractValidation(state);

@@ -1,6 +1,7 @@
 import { getFileMetadata, readFileWindow } from "../../lib/ipc";
 import {
   isRuntimeV2FileVersion,
+  isRuntimeV2FileVersionSourceReceipt,
   normalizeRuntimeV2Checkpoint,
   type RuntimeV2EvidenceReference,
   type RuntimeV2RunIdentity,
@@ -118,9 +119,9 @@ export function collectPriorSessionVersionedSources(input: {
         recordCandidateVersion(latestByTarget, workspaceKey, event.evidence);
       } else if (event.type === "tool.completed" && event.status === "succeeded") {
         sawEventEvidence = true;
-        const toolName = String(commands.get(event.idempotencyKey)?.payload.toolName || "").trim();
+        const isSourceReceipt = isRuntimeV2FileVersionSourceReceipt(event, commands);
         for (const evidence of event.evidence) {
-          if (!toolName || toolName === "read_file" || evidence.kind === "mutation") {
+          if (isSourceReceipt || evidence.kind === "mutation") {
             recordCandidateVersion(latestByTarget, workspaceKey, evidence);
           }
         }

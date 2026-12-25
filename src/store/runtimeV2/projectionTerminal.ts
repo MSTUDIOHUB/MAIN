@@ -9,12 +9,14 @@ import { runtimeV2CompletedTurnElapsedSeconds } from "../../lib/runtime-v2/termi
 import {
   buildRuntimeV2FinalProjection,
   isRuntimeV2FileVersion,
+  isRuntimeV2FileVersionSourceReceipt,
   type RuntimeV2Projection,
   type RuntimeV2ProjectionAudience,
   type RuntimeV2ResultKind,
   type RuntimeV2RunIdentity,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
+import { scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
 import {
   getHarnessActionRunId,
   persistHarnessRunMarkerIfOwned,
@@ -312,8 +314,21 @@ export function reconcileRuntimeV2FinalStoreProjection(input: {
                 updatedAt: timestampMs,
               },
             };
+            const commands = scheduledCommandsByKey(aggregate);
+            const nonFileSourceEvidenceIds = new Set(
+              aggregate.events.flatMap((event) =>
+                event.type === "tool.completed" && !isRuntimeV2FileVersionSourceReceipt(event, commands)
+                  ? event.evidence.filter((item) => item.kind === "source").map((item) => item.id)
+                  : [],
+              ),
+            );
             const inspectedFiles = aggregate.evidence
-              .filter((evidence) => evidence.kind === "source" && isRuntimeV2FileVersion(evidence.version))
+              .filter(
+                (evidence) =>
+                  evidence.kind === "source" &&
+                  isRuntimeV2FileVersion(evidence.version) &&
+                  !nonFileSourceEvidenceIds.has(evidence.id),
+              )
               .map((evidence) => evidence.target);
             const durableContext = buildDurableTurnContext({
               turnId: run.turnId,

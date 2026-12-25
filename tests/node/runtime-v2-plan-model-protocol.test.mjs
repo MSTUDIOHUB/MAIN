@@ -201,7 +201,7 @@ test("Plan exposes only bounded read-only collaboration tools from live capacity
     tool.function.name === "spawn_subagent"
   );
   assert.ok(spawn);
-  assert.match(spawn.function.description, /one focused.*assigned files/i);
+  assert.match(spawn.function.description, /focused read-only question.*assigned files/i);
   assert.deepEqual(
     spawn.function.parameters.properties.task_kind.enum,
     ["explore", "review", "validate"],

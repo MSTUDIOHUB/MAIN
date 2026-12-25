@@ -13,6 +13,7 @@ import { PairingGuide } from "./PairingGuide";
 import { isDirectLan } from "./transport";
 import { Composer, useDrafts } from "./Composer";
 import { Timeline, DiffPanel, PlanPanel, useThreadHistory } from "./Timeline";
+import { SubagentsPane } from "./SubagentsPane";
 import { clearWorkbenchViews, WorkbenchTools, type WorkbenchTab } from "./WorkbenchTools";
 import { ownerKey, useRemoteSession } from "./useRemoteSession";
 import { usePanels, type Layout } from "./usePanels";
@@ -41,7 +42,7 @@ const tools = [
   ["files", "文件", "Files", IconFolder],
   ["diff", "Diff", "Diff", IconDiff],
 ] as const;
-const sidebarAndTopTabs: WorkbenchTab[] = ["agents", ...sidebarTools.map(([id]) => id)];
+const sidebarAndTopTabs: WorkbenchTab[] = sidebarTools.map(([id]) => id);
 type Theme = ReturnType<typeof useTheme>;
 
 function ThemeSelector({ preference, zh }: { preference: Theme; zh: boolean }) {
@@ -149,7 +150,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
       return;
     }
     if (id === "agents") setAgentLink({ key, turnId });
-    if (id !== "plan" && id !== "diff") {
+    if (id !== "plan" && id !== "diff" && !(id === "agents" && snapshot.subagents !== undefined)) {
       const previous = visited.key === key ? visited.tabs : [];
       if (!previous.includes(id)) setVisited({ key, tabs: [...previous, id] });
     }
@@ -186,7 +187,9 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
   const onOpenFile = !globalChat && target && (!snapshot.capabilities || snapshot.capabilities.includes("files"))
     ? (path: string) => { setFileLink({ key, path }); open("files"); } : undefined;
   const models = snapshot.models || [];
+  const activeModel = models.find(m => m.active);
   const { draft, edit } = drafts;
+  const selectedModelId = draft.modelId || activeModel?.id || "";
   const toggle = (id: Tab | "files") => {
     if (id === "files" && panels.files) panels.closeFiles();
     else if (id !== "files" && active(id)) panels.closeTools();
@@ -233,11 +236,23 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
           {!panels.nav && <button {...iconLabel(zh ? "项目" : "Projects")} onClick={panels.toggleNav}><IconColumns className="icon" /></button>}
           <div className="model-control">
             <span className={"status-dot " + remote.state} title={states[remote.state][zh ? 0 : 1]} />
-            {models.length ? <select aria-label={zh ? "模型" : "Model"} value={draft.modelId || ""}
-              onChange={e => edit({ modelId: e.target.value || undefined })}>
-              <option value="">{models.find(m => m.active)?.label || (zh ? "默认模型" : "Default")}</option>
+            {models.length ? <select aria-label={zh ? "模型" : "Model"} value={selectedModelId}
+              disabled={disabled}
+              onChange={e => {
+                const nextId = e.target.value;
+                if (!nextId || nextId === selectedModelId) return;
+                if (!target) {
+                  edit({ modelId: nextId === activeModel?.id ? undefined : nextId });
+                  return;
+                }
+                edit({ modelId: nextId === activeModel?.id ? undefined : nextId });
+                void send(commandId => ({ type: "set_active_model", commandId, target, modelId: nextId })).then(ack => {
+                  if (ack?.ok) edit({ modelId: undefined });
+                  else if (ack && ack.code !== "unknown_command") edit({ modelId: undefined });
+                });
+              }}>
               {draft.modelId && !models.some(m => m.id === draft.modelId) && <option disabled value={draft.modelId}>{zh ? "模型不可用" : "Unavailable"}</option>}
-              {models.filter(m => !m.active || draft.modelId === m.id).map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+              {models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select> : <span>{workspace.name || "MAIN"}</span>}
           </div>
           <div className="tool-strip" aria-label={zh ? "面板" : "Panels"}>
@@ -302,6 +317,22 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
           <DiffPanel key={key} blocks={history.blocks} zh={zh} selected={selectedDiff?.owner === key ? selectedDiff.id : null}
             select={setDiff} fullDiffs={remote.fullDiffs} requestDiff={remote.requestDiff} connected={connected}
             reverting={reverting} onRevert={revert} />
+        </div>
+        <div className="tool-content" hidden={tab !== "agents"}>
+          {snapshot.subagents !== undefined ? (
+            <SubagentsPane
+              key={key}
+              snapshot={snapshot}
+              agentLink={agentLink?.key === key ? agentLink : undefined}
+              connected={connected}
+              request={request}
+              notify={notify}
+              onOpenFile={onOpenFile}
+              onClose={panels.closeTools}
+            />
+          ) : (
+            visited.key === key && visited.tabs.includes("agents") && renderTool("agents")
+          )}
         </div>
         {sidebarAndTopTabs.map(id => visited.key === key && visited.tabs.includes(id) &&
           <div className="tool-content" key={id} hidden={tab !== id}>{renderTool(id)}</div>)}

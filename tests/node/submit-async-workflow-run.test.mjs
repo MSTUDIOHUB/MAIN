@@ -2270,11 +2270,11 @@ test("the user's explicit offline Editor restriction reaches discovery at worksp
   assert.equal(requests[0].avoidUnityEditor, true);
 });
 
-test("only local submissions can carry an active workspace Full Access grant", async () => {
+test("local and paired web submissions can carry an active workspace Full Access grant, while Feishu and suppressed runs cannot", async () => {
   for (const [active, options, remoteFeishu, expected] of [
     [true, {}, undefined, true],
     [false, { fullAccess: true }, undefined, false],
-    [true, { remoteWebSubmission: true }, undefined, false],
+    [true, { remoteWebSubmission: true }, undefined, true],
     [true, { suppressFullAccess: true }, undefined, false],
     [true, {}, { chatId: "remote" }, false],
   ]) {
@@ -2303,7 +2303,7 @@ test("Global Chat resolves only its own temporary native root for local file tas
     ["respond", true, {}, false],
     ["plan", true, {}, false],
     ["execute", false, { fullAccess: true, globalChatRoot: "/wrong" }, false],
-    ["execute", true, { remoteWebSubmission: true }, false],
+    ["execute", true, { remoteWebSubmission: true }, true],
     ["execute", true, { suppressFullAccess: true }, false],
   ]) {
     let captured;

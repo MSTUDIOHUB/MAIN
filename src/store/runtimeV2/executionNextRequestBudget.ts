@@ -30,7 +30,7 @@ import {
   extractProtectedNextRequestAnchors,
   type RuntimeV2NextRequestReadBudgetContext,
 } from "./executionBatchReadBudget";
-import type { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { runtimeV2ExecutionContractMutationTargets, type deriveRuntimeV2ExecutionContract } from "./executionContract";
 import type { RuntimeV2ExecutionContractAdvance } from "./executionContractAdvance";
 import {
   compactTextEnvelopeCatalog,
@@ -89,23 +89,46 @@ export type RuntimeV2DecisionInstructionBase = Omit<
   "command" | "tools" | "coverage" | "sourceOnlyFrontier" | "actionWindow" | "structuredActionRequired"
 >;
 
-/** Illustrate one possible split using live, single-file assignments. The
- * parent still chooses whether they are independent and submits the call. */
-export function implementationSuggestion(state: TurnAggregateV1, coverage: readonly RuntimeV2MaterializedSourceCoverage[]): string {
+/** Illustrate one or more parallel splits using live, single-file assignments.
+ * The parent still chooses whether they are independent and submits the calls. */
+export function implementationSuggestion(
+  state: TurnAggregateV1,
+  coverage: readonly RuntimeV2MaterializedSourceCoverage[],
+  freeSlots = 1,
+): string {
   const items = optionalImplementationTargets(state).filter(item => item.assignment && !/[,\r\n]/.test(item.target));
-  const child = items.find(item => item.operation === "create" || coverage.some(source =>
+  const eligible = items.filter(item => item.operation === "create" || coverage.some(source =>
     source.target === item.target && source.version && (item.operation !== "delete" || source.complete)));
-  if (!child?.assignment) return "";
-  const parent = items.find(item => areRuntimeV2SubagentWriteScopesDisjoint([child.target], [item.target]));
+  const firstChild = eligible[0];
+  if (!firstChild?.assignment) return "";
+  const disjointItems = items.filter(item => areRuntimeV2SubagentWriteScopesDisjoint([firstChild.target], [item.target]));
+  const parent = disjointItems.find(item => !eligible.includes(item)) ?? disjointItems[disjointItems.length - 1];
   if (!parent?.assignment) return "";
-  const proposal = JSON.stringify({
+  const maxChildren = Math.min(Math.max(1, Math.floor(freeSlots) || 1), 3);
+  const children = [firstChild];
+  for (const item of eligible) {
+    if (children.length >= maxChildren) break;
+    if (item === firstChild || !item.assignment) continue;
+    if (!areRuntimeV2SubagentWriteScopesDisjoint([item.target], [parent.target])) continue;
+    if (!children.every(selected => areRuntimeV2SubagentWriteScopesDisjoint([item.target], [selected.target]))) continue;
+    children.push(item);
+  }
+  const toProposal = (child: typeof firstChild) => ({
     task_kind: "implement", access_mode: "write", required_paths: child.target,
-    parent_work: `${parent.assignment.change} in ${parent.target}`, implementation_operation: child.operation,
-    objective: child.assignment.change, success_criteria: child.assignment.expectedOutcome,
-    implementation_plan: child.assignment.change, name: child.target.split("/").pop(), role: "developer",
+    parent_work: `${parent.assignment!.change} in ${parent.target}`, implementation_operation: child.operation,
+    objective: child.assignment!.change, success_criteria: child.assignment!.expectedOutcome,
+    implementation_plan: child.assignment!.change, name: child.target.split("/").pop(), role: "developer",
   });
-  if (proposal.length > 1600) return "";
-  return `One possible split, only if the tasks are independent. Keep ${parent.target} with the parent. If you choose it, call spawn_subagent once with all fields including implementation_operation and success_criteria from this proposal, refining the implementation_plan as needed. Do not delegate parent_work. ${proposal}`;
+  let selected = children.map(toProposal);
+  while (selected.length > 1 && JSON.stringify(selected).length > 2800) {
+    selected = selected.slice(0, -1);
+  }
+  if (selected.length === 1) {
+    const proposal = JSON.stringify(selected[0]);
+    if (proposal.length > 1600) return "";
+    return `One possible split, only if the tasks are independent. Keep ${parent.target} with the parent. If you choose it, call spawn_subagent once with all fields including implementation_operation and success_criteria from this proposal, refining the implementation_plan as needed. Do not delegate parent_work. ${proposal}`;
+  }
+  return `Possible parallel split, only if the tasks are independent. Keep ${parent.target} with the parent. You may call spawn_subagent in parallel in the same turn (one non-overlapping file per call) with all fields including implementation_operation and success_criteria from these proposals, refining each implementation_plan as needed. Do not delegate parent_work. ${JSON.stringify(selected)}`;
 }
 
 /** Keep attribution visible after intervening source reads, including on
@@ -235,7 +258,16 @@ export function prepareRuntimeV2DecisionInstruction(
         ? "The last validation did not run. Choose an available check that can actually fail on an incorrect result."
         : "",
       contractCoverage
-        ? `Execution contract coverage (current mutation boundary): ${JSON.stringify(contractCoverage)}. Complete the missing targets and declared checks before a success report.`
+        ? (() => {
+            const allowedTargets = runtimeV2ExecutionContractMutationTargets(executionContract);
+            const deleteTargets = executionContract
+              ? [...new Set(executionContract.changes.filter(change => change.operation === "delete").flatMap(change => change.targets))]
+              : [];
+            const scopeNote = allowedTargets.length === 0
+              ? "Contract is preserve-only: no workspace file edits or deletions are authorized; revise the contract first if a change is needed."
+              : `Authorized contract file scope: ${JSON.stringify(allowedTargets)}${deleteTargets.length ? ` (deletions: ${JSON.stringify(deleteTargets)})` : " (no deletions authorized)"}.`;
+            return `Execution contract coverage (current mutation boundary): ${JSON.stringify(contractCoverage)}. ${scopeNote} Complete the missing targets and declared checks before a success report.`;
+          })()
         : "",
       latestResult?.type === "tool.completed" && latestResult.receiptOrigin === "replayed"
         ? input.phaseLanguage === "zh" ? "上次读取复用了已有结果。" : "The last read reused a cached result." : "",
@@ -296,7 +328,15 @@ export function prepareRuntimeV2DecisionInstruction(
         input.structuredActionRequired,
       ),
       !validationOutcome && aggregate && input.command.payload.modelImplementationAllowed === true && toolNames.has("spawn_subagent")
-        ? implementationSuggestion(aggregate, coverage) : "",
+        ? implementationSuggestion(
+            aggregate,
+            coverage,
+            Math.max(
+              0,
+              Math.floor(Number(input.command.payload.remainingSubagentCapacity) || 0) -
+                (Array.isArray(input.command.payload.activeSubagents) ? input.command.payload.activeSubagents.length : 0),
+            ),
+          ) : "",
       verificationObstacleHandoff
         ? ""
         : runtimeV2SelfVerificationGuidance({

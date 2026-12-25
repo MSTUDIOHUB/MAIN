@@ -54,54 +54,133 @@ function referenceDuplicateWebReceipts(messages: readonly AgentMessage[]): Agent
   });
 }
 
+/** Lossless references inside one outbound transcript for Plan source receipts.
+ * Recompute after every eviction so no replay can refer to an evicted body. */
+export function referenceDuplicatePlanSourceReceipts(messages: readonly AgentMessage[]): AgentMessage[] {
+  const calls = new Map(messages.flatMap((item) => item.tool_calls?.map((call) => [call.id, call.function.name] as const) || []));
+  const seenByEvidence = new Map<string, Array<{ callId: string; body: string }>>();
+  return messages.map((item) => {
+    if (item.role !== "tool" || typeof item.content !== "string" || !item.tool_call_id) return item;
+    const name = calls.get(item.tool_call_id) || "";
+    if (name === "load_skill" || name === "web_search" || name === "web_fetch") return item;
+    const match = item.content.match(/^\[(E\d+)\] ([^\n]*)\n([\s\S]+)$/);
+    if (!match) return item;
+    const [, evidenceId, target, body] = match;
+    const priors = seenByEvidence.get(evidenceId) || [];
+    const covering = priors.find((prior) => prior.body === body || prior.body.includes(body));
+    if (covering) {
+      const reference = `[${evidenceId}] ${target}\nRuntime v2 reused this unchanged source already present above at tool_call_id=${covering.callId}. Use that receipt; do not re-read unchanged content.`;
+      return reference.length < item.content.length ? { ...item, content: reference } : item;
+    }
+    priors.push({ callId: item.tool_call_id, body });
+    seenByEvidence.set(evidenceId, priors);
+    return item;
+  });
+}
+
+export interface ReadOnlyHistoryCompactionState {
+  readonly droppedCallIds: Set<string>;
+  readonly truncatedBodies: Map<string, string>;
+}
+
+export function createReadOnlyHistoryCompactionState(): ReadOnlyHistoryCompactionState {
+  return { droppedCallIds: new Set(), truncatedBodies: new Map() };
+}
+
+function buildMessageGroups(messages: readonly AgentMessage[]): AgentMessage[][] {
+  const groups: AgentMessage[][] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const item = messages[i]!;
+    const group = [item];
+    if (item.role === "assistant" && item.tool_calls?.length) {
+      const ids = new Set(item.tool_calls.map((call) => call.id));
+      while (messages[i + 1]?.role === "tool" && ids.has(messages[i + 1]!.tool_call_id!)) group.push(messages[++i]!);
+    }
+    groups.push(group);
+  }
+  return groups;
+}
+
 /** Budgeted projection. Complete call/result groups remain atomic. */
 export function boundReadOnlyHistory(messages: readonly AgentMessage[], input: {
   contextLimit: number; reservedOutputTokens: number; tools?: readonly unknown[];
   preserveUserMessages?: boolean;
   compactSkillGuidance?: boolean;
   measureMessages?: (messages: AgentMessage[]) => number;
+  stickyState?: ReadOnlyHistoryCompactionState;
 }): AgentMessage[] {
   const budget = Math.max(0, input.contextLimit - input.reservedOutputTokens - estimateTokens(JSON.stringify(input.tools || [])));
   const measureMessages = input.measureMessages || estimateMessagesTokens;
+  const stickyState = input.stickyState;
   let result = messages.map((message) => ({ ...message }));
+  if (stickyState) {
+    if (stickyState.droppedCallIds.size > 0) {
+      const dropped = new Set<AgentMessage>();
+      for (const group of buildMessageGroups(result)) {
+        const calls = group[0]?.tool_calls;
+        if (calls?.length && calls.every((call) => stickyState.droppedCallIds.has(call.id))) {
+          for (const item of group) dropped.add(item);
+        }
+      }
+      if (dropped.size > 0) {
+        result = result.filter((item) => !dropped.has(item));
+      }
+    }
+    if (stickyState.truncatedBodies.size > 0) {
+      for (const item of result) {
+        if (item.role === "tool" && item.tool_call_id && stickyState.truncatedBodies.has(item.tool_call_id)) {
+          item.content = stickyState.truncatedBodies.get(item.tool_call_id)!;
+        }
+      }
+    }
+  }
   const projection = () => {
-    const receipts = referenceDuplicateWebReceipts(result);
+    const receipts = referenceDuplicatePlanSourceReceipts(referenceDuplicateWebReceipts(result));
     return input.compactSkillGuidance ? projectPlanSkillGuidance(receipts) : receipts;
   };
   const fits = () => measureMessages(projection()) <= budget;
   if (fits()) return projection();
-  const groups: AgentMessage[][] = [];
-  for (let i = 0; i < result.length; i += 1) {
-    const item = result[i]!;
-    const group = [item];
-    if (item.role === "assistant" && item.tool_calls?.length) {
-      const ids = new Set(item.tool_calls.map((call) => call.id));
-      while (result[i + 1]?.role === "tool" && ids.has(result[i + 1]!.tool_call_id!)) group.push(result[++i]!);
+  const reclaimTarget = stickyState && budget >= 8_192 ? Math.floor(budget * 0.72) : budget;
+  const fitsTarget = () => measureMessages(projection()) <= reclaimTarget;
+  const dropGroup = (group: AgentMessage[]) => {
+    const groupSet = new Set(group);
+    result = result.filter((item) => !groupSet.has(item));
+    if (stickyState) {
+      for (const call of group[0]?.tool_calls || []) {
+        stickyState.droppedCallIds.add(call.id);
+      }
     }
-    groups.push(group);
-  }
-  const seen = new Set<string>();
-  for (const group of groups) {
-    if (!group[0]?.tool_calls?.length || group.length !== group[0].tool_calls.length + 1) continue;
-    const key = JSON.stringify([group[0].tool_calls.map((call) => call.function), group.slice(1).map((item) => item.content)]);
-    if (seen.has(key)) {
-      result = result.filter((item) => !group.includes(item));
-      if (fits()) return projection();
+  };
+  const groups = buildMessageGroups(result);
+  const groupKey = (group: AgentMessage[]) =>
+    group[0]?.tool_calls?.length && group.length === group[0].tool_calls.length + 1
+      ? JSON.stringify([group[0].tool_calls.map((call) => call.function), group.slice(1).map((item) => item.content)])
+      : null;
+  const lastIndexByKey = new Map<string, number>();
+  groups.forEach((group, index) => {
+    const key = groupKey(group);
+    if (key !== null) lastIndexByKey.set(key, index);
+  });
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index]!;
+    const key = groupKey(group);
+    if (key !== null && lastIndexByKey.get(key) !== index) {
+      dropGroup(group);
+      if (fitsTarget()) return projection();
     }
-    seen.add(key);
   }
-  if (input.preserveUserMessages) {
-    const toolGroups = groups.filter((group) => group[0]?.tool_calls?.length && group.length === group[0].tool_calls.length + 1);
-    for (const group of toolGroups.slice(0, -1)) {
-      if (fits()) break;
-      result = result.filter((item) => !group.includes(item));
-    }
-  }
-  while (!input.preserveUserMessages && !fits()) {
+  while (!input.preserveUserMessages && !fitsTarget()) {
     const first = result.findIndex((item) => item.role === "user");
     const next = result.findIndex((item, index) => index > first && item.role === "user");
     if (first < 0 || next < 0) break;
     result.splice(first, next - first);
+  }
+  const toolGroups = buildMessageGroups(result).filter(
+    (group) => group[0]?.tool_calls?.length && group.length === group[0].tool_calls.length + 1,
+  );
+  for (const group of toolGroups.slice(0, -1)) {
+    if (fitsTarget()) break;
+    dropGroup(group);
   }
   // A single source may itself exceed the model window. Keep its pair and an
   // explicit omission marker, never pretend the removed body is still visible.
@@ -110,6 +189,9 @@ export function boundReadOnlyHistory(messages: readonly AgentMessage[], input: {
       .sort((a, b) => String(b.content).length - String(a.content).length)[0];
     if (!largest) throw new Error("READ_ONLY_CONTEXT_BUDGET_EXCEEDED");
     largest.content = String(largest.content).slice(0, Math.max(256, Math.floor(String(largest.content).length / 2))) + "\n[Receipt body omitted to fit context; do not infer omitted facts.]";
+    if (stickyState && largest.tool_call_id) {
+      stickyState.truncatedBodies.set(largest.tool_call_id, largest.content);
+    }
   }
   return projection();
 }

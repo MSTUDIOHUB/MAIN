@@ -31,7 +31,7 @@ import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { approvedPlanExecutionRepair, retryableUnityEditorCheck, unresolvedUnityEditorCheck } from "../../lib/runtime-v2/unityCompilation";
 import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPlayMode";
 import { normalizeNetworkRead } from "../../lib/networkRead";
-import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
+import { resolveFreshSubagentCapacityPolicy } from "../../lib/subagents";
 import { watchRuntimeV2ExecutionCancellation } from "./executionCancellation";
 import {
   createRuntimeV2CheckpointPort,
@@ -67,7 +67,7 @@ import {
   settleExecuteCheckpointBoundary,
 } from "./executeCheckpointRecovery";
 import { verifyRuntimeV2TerminalProjectionPublished } from "./terminalViewPublication";
-import { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
+import { runtimeV2TurnVisualAttachments } from "./executionValidationVisual";
 import { restoreRuntimeV2SkillHistory } from "./executionSkillHistory";
 import { appendRuntimeV2ToolResultHistory, restoreRuntimeV2ExecutionHistory } from "./executionProviderHistory";
 import { UNCERTAIN_EFFECT_NOTICE } from "../../lib/runtime-v2/effectDispatch";
@@ -151,8 +151,8 @@ export async function runSubmitRuntimeV2Execute(
     nextTaskId: () => input.get()._nextTaskId(),
     language: input.context.phaseLanguage,
     logStoreEvent: input.logStoreEvent,
-    getUnityGameViewAttachment: (aggregate) => runtimeV2UnityGameViewAttachment(
-      aggregate, identity.run, live.unityGameViewCapture, input.context.phaseLanguage,
+    getValidationVisualAttachments: (aggregate) => runtimeV2TurnVisualAttachments(
+      aggregate, identity.run, live, input.context.phaseLanguage,
     ),
   });
   const recoveryInput = {
@@ -598,13 +598,14 @@ export async function runSubmitRuntimeV2Execute(
         await controller.changePhase("observing", "初始准备已处理，继续获取本轮任务所需的信息。");
         continue;
       }
-      const subagentPolicy = resolveSubagentCapacityPolicy(
+      const subagentPolicy = await resolveFreshSubagentCapacityPolicy(
         input.get().config,
       );
       const subagentPreference = input.context.turnInputContextSignals.subagentPreference;
       const tests = projectValidators.filter(option => option.capability === "test");
       const sameProject = new Set(projectValidators.map(check => check.manifestPath)).size === 1;
       const preferred = sameProject && tests.length === 1 ? tests[0] : projectValidators.length === 1 ? projectValidators[0] : undefined;
+      const settledJobIds = [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id);
       const drove = await controller.driveOnce({
         projectValidationRecovery: preferred,
         subagentPreference,
@@ -615,7 +616,8 @@ export async function runSubmitRuntimeV2Execute(
           capacity: subagentPolicy.maxActiveRequests, requestMode: subagentPolicy.modelRequestMode,
           baseline: input.context.projectBaselineContext, workspace: input.context.runWorkspace,
           language: input.context.phaseLanguage, now: Date.now() }),
-        settledProactiveJobIds: [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id),
+        settledSubagentJobIds: settledJobIds,
+        settledProactiveJobIds: settledJobIds,
       });
       if (!drove) {
         if (before.phase === "reviewing") {

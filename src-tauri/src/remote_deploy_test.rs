@@ -363,3 +363,129 @@ async fn retry_only_resumes_its_own_worker_and_never_repeats_an_acknowledged_rel
     assert!(record.requests[5].contains("cached"));
     assert!(record.requests[5].contains("\"text\":\"invite\""));
 }
+
+async fn exercise_update(replies: Vec<(u16, Value)>) -> (ResultCode<()>, Record) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let api = Cloudflare::new(&base, Zeroizing::new(TOKEN.to_owned())).unwrap();
+    let bundle: Bundle = serde_json::from_value(json!({
+        "worker":"export default {}",
+        "assets":{
+            "/index.html":{"hash":"aa","content":"PGgxPg==","mime":"text/html","size":4}
+        }
+    }))
+    .unwrap();
+    let stages = std::sync::Mutex::new(Vec::new());
+    let requests = std::sync::Mutex::new(Vec::new());
+    let target = target(ORIGIN).unwrap();
+    let update = api.update_existing(&target, &bundle, |stage| stages.lock().unwrap().push(stage));
+    let server = async {
+        for (status, value) in replies {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                let mut chunk = [0u8; 8192];
+                let len = stream.read(&mut chunk).await.unwrap();
+                assert!(len > 0);
+                bytes.extend_from_slice(&chunk[..len]);
+                let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") else {
+                    continue;
+                };
+                let header = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                let length = header
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map(|s| s.parse::<usize>().unwrap())
+                    .unwrap_or_default();
+                if bytes.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            requests
+                .lock()
+                .unwrap()
+                .push(String::from_utf8(bytes).unwrap());
+            let body = value.to_string();
+            let reply = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+        drop(listener);
+    };
+    let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(update, server)
+    })
+    .await
+    .unwrap();
+    (
+        result,
+        Record {
+            requests: requests.into_inner().unwrap(),
+            saved: None,
+            stages: stages.into_inner().unwrap(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn updates_existing_main_relay_preserving_secrets_and_omitting_migrations() {
+    let existing_bindings = json!([
+        { "name": "ASSETS", "type": "assets" },
+        { "name": "REMOTE_ROOM", "type": "durable_object_namespace", "class_name": "RemoteRoom" },
+        { "name": "ALLOW_OPEN_REGISTRATION", "type": "plain_text", "text": "false" },
+        { "name": "MAX_PHONES_PER_ROOM", "type": "plain_text", "text": "7" },
+        { "name": "RELAY_INVITE_CODES", "type": "secret_text" },
+        { "name": "VAPID_PRIVATE_KEY", "type": "secret_text" },
+        { "name": "VAPID_PUBLIC_KEY", "type": "plain_text", "text": "pub-key" },
+        { "name": "VAPID_SUBJECT", "type": "plain_text", "text": "mailto:ops@example.com" }
+    ]);
+    let (result, record) = exercise_update(vec![
+        account(),
+        domain(),
+        worker(),
+        ok(json!([{"id": VERSION, "bindings": existing_bindings}])),
+        ok(json!({"jwt": "assets-jwt", "buckets": []})),
+        ok(json!({"id": VERSION})),
+        ok(json!({"id": VERSION})),
+    ])
+    .await;
+    result.unwrap();
+    assert_eq!(record.stages, ["account", "worker", "assets", "version", "publish"]);
+    assert!(record.requests[2].starts_with(&format!("GET /accounts/{ACCOUNT}/workers/workers/main ")));
+    assert!(record.requests[5].starts_with(&format!(
+        "POST /accounts/{ACCOUNT}/workers/workers/{WORKER}/versions?bindings_inherit=strict "
+    )));
+    let body = record.requests[5].split("\r\n\r\n").nth(1).unwrap();
+    let payload: Value = serde_json::from_str(body).unwrap();
+    assert!(payload.get("migrations").is_none());
+    let bindings = payload["bindings"].as_array().unwrap();
+    assert!(bindings.iter().any(|b| b["name"] == "RELAY_INVITE_CODES" && b["type"] == "inherit" && b["version_id"] == VERSION));
+    assert!(bindings.iter().any(|b| b["name"] == "VAPID_PRIVATE_KEY" && b["type"] == "inherit" && b["version_id"] == VERSION));
+    assert!(bindings.iter().any(|b| b["name"] == "VAPID_PUBLIC_KEY" && b["type"] == "plain_text" && b["text"] == "pub-key"));
+    assert!(bindings.iter().any(|b| b["name"] == "VAPID_SUBJECT" && b["type"] == "plain_text" && b["text"] == "mailto:ops@example.com"));
+    assert!(bindings.iter().any(|b| b["name"] == "MAX_PHONES_PER_ROOM" && b["text"] == "7"));
+}
+
+#[tokio::test]
+async fn update_refuses_non_main_worker_and_reports_missing_worker() {
+    let (non_main, record) = exercise_update(vec![
+        account(),
+        domain(),
+        worker(),
+        ok(json!([{"id": VERSION}])),
+        ok(json!({"id": VERSION, "bindings": [{"name": "OTHER", "type": "plain_text", "text": "x"}]})),
+    ])
+    .await;
+    assert_eq!(non_main, Err("deploy_not_main_relay"));
+    assert!(!record.stages.contains(&"assets"));
+
+    let (missing, _) = exercise_update(vec![
+        account(),
+        domain(),
+        (404, json!({"success": false, "errors": [{"code": 10007}]})),
+    ])
+    .await;
+    assert_eq!(missing, Err("deploy_not_found"));
+}

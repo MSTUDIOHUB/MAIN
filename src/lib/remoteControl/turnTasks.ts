@@ -142,6 +142,7 @@ export function createRemoteTurnTaskResolver(
         const cached = runtimeTasks.get(aggregate) ?? {};
         tasks = cached[language] ??= deriveRuntimeV2TurnTasks(aggregate, language).map(task => ({
           id: task.id, text: task.title, status: task.status, validationStatus: "none",
+          ...(task.statusReason ? { statusReason: task.statusReason } : {}),
         }));
         runtimeTasks.set(aggregate, cached);
       }

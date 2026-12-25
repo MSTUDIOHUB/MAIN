@@ -14,15 +14,23 @@ import {
 import { GLOBAL_CHAT_KEY } from "../sessionTypes";
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import { validateUserChoiceAnswer, type UserChoiceAnswer } from "../userQuestions";
+import type { LocalReasoningEffort, LocalReasoningMode, OpenAiReasoningEffort } from "../cloudProtocol";
 import type {
   RemoteAppPhoneToDesktop,
   RemoteAutoReview,
   RemoteCanonicalRunIdentity,
   RemoteCommandAckPayload,
   RemoteComposerPreferences,
+  RemoteModelOption,
+  RemoteReasoningControlModel,
   RemoteRunDecision,
   RemoteSessionTarget,
 } from "./protocol";
+
+const LOCAL_REASONING_MODES = new Set<string>(["auto", "on", "off"]);
+const LOCAL_REASONING_EFFORTS = new Set<string>(["auto", "low", "medium", "high", "xhigh"]);
+const RESPONSES_REASONING_EFFORTS = new Set<string>(["none", "minimal", "low", "medium", "high", "xhigh"]);
+const KIMI_REASONING_EFFORTS = new Set<string>(["low", "high", "xhigh"]);
 
 const MAX_IDEMPOTENCY_ENTRIES = 200;
 
@@ -50,6 +58,8 @@ export interface RemoteBridgeHost {
     autoReview?: RemoteAutoReview | null;
     agentStatus?: string;
     composerPreferences?: RemoteComposerPreferences | null;
+    models?: RemoteModelOption[];
+    reasoningControls?: RemoteReasoningControlModel[] | null;
     pendingRunDecision?: RemoteRunDecision | null;
     hasPersistingEntry: boolean;
     guidanceTarget: RemoteCanonicalRunIdentity | null;
@@ -75,7 +85,16 @@ export interface RemoteBridgeHost {
   }) => Promise<boolean>;
   stopGeneration: () => void;
   setComposerPreference: (target: RemoteSessionTarget, preference: keyof RemoteComposerPreferences, enabled: boolean) => void;
-  setAutoReview: (target: RemoteSessionTarget, enabled: boolean) => void;
+  setActiveModel?: (target: RemoteSessionTarget, modelId: string) => boolean;
+  setReasoningControl?: (
+    target: RemoteSessionTarget,
+    update: {
+      modelId: string;
+      reasoningMode?: LocalReasoningMode;
+      reasoningEffort?: LocalReasoningEffort | OpenAiReasoningEffort;
+    },
+  ) => void;
+  setAutoReview: (target: RemoteSessionTarget, enabled: boolean, fullAccess?: boolean) => void;
   resolveRunDecision: (identity: RemoteRunDecision["identity"], choice: string) => boolean;
   allowToolAction: (taskId: number, identity: ToolPermissionResolutionIdentity) => void;
   approvePendingReviewForSession: (identity: ToolPermissionResolutionIdentity) => void;
@@ -312,21 +331,141 @@ export class RemoteCommandBridge {
         return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
       }
 
+      case "set_active_model": {
+        if (!sameRemoteSession(state.sessionTarget, cmd.target)) {
+          return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
+        }
+        if (!this.host.setActiveModel || typeof cmd.modelId !== "string" || !cmd.modelId.trim()) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        if (state.isGenerating || state.agentStatus === "running") {
+          return { type: "command_ack", commandId, ok: false, code: "session_busy" };
+        }
+        const applied = this.host.setActiveModel(cmd.target, cmd.modelId);
+        const after = this.host.getState();
+        const ok = applied &&
+          sameRemoteSession(after.sessionTarget, cmd.target) &&
+          Boolean(after.models?.some((model) => model.id === cmd.modelId && model.active));
+        return { type: "command_ack", commandId, ok, code: ok ? undefined : "model_unavailable" };
+      }
+
+      case "set_reasoning_control": {
+        if (!sameRemoteSession(state.sessionTarget, cmd.target)) {
+          return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
+        }
+        if (!this.host.setReasoningControl || !state.reasoningControls?.length) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        const current = state.reasoningControls.find((item) => item.modelId === cmd.modelId);
+        if (!current) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        if (state.isGenerating || state.agentStatus === "running") {
+          return { type: "command_ack", commandId, ok: false, code: "session_busy" };
+        }
+        if (current.kind === "local") {
+          const { reasoningMode: nextMode, reasoningEffort: nextEffort } = cmd;
+          if (nextMode === undefined && nextEffort === undefined) {
+            return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+          }
+          if (nextMode !== undefined && !LOCAL_REASONING_MODES.has(nextMode)) {
+            return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+          }
+          if (nextEffort !== undefined && !LOCAL_REASONING_EFFORTS.has(nextEffort)) {
+            return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+          }
+          if (nextMode === "auto" && nextEffort !== undefined && nextEffort !== "auto") {
+            return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+          }
+          let expectedMode: LocalReasoningMode;
+          let expectedEffort: LocalReasoningEffort;
+          if (nextEffort !== undefined && nextMode === undefined) {
+            expectedEffort = nextEffort as LocalReasoningEffort;
+            expectedMode = expectedEffort === "auto"
+              ? (current.reasoningMode === "off" ? "auto" : current.reasoningMode)
+              : "on";
+          } else if (nextMode !== undefined && nextEffort === undefined) {
+            expectedMode = nextMode;
+            expectedEffort = nextMode === "auto" ? "auto" : current.reasoningEffort;
+          } else {
+            expectedMode = nextMode!;
+            expectedEffort = nextEffort as LocalReasoningEffort;
+          }
+          if (current.reasoningMode !== expectedMode || current.reasoningEffort !== expectedEffort) {
+            this.host.setReasoningControl(cmd.target, {
+              modelId: cmd.modelId,
+              reasoningMode: nextMode,
+              reasoningEffort: nextEffort,
+            });
+          }
+          const after = this.host.getState();
+          const updated = after.reasoningControls?.find((item) => item.modelId === cmd.modelId);
+          const ok = sameRemoteSession(after.sessionTarget, cmd.target) &&
+            updated?.kind === "local" &&
+            updated.reasoningMode === expectedMode &&
+            updated.reasoningEffort === expectedEffort;
+          return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
+        }
+        if (cmd.reasoningMode !== undefined || cmd.reasoningEffort === undefined) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        const allowedSet = current.kind === "openai_responses"
+          ? RESPONSES_REASONING_EFFORTS
+          : KIMI_REASONING_EFFORTS;
+        if (!allowedSet.has(cmd.reasoningEffort)) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        const expectedEffort = cmd.reasoningEffort as OpenAiReasoningEffort;
+        if (current.reasoningEffort !== expectedEffort) {
+          this.host.setReasoningControl(cmd.target, {
+            modelId: cmd.modelId,
+            reasoningEffort: expectedEffort,
+          });
+        }
+        const after = this.host.getState();
+        const updated = after.reasoningControls?.find((item) => item.modelId === cmd.modelId);
+        const ok = sameRemoteSession(after.sessionTarget, cmd.target) &&
+          updated?.kind === current.kind &&
+          updated.reasoningEffort === expectedEffort;
+        return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
+      }
+
       case "set_auto_review": {
         if (!sameRemoteSession(state.sessionTarget, cmd.target)) {
           return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
         }
-        if (!state.autoReview || typeof cmd.enabled !== "boolean" || (cmd.enabled && cmd.confirmed !== true)) {
+        const wantFullAccess = cmd.fullAccess === true;
+        if (
+          !state.autoReview ||
+          typeof cmd.enabled !== "boolean" ||
+          (cmd.fullAccess !== undefined && typeof cmd.fullAccess !== "boolean") ||
+          (wantFullAccess && !cmd.enabled)
+        ) {
           return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        const wasFullAccess = state.autoReview.fullAccess === true;
+        const needsConfirmation =
+          (wantFullAccess && !wasFullAccess) ||
+          (cmd.enabled && !wantFullAccess && !wasFullAccess);
+        if (needsConfirmation && cmd.confirmed !== true) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        if (wantFullAccess !== wasFullAccess && state.autoReview.fullAccessLocked) {
+          return { type: "command_ack", commandId, ok: false, code: "session_busy" };
         }
         if (!cmd.enabled && state.autoReview.locked) {
           return { type: "command_ack", commandId, ok: false, code: "session_busy" };
         }
         // Do not re-grant scopes on a stale "enable", or resolve any pending
         // request. Only an exact tool_permission_decision may do that.
-        if (state.autoReview.enabled !== cmd.enabled) this.host.setAutoReview(cmd.target, cmd.enabled);
+        if (state.autoReview.enabled !== cmd.enabled || wasFullAccess !== wantFullAccess) {
+          this.host.setAutoReview(cmd.target, cmd.enabled, wantFullAccess);
+        }
         const after = this.host.getState();
-        const ok = sameRemoteSession(after.sessionTarget, cmd.target) && after.autoReview?.enabled === cmd.enabled;
+        const ok =
+          sameRemoteSession(after.sessionTarget, cmd.target) &&
+          after.autoReview?.enabled === cmd.enabled &&
+          Boolean(after.autoReview?.fullAccess) === wantFullAccess;
         return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
       }
 

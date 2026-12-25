@@ -14,7 +14,7 @@ import {
   runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions, runtimeV2KnowledgeMayFetch,
 } from "./executionCapabilityRestrictions";
 import { withRuntimeV2ModelReceipt, runtimeV2ToolModelContent } from "./readOnlyToolReceipt";
-import { readOnlyNetworkPolicy, runtimeV2WebToolOptions } from "./readOnlyPolicy";
+import { isReadOnlyContext, readOnlyNetworkPolicy, runtimeV2WebToolOptions } from "./readOnlyPolicy";
 import { getToolTarget } from "../../lib/toolTarget";
 import { ensureVersionedReadFileResultForModel, extractReadFileWindowMetadata } from "../../lib/readFileWindow";
 import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
@@ -69,6 +69,7 @@ import { logRuntimeV2SkillLoad } from "./executionToolDefinitions";
 import { attachRuntimeV2WorkspaceObservations, boundUnityWorkspaceWriteVersions, notifyRuntimeV2WorkspaceGitStatusMayChange, recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
 import { continuedPlanDriftReceipt, prepareRuntimeV2AuthorizedMutation, projectValidationManifestDriftReceipt, resolveRuntimeV2ToolEffectGate, runtimeV2ToolAuthorizationRejectionReceipt, runtimeV2ToolPreExecutionReceipt } from "./executionToolGateReceipt";
 import { browserEvaluateToolTimeoutMs, runCommandToolTimeoutMs, runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./executionToolOutcome";
+import { getValidationVisualSourceByTool } from "../../lib/validationVisual";
 import { captureRuntimeV2ValidationVisual } from "./executionValidationVisual";
 import { runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
@@ -247,6 +248,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           ...(toolName === "tool_search" ? {
             availableToolNames: discoverableRuntimeV2ToolNames(input, command.run.runId),
             advertisedToolNames: input.live.advertisedToolNames,
+            readOnlyMode: isReadOnlyContext(input),
           } : {}),
           workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
           ...(toolName === UNITY_MCP_CONSOLE_TOOL && isRuntimeV2EditorDiagnosticRepair(aggregateForCurrentTurn(input)) ? { unityConsoleRepairScope: true } : {}),
@@ -347,8 +349,8 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
                   return result;
                 },
               });
-        if ((toolName === "browser_evaluate" || toolName === "computer_use") && !signal.aborted) {
-          await captureRuntimeV2ValidationVisual(input, command, toolName, rawOutput, signal).catch(() => {});
+        if (getValidationVisualSourceByTool(toolName)?.allowedRelativeDir && !signal.aborted) {
+          await captureRuntimeV2ValidationVisual(input, command, toolName, rawOutput, signal, executionArgs).catch(() => {});
         }
         if (toolName === "knowledge_search") {
           const trace = knowledgeSearchTraceFields(rawOutput);

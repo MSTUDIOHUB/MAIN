@@ -92,27 +92,45 @@ function confirmedGeneratedFiles(state: TurnAggregateV1, results: CommandResult[
   });
 }
 
+type TaskValidationCapability = "typecheck" | "build" | "lint" | "test";
+
+const TASK_VALIDATION_CAPABILITIES = new Set<TaskValidationCapability>(["typecheck", "build", "lint", "test"]);
+
+function titleValidationCapabilities(title: string): TaskValidationCapability[] {
+  const caps: TaskValidationCapability[] = [];
+  if (/\btype[- ]?check\b|类型检查/i.test(title)) caps.push("typecheck");
+  if (/\bbuild\b|构建/i.test(title)) caps.push("build");
+  if (/\blint\b/i.test(title)) caps.push("lint");
+  if (/\btests?\b|测试/i.test(title)) caps.push("test");
+  return caps;
+}
+
+function commandValidationCapabilities(command: string): Set<TaskValidationCapability> {
+  const spec = analyzeValidationCommand(command).spec;
+  const caps = new Set<TaskValidationCapability>();
+  if (spec?.kind !== "finite_command") return caps;
+  for (const segment of spec.segments) {
+    if (TASK_VALIDATION_CAPABILITIES.has(segment.capability as TaskValidationCapability)) {
+      caps.add(segment.capability as TaskValidationCapability);
+    }
+  }
+  return caps;
+}
+
+function resultValidationCapabilities(result: CommandResult): Set<TaskValidationCapability> {
+  return result.validation ? commandValidationCapabilities(result.command) : new Set();
+}
+
 // Older lists can identify an invocation by its literal command, or a check
-// by a single named capability. Do not pair by order or tool descriptions.
-function legacyCommandMatch(task: RuntimeV2TurnTaskItem, result: CommandResult, exact: boolean) {
+// by named capabilities. Keep literal matching strict and separate from
+// multi-capability validation matching. Do not pair by order or tool descriptions.
+function legacyLiteralCommandMatch(task: RuntimeV2TurnTaskItem, result: CommandResult, exact: boolean) {
   const title = task.title;
   const command = result.command;
   if (title === command) return true;
   if (/^git [a-z-]+$/.test(title)) return gitAction(command, title);
   if (exact) return false;
-  if (command.includes(" ") && (" " + title + " ").includes(" " + command + " ")) return true;
-  if (!result.validation) return false;
-  const spec = analyzeValidationCommand(command).spec;
-  if (spec?.kind !== "finite_command") return false;
-  return spec.segments.some(segment => {
-    switch (segment.capability) {
-      case "typecheck": return /\btype[- ]?check\b|类型检查/i.test(title);
-      case "build": return /\bbuild\b|构建/i.test(title);
-      case "lint": return /\blint\b/i.test(title);
-      case "test": return /\btests?\b|测试/i.test(title);
-      default: return false;
-    }
-  });
+  return command.includes(" ") && (" " + title + " ").includes(" " + command + " ");
 }
 
 export function commandTaskProgress(
@@ -123,6 +141,10 @@ export function commandTaskProgress(
   const active = state.run?.status === "running" && state.scheduledCommands.find(call =>
     call.run.runId === state.run?.identity.runId && call.payload.toolName === "run_command");
   const running = active && invocation(active.payload.arguments as Record<string, unknown>, state.turn.workspaceKey);
+  const runningCaps = running ? commandValidationCapabilities(running.command) : new Set<TaskValidationCapability>();
+  const resultCaps = new Map<CommandResult, Set<TaskValidationCapability>>(
+    results.map(result => [result, resultValidationCapabilities(result)]),
+  );
   const generated = confirmedGeneratedFiles(state, results);
   const artifacts = tasks.map(task => {
     if (task.kind !== "change" || task.targets?.length || task.command) return [];
@@ -135,26 +157,68 @@ export function commandTaskProgress(
   });
   const named = tasks.map(task => !task.command && !task.targets?.length && task.kind !== "change" &&
     task.kind !== "inspect" && legacyTaskNamesCommand(task.title));
-  const matches = tasks.map((task, index) => {
+  const literalMatches = tasks.map((task, index) => {
     if (task.command) {
       const cwd = normalizeValidationWorkspaceCwd(task.cwd, state.turn.workspaceKey);
       return results.filter(result => result.command === task.command && result.cwd === cwd);
     }
     if (task.targets?.length || task.kind === "inspect" || task.kind === "change") return [];
-    return results.filter(result => legacyCommandMatch(task, result, named[index]!));
+    return results.filter(result => legacyLiteralCommandMatch(task, result, named[index]!));
+  });
+  const capabilityLists = tasks.map((task, index) => {
+    if (task.command || named[index] || task.targets?.length || task.kind === "inspect" || task.kind === "change" ||
+        literalMatches[index]!.length) {
+      return [];
+    }
+    return titleValidationCapabilities(task.title);
   });
   return (task: RuntimeV2TurnTaskItem, index: number): RuntimeV2TurnTaskStatus | undefined => {
     const files = artifacts[index]!;
     if (files.length === 1 && !artifacts.some((items, i) => i !== index && items.includes(files[0]!))) return "completed";
-    const candidates = matches[index]!;
     if (task.command && running && running.command === task.command &&
         running.cwd === normalizeValidationWorkspaceCwd(task.cwd, state.turn.workspaceKey)) return "in_progress";
+    const candidates = literalMatches[index]!;
     if (task.command || (named[index] && !candidates.length)) {
       return candidates[0]?.status ?? (task.status === "in_progress" ? "in_progress" : "pending");
     }
-    const match = candidates[0];
-    if (!match) return;
-    if (candidates.length !== 1 || matches.some((items, i) => i !== index && items.includes(match))) return "pending";
-    return match.status;
+    if (candidates.length > 0) {
+      const match = candidates[0]!;
+      if (candidates.length !== 1 || literalMatches.some((items, i) => i !== index && tasks[i]?.status !== "skipped" && items.includes(match))) {
+        return "pending";
+      }
+      return match.status;
+    }
+    const caps = capabilityLists[index]!;
+    if (!caps.length) return;
+    const claimedByOtherLiteral = (result: CommandResult) =>
+      literalMatches.some((items, i) => i !== index && tasks[i]?.status !== "skipped" && items.includes(result));
+    const capReceiptsByCap = caps.map(cap =>
+      results.filter(result => resultCaps.get(result)!.has(cap) && !claimedByOtherLiteral(result)),
+    );
+    if (!capReceiptsByCap.some(items => items.length > 0)) {
+      if (state.run?.status === "running" && caps.some(cap => runningCaps.has(cap))) return "in_progress";
+      return;
+    }
+    const capStatuses = caps.map((cap, capIndex): "failed" | "completed" | "pending" | "missing" | "ambiguous" => {
+      if (capabilityLists.some((otherCaps, i) => i !== index && tasks[i]?.status !== "skipped" && otherCaps.includes(cap))) {
+        return "ambiguous";
+      }
+      const capReceipts = capReceiptsByCap[capIndex]!;
+      if (capReceipts.some(result => result.status === "failed")) return "failed";
+      if (!capReceipts.length) return "missing";
+      const cwds = new Set(capReceipts.map(result => result.cwd));
+      if (cwds.size > 1 && !capReceipts.some(result => result.cwd === "." && result.status === "completed")) {
+        return "ambiguous";
+      }
+      if (capReceipts.some(result => result.status === "completed")) return "completed";
+      return "pending";
+    });
+    if (capStatuses.includes("failed")) return "failed";
+    if (capStatuses.every(status => status === "completed")) return "completed";
+    if (state.run?.status === "running" && caps.some((cap, capIndex) =>
+        (capStatuses[capIndex] === "missing" || capStatuses[capIndex] === "pending") && runningCaps.has(cap))) {
+      return "in_progress";
+    }
+    return "pending";
   };
 }

@@ -1,6 +1,10 @@
 import { semanticOperationKind, explicitShellRequest, inferCommandDirective, isEditorDiagnosticRepairRequest, looksLikeExplicitWorkspaceMutationRequest, type CommandDirective, type ResolvedRunIntent, type SemanticTaskIntent } from "../../lib/runIntent";
 import type { RuntimeV2CompletionRequirement } from "../../lib/runtime-v2/contracts";
-import { requestedRuntimeV2NetworkRead, requestedRuntimeV2SelfControlOperation } from "../../lib/runtime-v2/completionRequirement";
+import {
+  isRuntimeV2WorkspaceSessionControlRequest,
+  requestedRuntimeV2NetworkRead,
+  requestedRuntimeV2SelfControlOperation,
+} from "../../lib/runtime-v2/completionRequirement";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions, type TurnCapability } from "../../lib/turnCapabilities";
 import type { SkillCatalogSnapshot } from "../../lib/agentSkills";
 import { explicitWriteDirectory } from "../../lib/runtime-v2/userWriteDirectory";
@@ -181,7 +185,9 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
     !required.includes("workspace_write") &&
     !workspaceChange;
   const investigationScope = investigationOnly ? { investigationOnly: true as const } : {};
-  if (selfControlOp && !workspaceChange) return selfControlOp;
+  if (selfControlOp && (!workspaceChange || isRuntimeV2WorkspaceSessionControlRequest(request))) {
+    return selfControlOp;
+  }
   if (workspaceChange || (!context.semanticIntent && looksLikeExplicitWorkspaceMutationRequest(request))) {
     const conditionalTargets = !editorDiagnostics && !context.executeAdmission && context.semanticIntent?.conditionalTargets;
     const documents = context.semanticIntent?.documentTargets;
@@ -220,6 +226,13 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   if (network) return network;
   if (required.includes("command")) return { kind: "requested_operation", channel: "command", ...investigationScope };
   if (required.includes("external_interaction")) return { kind: "requested_operation", channel: "external", ...investigationScope };
+  if (
+    context.semanticIntent &&
+    context.semanticIntent.workType !== "implement" &&
+    context.semanticIntent.workType !== "operate"
+  ) {
+    return { kind: "open_workspace" };
+  }
   return { kind: "unspecified" };
 }
 

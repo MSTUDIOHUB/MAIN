@@ -1,4 +1,4 @@
-import { runtimeV2ObservedWorkspaceVersions } from "./toolReceipt";
+import { runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "./toolReceipt";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
 import { deriveRuntimeV2ExecutionContract, deriveRuntimeV2ExecutionContractRevisions, RUNTIME_V2_FILE_ASSERTION_TOOL_NAME, runtimeV2ExecutionContractSlots, scheduledCommandsByKey, type RuntimeV2ExecutionContract, type RuntimeV2ExecutionContractValidation } from "./executionContract";
@@ -10,6 +10,7 @@ import { resolveWorkspaceMutationRequests, type WorkspaceMutationOperation } fro
 import {
   comparableMutationVersion,
   isRuntimeV2FileVersion,
+  isRuntimeV2FileVersionSourceReceipt,
   runtimeV2DirectExecuteAuthorityDigest,
   runtimeV2DeliveredWorkspacePaths,
   runtimeV2ValidationBoundaryMatchesCurrent,
@@ -33,33 +34,84 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
   const pathFor = (target: string) => normalizeValidationWorkspaceCwd(target, state.turn.workspaceKey);
   const commands = scheduledCommandsByKey(state);
   const delivered = new Set(runtimeV2DeliveredWorkspacePaths(state).map(pathFor));
+  const writeReceipts = new Set(runtimeV2WorkspaceChangeReceipts(state));
   const mutations = new Map<string, {
     sequence: number;
     operation?: WorkspaceMutationOperation | null;
     version: string | null;
+    createdInTurn: boolean;
+    firstBeforeVersion?: string | null;
+    fromObservedCommand?: boolean;
   }>();
-  for (const receipt of runtimeV2WorkspaceChangeReceipts(state)) {
-    if (receipt.run.turnId !== state.turn.turnId || receipt.run.sessionEpoch !== state.turn.sessionEpoch ||
-        receipt.run.sessionKey !== state.turn.sessionKey) continue;
-    const command = receipt.type === "tool.completed" ? commands.get(receipt.idempotencyKey) : undefined;
-    const toolName = String(command?.payload.toolName || "");
-    const requests = receipt.type === "tool.completed" ? receipt.mutationRequests ?? resolveWorkspaceMutationRequests(
-      toolName, command?.payload.arguments as Record<string, unknown> | undefined, receipt.presentation?.target,
-    ) : undefined;
-    const childOperation = receipt.type === "subagent.completed"
-      ? state.subagents.find(job => job.id === receipt.jobId)?.implementationOperation
-      : undefined;
-    for (const item of receipt.evidence) {
-      if (item.kind !== "mutation") continue;
-      const path = pathFor(item.target);
-      if (!path) continue;
-      let operation = childOperation ?? requests?.find(request => pathFor(request.target) === path)?.operation;
-      if (receipt.type === "tool.completed" && toolName === "write_file" && !receipt.mutationRequests) {
-        // A historical write_file may either create a path or overwrite it.
-        const previousVersion = comparableMutationVersion(item.previousVersion);
-        operation = previousVersion === "deleted" ? "create" : previousVersion ? "modify" : undefined;
+  const firstObservedVersions = new Map<string, string>();
+  for (const event of state.events) {
+    if (!("run" in event)) continue;
+    const inCurrentTurn =
+      event.run.turnId === state.turn.turnId &&
+      event.run.sessionEpoch === state.turn.sessionEpoch &&
+      event.run.sessionKey === state.turn.sessionKey;
+    if (!inCurrentTurn) continue;
+    if (
+      (event.type === "observation.recorded" ||
+        (event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed")) &&
+      isRuntimeV2FileVersionSourceReceipt(event, commands)
+    ) {
+      const sourceEvidence = event.type === "observation.recorded" ? [event.evidence] : event.evidence;
+      for (const item of sourceEvidence) {
+        const path = pathFor(item.target);
+        if (path && item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version) && !firstObservedVersions.has(path)) {
+          firstObservedVersions.set(path, comparableMutationVersion(item.version) ?? item.version);
+        }
       }
-      mutations.set(path, { sequence: receipt.sequence, operation, version: item.version });
+    }
+    if ((event.type === "tool.completed" || event.type === "subagent.completed") && writeReceipts.has(event)) {
+      const command = event.type === "tool.completed" ? commands.get(event.idempotencyKey) : undefined;
+      const toolName = String(command?.payload.toolName || "");
+      const requests = event.type === "tool.completed" ? event.mutationRequests ?? resolveWorkspaceMutationRequests(
+        toolName, command?.payload.arguments as Record<string, unknown> | undefined, event.presentation?.target,
+      ) : undefined;
+      const childOperation = event.type === "subagent.completed"
+        ? state.subagents.find(job => job.id === event.jobId)?.implementationOperation
+        : undefined;
+      for (const item of event.evidence) {
+        if (item.kind !== "mutation") continue;
+        const path = pathFor(item.target);
+        if (!path) continue;
+        let operation = childOperation ?? requests?.find(request => pathFor(request.target) === path)?.operation;
+        const prev = mutations.get(path);
+        const previousVersion = comparableMutationVersion(item.previousVersion);
+        const nextVersion = comparableMutationVersion(item.version);
+        if (event.type === "tool.completed" && toolName === "write_file" && !event.mutationRequests) {
+          // A historical write_file may either create a path or overwrite it.
+          operation = previousVersion === "deleted" ? "create" : previousVersion ? "modify" : undefined;
+        }
+        const isDelete = operation === "delete" || nextVersion === "deleted";
+        const isCreate = !isDelete && (operation === "create" || previousVersion === "deleted");
+        const createdInTurn = isDelete ? false : (isCreate || Boolean(prev?.createdInTurn));
+        const firstBeforeVersion = prev?.firstBeforeVersion ?? (previousVersion && isRuntimeV2FileVersion(previousVersion) ? previousVersion : firstObservedVersions.get(path) ?? null);
+        mutations.set(path, { sequence: event.sequence, operation, version: item.version, createdInTurn, firstBeforeVersion, fromObservedCommand: false });
+      }
+      continue;
+    }
+    if (event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed") {
+      const command = commands.get(event.idempotencyKey);
+      if (!runtimeV2ToolMayChangeWorkspace(command, event)) continue;
+      for (const observed of runtimeV2ObservedWorkspaceVersions(event)) {
+        const path = pathFor(observed.target);
+        if (!path) continue;
+        const prevVersion = comparableMutationVersion(observed.previousVersion);
+        const nextVersion = comparableMutationVersion(observed.version);
+        if (!prevVersion || !nextVersion || !isRuntimeV2FileVersion(prevVersion) || !isRuntimeV2FileVersion(nextVersion) || prevVersion === nextVersion) {
+          continue;
+        }
+        const prev = mutations.get(path);
+        if (prev && prev.sequence > event.sequence) continue;
+        const operation: WorkspaceMutationOperation =
+          nextVersion === "deleted" ? "delete" : prevVersion === "deleted" ? "create" : "modify";
+        const createdInTurn = operation === "delete" ? false : (operation === "create" || Boolean(prev?.createdInTurn));
+        const firstBeforeVersion = prev?.firstBeforeVersion ?? firstObservedVersions.get(path) ?? prevVersion;
+        mutations.set(path, { sequence: event.sequence, operation, version: nextVersion, createdInTurn, firstBeforeVersion, fromObservedCommand: true });
+      }
     }
   }
 
@@ -76,11 +128,13 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
     }
     if (event.type !== "observation.recorded" && (event.type !== "tool.completed" || event.status !== "succeeded" ||
         event.receiptOrigin === "replayed")) continue;
-    const evidence = event.type === "observation.recorded" ? [event.evidence] : event.evidence;
-    for (const item of evidence) {
-      const path = pathFor(item.target);
-      if (path && item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version)) {
-        observations.set(path, { sequence: event.sequence, version: comparableMutationVersion(item.version) ?? item.version });
+    if (isRuntimeV2FileVersionSourceReceipt(event, commands)) {
+      const evidence = event.type === "observation.recorded" ? [event.evidence] : event.evidence;
+      for (const item of evidence) {
+        const path = pathFor(item.target);
+        if (path && item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version)) {
+          observations.set(path, { sequence: event.sequence, version: comparableMutationVersion(item.version) ?? item.version });
+        }
       }
     }
     if (event.type === "tool.completed") {
@@ -99,6 +153,24 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
     }
   }
 
+  const firstContractSequence = revisions[0]!.recordedAtSequence;
+  const latestPreContractMutationSequence = [...mutations.values()].reduce(
+    (max, item) => item.sequence < firstContractSequence ? Math.max(max, item.sequence) : max,
+    -1,
+  );
+  const preContractValidationFailed = latestPreContractMutationSequence >= 0 && (() => {
+    const preContractValidations = state.events.filter(
+      (event): event is ValidationReceipt =>
+        isRuntimeV2ValidationAttempt(event) &&
+        event.sequence > latestPreContractMutationSequence &&
+        event.sequence < firstContractSequence,
+    );
+    if (!preContractValidations.length) return false;
+    const latest = preContractValidations[preContractValidations.length - 1]!;
+    return !latest.passed &&
+      (latest.failureKind === "assertion_failed" || latest.failureKind === "execution_failed");
+  })();
+
   const targetOperations = contract.changes.flatMap(change => change.operation === "preserve" ? [] :
     change.targets.map(target => ({ target, operation: change.operation })));
   for (const { target, operation } of targetOperations) {
@@ -109,18 +181,58 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
       continue;
     }
     let admittedAt = contract.recordedAtSequence;
+    let carriedFromFirstRevision = true;
     for (let index = revisions.length - 2; index >= 0; index -= 1) {
       const prior = revisions[index]!;
-      if (!prior.changes.some(item => item.operation === operation && item.targets.some(candidate => pathFor(candidate) === path))) break;
+      if (!prior.changes.some(item => item.operation === operation && item.targets.some(candidate => pathFor(candidate) === path))) {
+        carriedFromFirstRevision = false;
+        break;
+      }
       admittedAt = prior.recordedAtSequence;
     }
     const mutation = mutations.get(path);
     const observation = observations.get(path);
     const version = mutation && isRuntimeV2FileVersion(mutation.version) ? comparableMutationVersion(mutation.version) : null;
     const drifted = Boolean(mutation && version && observation && observation.sequence > mutation.sequence && observation.version !== version);
-    const effective = !version || (delivered.has(path) && (version === "deleted") === (operation === "delete"));
-    const committed = mutation && mutation.sequence > admittedAt && (!mutation.operation || mutation.operation === operation) &&
-      !drifted && effective && (mutation.sequence >= contract.recordedAtSequence || (version && mutation.operation === operation));
+    const effective = mutation?.fromObservedCommand
+      ? Boolean(
+          version &&
+          (version === "deleted") === (operation === "delete") &&
+          (!mutation.firstBeforeVersion || version !== mutation.firstBeforeVersion),
+        )
+      : !version || (delivered.has(path) && (version === "deleted") === (operation === "delete"));
+    const operationMatches = Boolean(
+      mutation && (
+        (operation === "create" && mutation.createdInTurn) ||
+        !mutation.operation ||
+        mutation.operation === operation
+      ),
+    );
+    const explicitOperationMatches = Boolean(
+      mutation && (
+        (operation === "create" && mutation.createdInTurn) ||
+        mutation.operation === operation
+      ),
+    );
+    const preContractCommitted = Boolean(
+      mutation &&
+      carriedFromFirstRevision &&
+      !preContractValidationFailed &&
+      mutation.sequence < firstContractSequence &&
+      Boolean(version) &&
+      explicitOperationMatches &&
+      !drifted &&
+      effective,
+    );
+    const postContractCommitted = Boolean(
+      mutation &&
+      mutation.sequence > admittedAt &&
+      operationMatches &&
+      !drifted &&
+      effective &&
+      (mutation.sequence >= contract.recordedAtSequence || (Boolean(version) && explicitOperationMatches)),
+    );
+    const committed = preContractCommitted || postContractCommitted;
     const absentAt = absentDeleteObservations.get(path);
     if (!committed && operation === "delete" && absentAt !== undefined && absentAt > admittedAt && observation?.sequence === absentAt &&
         (!mutation || absentAt > mutation.sequence)) {
@@ -191,15 +303,24 @@ export function runtimeV2ContractValidationAttempts(state: TurnAggregateV1, cont
   const commands = scheduledCommandsByKey(state);
   const slots = runtimeV2ExecutionContractSlots(contract);
   const mutations = runtimeV2WorkspaceChangeReceipts(state);
-  const boundary = mutations[mutations.length - 1]?.sequence ?? -1;
+  const coverage = deriveRuntimeV2ExecutionContractMutationCoverage(
+    state,
+    deriveRuntimeV2ExecutionContractRevisions(state).filter(item => item.revision <= contract.revision),
+  );
+  const boundary = Math.max(
+    mutations[mutations.length - 1]?.sequence ?? -1,
+    coverage.latestMutationSequence ?? -1,
+  );
   const workspace = state.turn.workspaceKey;
   const testObservations = new Map<string, { readonly sequence: number; readonly version: string }>();
   if (slots.some(({ check }) => check.kind === "unity_playmode")) {
     for (const event of state.events) {
+      if (!isRuntimeV2FileVersionSourceReceipt(event, commands)) continue;
       const evidence = event.type === "observation.recorded" ? [event.evidence]
         : event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ? event.evidence : [];
       for (const item of evidence) {
-        const path = item.kind === "source" && item.version && normalizeValidationWorkspaceCwd(item.target, workspace);
+        const path = item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version) &&
+          normalizeValidationWorkspaceCwd(item.target, workspace);
         if (path && item.version) testObservations.set(path, { sequence: event.sequence, version: item.version.replace(/^sha256-/, "") });
       }
     }

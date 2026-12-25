@@ -293,16 +293,26 @@ test('approved local action guard reuses proven reasoning recovery and traces ea
     assert.equal((await request('restored-auto')).toolCalls[0].name, 'read_file');
     assert.equal((await request('after-incomplete-tool')).toolCalls[0].name, 'read_file');
     await request('validation', 'validate');
-    assert.deepEqual(calls, [
-      { reasoning: 'auto', guard: 60_000 },
-      { reasoning: 'off', guard: undefined },
-      { reasoning: 'off', guard: undefined },
-      { reasoning: 'off', guard: undefined },
-      { reasoning: 'auto', guard: 60_000 },
-      { reasoning: 'off', guard: undefined },
-      { reasoning: 'auto', guard: 60_000 },
-      { reasoning: 'auto', guard: 60_000 },
+    assert.deepEqual(calls.map(call => call.reasoning), [
+      'auto', 'off', 'off', 'off', 'auto', 'off', 'auto', 'auto',
     ]);
+    const policy = load('src/store/runtimeV2/executionProviderRequestPolicy.ts');
+    const preparedAutoEvents = events.filter(
+      event => event.name === 'runtime_v2_context_prepared' && event.data.reasoningRequest !== 'off',
+    );
+    const expectedAutoGuards = preparedAutoEvents.map(event =>
+      policy.deriveRuntimeV2ReasoningOnlyTimeoutMs({
+        isLocal: true,
+        activeLaneRequests: 1,
+        estimatedInputTokens: event.data.estimatedInputTokens,
+        contextLimit: f.ports.context.runtimeContextBudget.contextLimit,
+      }),
+    );
+    const actualAutoGuards = calls.filter(call => call.reasoning === 'auto').map(call => call.guard);
+    assert.deepEqual(actualAutoGuards, expectedAutoGuards);
+    assert.deepEqual(preparedAutoEvents.map(event => event.data.reasoningOnlyTimeoutMs), expectedAutoGuards);
+    assert.ok(actualAutoGuards.every(guard => Number.isFinite(guard) && guard > 60_000));
+    assert.ok(calls.filter(call => call.reasoning === 'off').every(call => call.guard === undefined));
     assert.deepEqual(events.filter(event => event.name === 'runtime_v2_provider_request_timing' && event.data.commandKey === 'initial').map(event => event.data.stage), [
       'provider_entered', 'lane_requested', 'lane_acquired',
       'dispatched', 'first_chunk', 'first_model_progress',

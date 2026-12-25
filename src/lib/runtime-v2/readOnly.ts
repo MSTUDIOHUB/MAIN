@@ -28,7 +28,7 @@ export interface RuntimeV2ReadOnlyLoopInput {
   readonly networkRead?: NetworkReadPolicy;
   readonly strategy?: "chat" | "analyze";
   readonly collectWorkspace?: boolean;
-  readonly decisionInput?: (state: TurnAggregateV1) => RuntimeV2DecisionInput;
+  readonly decisionInput?: (state: TurnAggregateV1) => RuntimeV2DecisionInput | Promise<RuntimeV2DecisionInput>;
   readonly blocked?: () => { reason: string; finalMarkdown: string } | null;
 }
 export interface RuntimeV2ReadOnlyLoopResult {
@@ -109,7 +109,7 @@ export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput
       await controller.changePhase("observing", "已取得概览，继续读取缺失的证据或回答。");
       continue;
     }
-    if (!await controller.driveOnce(input.decisionInput?.(state))) {
+    if (!await controller.driveOnce(await input.decisionInput?.(state))) {
       await controller.driveOnce({ resultKind: "error", resultReason: "没有可继续的只读动作或可发布的模型回答。" });
     }
   }
