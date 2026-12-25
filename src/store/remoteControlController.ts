@@ -9,6 +9,7 @@ import {
   subscribeOmlxReasoningCapabilities,
 } from "../lib/omlxReasoningCapabilities";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
+import { subscribeSubagentLiveProgress } from "../lib/subagentLiveProgress";
 import { projectRemoteCapsule } from "../lib/remoteControl/capsule";
 import { RemoteCommandBridge, sameRemoteSession } from "../lib/remoteControl/bridge";
 import { extractDiffDetailForTask } from "../lib/remoteControl/projector";
@@ -179,7 +180,8 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
         if (prior && prior.revision !== revision) throw new Error("授权已变化，请核对操作状态");
         let reply = prior?.reply;
         if (!reply) {
-          const sessionAction = cmd.action.kind === "revert" || (cmd.action.kind === "agents" && cmd.action.stopId);
+          const sessionAction = cmd.action.kind === "revert" ||
+            (cmd.action.kind === "agents" && Boolean(cmd.action.stopId || cmd.action.stopAll || cmd.action.clearEnded));
           const state = sessionAction ? remoteSessionActions(selection) : readRemoteSessionState(selection);
           if (!state) throw new Error("会话不可用");
           const result = await runRemoteWorkbench(cmd.target, cmd.action, state, valid, commandId);
@@ -263,6 +265,7 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
   const unsubscribeUsage = subscribeTurnProviderUsage(update);
   const unsubscribeManual = subscribeWorkspaceEngineManual(update);
   const unsubscribeCapsule = subscribeCapsuleLiveActivity(update);
+  const unsubscribeSubagentLive = subscribeSubagentLiveProgress(update);
   const unsubscribeOmlxCapabilities = subscribeOmlxReasoningCapabilities(update);
   const colorScheme = window.matchMedia?.(REMOTE_LIGHT_MODE_QUERY);
   colorScheme?.addEventListener?.("change", update);
@@ -316,6 +319,7 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
     unsubscribeUsage();
     unsubscribeManual();
     unsubscribeCapsule();
+    unsubscribeSubagentLive();
     unsubscribeOmlxCapabilities();
     colorScheme?.removeEventListener?.("change", update);
     unwatch();

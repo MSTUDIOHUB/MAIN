@@ -16482,7 +16482,7 @@ const createAppState = (
         });
       },
       startBlockingPreflight: (blockingPreflightEffect) => {
-        const hadFullAccess = state.fullAccess && !options?.suppressFullAccess && !remoteFeishu && !options?.remoteWebSubmission;
+        const hadFullAccess = state.fullAccess && !options?.suppressFullAccess && !remoteFeishu;
         const chatOwner = hadFullAccess && !blockingPreflightEffect.request.hasWorkspace
           ? resolveSubmissionSessionKey(state) : null;
         // A global resend has no durable FIFO claim. Only the same idle

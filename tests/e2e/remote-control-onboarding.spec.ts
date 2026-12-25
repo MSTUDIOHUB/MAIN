@@ -255,3 +255,24 @@ test("a published address that reports open registration never activates or gene
   await expect(qr).toHaveCount(0);
   expect(await writes()).toEqual([]);
 });
+
+test("existing MAIN relay can be updated via conflict fallback without losing invite code", async ({ page }) => {
+  const { panel, address, writes } = await setup(page, "dark");
+  const origin = "https://main.alice.workers.dev";
+  await address.fill("alice.workers.dev");
+  await panel.getByRole("button", { name: "一键部署" }).click();
+  const dialog = page.getByRole("dialog", { name: "部署到 Cloudflare" });
+  await page.evaluate(() => { (window as any).__TAURI_INTERNALS__.failDeployment = "deploy_conflict"; });
+  await dialog.getByLabel("Cloudflare API 令牌").fill("test-only-token");
+  await dialog.getByRole("button", { name: "确认发布并连接" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("已存在");
+  await dialog.getByRole("button", { name: "这是我已有的 MAIN 中继，改为一键更新" }).click();
+  await expect(page.getByRole("dialog", { name: "更新 Cloudflare 中继" })).toBeVisible();
+  await page.evaluate(() => { (window as any).__TAURI_INTERNALS__.failDeployment = ""; });
+  await page.getByLabel("Cloudflare API 令牌").fill("test-only-token");
+  await page.getByRole("button", { name: "确认更新并重连" }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__TAURI_INTERNALS__.deployments.at(-1))).toEqual({
+    origin, correctToken: true,
+  });
+  await expect.poll(writes).toEqual([{ relayUrl: origin, enabled: true }]);
+});

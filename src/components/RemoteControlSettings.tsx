@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { IconCopy, IconRefresh, IconShield } from "./Icons";
 import ToggleSwitch from "./ToggleSwitch";
 import RelaySetupGuide from "./RelaySetupGuide";
-import RelayDeployment from "./RelayDeployment";
+import RelayDeployment, { deploymentOrigin } from "./RelayDeployment";
 import "./RemoteControlSettings.css";
 
 interface RemotePushConfig {
@@ -187,6 +187,7 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
   const [inviteOrigin, setInviteOrigin] = useState("");
   const [waitingFor, setWaitingFor] = useState<string>();
   const [checking, setChecking] = useState(false);
+  const [updatingRelay, setUpdatingRelay] = useState(false);
   const [registering, setRegistering] = useState(false);
   const mounted = useRef(false);
   const [barkDraft, setBarkDraft] = useState("");
@@ -394,6 +395,55 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
     }).finally(() => setChecking(false));
   }
 
+  async function pauseForRelayUpdate() {
+    setUpdatingRelay(true);
+    const next = await invoke<RemoteStateView>("remote_control_update_config", { input: { enabled: false } });
+    if (mounted.current) setState(next);
+  }
+
+  function reconnectAfterRelayUpdate(saved: RemoteStateView) {
+    setUpdatingRelay(false);
+    if (!saved?.relayUrl) return;
+    setState(saved);
+    setRelayDraft(null);
+    setInviteDraft("");
+    setInviteOrigin("");
+    const hasPaired = saved.pairedPhones.some(p => !p.revoked);
+    if (!hasPaired) {
+      connectAndPair(saved);
+      return;
+    }
+    setChecking(true);
+    void runAction("relay", async () => {
+      try {
+        const status = await probeRelay(saved.relayUrl, true, () => mounted.current);
+        if (!mounted.current) return;
+        if (!status?.origin || status.origin !== saved.relayUrl || status.registrationMode === "closed") {
+          throw new Error("not_main_relay");
+        }
+        if (status.registrationMode === "invite" && (!saved.hasInviteCode || saved.statusMessage?.startsWith("invalid_invite_code"))) {
+          setInviteOrigin(saved.relayUrl);
+          setRelayDraft(saved.relayUrl);
+          return;
+        }
+        const next = await invoke<RemoteStateView>("remote_control_update_config", {
+          input: { relayUrl: saved.relayUrl, enabled: true },
+        });
+        if (!mounted.current) return;
+        setState(next);
+        setFeedback({
+          area: "connection",
+          ok: true,
+          text: isEn ? "Relay updated and reconnecting." : "中继已更新，正在重新连接。",
+        });
+      } catch {
+        throw new Error(isEn
+          ? "Updated, but MAIN could not verify the connection. Wait a moment and reconnect without redeploying."
+          : "已更新，暂时无法验证连接。请稍后重新连接，无需重新部署。");
+      }
+    }).finally(() => setChecking(false));
+  }
+
   function changeMode(nextLan: boolean) {
     if (disabled || state?.enabled || nextLan === lanMode) return;
     setSelectLan(nextLan);
@@ -526,6 +576,18 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
           <div className="settings-actions">
             {!state && feedback?.area === "connection" &&
               <button type="button" className="settings-button" onClick={() => void loadState()}>{isEn ? "Retry" : "重试"}</button>}
+            {state && (connected || updatingRelay) && !lanMode && !showSetup && !!deploymentOrigin(state.relayUrl) && (
+              <RelayDeployment
+                mode="update"
+                buttonLabel={isEn ? "Update relay" : "一键更新中继"}
+                address={state.relayUrl}
+                disabled={disabled}
+                isEn={isEn}
+                onPrepareUpdate={pauseForRelayUpdate}
+                onDialogClose={() => setUpdatingRelay(false)}
+                onPublished={reconnectAfterRelayUpdate}
+              />
+            )}
             {connected && !lanMode && !showSetup && <button type="button" className="settings-button" disabled={disabled}
               onClick={() => { setFeedback(null); setInviteDraft(""); setRelayDraft(state.relayUrl); }}>
               {isEn ? "Change relay" : "更换中继"}
@@ -609,7 +671,7 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
               </button>
             </form>
             {!state.enabled && !requestInvite && <RelayDeployment address={relay} disabled={disabled}
-              isEn={isEn} onPublished={connectAndPair} />}
+              isEn={isEn} onPublished={(saved, updated) => updated ? reconnectAfterRelayUpdate(saved) : connectAndPair(saved)} />}
             {relayDraft !== null && !!state.relayUrl && <button type="button" className="settings-button" disabled={disabled}
               onClick={() => { setRelayDraft(null); setInviteDraft(""); setInviteOrigin(""); setFeedback(null); }}>
               {isEn ? "Cancel" : "取消"}

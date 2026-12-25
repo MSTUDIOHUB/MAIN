@@ -81,6 +81,7 @@ export interface RemoteProjectableState {
   pendingRunDecision?: RemoteSnapshotPayload["pendingRunDecision"];
   argumentDisclosure?: Extract<RemoteActionRequest, { kind: "tool_permission" }>["argumentDisclosure"];
   planArtifacts: RemoteProjectablePlanArtifact[];
+  subagents?: RemoteSnapshotPayload["subagents"];
   reasoningDisplay: string;
   language: "zh" | "en";
   hasPersistingEntry: boolean;
@@ -545,6 +546,7 @@ export function buildRemoteSnapshot(
     composerPreferences: state.composerPreferences ?? null,
     pendingRunDecision: state.pendingRunDecision ?? null,
     planArtifacts,
+    subagents: state.subagents ?? null,
     reasoningVisible,
     pendingWarning,
     language: state.language,
@@ -685,6 +687,10 @@ export function diffSnapshots(
   }
   if (JSON.stringify(prev.planArtifacts) !== JSON.stringify(next.planArtifacts)) {
     delta.planArtifacts = next.planArtifacts;
+    changed = true;
+  }
+  if (JSON.stringify(prev.subagents) !== JSON.stringify(next.subagents)) {
+    delta.subagents = next.subagents ?? null;
     changed = true;
   }
   if (prev.reasoningVisible !== next.reasoningVisible) {

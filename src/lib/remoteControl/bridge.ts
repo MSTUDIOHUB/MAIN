@@ -91,7 +91,7 @@ export interface RemoteBridgeHost {
       reasoningEffort?: LocalReasoningEffort | OpenAiReasoningEffort;
     },
   ) => void;
-  setAutoReview: (target: RemoteSessionTarget, enabled: boolean) => void;
+  setAutoReview: (target: RemoteSessionTarget, enabled: boolean, fullAccess?: boolean) => void;
   resolveRunDecision: (identity: RemoteRunDecision["identity"], choice: string) => boolean;
   allowToolAction: (taskId: number, identity: ToolPermissionResolutionIdentity) => void;
   approvePendingReviewForSession: (identity: ToolPermissionResolutionIdentity) => void;
@@ -413,17 +413,38 @@ export class RemoteCommandBridge {
         if (!sameRemoteSession(state.sessionTarget, cmd.target)) {
           return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
         }
-        if (!state.autoReview || typeof cmd.enabled !== "boolean" || (cmd.enabled && cmd.confirmed !== true)) {
+        const wantFullAccess = cmd.fullAccess === true;
+        if (
+          !state.autoReview ||
+          typeof cmd.enabled !== "boolean" ||
+          (cmd.fullAccess !== undefined && typeof cmd.fullAccess !== "boolean") ||
+          (wantFullAccess && !cmd.enabled)
+        ) {
           return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        const wasFullAccess = state.autoReview.fullAccess === true;
+        const needsConfirmation =
+          (wantFullAccess && !wasFullAccess) ||
+          (cmd.enabled && !wantFullAccess && !wasFullAccess);
+        if (needsConfirmation && cmd.confirmed !== true) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        if (wantFullAccess !== wasFullAccess && state.autoReview.fullAccessLocked) {
+          return { type: "command_ack", commandId, ok: false, code: "session_busy" };
         }
         if (!cmd.enabled && state.autoReview.locked) {
           return { type: "command_ack", commandId, ok: false, code: "session_busy" };
         }
         // Do not re-grant scopes on a stale "enable", or resolve any pending
         // request. Only an exact tool_permission_decision may do that.
-        if (state.autoReview.enabled !== cmd.enabled) this.host.setAutoReview(cmd.target, cmd.enabled);
+        if (state.autoReview.enabled !== cmd.enabled || wasFullAccess !== wantFullAccess) {
+          this.host.setAutoReview(cmd.target, cmd.enabled, wantFullAccess);
+        }
         const after = this.host.getState();
-        const ok = sameRemoteSession(after.sessionTarget, cmd.target) && after.autoReview?.enabled === cmd.enabled;
+        const ok =
+          sameRemoteSession(after.sessionTarget, cmd.target) &&
+          after.autoReview?.enabled === cmd.enabled &&
+          Boolean(after.autoReview?.fullAccess) === wantFullAccess;
         return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
       }
 

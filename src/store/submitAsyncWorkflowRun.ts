@@ -1780,8 +1780,7 @@ export async function runSubmitAsyncWorkflowRun<
     ? Math.floor(computeContextBudgets(localContextLimit).inputBudget * 0.75)
     : undefined;
   const origin = input.options as { remoteWebSubmission?: boolean; suppressFullAccess?: boolean } | undefined;
-  const localGrant = admissionState.fullAccess === true && !input.remoteFeishu &&
-    !origin?.remoteWebSubmission && !origin?.suppressFullAccess;
+  const localGrant = admissionState.fullAccess === true && !input.remoteFeishu && !origin?.suppressFullAccess;
   const globalFileAccess = localGrant && !input.runWorkspace && input.runScopeKey === GLOBAL_CHAT_KEY &&
     !!input.runSessionId && input.runSessionKey === resolveGlobalChatSessionKey(input.runSessionId);
   const runnerKind = resolveRuntimeV2VisibleRunnerKind({

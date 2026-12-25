@@ -63,6 +63,17 @@ export function dispositionForRun(state: TurnAggregateV1): SubagentDisposition |
   return disposition;
 }
 
+const ACTIVE_SUBAGENT_STATUSES = new Set<SubagentStatus>([
+  "queued",
+  "starting",
+  "running",
+  "summarizing",
+]);
+
+export function isSubagentActiveStatus(status: SubagentStatus): boolean {
+  return ACTIVE_SUBAGENT_STATUSES.has(status);
+}
+
 export function subagentStatusLabel(status: SubagentStatus, language: "zh" | "en"): string {
   const labels: Record<SubagentStatus, { zh: string; en: string }> = {
     queued: { zh: "排队中", en: "Queued" },

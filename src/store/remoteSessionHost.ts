@@ -45,7 +45,19 @@ import {
 import type { WorkspaceJsonObject } from "../lib/workspaceInstruction";
 import { shouldRenderPermissionCapsule, type UserChoiceResolutionIdentity } from "../lib/actionRequest";
 import { getPendingToolReviewArgumentDisclosure, summarizePendingReviewText } from "../lib/pendingToolReview";
-import type { RemoteReasoningControlModel, RemoteRunDecision, RemoteSessionTarget, RemoteModelOption, RemoteUsage } from "../lib/remoteControl/protocol";
+import { getCapsuleLiveActivitySnapshot, type CapsuleModelStage } from "../lib/capsuleLiveActivity";
+import { getSubagentLiveProgressSnapshot, subagentLiveProgressFor } from "../lib/subagentLiveProgress";
+import { dispositionForRun, isSubagentActiveStatus } from "../lib/subagentPresentation";
+import { projectSubagentRuns, type SubagentRunRecord } from "../lib/subagents";
+import type {
+  RemoteModelOption,
+  RemoteReasoningControlModel,
+  RemoteRunDecision,
+  RemoteSessionTarget,
+  RemoteSubagentLiveProgress,
+  RemoteSubagentsState,
+  RemoteUsage,
+} from "../lib/remoteControl/protocol";
 import { workspaceBasename, type RemoteProjectableState } from "../lib/remoteControl/projector";
 import { sameRemoteSession, type RemoteBridgeHost } from "../lib/remoteControl/bridge";
 import { readRemoteEngineManual } from "../lib/remoteControl/engineManual";
@@ -375,6 +387,58 @@ function projectToolArgument(state: AppState, session: RemoteSessionTarget) {
   };
 }
 
+function boundText(value: string | undefined, max: number): string | undefined {
+  if (value === undefined) return undefined;
+  return value.length <= max ? value : `${value.slice(0, max)}\n…`;
+}
+
+function projectRemoteSubagents(state: AppState, target: RemoteSessionTarget): RemoteSubagentsState {
+  const all = projectSubagentRuns(state.runtimeEvents.filter(e => e.threadId === target.sessionKey))
+    .filter(run => run.threadId === target.sessionKey);
+  const endedIds = new Set(all.filter(run => !isSubagentActiveStatus(run.status)).slice(-30).map(run => run.id));
+  const selected = all.filter(run => isSubagentActiveStatus(run.status) || endedIds.has(run.id));
+  const progress = getSubagentLiveProgressSnapshot();
+  const requests = getCapsuleLiveActivitySnapshot();
+  const liveById: Record<string, RemoteSubagentLiveProgress> = {};
+  const stageById: Record<string, CapsuleModelStage> = {};
+  const runs: SubagentRunRecord[] = selected.map(run => {
+    if (isSubagentActiveStatus(run.status)) {
+      const live = subagentLiveProgressFor(progress, run);
+      if (live) {
+        const { run: _run, ...rest } = live;
+        liveById[run.id] = rest;
+      }
+      const request = requests.find(item => item.kind === "model" && item.run.runId === run.runId &&
+        item.run.sessionKey === run.threadId && item.run.parentRunId === run.parentRunId && item.run.turnId === run.parentTurnId &&
+        (!live || (item.run.sessionEpoch === live.run.sessionEpoch && item.run.attemptId === live.run.attemptId)));
+      if (request?.kind === "model") stageById[run.id] = request.stage;
+    }
+    const { closureAudit: _closureAudit, ...clean } = run;
+    return {
+      ...clean,
+      ...(clean.summary !== undefined ? { summary: boundText(clean.summary, 32_000) } : {}),
+      ...(clean.error !== undefined ? { error: boundText(clean.error, 4_000) } : {}),
+      findings: clean.findings.map(item => ({
+        ...item,
+        statement: boundText(item.statement, 8_000) ?? "",
+      })),
+      activities: clean.activities.slice(-60),
+    };
+  });
+  const turnId = state.currentTurnId;
+  const raw = turnId ? state.runtimeV2Checkpoints[turnId] : undefined;
+  const aggregate = turnId && raw
+    ? normalizeRuntimeV2Checkpoint(raw, { ...target, turnId })?.aggregate
+    : undefined;
+  const disposition = aggregate ? dispositionForRun(aggregate) : undefined;
+  return {
+    runs,
+    liveById,
+    stageById,
+    ...(disposition ? { disposition } : {}),
+  };
+}
+
 export function readProjectableState(selection?: RemoteSessionSelection | null): RemoteProjectableState {
   const store = useAppStore.getState();
   const selected = resolveSelection(selection);
@@ -386,10 +450,7 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
     sessionEpoch: s.planLifecycle.sessionEpoch,
   } : null;
   const ingress = s && selectCurrentTurnIngress(s);
-  // A local Full Access grant is never available to the paired client.
-  // Keep the transcript, independent requests and the Stop target available.
-  const desktopOnly = s?.fullAccess === true;
-  const guidanceTarget = !desktopOnly && ingress?.runtimeV2Guidance && !ingress.guidancePending ? ingress.guidanceTarget : null;
+  const guidanceTarget = ingress?.runtimeV2Guidance && !ingress.guidancePending ? ingress.guidanceTarget : null;
   const turnId = s?.currentTurnId;
   const raw = turnId && s?.runtimeV2Checkpoints[turnId];
   const checkpoint = turnId && sessionTarget && raw && ingress?.runtimeV2Guidance
@@ -403,7 +464,7 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
   const capabilities = remoteCapabilities(currentWorkspace);
   const language = store.config.language === "en" ? "en" : "zh";
   const planMarkdown = sessionTarget && s ? reviewedMarkdown(s, sessionTarget) : null;
-  const activeActionRequest = !desktopOnly && s?.activeActionRequest?.sessionKey === sessionTarget?.sessionKey ? s?.activeActionRequest ?? null : null;
+  const activeActionRequest = s?.activeActionRequest?.sessionKey === sessionTarget?.sessionKey ? s?.activeActionRequest ?? null : null;
   const capsuleRequest = activeActionRequest?.kind === "plan_review" && !planMarkdown ? null : activeActionRequest;
   return {
     currentWorkspace,
@@ -428,15 +489,20 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
       };
     }).sort((a,b) => Number(b.pinned) - Number(a.pinned)),
     models: modelOptions(store.config),
-    reasoningControls: s && !desktopOnly ? projectReasoningControls(store.config) : null,
+    reasoningControls: s ? projectReasoningControls(store.config) : null,
     sessionTarget, stopTarget,
-    composerPreferences: s && !desktopOnly ? {
+    composerPreferences: s ? {
       webSearchEnabled: s.webSearchEnabled,
       preferSubagents: currentWorkspace !== GLOBAL_CHAT_KEY && s.preferSubagents,
     } : null,
-    autoReview: s && !desktopOnly ? { enabled: s.autoApproveTools, locked: s.autoApproveTools && ingress?.mode !== "submit" } : null,
-    pendingRunDecision: s && sessionTarget && !desktopOnly ? projectRunDecision(s, sessionTarget) : null,
-    argumentDisclosure: s && sessionTarget && !desktopOnly ? projectToolArgument(s, sessionTarget) : undefined,
+    autoReview: s ? {
+      enabled: s.autoApproveTools,
+      locked: s.autoApproveTools && ingress?.mode !== "submit",
+      fullAccess: s.fullAccess === true,
+      fullAccessLocked: ingress?.mode !== "submit",
+    } : null,
+    pendingRunDecision: s && sessionTarget ? projectRunDecision(s, sessionTarget) : null,
+    argumentDisclosure: s && sessionTarget ? projectToolArgument(s, sessionTarget) : undefined,
     planMarkdown,
     capsule: s && sessionTarget ? projectRemoteCapsule(
       capsuleRequest === s.activeActionRequest ? s : { ...s, activeActionRequest: capsuleRequest }, language,
@@ -455,6 +521,7 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
     transcriptPartial: s?.transcriptPartial === true,
     activeActionRequest,
     planArtifacts: s && sessionTarget ? planPreviews(s, sessionTarget) : [],
+    subagents: s && sessionTarget && currentWorkspace !== GLOBAL_CHAT_KEY ? projectRemoteSubagents(s, sessionTarget) : null,
     reasoningDisplay: store.config.reasoningDisplay,
     language,
     hasPersistingEntry: s?.workspaceTurnQueue?.entries.some(e => e.status === "persisting") === true,
@@ -675,10 +742,7 @@ export function createRemoteSessionHost(
     if (!bound) throw new Error("Session unavailable");
     return bound;
   };
-  const controls = (expected?: RemoteSessionTarget) => {
-    const owner = actions(expected);
-    return owner.fullAccess ? null : owner;
-  };
+  const controls = (expected?: RemoteSessionTarget) => actions(expected);
   return {
     getState,
     acceptWorkspaceInstruction: async ({
@@ -808,7 +872,11 @@ export function createRemoteSessionHost(
         }));
       }
     },
-    setAutoReview: (target, enabled) => controls(target)?.setAutoApproveTools(enabled),
+    setAutoReview: (target, enabled, fullAccess = false) => {
+      const owner = actions(target);
+      if (fullAccess) owner.setFullAccess(true);
+      else owner.setAutoApproveTools(enabled);
+    },
     resolveRunDecision: (identity, choice) => {
       const owner = controls(identity);
       if (!owner) return false;

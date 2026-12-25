@@ -220,8 +220,8 @@ test("the single shield opens a permission menu without granting access and foll
     await expect(menu.getByRole("button")).toHaveCount(3);
     await expect(page.getByTestId("composer-permissions-default")).toBeFocused();
     const full = page.getByTestId("composer-permissions-full");
-    await expect(full).toBeDisabled();
-    await expect(full).toContainText("仅限电脑");
+    await expect(full).toBeEnabled();
+    await expect(full).toContainText("完全访问");
     await expect(full).toBeInViewport();
     assert.ok(await menu.evaluate(el => el.scrollWidth <= el.clientWidth));
     if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({
@@ -243,6 +243,46 @@ test("the single shield opens a permission menu without granting access and foll
   await page.evaluate(() => window.selectWorkspace("/another"));
   await expect(menu).toBeHidden();
   assert.deepEqual(await page.evaluate(() => window.commands), []);
+});
+
+test("enabling Full Access confirms explicitly, renders the amber pill without overflow, and locks while running", async t => {
+  const { page } = await open(t);
+  const shield = page.getByTestId("composer-auto-review-toggle");
+  const full = page.getByTestId("composer-permissions-full");
+  await shield.tap();
+  page.once("dialog", dialog => dialog.dismiss());
+  await full.tap();
+  assert.deepEqual(await page.evaluate(() => window.commands), []);
+  await shield.tap();
+  page.once("dialog", dialog => dialog.accept());
+  await full.tap();
+  const cmd = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(cmd.type, "set_auto_review");
+  assert.equal(cmd.enabled, true);
+  assert.equal(cmd.fullAccess, true);
+  assert.equal(cmd.confirmed, true);
+  await page.evaluate(() => window.update({
+    autoReview: { enabled: true, locked: false, fullAccess: true, fullAccessLocked: false },
+  }));
+  for (const [theme, width] of [["light", 390], ["dark", 360], ["black", 320]]) {
+    await page.setViewportSize({ width, height: 740 });
+    await page.evaluate(value => window.theme(value), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(shield).toHaveClass(/permission-full-trigger/);
+    await expect(shield).toContainText("完全访问");
+    const box = await shield.boundingBox();
+    assert.ok(box && box.width > 64 && box.height >= 28);
+    assert.ok(await page.getByTestId("composer-shell").evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.getByTestId("composer-shell").screenshot({
+      path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "full-access-" + theme + ".png",
+    });
+  }
+  await page.evaluate(() => window.update({
+    isGenerating: true, agentStatus: "running",
+    autoReview: { enabled: true, locked: false, fullAccess: true, fullAccessLocked: true },
+  }));
+  await shield.tap();
+  await expect(full).toBeDisabled();
 });
 
 test("Plan remains in task modes and Shift+Tab without a separate toolbar shortcut", async t => {

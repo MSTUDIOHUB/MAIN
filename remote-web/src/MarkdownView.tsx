@@ -94,6 +94,12 @@ export const MarkdownView = memo(function MarkdownView({ text, zh = true, worksp
         components={{
           // Rendering a reply must never automatically contact an external host.
           img: ({ alt }) => alt || null,
+          h1: ({ children }) => <h1 data-markdown-heading-level="1">{children}</h1>,
+          h2: ({ children }) => <h2 data-markdown-heading-level="2">{children}</h2>,
+          h3: ({ children }) => <h3 data-markdown-heading-level="3">{children}</h3>,
+          h4: ({ children }) => <h4 data-markdown-heading-level="4">{children}</h4>,
+          h5: ({ children }) => <h5 data-markdown-heading-level="5">{children}</h5>,
+          h6: ({ children }) => <h6 data-markdown-heading-level="6">{children}</h6>,
           a({ node, children, href }) {
             const path = node?.properties?.["data-workspace-file-path"];
             if (typeof path === "string" && onOpenFile) {

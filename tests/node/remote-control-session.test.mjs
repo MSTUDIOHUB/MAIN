@@ -380,13 +380,13 @@ async function setupVisibleGlobalChat() {
   return { ...f, target };
 }
 
-test("a phone message stays remote through a desktop intent choice in a Full Access chat", async () => {
+test("a phone message inherits active Full Access and syncs desktop intent choice in a Full Access chat", async () => {
   const f = await setupVisibleGlobalChat();
   needsUserChoice = true;
   const result = await f.send({ type: "send_instruction", text: "Check my files", explicitIntent: "plan", target: f.target });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(useAppStore.getState().pendingRunDecision?.remoteWebSubmission, true);
-  assert.equal(f.state().pendingRunDecision, null);
+  assert.ok(f.state().pendingRunDecision);
   assert.equal(starts.length, 0);
   needsUserChoice = false;
   useAppStore.getState().resolvePendingRunDecision("plan");
@@ -394,11 +394,11 @@ test("a phone message stays remote through a desktop intent choice in a Full Acc
   assert.equal(starts.length, 1);
   assert.equal(starts[0].options.remoteWebSubmission, true);
   assert.equal(intakes.length, 2);
-  assert.ok(intakes.every(input => !input.fullAccess));
+  assert.ok(intakes.every(input => input.fullAccess === true));
   assert.equal(useAppStore.getState().fullAccess, true);
 });
 
-test("a visible queued phone message cannot acquire Full Access when replayed by the desktop", async () => {
+test("a visible queued phone message preserves overrides and active Full Access while keeping epoch guards", async () => {
   const f = await setupVisibleGlobalChat();
   useAppStore.setState({ isGenerating: true, agentStatus: "running", currentTurnId: "previous" });
   const result = await f.send({ type: "send_instruction", text: "Scan cache", explicitIntent: "plan", target: f.target,
@@ -421,7 +421,7 @@ test("a visible queued phone message cannot acquire Full Access when replayed by
   assert.equal(starts[0].options.remoteWebSubmission, true);
   assert.equal(starts[0].options.webSearchEnabledOverride, true);
   assert.equal(intakes.length, 1);
-  assert.ok(!intakes[0].fullAccess);
+  assert.equal(intakes[0].fullAccess, true);
   assert.equal(useAppStore.getState().queuedUserMessage, null);
 });
 
@@ -440,7 +440,7 @@ test("a remote request reaching the busy send gate keeps its owner and overrides
   });
 });
 
-test("a phone cannot resume a Full Access run through an earlier choice, but can stop it", async () => {
+test("a phone sees popups and controls under Full Access and can respond or stop", async () => {
   const f = setup();
   const { run, append, project } = turnFixture("execute");
   append({ type: "run.paused", run, blocker: { requestId: "choice", reasonCode: "recovery_stalled", evidenceSequence: 1,
@@ -449,12 +449,8 @@ test("a phone cannot resume a Full Access run through an earlier choice, but can
   projectRuntimeV2ExecutionBlocker({ aggregate: project(), get: useAppStore.getState, set: useAppStore.setState, language: "zh" });
   const identity = buildRemoteSnapshot(f.state(), 1).activeActionRequest.identity;
   useAppStore.setState({ fullAccess: true, autoApproveTools: true });
-  assert.equal(f.state().activeActionRequest, null);
-  assert.equal(f.state().canGuide, false);
-  assert.equal(f.state().autoReview, null);
-  assert.equal((await f.send({ type: "user_choice_decision", kind: "reply_option", optionValue: "recheck", identity })).ok, false);
-  assert.equal(await f.host.resolveExecutionChoice("recheck", identity), false);
-  assert.equal(starts.length, 0);
+  assert.equal(f.state().activeActionRequest?.requestId, "choice");
+  assert.deepEqual(f.state().autoReview, { enabled: true, locked: true, fullAccess: true, fullAccessLocked: true });
   assert.equal(f.state().stopTarget.runId, run.runId);
   assert.equal((await f.send({ type: "stop_generation", target: f.state().stopTarget })).ok, true);
 });
@@ -674,18 +670,18 @@ test("only explicit composer toggles sync the exact session and survive a queued
   assert.equal(saved.receipt.networkRead.enabled, true);
   assert.equal(saved.instruction.payload.dispatchHints.subagentPreference, "preferred");
   set({ fullAccess: true });
-  assert.equal(snapshot(5).composerPreferences, null);
-  assert.equal((await f.send({ ...toggle, target: selected, preference: "webSearchEnabled" })).ok, false);
+  assert.deepEqual(snapshot(5).composerPreferences, { webSearchEnabled: false, preferSubagents: true });
+  assert.equal((await f.send({ ...toggle, target: selected, preference: "webSearchEnabled" })).ok, true);
 });
 
-test("Auto Review syncs in both directions for the selected generation, never changes another session, and locks during a run", async () => {
+test("Auto Review and Full Access sync in both directions for the selected generation, never changes another session, and locks during a run", async () => {
   const f = setup();
   const { diffSnapshots } = load("src/lib/remoteControl/projector.ts");
   const snapshot = seq => buildRemoteSnapshot(f.state(), seq);
   const initialSnapshot = snapshot(1);
-  assert.deepEqual(initialSnapshot.autoReview, { enabled: false, locked: false });
+  assert.deepEqual(initialSnapshot.autoReview, { enabled: false, locked: false, fullAccess: false, fullAccessLocked: false });
   useAppStore.getState().setAutoApproveTools(true);
-  assert.deepEqual(diffSnapshots(initialSnapshot, snapshot(2)).autoReview, { enabled: true, locked: false });
+  assert.deepEqual(diffSnapshots(initialSnapshot, snapshot(2)).autoReview, { enabled: true, locked: false, fullAccess: false, fullAccessLocked: false });
   assert.equal((await f.send({ type: "set_auto_review", target, enabled: false })).ok, true);
   assert.equal(useAppStore.getState().autoApproveTools, false);
   assert.deepEqual(useAppStore.getState().autoApproveToolScopes, []);
@@ -697,18 +693,27 @@ test("Auto Review syncs in both directions for the selected generation, never ch
   assert.equal((await f.send({ ...enable, target: { ...selected, sessionEpoch: "retired" } })).code, "session_target_mismatch");
   assert.equal((await f.send({ ...enable, confirmed: undefined })).code, "invalid_decision");
   assert.equal((await f.send({ ...enable, enabled: "true" })).code, "invalid_decision");
+  assert.equal((await f.send({ type: "set_auto_review", target: selected, enabled: true, fullAccess: true })).code, "invalid_decision");
+  assert.equal((await f.send({ type: "set_auto_review", target: selected, enabled: false, fullAccess: true, confirmed: true })).code, "invalid_decision");
+  assert.equal((await f.send({ type: "set_auto_review", target: selected, enabled: true, fullAccess: true, confirmed: true })).ok, true);
+  assert.deepEqual(snapshot(4).autoReview, { enabled: true, locked: false, fullAccess: true, fullAccessLocked: false });
+  assert.equal(useAppStore.getState().runtimeBySessionKey[selected.sessionKey].fullAccess, true);
+  assert.equal((await f.send({ type: "set_auto_review", target: selected, enabled: true })).ok, true);
+  assert.deepEqual(snapshot(4).autoReview, { enabled: true, locked: false, fullAccess: false, fullAccessLocked: false });
+  assert.equal((await f.send({ type: "set_auto_review", target: selected, enabled: false })).ok, true);
   assert.equal(snapshot(4).autoReview.enabled, false);
   const { updateRuntimeForSession } = useAppStore.getState();
   updateRuntimeForSession(selected.sessionKey, { isGenerating: true, agentStatus: "running" });
+  assert.equal((await f.send({ type: "set_auto_review", target: selected, enabled: true, fullAccess: true, confirmed: true })).code, "session_busy");
   assert.equal((await f.send(enable)).ok, true);
-  assert.deepEqual(snapshot(5).autoReview, { enabled: true, locked: true });
+  assert.deepEqual(snapshot(5).autoReview, { enabled: true, locked: true, fullAccess: false, fullAccessLocked: true });
   assert.equal(useAppStore.getState().autoApproveTools, false);
   assert.ok(useAppStore.getState().runtimeBySessionKey[selected.sessionKey].autoApproveToolScopes.length);
   const disable = { type: "set_auto_review", target: selected, enabled: false };
   assert.equal((await f.send(disable)).code, "session_busy");
   assert.equal((await f.send({ ...disable, confirmed: true })).ok, false);
   updateRuntimeForSession(selected.sessionKey, { isGenerating: false, agentStatus: "idle" });
-  assert.deepEqual(snapshot(6).autoReview, { enabled: true, locked: false });
+  assert.deepEqual(snapshot(6).autoReview, { enabled: true, locked: false, fullAccess: false, fullAccessLocked: false });
   assert.equal((await f.send(disable)).ok, true);
   assert.deepEqual(useAppStore.getState().runtimeBySessionKey[selected.sessionKey].autoApproveToolScopes, []);
 });
@@ -738,10 +743,7 @@ test("Auto Review never answers the current request and only its exact decision 
   const reply = { type: "tool_permission_decision", decision: "allow_session", identity: review.identity };
   assert.equal(review.identity.sessionEpoch, sessionEpoch);
   useAppStore.setState({ fullAccess: true });
-  assert.equal(snapshot().activeActionRequest, null);
-  assert.equal((await f.send({ ...reply, decision: "allow_once" })).ok, false);
-  f.host.allowToolAction(request.taskId, review.identity);
-  assert.equal(useAppStore.getState().activeActionRequest, request);
+  assert.equal(snapshot().activeActionRequest.requestId, "request");
   useAppStore.setState({ fullAccess: false });
   assert.equal((await f.send({ ...reply, identity: { ...review.identity, sessionEpoch: "retired" } })).code, "identity_mismatch");
   assert.equal((await f.send({ ...reply, identity: { ...review.identity, requestId: "previous" } })).code, "identity_mismatch");
@@ -1120,6 +1122,93 @@ test("Reasoning controls project oMLX stops and cloud capabilities, sync bidirec
   assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "local", reasoningMode: "off" })).code, "session_busy");
 
   useAppStore.setState({ isGenerating: false, agentStatus: "idle", fullAccess: true });
-  assert.equal(snap(3).reasoningControls, null);
-  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "local", reasoningMode: "off" })).ok, false);
+  assert.ok(Array.isArray(snap(3).reasoningControls));
+  assert.equal((await f.send({ type: "set_reasoning_control", target, modelId: "local", reasoningMode: "off" })).ok, true);
+  assert.equal(useAppStore.getState().config.local.reasoningMode, "off");
+});
+
+test("real-time subagents project into snapshots/deltas and support stopAll and clearEnded workbench actions", async () => {
+  const f = setup();
+  const { diffSnapshots } = load("src/lib/remoteControl/projector.ts");
+  const { runRemoteWorkbench } = load("src/store/remoteWorkbench.ts");
+  const baseEvent = {
+    schemaVersion: 1,
+    threadId: sessionKey,
+    turnId: "turn-sa",
+    timestampMs: 1000,
+    runId: "child-1",
+    parentRunId: "parent-1",
+  };
+  useAppStore.setState({
+    runtimeEvents: [
+      {
+        ...baseEvent,
+        type: "subagent.created",
+        subagentId: "sa-1",
+        subagent: {
+          id: "sa-1",
+          threadId: sessionKey,
+          parentTurnId: "turn-sa",
+          runId: "child-1",
+          parentRunId: "parent-1",
+          name: "Builder",
+          role: "worker",
+          objective: "Edit files",
+          status: "queued",
+          profile: "local",
+          provider: "OMLX",
+          model: "qwen",
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      },
+      { ...baseEvent, type: "subagent.updated", subagentId: "sa-1", patch: { status: "running", updatedAt: 1050 } },
+      {
+        ...baseEvent,
+        type: "subagent.created",
+        subagentId: "sa-2",
+        runId: "child-2",
+        subagent: {
+          id: "sa-2",
+          threadId: sessionKey,
+          parentTurnId: "turn-sa",
+          runId: "child-2",
+          parentRunId: "parent-1",
+          name: "Reviewer",
+          role: "reviewer",
+          objective: "Check code",
+          status: "queued",
+          profile: "local",
+          provider: "OMLX",
+          model: "qwen",
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      },
+      { ...baseEvent, type: "subagent.updated", subagentId: "sa-2", runId: "child-2", patch: { status: "completed", updatedAt: 1100, summary: "All good" } },
+    ],
+  });
+  const first = buildRemoteSnapshot(f.state(), 1);
+  assert.equal(first.subagents.runs.length, 2);
+  assert.equal(first.subagents.runs[0].id, "sa-1");
+  assert.equal(first.subagents.runs[1].summary, "All good");
+  const updated = { ...first.subagents, runs: first.subagents.runs.map(r => r.id === "sa-1" ? { ...r, summary: "Working" } : r) };
+  assert.equal(diffSnapshots(first, { ...first, seq: 2, subagents: updated }).subagents.runs[0].summary, "Working");
+
+  let stoppedAll = 0;
+  let dismissed = 0;
+  const origStopAll = useAppStore.getState().stopAllSubagents;
+  const origDismiss = useAppStore.getState().dismissEndedSubagents;
+  useAppStore.setState({
+    stopAllSubagents: () => { stoppedAll += 1; return 1; },
+    dismissEndedSubagents: () => { dismissed += 1; return 1; },
+  });
+  try {
+    await runRemoteWorkbench(target, { kind: "agents", stopAll: true }, useAppStore.getState(), () => true, "cmd-1");
+    await runRemoteWorkbench(target, { kind: "agents", clearEnded: true }, useAppStore.getState(), () => true, "cmd-2");
+    assert.equal(stoppedAll, 1);
+    assert.equal(dismissed, 1);
+  } finally {
+    useAppStore.setState({ stopAllSubagents: origStopAll, dismissEndedSubagents: origDismiss });
+  }
 });

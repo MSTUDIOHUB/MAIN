@@ -18,7 +18,7 @@ import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { subagentStatusLabel } from "../lib/subagentPresentation";
 import { GLOBAL_CHAT_KEY, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import { remoteCapabilities, isRemoteWorkspaceAllowed } from "./remoteAccess";
-import { readRemoteHistoryState, readRemoteTranscript } from "./remoteSessionHost";
+import { readRemoteHistoryState, readRemoteSessionState, readRemoteTranscript } from "./remoteSessionHost";
 import { useAppStore, type AppState } from "./useAppStore";
 
 type Action<K extends RemoteWorkbenchAction["kind"]> = Extract<RemoteWorkbenchAction, { kind: K }>;
@@ -51,7 +51,7 @@ export function isWorkbenchMutation(action: RemoteWorkbenchAction) {
     case "terminal": return action.operation !== "read";
     case "git": return action.operation !== "status" && action.operation !== "suggest";
     case "canvas": return !!action.edit;
-    case "agents": return !!action.stopId;
+    case "agents": return Boolean(action.stopId || action.stopAll || action.clearEnded);
     case "skills": return !!action.toggleId;
     case "engineManual": return "presetId" in action;
     case "knowledge": return !!(action.create || action.toggleId || action.rebuildId);
@@ -289,12 +289,20 @@ export async function runRemoteWorkbench(
       return { kind: "revert", message: receipt.message };
     }
     case "agents": {
-      const agents = projectSubagentRuns(state.runtimeEvents.filter(event => event.threadId === target.sessionKey))
-        .filter(run => run.threadId === target.sessionKey);
-      if (action.stopId) {
-        const found = agents.find(a => a.id === action.stopId && a.runId === action.runId && isSubagentActiveStatus(a.status));
+      const readAgents = () => {
+        const current = readRemoteSessionState({ workspaceKey: target.workspaceKey, sessionId: state.currentSessionId ?? 0 }) ?? state;
+        return projectSubagentRuns(current.runtimeEvents.filter(event => event.threadId === target.sessionKey))
+          .filter(run => run.threadId === target.sessionKey);
+      };
+      if (action.stopAll) {
+        state.stopAllSubagents();
+      } else if (action.clearEnded) {
+        state.dismissEndedSubagents();
+      } else if (action.stopId) {
+        const found = readAgents().find(a => a.id === action.stopId && a.runId === action.runId && isSubagentActiveStatus(a.status));
         if (!found || !state.stopSubagent(found.id)) throw new Error("子智能体已结束或状态已变化");
       }
+      const agents = readAgents();
       return { kind: "agents", agents: agents.map(a => ({
         id: a.id, runId: a.runId, turnId: a.parentTurnId, name: a.name, objective: a.objective, status: a.status,
         statusLabel: subagentStatusLabel(a.status, state.config.language === "en" ? "en" : "zh"),

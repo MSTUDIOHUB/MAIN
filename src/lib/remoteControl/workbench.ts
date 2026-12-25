@@ -38,7 +38,7 @@ export type RemoteWorkbenchAction =
   | { kind: "git"; operation: "status" | "suggest" | "commit" | "branch" | "push"; value?: string; version?: string }
   | { kind: "gitDiff"; path: string }
   | { kind: "terminal"; operation: "read" | "open" | "input" | "resize" | "close"; cols?: number; rows?: number; text?: string; offset?: number; pid?: number }
-  | { kind: "agents"; stopId?: string; runId?: string }
+  | { kind: "agents"; stopId?: string; runId?: string; stopAll?: true; clearEnded?: true }
   | { kind: "canvas"; id?: string; edit?: { revision: number; name: string; nodes: RemoteNote[] } }
   | { kind: "skills"; toggleId?: string; enabled?: boolean }
   | { kind: "knowledge"; toggleId?: string; enabled?: boolean; create?: string; rebuildId?: string }

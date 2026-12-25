@@ -60,7 +60,7 @@ footer.composer {
   flex-wrap: wrap;
   justify-content: flex-end;
 }
-.composer-toolbar .compose-controls button[title][aria-label],
+.composer-toolbar .compose-controls button[title][aria-label]:not(.permission-full-trigger),
 .composer-toolbar .composer-actions > button[title][aria-label] {
   position: relative;
   isolation: isolate;
@@ -74,6 +74,38 @@ footer.composer {
   background: transparent;
   color: var(--surface-text-muted);
 }
+.composer-toolbar .compose-controls button.permission-full-trigger[title][aria-label] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  height: 28px;
+  min-height: 28px;
+  flex: none;
+  gap: 4px;
+  padding: 0 7px;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+.composer-toolbar .compose-controls button.permission-full-trigger[title][aria-label]::before {
+  content: none;
+}
+.composer-toolbar .compose-controls button.permission-full-trigger[title][aria-label]:is([aria-pressed="true"], [aria-expanded="true"]) {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  border-color: currentColor;
+}
+.composer-toolbar .compose-controls button.permission-full-trigger[title][aria-label]:disabled {
+  opacity: 1;
+}
+.composer-toolbar .compose-controls button.permission-full-trigger[title][aria-label] .icon {
+  width: 15px;
+  height: 15px;
+}
 .composer-toolbar .composer-actions > button[title][aria-label] {
   width: var(--action-size);
   height: var(--action-size);
@@ -84,7 +116,7 @@ footer.composer {
   height: 16px;
 }
 /* Keep desktop glyphs and backgrounds inside a larger touch target. */
-.composer-toolbar .compose-controls button[title]::before,
+.composer-toolbar .compose-controls button[title]:not(.permission-full-trigger)::before,
 .composer-toolbar .composer-actions > button[title]::before {
   content: "";
   position: absolute;
@@ -94,10 +126,10 @@ footer.composer {
   border: 1px solid transparent;
   transition: background-color .15s, border-color .15s;
 }
-.composer-toolbar .compose-controls button:is([aria-pressed=true], [aria-expanded=true], .is-active)[title] {
+.composer-toolbar .compose-controls button:is([aria-pressed=true], [aria-expanded=true], .is-active)[title]:not(.permission-full-trigger) {
   color: var(--accent-light);
 }
-.composer-toolbar .compose-controls button:is([aria-pressed=true], [aria-expanded=true], .is-active)::before {
+.composer-toolbar .compose-controls button:is([aria-pressed=true], [aria-expanded=true], .is-active):not(.permission-full-trigger)::before {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   border-color: color-mix(in srgb, var(--accent-light) 72%, transparent);
 }
@@ -136,10 +168,13 @@ footer.composer {
 }
 .composer-actions .composer-mode .icon { width: 11px; height: 11px; }
 @media (hover: hover) {
-  .composer-toolbar .compose-controls button[title][aria-label]:enabled:hover { color: var(--accent-light); }
-  .composer-toolbar .compose-controls button[title]:enabled:hover::before {
+  .composer-toolbar .compose-controls button[title][aria-label]:not(.permission-full-trigger):enabled:hover { color: var(--accent-light); }
+  .composer-toolbar .compose-controls button[title]:not(.permission-full-trigger):enabled:hover::before {
     background: color-mix(in srgb, var(--accent) 16%, transparent);
     border-color: color-mix(in srgb, var(--accent-light) 32%, transparent);
+  }
+  .composer-toolbar .compose-controls button.permission-full-trigger[title][aria-label]:enabled:hover {
+    background: color-mix(in srgb, currentColor 18%, transparent);
   }
   .composer-toolbar .composer-actions > button[title]:enabled:hover::before { filter: brightness(1.18); }
 }
@@ -255,6 +290,12 @@ footer.composer {
 @media (pointer: coarse) {
   .composer .compose-box textarea.composer-input { font-size: 16px; }
   .composer-toolbar { --tool-size: 44px; --action-size: 44px; --divider-width: 1px; padding-block: 0; gap: 0; }
+  .composer-toolbar .compose-controls button.permission-full-trigger[title][aria-label] {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
   .composer-toolbar .composer-actions .composer-mode { min-height: 36px; }
   .composer-chips button { min-height: 36px; }
 }

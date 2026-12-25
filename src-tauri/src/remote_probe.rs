@@ -32,7 +32,7 @@ fn read_status(origin: String, body: &[u8]) -> Result<RelayStatus, String> {
     }
 }
 
-async fn probe(raw: &str) -> Result<RelayStatus, String> {
+async fn fetch_health(raw: &str) -> Result<(String, Vec<u8>), String> {
     let url = Url::parse(raw.trim()).map_err(|_| "invalid_relay_url")?;
     if !url.username().is_empty()
         || url.password().is_some()
@@ -74,7 +74,26 @@ async fn probe(raw: &str) -> Result<RelayStatus, String> {
         }
         data.extend_from_slice(&chunk);
     }
+    Ok((origin, data))
+}
+
+async fn probe(raw: &str) -> Result<RelayStatus, String> {
+    let (origin, data) = fetch_health(raw).await?;
     read_status(origin, &data)
+}
+
+pub(super) async fn verify_main_relay(raw: &str) -> Result<String, &'static str> {
+    let (origin, data) = fetch_health(raw).await.map_err(|code| match code.as_str() {
+        "relay_http_404" => "deploy_not_found",
+        "not_main_relay" => "deploy_not_main_relay",
+        "invalid_relay_url" => "deploy_address",
+        _ => "deploy_network",
+    })?;
+    let info: Value = serde_json::from_slice(&data).map_err(|_| "deploy_not_main_relay")?;
+    if info["ok"] != true || info["service"] != "main-remote-relay" {
+        return Err("deploy_not_main_relay");
+    }
+    Ok(origin)
 }
 
 #[tauri::command]

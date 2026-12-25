@@ -13,6 +13,7 @@ import { PairingGuide } from "./PairingGuide";
 import { isDirectLan } from "./transport";
 import { Composer, useDrafts } from "./Composer";
 import { Timeline, DiffPanel, PlanPanel, useThreadHistory } from "./Timeline";
+import { SubagentsPane } from "./SubagentsPane";
 import { clearWorkbenchViews, WorkbenchTools, type WorkbenchTab } from "./WorkbenchTools";
 import { ownerKey, useRemoteSession } from "./useRemoteSession";
 import { usePanels, type Layout } from "./usePanels";
@@ -41,7 +42,7 @@ const tools = [
   ["files", "文件", "Files", IconFolder],
   ["diff", "Diff", "Diff", IconDiff],
 ] as const;
-const sidebarAndTopTabs: WorkbenchTab[] = ["agents", ...sidebarTools.map(([id]) => id)];
+const sidebarAndTopTabs: WorkbenchTab[] = sidebarTools.map(([id]) => id);
 type Theme = ReturnType<typeof useTheme>;
 
 function ThemeSelector({ preference, zh }: { preference: Theme; zh: boolean }) {
@@ -149,7 +150,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
       return;
     }
     if (id === "agents") setAgentLink({ key, turnId });
-    if (id !== "plan" && id !== "diff") {
+    if (id !== "plan" && id !== "diff" && !(id === "agents" && snapshot.subagents !== undefined)) {
       const previous = visited.key === key ? visited.tabs : [];
       if (!previous.includes(id)) setVisited({ key, tabs: [...previous, id] });
     }
@@ -302,6 +303,22 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
           <DiffPanel key={key} blocks={history.blocks} zh={zh} selected={selectedDiff?.owner === key ? selectedDiff.id : null}
             select={setDiff} fullDiffs={remote.fullDiffs} requestDiff={remote.requestDiff} connected={connected}
             reverting={reverting} onRevert={revert} />
+        </div>
+        <div className="tool-content" hidden={tab !== "agents"}>
+          {snapshot.subagents !== undefined ? (
+            <SubagentsPane
+              key={key}
+              snapshot={snapshot}
+              agentLink={agentLink?.key === key ? agentLink : undefined}
+              connected={connected}
+              request={request}
+              notify={notify}
+              onOpenFile={onOpenFile}
+              onClose={panels.closeTools}
+            />
+          ) : (
+            visited.key === key && visited.tabs.includes("agents") && renderTool("agents")
+          )}
         </div>
         {sidebarAndTopTabs.map(id => visited.key === key && visited.tabs.includes(id) &&
           <div className="tool-content" key={id} hidden={tab !== id}>{renderTool(id)}</div>)}

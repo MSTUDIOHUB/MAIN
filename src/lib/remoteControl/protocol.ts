@@ -2,6 +2,10 @@ import type { RemoteEngineManualBinding, RemoteWorkbenchAction, RemoteWorkbenchR
 import type { DerivedThemePalette } from "../themePresets";
 import type { ExplicitTurnTaskInput } from "../chat/turnTaskProgressModel";
 import type { CapsuleActivityLine, CapsuleModelFeedbackItem } from "../capsuleModelFeedback";
+import type { CapsuleModelStage } from "../capsuleLiveActivity";
+import type { SubagentLiveProgress } from "../subagentLiveProgress";
+import type { SubagentDisposition } from "../subagentPresentation";
+import type { SubagentRunRecord } from "../subagents";
 import type { LocalReasoningEffort, LocalReasoningMode, OpenAiReasoningEffort } from "../cloudProtocol";
 export type { RemoteEngineManualBinding, RemoteEngineManualPreset, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./workbench";
 
@@ -336,6 +340,8 @@ export interface RemoteComposerPreferences {
 export interface RemoteAutoReview {
   enabled: boolean;
   locked: boolean;
+  fullAccess?: boolean;
+  fullAccessLocked?: boolean;
 }
 
 // Preflight decisions have no persisted ActionRequest. Bind the UI to a
@@ -487,6 +493,15 @@ export interface RemoteCapsule {
   systemPermission?: import("../systemPermission").SystemPermissionArea;
 }
 
+export type RemoteSubagentLiveProgress = Omit<SubagentLiveProgress, "run">;
+
+export interface RemoteSubagentsState {
+  runs: SubagentRunRecord[];
+  liveById: Record<string, RemoteSubagentLiveProgress>;
+  stageById: Record<string, CapsuleModelStage>;
+  disposition?: SubagentDisposition;
+}
+
 export interface RemoteSnapshotPayload {
   type: "snapshot";
   protocolVersion: typeof REMOTE_PROTOCOL_VERSION;
@@ -516,6 +531,7 @@ export interface RemoteSnapshotPayload {
   composerPreferences?: RemoteComposerPreferences | null;
   pendingRunDecision?: RemoteRunDecision | null;
   planArtifacts: RemotePlanArtifactSummary[];
+  subagents?: RemoteSubagentsState | null;
   reasoningVisible: boolean;
   pendingWarning: string | null;
   language: "zh" | "en";
@@ -552,6 +568,7 @@ export interface RemoteDeltaPayload {
   composerPreferences?: RemoteComposerPreferences | null;
   pendingRunDecision?: RemoteRunDecision | null;
   planArtifacts?: RemotePlanArtifactSummary[];
+  subagents?: RemoteSubagentsState | null;
   reasoningVisible?: boolean;
   pendingWarning?: string | null;
   language?: "zh" | "en";
@@ -635,7 +652,7 @@ export type RemoteAppPhoneToDesktop =
       reasoningMode?: LocalReasoningMode;
       reasoningEffort?: LocalReasoningEffort | OpenAiReasoningEffort;
     }
-  | { type: "set_auto_review"; commandId: string; target: RemoteSessionTarget; enabled: boolean; confirmed?: true }
+  | { type: "set_auto_review"; commandId: string; target: RemoteSessionTarget; enabled: boolean; fullAccess?: boolean; confirmed?: true }
   | { type: "resolve_run_decision"; commandId: string; identity: RemoteRunDecision["identity"]; choice: string }
   | { type: "pin_workspace"; commandId: string; workspaceKey: string; pinned: boolean }
   | { type: "rename_session"; commandId: string; target: RemoteSessionTarget; title: string }
