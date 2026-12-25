@@ -90,7 +90,10 @@ function createPlanHarness({ responses = [], emptyWorkspace = false } = {}) {
           return next;
         },
     }],
-    ["../../lib/subagents", { resolveSubagentCapacityPolicy: () => ({ maxActiveRequests: 0, modelRequestMode: "serialized" }) }],
+    ["../../lib/subagents", {
+      resolveSubagentCapacityPolicy: () => ({ maxActiveRequests: 0, modelRequestMode: "serialized" }),
+      resolveFreshSubagentCapacityPolicy: async () => ({ maxActiveRequests: 0, modelRequestMode: "serialized" }),
+    }],
     ["../../lib/ipc", {
       savePlanDocument: async input => {
         saves.push(input);

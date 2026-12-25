@@ -56,7 +56,10 @@ function harness({ workspace = "", purpose = "plan", responses = [questionCall()
       if (response instanceof Error) throw response;
       return response;
     } }],
-    ["../../lib/subagents", { resolveSubagentCapacityPolicy: () => ({ maxActiveRequests: subagentCapacity, modelRequestMode: subagentCapacity ? "parallel" : "serialized" }) }],
+    ["../../lib/subagents", {
+      resolveSubagentCapacityPolicy: () => ({ maxActiveRequests: subagentCapacity, modelRequestMode: subagentCapacity ? "parallel" : "serialized" }),
+      resolveFreshSubagentCapacityPolicy: async () => ({ maxActiveRequests: subagentCapacity, modelRequestMode: subagentCapacity ? "parallel" : "serialized" }),
+    }],
     ["../../lib/ipc", { inspectProjectInitTarget: async () => { inspections.push(workspace); return { canonicalWorkspace: workspace, targetPath: `${workspace}/AGENTS.md`, exists: true, content: "# Existing rules\n", contentVersion: "base-version" }; },
       savePlanDocument: async input => { saves.push(input); if (saveFault) throw new Error(saveFault); const key = `${input.owner.sessionKey}:${input.documentId}`;
         if (stored.has(key)) { assert.deepEqual(stored.get(key).input, input, "lost-ack recovery must use exact immutable save input"); return stored.get(key).reference; }

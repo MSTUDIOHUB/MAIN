@@ -65,7 +65,7 @@ export async function runSubmitRuntimeV2Plan(
   try {
     if (!latestPlanProviderRequestRejected(ledger.snapshot(), identity.run)) await planCollaboration.restoreProactive();
     let sealedPlan: SealedWorkPlanV1 | null = null;
-    const initialCollaboration = planCollaboration.current().payload;
+    const initialCollaboration = (await planCollaboration.current()).payload;
     if (initialCollaboration.collaborationRequired === true && initialCollaboration.collaborationRequirementMet !== true) {
       restoreRequiredPlanCollaborationProviderTimeoutGuidance({ aggregate: ledger.snapshot(), run: identity.run, messages });
     }
@@ -207,7 +207,7 @@ export async function runSubmitRuntimeV2Plan(
       const questionReceiptAlreadySettled = recoveredQuestion?.settled;
       const draftOnlyRecovery = recoveredSubmission?.draftOnly;
       try {
-        const collaboration = planCollaboration.current().payload;
+        const collaboration = (await planCollaboration.current()).payload;
         const admissionRecovery = !(recoveredQuestion?.result ?? recoveredSubmission?.result)
           ? derivePlanAdmissionRejectionRecovery({ aggregate: ledger.snapshot(), run: identity.run, collaboration, submissionRepairPending })
           : { consecutiveRejections: 0, action: "none" as const };
@@ -310,7 +310,7 @@ export async function runSubmitRuntimeV2Plan(
         const acquisitionTimeout = await handleRequiredPlanCollaborationProviderTimeout({
           error, aggregate: ledger.snapshot(), run: identity.run,
           turnId: identity.turn.turnId,
-          collaboration: planCollaboration.current().payload,
+          collaboration: (await planCollaboration.current()).payload,
           ledger, messages, logStoreEvent: input.logStoreEvent,
         });
         if (acquisitionTimeout) {
@@ -408,7 +408,7 @@ export async function runSubmitRuntimeV2Plan(
       explicitFallback = false;
       if (await handleRuntimeV2PlanProviderAdmissionRejection({
         ledger, run: identity.run, response,
-        collaboration: planCollaboration.current().payload,
+        collaboration: (await planCollaboration.current()).payload,
         round, stage, logStoreEvent: input.logStoreEvent,
       })) {
         if (compactRecovery) synthesisTransport = response.transport === "structured_response" ? "native_tool" : "structured_response";
@@ -586,7 +586,7 @@ export async function runSubmitRuntimeV2Plan(
       for (const call of response.toolCalls) {
         if (input.context.abortCtrl.signal.aborted) throw new Error("RUNTIME_V2_PLAN_ABORTED");
         if (call.name === "spawn_subagent" || call.name === "wait_subagents") {
-          await planCollaboration.executeProviderCall(call, planCollaboration.current().decision);
+          await planCollaboration.executeProviderCall(call, (await planCollaboration.current()).decision);
           continue;
         }
         await executeReadOnlyPlanTool({ context: input.context, ledger, run: identity.run, call, messages, evidence, evidenceContents, parallelReadCount,

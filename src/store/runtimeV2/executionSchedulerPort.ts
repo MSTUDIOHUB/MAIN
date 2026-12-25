@@ -38,7 +38,7 @@ import {
 import { runtimeV2ParentOverlapDiagnostics } from "./executionSubagentOverlap";
 import { directExecuteScopeForSubagent } from "./executionSubagentStaging";
 import type { RuntimeV2ChildResult } from "./executionTypes";
-import { promoteModelLaneSubagentDependency } from "../../lib/modelLaneCoordinator";
+import { ensureFreshModelLaneMemorySnapshot, promoteModelLaneSubagentDependency } from "../../lib/modelLaneCoordinator";
 import { canonicalJson } from "../../lib/canonicalJson";
 import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
@@ -181,7 +181,9 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
       if (!automaticReview && command.payload.proactiveKey && !command.payload.toolCallId) return null;
       if (typeof command.payload.optionalDelegationRejected === "string") rejectOptional(command, command.payload.optionalDelegationRejected);
       assertRuntimeV2SubagentScheduleRunway(input, command);
-      const automatic = automaticReview ? automaticReviewAdmission(command) : undefined;
+      const automatic = automaticReview
+        ? (await ensureFreshModelLaneMemorySnapshot(input.get().config), automaticReviewAdmission(command))
+        : undefined;
       if (automaticReview && !automatic) rejectOptional(command, "automatic_review_unavailable");
       const existingJobs = (aggregateForCurrentTurn(input)?.subagents || []).filter((job) =>
         job.parentRunId === command.run.runId
@@ -305,6 +307,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         const checkedSourceScope = checkedSourceScopes.delete(command.idempotencyKey);
         const unopenedJobs = jobs.filter(job => !input.live.childRuns.has(job.id));
         if (automaticReview && unopenedJobs.length) {
+          await ensureFreshModelLaneMemorySnapshot(input.get().config);
           const automatic = automaticReviewAdmission(command);
           const reason = !automatic ? "automatic_review_unavailable" :
             await defaultReadWorkspaceFileVersion(automatic.proof.target, automatic.workspace) !== automatic.proof.version ? "stale_source_evidence" : null;

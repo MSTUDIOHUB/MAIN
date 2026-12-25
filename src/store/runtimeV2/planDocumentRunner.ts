@@ -95,7 +95,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
     if (answered && !recoveryCalls && !runtimeV2PendingGuidance(ledger.snapshot())) {
       // Also covers a restart between persisting the reply and publishing it.
       const finalMarkdown = latestRuntimeV2Answer(ledger.snapshot()!);
-      const policy = collaboration.current().payload;
+      const policy = (await collaboration.current()).payload;
       if (finalMarkdown && (policy.collaborationRequired !== true || policy.collaborationRequirementMet === true)) {
         const reason = input.context.phaseLanguage === "zh" ? "已澄清需求。" : "Requirements clarified.";
         await ledger.finishTerminal({ run, resultKind: "success", reason, finalMarkdown });
@@ -103,7 +103,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
       }
     }
     if (!recoveryCalls && await collaboration.advanceProactive()) continue;
-    const collaborationPayload = collaboration.current().payload;
+    const collaborationPayload = (await collaboration.current()).payload;
     const admissionRecovery = !recoveryCalls
       ? derivePlanAdmissionRejectionRecovery({ aggregate: ledger.snapshot(), run, collaboration: collaborationPayload })
       : { consecutiveRejections: 0, action: "none" as const };
@@ -257,7 +257,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
           markdown = appendPlanDecisionJournal(body, buildPlanDecisionJournal(ledger.snapshot()));
         }
         if (collaboration.activeChildCount()) await collaboration.joinActive("plan_document_submission", true);
-        const policy = collaboration.current().payload;
+        const policy = (await collaboration.current()).payload;
         if (policy.collaborationRequired === true && policy.collaborationRequirementMet !== true) { await feedback("The required planning child has not delivered a joined report. Continue that existing work before saving."); continue; }
         const saveInput = planDocumentSaveInput(ledger.snapshot()!, title, markdown);
         const command = await schedulePlanDocumentSave({ ledger, run, saveInput, call });
@@ -265,7 +265,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
         return "settlement" in result ? result.settlement : complete(result.documentRef, result.markdown);
       }
       if (call.name === "spawn_subagent" || call.name === "wait_subagents") {
-        await collaboration.executeProviderCall(call, collaboration.current().decision);
+        await collaboration.executeProviderCall(call, (await collaboration.current()).decision);
         continue;
       }
       await executeReadOnlyPlanTool({ context: input.context, ledger, run, call, messages, evidence, evidenceContents,

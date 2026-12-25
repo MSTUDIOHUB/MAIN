@@ -15,7 +15,7 @@ import {
   type RuntimeV2RunIdentity,
   type RuntimeV2TurnIdentity,
 } from "../../lib/runtime-v2";
-import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
+import { resolveFreshSubagentCapacityPolicy } from "../../lib/subagents";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import { resolveRuntimeV2VisibleRunnerKind } from "../../lib/runtimeEngineSelection";
 import type { ConversationTurn } from "../../lib/workflowModels";
@@ -250,9 +250,9 @@ export async function runSubmitRuntimeV2ReadOnly(
       now, deadlineMs: input.deadlineMs,
       initial: existing ? { aggregate: existing.aggregate, revision: existing.revision } : undefined,
       blocked: () => live.permissionRejection,
-      decisionInput: (state) => {
+      decisionInput: async (state) => {
         if (strategy === "chat") return {};
-        const policy = resolveSubagentCapacityPolicy(input.get().config);
+        const policy = await resolveFreshSubagentCapacityPolicy(input.get().config);
         const preference = input.context.turnInputContextSignals.subagentPreference;
         const startedAt = state.events.find((event) => event.type === "run.started")?.at;
         const settledJobIds = [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id);

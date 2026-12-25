@@ -10,7 +10,7 @@ import {
   type RuntimeV2RunIdentity,
   type WorkPlanRuntimeEvidence,
 } from "../../lib/runtime-v2";
-import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
+import { resolveFreshSubagentCapacityPolicy } from "../../lib/subagents";
 import { createRuntimeV2SchedulerPort } from "./executionSchedulerPort";
 import { runtimeV2SubagentFindingLabel } from "./executionSubagentHandoff";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
@@ -30,10 +30,10 @@ type PlanToolCall =
 export interface RuntimeV2PlanCollaboration {
   readonly live: RuntimeV2LiveExecutionState;
   activeChildCount(): number;
-  current(): {
+  current(): Promise<{
     readonly decision: RuntimeV2DecisionInput;
     readonly payload: Readonly<Record<string, unknown>>;
-  };
+  }>;
   executeProviderCall(
     call: PlanToolCall,
     decision: RuntimeV2DecisionInput,
@@ -211,7 +211,7 @@ export function createRuntimeV2PlanCollaboration(input: {
   const collaboration: RuntimeV2PlanCollaboration = {
     live,
     activeChildCount: () => activeChildJobs(input.ledger, input.run).length,
-    current() {
+    async current() {
       const aggregate = input.ledger.snapshot()!;
       const preference =
         input.runner.context.turnInputContextSignals?.subagentPreference ||
@@ -227,7 +227,7 @@ export function createRuntimeV2PlanCollaboration(input: {
         requirement === "required" ||
         preference === "allowed" || preference === "preferred";
       const subagentPolicy = collaborationAllowed
-        ? resolveSubagentCapacityPolicy(input.runner.get().config)
+        ? await resolveFreshSubagentCapacityPolicy(input.runner.get().config)
         : {
             maxActiveRequests: 0,
             subagentCapacityReason: undefined,
@@ -300,7 +300,7 @@ export function createRuntimeV2PlanCollaboration(input: {
       const aggregate = input.ledger.snapshot();
       if (!aggregate || input.runner.context.abortCtrl.signal.aborted ||
           aggregate.pendingToolCalls.length || aggregate.scheduledCommands.length) return false;
-      const command = decideNextCommands(aggregate, collaboration.current().decision)[0];
+      const command = decideNextCommands(aggregate, (await collaboration.current()).decision)[0];
       if (command?.kind !== "join_subagents") return false;
       await executeSchedulerCommand(command);
       return true;

@@ -31,7 +31,7 @@ import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { approvedPlanExecutionRepair, retryableUnityEditorCheck, unresolvedUnityEditorCheck } from "../../lib/runtime-v2/unityCompilation";
 import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPlayMode";
 import { normalizeNetworkRead } from "../../lib/networkRead";
-import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
+import { resolveFreshSubagentCapacityPolicy } from "../../lib/subagents";
 import { watchRuntimeV2ExecutionCancellation } from "./executionCancellation";
 import {
   createRuntimeV2CheckpointPort,
@@ -598,7 +598,7 @@ export async function runSubmitRuntimeV2Execute(
         await controller.changePhase("observing", "初始准备已处理，继续获取本轮任务所需的信息。");
         continue;
       }
-      const subagentPolicy = resolveSubagentCapacityPolicy(
+      const subagentPolicy = await resolveFreshSubagentCapacityPolicy(
         input.get().config,
       );
       const subagentPreference = input.context.turnInputContextSignals.subagentPreference;

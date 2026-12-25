@@ -1,7 +1,7 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import { estimateMessagesTokens, estimateTokens } from "../../lib/contextTrim";
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
-import { acquireModelLane, ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
+import { acquireModelLane, getModelLaneActiveRequestCount, ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
 import type { SubagentLiveProgressHandle } from "../../lib/subagentLiveProgress";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { isPromptPrefillComplete } from "./executionProviderStream";
@@ -42,6 +42,7 @@ import {
   normalizeRuntimeV2ChildToolCalls,
   runtimeV2ChildOutputTokenLimit,
 } from "./executionSubagentPolicy";
+import { deriveRuntimeV2ReasoningOnlyTimeoutMs } from "./executionProviderRequestPolicy";
 import {
   scopeRuntimeV2ProviderToolCallIds,
 } from "./providerToolSurface";
@@ -163,13 +164,6 @@ export async function requestRuntimeV2ChildStep(input: {
       const settings = deriveBudgetedStreamSettings(state.config, budget);
       const localProfile = isLocalProfile(settings);
       const omitMaxTokens = !budget && !localProfile;
-      const localReasoningTimeoutMs =
-        localProfile &&
-        !input.retryWithoutReasoning &&
-        settings.reasoningRequest === "auto" &&
-        deriveProviderAdapterCapabilities(settings).reasoningToggle
-          ? RUNTIME_V2_SUBAGENT_LOCAL_REASONING_ONLY_TIMEOUT_MS
-          : undefined;
       const requestTokenBudget = Math.max(2_048, estimatedInputTokens + maxOutputTokens);
       const requestController = new AbortController();
       let output = input.progress?.beginRequest();
@@ -240,6 +234,20 @@ export async function requestRuntimeV2ChildStep(input: {
               1,
               Math.min(remainingMs, input.deadlineAt - Date.now()),
             );
+            const localReasoningTimeoutMs =
+              localProfile &&
+              !input.retryWithoutReasoning &&
+              settings.reasoningRequest === "auto" &&
+              deriveProviderAdapterCapabilities(settings).reasoningToggle
+                ? deriveRuntimeV2ReasoningOnlyTimeoutMs({
+                    baseTimeoutMs: RUNTIME_V2_SUBAGENT_LOCAL_REASONING_ONLY_TIMEOUT_MS,
+                    isLocal: localProfile,
+                    activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config)),
+                    estimatedInputTokens,
+                    contextLimit: budget?.contextLimit,
+                    remainingDeadlineMs: streamTimeoutMs,
+                  })
+                : undefined;
             try {
               return await streamChatCompletion(
                 boundedRequestMessages,

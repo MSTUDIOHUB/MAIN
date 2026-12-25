@@ -207,7 +207,11 @@ for (const strategy of ["execute", "plan"]) for (const truncated of [false, true
     const staged = await live.childRuns.get(job.id);
     assert.equal(staged.status, "completed", staged.summary);
     assert.ok(childRequests[0].includes(edit.name));
-    assert.deepEqual(childRequests.slice(1), truncated ? [[], []] : [[]], "staged targets stay closed through recovery");
+    assert.deepEqual(
+      childRequests.slice(1),
+      truncated ? [childRequests[0], childRequests[0]] : [childRequests[0]],
+      "tool schemas stay identical after staging through recovery",
+    );
     assert.deepEqual(staged.stagedMutations.map(mutation => mutation.targets), [[childPath]]);
     assert.equal(staged.stagedMutations[0].baseVersions[childPath], modify ? sha256Hex(original) : null);
     assert.deepEqual(writes, [parent]);
@@ -265,8 +269,8 @@ test("preferred execute proposes and runs two parallel write subagents across th
   const load = createTsModuleLoader({
     "../../lib/ipc": ipc, "./ipc": ipc,
     "./executionSubagentProvider": {
-      async requestRuntimeV2ChildStep({ tools, messages, job }) {
-        if (tools.some(tool => tool.function.name === "write_file")) {
+      async requestRuntimeV2ChildStep({ messages, job }) {
+        if (!messages.some(m => m.role === "tool" && String(m.content || "").includes("CHILD_MUTATION_STAGED"))) {
           const target = job.allowedPaths[0];
           const name = target === pathA ? "a" : "b";
           return { visibleText: "", diagnostics: [], toolCalls: [{

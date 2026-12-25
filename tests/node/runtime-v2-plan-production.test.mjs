@@ -1104,6 +1104,11 @@ async function runProductionPlanScenario(
           maxActiveRequests: 0,
           modelRequestMode: "serialized",
         },
+      resolveFreshSubagentCapacityPolicy: async () =>
+        options.subagentCapacityPolicy || {
+          maxActiveRequests: 0,
+          modelRequestMode: "serialized",
+        },
     }],
     ["../../lib/toolExecutor", { executeTool: toolExecution }],
     ["../../lib/ipc", { ...revision?.ipc, savePlanDocument: async input => {
