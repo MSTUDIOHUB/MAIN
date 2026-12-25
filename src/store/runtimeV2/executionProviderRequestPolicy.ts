@@ -25,6 +25,59 @@ export const RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS = 16_384;
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT = 96_000;
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS = 60_000;
 
+export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
+  readonly baseTimeoutMs?: number;
+  readonly isLocal: boolean;
+  readonly activeLaneRequests?: number;
+  readonly estimatedInputTokens?: number;
+  readonly contextLimit?: number | null;
+  readonly remainingDeadlineMs?: number;
+}): number {
+  const rawBase = input.baseTimeoutMs;
+  const base =
+    typeof rawBase === "number" && Number.isFinite(rawBase) && rawBase > 0
+      ? rawBase
+      : RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS;
+  let derived: number;
+  if (!input.isLocal) {
+    derived = base;
+  } else {
+    const activeLaneRequests =
+      typeof input.activeLaneRequests === "number" && Number.isFinite(input.activeLaneRequests)
+        ? input.activeLaneRequests
+        : 1;
+    const contentionFactor = Math.max(
+      1,
+      Math.min(2.5, 1 + 0.5 * Math.max(0, activeLaneRequests - 1)),
+    );
+    const contextRatio =
+      typeof input.contextLimit === "number" &&
+      Number.isFinite(input.contextLimit) &&
+      input.contextLimit > 0
+        ? Math.min(
+            1,
+            Math.max(
+              0,
+              (typeof input.estimatedInputTokens === "number" &&
+              Number.isFinite(input.estimatedInputTokens)
+                ? input.estimatedInputTokens
+                : 0) / input.contextLimit,
+            ),
+          )
+        : 0;
+    const scaleFactor = 1 + 0.75 * contextRatio;
+    derived = Math.round(Math.min(3 * base, base * contentionFactor * scaleFactor));
+  }
+  const remaining = input.remainingDeadlineMs;
+  if (typeof remaining === "number" && Number.isFinite(remaining) && remaining > 0) {
+    if (remaining < 1_000) {
+      return Math.max(1, Math.floor(remaining));
+    }
+    return Math.max(1_000, Math.min(derived, Math.floor(remaining * 0.8)));
+  }
+  return derived;
+}
+
 export function runtimeV2ProviderWireShape(result: StreamResult, protocolContent: string, reasoningFallbackApplied: boolean) {
   return {
     finishReason: result.finishReason || null, clientStopReason: result.clientStopReason || null,

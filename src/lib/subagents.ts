@@ -2,7 +2,11 @@ import type { AppConfig } from "./appTypes";
 import type { RuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
 import { projectSubagentFindings } from "./subagentFindings";
 import { subagentDisplayName } from "./subagentDisplayName";
-import { getModelLaneCapacityObservation, type ModelLaneCapacityObservation } from "./modelLaneCoordinator";
+import {
+  ensureFreshModelLaneMemorySnapshot,
+  getModelLaneCapacityObservation,
+  type ModelLaneCapacityObservation,
+} from "./modelLaneCoordinator";
 export type { SubagentDelegationPreference } from "./turnIntake";
 import { appendRuntimeEvent, withEventSchema, type MainThreadEvent } from "./turnEvents";
 import { type CollaborationAccessMode, type CollaborationWorkItemV1 } from "./collaborationWorkItems";
@@ -349,6 +353,13 @@ function resolveConfiguredModel(config: AppConfig): { provider: string; model: s
     provider: String(activeServer?.provider || config.cloud.provider || "Cloud"),
     model: String(activeServer?.model || config.cloud.model || "Unselected cloud model"),
   };
+}
+
+export async function resolveFreshSubagentCapacityPolicy(
+  config: AppConfig | null | undefined,
+): Promise<SubagentCapacityPolicy> {
+  await ensureFreshModelLaneMemorySnapshot(config);
+  return resolveSubagentCapacityPolicy(config);
 }
 
 export function resolveSubagentCapacityPolicy(

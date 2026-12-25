@@ -23,7 +23,10 @@ import {
   deriveBudgetedStreamSettings,
   deriveProviderAdapterCapabilities,
 } from "../../lib/providerLaneSettings";
-import { acquireModelLane } from "../../lib/modelLaneCoordinator";
+import {
+  acquireModelLane,
+  getModelLaneActiveRequestCount,
+} from "../../lib/modelLaneCoordinator";
 import { buildCompactRuntimeV2ConcludeConversation } from "./executionConcludeContext";
 import {
   isLocalProfile,
@@ -77,12 +80,12 @@ import {
 import {
   RUNTIME_V2_EXECUTION_ACTIONLESS_CHAR_LIMIT,
   RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT,
-  RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS,
   RUNTIME_V2_EXECUTION_REQUIRED_ACTIONLESS_CHAR_LIMIT,
   beginRuntimeV2ActionReasoningScope,
   buildRuntimeV2ConcludePrompt,
   buildRuntimeV2TruncationRecoveryFeedback,
   canRuntimeV2RequestConcludeWithProse,
+  deriveRuntimeV2ReasoningOnlyTimeoutMs,
   providerMessageChars,
   runtimeV2ExecutionEffectiveToolChoice,
   runtimeV2ExecutionProviderOutputTokenLimit,
@@ -313,9 +316,6 @@ async function performRuntimeV2ProviderRequest(
     input.live.latestProviderActionWindow,
     { reasoningActive: reasoningRequest !== "off" },
   );
-  const reasoningOnlyTimeoutMs = guardReasoningOnly && reasoningRequest !== "off"
-    ? RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS
-    : undefined;
   const requestSettings = reasoningRequest === settings.reasoningRequest
     ? settings
     : {
@@ -457,6 +457,15 @@ async function performRuntimeV2ProviderRequest(
     readOnly ? unboundedMessages.length - messages.length : history.messages.length - standardConversation.length,
   );
   const approximateMessageChars = messages.reduce((total, message) => total + providerMessageChars(message), 0);
+  const preAcquireReasoningOnlyTimeoutMs = guardReasoningOnly && reasoningRequest !== "off"
+    ? deriveRuntimeV2ReasoningOnlyTimeoutMs({
+        isLocal: isLocalProfile(requestSettings),
+        activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config) + 1),
+        estimatedInputTokens,
+        contextLimit: budget?.contextLimit,
+        remainingDeadlineMs: input.timeoutMs,
+      })
+    : undefined;
   if (rebuild) {
     rebuild.verify(canonicalDecisionConversation, standardConversation, requestSettings, estimatedInputTokens, approximateMessageChars);
     input.ports.logStoreEvent("runtime_v2_provider_input_rebuilt", {
@@ -515,7 +524,7 @@ async function performRuntimeV2ProviderRequest(
     inputBudget,
     estimatedInputTokens,
     reasoningRequest: requestSettings.reasoningRequest || null,
-    reasoningOnlyTimeoutMs: reasoningOnlyTimeoutMs ?? null,
+    reasoningOnlyTimeoutMs: preAcquireReasoningOnlyTimeoutMs ?? null,
     reuseReasoningFallback,
     compilerDiagnosticsRepeated: compilerDecision?.repeated ?? null,
     effectPressureActionDecoding:
@@ -578,6 +587,15 @@ async function performRuntimeV2ProviderRequest(
       }),
   });
   logRequestTiming("lane_acquired", { elapsedMs: Date.now() - laneStartedAt });
+  const reasoningOnlyTimeoutMs = guardReasoningOnly && reasoningRequest !== "off"
+    ? deriveRuntimeV2ReasoningOnlyTimeoutMs({
+        isLocal: isLocalProfile(requestSettings),
+        activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config)),
+        estimatedInputTokens,
+        contextLimit: budget?.contextLimit,
+        remainingDeadlineMs: input.timeoutMs,
+      })
+    : undefined;
   let result: Awaited<ReturnType<typeof streamChatCompletion>>;
   let reasoningFallbackApplied = false;
   let carryReasoningFallback = reuseReasoningFallback;
