@@ -6,9 +6,9 @@
 
 适合个人首次创建中继。手机网页和中继程序已随桌面版打包，无需下载源码、安装 Node.js 或运行终端命令。
 
-1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，在 **Workers & Pages** 设置并复制自己的 `workers.dev` 子域名。在[个人 API 令牌页](https://dash.cloudflare.com/profile/api-tokens)创建自定义令牌，权限选 **Account → Workers Scripts → Edit**，账户资源只选目标账户。建议设置短有效期。参见 [Cloudflare 创建令牌说明](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/)。
+1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，在 **Workers & Pages** 设置并复制自己的 `workers.dev` 子域名。进入[账户 API 令牌页](https://dash.cloudflare.com/?to=/:account/api-tokens)（控制台左侧 **管理账户 → 设置 → 访问管理 → 账户 API 令牌**；也可在右上角头像的[个人资料 → API 令牌](https://dash.cloudflare.com/profile/api-tokens)创建），点击 **创建令牌**：可直接使用 **Edit Cloudflare Workers** 模板，或选择 **从头开始** 添加 **Workers 脚本：写入/编辑** 与 **账户设置：读取** 权限，账户资源仅限目标账户。参见 [Cloudflare 账户令牌说明](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/)与[创建令牌说明](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/)。
 2. 在 MAIN 的「系统设置 → 手机远程控制 → 云中继」填入子域名，点击「一键部署」。例如填入 `alice.workers.dev` 会创建 `https://main.alice.workers.dev`。也可以填写完整新地址指定 Worker 名称，例如 `https://my-relay.alice.workers.dev`。填入令牌，核对目标，点击「确认发布并连接」。
-3. MAIN 通过 [Workers API](https://developers.cloudflare.com/api/workers/methods/create/) 创建新 Worker，[上传内置网页](https://developers.cloudflare.com/workers/static-assets/direct-upload/)，并配置 SQLite Durable Object 和仅限邀请码的注册。MAIN 会生成邀请码，保存在电脑的中继凭据中，并作为 Worker 密钥发布。令牌只用于本次操作，不写入 MAIN 配置或发给模型。发布后可在 Cloudflare 撤销令牌。
+3. MAIN 通过 [Workers API](https://developers.cloudflare.com/api/workers/methods/create/) 创建新 Worker，[上传内置网页](https://developers.cloudflare.com/workers/static-assets/direct-upload/)，并配置 SQLite Durable Object 和仅限邀请码的注册。MAIN 会生成邀请码，保存在电脑的中继凭据中，并作为 Worker 密钥发布。验证通过的 Cloudflare 令牌会保存在本机加密凭证存储（macOS 钥匙串 / Windows DPAPI / 受限权限文件）中供后续一键更新使用，不会发给模型或写入网页存储，可随时在部署/更新弹窗中清除或替换，也可在 Cloudflare 撤销。
 4. 等待 MAIN 验证和连接中继，用自己的手机扫描二维码。网络传播可能需要一点时间。如果已发布但未连上，稍后直接连接即可。若上传中断，可在同一电脑使用同一地址重试。MAIN 只继续自己记录的未完成部署。其他同名 Worker 请改用新名称，或直接连接已部署的中继。
 
 网页地址公开，配对需要二维码。资源计入你的 Cloudflare 账户配额。首次发布不配置可选的 Web Push 密钥，普通配对和远程操作无需它们。

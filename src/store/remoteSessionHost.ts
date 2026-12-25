@@ -825,6 +825,13 @@ export function createRemoteSessionHost(
         owner.setPreferSubagents(enabled);
       }
     },
+    setActiveModel: (target, modelId) => {
+      actions(target);
+      const override = sessionModelOverride(useAppStore.getState().config, modelId);
+      if (!override) return false;
+      useAppStore.getState().setConfig(prev => ({ ...prev, ...override }));
+      return true;
+    },
     setReasoningControl: (target, update) => {
       if (!controls(target)) return;
       if (update.modelId === "local") {

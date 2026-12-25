@@ -44,6 +44,8 @@ interface Props {
   isEn: boolean;
   mode?: "create" | "update";
   buttonLabel?: string;
+  hasSavedToken?: boolean;
+  onClearSavedToken?: () => Promise<void>;
   onPrepareUpdate?: () => Promise<void>;
   onDialogClose?: () => void;
   onPublished: (state: RemoteStateView, updated: boolean) => void;
@@ -55,6 +57,8 @@ export default function RelayDeployment({
   isEn,
   mode = "create",
   buttonLabel,
+  hasSavedToken = false,
+  onClearSavedToken,
   onPrepareUpdate,
   onDialogClose,
   onPublished,
@@ -63,6 +67,7 @@ export default function RelayDeployment({
   const input = useRef<HTMLInputElement>(null);
   const [activeMode, setActiveMode] = useState<"create" | "update">(mode);
   const [ready, setReady] = useState(false);
+  const [clearingToken, setClearingToken] = useState(false);
   const [stage, setStage] = useState("");
   const [failureCode, setFailureCode] = useState("");
   const [failure, setFailure] = useState("");
@@ -75,9 +80,23 @@ export default function RelayDeployment({
     setReady(false);
   }
 
+  async function clearSaved() {
+    if (!onClearSavedToken || clearingToken || stage) return;
+    setClearingToken(true);
+    setFailure("");
+    setFailureCode("");
+    try {
+      await onClearSavedToken();
+    } catch {
+      setFailure(isEn ? "Could not clear the saved token." : "无法清除已保存的令牌。");
+    } finally {
+      setClearingToken(false);
+    }
+  }
+
   async function publish() {
-    if (!origin || !dialog.current?.open || disabled || stage || !input.current?.value.trim()) return;
-    const apiToken = input.current.value.trim();
+    const typedToken = input.current?.value.trim() ?? "";
+    if (!origin || !dialog.current?.open || disabled || stage || (!typedToken && !hasSavedToken)) return;
     clear();
     setFailure("");
     setFailureCode("");
@@ -87,9 +106,12 @@ export default function RelayDeployment({
       const progress = new Channel<string>(value => {
         if (Object.prototype.hasOwnProperty.call(stages, value)) setStage(current => current && value);
       });
-      const args = updating
-        ? { origin, apiToken, updateExisting: true, progress }
-        : { origin, apiToken, progress };
+      const args = {
+        origin,
+        ...(typedToken ? { apiToken: typedToken } : {}),
+        ...(updating ? { updateExisting: true } : {}),
+        progress,
+      };
       const saved = await invoke<RemoteStateView>("remote_control_deploy_relay", args);
       if (saved?.relayUrl !== origin || (!updating && !saved.hasInviteCode) || saved.enabled) throw new Error();
       if (!dialog.current?.open) return;
@@ -152,15 +174,27 @@ export default function RelayDeployment({
           <p className="settings-help">{description}</p>
           {stage ? <p role="status" className="settings-label">{stages[stage][lang]}</p> : <>
             <div className="settings-actions justify-between">
-              <label htmlFor="cloudflare-token" className="settings-label">{isEn ? "Cloudflare API token" : "Cloudflare API 令牌"}</label>
-              <CloudflareLink url={tokenPage} label={isEn ? "Create token" : "创建令牌"} />
+              <div className="settings-actions">
+                <label htmlFor="cloudflare-token" className="settings-label">{isEn ? "Cloudflare API token" : "Cloudflare API 令牌"}</label>
+                {hasSavedToken && <span className="settings-status is-success">{isEn ? "Saved" : "已保存"}</span>}
+              </div>
+              <div className="settings-actions">
+                {hasSavedToken && onClearSavedToken && (
+                  <button className="settings-button is-danger" type="button" disabled={clearingToken || disabled}
+                    onClick={() => void clearSaved()}>{isEn ? "Clear" : "清除"}</button>
+                )}
+                <CloudflareLink url={tokenPage} label={isEn ? "Create token" : "创建令牌"} />
+              </div>
             </div>
             <input ref={input} id="cloudflare-token" autoComplete="off" autoCapitalize="off" spellCheck={false}
               className="settings-field" type="password" maxLength={512}
+              placeholder={hasSavedToken
+                ? (isEn ? "Using saved token on this computer; paste a new token to replace" : "已保存本机令牌，留空将直接使用；输入新令牌可替换")
+                : undefined}
               onChange={e => setReady(!!e.target.value.trim())} />
             <p className="settings-help">{isEn
-              ? "Use a short-lived token scoped to Account → Workers Scripts → Edit for this account only. MAIN sends it only to Cloudflare, never saves it or passes it to a model."
-              : "令牌权限选「账户 → Workers 脚本 → 编辑」，仅授权这个账户。令牌仅发给 Cloudflare，MAIN 不保存，也不发给模型。"}</p>
+              ? "In Cloudflare dashboard, go to Manage account → Settings → Access management → Account API tokens (or Profile → API Tokens), click Create token, and use the “Edit Cloudflare Workers” template or Start from scratch with Workers Scripts (Write/Edit) + Account Settings (Read) for this account only. A verified token is saved in this computer’s encrypted credential storage for future one-click updates, never sent to a model, and can be cleared anytime."
+              : "请在 Cloudflare 控制台进入「管理账户 → 设置 → 访问管理 → 账户 API 令牌」（或右上角头像「个人资料 → API 令牌」），点击「创建令牌」，可选「Edit Cloudflare Workers」模板，或选「从头开始」添加「Workers 脚本：写入/编辑」与「账户设置：读取」权限（仅限这一个账户）。校验通过的令牌会保存在本机加密凭证存储中供后续一键更新使用，不会发给模型，可随时清除或替换。"}</p>
           </>}
           {failure && <p className="remote-feedback" role="alert">{failure}</p>}
           {!stage && !updating && failureCode === "deploy_conflict" && (
@@ -178,7 +212,7 @@ export default function RelayDeployment({
       <footer className="settings-footer">
         <button className="settings-button" type="button" disabled={!!stage}
           onClick={() => dialog.current?.close()}>{isEn ? "Back" : "返回"}</button>
-        {origin && <button className="settings-button is-primary" type="button" disabled={!ready || !!stage || disabled}
+        {origin && <button className="settings-button is-primary" type="button" disabled={(!ready && !hasSavedToken) || !!stage || disabled}
           onClick={() => void publish()}>{submitLabel}</button>}
       </footer>
     </dialog>

@@ -3,7 +3,9 @@ import { isTauri } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { IconBook, IconClose, IconExternalLink } from "./Icons";
 
-export const tokenPage = "https://dash.cloudflare.com/profile/api-tokens";
+export const accountTokenPage = "https://dash.cloudflare.com/?to=/:account/api-tokens";
+export const userTokenPage = "https://dash.cloudflare.com/profile/api-tokens";
+export const tokenPage = accountTokenPage;
 
 export function CloudflareLink({ url, label }: { url: string; label: string }) {
   const [failed, setFailed] = useState(false);
@@ -50,9 +52,14 @@ export default function RelaySetupGuide({ isEn }: { isEn: boolean }) {
               label={isEn ? "Cloudflare dashboard" : "Cloudflare 控制台"} />
               {isEn ? " and open Workers & Pages. Set up your workers.dev subdomain and copy the address, e.g. "
                 : "，进入 Workers & Pages。设置并复制你的 workers.dev 子域名，例如 "}<code>alice.workers.dev</code>{isEn ? "." : "。"}</p>
-            <p><CloudflareLink url={tokenPage} label={isEn ? "Create an API token" : "创建 API 令牌"} />
-              {isEn ? " with the custom permission Account → Workers Scripts → Edit for this account only. Choose a short expiry."
-                : "，选择自定义令牌，权限选「账户 → Workers 脚本 → 编辑」，资源只选这个账户，建议设置短有效期。"}</p>
+            <p><CloudflareLink url={accountTokenPage} label={isEn ? "Create an API token" : "创建 API 令牌"} />
+              {isEn
+                ? " via Manage account → Settings → Access management → Account API tokens (or "
+                : "：在控制台左侧进入「管理账户 → 设置 → 访问管理 → 账户 API 令牌」（或点击右上角头像进入"}
+              <CloudflareLink url={userTokenPage} label={isEn ? "Profile → API Tokens" : "个人资料 → API 令牌"} />
+              {isEn
+                ? "). Click Create token, then use the “Edit Cloudflare Workers” template, or choose Start from scratch with Workers Scripts (Write/Edit) and Account Settings (Read), scoped to this single account."
+                : "）。点击「创建令牌」，可直接选择「Edit Cloudflare Workers」模板，或选「从头开始」添加「Workers 脚本：写入/编辑」与「账户设置：读取」权限，资源仅限定这一个账户。"}</p>
           </li>
           <li>
             <h4 className="settings-label">{isEn ? "Paste the address and deploy" : "填入地址，一键部署"}</h4>
@@ -63,8 +70,8 @@ export default function RelaySetupGuide({ isEn }: { isEn: boolean }) {
           <li>
             <h4 className="settings-label">{isEn ? "Scan the QR code" : "用手机扫码"}</h4>
             <p>{isEn
-              ? "MAIN saves the generated invite on this computer, checks the relay, then connects. Scan the QR code with your phone. You can revoke the Cloudflare token after deployment."
-              : "MAIN 会生成邀请码并保存在这台电脑上，检查中继后自动连接。用自己的手机扫描二维码即可配对。部署完成后可在 Cloudflare 撤销令牌。"}</p>
+              ? "MAIN saves the generated invite and verified Cloudflare token in this computer’s encrypted credential storage for future one-click updates, checks the relay, then connects. Scan the QR code with your phone. You can clear the saved token anytime in MAIN or revoke it in Cloudflare."
+              : "MAIN 会生成邀请码，并将校验通过的 Cloudflare 令牌保存在本机加密凭证存储中供后续一键更新使用，检查中继后自动连接。用自己的手机扫描二维码即可配对。可随时在 MAIN 中清除已保存令牌，或在 Cloudflare 撤销。"}</p>
           </li>
         </ol>
       </div>

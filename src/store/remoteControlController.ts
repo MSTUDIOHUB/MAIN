@@ -203,7 +203,7 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
       if (disposed || !connected || generation !== token) return;
       // A tap followed by Send must use the newly selected value. Publish
       // before the acknowledgement unlocks the phone's composer.
-      if (ack?.ok && (cmd.type === "set_composer_preference" || cmd.type === "set_auto_review" || cmd.type === "set_reasoning_control")) {
+      if (ack?.ok && (cmd.type === "set_composer_preference" || cmd.type === "set_auto_review" || cmd.type === "set_reasoning_control" || cmd.type === "set_active_model")) {
         const sent = await publish(false);
         if (disposed || !connected || generation !== token) return;
         if (!sent) schedule(true);

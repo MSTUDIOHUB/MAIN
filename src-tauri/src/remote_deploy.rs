@@ -493,11 +493,15 @@ pub async fn remote_control_deploy_relay(
     app: AppHandle,
     manager: State<'_, RemoteControlManager>,
     origin: String,
-    api_token: String,
+    api_token: Option<String>,
     update_existing: Option<bool>,
     progress: tauri::ipc::Channel<&'static str>,
 ) -> Result<RemoteStateView, &'static str> {
-    let token = Zeroizing::new(api_token);
+    let provided = api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     if window.label() != "main" {
         return Err("deploy_desktop");
     }
@@ -505,13 +509,19 @@ pub async fn remote_control_deploy_relay(
     let target = target(&origin)?;
     let bundle: Bundle = serde_json::from_slice(BUNDLE).map_err(|_| "deploy_bundle")?;
     let updating = update_existing == Some(true);
-    let resume = {
+    let (resume, token, supplied_new_token) = {
         let mut inner = manager.inner.lock().map_err(|_| "deploy_storage")?;
         RemoteControlManager::ensure_loaded(&mut inner, &app).map_err(|_| "deploy_storage")?;
         if inner.enabled() || manager.shutting_down.load(Ordering::SeqCst) {
             return Err("deploy_busy");
         }
-        if updating {
+        let saved_token = Zeroizing::new(inner.secrets.cloudflare_api_token.trim().to_owned());
+        let (resolved_token, supplied) = match provided {
+            Some(raw) => (Zeroizing::new(raw), true),
+            None if !saved_token.is_empty() => (saved_token, false),
+            None => return Err("deploy_token"),
+        };
+        let resume = if updating {
             None
         } else {
             inner.secrets.relays.get(&origin).and_then(|keys| {
@@ -519,8 +529,10 @@ pub async fn remote_control_deploy_relay(
                     .clone()
                     .map(|pending| (pending, Zeroizing::new(keys.invite_code.clone())))
             })
-        }
+        };
+        (resume, resolved_token, supplied)
     };
+    let token_to_save = supplied_new_token.then(|| token.clone());
     if updating {
         tokio::time::timeout(
             Duration::from_secs(12),
@@ -584,6 +596,10 @@ pub async fn remote_control_deploy_relay(
             .get_mut(&origin)
             .ok_or("deploy_storage")?
             .pending_deployment = None;
+    }
+    if let Some(new_token) = token_to_save {
+        keys.cloudflare_api_token.zeroize();
+        keys.cloudflare_api_token = new_token.as_str().to_owned();
     }
     state.relay_url = origin;
     inner

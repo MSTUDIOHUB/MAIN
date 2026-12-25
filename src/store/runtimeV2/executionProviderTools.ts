@@ -29,7 +29,7 @@ import {
   WORKSPACE_SESSION_READ_TOOL_NAMES,
   WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
-import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
+import { isInvestigationOnlyExecute, isRuntimeV2WorkspaceSessionControlRequest } from "../../lib/runtime-v2/completionRequirement";
 
 export { isInvestigationOnlyExecute };
 import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
@@ -360,6 +360,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         const tool = check.required && workPlanValidationTool(check.kind);
         return tool ? [tool] : [];
       }) ?? [] : [];
+  const sessionSelfControlRequested =
+    hasWorkspace &&
+    !investigationOnly &&
+    isRuntimeV2WorkspaceSessionControlRequest(objectiveText);
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
@@ -367,6 +371,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ...(input.ports.live?.activeCommandJobs?.size ? [WAIT_COMMAND_JOB] : []), ...planTools,
       ...(contract || canDelegateDirectExecuteWrites ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
+      ...(sessionSelfControlRequested ? [...WORKSPACE_SESSION_WRITE_TOOL_NAMES, "list_workspace_sessions"] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
       ...(!deferMcpActivation && executeCandidates.some(tool => tool.function.name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) ? [ENABLE_UNITY_OFFICIAL_MCP_TOOL] : []),
@@ -380,6 +385,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       const hints = [
         deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && "record_execution_contract defines checks and changes for staged delegation",
         deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
+        deferred("create_workspace_session") && "create_workspace_session/send_workspace_session_message/cancel_workspace_session/list_workspace_sessions create and manage independent parallel workspace sessions in MAIN",
+        deferred(CREATE_SKILL_TOOL_NAME) && "create_skill saves a reusable MAIN skill",
         directCli && "connected Unity CLI commands searchable by name or function without rescanning",
         deferred(ENABLE_UNITY_OFFICIAL_MCP_TOOL) && "Unity Official MCP activation with approval",
         deferred("browser_evaluate") && "browser_evaluate runs local Playwright UI checks with optional managed start_command server and screenshots",

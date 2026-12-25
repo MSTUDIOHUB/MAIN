@@ -46,6 +46,7 @@ export interface RemoteStateView {
   hasBarkUrl: boolean;
   hasNtfyUrl: boolean;
   hasNtfyToken: boolean;
+  hasCloudflareApiToken?: boolean;
 }
 
 interface PushChannelResult {
@@ -401,6 +402,13 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
     if (mounted.current) setState(next);
   }
 
+  async function clearCloudflareToken() {
+    const next = await invoke<RemoteStateView>("remote_control_update_config", {
+      input: { clearCloudflareApiToken: true },
+    });
+    if (mounted.current) setState(next);
+  }
+
   function reconnectAfterRelayUpdate(saved: RemoteStateView) {
     setUpdatingRelay(false);
     if (!saved?.relayUrl) return;
@@ -527,7 +535,7 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
   // Users who removed their last device still need notifications and audit history.
   const firstPair = !state?.pairedPhones.length;
   const requestInvite = !!inviteOrigin || (relayDraft === null && state?.statusMessage?.startsWith("invalid_invite_code"));
-  const showSetup = state && !lanMode && (!connected || relayDraft !== null);
+  const showSetup = state && !lanMode && !updatingRelay && (!connected || relayDraft !== null);
   const mainLabel = isEn ? "Enable mobile remote control" : "启用手机远程控制";
   const toolLabel = isEn ? "Include tool names in notifications" : "在通知中显示工具名称";
   const trayLabel = isEn ? "Minimize to tray on close" : "关闭窗口时最小化到托盘";
@@ -583,6 +591,8 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
                 address={state.relayUrl}
                 disabled={disabled}
                 isEn={isEn}
+                hasSavedToken={!!state.hasCloudflareApiToken}
+                onClearSavedToken={clearCloudflareToken}
                 onPrepareUpdate={pauseForRelayUpdate}
                 onDialogClose={() => setUpdatingRelay(false)}
                 onPublished={reconnectAfterRelayUpdate}
@@ -671,7 +681,8 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
               </button>
             </form>
             {!state.enabled && !requestInvite && <RelayDeployment address={relay} disabled={disabled}
-              isEn={isEn} onPublished={(saved, updated) => updated ? reconnectAfterRelayUpdate(saved) : connectAndPair(saved)} />}
+              isEn={isEn} hasSavedToken={!!state.hasCloudflareApiToken} onClearSavedToken={clearCloudflareToken}
+              onPublished={(saved, updated) => updated ? reconnectAfterRelayUpdate(saved) : connectAndPair(saved)} />}
             {relayDraft !== null && !!state.relayUrl && <button type="button" className="settings-button" disabled={disabled}
               onClick={() => { setRelayDraft(null); setInviteDraft(""); setInviteOrigin(""); setFeedback(null); }}>
               {isEn ? "Cancel" : "取消"}

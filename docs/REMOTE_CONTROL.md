@@ -17,7 +17,7 @@
 
 ### 云中继
 
-首次自建可点击「Cloudflare 自建指南」。在 Cloudflare 准备 `workers.dev` 子域名和限定到该账户、具有 Workers Scripts 编辑权限的短期 API 令牌。把子域名填入 MAIN，点击「一键部署」，核对完整地址后确认。桌面端会创建新 Worker，上传内置网页和中继，生成并保存专属邀请码。检查通过后自动连接并显示二维码。若该地址已部署过 MAIN 中继（包括先前通过终端 `wrangler deploy` 部署的实例），可直接点击「一键更新中继」或在冲突提示后切换为更新模式，MAIN 会校验 `/health` 与 `RemoteRoom` 绑定并保留原有邀请码、推送密钥与配对数据（通过 `?bindings_inherit=strict` 且不重跑首版 `migrations`）。仅部署或更新时需要令牌，MAIN 不保存令牌，也不把令牌或邀请码交给模型。操作后可撤销令牌。详见[一键部署与手动维护](../cloud-gateway/remote-relay/CLOUDFLARE_SETUP_ZH.md)。
+首次自建可点击「Cloudflare 自建指南」。在 Cloudflare 准备 `workers.dev` 子域名，并在控制台 **管理账户 → 设置 → 访问管理 → 账户 API 令牌**（`https://dash.cloudflare.com/?to=/:account/api-tokens`，或 **个人资料 → API 令牌**）点击 **创建令牌**（可选 **Edit Cloudflare Workers** 模板，或从头开始添加 **Workers 脚本：写入/编辑** 与 **账户设置：读取** 权限，仅限目标账户）。把子域名填入 MAIN，点击「一键部署」，核对完整地址后确认。桌面端会创建新 Worker，上传内置网页和中继，生成并保存专属邀请码。检查通过后自动连接并显示二维码。若该地址已部署过 MAIN 中继（包括先前通过终端 `wrangler deploy` 部署的实例），可直接点击「一键更新中继」或在冲突提示后切换为更新模式，MAIN 会校验 `/health` 与 `RemoteRoom` 绑定并保留原有邀请码、推送密钥与配对数据（通过 `?bindings_inherit=strict` 且不重跑首版 `migrations`）。验证通过的令牌保存在本机加密凭证存储中供后续一键更新复用，不会发给模型，可随时在 MAIN 中清除或替换，也可在 Cloudflare 撤销。详见[一键部署与手动维护](../cloud-gateway/remote-relay/CLOUDFLARE_SETUP_ZH.md)。
 
 使用已有中继时按以下步骤连接。
 

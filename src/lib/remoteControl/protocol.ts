@@ -645,6 +645,12 @@ export type RemoteAppPhoneToDesktop =
   | { type: "stop_generation"; commandId: string; target: RemoteCanonicalRunIdentity }
   | { type: "set_composer_preference"; commandId: string; target: RemoteSessionTarget; preference: keyof RemoteComposerPreferences; enabled: boolean }
   | {
+      type: "set_active_model";
+      commandId: string;
+      target: RemoteSessionTarget;
+      modelId: string;
+    }
+  | {
       type: "set_reasoning_control";
       commandId: string;
       target: RemoteSessionTarget;

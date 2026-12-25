@@ -21,6 +21,7 @@ import type {
   RemoteCanonicalRunIdentity,
   RemoteCommandAckPayload,
   RemoteComposerPreferences,
+  RemoteModelOption,
   RemoteReasoningControlModel,
   RemoteRunDecision,
   RemoteSessionTarget,
@@ -57,6 +58,7 @@ export interface RemoteBridgeHost {
     autoReview?: RemoteAutoReview | null;
     agentStatus?: string;
     composerPreferences?: RemoteComposerPreferences | null;
+    models?: RemoteModelOption[];
     reasoningControls?: RemoteReasoningControlModel[] | null;
     pendingRunDecision?: RemoteRunDecision | null;
     hasPersistingEntry: boolean;
@@ -83,6 +85,7 @@ export interface RemoteBridgeHost {
   }) => Promise<boolean>;
   stopGeneration: () => void;
   setComposerPreference: (target: RemoteSessionTarget, preference: keyof RemoteComposerPreferences, enabled: boolean) => void;
+  setActiveModel?: (target: RemoteSessionTarget, modelId: string) => boolean;
   setReasoningControl?: (
     target: RemoteSessionTarget,
     update: {
@@ -326,6 +329,24 @@ export class RemoteCommandBridge {
         const after = this.host.getState();
         const ok = sameRemoteSession(after.sessionTarget, cmd.target) && after.composerPreferences?.[preference] === enabled;
         return { type: "command_ack", commandId, ok, code: ok ? undefined : "decision_not_applied" };
+      }
+
+      case "set_active_model": {
+        if (!sameRemoteSession(state.sessionTarget, cmd.target)) {
+          return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
+        }
+        if (!this.host.setActiveModel || typeof cmd.modelId !== "string" || !cmd.modelId.trim()) {
+          return { type: "command_ack", commandId, ok: false, code: "invalid_decision" };
+        }
+        if (state.isGenerating || state.agentStatus === "running") {
+          return { type: "command_ack", commandId, ok: false, code: "session_busy" };
+        }
+        const applied = this.host.setActiveModel(cmd.target, cmd.modelId);
+        const after = this.host.getState();
+        const ok = applied &&
+          sameRemoteSession(after.sessionTarget, cmd.target) &&
+          Boolean(after.models?.some((model) => model.id === cmd.modelId && model.active));
+        return { type: "command_ack", commandId, ok, code: ok ? undefined : "model_unavailable" };
       }
 
       case "set_reasoning_control": {

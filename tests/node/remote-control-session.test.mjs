@@ -1212,3 +1212,40 @@ test("real-time subagents project into snapshots/deltas and support stopAll and 
     useAppStore.setState({ stopAllSubagents: origStopAll, dismissEndedSubagents: origDismiss });
   }
 });
+
+test("set_active_model updates desktop active profile/server, syncs models and reasoningControls, and enforces guards", async () => {
+  const f = setup();
+  const base = useAppStore.getState().config;
+  useAppStore.setState({
+    config: {
+      ...base,
+      activeProfile: "cloud",
+      activeCloudServerId: "srv-1",
+      local: { ...base.local, provider: "OMLX", model: "qwen-local" },
+      cloud: { ...base.cloud, model: "gpt-5" },
+      cloudServers: [{
+        id: "srv-1",
+        name: "OpenAI",
+        protocol: "openai",
+        apiFormat: "responses",
+        endpoint: "https://api.openai.com/v1",
+        apiKey: "k",
+        model: "gpt-5",
+      }],
+    },
+  });
+  const snap = seq => buildRemoteSnapshot(f.state(), seq);
+  assert.equal(snap(1).models.find(m => m.active)?.id, "cloud:srv-1");
+  assert.equal((await f.send({ type: "set_active_model", target, modelId: "local" })).ok, true);
+  assert.equal(useAppStore.getState().config.activeProfile, "local");
+  assert.equal(snap(2).models.find(m => m.active)?.id, "local");
+  assert.equal(snap(2).reasoningControls.find(c => c.active)?.modelId, "local");
+  assert.equal((await f.send({ type: "set_active_model", target, modelId: "cloud:srv-1" })).ok, true);
+  assert.equal(useAppStore.getState().config.activeProfile, "cloud");
+  assert.equal(useAppStore.getState().config.activeCloudServerId, "srv-1");
+  assert.equal(snap(3).models.find(m => m.active)?.id, "cloud:srv-1");
+  assert.equal((await f.send({ type: "set_active_model", target, modelId: "cloud:missing" })).code, "model_unavailable");
+  assert.equal((await f.send({ type: "set_active_model", target: { ...target, sessionEpoch: "old" }, modelId: "local" })).code, "session_target_mismatch");
+  useAppStore.setState({ isGenerating: true, agentStatus: "running" });
+  assert.equal((await f.send({ type: "set_active_model", target, modelId: "local" })).code, "session_busy");
+});

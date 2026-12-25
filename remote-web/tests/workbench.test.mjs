@@ -1679,3 +1679,35 @@ test("phone Capsule keeps a focused answer visible when live status arrives unde
     await expect(answer).toBeInViewport({ ratio: .95 });
   }
 });
+
+test("switching the mobile top model sends set_active_model and follows confirmed desktop active model", async t => {
+  const page = await connect(t);
+  await page.evaluate(() => window.fixture.socket.payload({
+    ...window.fixture.session,
+    seq: 2,
+    models: [
+      { id: "local", label: "qwen-local", active: false },
+      { id: "cloud:srv-1", label: "OpenAI · gpt-5", active: true },
+    ],
+  }));
+  const select = page.getByLabel("模型");
+  await expect(select).toHaveValue("cloud:srv-1");
+  await select.selectOption("local");
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.type === "set_active_model"));
+  const cmd = await page.evaluate(() => window.fixture.frames.findLast(m => m.type === "set_active_model"));
+  assert.equal(cmd.modelId, "local");
+  assert.deepEqual(cmd.target, await page.evaluate(() => window.fixture.session.sessionTarget));
+  await page.evaluate(async commandId => {
+    const { socket, session } = window.fixture;
+    await socket.payload({
+      ...session,
+      seq: 3,
+      models: [
+        { id: "local", label: "qwen-local", active: true },
+        { id: "cloud:srv-1", label: "OpenAI · gpt-5", active: false },
+      ],
+    });
+    await socket.payload({ type: "command_ack", commandId, ok: true });
+  }, cmd.commandId);
+  await expect(select).toHaveValue("local");
+});
