@@ -13,7 +13,7 @@ function createHarness(candidate) {
     title: candidate.title, question: candidate.question ?? (candidate.needsUserChoice ? "Please clarify the requested work." : undefined),
     clarification: candidate.clarification,
     semantic: { objective: "Handle the requested task", workType: intent === "execute" ? "operate" : intent === "analyze" ? "investigate" : intent === "plan" ? "plan" : "answer",
-      answerFormat: "answer", requiredCapabilities: capabilities, forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+      answerFormat: "answer", requiredCapabilities: capabilities, forbiddenCapabilities: candidate.forbiddenCapabilities ?? [], approvalRequiredCapabilities: [] },
   };
   const cache = new Map();
   const requests = [];
@@ -143,7 +143,7 @@ for (const text of ["请修改 src/Settings.cs 并把属性改成只读。", "Ma
 }
 
 test("semantic calibration can retain read-only analysis despite operational command metadata", async () => {
-  const harness = createHarness({ ...operation, intent: "analyze" });
+  const harness = createHarness({ ...operation, intent: "analyze", forbiddenCapabilities: ["workspace_write"] });
   assert.equal(harness.route("Inspect the current container architecture and explain the tradeoffs.").handled, true);
   const action = await harness.complete();
   assert.equal(action.kind, "resume");
@@ -207,7 +207,7 @@ for (const text of [
   "Read-only audit of the current environment.", "请只读检查当前环境。",
 ]) {
   test(`natural read-only restrictions remain semantic input and retain the calibrated read-only intent: ${text}`, async () => {
-    const harness = createHarness({ ...operation, intent: "analyze" });
+    const harness = createHarness({ ...operation, intent: "analyze", forbiddenCapabilities: ["workspace_write"] });
     assert.equal(harness.route(text).handled, true);
     await harness.complete();
     assert.equal(harness.requests.length, 1);

@@ -49,7 +49,7 @@ import {
 } from "./planModelProtocol";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
 import { formatRuntimeV2ToolSchemaHint, normalizeRuntimeV2ProviderToolCalls, runtimeV2ProviderToolArgumentViolation } from "./executionProviderTools";
-import { planRequestMetrics } from "./planRequestMetrics";
+import { buildPlanProviderResponseShapeEvent, planRequestMetrics } from "./planRequestMetrics";
 import { adaptPlanBlockingQuestions, admittedPlanQuestionPurpose, ASK_PLAN_QUESTIONS } from "./planQuestionTool";
 import { buildPlanToolAdmissionRejectionMessages, replaceTrailingPlanAdmissionRejectionGroup } from "./planProviderAdmission";
 import { executePlanProviderStream, type PlanProviderStreamMetrics } from "./planProviderStream";
@@ -464,36 +464,13 @@ export async function requestPlanModel(input: {
       ...(replay ? { providerAssistantReplay: replay } : {}),
       ...(providerToolCallIds ? { providerToolCallIds } : {}),
     };
-    input.logStoreEvent("runtime_v2_plan_provider_response_shape", {
-      ...requestTrace,
-      streamId: streamMetrics.streamId,
-      dispatchCount: streamMetrics.dispatchCount,
-      dispatchElapsedMs: streamMetrics.dispatchedAt ? Date.now() - streamMetrics.dispatchedAt : null,
-      firstTransportMs: streamMetrics.firstTransportMs,
-      firstPromptProgressMs: streamMetrics.firstPromptProgressMs,
-      firstDecodedMs: streamMetrics.firstDecodedMs,
-      firstPublicTextMs: result.streamDiagnostics?.firstSemanticVisibleElapsedMs ?? null,
-      firstToolMs: result.streamDiagnostics?.firstToolElapsedMs ?? null,
-      providerUsage: result.usage,
-      promptProgress: streamMetrics.promptProgress,
-      stage: input.stage,
-      transport,
-      finishReason: result.finishReason || null,
-      clientStopReason: result.clientStopReason || null,
-      stopSource: result.clientStopReason ? "client_guard" : outputTruncated ? "provider" : null,
-      contentChars: String(rawVisibleText || "").length,
-      reasoningChars: String(result.reasoningContent || "").length,
-      publicTextChars: structuredCandidate ? 0 : result.semanticContent?.length ?? String(rawVisibleText || "").length,
-      nativeToolArgumentChars: result.toolCalls.reduce((sum, call) => sum + String(call.arguments || "").length, 0),
-      nativeToolCallCount: result.toolCalls.length,
+    input.logStoreEvent("runtime_v2_plan_provider_response_shape", buildPlanProviderResponseShapeEvent({
+      requestTrace, streamMetrics, result, rawVisibleText,
       normalizedToolCallCount: normalized.toolCalls.length,
       admittedToolCallCount: admitted.toolCalls.length,
-      unexpectedToolNames,
-      argumentViolation: argumentViolation?.reason || null,
-      argumentViolationToolName: argumentViolation?.call.name || null,
-      exactStructuredObject: !!structuredCandidate,
-      protocolViolation: result.protocolViolation || null,
-    });
+      stage: input.stage, transport, outputTruncated,
+      unexpectedToolNames, argumentViolation, structuredCandidate,
+    }));
     await input.ledger.settleCommand({
       type: "provider.responded",
       run: input.run,

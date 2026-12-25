@@ -102,7 +102,11 @@ for (const cloud of [false, true]) test((cloud ? "offline cloud" : "local") + " 
   const [before, after] = f.sent;
   assert.ok(JSON.stringify(before.messages).length > JSON.stringify(after.messages).length);
   assert.deepEqual(before.tools, after.tools);
-  assert.equal(before.limit, after.limit);
+  if (cloud) {
+    assert.ok(after.limit > 0 && after.limit <= before.limit && after.limit < 16384);
+  } else {
+    assert.equal(before.limit, after.limit);
+  }
   assert.ok(after.messages.some(message => message.runtimeGuidanceId === "g1"));
   assert.ok(after.messages.some(message => message.runtimeTurnId === "t1"));
   assert.ok(after.messages.some(message => message.tool_call_id === "validation" && message.content.includes("missing type")));
@@ -120,7 +124,7 @@ for (const cloud of [false, true]) test((cloud ? "offline cloud" : "local") + " 
   assert.deepEqual(f.live.messages, f.original);
   assert.equal(f.events.filter(event => event.name === "runtime_v2_provider_input_rebuilt").length, 1);
   assert.equal(f.live.parentDecisionBudget.contextLimit, 16384);
-  assert.equal(f.live.parentDecisionBudget.inputBudget + before.limit, 16384);
+  assert.equal(f.live.parentDecisionBudget.inputBudget + after.limit, 16384);
   assert.equal(f.ports.context.runtimeContextBudget?.contextLimit ?? null, cloud ? null : 122880);
 });
 

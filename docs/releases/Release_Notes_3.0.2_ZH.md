@@ -31,6 +31,6 @@ MAIN 3.0.2 聚焦于 Runtime v3 长任务的执行连贯性与本地模型缓存
 | macOS Apple Silicon | [MAIN_3.0.2_macOS_apple_silicon.zip](https://github.com/MSTUDIOHUB/MAIN/releases/download/v3.0.2/MAIN_3.0.2_macOS_apple_silicon.zip) |
 | Windows x64 | [MAIN_3.0.2_windows_x64.zip](https://github.com/MSTUDIOHUB/MAIN/releases/download/v3.0.2/MAIN_3.0.2_windows_x64.zip) |
 
-macOS 应用使用本地临时签名，未经 Apple 公证。Windows 安装包由 GitHub Actions Windows 环境原生构建，未经 Authenticode 商业代码签名。
+macOS 应用使用本地临时签名，未经 Apple 公证。Windows 包由本地交叉编译生成，未经 Authenticode 商业代码签名，尚未在 Windows 真机安装验证。
 
 [最新正式版](https://github.com/MSTUDIOHUB/MAIN/releases/latest) · [全部发布版本](https://github.com/MSTUDIOHUB/MAIN/releases) · [问题反馈](https://github.com/MSTUDIOHUB/MAIN/issues)

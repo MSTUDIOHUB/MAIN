@@ -188,7 +188,7 @@ function semanticFixture(result) {
       answerFormat,
       requiredCapabilities: intent === "execute" ? ["command"]
         : ["analyze", "report", "plan"].includes(intent) ? ["workspace_read"] : [],
-      forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+      forbiddenCapabilities: result.forbiddenCapabilities ?? [], approvalRequiredCapabilities: [],
     },
     confidence: result.confidence ?? 0.98,
     needsUserChoice: result.needsUserChoice === true,
@@ -686,6 +686,7 @@ for (const [suffix, text, intent] of [
       assert.deepEqual(request[4], [], "semantic calibration has no tools");
       assert.equal(request[5], 512);
       harness.resolve(0, { intent, confidence: 0.98, requiresApproval: true,
+        ...(intent === "analyze" ? { forbiddenCapabilities: ["workspace_write"] } : {}),
         commandDirective: { kind: "shell", source: "preflight", requiresApproval: true } });
       await waitFor(() => harness.workflows.length === 1);
       assert.equal(harness.workflows.length, 1);

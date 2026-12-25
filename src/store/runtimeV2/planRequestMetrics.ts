@@ -24,3 +24,70 @@ export function planRequestMetrics(input: {
     estimatedInputTokens: estimateMessagesTokens([...input.messages]) + estimateTokens(toolSchema) + estimateTokens(responseSchema),
   };
 }
+
+export function buildPlanProviderResponseShapeEvent(input: {
+  readonly requestTrace: Readonly<Record<string, unknown>>;
+  readonly streamMetrics: {
+    readonly streamId?: string;
+    readonly dispatchCount: number;
+    readonly dispatchedAt?: number | null;
+    readonly firstTransportMs?: number | null;
+    readonly firstPromptProgressMs?: number | null;
+    readonly firstDecodedMs?: number | null;
+    readonly promptProgress?: unknown;
+  };
+  readonly result: {
+    readonly finishReason?: string | null;
+    readonly clientStopReason?: string | null;
+    readonly reasoningContent?: string | null;
+    readonly semanticContent?: string | null;
+    readonly protocolViolation?: string | null;
+    readonly usage?: unknown;
+    readonly toolCalls: readonly { readonly arguments?: string }[];
+    readonly streamDiagnostics?: {
+      readonly firstSemanticVisibleElapsedMs?: number | null;
+      readonly firstToolElapsedMs?: number | null;
+    };
+  };
+  readonly rawVisibleText: string;
+  readonly normalizedToolCallCount: number;
+  readonly admittedToolCallCount: number;
+  readonly stage: string;
+  readonly transport: string;
+  readonly outputTruncated: boolean;
+  readonly unexpectedToolNames: readonly string[];
+  readonly argumentViolation?: { readonly reason: string; readonly call: { readonly name: string } } | null;
+  readonly structuredCandidate: unknown;
+}): Record<string, unknown> {
+  const { streamMetrics, result } = input;
+  return {
+    ...input.requestTrace,
+    streamId: streamMetrics.streamId,
+    dispatchCount: streamMetrics.dispatchCount,
+    dispatchElapsedMs: streamMetrics.dispatchedAt ? Date.now() - streamMetrics.dispatchedAt : null,
+    firstTransportMs: streamMetrics.firstTransportMs,
+    firstPromptProgressMs: streamMetrics.firstPromptProgressMs,
+    firstDecodedMs: streamMetrics.firstDecodedMs,
+    firstPublicTextMs: result.streamDiagnostics?.firstSemanticVisibleElapsedMs ?? null,
+    firstToolMs: result.streamDiagnostics?.firstToolElapsedMs ?? null,
+    providerUsage: result.usage,
+    promptProgress: streamMetrics.promptProgress,
+    stage: input.stage,
+    transport: input.transport,
+    finishReason: result.finishReason || null,
+    clientStopReason: result.clientStopReason || null,
+    stopSource: result.clientStopReason ? "client_guard" : input.outputTruncated ? "provider" : null,
+    contentChars: String(input.rawVisibleText || "").length,
+    reasoningChars: String(result.reasoningContent || "").length,
+    publicTextChars: input.structuredCandidate ? 0 : result.semanticContent?.length ?? String(input.rawVisibleText || "").length,
+    nativeToolArgumentChars: result.toolCalls.reduce((sum, call) => sum + String(call.arguments || "").length, 0),
+    nativeToolCallCount: result.toolCalls.length,
+    normalizedToolCallCount: input.normalizedToolCallCount,
+    admittedToolCallCount: input.admittedToolCallCount,
+    unexpectedToolNames: input.unexpectedToolNames,
+    argumentViolation: input.argumentViolation?.reason || null,
+    argumentViolationToolName: input.argumentViolation?.call.name || null,
+    exactStructuredObject: !!input.structuredCandidate,
+    protocolViolation: result.protocolViolation || null,
+  };
+}
