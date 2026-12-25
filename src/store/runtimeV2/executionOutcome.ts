@@ -523,6 +523,7 @@ export function runtimeV2PhaseTransitionMessage(
     delegated_mutation_active: "已向实现子任务委派写操作，进入实施阶段。",
     delegated_mutation_committed: "实现子任务修改已提交；继续完成其余计划目标。",
     contract_targets_pending: "仍有待处理的任务目标，继续核对剩余工作。",
+    contract_validation_pending: "任务目标已完成，开始执行约定验证。",
   } as const;
   return messages[reason];
 }

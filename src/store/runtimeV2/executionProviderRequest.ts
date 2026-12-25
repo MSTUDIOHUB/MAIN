@@ -1,6 +1,9 @@
 import { RuntimeV2InputRebuild } from "./executionInputRecovery";
 import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
-import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
+import {
+  isRuntimeContextBudgetExceededError,
+  RuntimeContextBudgetExceededError,
+} from "../../lib/runtimeContextBudgetError";
 import { reclassifyMemoryConstrainedBudgetError } from "../../lib/runtimeContextBudget";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
@@ -27,7 +30,10 @@ import {
   acquireModelLane,
   getModelLaneActiveRequestCount,
 } from "../../lib/modelLaneCoordinator";
-import { buildCompactRuntimeV2ConcludeConversation } from "./executionConcludeContext";
+import {
+  buildCompactRuntimeV2ConcludeConversation,
+  buildRuntimeV2ConcludeReceiptMessage,
+} from "./executionConcludeContext";
 import {
   isLocalProfile,
   streamChatCompletion,
@@ -215,13 +221,19 @@ async function performRuntimeV2ProviderRequest(
     ? ""
     : sealedPreferredValidation;
   const readOnly = requestMode === "chat" || requestMode === "analyze" || input.command.payload.conclusionKind === "read_only";
-  const canonicalDecisionConversation = projectTerminalCredentialModelMessages(requestMode === "conclude"
-    ? buildCompactRuntimeV2ConcludeConversation({
-        messages: history.messages,
-        aggregate,
-        language: input.ports.context.phaseLanguage,
-      })
-    : history.messages, projectHistory);
+  const concludeReceiptMessage = requestMode === "conclude" && !readOnly
+    ? buildRuntimeV2ConcludeReceiptMessage(aggregate, input.ports.context.phaseLanguage)
+    : null;
+  const canonicalDecisionConversation = projectTerminalCredentialModelMessages(
+    requestMode === "conclude" && readOnly
+      ? buildCompactRuntimeV2ConcludeConversation({
+          messages: history.messages,
+          aggregate,
+          language: input.ports.context.phaseLanguage,
+        })
+      : history.messages,
+    projectHistory,
+  );
   input.live.latestProviderRequestSourceCoverage =
     materializedRuntimeV2SourceCoverage(
       canonicalDecisionConversation,
@@ -229,6 +241,13 @@ async function performRuntimeV2ProviderRequest(
       providerEffectFacts,
     );
   const providerTools = input.tools;
+  if (
+    (requestMode === "execute" || requestMode === "validate") &&
+    !input.textEnvelope &&
+    providerTools.length > 0
+  ) {
+    input.live.lastExecutedProviderTools = [...providerTools];
+  }
   const toolNames = new Set(providerTools.map(tool => tool.function.name));
   const editorGuidance = runtimeV2ExecutionEditorGuidance(aggregate, toolNames);
   const { editorRepair } = editorGuidance;
@@ -376,7 +395,20 @@ async function performRuntimeV2ProviderRequest(
   const projectMessages = projectRuntimeNotes ? projectOmlxOutboundMessages : undefined;
   const initialCoverage = input.live.latestProviderRequestSourceCoverage;
   const inputBudget = budget ? budget.inputBudget ?? computeContextBudgets(budget.contextLimit, maxOutputTokens).inputBudget : null;
-  const toolSchemaTokens = estimateTokens(JSON.stringify(input.textEnvelope ? [] : providerTools));
+  const preserveConcludeWireToolPrefix =
+    requestMode === "conclude" &&
+    !readOnly &&
+    !input.textEnvelope &&
+    !rebuild &&
+    providerTools.length === 0 &&
+    !recoveryPressure &&
+    (input.live.lastExecutedProviderTools?.length ?? 0) > 0;
+  let wireTools = input.textEnvelope
+    ? []
+    : preserveConcludeWireToolPrefix
+      ? [...input.live.lastExecutedProviderTools!]
+      : providerTools;
+  let toolSchemaTokens = estimateTokens(JSON.stringify(wireTools));
   const pruneStaleExamplesForAlternativeRecovery = shouldPruneAlternativeRecoveryExamples({
     recoveryStage,
     aggregate,
@@ -385,7 +417,7 @@ async function performRuntimeV2ProviderRequest(
     recoveryReason: recoveryPressure?.reason,
     liveMessages: input.live.messages,
   });
-  const assembleExecuteRequest = createRuntimeV2ExecuteRequestAssembler({
+  const baseExecuteRequestAssemblerInput = {
     workspace: input.ports.context.runWorkspace || "",
     contextLimit: budget?.contextLimit,
     inputBudget,
@@ -395,19 +427,49 @@ async function performRuntimeV2ProviderRequest(
     preferWorkset: Boolean(compilerDecision && (reuseReasoningFallback || compilerDecision.repeated || recoveryPressure?.stage === "reframe")),
     pruneStaleExamplesForAlternativeRecovery,
     decisionInstructionFor,
-    protocolInstructions: [...textEnvelopeInstructions, ...concludeInstructions],
     visualMessages: visualContext.messages,
     projectHistory,
     measureMessages,
     projectMessages,
     clearCoverage: () => { input.live.latestProviderRequestSourceCoverage = []; },
+  };
+  let activeExecuteRequestAssembler = createRuntimeV2ExecuteRequestAssembler({
+    ...baseExecuteRequestAssemblerInput,
+    protocolInstructions: [
+      ...textEnvelopeInstructions,
+      ...(concludeReceiptMessage ? [concludeReceiptMessage] : []),
+      ...concludeInstructions,
+    ],
   });
-  let executeRequest: ReturnType<typeof assembleExecuteRequest> | null = null;
+  let executeRequest: ReturnType<typeof activeExecuteRequestAssembler> | null = null;
   if (!readOnly) {
     try {
-      executeRequest = assembleExecuteRequest(canonicalDecisionConversation);
+      executeRequest = activeExecuteRequestAssembler(canonicalDecisionConversation);
     } catch (error) {
-      throw reclassifyMemoryConstrainedBudgetError(error, budget);
+      if (requestMode === "conclude" && isRuntimeContextBudgetExceededError(error)) {
+        wireTools = input.textEnvelope ? [] : providerTools;
+        toolSchemaTokens = estimateTokens(JSON.stringify(wireTools));
+        const compactedConversation = projectTerminalCredentialModelMessages(
+          buildCompactRuntimeV2ConcludeConversation({
+            messages: history.messages,
+            aggregate,
+            language: input.ports.context.phaseLanguage,
+          }),
+          projectHistory,
+        );
+        activeExecuteRequestAssembler = createRuntimeV2ExecuteRequestAssembler({
+          ...baseExecuteRequestAssemblerInput,
+          toolSchemaTokens,
+          protocolInstructions: [...textEnvelopeInstructions, ...concludeInstructions],
+        });
+        try {
+          executeRequest = activeExecuteRequestAssembler(compactedConversation);
+        } catch (fallbackError) {
+          throw reclassifyMemoryConstrainedBudgetError(fallbackError, budget);
+        }
+      } else {
+        throw reclassifyMemoryConstrainedBudgetError(error, budget);
+      }
     }
   }
   const nextRequestReadBudget = input.tools.length === 0 ? undefined : buildRuntimeV2NextRequestReadBudget({
@@ -482,8 +544,8 @@ async function performRuntimeV2ProviderRequest(
     mutationToolAvailable: hasMutationTool,
     conversationHistoryMessages: standardConversation.length, unboundedConversationHistoryMessages: history.historyMessages, priorConversationTurns: history.priorTurns,
     approximateMessageChars,
-    approximateToolSchemaChars: JSON.stringify(providerTools).length, preferredValidationAvailable: !!preferredValidation,
-    allowedToolCount: providerTools.length, nativeToolCount: input.textEnvelope ? 0 : providerTools.length,
+    approximateToolSchemaChars: JSON.stringify(wireTools).length, preferredValidationAvailable: !!preferredValidation,
+    allowedToolCount: providerTools.length, nativeToolCount: wireTools.length,
     allowedToolNames: providerTools.map((tool) => tool.function.name),
     editorObservationTools: [...toolNames].filter(name => RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name)),
     projectBaselineFingerprint: input.ports.context.projectBaselineContext?.fingerprints.overall || null, toolChoice: effectiveToolChoice || null,
@@ -610,7 +672,7 @@ async function performRuntimeV2ProviderRequest(
     maxOutputTokens,
     providerTools,
     providerEffectFacts,
-    assembleExecuteRequest,
+    assembleExecuteRequest: activeExecuteRequestAssembler,
     projectMessages,
     measureMessages,
   });
@@ -641,7 +703,7 @@ async function performRuntimeV2ProviderRequest(
       requestSettings,
       wireCallbacks(rebuild ? "input_retry" : "initial"),
       input.signal,
-      input.textEnvelope ? [] : providerTools,
+      wireTools,
       maxOutputTokens,
       {
         usageOwner: input.command.run,
@@ -734,7 +796,7 @@ async function performRuntimeV2ProviderRequest(
           : requestSettings,
         wireCallbacks("reasoning_retry"),
         input.signal,
-        input.textEnvelope ? [] : providerTools,
+        wireTools,
         maxOutputTokens,
         {
           usageOwner: input.command.run,

@@ -33,6 +33,32 @@ function compactAssistantArguments(rawArgs: string): string {
   return JSON.stringify({ compactedFromChars: rawArgs.length });
 }
 
+/** Build the latest runtime acceptance receipt message appended at the
+ * conclude frontier so both live-prefix and compacted conclude requests
+ * ground final prose in the durable ledger. */
+export function buildRuntimeV2ConcludeReceiptMessage(
+  aggregate: TurnAggregateV1 | null,
+  language?: "zh" | "en",
+): AgentMessage | null {
+  if (!aggregate) return null;
+  const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
+  const summarySection = renderRuntimeV2AcceptanceSection(
+    facts,
+    language === "en" ? "en" : "zh",
+  );
+  if (!summarySection) return null;
+  return {
+    role: "system",
+    runtimeSystemOrigin: "main_runtime_v2",
+    content: [
+      language === "en"
+        ? "[Latest execution receipts for this turn] MAIN recorded these outcomes after the actions. Use them to resolve earlier status reports."
+        : "【本轮最新执行回执】以下由 MAIN 根据实际操作和检查结果生成。若早先的进度报告与回执冲突，以最新回执为准。",
+      summarySection,
+    ].join("\n"),
+  };
+}
+
 /** Build a compact, non-mutating conversation snapshot for `mode === "conclude"` so
  * large historical file reads and write payloads do not inflate the summary request
  * while keeping user instructions, guidance, and runtime acceptance facts intact. */
@@ -76,24 +102,9 @@ export function buildCompactRuntimeV2ConcludeConversation(input: {
     return message;
   });
 
-  if (!input.aggregate) return compacted;
-  const facts = deriveRuntimeV2TerminalAcceptanceFacts(input.aggregate);
-  const summarySection = renderRuntimeV2AcceptanceSection(
-    facts,
-    input.language === "en" ? "en" : "zh",
+  const receiptMessage = buildRuntimeV2ConcludeReceiptMessage(
+    input.aggregate,
+    input.language,
   );
-  if (!summarySection) return compacted;
-  return [
-    ...compacted,
-    {
-      role: "system",
-      runtimeSystemOrigin: "main_runtime_v2",
-      content: [
-        input.language === "en"
-          ? "[Latest execution receipts for this turn] MAIN recorded these outcomes after the actions. Use them to resolve earlier status reports."
-          : "【本轮最新执行回执】以下由 MAIN 根据实际操作和检查结果生成。若早先的进度报告与回执冲突，以最新回执为准。",
-        summarySection,
-      ].join("\n"),
-    },
-  ];
+  return receiptMessage ? [...compacted, receiptMessage] : compacted;
 }

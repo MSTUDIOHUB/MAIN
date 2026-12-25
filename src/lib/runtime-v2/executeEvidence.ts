@@ -43,7 +43,8 @@ export interface RuntimeV2ExecutePhaseTransition {
     | "validation_failed"
     | "delegated_mutation_active"
     | "delegated_mutation_committed"
-    | "contract_targets_pending";
+    | "contract_targets_pending"
+    | "contract_validation_pending";
 }
 
 export function hasPendingDirectExecutionContractTargets(

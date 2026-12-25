@@ -81,7 +81,6 @@ export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2Executio
         if (version === previousVersion && isRuntimeV2FileVersion(version)) {
           unchanged.push({ target, version });
         } else if (
-          mutationVersions.has(target) &&
           version !== previousVersion &&
           (isRuntimeV2FileVersion(version) || version === "deleted")
         ) {

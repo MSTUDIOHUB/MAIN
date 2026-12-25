@@ -148,6 +148,10 @@ export interface RuntimeV2LiveExecutionState {
   readOnlyCompaction?: import("./readOnlyHistory").ReadOnlyHistoryCompactionState;
   /** Consecutive reasoning-only output truncations observed in this run. */
   consecutiveReasoningTruncations: number;
+  /** Latest non-empty tool schema array sent during execute/validate so
+   * execute `mode: "conclude"` can keep the wire tool prefix stable for KV
+   * cache reuse while still logically closing tools. */
+  lastExecutedProviderTools?: readonly ToolDefinition[];
   /** Process-local truth used only if persisting the mutation completion
    * itself fails. The normal completion event remains the durable authority. */
   hasExecutedMutationEffect: boolean;
