@@ -607,3 +607,37 @@ test("retry latency is paired by command and excludes missing usage and incomple
     assert.equal(row.reasoningFallbackReuses, 1);
   }
 });
+
+test("pruned Runtime v2 logs with compacted payloads and command diagnostics remain analyzable", () => {
+  const turnId = "turn-pruned";
+  const runId = "run-pruned";
+  const cmdKey = `${runId}:validating:request_model:attempt-1:k1`;
+  const lines = [
+    `[1798000001.000] [info] [store.runtime_v2_ledger_committed] ${JSON.stringify({ turnId, runId, eventType: "run.started", elapsedMs: 42 })}`,
+    `[1798000001.050] [info] [store.runtime_v2_execute_admitted] ${JSON.stringify({ turnId, runId, strategy: "execute" })}`,
+    `[1798000001.100] [info] [store.runtime_v2_provider_request_opened] ${JSON.stringify({ turnId, runId, commandKey: cmdKey, phase: "validating" })}`,
+    `[1798000001.110] [info] [store.runtime_v2_context_prepared] ${JSON.stringify({ turnId, runId, commandKey: cmdKey, phase: "validating", mode: "execute", estimatedInputTokens: 12000, approximateToolSchemaChars: 4000, allowedToolNames: ["read_file", "run_command"], structuredActionRequired: false, effectPressureActionDecoding: false, decisionViewApplied: false, visibleSkillGuidanceWindows: 0, removedDecisionMessages: 0, stickyCompactionStatus: "reused" })}`,
+    `[1798000001.120] [info] [store.runtime_v2_provider_request_timing] ${JSON.stringify({ turnId, runId, commandKey: cmdKey, stage: "dispatched", attempt: "initial", dispatchCount: 1 })}`,
+    `[1798000001.500] [info] [store.runtime_v2_provider_context_audit] ${JSON.stringify({ schemaVersion: 1, processId: "proc-1", dispatchSequence: 1, turnId, runId, commandKey: cmdKey, lane: "main", dispatchedAt: 1798000001120, previousDispatchSequence: null, prefixChanges: [], estimatedInputTokens: 12000, estimates: { workspaceRules: 1000, skillCatalog: 500, skillBody: 0, mcpSchema: 0 }, messageCount: 4, toolCount: 2, mcpSchemaCount: 0 })}`,
+    `[1798000002.000] [info] [store.runtime_v2_provider_context_audit_settled] ${JSON.stringify({ schemaVersion: 1, processId: "proc-1", dispatchSequence: 1, turnId, runId, inputTokens: 11000, cachedInputTokens: 8000, outputTokens: 120, elapsedMs: 880, mcpSchemasWithoutCall: 0, estimatedMcpTokensWithoutCall: 0 })}`,
+    `[1798000002.010] [info] [store.runtime_v2_provider_wire_shape] ${JSON.stringify({ turnId, runId, commandKey: cmdKey, inputTokens: 11000, cachedInputTokens: 8000, outputTokens: 120 })}`,
+    `[1798000002.100] [info] [store.runtime_v2_tool_execution_started] ${JSON.stringify({ turnId, runId, commandKind: "execute_validation", toolName: "run_command" })}`,
+    `[1798000002.300] [info] [store.runtime_v2_tool_execution_completed] ${JSON.stringify({ turnId, runId, commandKind: "execute_validation", toolName: "run_command", commandKey: "val-1", status: "failed", ioElapsedMs: 200, exitCode: 1, cwd: "packages/app", errorExcerpt: "assertion failed", validationPassed: false })}`,
+    `[1798000002.400] [info] [store.runtime_v2_ledger_committed] ${JSON.stringify({ turnId, runId, eventType: "soft_signal.observed", signal: "repeat", elapsedMs: 25 })}`,
+    `[1798000002.500] [info] [store.runtime_v2_projection_published] ${JSON.stringify({ turnId, runId, audience: "final", projectionId: "final-1", storeDisposition: "projected", resultKind: "partial", reason: "validation_failed" })}`,
+  ];
+  const report = analyzeAgentRuntimeLog(lines.join("\n"));
+  assert.equal(report.runs.length, 1);
+  const run = report.runs[0];
+  assert.equal(run.workflowMode, "execute");
+  assert.equal(run.providerRequests, 1);
+  assert.equal(run.providerDispatches, 1);
+  assert.equal(run.validationToolCalls, 1);
+  assert.equal(run.validationFailures, 1);
+  assert.equal(run.committedMutations, 0);
+  assert.equal(run.softSignals, 1);
+  assert.equal(run.finalProjectionCount, 1);
+  assert.equal(run.terminalResultKind, "partial");
+  assert.equal(run.contextAudit.requests, 1);
+  assert.equal(run.contextAudit.cachedInputTokens, 8000);
+});

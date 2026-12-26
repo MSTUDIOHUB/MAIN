@@ -467,10 +467,136 @@ function formatEntry(entry: DebugLogEntry): string {
   return `[${entry.timestamp}] [${entry.level}] [${entry.source}] ${entry.message}`;
 }
 
+const CRITICAL_RUNTIME_V2_LEDGER_EVENTS = new Set([
+  "turn.admitted",
+  "run.started",
+  "phase.changed",
+  "soft_signal.observed",
+  "recovery.recorded",
+  "recovery.exhausted",
+  "validation.completed",
+  "run.completed",
+  "turn.completed",
+  "subagent.completed",
+  "work_plan.sealed",
+  "guidance.admitted",
+]);
+
+// Matches the optional rule/instruction files probed on workspace startup
+// (src/lib/projectBaseline.ts, src/lib/instructions.ts).
+const OPTIONAL_RULE_PROBE_PATHS = new Set([
+  "AGENTS.md",
+  "AGENT.md",
+  "CLAUDE.md",
+  ".github/copilot-instructions.md",
+  ".cursorrules",
+  ".cursor/rules",
+  ".MAIN/steering",
+  ".MAIN/rules",
+]);
+
+function parseDebugJsonRecord(message: string): Record<string, unknown> | null {
+  if (!message.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(message);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isFastElapsedMs(value: unknown, thresholdMs: number, inclusive = false): boolean {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return false;
+  return inclusive ? value <= thresholdMs : value < thresholdMs;
+}
+
+function hasDiagnosticFlag(payload: Record<string, unknown>): boolean {
+  return payload.error != null ||
+    payload.errorCode != null ||
+    payload.failureReasonCode != null ||
+    payload.fallback === true ||
+    payload.fallbackApplied === true;
+}
+
+function normalizeRelativeProbePath(value: string): string {
+  return value.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
 function isRoutineDebugEntry(entry: DebugLogEntry): boolean {
   if (entry.level === "warn" || entry.level === "error") return false;
   const source = String(entry.source || "");
   const message = String(entry.message || "");
+
+  if (source === "store.runtime_v2_model_schedule_committed") {
+    return true;
+  }
+
+  if (source === "store.runtime_v2_model_schedule_projection_returned") {
+    const payload = parseDebugJsonRecord(message);
+    if (!payload || payload.logTruncated === true || hasDiagnosticFlag(payload)) return false;
+    return isFastElapsedMs(payload.elapsedMs, 100, true);
+  }
+
+  if (source === "store.runtime_v2_ledger_committed") {
+    const payload = parseDebugJsonRecord(message);
+    if (!payload || payload.logTruncated === true || hasDiagnosticFlag(payload)) return false;
+    if (
+      typeof payload.eventType !== "string" ||
+      CRITICAL_RUNTIME_V2_LEDGER_EVENTS.has(payload.eventType) ||
+      payload.executionContractRevision != null ||
+      payload.rebasedConcurrentRuntime === true ||
+      payload.status === "failed"
+    ) {
+      return false;
+    }
+    return isFastElapsedMs(payload.elapsedMs, 200, false);
+  }
+
+  if (source === "store.runtime_v2_provider_request_timing") {
+    const payload = parseDebugJsonRecord(message);
+    if (!payload || payload.logTruncated === true || hasDiagnosticFlag(payload)) return false;
+    const stage = payload.stage;
+    if (typeof stage !== "string" || stage === "dispatched") return false;
+    if (stage === "lane_acquired") {
+      return isFastElapsedMs(payload.elapsedMs, 100, false);
+    }
+    if (stage === "first_chunk") {
+      return isFastElapsedMs(payload.elapsedMs, 500, false);
+    }
+    return stage === "provider_entered" ||
+      stage === "lane_requested" ||
+      stage === "first_model_progress" ||
+      stage === "first_public_text";
+  }
+
+  if (source === "store.runtime_v2_projection_published") {
+    const payload = parseDebugJsonRecord(message);
+    if (!payload || payload.logTruncated === true || hasDiagnosticFlag(payload)) return false;
+    if (payload.executionContractRevision != null) return false;
+    return payload.audience === "timeline" && payload.storeDisposition === "projected";
+  }
+
+  if (source === "store.runtime_v2_provider_normalized_shape") {
+    const payload = parseDebugJsonRecord(message);
+    if (!payload || payload.logTruncated === true || hasDiagnosticFlag(payload)) return false;
+    return Array.isArray(payload.diagnosticCodes) &&
+      payload.diagnosticCodes.length === 0 &&
+      Array.isArray(payload.explicitActionMarkers) &&
+      payload.explicitActionMarkers.length === 0;
+  }
+
+  if (
+    entry.level === "info" &&
+    (source === "read_file.finish" || source === "list_directory.finish")
+  ) {
+    const payload = parseDebugJsonRecord(message);
+    if (!payload || payload.logTruncated === true) return false;
+    return payload.errorCode === "READ_TARGET_NOT_FOUND" &&
+      typeof payload.path === "string" &&
+      OPTIONAL_RULE_PROBE_PATHS.has(normalizeRelativeProbePath(payload.path));
+  }
 
   if (
     source === "store.append_agent_message" ||

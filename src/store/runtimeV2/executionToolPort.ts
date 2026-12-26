@@ -83,6 +83,92 @@ import { RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "../../lib/runtime-v2/execut
 import { executeRuntimeV2FileAssertions } from "./executionFileAssertions";
 import { preflightRuntimeV2ContractValidators } from "./executionValidationCommand";
 
+const MAX_COMMAND_ERROR_EXCERPT_CHARS = 320;
+const ANSI_ESCAPE_PATTERN = /\x1b\[[0-9;]*[a-zA-Z]/g;
+
+function workspaceRelativeLogCwd(rawCwd: unknown, workspace: string | undefined): string | undefined {
+  if (typeof rawCwd !== "string") return undefined;
+  const trimmed = rawCwd.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+  const isAbsolute = normalized.startsWith("/") || /^[a-zA-Z]:(?:\/|$)/.test(normalized);
+  if (!isAbsolute) {
+    return normalized.replace(/^\.\/+/, "") || ".";
+  }
+  const base = workspace?.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!base) return undefined;
+  const cmpCwd = /^[a-zA-Z]:/.test(normalized) ? normalized.toLowerCase() : normalized;
+  const cmpBase = /^[a-zA-Z]:/.test(base) ? base.toLowerCase() : base;
+  if (cmpCwd === cmpBase) return ".";
+  if (cmpCwd.startsWith(`${cmpBase}/`)) {
+    return normalized.slice(base.length + 1) || ".";
+  }
+  return undefined;
+}
+
+function sanitizeCommandErrorExcerpt(
+  parsedResult: Record<string, unknown> | null,
+  rawOutput: unknown,
+  workspace: string | undefined,
+): string | undefined {
+  const candidates = [
+    parsedResult?.stderr,
+    parsedResult?.stdout,
+    parsedResult?.error,
+    parsedResult?.message,
+    parsedResult ? undefined : rawOutput,
+  ];
+  const raw = candidates.find((entry) => typeof entry === "string" && entry.trim().length > 0);
+  if (typeof raw !== "string") return undefined;
+  let cleaned = raw
+    .replace(ANSI_ESCAPE_PATTERN, "")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  const ws = workspace?.trim().replace(/\/+$/, "");
+  if (ws) {
+    cleaned = cleaned.split(ws).join(".");
+    const wsBackslash = ws.replace(/\//g, "\\");
+    if (wsBackslash !== ws) cleaned = cleaned.split(wsBackslash).join(".");
+  }
+  cleaned = cleaned
+    .replace(/Bearer\s+[\w.+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/("(?:authorization|api[-_]?key|x-api-key|token|password|secret)"\s*:\s*)"[^"]*"/gi, "$1\"[REDACTED]\"")
+    .replace(/((?:authorization|api[-_]?key|x-api-key|token|password|secret)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
+  if (cleaned.length > MAX_COMMAND_ERROR_EXCERPT_CHARS) {
+    cleaned = `${cleaned.slice(0, MAX_COMMAND_ERROR_EXCERPT_CHARS - 1)}…`;
+  }
+  return cleaned;
+}
+
+function buildCommandLogDiagnostics(input: {
+  readonly commandKind: string;
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  readonly nativeCommand: Record<string, unknown> | null;
+  readonly rawOutput: unknown;
+  readonly workspace: string | undefined;
+  readonly semanticStatus: string;
+}): Record<string, unknown> {
+  if (input.toolName !== "run_command" && input.commandKind !== "execute_validation") {
+    return {};
+  }
+  const parsed = input.nativeCommand ?? parseResultRecord(input.rawOutput);
+  const exitCode = typeof parsed?.exitCode === "number" && Number.isFinite(parsed.exitCode)
+    ? parsed.exitCode
+    : undefined;
+  const cwd = workspaceRelativeLogCwd(input.args.cwd, input.workspace);
+  const errorExcerpt = input.semanticStatus === "failed"
+    ? sanitizeCommandErrorExcerpt(parsed, input.rawOutput, input.workspace)
+    : undefined;
+  return {
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(errorExcerpt !== undefined ? { errorExcerpt } : {}),
+  };
+}
+
 export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
   return withRuntimeV2ModelReceipt(ports, {
     async execute({ command, signal }) {
@@ -493,6 +579,16 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           content: guidance ? guidance + "\n" + modelReceiptText : modelReceiptText,
           runtimeToolReceipt: authorization.approvalRequiredCapability ? "user_approved" : "executed",
         });
+        const evidenceVersions = completion.type === "tool.completed"
+          ? completion.evidence.map((entry) => ({
+              kind: entry.kind,
+              target: entry.target,
+              version: entry.version,
+            }))
+          : [];
+        const mutationCommitted = effectCommitted && effectKind === "workspace_change";
+        const validationPassed = completion.type === "validation.completed" ? completion.passed : null;
+        const executionContractRevision = recordedContract?.receipt.revision ?? null;
         input.logStoreEvent("runtime_v2_tool_execution_completed", {
           turnId: command.run.turnId,
           runId: command.run.runId,
@@ -507,20 +603,23 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           ioElapsedMs: input.now() - ioStartedAt,
           ...(typeof nativeCommand?.durationMs === "number" ? { processDurationMs: nativeCommand.durationMs } : {}),
           ...(nativeCommand && outcome.failureReasonCode ? { failureReasonCode: outcome.failureReasonCode } : {}),
-          effectKind: effectKind ?? null,
+          ...buildCommandLogDiagnostics({
+            commandKind: command.kind,
+            toolName,
+            args,
+            nativeCommand,
+            rawOutput,
+            workspace: input.context.runWorkspace,
+            semanticStatus,
+          }),
+          ...(effectKind ? { effectKind } : {}),
           ...runtimeV2EditorConsoleDebugSummary(completion.type === "tool.completed" ? completion.editorConsole : undefined),
-          mutationCommitted: effectCommitted && effectKind === "workspace_change",
-          effectCommitted,
-          validationPassed: completion.type === "validation.completed" ? completion.passed : null,
-          executionContractRevision: recordedContract?.receipt.revision ?? null,
+          ...(mutationCommitted ? { mutationCommitted: true } : {}),
+          ...(effectCommitted ? { effectCommitted: true } : {}),
+          ...(validationPassed !== null ? { validationPassed } : {}),
+          ...(executionContractRevision !== null ? { executionContractRevision } : {}),
           ...(recordedContract ? { requiredValidationCount: recordedContract.receipt.contract.validations.length } : {}),
-          evidenceVersions: completion.type === "tool.completed"
-            ? completion.evidence.map((entry) => ({
-                kind: entry.kind,
-                target: entry.target,
-                version: entry.version,
-              }))
-            : [],
+          ...(evidenceVersions.length > 0 ? { evidenceVersions } : {}),
           ...(navigation ? { navigationReason: rawOutput.reason, symbolCount: rawOutput.symbols?.length ?? 0, resultChars: content.length } : {}),
         });
         notifyRuntimeV2WorkspaceGitStatusMayChange({ ports: input, command, completion, effectKind, status: semanticStatus });
