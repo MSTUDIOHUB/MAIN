@@ -15,6 +15,50 @@
 }
 .sidebar-chat-icon { color: var(--surface-text-subtle); }
 [aria-current] .sidebar-chat-icon { color: var(--accent-light); }
+
+/* Auto-hide scrollbars for sidebar workspace and chat lists: hidden at rest,
+   revealed on hover, keyboard focus-visible, or active scroll. Avoid animating
+   scrollbar-color due to WebKit flicker. */
+.sidebar-auto-scrollbar {
+  --sidebar-scrollbar-thumb: transparent;
+  --sidebar-scrollbar-track: transparent;
+  scrollbar-width: thin;
+  scrollbar-color: var(--sidebar-scrollbar-thumb) var(--sidebar-scrollbar-track);
+}
+
+.sidebar-auto-scrollbar:is(:hover, :has(:focus-visible), [data-scrolling="true"]) {
+  --sidebar-scrollbar-thumb: var(--surface-scrollbar);
+}
+
+@media (prefers-contrast: more) {
+  .sidebar-auto-scrollbar:is(:hover, :has(:focus-visible), [data-scrolling="true"]) {
+    --sidebar-scrollbar-thumb: var(--surface-text);
+  }
+}
+
+@supports not (scrollbar-color: auto) {
+  .sidebar-auto-scrollbar {
+    scrollbar-width: auto;
+  }
+
+  .sidebar-auto-scrollbar::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .sidebar-auto-scrollbar::-webkit-scrollbar-track {
+    background: var(--sidebar-scrollbar-track);
+  }
+
+  :is(:root, [data-theme]) .sidebar-auto-scrollbar::-webkit-scrollbar-thumb {
+    background: var(--sidebar-scrollbar-thumb);
+    border-radius: 3px;
+  }
+
+  :is(:root, [data-theme]) .sidebar-auto-scrollbar:is(:hover, :has(:focus-visible), [data-scrolling="true"])::-webkit-scrollbar-thumb:hover {
+    background: var(--surface-scrollbar-hover);
+  }
+}
 :root { --workbench-header-height: 52px; }
 [data-workbench-panel="chat"] { container: conversation / inline-size; }
 [data-workbench-panel="chat"] .main-conversation-header {

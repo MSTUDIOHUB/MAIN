@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type UIEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   IconBook,
   IconCanvas,
@@ -238,6 +238,28 @@ export default function Sidebar({
   onStartResizing,
 }: SidebarProps) {
   const sidebarRef = useRef<HTMLDivElement | null>(null);
+  const autoHideScrollTimersRef = useRef<Map<HTMLElement, number>>(new Map());
+  const handleAutoHideScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
+    const container = event.currentTarget;
+    container.dataset.scrolling = "true";
+    const timers = autoHideScrollTimersRef.current;
+    const existing = timers.get(container);
+    if (existing !== undefined) window.clearTimeout(existing);
+    timers.set(
+      container,
+      window.setTimeout(() => {
+        delete container.dataset.scrolling;
+        timers.delete(container);
+      }, 900),
+    );
+  }, []);
+  useEffect(() => {
+    const timers = autoHideScrollTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
   const surfaceMenuRef = useRef<HTMLDivElement>(null);
   const surfaceMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const surfaceMenuPanelRef = useRef<HTMLDivElement>(null);
@@ -1401,7 +1423,11 @@ export default function Sidebar({
       </div>
 
       <div ref={sidebarSplitContainerRef} className="flex min-h-0 flex-1 flex-col px-3 pb-4 pt-1">
-        <div className="min-h-[120px] flex-1 overflow-y-auto pr-1">
+        <div
+          data-testid="sidebar-workspace-list"
+          onScroll={handleAutoHideScroll}
+          className="sidebar-auto-scrollbar min-h-[120px] flex-1 overflow-y-auto pr-1"
+        >
           <div className="space-y-2">
             {workspaceEntries.length === 0 ? (
               <div className="mx-1 rounded-lg border border-dashed border-[#27272a] px-3 py-6 text-center text-[11px] leading-relaxed text-[#71717a]">
@@ -1569,9 +1595,11 @@ export default function Sidebar({
             </div>
 
             <div
+              data-testid="sidebar-chat-list"
               role="region"
               aria-label={config.language === "en" ? "Chat sessions" : "聊天会话"}
-              className="space-y-0.5 overflow-y-auto pr-1"
+              onScroll={handleAutoHideScroll}
+              className="sidebar-auto-scrollbar space-y-0.5 overflow-y-auto pr-1"
               style={{ height: `${chatSectionHeight}px` }}
             >
               {sortedGlobalSessions.length === 0 ? (
