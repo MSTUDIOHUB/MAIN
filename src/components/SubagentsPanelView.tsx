@@ -58,12 +58,12 @@ type Job = {
 };
 
 function taskStyle({ run, zh }: Job) {
-  switch (run.workItem?.taskKind ?? run.role) {
-    case "implement": case "worker": return { Glyph: IconCode, label: zh ? "实现" : "Build" };
+  switch (run.workItem?.taskKind ?? run.taskKind ?? run.role) {
+    case "实现负责人": case "Implementation owner": case "implement": case "worker": return { Glyph: IconCode, label: zh ? "实现" : "Build" };
     case "validate": case "tester": return { Glyph: IconTestTube, label: zh ? "验证" : "Test" };
     case "review": case "reviewer": return { Glyph: IconShield, label: zh ? "审查" : "Review" };
     case "只读调查": case "Read-only investigation": case "explore": case "explorer": return { Glyph: IconSearch, label: zh ? "调查" : "Explore" };
-    default: return { Glyph: IconSubagent, label: run.role };
+    default: return { Glyph: null, label: run.role };
   }
 }
 
@@ -90,6 +90,9 @@ function Wave() {
 function TaskRow({ job, selected, onSelect }: { job: Job; selected: boolean; onSelect: () => void }) {
   const { run, zh } = job;
   const { Glyph, label } = taskStyle(job);
+  const access = run.workItem?.accessMode ?? run.accessMode;
+  const accessLabel = access === "read" ? zh ? "只读" : "Read-only"
+    : access === "write" ? zh ? "范围内写入" : "Scoped write" : undefined;
   const firstClause = run.objective.split(/[，。；\n]/, 1)[0].trim();
   const purpose = firstClause.length >= 10 ? firstClause : run.objective;
   const active = isSubagentActiveStatus(run.status);
@@ -98,7 +101,10 @@ function TaskRow({ job, selected, onSelect }: { job: Job; selected: boolean; onS
   return (
     <button type="button" data-testid={`subagent-list-item-${run.id}`} data-subagent-section={active ? "active" : "done"}
       className="sa-row" aria-pressed={selected} onClick={onSelect} title={run.objective}>
-      <span className="sa-avatar"><Glyph className="size-[18px]" /></span>
+      <span className="sa-avatar" title={[label, accessLabel].filter(Boolean).join(" · ")}>
+        <IconSubagent closed={!!run.closedAt} />
+        {Glyph && <span className="sa-role-badge" aria-hidden="true"><Glyph className="sa-role-icon" /></span>}
+      </span>
       <span className="sa-row-body">
         <span className="sa-line">
           <strong className="truncate">{run.name}</strong>
@@ -159,7 +165,7 @@ export default function SubagentsPanelView({
   return (
     <div className="sa-panel" data-testid="subagents-panel">
       <header className="sa-header">
-        <IconSubagent className="sa-logo" />
+        <IconSubagent className="sa-logo size-4" />
         <h2>{zh ? "子智能体" : "Subagents"}</h2>
         {selected && (
           <button type="button" className="sa-fold" onClick={() => setFolded(!folded)} aria-expanded={!folded}>

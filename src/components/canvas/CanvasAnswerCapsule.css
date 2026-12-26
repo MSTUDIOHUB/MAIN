@@ -5,18 +5,22 @@
 }
 .canvas-result-dock {
   flex: none;
-  width: 100%;
-  margin: auto auto 0;
-  border-radius: 15px;
+  /* The transcript is centered and may be narrower than the chat pane. */
+  --canvas-covered: clamp(0px, var(--chat-drawer-inset, 0px) + 20px - (100cqi - 100%) / 2, var(--chat-drawer-inset, 0px));
+  width: calc(100% - var(--canvas-covered));
+  margin: auto auto 0 0;
+  border-radius: 16px;
   box-shadow: 0 8px 24px #00000012;
 }
 .canvas-result {
   display: grid;
   gap: 12px;
-  padding: 15px 16px 16px;
+  padding: 16px;
+  container: capsule / inline-size;
+  grid-template-columns: minmax(0, 1fr);
   color: var(--surface-text);
-  border: 1px solid color-mix(in srgb, var(--surface-border) 88%, var(--surface-text) 12%);
-  border-radius: 15px;
+  border: 1px solid var(--surface-border);
+  border-radius: 16px;
   background: var(--surface-2);
   line-height: 1.55;
   text-align: left;
@@ -32,11 +36,12 @@
 }
 .canvas-result-head {
   min-width: 0;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--surface-text-muted);
+  font-size: max(14px, 1em);
+  font-weight: 600;
+  color: var(--surface-text-strong);
+  flex-wrap: wrap;
 }
-.canvas-result-head > span { flex: 1; }
+.canvas-result-head > span { flex: 1 1 8em; min-width: 0; overflow-wrap: anywhere; }
 .canvas-result-pages {
   flex-shrink: 0;
   gap: 3px;
@@ -51,8 +56,8 @@
 }
 .canvas-result-head button {
   border-radius: 7px;
-  width: 24px;
-  height: 24px;
+  width: var(--capsule-hit);
+  height: var(--capsule-hit);
 }
 .canvas-result-head button:hover { background: var(--surface-4); color: var(--surface-text-strong); }
 .canvas-result p {
@@ -65,24 +70,27 @@
   font-size: 13px;
 }
 .canvas-result .canvas-result-open {
-  min-height: 36px;
+  min-height: var(--capsule-action);
   border-radius: 9px;
-  background: var(--surface-text-strong);
-  color: var(--surface-0);
+  justify-self: end;
+  padding: 6px 14px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: 13px;
   font-weight: 620;
 }
-.canvas-result-open:hover { background: var(--surface-text); }
+.canvas-result-open:hover { filter: brightness(.94); }
 .canvas-result[data-current] {
   display: flex;
   align-items: center;
-  border-radius: 11px;
+  flex-wrap: wrap;
+  border-radius: 16px;
   padding: 8px 10px;
   gap: 6px;
 }
-.canvas-result[data-current] .canvas-result-head { flex: 1; }
+.canvas-result[data-current] .canvas-result-head { flex: 1 1 14em; }
 .canvas-result[data-current] .canvas-result-open {
-  min-height: 26px;
+  min-height: var(--capsule-hit);
   background: transparent;
   color: var(--accent-light);
   padding-inline: 4px;

@@ -432,7 +432,8 @@ test("approval requires matching plan text and structured questions retain selec
       artifactPaths: [], markdownPreview: "", markdownTruncated: false, identity: { requestId: "p" },
     } });
   });
-  await expect(page.getByText("批准并执行")).toBeDisabled();
+  await expect(page.getByTestId("plan-review-capsule-approve")).toBeDisabled();
+  await expect(page.getByTestId("plan-approve-button")).toHaveCount(0);
   await page.evaluate(async () => {
     const { socket } = window.fixture;
     const questionnaire = {
@@ -468,16 +469,17 @@ test("feedback revises only the displayed plan, with a separate explicit approva
   }), { rev, seq });
   await show(2, 2);
   const dock = page.getByTestId("approval-dock-plan");
-  const approve = dock.getByText("批准并执行");
-  const revise = dock.getByText("补充或修改");
-  await expect(approve).toBeEnabled();
+  const review = dock.getByTestId("plan-review-capsule-approve");
+  const revise = dock.getByTestId("plan-adjust-submit");
+  await expect(review).toBeEnabled();
+  await dock.getByTestId("plan-adjust-open").click();
   await expect(revise).toBeDisabled();
   await dock.getByLabel("计划修改意见").fill("  先补充验收标准  ");
-  await expect(approve).toBeDisabled();
+  await expect(review).toBeDisabled();
   await dock.getByText("查看计划").click();
   await expect(page.getByRole("heading", { name: "版本 2" })).toBeVisible();
   await page.getByRole("button", { name: "关闭右侧面板" }).click();
-  await expect(approve).toBeDisabled();
+  await expect(review).toBeDisabled();
   await revise.click();
   const decision = async n => {
     await page.waitForFunction(n => window.fixture.frames.filter(m => m.type === "plan_review_decision").length === n, n);
@@ -489,11 +491,21 @@ test("feedback revises only the displayed plan, with a separate explicit approva
   assert.equal(first.identity.artifactHash, "version-2");
   await page.evaluate(commandId => window.fixture.socket.payload({ type: "command_ack", commandId, ok: true }), first.commandId);
   await show(3, 3);
-  await expect(dock.getByLabel("计划修改意见")).toHaveValue("");
-  await approve.click();
+  await expect(dock.getByLabel("计划修改意见")).toHaveCount(0);
+  await review.click();
+  const dialog = page.getByTestId("plan-approval-dialog");
+  await expect(dialog.getByRole("heading", { name: "版本 3" })).toBeVisible();
+  await show(4, 4);
+  await expect(dialog).toHaveCount(0);
+  await review.click();
+  await expect(dialog.getByRole("heading", { name: "版本 4" })).toBeVisible();
+  await dialog.getByText("稍后审阅").click();
+  await expect(review).toBeFocused();
+  await review.click();
+  await dialog.getByTestId("plan-approve-button").click();
   const second = await decision(2);
   assert.equal(second.decision, "approve");
-  assert.equal(second.identity.artifactHash, "version-3");
+  assert.equal(second.identity.artifactHash, "version-4");
   assert.equal(second.feedback, undefined);
 });
 
@@ -1230,7 +1242,13 @@ test("the shield uses the selected session and confirmed host state, pending act
   const once = page.getByTestId("execution-capsule-tool-approve-once");
   const accept = page.getByTestId("execution-capsule-tool-approve-session");
   await expect(once).toBeVisible();
+  const scope = page.getByTestId("capsule-auto-review");
+  await expect(scope).not.toBeChecked();
+  await expect(accept).toHaveCount(0);
+  await scope.check();
+  await expect(once).toHaveCount(0);
   await expect(accept).toBeVisible();
+  assert.equal(await page.evaluate(() => window.fixture.frames.some(f => f.type === "tool_permission_decision")), false);
   await expect(accept).toBeInViewport();
   if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "approval.png" });
   await page.getByText("查看变更", { exact: true }).click();
@@ -1265,6 +1283,9 @@ test("execution consent on a paused run reaches the phone and resumes by identit
     } });
     return identity;
   });
+  await expect(page.getByRole("button", { name: "直接执行本轮" })).toBeVisible();
+  await page.getByTestId("capsule-auto-review").check();
+  assert.equal(await page.evaluate(() => window.fixture.frames.some(f => f.type === "resolve_run_decision")), false);
   await page.getByRole("button", { name: "开启自动审查并执行" }).click();
   await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "resolve_run_decision"));
   const cmd = await page.evaluate(() => window.fixture.frames.find(f => f.type === "resolve_run_decision"));
@@ -1579,10 +1600,11 @@ test("phone Capsule shows live feedback history, latest tool and task changes ac
   await page.getByRole("button", { name: "Diff", exact: true }).click();
   await expect(page.locator(".pane:visible")).toHaveCount(3);
   await expect(page.locator(".diff-lines")).toBeVisible();
-  await get("capsule-tasks-toggle").click();
-  const tracking = get("tasks-progress-popover");
-  const task = id => tracking.locator('[data-task-id="' + id + '"]');
-  await expect(tracking.locator("[data-task-id]")).toHaveCount(3);
+  await expect(get("capsule-tasks-toggle")).toHaveCount(0);
+  await expect(get("tasks-progress-popover")).toHaveCount(0);
+  const tracking = get("turn-task-progress-card").last();
+  const task = id => tracking.getByTestId("turn-task-item").filter({ hasText: taskProgress.tasks.find(t => t.id === id).text });
+  await expect(tracking.getByTestId("turn-task-item")).toHaveCount(3);
   await expect(task("fix")).toHaveAttribute("data-task-status", "in_progress");
   const [inspect, fix, check] = taskProgress.tasks;
   await publish({ upsertBlocks: [{ ...verify, taskProgress: { ...taskProgress, currentPlanTaskId: check.id,
@@ -1590,11 +1612,9 @@ test("phone Capsule shows live feedback history, latest tool and task changes ac
   } }] });
   await expect(task("fix")).toHaveAttribute("data-task-status", "applied");
   await expect(task("verify")).toHaveAttribute("data-task-status", "in_progress");
-  await expect(get("execution-capsule-current-plan-task")).toHaveAttribute("data-task-id", check.id);
+  await expect(get("execution-capsule-current-plan-task")).toHaveCount(0);
   await expect(task("verify")).toContainText(check.text);
-  await capture("tracking-768", tracking);
-  await page.getByRole("button", { name: "关闭任务跟踪" }).click();
-  await expect(tracking).toBeHidden();
+  await capture("timeline-tasks-768", tracking);
   await page.getByRole("button", { name: "关闭右侧面板" }).click();
   await get("capsule-collapse").click();
   await expect(capsule).toHaveClass(/collapsed-ring/);
@@ -1607,6 +1627,109 @@ test("phone Capsule shows live feedback history, latest tool and task changes ac
   await expect(primary).toHaveText(feedback.content);
   await capture("restored-320");
   assert.equal(await page.evaluate(() => window.fixture.connections), 1);
+});
+
+test("phone verification offers one Stop and submits the chosen outcome for that request", async t => {
+  const { page, get, current, publish, target, resize } = await openCapsule(t);
+  await resize(320);
+  const identity = {
+    sessionKey: target.sessionKey, turnId: current.turnId, runId: current.runId,
+    requestId: "verify", status: "pending", optionValues: ["recheck", "continue", "stop"],
+    executionBlocker: { sessionEpoch: target.sessionEpoch }, allowCustomReply: false,
+  };
+  await publish({ activeActionRequest: {
+    ...identity, identity, kind: "user_choice", title: "自动验收尚未完成",
+    verification: { verified: "已写入文件。", pending: "等待验收。", next: "选择保留修改并结束" },
+  } });
+  const dock = get("approval-dock-choice");
+  const stop = dock.getByRole("button", { name: "选择结束方式" });
+  await expect(dock.locator("[data-action=stop]")).toHaveCount(1);
+  await expect(dock).not.toContainText("保留修改并结束");
+  await stop.tap();
+  const dialog = page.getByRole("dialog", { name: "选择结束方式" });
+  await expect(get("capsule-confirm-stop")).toBeDisabled();
+  await expect(dialog.getByRole("radio", { name: "保留修改并结束" })).not.toBeChecked();
+  await dialog.getByRole("radio", { name: "取消本轮" }).check();
+  await expect(get("capsule-confirm-stop")).toHaveAccessibleName("取消本轮");
+  await get("capsule-confirm-stop").tap();
+  await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "user_choice_decision"));
+  const commands = await page.evaluate(() => window.fixture.frames.filter(f =>
+    f.type === "user_choice_decision" || f.type === "stop_generation"));
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].optionValue, "stop");
+  assert.deepEqual(commands[0].identity, identity);
+});
+
+test("touch approval scopes never carry over and the stop icon confirms the current turn only", async t => {
+  const { page, get, capsule, publish, current, target, tool, resize } = await openCapsule(t);
+  const ask = (requestId, epoch = target.sessionEpoch) => publish({
+    capsule: { ...current, feedback: null, status: "awaiting_permission", line: { title: "等待审批" } },
+    activeActionRequest: {
+      kind: "tool_permission", status: "pending", toolName: "edit_file", requestId,
+      risk: "workspace_write", target: "src/components/ChatArea.tsx", requiresPerCallOnly: false,
+      identity: { sessionKey: target.sessionKey, sessionEpoch: epoch, turnId: current.turnId,
+        runId: current.runId, taskId: tool.id, requestId },
+    },
+  });
+  const actions = () => page.evaluate(() => window.fixture.frames.filter(f =>
+    f.type === "tool_permission_decision" || f.type === "stop_generation"));
+  const stop = get("execution-capsule-tool-cancel-turn");
+  const confirm = get("capsule-confirm-stop");
+  const dialog = page.getByRole("dialog", { name: "结束本轮" });
+  const scope = get("capsule-auto-review");
+  await resize(320);
+  await ask("stale", "another-epoch");
+  await expect(capsule).toHaveAttribute("data-request-id", "stale");
+  await expect(stop).toHaveCount(0);
+  await ask("one");
+  await expect(stop).toHaveText("");
+  await expect(stop).toHaveAccessibleName("结束本轮");
+  await expect(stop).toHaveAttribute("aria-haspopup", "dialog");
+  await expect(stop).toHaveCSS("color", "rgb(255, 255, 255)");
+  await expect(stop).toHaveCSS("border-radius", "50%");
+  for (const width of [280, 320, 344, 390, 480, 535, 320]) {
+    await resize(width);
+    await expect(stop).toBeEnabled();
+    assert.deepEqual(await capsule.evaluate(el => {
+      const scroll = el.querySelector(".agent-explanation-scroll-container");
+      const bar = el.querySelector(".capsule-actions");
+      const items = Array.from(bar.querySelectorAll("button"), b => b.getBoundingClientRect());
+      return {
+        fits: [scroll, bar].every(n => n.scrollWidth <= n.clientWidth + 1),
+        hit: items.length === 3 && items.every(r => r.width >= 44 && r.height >= 44),
+        separated: items.every((a, i) => items.slice(i + 1).every(b =>
+          a.right <= b.left || a.bottom <= b.top || b.right <= a.left || b.bottom <= a.top)),
+      };
+    }), { fits: true, hit: true, separated: true });
+  }
+  await scope.check();
+  await expect(get("execution-capsule-tool-approve-session")).toBeEnabled();
+  await stop.tap();
+  await expect(dialog).toContainText("当前工具请求不会获批");
+  await expect(confirm).toHaveText("");
+  await expect(confirm).toHaveCSS("border-radius", "50%");
+  await dialog.getByText("返回").tap();
+  await expect(stop).toBeFocused();
+  await expect(scope).toBeChecked();
+  await stop.tap();
+  await page.touchscreen.tap(4, 4);
+  await expect(dialog).toHaveCount(0);
+  await stop.tap();
+  await ask("two");
+  await expect(capsule).toHaveAttribute("data-request-id", "two");
+  await expect(dialog).toHaveCount(0);
+  await expect(scope).not.toBeChecked();
+  await stop.scrollIntoViewIfNeeded();
+  if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "phone-320.png" });
+  await stop.tap();
+  await expect(confirm).toBeEnabled();
+  if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "phone-stop.png" });
+  assert.deepEqual(await actions(), []);
+  await confirm.tap();
+  await expect.poll(async () => (await actions()).length).toBe(1);
+  const [sent] = await actions();
+  assert.equal(sent.type, "stop_generation");
+  assert.deepEqual(sent.target, target);
 });
 
 test("phone Capsule reopens on a new approval and clears prior feedback, tasks and dialogs between turns", async t => {
@@ -1655,9 +1778,9 @@ test("phone Capsule reopens on a new approval and clears prior feedback, tasks a
   await expect(get("effective-progress-popover")).toBeHidden();
   await expect(get("capsule-primary-feedback")).toHaveCount(0);
   await expect(get("capsule-primary-status")).toContainText(run.line.target);
-  await get("capsule-tasks-toggle").click();
-  const tracking = get("tasks-progress-popover");
-  await expect(tracking.locator("[data-task-id]")).toHaveCount(1);
+  await expect(get("capsule-tasks-toggle")).toHaveCount(0);
+  const tracking = get("turn-task-progress-card").last();
+  await expect(tracking.getByTestId("turn-task-item")).toHaveCount(1);
   await expect(tracking).toContainText(check.text);
   await expect(tracking).not.toContainText(taskProgress.tasks[0].text);
   await publish({ isGenerating: false, canGuide: false, stopTarget: null, guidanceTarget: null, capsule: null, upsertBlocks: [
@@ -1666,7 +1789,7 @@ test("phone Capsule reopens on a new approval and clears prior feedback, tasks a
       taskProgress: { turnId: next.turnId, tasks: [{ ...check, status: "completed" }], isLive: false, turnStatus: "completed" } },
   ] });
   await expect(page.getByText("订单回归测试通过。", { exact: true })).toBeVisible();
-  await expect(tracking).toBeHidden();
+  await expect(get("tasks-progress-popover")).toHaveCount(0);
   await expect(capsule).toHaveCount(0);
   await expect(get("turn-task-progress-card").last()).toContainText(check.text);
   await expect(get("composer-send-button")).toBeInViewport();

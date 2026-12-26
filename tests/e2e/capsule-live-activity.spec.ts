@@ -579,7 +579,7 @@ test("Plan from the composer reuses a confirmed answer and sends feedback into a
     });
     io.finish(4);
   }, scenePath);
-  await expect(page.getByRole("button", { name: "审阅并批准", exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "审阅计划", exact: true }).first()).toBeVisible();
   await expect(form).toHaveCount(0);
   await expect(history).toHaveCount(1);
   const events = await page.evaluate(() => (window as any).__CODELY_E2E__.readOnlySnapshot().aggregate.events);
@@ -593,7 +593,7 @@ test("Plan from the composer reuses a confirmed answer and sends feedback into a
   const review = page.getByTestId("plan-review-capsule");
   const priorTurnId = await review.getAttribute("data-turn-id");
   const priorRequestId = await review.getAttribute("data-request-id");
-  await expect(page.getByRole("button", { name: "审阅并批准", exact: true })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "审阅计划", exact: true })).toHaveCount(1);
   await review.getByTestId("plan-review-capsule-approve").click();
   const dialog = page.getByTestId("plan-approval-dialog");
   await expect(dialog).toHaveAttribute("data-request-id", priorRequestId!);

@@ -162,6 +162,8 @@ export function reconcileRuntimeV2SubagentEvents(
           parentTurnId: run.turnId,
           threadId: run.sessionKey,
           name: subagentDisplayName(job),
+          taskKind: job.taskKind,
+          accessMode: job.accessMode,
           role: job.role || (
             implementation
               ? language === "zh" ? "实现负责人" : "Implementation owner"

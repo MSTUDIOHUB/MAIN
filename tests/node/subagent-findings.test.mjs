@@ -49,6 +49,16 @@ function fixture({ legacy = false, delivered = true } = {}) {
   return { runtimeEvents, checkpoint };
 }
 
+test("panel records preserve the scheduled task and access independently of the role name", () => {
+  const scheduled = { ...job, status: "queued", role: "Helper", accessMode: "read" };
+  const aggregate = { run: { identity: parent }, subagents: [scheduled],
+    events: [{ type: "subagents.scheduled", run: parent, jobs: [scheduled] }] };
+  const [record] = projectSubagentRuns(reconcileRuntimeV2SubagentEvents([], aggregate, {}, "en"));
+  assert.equal(record.role, "Helper");
+  assert.equal(record.taskKind, "review");
+  assert.equal(record.accessMode, "read");
+});
+
 test("the panel derives complete delivered findings without persisting another report or promoting shared citations", () => {
   const { runtimeEvents, checkpoint } = fixture();
   const [record] = projectSubagentRuns(runtimeEvents, { turn: checkpoint });

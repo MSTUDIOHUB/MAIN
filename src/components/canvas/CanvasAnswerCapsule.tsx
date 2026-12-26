@@ -67,7 +67,7 @@ export default function CanvasAnswerCapsule({ language, blocks, source, onOpen, 
     data-message-id={source.messageId} data-current={active || undefined} aria-label={answer.title}>
     <div className="canvas-result-head">
       <IconCanvas className="size-4" aria-hidden="true" />
-      <span className="truncate" title={answer.title}>{zh ? "画布" : "Canvas"} · {answer.title}</span>
+      <span className="canvas-result-title" title={answer.title}>{zh ? "画布" : "Canvas"} · {answer.title}</span>
       {blocks.length > 1 && <div className="canvas-result-pages">
         <button type="button" aria-label={zh ? "上一个可视化回答" : "Previous visual"}
           onClick={() => changePage((index + blocks.length - 1) % blocks.length)}>
@@ -79,14 +79,14 @@ export default function CanvasAnswerCapsule({ language, blocks, source, onOpen, 
           <IconChevronRight className="size-3.5" />
         </button>
       </div>}
-      {onDismiss && <button type="button" title={zh ? "收回到原回复" : "Move to reply"} onClick={onDismiss}>
+      {onDismiss && <button type="button" aria-label={zh ? "收回到原回复" : "Move to reply"} title={zh ? "收回到原回复" : "Move to reply"} onClick={onDismiss}>
         <IconClose className="size-3.5" />
       </button>}
     </div>
     {!active && <p aria-live="polite">{describe(answer, zh)}</p>}
-    <button type="button" className="canvas-result-open" data-testid="open-canvas-answer"
+    <button type="button" className={active ? "canvas-result-open" : "canvas-result-open theme-plan-primary"} data-testid="open-canvas-answer"
       onClick={() => onOpen({ source, answer })}>
-      {active ? (zh ? "正在查看" : "Viewing") : label}<IconArrowRight className="size-4" aria-hidden="true" />
+      {active ? (zh ? "正在查看" : "Viewing") : label}<IconArrowRight className="capsule-decorative size-4" aria-hidden="true" />
     </button>
   </section>;
 }

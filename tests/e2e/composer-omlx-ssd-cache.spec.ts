@@ -12,6 +12,9 @@ test.beforeEach(async ({ page }) => {
         diskMaxBytes,
         files: 128,
         waiting: 0,
+        directory: "/Users/test/.omlx/cache",
+        pauseStats: false,
+        finishStats: null as null | (() => void),
         pauseDeletion: false,
         finishDeletion: null as null | (() => void),
         clearResponse: {
@@ -93,7 +96,7 @@ test.beforeEach(async ({ page }) => {
             timeoutSecs: args.timeoutSecs ?? null,
           });
           if (String(args.url).includes("/admin/api/stats")) {
-            return {
+            const response = {
               status: 200,
               ok: true,
               body: JSON.stringify({
@@ -103,7 +106,7 @@ test.beforeEach(async ({ page }) => {
                   total_waiting_requests: state.waiting,
                 },
                 runtime_cache: {
-                  ssd_cache_dir: "/Users/test/.omlx/cache",
+                  ssd_cache_dir: state.directory,
                   ssd_cache_unavailable: false,
                   total_num_files: state.files,
                   total_size_bytes: state.usedBytes,
@@ -111,6 +114,10 @@ test.beforeEach(async ({ page }) => {
                 },
               }),
             };
+            if (state.pauseStats) {
+              return new Promise(resolve => { state.finishStats = () => resolve(response); });
+            }
+            return response;
           }
           if (String(args.url).includes("/admin/api/ssd-cache/clear")) {
             if (state.pauseDeletion) {
@@ -156,20 +163,28 @@ test("Composer oMLX SSD cache popover displays usage, confirms with Escape, and 
   const trigger = page.getByTestId("composer-local-context-usage");
   const popover = page.getByTestId("composer-local-context-tooltip");
   const usage = page.getByTestId("composer-omlx-cache-usage");
-  const meta = page.getByTestId("composer-omlx-cache-meta");
   const clearBtn = page.getByTestId("composer-omlx-clear-cache-button");
 
   await expect(trigger).toBeVisible();
   await trigger.click();
   await expect(popover).toBeVisible();
   await expect(popover).toHaveAttribute("role", "region");
-  await expect(usage).toHaveText("18.4 GB / 92 GB");
-  await expect(meta).toHaveText("128 个缓存文件");
+  await expect(usage).toHaveText("18.4 / 92 GB");
+  await expect(usage).toHaveAttribute("title", "128 个缓存文件");
+  await expect(popover.getByTestId("composer-omlx-cache-percent")).toHaveText("20%");
+  await expect(popover.getByTestId("composer-omlx-refresh-cache-button")).toHaveCount(0);
+  await expect(popover.getByTestId("composer-context-estimate")).toHaveText(/^上限 [\d,]+$/);
+  await expect(clearBtn).toHaveText("");
+  await expect(clearBtn).toHaveAccessibleName("清空 oMLX 硬盘缓存");
+  const columns = popover.locator(".composer-usage-column");
+  await expect(columns).toHaveCount(2);
+  expect(await columns.evaluateAll(els => els.map(el => el.clientWidth))).toEqual([133, 133]);
   await expect(clearBtn).toBeVisible();
 
   // First Escape cancels inline confirmation without dismissing popover
   await clearBtn.click();
   await expect(page.getByTestId("composer-omlx-clear-cache-confirm")).toBeVisible();
+  await popover.locator(".composer-usage-card").screenshot({ path: testInfo.outputPath("composer-cache-confirm.png") });
   await expect(page.getByTestId("composer-omlx-clear-cache-cancel-button")).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("composer-omlx-clear-cache-confirm")).toHaveCount(0);
@@ -183,7 +198,7 @@ test("Composer oMLX SSD cache popover displays usage, confirms with Escape, and 
   // Reopen, capture themes, then confirm deletion
   await trigger.click();
   await expect(popover).toBeVisible();
-  await expect(usage).toHaveText("18.4 GB / 92 GB");
+  await expect(usage).toHaveText("18.4 / 92 GB");
 
   for (const theme of ["light", "dark", "black"]) {
     await page.evaluate((mode) => (window as any).__CODELY_E2E__?.setThemeMode?.(mode), theme);
@@ -194,7 +209,8 @@ test("Composer oMLX SSD cache popover displays usage, confirms with Escape, and 
   await clearBtn.click();
   await page.getByTestId("composer-omlx-clear-cache-confirm-button").click();
   await expect(usage).toHaveText("0 B / 92 GB");
-  await expect(meta).toHaveText("当前无硬盘缓存");
+  await expect(usage).toHaveAttribute("title", "无缓存文件");
+  await expect(clearBtn).toBeDisabled();
   await expect(page.getByTestId("composer-omlx-cache-feedback")).toContainText("已清空硬盘缓存");
   await expect(page.getByTestId("composer-omlx-cache-feedback")).toContainText("128 个文件");
 
@@ -222,7 +238,7 @@ test("Composer oMLX SSD cache shows actionable errors for 401 and 409 busy respo
 
   const trigger = page.getByTestId("composer-local-context-usage");
   await trigger.click();
-  await expect(page.getByTestId("composer-omlx-cache-usage")).toHaveText("18.4 GB / 92 GB");
+  await expect(page.getByTestId("composer-omlx-cache-usage")).toHaveText("18.4 / 92 GB");
   await page.getByTestId("composer-omlx-clear-cache-button").click();
   await page.getByTestId("composer-omlx-clear-cache-confirm-button").click();
   await expect(page.getByTestId("composer-omlx-cache-feedback")).toContainText("主 API Key");
@@ -320,16 +336,19 @@ test("Composer context/oMLX cache popover stays above live Execution Capsule", a
 
 test("cache deletion is scoped to the confirmed connection and rechecks the scheduler", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
+  // Capture the loaded Vite module before the mock clock replaces performance.
+  const storeUrl = await page.evaluate(() => performance.getEntriesByType("resource")
+    .find(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts")!.name);
+  await page.clock.install();
   await configureLocalProvider(page, { provider: "OMLX", apiKey: "first" });
   await page.getByTestId("composer-local-context-usage").click();
   const clear = page.getByTestId("composer-omlx-clear-cache-button");
   const confirm = page.getByTestId("composer-omlx-clear-cache-confirm-button");
   const feedback = page.getByTestId("composer-omlx-cache-feedback");
-  const change = async (patch: { apiKey?: string; endpoint?: string }) => page.evaluate(async local => {
-    const url = performance.getEntriesByType("resource").find(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts")!.name;
-    const { useAppStore } = await import(url);
+  const change = async (patch: { apiKey?: string; endpoint?: string }) => page.evaluate(async ({ local, storeUrl }) => {
+    const { useAppStore } = await import(storeUrl);
     useAppStore.getState().setConfig((c: any) => ({ ...c, local: { ...c.local, ...local } }));
-  }, patch);
+  }, { local: patch, storeUrl });
   const deletions = () => page.evaluate(() => (window as any).__OMLX_CACHE_TEST__.calls.filter((call: any) => call.method === "POST").length);
   await clear.click();
   await expect(confirm).toBeVisible();
@@ -345,14 +364,133 @@ test("cache deletion is scoped to the confirmed connection and rechecks the sche
     mock.waiting = 0;
     mock.pauseDeletion = true;
   });
-  await page.getByTestId("composer-omlx-refresh-cache-button").click();
+  await expect(clear).toBeDisabled();
+  await page.clock.fastForward(5_000);
+  await expect(clear).toBeEnabled();
   await clear.click();
   await confirm.click();
   await expect.poll(deletions).toBe(1);
+  const reads = () => page.evaluate(() => (window as any).__OMLX_CACHE_TEST__.calls.length);
+  const beforeWait = await reads();
+  await page.clock.fastForward(10_000);
+  expect(await reads()).toBe(beforeWait);
   await change({ endpoint: "http://127.0.0.1:8701/v1" });
   await expect(clear).toBeEnabled();
   await page.evaluate(() => (window as any).__OMLX_CACHE_TEST__.finishDeletion());
-  await expect(page.getByTestId("composer-omlx-cache-usage")).toHaveText("18.4 GB / 92 GB");
+  await expect(page.getByTestId("composer-omlx-cache-usage")).toHaveText("18.4 / 92 GB");
   await expect(feedback).toHaveCount(0);
   expect(await deletions()).toBe(1);
+});
+
+test("oMLX reads on open and every five seconds only while open, including busy-to-idle recovery", async ({ page }) => {
+  const start = new Date("2026-01-01T00:00:00Z");
+  await page.clock.install({ time: start });
+  await page.goto("/?e2eScenario=cloud-tool-fallback");
+  await configureLocalProvider(page, { provider: "OMLX" });
+  const trigger = page.getByTestId("composer-local-context-usage");
+  const usage = page.getByTestId("composer-omlx-cache-usage");
+  const clear = page.getByTestId("composer-omlx-clear-cache-button");
+  const calls = () => page.evaluate(() => (window as any).__OMLX_CACHE_TEST__.calls.length);
+  await page.clock.pauseAt(new Date(start.getTime() + 60_000));
+  expect(await calls()).toBe(0);
+  await trigger.focus();
+  await expect(usage).toHaveText("18.4 / 92 GB");
+  expect(await calls()).toBe(1);
+  await page.evaluate(() => {
+    const state = (window as any).__OMLX_CACHE_TEST__;
+    state.waiting = 1;
+    state.usedBytes = 23 * 1024 ** 3;
+  });
+  await page.clock.fastForward(4_999);
+  expect(await calls()).toBe(1);
+  await page.clock.fastForward(1);
+  await expect(usage).toHaveText("23 / 92 GB");
+  await expect(clear).toBeDisabled();
+  expect(await calls()).toBe(2);
+
+  await page.evaluate(() => { (window as any).__OMLX_CACHE_TEST__.waiting = 0; });
+  await page.clock.fastForward(5_000);
+  await expect(clear).toBeEnabled();
+  expect(await calls()).toBe(3);
+  await page.keyboard.press("Escape");
+  await expect(usage).toHaveCount(0);
+  await page.clock.fastForward(15_000);
+  expect(await calls()).toBe(3);
+
+  await trigger.click();
+  await expect(usage).toBeVisible();
+  expect(await calls()).toBe(4);
+  await page.evaluate(() => (window as any).__CODELY_E2E__.setActiveProfile("cloud"));
+  await expect(usage).toHaveCount(0);
+  await page.clock.fastForward(10_000);
+  expect(await calls()).toBe(4);
+});
+
+test("oMLX polls do not overlap, change a confirmed target, or update a reopened popover", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/?e2eScenario=cloud-tool-fallback");
+  await configureLocalProvider(page, { provider: "OMLX" });
+  const trigger = page.getByTestId("composer-local-context-usage");
+  const usage = page.getByTestId("composer-omlx-cache-usage");
+  const confirm = page.getByTestId("composer-omlx-clear-cache-confirm-button");
+  await trigger.click();
+  await page.getByTestId("composer-omlx-clear-cache-button").click();
+  await page.evaluate(() => { (window as any).__OMLX_CACHE_TEST__.directory = "/other-cache"; });
+  await page.clock.fastForward(5_000);
+  await expect(confirm).toBeDisabled();
+  await expect(page.getByTestId("composer-omlx-clear-cache-confirm")).toContainText("缓存目录已变化");
+  await page.keyboard.press("Escape");
+  await expect(usage).toHaveText("18.4 / 92 GB");
+
+  await page.evaluate(() => { (window as any).__OMLX_CACHE_TEST__.pauseStats = true; });
+  await page.clock.fastForward(5_000);
+  const calls = () => page.evaluate(() => (window as any).__OMLX_CACHE_TEST__.calls.length);
+  const inFlight = await calls();
+  await page.clock.fastForward(5_000);
+  expect(await calls()).toBe(inFlight);
+  await page.keyboard.press("Escape");
+  await expect(usage).toHaveCount(0);
+  await page.evaluate(() => {
+    const state = (window as any).__OMLX_CACHE_TEST__;
+    state.pauseStats = false;
+    state.usedBytes = 512 * 1024 ** 2;
+  });
+  await trigger.click();
+  await expect(usage).toHaveText("512 MB / 92 GB");
+  await page.evaluate(() => (window as any).__OMLX_CACHE_TEST__.finishStats());
+  await expect(usage).toHaveText("512 MB / 92 GB");
+  expect(await page.evaluate(() => (window as any).__OMLX_CACHE_TEST__.calls.every((c: any) => c.method === "GET"))).toBe(true);
+});
+
+test("both usage meters align with a six-digit context limit in English and Chinese", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=cloud-tool-fallback");
+  await configureLocalProvider(page, { provider: "OMLX" });
+  const trigger = page.getByTestId("composer-local-context-usage");
+  const card = page.getByTestId("composer-local-context-tooltip").locator(".composer-usage-card");
+  for (const language of ["zh", "en"]) {
+    await page.evaluate(async language => {
+      const url = performance.getEntriesByType("resource").find(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts")!.name;
+      const { useAppStore } = await import(url);
+      const { config } = useAppStore.getState();
+      (window as any).__OMLX_CACHE_TEST__.usedBytes = Math.round(31.1 * 1024 ** 3);
+      useAppStore.setState({
+        config: { ...config, language, local: { ...config.local, contextLimit: 131072 } },
+        agentMessages: [{ role: "user", content: "x".repeat((49152 - 10) * 2.5) }],
+      });
+    }, language);
+    await trigger.hover();
+    await expect(card.getByTestId("composer-context-estimate")).toHaveText(language === "en" ? "Limit 131,072" : "上限 131,072");
+    await expect(card.getByTestId("composer-local-context-percent")).toHaveText("37.5%");
+    await expect(card.getByTestId("composer-omlx-cache-percent")).toHaveText("33.8%");
+    await expect(card).not.toContainText("49,152");
+    await card.screenshot({ path: testInfo.outputPath(`composer-context-${language}.png`), animations: "disabled" });
+    const bars = await card.locator(".composer-usage-bar").evaluateAll(nodes => nodes.map(node => {
+      const { top, width } = node.getBoundingClientRect();
+      return { top, width };
+    }));
+    expect(bars).toHaveLength(2);
+    expect(bars[0]).toEqual(bars[1]);
+    await page.mouse.move(0, 0);
+    await expect(card).toHaveCount(0);
+  }
 });

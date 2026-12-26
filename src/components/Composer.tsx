@@ -10,7 +10,7 @@ import ComposerReasoningMenu from "./ComposerReasoningMenu";
 import ComposerSkillPicker, { skillPickerListId, skillPickerOptionId } from "./ComposerSkillPicker";
 import MainOnboardingPanel from "./MainOnboardingPanel";
 import OmlxSsdCacheSection from "./OmlxSsdCacheSection";
-import "./ComposerUsagePopover.css";
+import { CloudUsage, UsageMeter } from "./ComposerUsagePopover";
 import ProjectInitReviewModal from "./ProjectInitReviewModal";
 import { isOmlxLocalProvider } from "../lib/omlxSsdCache";
 import KnowledgePicker from "./KnowledgePicker";
@@ -897,37 +897,11 @@ export default function Composer({
   const rawUsagePercent = contextLimit > 0 ? (currentTokens / contextLimit) * 100 : 0;
   const usagePercent = Math.min(100, Math.round(rawUsagePercent * 10) / 10);
   const usageEnglish = language === "en";
-  const tokenNumber = (count: number) => count.toLocaleString(usageEnglish ? "en-US" : "zh-CN");
   const usageTriggerLabel = isCloudProfile
     ? (usageEnglish ? "Cloud token usage" : "云端 Token 用量")
     : (usageEnglish ? "Local context usage" : "本地上下文用量");
-  const contextLabel = usageEnglish ? "Estimated context" : "预估上下文消耗";
-  const cloudContextEstimate = `~${tokenNumber(currentTokens)} tokens`;
-  const localContextEstimate = `~${tokenNumber(currentTokens)} / ${tokenNumber(contextLimit)} tokens`;
-  const apiLabel = usageEnglish ? "Turn API reported" : "本轮 API 已回报";
-  const usageWaiting = usageEnglish ? "waiting for usage" : "等待回报";
-  const usageMissing = usageEnglish ? "unavailable" : "未提供";
-  const usagePartial = usageEnglish ? " (partial)" : "（部分）";
-  const apiUsageValue = apiUsage.reported
-    ? `${tokenNumber(apiUsage.totalTokens)} tokens${apiUsage.unreported || apiUsage.restored ? usagePartial : ""}`
-    : apiUsage.pending ? usageWaiting : usageOwner ? usageMissing : "—";
-  const apiDetails = apiUsage.reported ? [
-    usageEnglish
-      ? `Input ${tokenNumber(apiUsage.inputTokens)} · Output ${tokenNumber(apiUsage.outputTokens)}`
-      : `输入 ${tokenNumber(apiUsage.inputTokens)} · 输出 ${tokenNumber(apiUsage.outputTokens)}`,
-    ...(apiUsage.cacheReports ? [usageEnglish
-      ? `Cached input ${tokenNumber(apiUsage.cachedInputTokens)}${apiUsage.cacheReports !== apiUsage.reported ? usagePartial : ""}`
-      : `缓存命中输入 ${tokenNumber(apiUsage.cachedInputTokens)}${apiUsage.cacheReports !== apiUsage.reported ? usagePartial : ""}`] : []),
-    ...(apiUsage.cacheReports === apiUsage.reported ? [usageEnglish
-      ? `Uncached input ${tokenNumber(apiUsage.inputTokens - apiUsage.cachedInputTokens)}`
-      : `缓存未命中输入 ${tokenNumber(apiUsage.inputTokens - apiUsage.cachedInputTokens)}`] : []),
-  ] : [];
-  const apiExtraLines = [
-    ...apiDetails,
-    ...(apiUsage.pending ? [usageEnglish ? `${apiUsage.pending} requests pending` : `${apiUsage.pending} 次请求等待回报`] : []),
-    ...(apiUsage.unreported ? [usageEnglish ? `${apiUsage.unreported} requests without usage` : `${apiUsage.unreported} 次请求未回报用量`] : []),
-    ...(apiUsage.restored ? [usageEnglish ? "Restored usage covers saved model responses" : "恢复的用量覆盖已保存的模型响应"] : []),
-  ];
+  const limitLabel = usageEnglish ? "Limit" : "上限";
+  const formattedLimit = contextLimit > 0 ? contextLimit.toLocaleString(usageEnglish ? "en-US" : "zh-CN") : "—";
 
   const ensureWorkspaceFilesLoaded = useCallback(async (options?: { forceRefresh?: boolean }) => {
     if (!currentWorkspace) {
@@ -2623,87 +2597,40 @@ export default function Composer({
                     data-testid={usageTooltipId}
                     className="absolute bottom-full left-0 z-50 pb-2 select-text"
                   >
-                    <div className="composer-usage-card">
+                    <div
+                      lang={usageEnglish ? "en" : "zh-CN"}
+                      className={`composer-usage-card${isCloudProfile || isOmlxLocalProfile ? "" : " is-single"}`}
+                    >
                       {isCloudProfile ? (
-                        <>
-                          <div className="composer-usage-head">
-                            <span className="composer-usage-title">{usageTriggerLabel}</span>
-                          </div>
-                          <div
-                            data-testid="composer-context-estimate"
-                            className="composer-usage-row is-first"
-                          >
-                            <span className="composer-usage-label">{contextLabel}</span>
-                            <span className="composer-usage-value">{cloudContextEstimate}</span>
-                          </div>
-                          <div className="composer-usage-divider" />
-                          <div
-                            data-testid="composer-turn-api-usage"
-                            className="composer-usage-row is-first"
-                            style={{ marginTop: 0 }}
-                          >
-                            <span className="composer-usage-label">{apiLabel}</span>
-                            <span className="composer-usage-value">{apiUsageValue}</span>
-                          </div>
-                          {apiExtraLines.length > 0 && (
-                            <div
-                              data-testid="composer-turn-api-usage-details"
-                              className="composer-usage-details"
-                            >
-                              {apiExtraLines.map((line) => (
-                                <div key={line}>{line}</div>
-                              ))}
-                            </div>
-                          )}
-                        </>
+                        <CloudUsage en={usageEnglish} estimate={currentTokens} hasTurn={!!usageOwner} usage={apiUsage} />
                       ) : (
-                        <>
-                          <div className="composer-usage-head">
-                            <span className="composer-usage-title">{usageEnglish ? "Context" : "上下文"}</span>
-                            <span
-                              data-testid="composer-local-context-percent"
-                              className={`composer-usage-pill${
-                                usagePercent > 90 ? " is-danger" : usagePercent >= 75 ? " is-warn" : ""
-                              }`}
-                            >
-                              {usagePercent.toFixed(1)}%
-                            </span>
-                          </div>
-                          <div className="composer-usage-bar" aria-hidden="true">
-                            <div
-                              className={`composer-usage-bar__fill${
-                                usagePercent > 90 ? " is-danger" : usagePercent >= 75 ? " is-warn" : ""
-                              }`}
-                              style={{ width: `${usagePercent}%` }}
-                            />
-                          </div>
-                          <div
-                            data-testid="composer-context-estimate"
-                            className="composer-usage-row"
-                          >
-                            <span className="composer-usage-label">{contextLabel}</span>
-                            <span className="composer-usage-value is-compact">{localContextEstimate}</span>
-                          </div>
-                          {isOmlxLocalProfile && (
-                            <OmlxSsdCacheSection
-                              endpoint={localEndpoint}
-                              apiKey={localApiKey}
-                              language={usageEnglish ? "en" : "zh"}
-                              themeMode={themeMode}
-                              composerRunActive={composerRunActive}
-                              isConfirming={isOmlxCacheConfirming}
-                              isClearing={isOmlxCacheClearing}
-                              onConfirmingChange={setIsOmlxCacheConfirming}
-                              onClearingChange={setIsOmlxCacheClearing}
-                              onRequestPin={() => {
-                                setIsUsagePinned(true);
-                                setUsageDismissed(false);
-                              }}
-                              onFocusTransitionStart={beginOmlxFocusTransition}
-                              clearButtonRef={omlxClearButtonRef}
-                            />
-                          )}
-                        </>
+                        <UsageMeter
+                          label={usageEnglish ? "Context" : "上下文"}
+                          percent={contextLimit > 0 ? usagePercent : null}
+                          percentTestId="composer-local-context-percent"
+                        >
+                          <span className="composer-usage-limit" data-testid="composer-context-estimate" title={`${limitLabel} ${formattedLimit} tokens`}>
+                            {limitLabel} <b>{formattedLimit}</b>
+                          </span>
+                        </UsageMeter>
+                      )}
+                      {isOmlxLocalProfile && (
+                        <OmlxSsdCacheSection
+                          endpoint={localEndpoint}
+                          apiKey={localApiKey}
+                          language={usageEnglish ? "en" : "zh"}
+                          composerRunActive={composerRunActive}
+                          isConfirming={isOmlxCacheConfirming}
+                          isClearing={isOmlxCacheClearing}
+                          onConfirmingChange={setIsOmlxCacheConfirming}
+                          onClearingChange={setIsOmlxCacheClearing}
+                          onRequestPin={() => {
+                            setIsUsagePinned(true);
+                            setUsageDismissed(false);
+                          }}
+                          onFocusTransitionStart={beginOmlxFocusTransition}
+                          clearButtonRef={omlxClearButtonRef}
+                        />
                       )}
                     </div>
                   </div>
@@ -2826,7 +2753,7 @@ export default function Composer({
                   aria-label={language === "en" ? "Subagents" : "子智能体"}
                   aria-pressed={!!preferSubagents}
                 >
-                  <IconSubagent className="h-4 w-4 shrink-0" />
+                  <IconSubagent closed={!preferSubagents} />
                   {preferSubagents && (
                     <span
                       data-testid="composer-subagent-preference-status"

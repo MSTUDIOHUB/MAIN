@@ -206,7 +206,7 @@
 .chat-content-width { width: 100%; max-width: var(--chat-content-width); }
 .main-conversation-body { margin-inline: auto; }
 .chat-transcript { padding-inline: 20px; }
-.chat-overlay-inset { inset-inline: 20px; }
+.chat-overlay-inset { inset-inline: 20px; margin-inline-end: var(--chat-drawer-inset, 0px); }
 /* Preserve identifiers when the adjacent Canvas narrows chat. The table wrapper owns horizontal scrolling. */
 .main-conversation-body .markdown-body table,
 .main-conversation-body .markdown-body table :is(code, .chat-workspace-file-link) { overflow-wrap: break-word; }

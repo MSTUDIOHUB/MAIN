@@ -37,7 +37,18 @@ export default function ThemeStyles() {
         --accent-subtle: ${accentTokens.subtle};
         --accent-subtle-border: ${accentTokens.subtleBorder};
         --accent-contrast: ${accentTokens.contrast};
+        --panel-icon-color: #a1a1aa;
+        --panel-icon-hover: var(--accent-light);
+        --panel-icon-active: var(--accent-light);
         --inline-chip-text: ${surfaces.textStrong};
+      }
+      html[data-theme="light"] {
+        --panel-icon-color: var(--surface-text-muted);
+        --panel-icon-hover: color-mix(in srgb, var(--accent-hover), var(--surface-text-strong) 24%);
+        --panel-icon-active: color-mix(in srgb, var(--accent-hover), var(--surface-text-strong) 22%);
+      }
+      html[data-theme="black"] {
+        --panel-icon-color: #a5a5ae;
       }
       html[data-theme="${effectiveMode}"],
       html[data-theme="${effectiveMode}"] body,
@@ -125,18 +136,18 @@ export default function ThemeStyles() {
       html[data-theme="light"] .theme-text { color: color-mix(in srgb, var(--accent-hover), var(--surface-text-strong) 28%) !important; }
       html[data-theme="light"] .theme-subtle-bg { color: color-mix(in srgb, var(--accent-hover), var(--surface-text-strong) 28%) !important; }
       .panel-tab-icon-button {
-        color: #a1a1aa;
+        color: var(--panel-icon-color);
         background: transparent;
         border: 1px solid transparent;
         box-shadow: none;
       }
       .panel-tab-icon-button:hover:not(:disabled) {
-        color: var(--accent-light);
+        color: var(--panel-icon-hover);
         background: color-mix(in srgb, var(--accent) 16%, transparent);
         border-color: color-mix(in srgb, var(--accent-light) 30%, transparent);
       }
       .panel-tab-icon-button.is-active {
-        color: var(--accent-light);
+        color: var(--panel-icon-active);
         background: transparent;
         border-color: color-mix(in srgb, var(--accent-light) 72%, transparent);
         outline: 1px solid color-mix(in srgb, var(--accent-light) 56%, transparent);
@@ -144,7 +155,7 @@ export default function ThemeStyles() {
         box-shadow: none;
       }
       .panel-tab-icon-button.is-active:hover:not(:disabled) {
-        color: var(--accent-light);
+        color: var(--panel-icon-active);
         background: color-mix(in srgb, var(--accent) 10%, transparent);
         border-color: color-mix(in srgb, var(--accent-light) 82%, transparent);
         outline-color: color-mix(in srgb, var(--accent-light) 70%, transparent);
@@ -191,16 +202,11 @@ export default function ThemeStyles() {
       .composer-toolbar-divider {
         background: rgba(255, 255, 255, 0.12);
       }
-      html[data-theme="light"] .panel-tab-icon-button {
-        color: var(--surface-text-muted);
-      }
       html[data-theme="light"] .panel-tab-icon-button:hover:not(:disabled) {
-        color: color-mix(in srgb, var(--accent-hover), var(--surface-text-strong) 24%);
         background: color-mix(in srgb, var(--accent) 14%, var(--surface-2) 86%);
         border-color: color-mix(in srgb, var(--accent) 28%, var(--surface-2) 72%);
       }
       html[data-theme="light"] .panel-tab-icon-button.is-active {
-        color: color-mix(in srgb, var(--accent-hover), var(--surface-text-strong) 22%);
         background: transparent;
         border-color: color-mix(in srgb, var(--accent-hover) 62%, var(--surface-2) 38%);
         outline: 1px solid color-mix(in srgb, var(--accent-hover) 50%, var(--surface-2) 50%);
@@ -208,7 +214,6 @@ export default function ThemeStyles() {
         box-shadow: none;
       }
       html[data-theme="light"] .panel-tab-icon-button.is-active:hover:not(:disabled) {
-        color: color-mix(in srgb, var(--accent-hover), var(--surface-text-strong) 22%);
         background: color-mix(in srgb, var(--accent) 10%, var(--surface-2) 90%);
         border-color: color-mix(in srgb, var(--accent-hover) 72%, var(--surface-2) 28%);
         outline-color: color-mix(in srgb, var(--accent-hover) 62%, var(--surface-2) 38%);
@@ -243,7 +248,7 @@ export default function ThemeStyles() {
       }
       html[data-theme="black"] .panel-tab-icon-button,
       html[data-theme="black"] .composer-toolbar-pill-button {
-        color: #a5a5ae;
+        color: var(--panel-icon-color);
       }
       html[data-theme="black"] .panel-tab-icon-button:hover:not(:disabled),
       html[data-theme="black"] .composer-toolbar-pill-button:hover:not(:disabled) {

@@ -4,14 +4,13 @@ import { AUTO_CHAT_WIDTH_PERCENT, normalizeChatWidth } from "../lib/chatLayout";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconCopy, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconCopy, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconTerminal, IconZap } from "./Icons";
 import { collectNonForkableTurnIds, isForkableCompletedTurn } from "../lib/sessionFork";
-import StudioHexCheckbox from "./StudioHexCheckbox";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { SessionCollaborationActions } from "./SessionCollaborationActions";
 import { remainingChangeTask } from "../lib/sessionCollaboration";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
-import { turnTaskStateLabel, type ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
+import { type ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
 import { renderChatFileReferences } from "./ChatFileLink";
 import Composer from "./Composer";
@@ -781,6 +780,17 @@ function TurnActivityNotice({
   );
 }
 
+function SubagentActivityIcon({ running, closed = false }: { running: boolean; closed?: boolean }) {
+  return (
+    <span className="relative flex size-5 shrink-0 items-center justify-center" aria-hidden="true">
+      <IconSubagent closed={closed} />
+      {running && (
+        <span className="absolute right-0 top-0 size-[5px] rounded-full bg-blue-400 ring-1 ring-[var(--surface-0)]" />
+      )}
+    </span>
+  );
+}
+
 function SubagentActivityNotice({
   runs,
   language,
@@ -797,21 +807,18 @@ function SubagentActivityNotice({
   const rows = [
     {
       key: "created",
-      icon: IconSubagent,
       text: language === "zh" ? `已创建 ${runs.length} 个智能体` : `Created ${runs.length} subagent${runs.length === 1 ? "" : "s"}`,
       id: latestRun?.id,
       active: false,
     },
     ...(closedRuns.length > 0 ? [{
       key: "closed",
-      icon: IconSubagentClosed,
       text: language === "zh" ? `已关闭 ${closedRuns.length} 个智能体` : `Closed ${closedRuns.length} subagent${closedRuns.length === 1 ? "" : "s"}`,
       id: closedRuns[closedRuns.length - 1]?.id,
       active: false,
     }] : []),
     ...activeRuns.slice(-3).map((run) => ({
       key: run.id,
-      icon: IconSubagent,
       text: `${run.name} · ${run.progress?.title || (language === "zh" ? "正在执行" : "Running")}${run.progress?.target ? `：${String(run.progress.target).split("/").pop()}` : ""}`,
       id: run.id,
       active: true,
@@ -821,28 +828,21 @@ function SubagentActivityNotice({
   return (
     <div data-testid="subagent-activity-notice" className="ml-9 w-full max-w-[min(760px,calc(100%-2.25rem))] py-1">
       <div className="space-y-0.5">
-        {rows.map((row) => {
-          const RowIcon = row.icon;
-          return (
-            <button
-              key={row.key}
-              type="button"
-              data-testid={`subagent-activity-${row.key}`}
-              onClick={() => onOpen(row.id)}
-              title={language === "zh" ? "查看子智能体执行详情" : "Inspect subagent activity"}
-              aria-label={`${row.text}，${language === "zh" ? "打开子智能体面板" : "open subagents panel"}`}
-              className="group flex min-h-8 w-full min-w-0 items-center gap-3 rounded-[6px] px-2 py-1 text-left text-[12px] text-[var(--surface-text-muted)] transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_7%,transparent)] hover:text-[var(--surface-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            >
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center text-[var(--surface-text-muted)] group-hover:text-[var(--accent-light)]">
-                {row.active
-                  ? <span className="h-2 w-2 rounded-full bg-[#60a5fa] shadow-[0_0_7px_rgba(96,165,250,0.75)] animate-pulse" />
-                  : <RowIcon className="h-4 w-4" />}
-              </span>
-              <span className="min-w-0 flex-1 truncate">{row.text}</span>
-              <IconChevronRight className="h-3.5 w-3.5 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
-            </button>
-          );
-        })}
+        {rows.map((row) => (
+          <button
+            key={row.key}
+            type="button"
+            data-testid={`subagent-activity-${row.key}`}
+            onClick={() => onOpen(row.id)}
+            title={language === "zh" ? "查看子智能体执行详情" : "Inspect subagent activity"}
+            aria-label={`${row.text}，${language === "zh" ? "打开子智能体面板" : "open subagents panel"}`}
+            className="group flex min-h-8 w-full min-w-0 items-center gap-3 rounded-[6px] px-2 py-1 text-left text-[12px] text-[var(--panel-icon-color)] transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_7%,transparent)] hover:text-[var(--panel-icon-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          >
+            <SubagentActivityIcon running={row.active} closed={row.key === "closed"} />
+            <span className="min-w-0 flex-1 truncate text-[var(--surface-text-muted)] group-hover:text-[var(--surface-text)]">{row.text}</span>
+            <IconChevronRight className="h-3.5 w-3.5 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
+          </button>
+        ))}
       </div>
     </div>
   );
@@ -2499,8 +2499,6 @@ export default function ChatArea({
 }) {
   const language = config.language === "en" ? "en" : "zh";
   const effectiveThemeMode = useEffectiveThemeMode();
-  const isLightThemeMode = effectiveThemeMode === "light";
-  const isBlackThemeMode = effectiveThemeMode === "black";
   const resolvedChatFontSize = Math.min(20, Math.max(10, Number(config.chatFontSize) || 13));
   const chatWidth = normalizeChatWidth(config.chatWidth);
   const resolvedTurnProcessFontSize = resolveTurnProcessFontSize(resolvedChatFontSize);
@@ -2527,10 +2525,6 @@ export default function ChatArea({
     jumpToLatest: language === "zh" ? "返回对话底部" : "Jump to latest message",
     modelUnselected: language === "zh" ? "未选择模型" : "No model selected",
     cloudLabel: language === "zh" ? "云端" : "Cloud",
-    taskTracking: language === "zh" ? "任务跟踪" : "Task Tracking",
-    noTasks: language === "zh" ? "暂无任务跟踪" : "No tasks to track",
-    autoValidation: language === "zh" ? "自动验证" : "Auto validation",
-    userValidation: language === "zh" ? "待用户验证" : "User validation",
   }), [language]);
   const activeCloudServer = useMemo(() => {
     const servers = Array.isArray(config.cloudServers) ? config.cloudServers : [];
@@ -2723,34 +2717,27 @@ export default function ChatArea({
   const [previewImageItem, setPreviewImageItem] = useState<UserContextItem | null>(null);
   const [approvalDialogRequest, setApprovalDialogRequest] = useState<PlanReviewActionRequest | null>(null);
   const [capsuleFolded, setIsCapsuleCollapsed] = useState(false);
-  const [capsulePopover, setCapsulePopover] = useState<"progress" | "tasks" | null>(null);
-  const showProgressPopover = capsulePopover === "progress";
-  const showTasksPopover = capsulePopover === "tasks";
+  const [showProgressPopover, setShowProgressPopover] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
   const mButtonRef = useRef<HTMLButtonElement>(null);
+  const expandCapsuleRef = useRef<HTMLButtonElement>(null);
   const runStatusCloseButtonRef = useRef<HTMLButtonElement>(null);
   const wasProgressPopoverOpenRef = useRef(false);
-  const tasksPopoverRef = useRef<HTMLDivElement>(null);
-  const tasksButtonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (!capsulePopover) return;
+    if (!showProgressPopover) return;
     const handleDocumentClick = (event: MouseEvent) => {
-      const popoverElement = capsulePopover === "progress"
-        ? popoverRef.current
-        : tasksPopoverRef.current;
-      const triggerElement = capsulePopover === "progress"
-        ? mButtonRef.current
-        : tasksButtonRef.current;
+      const popoverElement = popoverRef.current;
+      const triggerElement = mButtonRef.current;
       const eventPath = event.composedPath();
       if (
         (!popoverElement || !eventPath.includes(popoverElement))
         && (!triggerElement || !eventPath.includes(triggerElement))
       ) {
-        setCapsulePopover(null);
+        setShowProgressPopover(false);
       }
     };
     const handleDocumentKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setCapsulePopover(null);
+      if (event.key === "Escape") setShowProgressPopover(false);
     };
     document.addEventListener("click", handleDocumentClick);
     document.addEventListener("keydown", handleDocumentKeyDown);
@@ -2758,7 +2745,7 @@ export default function ChatArea({
       document.removeEventListener("click", handleDocumentClick);
       document.removeEventListener("keydown", handleDocumentKeyDown);
     };
-  }, [capsulePopover]);
+  }, [showProgressPopover]);
 
   useEffect(() => {
     if (showProgressPopover) {
@@ -2777,7 +2764,7 @@ export default function ChatArea({
   }, [showProgressPopover]);
 
   useEffect(() => {
-    setCapsulePopover(null);
+    setShowProgressPopover(false);
   }, [capsuleFolded, activeSessionKey]);
 
   // endregion
@@ -2931,11 +2918,6 @@ export default function ChatArea({
       capsulePlanExecutionSnapshot
     );
   const capsuleControlTurn = shouldKeepExecutionCapsuleResident ? pinnedTurn : activeTurn;
-  const capsuleControlTurnEntry = useMemo(() => {
-    if (!capsuleControlTurn) return null;
-    return groupedTurns.find((entry) => entry.turn?.id === capsuleControlTurn.id) || null;
-  }, [groupedTurns, capsuleControlTurn]);
-  const capsuleControlTurnBlocks = capsuleControlTurnEntry?.blocks || EMPTY_CHAT_BLOCKS;
   const harnessActionRunId = getHarnessActionRunId(harnessRunMarker);
   const planReviewOwnerTurn = activeActionRequest?.kind === "plan_review"
     ? conversationTurns.find((turn) => turn.id === activeActionRequest.turnId) || null
@@ -3072,7 +3054,7 @@ export default function ChatArea({
   useEffect(() => {
     if (!planReviewActionRequest && !userChoiceActionRequest) return;
     setIsCapsuleCollapsed(false);
-    setCapsulePopover(null);
+    setShowProgressPopover(false);
   }, [planReviewActionRequest?.requestId, userChoiceActionRequest?.requestId]);
   const capsuleControlTurnVisibleStatus = useMemo(() => {
     if (!capsuleControlTurn) return null;
@@ -3094,51 +3076,7 @@ export default function ChatArea({
   const shouldShowPinnedPlanTasks =
     !!pinnedPlanTurn &&
     (isPlanApproved || planStage === "executing" || planStage === "completed");
-  const capsuleControlExecutionSteps = useMemo(() => {
-    if (!capsuleControlTurn) return [];
-    if (isPlanConversationTurn(capsuleControlTurn)) return [];
-    const runtimeAggregate = normalizeRuntimeV2Checkpoint(runtimeV2Checkpoints[capsuleControlTurn.id])?.aggregate;
-    const runtimeTasks = deriveRuntimeV2TurnTasks(runtimeAggregate, language);
-    if (runtimeTasks.length > 0) {
-      return runtimeTasks.map((task) => ({
-        id: task.id,
-        text: task.title,
-        status: task.status,
-        statusReason: task.statusReason,
-      }));
-    }
-    return deriveTurnProgressItems(capsuleControlTurnBlocks, language);
-  }, [language, capsuleControlTurn, capsuleControlTurnBlocks, runtimeV2Checkpoints]);
-  const capsuleProgressMode = shouldShowPinnedPlanTasks ? "plan" : "execution";
   const auditedPlanTasks = useMemo(() => buildPlanTaskEvidenceAudit({ tasks: planTasks, evidenceLedger: planExecutionEvidenceLedger }).tasks, [planTasks, planExecutionEvidenceLedger]);
-  const capsuleProgressItems = useMemo(() => {
-    if (capsuleProgressMode === "plan") {
-      return auditedPlanTasks
-        .map((task) => ({
-          id: task.id,
-          text: task.text,
-          complete: task.status === "completed" || task.status === "skipped",
-          status: task.status,
-          validationStatus: task.status === "completed"
-            ? "none"
-            : isPlanTaskAwaitingBrowserValidation(task, planExecutionEvidenceLedger)
-            ? "browser"
-            : isPlanTaskAwaitingExternalValidation(task, planExecutionEvidenceLedger)
-            ? "user"
-            : "none",
-        }));
-    }
-    return (capsuleControlExecutionSteps || []).map((step, idx) => ({
-      id: String(step.id || idx),
-      text: step.text,
-      complete: step.status === "completed",
-      status: step.status || "pending",
-      statusReason: step.statusReason,
-      validationStatus: "none" as const,
-    }));
-  }, [capsuleProgressMode, auditedPlanTasks, planExecutionEvidenceLedger, capsuleControlExecutionSteps]);
-  const capsuleHasTasks = capsuleProgressItems.length > 0;
-
   const planExecutionCapsuleProjection = useMemo(
     () => buildPlanExecutionCapsuleProjection({
       snapshot: capsulePlanExecutionSnapshot,
@@ -3147,7 +3085,7 @@ export default function ChatArea({
     }),
     [auditedPlanTasks, capsulePlanExecutionSnapshot, language],
   );
-  const currentPlanTaskId = capsuleProgressMode === "plan"
+  const currentPlanTaskId = shouldShowPinnedPlanTasks
     ? planExecutionCapsuleProjection?.currentTaskId || null
     : null;
 
@@ -3230,7 +3168,7 @@ export default function ChatArea({
         taskId: current.pendingReviewTaskId,
       })
     ) return;
-    onStopGeneration();
+    return onStopGeneration();
   }, [onStopGeneration, permissionResolutionIdentity]);
   const capsuleControlTurnStatusKey = capsuleControlTurn?.id === currentTurnId &&
       capsuleControlTurn.status === "planning" && agentStatus === "running" && !planReviewActionRequest
@@ -4734,35 +4672,26 @@ export default function ChatArea({
               data-turn-id={turn.id}
               data-run-id={inlineChoiceRequest?.runId || undefined}
               data-request-id={inlineChoiceRequest?.requestId || undefined}
-              className="rounded-xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-3"
+              className="capsule-panel capsule-inline"
             >
               <ExecutionCapsule
+                key={JSON.stringify([activeSessionEpoch, inlineChoiceRequest.sessionKey, inlineChoiceRequest.turnId, inlineChoiceRequest.runId, inlineChoiceRequest.requestId])}
                 isRunActive={false}
                 title={inlineChoiceTitle}
                 presentation={turnPresentation}
                 turnId={turn.id}
                 runId={inlineChoiceRequest?.runId}
                 requestId={inlineChoiceRequest?.requestId}
-                status={turnPresentation.statusLabel}
-                statusToneClass={getTurnStatusTone(turnPresentation.status)}
                 language={language}
-                themeMode={effectiveThemeMode}
                 chatFontSize={resolvedChatFontSize}
-                planTasks={[]}
-                planStage="idle"
-                executionSteps={[]}
-                progressMode="execution"
                 isAwaitingChoice
+                choiceRequest={inlineChoiceRequest}
                 replyOptions={turnReplyOptions}
                 allowCustomReply={inlineChoiceRequest.allowCustomReply}
                 pendingRunDecision={null}
-                canApprovePlan={false}
                 autoApproveTools={autoApproveTools}
                 onSelectReplyOption={(option) => onQuickReply?.(option, turn.id, inlineChoiceRequest)}
-                onRequestPlanAdjustment={(text) => onQuickReply?.({ label: text, value: text, action: "adjust_plan", source: "custom_reply" }, turn.id, inlineChoiceRequest)}
                 onCancelTurn={turn.id === currentTurnId ? onStopGeneration : undefined}
-                onApprovePlan={approvePlan}
-                onRejectPlan={rejectPlan}
                 onOpenDiff={() => openRightPanelTab("diff")}
               />
             </div>
@@ -4906,9 +4835,9 @@ export default function ChatArea({
   // most recently started tool still in flight.
   const runningTools = currentActivities.filter(activity => activity.kind === "tool");
   const systemPermission = runningTools.find(tool => tool.systemPermission)?.systemPermission;
-  const isCapsuleCollapsed = capsuleFolded && !systemPermission;
+  const isCapsuleCollapsed = capsuleFolded && !systemPermission && !planReviewActionRequest && !userChoiceActionRequest && !permissionActionRequest;
   useEffect(() => {
-    if (systemPermission) setCapsulePopover(null);
+    if (systemPermission) setShowProgressPopover(false);
   }, [systemPermission]);
   const currentTool = runningTools[runningTools.length - 1];
   const pendingReply = capsuleIsRunActive && activityOwner && !hasBlockingCapsuleAction
@@ -5037,16 +4966,16 @@ export default function ChatArea({
 
   useEffect(() => {
     setIsCapsuleCollapsed(false);
-    setCapsulePopover(null);
+    setShowProgressPopover(false);
   }, [capsuleTurn?.id]);
 
   useEffect(() => {
-    if (hasPlanReviewCapsule) setCapsulePopover(null);
+    if (hasPlanReviewCapsule) setShowProgressPopover(false);
   }, [hasPlanReviewCapsule]);
 
   const planReviewCapsuleControls = reviewDialogBinding ? (
     <PlanReviewCapsule
-      key={`${reviewDialogBinding.request.sessionKey}:${reviewDialogBinding.request.requestId}:${reviewDialogBinding.request.artifactHash}`}
+      key={`${activeSessionEpoch}:${reviewDialogBinding.request.sessionKey}:${reviewDialogBinding.request.requestId}:${reviewDialogBinding.request.artifactHash}`}
       request={reviewDialogBinding.request}
       language={language}
       onOpenReview={() => setApprovalDialogRequest(reviewDialogBinding.request)}
@@ -5060,6 +4989,7 @@ export default function ChatArea({
 
   const userChoiceCapsuleControls = userChoiceActionRequest && userChoiceOwnerTurn ? (
     <ExecutionCapsule
+      key={JSON.stringify([activeSessionEpoch, userChoiceActionRequest.sessionKey, userChoiceActionRequest.turnId, userChoiceActionRequest.runId, userChoiceActionRequest.requestId])}
       isRunActive={false}
       title={userChoiceActionRequest.title}
       presentation={buildTurnPresentationModel({
@@ -5077,38 +5007,24 @@ export default function ChatArea({
       turnId={userChoiceActionRequest.turnId}
       runId={userChoiceActionRequest.runId}
       requestId={userChoiceActionRequest.requestId}
-      status={copy.turnStatusLabels.awaiting_input || (language === "zh" ? "待选择" : "Awaiting choice")}
-      statusToneClass={getTurnStatusTone("awaiting_input")}
       language={language}
-      themeMode={effectiveThemeMode}
       chatFontSize={resolvedChatFontSize}
-      planTasks={[]}
-      planStage="idle"
-      executionSteps={[]}
-      progressMode="execution"
       isAwaitingChoice
       replyOptions={userChoiceReplyOptions}
       choiceRequest={userChoiceActionRequest}
       onSubmitChoiceAnswer={resolveStructuredUserChoice}
       allowCustomReply={userChoiceActionRequest.allowCustomReply}
       pendingRunDecision={null}
-      canApprovePlan={false}
       autoApproveTools={autoApproveTools}
       onSelectReplyOption={(option) => onQuickReply?.(option, userChoiceActionRequest.turnId, userChoiceActionRequest)}
-      onRequestPlanAdjustment={(text) => onQuickReply?.(
-        { label: text, value: text, action: "adjust_plan", source: "custom_reply" },
-        userChoiceActionRequest.turnId,
-        userChoiceActionRequest,
-      )}
       onCancelTurn={userChoiceActionRequest.turnId === currentTurnId ? onStopGeneration : undefined}
-      onApprovePlan={approvePlan}
-      onRejectPlan={rejectPlan}
       onOpenDiff={() => openRightPanelTab("diff")}
     />
   ) : null;
 
   const executionCapsuleControls = shouldShowExecutionCapsule && capsuleControlTurn ? (
     <ExecutionCapsule
+      key={JSON.stringify([activeSessionEpoch, permissionResolutionIdentity])}
       isRunActive={capsuleControlIsRunActive}
       title={capsuleTitle}
       presentation={capsulePresentation}
@@ -5122,26 +5038,15 @@ export default function ChatArea({
       permissionToolName={permissionActionRequest?.toolName}
       permissionTarget={permissionActionRequest?.target}
       permissionArgumentDisclosure={pendingToolArgumentDisclosure}
-      status={capsuleStatusLabel}
-      statusToneClass={getTurnStatusTone(capsuleControlTurnStatusKey || "awaiting_input")}
       language={language}
-      themeMode={effectiveThemeMode}
       chatFontSize={resolvedChatFontSize}
-      planTasks={shouldShowPinnedPlanTasks ? planTasks : []}
-      planExecutionEvidenceLedger={shouldShowPinnedPlanTasks ? planExecutionEvidenceLedger : []}
-      planStage={pinnedPlanTurn ? planStage : "idle"}
-      executionSteps={shouldShowPinnedPlanTasks ? [] : capsuleControlExecutionSteps}
-      progressMode={shouldShowPinnedPlanTasks ? "plan" : "execution"}
       isAwaitingChoice={false}
       replyOptions={[]}
       pendingRunDecision={null}
       activeDiffTask={pendingToolReviewForExecutionCapsule}
       pendingToolReview={pendingToolReviewForExecutionCapsule}
-      canApprovePlan={false}
       autoApproveTools={autoApproveTools}
       onCancelTurn={pendingToolReviewForExecutionCapsule ? handleCancelPendingToolReview : onStopGeneration}
-      onApprovePlan={approvePlan}
-      onRejectPlan={rejectPlan}
       onRejectDiff={(identity) => rejectToolAction?.(identity.taskId, identity)}
       onApproveDiffOnce={(identity) => approvePendingReviewOnce(identity)}
       onApproveDiffSession={(identity) => approvePendingReviewForSession(identity)}
@@ -5152,32 +5057,23 @@ export default function ChatArea({
     <div
       ref={intentDecisionCapsuleRef}
       data-testid="intent-decision-checkpoint"
-      className="pointer-events-auto chat-content-width overflow-y-auto rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-4 shadow-2xl"
+      className="pointer-events-auto chat-content-width overflow-y-auto capsule-panel"
     >
       <ExecutionCapsule
+        key={JSON.stringify([activeSessionEpoch, activeSessionKey, pendingRunDecision])}
         isRunActive={false}
         title={pendingRunDecision.kind === "intent_confirmation"
           ? pendingRunDecision.title || (language === "zh" ? "意图待确认" : "Intent Confirmation")
           : language === "zh" ? "请选择下一步" : "Choose the next step"}
-        status={language === "zh" ? "待选择" : "Awaiting choice"}
-        statusToneClass={getTurnStatusTone("awaiting_input")}
         language={language}
-        themeMode={effectiveThemeMode}
         chatFontSize={resolvedChatFontSize}
-        planTasks={[]}
-        planStage="idle"
-        executionSteps={[]}
-        progressMode="execution"
         isAwaitingChoice
         replyOptions={[]}
         pendingRunDecision={pendingRunDecision}
-        canApprovePlan={false}
         autoApproveTools={autoApproveTools}
         onCancelTurn={onStopGeneration}
         onResolvePendingRunDecision={resolvePendingRunDecision}
         onDismissPendingRunDecision={dismissPendingRunDecision}
-        onApprovePlan={approvePlan}
-        onRejectPlan={rejectPlan}
         onOpenDiff={() => openRightPanelTab("diff")}
       />
     </div>
@@ -5187,6 +5083,46 @@ export default function ChatArea({
   const hasIntentDecisionCapsule = Boolean(intentDecisionControls);
   const showJumpToLatest = hasTranscript && !isAutoScroll;
   const capsuleAvailableHeight = `max(0px, calc(var(--chat-visible-height, 100dvh) - ${capsuleBottom} - 48px))`;
+
+  // Fixed drawers can appear after the chat mounts, including when crossing the
+  // dock breakpoint. Keep the Capsule and composer in the unobstructed space.
+  useLayoutEffect(() => {
+    const area = chatAreaRef.current;
+    const workbench = area?.parentElement;
+    if (!area || !workbench) return;
+    let panels: HTMLElement[] = [];
+    const measure = () => {
+      const { left, right } = area.getBoundingClientRect();
+      let visibleRight = right;
+      for (const panel of panels) {
+        if (getComputedStyle(panel).position !== "fixed") continue;
+        const bounds = panel.getBoundingClientRect();
+        if (bounds.width) visibleRight = Math.min(visibleRight, bounds.left);
+      }
+      // At least 280px for the card plus the two 20px gutters. A full-width
+      // drawer takes precedence when two usable panes cannot fit.
+      const inset = visibleRight - left >= 320 ? right - visibleRight : 0;
+      area.style.setProperty("--chat-drawer-inset", `${inset}px`);
+    };
+    const resize = new ResizeObserver(measure);
+    const observe = () => {
+      resize.disconnect();
+      panels = Array.from(workbench.querySelectorAll<HTMLElement>(
+        ':scope > [data-workbench-panel="right"], :scope > [data-workbench-panel="files"]',
+      ));
+      resize.observe(area);
+      panels.forEach(panel => resize.observe(panel));
+      measure();
+    };
+    const mounted = new MutationObserver(observe);
+    mounted.observe(workbench, { childList: true });
+    observe();
+    return () => {
+      mounted.disconnect();
+      resize.disconnect();
+      area.style.removeProperty("--chat-drawer-inset");
+    };
+  }, []);
 
   const readingLiveTurn = !isAutoScroll && capsuleIsRunActive && !hasBlockingCapsuleAction && !currentTool;
 
@@ -5319,14 +5255,12 @@ export default function ChatArea({
             <button
               data-testid="top-subagents-panel-button"
               onClick={() => togglePanelTab("subagents")}
-              className={`panel-tab-icon-button relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] transition-all duration-150 ${rightPanelTab === "subagents" ? "is-active" : ""}`}
+              className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] transition-all duration-150 ${rightPanelTab === "subagents" ? "is-active" : ""}`}
+              aria-expanded={rightPanelTab === "subagents"}
               title={language === "zh" ? "子智能体" : "Subagents"}
               aria-label={language === "zh" ? "子智能体" : "Subagents"}
             >
-              <IconSubagent className="h-3.5 w-3.5" />
-              {subagentRuns.some((run) => isSubagentActiveStatus(run.status)) && rightPanelTab !== "subagents" && (
-                <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[#60a5fa] shadow-[0_0_6px_rgba(96,165,250,0.8)]" />
-              )}
+              <SubagentActivityIcon running={rightPanelTab !== "subagents" && subagentRuns.some(run => isSubagentActiveStatus(run.status))} />
             </button>
           )}
 
@@ -5503,111 +5437,12 @@ export default function ChatArea({
             <CapsuleActivityPopover
               dialogRef={popoverRef}
               closeRef={runStatusCloseButtonRef}
-              onClose={() => setCapsulePopover(null)}
+              onClose={() => setShowProgressPopover(false)}
               language={language}
               history={capsuleFeedbackHistory}
               activity={compactPlanActivity && requestStage ? capsuleActivityLine : undefined}
             />
           )}
-          {showTasksPopover && !isCapsuleCollapsed && (
-            <div
-              ref={tasksPopoverRef}
-              data-testid="tasks-progress-popover"
-              className={`pointer-events-auto mb-3 w-full max-w-xl rounded-2xl border p-4 backdrop-blur-md text-left transition-all duration-200 ${
-                isLightThemeMode
-                  ? "border-[#d4d4d8] bg-white/95 shadow-[0_12px_40px_rgba(0,0,0,0.12)] text-[#18181b]"
-                  : isBlackThemeMode
-                  ? "border-[#202026] bg-[#030304]/95 shadow-[0_12px_40px_rgba(0,0,0,0.95)] text-[#e7e7ea]"
-                  : "border-[var(--accent-subtle-border)] bg-[rgba(9,9,11,0.95)] shadow-[0_12px_40px_rgba(0,0,0,0.85)] text-[#e4e4e7]"
-              }`}
-              style={{
-                fontSize: `${Math.max(11, resolvedChatFontSize - 1)}px`,
-              }}
-            >
-              <div className={`flex items-center justify-between border-b pb-2 mb-2 ${
-                isLightThemeMode ? "border-[#e4e4e7]" : "border-[rgba(255,255,255,0.08)]"
-              }`}>
-                <span className="font-mono text-[11px] uppercase tracking-[0.14em] text-[var(--accent-light)] font-semibold">
-                  {copy.taskTracking}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setCapsulePopover(null)}
-                  className={`rounded p-1 transition-colors ${
-                    isLightThemeMode
-                      ? "text-[#71717a] hover:bg-[#f4f4f5] hover:text-[#18181b]"
-                      : "text-[#71717a] hover:bg-[rgba(255,255,255,0.06)] hover:text-white"
-                  }`}
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                  </svg>
-                </button>
-              </div>
-
-              {!capsuleHasTasks ? (
-                <div className="py-6 text-center text-[#71717a] italic">
-                  {copy.noTasks}
-                </div>
-              ) : (
-                <div className="max-h-[220px] overflow-y-auto space-y-2 pr-1">
-                  {(() => {
-                    const taskRowClass = isLightThemeMode
-                      ? "border-[rgba(15,23,42,0.10)] bg-[rgba(255,255,255,0.68)]"
-                      : isBlackThemeMode
-                      ? "border-[#202026] bg-[#030304]"
-                      : "border-[#202026] bg-[#09090b]";
-                    const currentTaskRowClass = `${taskRowClass} ring-2 ring-inset ring-[color-mix(in_srgb,var(--accent)_72%,transparent)]`;
-
-                    return capsuleProgressItems.map((task, index) => {
-                      const isCurrentPlanTask = capsuleProgressMode === "plan" && task.id === currentPlanTaskId && !task.complete;
-                      return (
-                        <div
-                          key={`${task.id}-${index}`}
-                          data-task-id={task.id}
-                          data-task-status={task.status}
-                          data-testid={isCurrentPlanTask ? "execution-capsule-current-plan-task" : undefined}
-                          className={`flex items-start gap-3 rounded-xl border px-3 py-2 transition-colors ${
-                            isCurrentPlanTask ? currentTaskRowClass : taskRowClass
-                          }`}
-                        >
-                          <StudioHexCheckbox
-                            status={task.complete ? "completed" : task.status}
-                            size="sm"
-                            className="mt-1"
-                          />
-                          <div className={`min-w-0 flex-1 text-[12px] leading-6 ${isLightThemeMode ? "text-[#18181b]" : "text-[#f5f5f5]"}`}>
-                            <div className="flex items-start gap-2">
-                              <span className="mt-[2px] shrink-0 text-[12px] font-medium">{index + 1}.</span>
-                              <div className="min-w-0 flex-1 [&_.markdown-body]:text-[12px] [&_.markdown-body]:leading-6 [&_.markdown-body_p]:mb-0 [&_.markdown-body_p]:text-inherit [&_.markdown-body_strong]:text-inherit [&_.markdown-body_code]:align-baseline">
-                                <MarkdownRenderer content={task.text} baseFontSize={12} linkWorkspaceFiles />
-                                {capsuleProgressMode === "execution" && turnTaskStateLabel(task.status, language) && (
-                                  <span className="task-state-label text-[11px]">
-                                    {turnTaskStateLabel(task.status, language)}
-                                  </span>
-                                )}
-                                {"statusReason" in task && task.statusReason && (
-                                  <div className="task-reason text-[11px] leading-4">{task.statusReason}</div>
-                                )}
-                                {capsuleProgressMode === "plan" && task.validationStatus !== "none" && !task.complete && (
-                                  <div className={`mt-1 text-[10px] leading-4 ${
-                                    task.validationStatus === "user" ? "text-[#fbbf24]" : "text-[#93c5fd]"
-                                  }`}>
-                                    {task.validationStatus === "user" ? copy.userValidation : copy.autoValidation}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    });
-                  })()}
-                </div>
-              )}
-            </div>
-          )}
-
           {(() => {
             const hasTypedCapsuleControls = hasExecutionCapsuleControls || !!planReviewCapsuleControls || !!userChoiceCapsuleControls;
             return (
@@ -5615,6 +5450,7 @@ export default function ChatArea({
                 ref={mainCapsuleRef}
                 data-testid="agent-explanation-capsule"
                 data-capsule-status={capsuleStatusProjection.kind}
+                data-system-permission={systemPermission || undefined}
                 data-guidance-source={capsuleGuidanceSource}
                 data-guidance-updated-at={(currentTool || currentModelRequest)?.startedAt}
                 data-activity-kind={capsuleActivityKind}
@@ -5625,17 +5461,15 @@ export default function ChatArea({
                 data-request-id={planReviewActionRequest?.requestId || userChoiceActionRequest?.requestId || permissionActionRequest?.requestId || undefined}
                 data-plan-revision={planReviewActionRequest ? String(planReviewActionRequest.planRevision) : undefined}
                 data-artifact-hash={planReviewActionRequest?.artifactHash || undefined}
-                className={`agent-explanation-capsule ${isCapsuleCollapsed ? "collapsed-ring cursor-pointer" : `chat-content-width min-h-0 flex flex-col !items-start !justify-start !rounded-2xl ${hasTypedCapsuleControls ? "!p-4" : "!p-5"}`}`}
+                className={`agent-explanation-capsule ${isCapsuleCollapsed ? "collapsed-ring" : "chat-content-width min-h-0"}`}
                 style={{
-                  fontSize: `${Math.max(11, resolvedChatFontSize - 1)}px`,
+                  fontSize: `${Math.max(12, resolvedChatFontSize - 1)}px`,
                   lineHeight: `${Math.max(16, Math.round((resolvedChatFontSize - 1) * 1.5))}px`,
                   // The inner scroll container is the sole overflow owner.
                   // Keeping a second scrollbar on the Capsule shell produced
                   // the thick right-side rail even for a one-line status.
                   overflow: "hidden",
                 }}
-                onClick={isCapsuleCollapsed ? () => setIsCapsuleCollapsed(false) : undefined}
-                title={isCapsuleCollapsed ? (language === "zh" ? "点击展开" : "Click to expand") : undefined}
               >
                 {!planReviewCapsuleControls && <div
                   aria-hidden="true"
@@ -5643,28 +5477,32 @@ export default function ChatArea({
                   data-testid="capsule-rotate-beam"
                 />}
                 {isCapsuleCollapsed ? (
-                  <div
-                    className={`flex items-center justify-center w-full h-full ${"animate-pulse"}`}
-                  >
-                    {<IconLogoM className="h-5 w-5 theme-text pointer-events-none" />}
-                  </div>
+                  <button ref={expandCapsuleRef} type="button" className="capsule-expand"
+                    title={language === "zh" ? "点击展开" : "Click to expand"}
+                    aria-label={language === "zh" ? "点击展开" : "Click to expand"}
+                    onClick={event => {
+                      setIsCapsuleCollapsed(false);
+                      if (!event.detail) requestAnimationFrame(() => mButtonRef.current?.focus({ preventScroll: true }));
+                    }}>
+                    <IconLogoM className="h-5 w-5 theme-text pointer-events-none" />
+                  </button>
                 ) : (
                   <div className="agent-explanation-scroll-container">
-                    <div className="relative z-10 flex w-full flex-col items-start gap-3">
-                      {planReviewCapsuleControls || <div className="flex items-start w-full justify-between">
-                        <div className="flex items-start min-w-0 flex-1">
+                    <div className="capsule-stack">
+                      {planReviewCapsuleControls || <div className="capsule-heading">
+                        <div className="flex items-center min-w-0 flex-1">
                           <button
                             ref={mButtonRef}
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setCapsulePopover(showProgressPopover ? null : "progress");
+                              setShowProgressPopover(!showProgressPopover);
                             }}
                             aria-expanded={showProgressPopover}
                             aria-haspopup="dialog"
                             aria-controls="run-status-popover"
                             aria-label={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
-                            className="mt-0.5 shrink-0 mr-2.5 flex items-center justify-center h-6 w-6 rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
+                            className="capsule-history shrink-0 mr-2.5 flex items-center justify-center rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
                             title={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
                           >
                             <IconLogoM className="h-3.5 w-3.5 text-[var(--accent-light)] group-hover:text-[var(--accent-contrast)] pointer-events-none transition-colors" />
@@ -5686,31 +5524,15 @@ export default function ChatArea({
                           </div>
                         </div>
 
-                        {capsuleHasTasks && (
-                          <button
-                            ref={tasksButtonRef}
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setCapsulePopover(showTasksPopover ? null : "tasks");
-                            }}
-                            title={language === "zh" ? "任务跟踪" : "Task Tracking"}
-                            className="shrink-0 ml-3 flex items-center justify-center p-1.5 rounded-md border border-[var(--accent-subtle-border)] bg-[color-mix(in_srgb,var(--accent)_10%,transparent)] text-[var(--accent-light)] transition-all hover:bg-[var(--accent)] hover:text-[#ffffff] hover:border-transparent active:scale-95 cursor-pointer"
-                          >
-                            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-                              <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
-                            </svg>
-                          </button>
-                        )}
-
-                        {!systemPermission && !planReviewActionRequest && !userChoiceActionRequest && (
+                        {!systemPermission && !hasTypedCapsuleControls && (
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
                               setIsCapsuleCollapsed(true);
+                              if (!e.detail) requestAnimationFrame(() => expandCapsuleRef.current?.focus({ preventScroll: true }));
                             }}
                             title={language === "zh" ? "隐藏" : "Hide"}
-                            className="shrink-0 ml-3 flex items-center justify-center p-1.5 rounded-md border border-[var(--accent-subtle-border)] bg-[color-mix(in_srgb,var(--accent)_10%,transparent)] text-[var(--accent-light)] transition-all hover:bg-[var(--accent)] hover:text-[#ffffff] hover:border-transparent active:scale-95 cursor-pointer"
+                            className="capsule-collapse shrink-0 ml-3 flex items-center justify-center p-1.5 rounded-md border border-[var(--accent-subtle-border)] bg-[color-mix(in_srgb,var(--accent)_10%,transparent)] text-[var(--accent-light)] transition-all hover:bg-[var(--accent)] hover:text-[#ffffff] hover:border-transparent active:scale-95 cursor-pointer"
                           >
                             <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
                               <path strokeLinecap="round" strokeLinejoin="round" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 01-1.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21" />
@@ -5722,22 +5544,7 @@ export default function ChatArea({
                       {(preparingCanvas || (capsuleIsRunActive && publicCommentary !== rawCommentary)) && !hasTypedCapsuleControls && <div className="canvas-live-hint" role="status">
                         <IconCanvas className="size-4" />{language === "zh" ? "正在准备画布…" : "Preparing Canvas…"}
                       </div>}
-                      {userChoiceCapsuleControls && (
-                        <div className={`w-full border-t pt-3 ${
-                          isLightThemeMode ? "border-[#e4e4e7]" : "border-[#27272a]/60"
-                        }`}>
-                          {userChoiceCapsuleControls}
-                        </div>
-                      )}
-
-                      {hasExecutionCapsuleControls && (
-                        <div className={`w-full border-t pt-3 ${
-                          isLightThemeMode ? "border-[#e4e4e7]" : "border-[#27272a]/60"
-                        }`}>
-                          {executionCapsuleControls}
-                        </div>
-                      )}
-
+                      {userChoiceCapsuleControls || executionCapsuleControls}
                     </div>
                   </div>
                 )}
@@ -5789,7 +5596,9 @@ export default function ChatArea({
             approvalDialogRequest.planRevision, approvalDialogRequest.artifactHash])}
           initiallyCollaborating={conversationTurns.find(t => t.id === approvalDialogRequest.turnId)?.collaboration?.state === "active"}
           onClose={() => setApprovalDialogRequest(null)}
-          onApprove={(request, collaborate) => approvePlan(undefined, request, collaborate)} />
+          onApprove={(request, collaborate) => approvePlan(undefined, request, collaborate)}>
+          <MarkdownRenderer content={reviewDialogBinding.markdown} sourceId={`plan-review:${approvalDialogRequest.requestId}`} />
+        </PlanApprovalDialog>
       )}
     </div>
   );

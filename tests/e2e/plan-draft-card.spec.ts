@@ -264,6 +264,8 @@ for (const theme of ["light", "dark", "black"]) test(`${theme}: approval dialog 
   await page.evaluate(async () => {
     const { default: React } = await import("/node_modules/.vite/deps/react.js");
     const { default: { createRoot } } = await import("/node_modules/.vite/deps/react-dom_client.js");
+    const { default: MarkdownRenderer } = await import("/src/components/MarkdownRenderer.tsx");
+    const markdown = "# 正式方案\n\n- 运行自动检查。";
     const { default: PlanApprovalDialog } = await import("/src/components/PlanApprovalDialog.tsx");
     document.getElementById("root")!.style.display = "none";
     const host = document.createElement("div");
@@ -275,16 +277,16 @@ for (const theme of ["light", "dark", "black"]) test(`${theme}: approval dialog 
     function Harness() {
       const [open, setOpen] = React.useState(false);
       return React.createElement(React.Fragment, null,
-        React.createElement("button", { type: "button", onClick: () => setOpen(true) }, "审阅并批准"),
+        React.createElement("button", { type: "button", onClick: () => setOpen(true) }, "审阅计划"),
         open && React.createElement(PlanApprovalDialog, {
-          request, markdown: "# 正式方案\n\n- 运行自动检查。", language: "zh",
+          request, markdown, language: "zh",
           onClose: () => setOpen(false),
           onApprove: submitted => { fixture.approved.push({ same: submitted === request, ...submitted }); setOpen(false); },
-        }));
+        }, React.createElement(MarkdownRenderer, { content: markdown })));
     }
     createRoot(host).render(React.createElement(Harness));
   });
-  const open = page.getByRole("button", { name: "审阅并批准" });
+  const open = page.getByRole("button", { name: "审阅计划" });
   const dialog = page.getByRole("dialog", { name: "审阅计划" });
   await open.click();
   await expect(dialog).toContainText("批准修订 2 后");

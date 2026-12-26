@@ -33,7 +33,7 @@
   gap: 8px;
   border-bottom: 1px solid var(--surface-border);
 }
-.sa-logo { width: 21px; height: 21px; color: var(--surface-text-muted); }
+.sa-logo { color: var(--panel-icon-color, var(--surface-text-muted)); }
 .sa-header h2 { font-size: 14px; }
 .sa-tabs button span {
   padding: 1px 6px;
@@ -82,22 +82,37 @@
 }
 .sa-row + .sa-row { margin-top: 3px; }
 .sa-row:hover { background: var(--sa-tint); }
-.sa-row:hover .sa-avatar { color: var(--accent-light); }
+.sa-row:hover .sa-avatar { color: var(--panel-icon-hover, var(--accent-light)); }
 .sa-row[aria-pressed="true"] {
   background: var(--sa-tint);
   border-color: var(--turn-state-anchor-border);
 }
 .sa-avatar {
-  width: 33px;
-  height: 33px;
+  position: relative;
+  width: 32px;
+  height: 32px;
   display: grid;
   place-items: center;
   flex: none;
   border-radius: 10px;
   background: var(--surface-3);
-  color: var(--surface-text-muted);
+  color: var(--panel-icon-color, var(--surface-text-muted));
 }
-.sa-row[aria-pressed="true"] .sa-avatar { color: var(--sa-accent); background: var(--surface-2); }
+.sa-avatar:has(.sa-role-badge) > svg { transform: translate(-3px, -3px); }
+.sa-role-badge {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--surface-1);
+  border: 1px solid var(--surface-border);
+}
+.sa-role-icon { width: 12px; height: 12px; stroke-width: 2; }
+.sa-row[aria-pressed="true"] .sa-avatar { color: var(--panel-icon-active, var(--sa-accent)); background: var(--surface-2); }
 .sa-row-body { flex: 1; min-width: 0; }
 .sa-line { gap: 9px; line-height: 1.45; }
 .sa-row strong { font-size: 13px; }
@@ -228,7 +243,7 @@
 .sa-finding + .sa-finding { border-top: 1px solid var(--surface-border); margin-top: 15px; padding-top: 15px; }
 .sa-related { gap: 5px; flex-wrap: wrap; }
 @container (width < 390px) {
-  .sa-role { display: none; }
+  .sa-row .sa-line { gap: 6px; }
   .sa-fold { font-size: 11px; }
   .sa-header { gap: 5px; padding: 0 8px; }
   .sa-header .sa-icon { width: 25px; }

@@ -108,10 +108,10 @@ export default function CapsuleActivityPopover({
       role="dialog"
       aria-modal="false"
       aria-labelledby="run-status-popover-title"
-      className="pointer-events-auto mb-3 flex w-full min-w-0 max-w-xl shrink-0 flex-col rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-1)] p-3.5 text-left text-xs text-[var(--surface-text)] shadow-xl"
+      className="pointer-events-auto mb-3 flex w-full min-w-0 max-w-xl shrink-0 flex-col rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-2)] p-3.5 text-left text-xs text-[var(--surface-text)] shadow-xl"
     >
       <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
-        <h2 id="run-status-popover-title" className="text-[13px] font-semibold text-[var(--surface-text-strong)]">
+        <h2 id="run-status-popover-title" className="capsule-title">
           {language === "zh" ? "模型反馈历史" : "Model feedback history"}
         </h2>
         <button
@@ -119,7 +119,7 @@ export default function CapsuleActivityPopover({
           type="button"
           onClick={onClose}
           aria-label={language === "zh" ? "关闭模型反馈历史" : "Close model feedback history"}
-          className="rounded-md p-1.5 text-[var(--surface-text-muted)] hover:bg-[var(--surface-2)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          className="rounded-[9px] p-1.5 text-[var(--surface-text-muted)] hover:bg-[var(--surface-3)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
         >
           <IconClose className="h-4 w-4" />
         </button>

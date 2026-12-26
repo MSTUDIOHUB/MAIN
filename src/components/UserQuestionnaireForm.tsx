@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { UserChoiceActionRequest, UserChoiceResolutionIdentity } from "../lib/userChoiceContract";
 import { toUserChoiceResolutionIdentity } from "../lib/userChoiceContract";
 import { validateUserChoiceAnswer, type UserChoiceAnswer, type UserQuestion } from "../lib/userQuestions";
+import { CapsuleStop } from "./CapsuleControls";
 import "./UserQuestionnaireForm.css";
 
 export interface UserQuestionnaireFormProps {
@@ -106,7 +107,7 @@ export function UserQuestionnaireForm({ request, language, disabled, hideTitle =
     if (!currentQuestion || blocked || currentQuestion.selectionMode === "text") return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-      if (!/^[1-9]$/.test(event.key)) return;
+      if (!/^[1-9]$/.test(event.key) || !formRef.current?.getClientRects().length || document.querySelector("dialog[open]")) return;
       const target = document.activeElement as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
@@ -126,7 +127,6 @@ export function UserQuestionnaireForm({ request, language, disabled, hideTitle =
   if (!spec || !currentQuestion) return null;
 
   const isVerificationPolicy = spec.purpose === "plan_verification_confirmation";
-  const answeredCount = spec.questions.filter(question => isQuestionAnswered(question, values, texts)).length;
   const maxKeyShortcut = Math.min(9, currentQuestion.options.length + (showInlineOtherRow ? 1 : 0));
   const modeHint = currentQuestion.selectionMode === "text"
     ? (zh ? "文本输入" : "Text")
@@ -134,9 +134,9 @@ export function UserQuestionnaireForm({ request, language, disabled, hideTitle =
       ? (currentQuestion.minSelections && currentQuestion.minSelections > 1
           ? (zh ? `多选 · 至少选 ${currentQuestion.minSelections} 项` : `Multi · min ${currentQuestion.minSelections}`)
           : (zh ? "多选" : "Multi-select"))
-      : (maxKeyShortcut >= 1
-          ? (zh ? `单选 · 按 1-${maxKeyShortcut} 快选` : `Single · Keys 1-${maxKeyShortcut}`)
-          : (zh ? "单选" : "Single"));
+      : <>{zh ? "单选" : "Single"}{maxKeyShortcut >= 1 && (
+          <span className="user-questionnaire-shortcut">{zh ? ` · 按 1–${maxKeyShortcut} 快选` : ` · Keys 1–${maxKeyShortcut}`}</span>
+        )}</>;
 
   const isOtherSelected = showInlineOtherRow && (
     !!otherActive[currentQuestion.id] || Boolean(texts[currentQuestion.id]?.trim())
@@ -365,40 +365,24 @@ export function UserQuestionnaireForm({ request, language, disabled, hideTitle =
       </fieldset>
 
       {error && (
-        <p role="alert" className="text-[12px] text-[var(--surface-text-muted)]">
+        <p role="alert" className="capsule-error">
           {error === "decision_required"
             ? zh ? "请至少选择一项或填写一项有效回答。" : "Select at least one option or provide a nonempty answer."
             : zh ? "请完成必填问题，并检查选择数量；若提交未完成，请重试当前问题。" : "Complete the required questions and check the selections; retry the current question if submission did not complete."}
         </p>
       )}
 
-      <div className="user-questionnaire-footer">
-        <div className="user-questionnaire-footer-left">
-          {onCancel && (
-            <button
-              type="button"
-              disabled={blocked}
-              onClick={onCancel}
-              className="user-questionnaire-btn-ghost"
-            >
-              {zh ? "停止" : "Stop"}
-            </button>
-          )}
-          {spec.questions.length > 1 && (
-            <span className="user-questionnaire-progress">
-              {zh ? `已答 ${answeredCount} / ${spec.questions.length} 题` : `${answeredCount} / ${spec.questions.length} answered`}
-            </span>
-          )}
-        </div>
-        <div className="user-questionnaire-footer-right">
+      <div className="capsule-actions">
+        <CapsuleStop language={language} onStop={onCancel} label={zh ? "停止" : "Stop"}
+          hint={zh ? "停止本轮，不提交问卷。" : "Stop this turn without submitting answers."} disabled={blocked} />
+        <div className="capsule-pair">
           {hasMultipleQuestions && (
             <button
               type="button"
               disabled={blocked || clampedActiveIndex === 0}
               onClick={() => setActiveIndex(current => Math.max(0, current - 1))}
-              className="user-questionnaire-btn-ghost"
             >
-              {zh ? "← 上一题" : "← Previous"}
+              <span className="capsule-decorative" aria-hidden="true">←</span>{zh ? "上一题" : "Previous"}
             </button>
           )}
           {/* Keep Next separate so the browser never submits a newly rendered final step on the same click. */}
@@ -411,16 +395,16 @@ export function UserQuestionnaireForm({ request, language, disabled, hideTitle =
                 setError(null);
                 setActiveIndex(current => Math.min(spec.questions.length - 1, current + 1));
               }}
-              className="theme-plan-primary user-questionnaire-btn-primary"
+              className="theme-plan-primary"
             >
-              {zh ? "下一题 →" : "Next →"}
+              {zh ? "下一题" : "Next"}<span className="capsule-decorative" aria-hidden="true">→</span>
             </button>
           ) : (
             <button
               key="confirm"
               type="submit"
               disabled={blocked}
-              className="theme-plan-primary user-questionnaire-btn-primary"
+              className="theme-plan-primary"
             >
               {pending ? (zh ? "正在提交…" : "Submitting…") : (zh ? "确认并继续" : "Confirm and continue")}
             </button>

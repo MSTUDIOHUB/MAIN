@@ -443,7 +443,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
               disabled={unavailable || collaborationLocked} aria-pressed={preferSubagents} {...iconLabel(zh ? "子智能体偏好" : "Subagent preference")}
               aria-description={collaborationLocked ? (zh ? "本批结束后可更改子智能体偏好" : "Change delegation after the current run") : undefined}
               onClick={() => void togglePreference("preferSubagents")}>
-              <IconSubagent className="icon" /></button>}
+              <IconSubagent className="icon" closed={!preferSubagents} /></button>}
             <AutoReviewButton snapshot={snapshot} disabled={disabled} send={send}
               open={popup === "permissions"}
               onOpenChange={open => open ? toggle("permissions") : setPopup(previous => previous === "permissions" ? undefined : previous)} />

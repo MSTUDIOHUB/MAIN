@@ -7162,7 +7162,6 @@ for (const model of models) {
           }, { timeout: 30_000 }).toBe(true);
           expect((page as any).__realOmlxProviderWire).toHaveLength(0);
           stages.priorReviewRejectedAt = Date.now();
-          await page.getByTestId("plan-review-more").click();
           await page.getByTestId("plan-reject-button").click();
         }
       } else {
@@ -7417,7 +7416,7 @@ for (const model of models) {
       expect.arrayContaining(observed.aggregate.objective.acceptanceCriterionIds || []));
     expect(snapshot.activeActionRequest.kind).toBe("plan_review");
     expect(await fingerprintPlanOnlyWorkspace(workspace)).toBe(before);
-    await expect(page.getByRole("button", { name: "审阅并批准", exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "审阅计划", exact: true }).first()).toBeVisible();
     await expect.poll(async () => {
       const saved = await invokeRuntimeToolBridge(workspace, "load_project_session", { sessionId: observed.sessionId });
       return normalizeRuntimeV2Checkpoint(saved?.runtimeSnapshot?.runtimeV2Checkpoints?.[observed.aggregate.turn.turnId],
@@ -7511,7 +7510,7 @@ for (const model of models) {
     expect(snapshot.activeActionRequest.kind).toBe("plan_review");
     expect(events.filter(event => event.type === "run.started")).toHaveLength(1);
     expect(events.filter(event => event.type === "turn.completed")).toHaveLength(0);
-    await expect(page.getByRole("button", { name: "审阅并批准", exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "审阅计划", exact: true }).first()).toBeVisible();
     expect(await fingerprint()).toBe(before);
     let persisted: unknown;
     await expect.poll(async () => {

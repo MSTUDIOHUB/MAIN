@@ -149,12 +149,12 @@ test("Plan reading and Capsule review stay legible in light, dark, and black the
   const capsule = page.getByTestId("plan-review-capsule");
   await expect(panel).toHaveCount(1);
   await expect(page.getByTestId("execution-capsule-awaiting-choice")).toHaveCount(0);
-  await expect(capsule.getByTestId("plan-review-capsule-approve")).toHaveText("审阅并批准");
+  await expect(capsule.getByTestId("plan-review-capsule-approve")).toHaveText("审阅计划");
   const approveBounds = (await capsule.getByTestId("plan-review-capsule-approve").boundingBox())!;
   const adjustBounds = (await capsule.getByTestId("plan-adjust-open").boundingBox())!;
   expect(Math.abs(approveBounds.width - adjustBounds.width)).toBeLessThan(2);
   expect(approveBounds.y + approveBounds.height).toBeLessThan(adjustBounds.y);
-  await expect(page.getByRole("button", { name: "审阅并批准", exact: true })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "审阅计划", exact: true })).toHaveCount(1);
   await expect(panel.getByTestId("plan-approve-button")).toHaveCount(0);
   await expect(panel.getByTestId("plan-adjust-input")).toHaveCount(0);
   await expect(page.getByTestId("plan-panel-heading")).toHaveText("计划");
@@ -179,7 +179,7 @@ test("Plan reading and Capsule review stay legible in light, dark, and black the
   }
 });
 
-for (const viewportWidth of [900, 1100] as const) {
+for (const viewportWidth of [900, 1100, 1120] as const) {
   test(`Plan review remains operable in the responsive drawer at ${viewportWidth}px`, async ({ page }) => {
     await page.setViewportSize({ width: viewportWidth, height: 900 });
     await page.goto("/?e2eScenario=plan-flow");
@@ -201,6 +201,22 @@ for (const viewportWidth of [900, 1100] as const) {
     const bounds = await shell.boundingBox();
     expect(bounds).not.toBeNull();
     expect(Math.round((bounds?.x || 0) + (bounds?.width || 0))).toBe(viewportWidth);
+    if (viewportWidth >= 1100) {
+      const capsule = page.getByTestId("agent-explanation-capsule");
+      // Moving between docked and fixed layouts must leave the live decision reachable.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await expect(shell).not.toHaveCSS("position", "fixed");
+      await page.setViewportSize({ width: viewportWidth, height: 720 });
+      await expect(shell).toHaveCSS("position", "fixed");
+      await expect.poll(async () => {
+        const card = (await capsule.boundingBox())!;
+        const drawer = (await shell.boundingBox())!;
+        return card.x + card.width < drawer.x;
+      }).toBe(true);
+      await capsule.getByTestId("plan-review-more").click();
+      await expect(capsule.getByTestId("plan-reject-delete-button")).toBeInViewport();
+      await page.keyboard.press("Escape");
+    }
 
     await page.getByTestId("right-panel-close").click();
     await expect(shell).toHaveCount(0);
@@ -247,10 +263,18 @@ test("plan flow supports save then approve and finish", async ({ page }) => {
 
   await expect(page.getByTestId("execution-capsule-awaiting-choice")).toHaveCount(0);
   await expect(page.getByTestId("plan-approve-button")).toHaveCount(0);
-  await expect(page.getByTestId("plan-reject-button")).toBeHidden();
+  await expect(page.getByTestId("plan-reject-button")).toBeVisible();
+  await expect(page.getByTestId("plan-reject-button")).toHaveText("");
+  await expect(page.getByTestId("plan-reject-delete-button")).toBeHidden();
   await page.getByTestId("plan-review-more").click();
   await expect(page.getByTestId("plan-reject-button")).toBeVisible();
-  await expect(page.getByTestId("plan-reject-delete-button")).toBeVisible();
+  const remove = page.getByTestId("plan-reject-delete-button");
+  await remove.click();
+  const confirmDelete = page.getByRole("dialog", { name: "拒绝并删除计划？" });
+  await expect(confirmDelete.getByRole("button", { name: "返回" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(confirmDelete).toHaveCount(0);
+  await expect(remove).toBeFocused();
   await expect(page.getByTestId("plan-adjust-input")).toHaveCount(0);
   await page.getByTestId("plan-review-more").press("Escape");
   // Adjustment is covered by the dedicated test above. Submitting one here

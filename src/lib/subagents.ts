@@ -9,7 +9,7 @@ import {
 } from "./modelLaneCoordinator";
 export type { SubagentDelegationPreference } from "./turnIntake";
 import { appendRuntimeEvent, withEventSchema, type MainThreadEvent } from "./turnEvents";
-import { type CollaborationAccessMode, type CollaborationWorkItemV1 } from "./collaborationWorkItems";
+import type { CollaborationAccessMode, CollaborationTaskKind, CollaborationWorkItemV1 } from "./collaborationWorkItems";
 
 export type SubagentStatus =
   | "queued"
@@ -89,6 +89,9 @@ export interface SubagentRunSnapshot {
   /** One immutable semantic task owns this fresh child instance. */
   collaborationTaskId?: string;
   workItem?: CollaborationWorkItemV1;
+  /** Scheduled task metadata for display, independent of the model's role label. */
+  taskKind?: CollaborationTaskKind;
+  accessMode?: CollaborationAccessMode;
   parentTurnId: string;
   threadId: string;
   name: string;

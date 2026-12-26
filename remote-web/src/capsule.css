@@ -40,7 +40,7 @@
 }
 .capsule-toolbar {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   flex: none;
   gap: 10px;
   padding: 16px;
@@ -60,6 +60,7 @@
   border: 1px solid var(--accent-subtle-border);
 }
 .capsule-toolbar button:first-child { border-radius: 50%; }
+.capsule-toolbar button:first-child svg { width: 19px; height: 19px; }
 .remote-capsule .collapsed-ring button {
   width: 100%;
   height: 100%;
@@ -120,7 +121,7 @@
   border-radius: 16px;
   border: 1px solid var(--surface-border);
   color: var(--surface-text);
-  background: var(--surface-1);
+  background: var(--surface-2);
   box-shadow: 0 12px 40px #0003;
   font-size: 12px;
   overflow: auto;
@@ -135,7 +136,7 @@
   flex: none;
 }
 .remote-capsule [role=dialog] h2 {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--surface-text-strong);
   margin: 0;
@@ -184,33 +185,15 @@
   border-radius: 50%;
   background: var(--accent);
 }
-.remote-capsule [role=dialog] .capsule-task-list { max-height: 220px; }
-.remote-capsule #capsule-tasks-title { color: var(--accent-light); font: 600 11px monospace; letter-spacing: .14em; }
-.capsule-task-list li {
-  display: flex;
-  gap: 8px;
-  background: var(--surface-0);
-  border: 1px solid var(--surface-border);
-  border-radius: 12px;
-  padding: 8px 12px;
-}
-.capsule-task-list li + li { margin-top: 8px; }
-.capsule-task-list [data-task-status=in_progress] { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 72%, transparent); }
-.capsule-task-list [data-hex-status] { flex: none; color: var(--accent-light); width: 15px; height: 18px; margin-top: 1px; }
-.capsule-task-list [data-hex-status=pending] { opacity: .65; }
-.capsule-task-list [data-hex-status=failed] { color: var(--red); }
-.capsule-task-list li > span { flex: none; }
-.capsule-task-list small { display: block; font-size: 11px; color: var(--surface-text-muted); }
-.capsule-task-list :is(.user-validation, [data-hex-status=blocked]) { color: var(--amber); }
 @container (max-width: 500px) {
   .remote-capsule { width: calc(100% - 24px); }
-  .capsule-toolbar { padding: 10px; gap: 6px; }
+  .capsule-toolbar { padding: 12px; gap: 6px; }
 }
 @container (max-width: 351px) {
   .remote-capsule { width: calc(100% - 12px); }
-  .capsule-toolbar { padding: 8px; gap: 5px; }
+  .capsule-toolbar { padding: 12px; gap: 6px; }
 }
 @media (pointer: coarse) {
-  .capsule-toolbar button, .remote-capsule [role=dialog] button { width: 36px; height: 36px; }
+  .capsule-toolbar button, .remote-capsule [role=dialog] button { width: 44px; height: 44px; }
   .capsule-copy { padding-block: 7px; }
 }

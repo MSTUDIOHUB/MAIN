@@ -1,8 +1,8 @@
 # MAIN 面板设计与开发指南
 
-适用于 Capsule、对话内卡片、浮层、确认窗和配对网页。新面板按本指南设计，旧面板在改造时对齐。下文描述目标样式，文末列出当前实现中需要迁移的入口。
+适用于 Capsule、对话内卡片、浮层、确认窗和配对网页。新面板按本指南设计，旧面板在改造时对齐。文末列出两端共用的组件与验收用例。
 
-**一张卡只处理当前一件事。** 标题说清对象，正文解释影响，底栏给出选择。停止和结束共用一个红色方块图标，任何宽度都不带可见文字。任务清单只在聊天区展示。
+**一张卡只处理当前一件事。** 标题说清对象，正文解释影响，底栏给出选择。停止和结束共用一个红色圆形按钮，内置白色实心方块，任何宽度都不带可见文字。任务清单只在聊天区展示。
 
 ## 先选展示位置
 
@@ -16,7 +16,7 @@
 
 ## 统一骨架
 
-以文件审批为例。方括号代表按钮，`[■]` 代表红底白色停止图标。勾选授权只改变待提交的范围。
+以文件审批为例。方括号代表按钮，`[■]` 代表圆形红底上的白色停止图标。勾选授权只改变待提交的范围。
 
 ```text
 宽栏
@@ -41,14 +41,14 @@ M  允许修改工作区文件？
 | 外壳 | 跟随聊天阅读宽。实色 `--surface-2`、1 px `--surface-border`、16 px 圆角。浮层宽度不超过触发卡和 576 px。 |
 | 标题与正文 | 默认标题 14 px 半粗、正文 13 px、辅助文字 12 px，随聊天字号缩放。依次使用 `--surface-text-strong`、`--surface-text`、`--surface-text-muted`。 |
 | 内容 | 区块间距 12 px。路径、参数和输入区可用 `--surface-1`、10 px 圆角，长路径允许换行复制。用留白和细分隔线区分层级。 |
-| 底栏 | 顶部分隔线用 `--surface-border-soft`，上留 12 px。停止独立靠左，当前决定成组靠右，主操作排最后。按钮圆角 9 px，间距 8 px，窄栏 6 px。 |
+| 底栏 | 顶部分隔线用 `--surface-border-soft`，上留 12 px。停止独立靠左，当前决定成组靠右，主操作排最后。停止键为圆形，其余按钮圆角 9 px，间距 8 px，窄栏 6 px。 |
 | 动效 | 沿用 MAIN 的 M 标记和 4.2 秒运行流光。等待决定、受阻和结束时停止流光。减少动态效果时用静态边线。 |
 
 ## 按点击结果选择控件
 
 | 点击后的结果 | 默认样式 | 示例 |
 | --- | --- | --- |
-| 停止执行、结束回合或取消整轮 | **红底白色停止图标**，常显，无文字。复用 [IconStop](../src/components/Icons.tsx)。 | 悬停说明用“停止当前执行”“结束本轮”“停止整批协作”，按实际作用范围选择。 |
+| 停止执行、结束回合或取消整轮 | **圆形红底白色停止图标**，常显，无文字。复用 [IconStop](../src/components/Icons.tsx)。 | 悬停说明用“停止当前执行”“结束本轮”“停止整批协作”，按实际作用范围选择。 |
 | 仅取消当前请求或拒绝一次授权 | **红色文字按钮**，红色描边、浅红底，常态可辨认。 | “取消本次”“拒绝”。和结束整轮分开。 |
 | 删除文件或计划 | **红色文字按钮**，写清对象。低频入口可放在“更多”里，确认时用实红底白字。 | “拒绝并删除计划”。删除后果需单独说明，不能只用停止图标。 |
 | 提交、继续、批准 | MAIN 主题色实心按钮，使用 `.theme-plan-primary` 与 `--accent-contrast`。每组最多一个主操作。 | “仅批准本次”“批准并执行”“重新验收”。完整保留动作和授权范围。 |
@@ -59,13 +59,13 @@ M  允许修改工作区文件？
 
 ### 停止图标的交互
 
-- **固定尺寸**　图标 16–18 px。桌面底栏按钮至少 36 × 36 px，普通工具栏图标按钮至少 32 × 32 px。触屏点击区至少 44 × 44 px，互不重叠。停止键不收缩、不拉满整行，宽屏也不加文字。
+- **固定尺寸**　停止键外形为正圆，内部保留白色实心方块图标，图标尺寸 16–18 px。桌面底栏按钮至少 36 × 36 px，普通工具栏图标按钮至少 32 × 32 px。触屏点击区至少 44 × 44 px，互不重叠。停止键不收缩、不拉满整行，宽屏也不加文字。
 - **鼠标与键盘**　悬停或键盘聚焦时显示简短说明，如“结束本轮，当前工具请求不会获批”。原生按钮用 `type="button"` 和本地化的 `aria-label`，图标用 `aria-hidden="true"`。补充说明用 `aria-describedby` 关联 `role="tooltip"`。提示可用 Esc 收起，不遮挡相邻按钮。
 - **手机**　没有悬停时，决策卡轻触图标先展示操作对象和后果，点确认区的红色停止图标才提交。点外部或“返回”退出。用带标题的确认层承载操作，触发按钮标明 `aria-haspopup="dialog"` 和展开状态。运行中输入框的即时停止能力保持可用。
 - **多种结束方式**　同一卡片只放一个停止入口，提示“选择结束方式”。打开后用单选项说明结果，例如“保留修改，稍后自行验收”和“取消本轮”。用户选定后用红色停止图标确认，名称同步为选定动作。只展示请求提供的选项，不默认选中，不把保留修改写成验收通过。
 - **主题与状态**　停止键在浅色、深色、纯黑下均保持红底白图标。建议在共享样式集中定义，浅色主题用 `#C3263C`，深色和纯黑主题用 `#C32E43`。悬停加深，键盘焦点保留清晰外环。提交中锁定重复点击，失败时恢复可用状态并就地说明。
 
-实现时给停止按钮一个明确的样式标识，如 `data-action="stop"`。图标可用 `<IconStop className="size-4 fill-current" aria-hidden="true" />`，让方块继承白色前景。将[工具审批](../src/components/ToolReview.css)里匹配所有非主按钮的中性底色规则收窄，避免覆盖停止和拒绝的常态色与悬停色。
+直接使用 [CapsuleStop](../src/components/CapsuleControls.tsx)。组件统一设置 `data-action="stop"`、图标、说明和触屏确认。单一操作传 `onStop`，多种结果传 `choices` 列表，每项保留原始值、名称和回调。只拒绝一次请求时，给文字按钮设置 `data-action="reject"`。
 
 ## 随卡片宽度重排
 
@@ -96,8 +96,8 @@ M  允许修改工作区文件？
 
 ## 开发接入与验收
 
-1. **复用主题与布局。** 从 [ThemeStyles](../src/components/ThemeStyles.tsx)、[Capsule 样式](../src/components/ExecutionCapsule.css)和[审批样式](../src/components/ToolReview.css)接入。新功能只补充内容、可用动作、说明和回调。其它面板可共用按钮规则，无需复制 M 标记或运行流光。
-2. **移除重复展示。** 桌面在 [ChatArea](../src/components/ChatArea.tsx)移除任务按钮、`tasks` 浮层分支及关联焦点逻辑，在 [ExecutionCapsule](../src/components/ExecutionCapsule.tsx)移除 `progressBadge`。配对网页同步移除[运行卡](../remote-web/src/ExecutionCapsule.tsx)中的按钮与 `TaskList`。保留 [M 反馈历史](../src/components/CapsuleActivityPopover.tsx)、[聊天任务卡](../src/components/TurnTaskProgressCard.tsx)及[网页时间线](../remote-web/src/Timeline.tsx)的数据和交互。
+1. **复用主题与布局。** [ThemeStyles](../src/components/ThemeStyles.tsx) 提供主题变量。[运行外壳](../src/components/ExecutionCapsule.css)管理 M 标记和流光。[共享样式](../src/components/CapsuleControls.css)提供 `capsule-stack`、`capsule-heading`、`capsule-actions` 和 `capsule-pair`，分别用于内容、标题、底栏和右侧操作组。独立卡片用 `capsule-panel`，避免重复包裹。
+2. **复用控件。** 两端共用[工具审批卡](../src/components/CapsuleToolReview.tsx)和[审批底栏、停止键、确认窗](../src/components/CapsuleControls.tsx)。[桌面聊天区](../src/components/ChatArea.tsx)与[网页运行卡](../remote-web/src/ExecutionCapsule.tsx)的 M 入口只展示[反馈历史](../src/components/CapsuleActivityPopover.tsx)。任务进度由[聊天任务卡](../src/components/TurnTaskProgressCard.tsx)与[网页时间线](../remote-web/src/Timeline.tsx)展示。
 3. **保留动作语义。** 核对[问卷](../src/components/UserQuestionnaireForm.tsx)、[计划审阅](../src/components/PlanReviewCapsule.tsx)、[批准窗](../src/components/PlanApprovalDialog.tsx)和[网页审批](../remote-web/src/ApprovalDock.tsx)。发出操作前沿用原有的会话、回合、运行、请求、任务和计划版本校验。切换会话、请求过期或版本更新时清理旧提示与确认状态。
 
 ### 新面板自检
@@ -107,4 +107,4 @@ M  允许修改工作区文件？
 - [ ] 多种结束结果可区分，只提交一次且回调正确。拒绝一次授权不会误触整轮停止。关闭浮层、按 Esc 或点击外部不会批准或结束，焦点返回触发点。
 - [ ] 有任务和无任务时均检查 Capsule。任务按钮、计数和面板均不出现，聊天区原有清单仍可展开，M 历史、问卷题号和画布页码仍可用。
 
-改造旧面板时同步更新[桌面 Capsule 回归](../tests/e2e/execution-capsule-progress.spec.ts)和[网页工作台回归](../remote-web/tests/workbench.test.mjs)中仍要求任务浮层出现的断言，保留[聊天任务卡回归](../tests/e2e/chat-task-hexagon-summary.spec.ts)对任务状态的验证。
+改动后运行[桌面 Capsule 回归](../tests/e2e/execution-capsule-progress.spec.ts)和[网页工作台回归](../remote-web/tests/workbench.test.mjs)，同时用[聊天任务卡回归](../tests/e2e/chat-task-hexagon-summary.spec.ts)验证任务状态。
