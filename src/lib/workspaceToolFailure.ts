@@ -225,8 +225,10 @@ export function describeWorkspaceToolFailure(
         };
       }
       return {
-        cardMessage: zh ? "命令引用了当前工作区外部路径（如 /tmp），未执行。请仅使用工作区内相对路径。" : "Command references a path outside the canonical workspace and was not executed.",
-        modelHint: "Use only workspace-relative paths inside the project root.",
+        cardMessage: zh
+          ? "命令引用了当前工作区外部路径，或相对当前生效 cwd 越界，未执行。请使用留在工作区内的相对路径。"
+          : "Command references a path outside the canonical workspace relative to its effective cwd (workspace root when omitted) and was not executed.",
+        modelHint: "Paths resolve relative to the effective cwd (workspace root '.' when omitted). Use workspace-relative paths that remain inside the project root (or run from the workspace root '.').",
       };
     case "shell_pathname_expansion":
       return {
@@ -235,8 +237,10 @@ export function describeWorkspaceToolFailure(
       };
     case "shell_variable_expansion":
       return {
-        cardMessage: zh ? "受限 Shell 不支持变量或退出码展开（如 $? / $VAR），请使用字面量参数。" : "Shell variable expansion is not permitted; use literal arguments.",
-        modelHint: "Avoid shell variable expansion and pass literal arguments.",
+        cardMessage: zh
+          ? "受限 Shell 不支持变量或退出码展开（如 $? / $VAR）。run_command 会自动捕获并返回退出码，无需在命令末尾追加 $?；其他参数请使用字面量。"
+          : "Shell variable or exit-code expansion (such as $? or $VAR) is not permitted. run_command automatically captures and returns the exit code, so do not append $?; pass literal arguments instead.",
+        modelHint: "run_command already captures and returns the exit code automatically; remove $? / variable expansion and pass literal arguments.",
       };
     case "shell_working_directory_change":
       if (toolName === "run_isolated_test") {

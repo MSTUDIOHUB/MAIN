@@ -9,7 +9,7 @@ import {
 import { isolatedTestPreflight, shellPermissionPreflight } from "../../lib/ipc";
 import { parseApplyPatch } from "../../lib/applyPatchTool";
 import { pendingValidationFailures, sameUnavailableValidation } from "../../lib/runtime-v2/validationRetry";
-import { getShellToolCwd } from "../../lib/toolExecutionContract";
+import { getShellToolCwd, validateShellToolCwd } from "../../lib/toolExecutionContract";
 import {
   canApplyShellAutoReview,
   getShellPermissionCommandForTool,
@@ -470,6 +470,9 @@ export async function authorizeToolForCurrentTurn(
     const isolatedRequest = local?.request;
     const target = resolveRuntimeV2ShellTarget(input, scopedCall?.command, exposedName, fullAccess);
     if ("denial" in target) return target.denial;
+    const shellCwd = exposedName === "run_command" ? getShellToolCwd(args) : ".";
+    const isWorkspaceRootCwd = (shellCwd.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "") || ".") === ".";
+    const forwardShellCwd = exposedName === "run_command" && !isWorkspaceRootCwd && !validateShellToolCwd(shellCwd);
     const shell = await resolveShellAutoApproval({
       toolName: exposedName,
       args: isolatedRequest ? { ...isolatedRequest } : args,
@@ -478,6 +481,8 @@ export async function authorizeToolForCurrentTurn(
         : exposedName === "browser_evaluate" ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: browserEvaluateStartCwd(args) })
         : target.fullCommand || scopedCall?.command.kind === "execute_validation"
         ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: getShellToolCwd(args), ...(target.fullCommand ? { fullAccess: true } : {}) })
+        : forwardShellCwd
+        ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: shellCwd })
         : shellPermissionPreflight,
     });
     if (shell.error || shell.decision?.decision === "deny") {

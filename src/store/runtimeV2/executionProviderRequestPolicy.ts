@@ -26,10 +26,15 @@ export const RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT = 96_000;
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS = 60_000;
 
 /** Only a stalled local auto request can stop a private-only draft early.
- * Use the existing toggle-off retry. Visible output and tool calls are exempt. */
+ * Trigger on repeated non-novel or repeated-rejection stalls (reframe /
+ * alternative), keeping first-time reasoning, single reconsider turns, and
+ * active debugging (tool_execution_failed) unguarded. Visible output and tool
+ * calls are exempt. */
 export function stalledReasoningCharLimit(pressure: RuntimeV2ProviderRecoveryPressure | null,
     outputTokens: number, localAuto: boolean) {
-  if (!localAuto || pressure?.reason !== "non_novel_evidence" || pressure.stage !== "alternative" ||
+  if (!localAuto || !pressure ||
+      (pressure.reason !== "non_novel_evidence" && pressure.reason !== "repeated_action_rejected") ||
+      (pressure.stage !== "reframe" && pressure.stage !== "alternative") ||
       !Number.isFinite(outputTokens) || outputTokens <= 0) return null;
   // Conservative estimate for mixed code and prose. Keep the provider's
   // full token budget for the action, including large file writes.

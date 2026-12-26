@@ -384,3 +384,151 @@ test("post-validation shell-observed contract change invalidates stale validatio
     reason: "contract_validation_pending",
   });
 });
+
+test("shell failure hints explain automatic exit codes and effective cwd across card copy and tool feedback", async () => {
+  const { describeWorkspaceToolFailure } = load("src/lib/workspaceToolFailure.ts");
+
+  const varEn = describeWorkspaceToolFailure("shell_variable_expansion", "en", "run_command");
+  const varZh = describeWorkspaceToolFailure("shell_variable_expansion", "zh", "run_command");
+  assert.match(varEn.cardMessage, /automatically captures and returns the exit code/i);
+  assert.match(varEn.modelHint, /captures and returns the exit code automatically/i);
+  assert.match(varZh.cardMessage, /自动捕获并返回退出码/);
+
+  const escapeEn = describeWorkspaceToolFailure("shell_workspace_path_escape", "en", "run_command");
+  const escapeZh = describeWorkspaceToolFailure("shell_workspace_path_escape", "zh", "run_command");
+  assert.match(escapeEn.cardMessage, /effective cwd/i);
+  assert.match(escapeEn.modelHint, /effective cwd.*workspace root/i);
+  assert.match(escapeZh.cardMessage, /生效 cwd/);
+
+  const isolatedEscapeEn = describeWorkspaceToolFailure("shell_workspace_path_escape", "en", "run_isolated_test");
+  assert.match(isolatedEscapeEn.modelHint, /staging root/i);
+  assert.doesNotMatch(isolatedEscapeEn.modelHint, /effective cwd/i);
+
+  let nextAuthorization = null;
+  const loadAuth = createTsModuleLoader({
+    "./executionMainReview": { captureMainReviewTarget: async () => undefined },
+    "./executionFullAccess": { runtimeV2FullAccess: () => false },
+    "./executionAuthorization": { authorizeToolForCurrentTurn: async () => nextAuthorization },
+    "./executionEvidence": {
+      recordToolResultHistory: () => {},
+      toolCompletionFor: (_ports, _cmd, _tool, _args, _target, modelContent, status, failureKind, _a, _b, failureReasonCode) => ({
+        status,
+        failureKind,
+        failureReasonCode,
+        modelContent,
+      }),
+    },
+    "./executionToolPermission": { requestRuntimeV2ToolPermission: async () => ({ action: "reject" }) },
+    "./executionUnityOfficialMcp": { dismissRuntimeV2UnityOfficialMcpOffer: () => {} },
+    "./executionValidationCommand": {
+      isTrustedValidationPreflightRejection: () => false,
+      TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE: "",
+      TRUSTED_VALIDATION_PREFLIGHT_REASON: "trusted_execution_rejected",
+    },
+  });
+  const { resolveRuntimeV2ToolAuthorization } = loadAuth("src/store/runtimeV2/executionExternalLocalRead.ts");
+
+  const runAuth = async (language, toolName, args, matchedRule, reason) => {
+    nextAuthorization = {
+      allowed: false,
+      reason,
+      shellPermissionDecision: { command: args.command || "cmd", decision: "deny", matchedRule },
+    };
+    const result = await resolveRuntimeV2ToolAuthorization({
+      ports: {
+        context: { phaseLanguage: language, runWorkspace: "/repo" },
+        get: () => ({}),
+        logStoreEvent: () => {},
+      },
+      command: { idempotencyKey: "k", kind: "execute_tool", run },
+      toolName,
+      args,
+      target: args.command || "",
+      failureContextTarget: args.command || "",
+    });
+    assert.equal(result.allowed, false);
+    return result.completion;
+  };
+
+  const varFeedbackEn = await runAuth("en", "run_command", { command: 'ffprobe a.mp4; echo "exit=$?"' }, "trusted_execution::VariableExpansion", "unresolved shell variables are not permitted");
+  assert.equal(varFeedbackEn.failureReasonCode, "shell_variable_expansion");
+  assert.match(varFeedbackEn.modelContent, /automatically|captures and returns the exit code/i);
+  assert.match(varFeedbackEn.modelContent, /unnecessary and disallowed/i);
+
+  const varFeedbackZh = await runAuth("zh", "run_command", { command: 'ffprobe a.mp4; echo "exit=$?"' }, "trusted_execution::VariableExpansion", "unresolved shell variables are not permitted");
+  assert.match(varFeedbackZh.modelContent, /自动捕获并返回退出码/);
+
+  const escapeOmittedEn = await runAuth("en", "run_command", { command: "node render.mjs --props ../../artifacts/t.json" }, "trusted_execution::WorkspacePathEscape", "shell path must remain within the canonical workspace");
+  assert.equal(escapeOmittedEn.failureReasonCode, "shell_workspace_path_escape");
+  assert.match(escapeOmittedEn.modelContent, /workspace-relative/i);
+  assert.match(escapeOmittedEn.modelContent, /Effective cwd: "\." \(workspace root; cwd was omitted\)\./);
+
+  const escapeExplicitRootZh = await runAuth("zh", "run_command", { command: "node render.mjs --props ../x", cwd: "." }, "trusted_execution::WorkspacePathEscape", "shell path must remain within the canonical workspace");
+  assert.match(escapeExplicitRootZh.modelContent, /当前生效 cwd："\."（工作区根目录）。/);
+
+  const escapeSubdirEn = await runAuth("en", "run_command", { command: "node render.mjs --props ../../../x", cwd: "packages/video-template" }, "trusted_execution::WorkspacePathEscape", "shell path must remain within the canonical workspace");
+  assert.match(escapeSubdirEn.modelContent, /Effective cwd: "packages\/video-template"\./);
+
+  const escapeIsolatedEn = await runAuth("en", "run_isolated_test", { command: "cat ../secret" }, "trusted_execution::WorkspacePathEscape", "shell path must remain within the canonical workspace");
+  assert.doesNotMatch(escapeIsolatedEn.modelContent, /Effective cwd:/);
+});
+
+test("ordinary execute_tool run_command forwards valid relative subdirectory cwd to shellPermissionPreflight", async () => {
+  const calls = [];
+  const loadAuth = createTsModuleLoader({
+    "../../lib/ipc": {
+      isolatedTestPreflight: async () => { throw new Error("unexpected isolated preflight"); },
+      shellPermissionPreflight: async (...args) => {
+        calls.push(args);
+        return { command: args[0], decision: "allow", riskLevel: "low", segmentDecisions: [] };
+      },
+    },
+  });
+  const { authorizeToolForCurrentTurn } = loadAuth("src/store/runtimeV2/executionAuthorization.ts");
+  const { createRuntimeV2LiveExecutionState } = loadAuth("src/store/runtimeV2/executionTypes.ts");
+  const live = createRuntimeV2LiveExecutionState();
+  const state = {
+    config: {},
+    currentTurnExecutionConsent: { turnId: "turn-cwd", granted: true },
+    autoApproveTools: false,
+    autoApproveToolScopes: [],
+    approvedShellPermissionRules: [],
+    approvedLocalFileReadPaths: [],
+    currentWorkspace: "/repo",
+    currentSessionId: 1,
+    fullAccess: false,
+  };
+  const ports = {
+    live,
+    aggregate: {
+      turn: { workspaceKey: "/repo", turnId: "turn-cwd", sessionKey: "session-cwd", sessionEpoch: "epoch-shell" },
+      strategy: "execute",
+      events: [],
+    },
+    context: {
+      turnId: "turn-cwd",
+      runWorkspace: "/repo",
+      runSessionKey: "session-cwd",
+      runtimeRunIntent: "execute",
+      fullAccess: false,
+      capabilityRestrictions: [],
+      approvalRequiredCapabilities: [],
+    },
+    get: () => state,
+  };
+
+  const cases = [
+    [{ command: "node render.mjs --props ../../artifacts/t.json", cwd: "packages/video-template", description: "render" }, ["node render.mjs --props ../../artifacts/t.json", "/repo", { cwd: "packages/video-template" }]],
+    [{ command: "node render.mjs", description: "render" }, ["node render.mjs", "/repo"]],
+    [{ command: "node render.mjs", cwd: ".", description: "render" }, ["node render.mjs", "/repo"]],
+    [{ command: "node render.mjs", cwd: "./", description: "render" }, ["node render.mjs", "/repo"]],
+    [{ command: "node render.mjs", cwd: "/other/cache", description: "render" }, ["node render.mjs", "/repo"]],
+    [{ command: "node render.mjs", cwd: "../outside", description: "render" }, ["node render.mjs", "/repo"]],
+  ];
+  for (const [args, expected] of cases) {
+    calls.length = 0;
+    const cmd = { idempotencyKey: "k", kind: "execute_tool", run: { ...run, turnId: "turn-cwd", sessionKey: "session-cwd" }, payload: { toolName: "run_command", arguments: args } };
+    const result = await authorizeToolForCurrentTurn(ports, "run_command", args, { command: cmd, target: args.command });
+    assert.deepEqual(calls, [expected], `${JSON.stringify(args)} -> ${JSON.stringify(result)}`);
+  }
+});
