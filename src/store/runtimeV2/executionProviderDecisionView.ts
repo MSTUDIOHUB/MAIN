@@ -15,6 +15,8 @@ import {
   type RuntimeV2TranscriptSourceWindow,
   type RuntimeV2TranscriptToolGroup,
 } from "./executionProviderSourceTranscript";
+import { isVerifiedMaterializedReplayWindow } from "./executionProviderSourceCoverage";
+import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import {
   deduplicatedSourceWindows,
   minimumSourceWindowCover,
@@ -474,6 +476,28 @@ export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions;
 
 const EXECUTE_COMPACTION_HYSTERESIS_MIN_BUDGET = 8_192;
 const EXECUTE_COMPACTION_RECLAIM_RATIO = 0.72;
+const MAX_EVICTED_COMMAND_SUMMARY_ENTRIES = 10;
+const MAX_EVICTED_COMMAND_SUMMARY_CHARS = 1_500;
+const MAX_EVICTED_COMMAND_TEXT_CHARS = 120;
+const MAX_EVICTED_COMMAND_CWD_CHARS = 48;
+const EVICTED_COMMAND_SUMMARY_HEADER = [
+  "[runtime-v2 historical command summary — NOT source authority, NOT re-verification proof after subsequent edits]",
+  "Earlier completed commands evicted during compaction (oldest to newest):",
+].join("\n");
+
+export type ExecuteCompactionInvalidationReason =
+  | "boundary_mismatch"
+  | "options_changed"
+  | "workspace_cmd"
+  | "corrective_failure"
+  | "alt_feedback"
+  | "unmaterialized_replay";
+
+export type ExecuteCompactionDisposition =
+  | "under_budget"
+  | "reused"
+  | "compacted_budget"
+  | `compacted_invalidated:${ExecuteCompactionInvalidationReason}`;
 
 export interface ExecuteHistoryCompactionState {
   prefixMessages: AgentMessage[];
@@ -486,6 +510,7 @@ export interface ExecuteHistoryCompactionState {
   latestWorkspaceCommandId: string | null;
   latestWorkspaceCommandObservedFingerprint: string;
   correctiveFailureCallIds: string[];
+  lastDisposition: ExecuteCompactionDisposition | null;
 }
 
 export function createExecuteHistoryCompactionState(): ExecuteHistoryCompactionState {
@@ -500,6 +525,7 @@ export function createExecuteHistoryCompactionState(): ExecuteHistoryCompactionS
     latestWorkspaceCommandId: null,
     latestWorkspaceCommandObservedFingerprint: "",
     correctiveFailureCallIds: [],
+    lastDisposition: null,
   };
 }
 
@@ -514,6 +540,139 @@ function resetExecuteCompactionState(state: ExecuteHistoryCompactionState): void
   state.latestWorkspaceCommandId = null;
   state.latestWorkspaceCommandObservedFingerprint = "";
   state.correctiveFailureCallIds = [];
+  state.lastDisposition = null;
+}
+
+function sanitizeSingleLineSummaryText(value: unknown, maxChars: number): string {
+  const cleaned = String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+}
+
+function summarizeEvictedCommandStatus(
+  callId: string,
+  toolName: string,
+  resultText: string,
+  effects?: RuntimeV2ProviderEffectFacts,
+): string | null {
+  const trimmed = resultText.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("ACTION_NOT_EXECUTED:") ||
+    trimmed.startsWith("VALIDATION_TOOL_REJECTED:") ||
+    trimmed.startsWith("UNKNOWN_TOOL:")
+  ) {
+    return null;
+  }
+  let exitCode: number | null = null;
+  const headerExit = /^exitCode:\s*(-?\d+)(?:\r?\n|$)/.exec(trimmed);
+  if (headerExit) {
+    const parsed = Number(headerExit[1]);
+    if (Number.isInteger(parsed)) exitCode = parsed;
+  } else if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const rawExit = parsed.exitCode ?? parsed.exit_code;
+      if (typeof rawExit === "number" && Number.isInteger(rawExit)) {
+        exitCode = rawExit;
+      } else if (toolName === "run_isolated_test" && typeof parsed.outcome === "string" && parsed.outcome.trim()) {
+        const outcome = sanitizeSingleLineSummaryText(parsed.outcome, 32);
+        return effects?.failedToolCallIds?.has(callId) ? `failed:${outcome}` : outcome;
+      }
+    } catch {
+      // Fall through to ledger/text status.
+    }
+  }
+  if (effects?.failedValidationToolCallIds?.has(callId)) {
+    return exitCode !== null ? `validation_failed exit=${exitCode}` : "validation_failed";
+  }
+  if (effects?.failedToolCallIds?.has(callId)) {
+    return exitCode !== null ? `failed exit=${exitCode}` : "failed";
+  }
+  if (exitCode !== null) {
+    return `exit=${exitCode}`;
+  }
+  if (/^error\b/i.test(trimmed)) {
+    return "failed";
+  }
+  return "completed";
+}
+
+function buildEvictedCommandSummaryNote(
+  canonicalMessages: readonly AgentMessage[],
+  retainedMessages: readonly AgentMessage[],
+  effects: RuntimeV2ProviderEffectFacts | undefined,
+  budgetLimit: number,
+  measureMessages: (messages: AgentMessage[]) => number,
+): AgentMessage | null {
+  const groups = collectTranscriptToolGroups(canonicalMessages);
+  if (groups.length === 0) return null;
+  let latestMutationOrder = -1;
+  for (const group of groups) {
+    if (group.calls.some((call) => (effects?.committedMutationTargetsByToolCallId.get(call.id)?.length || 0) > 0)) {
+      latestMutationOrder = Math.max(latestMutationOrder, group.order);
+    }
+  }
+  const retainedCallIds = new Set(
+    retainedMessages.flatMap((message) =>
+      message.role === "tool" && message.tool_call_id ? [message.tool_call_id] : []
+    ),
+  );
+  const latestWorkspaceCmdId = effects?.latestWorkspaceCommand?.id ?? null;
+  const deduped = new Map<string, { readonly callId: string; readonly line: string }>();
+  for (const group of groups) {
+    for (const call of group.calls) {
+      const toolName = call.function.name;
+      const isCommandOrValidation =
+        toolName === "run_command" ||
+        toolName === "run_isolated_test" ||
+        effects?.postMutationCheckToolCallIds?.has(call.id) === true ||
+        effects?.failedValidationToolCallIds?.has(call.id) === true;
+      if (!isCommandOrValidation) continue;
+      if (effects?.unexecutedToolCallIds?.has(call.id)) continue;
+      const result = group.resultsByCallId.get(call.id);
+      if (!result) continue;
+      const status = summarizeEvictedCommandStatus(call.id, toolName, messageText(result), effects);
+      if (!status) continue;
+      const args = parsedToolArguments(call.function.arguments);
+      const rawCommand = String(
+        args.command ?? args.cmd ?? (toolName === "run_isolated_test" ? "run_isolated_test" : toolName),
+      ).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+      if (!rawCommand) continue;
+      const commandText = sanitizeSingleLineSummaryText(rawCommand, MAX_EVICTED_COMMAND_TEXT_CHARS);
+      const rawCwd = typeof args.cwd === "string"
+        ? args.cwd.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()
+        : "";
+      const cwd = rawCwd ? sanitizeSingleLineSummaryText(rawCwd, MAX_EVICTED_COMMAND_CWD_CHARS) : "";
+      const preEdit = group.order < latestMutationOrder ? ", pre-edit" : "";
+      const cwdPart = cwd ? `cwd=${cwd} | ` : "";
+      const line = `- [${status}${preEdit}] ${cwdPart}${commandText}`;
+      const key = `${toolName}\0${rawCwd}\0${rawCommand}`;
+      deduped.delete(key);
+      deduped.set(key, { callId: call.id, line });
+    }
+  }
+  const evictedLines = [...deduped.values()]
+    .filter((entry) => entry.callId !== latestWorkspaceCmdId && !retainedCallIds.has(entry.callId))
+    .map((entry) => entry.line)
+    .slice(-MAX_EVICTED_COMMAND_SUMMARY_ENTRIES);
+  if (evictedLines.length === 0) return null;
+  for (let start = 0; start < evictedLines.length; start += 1) {
+    const content = `${EVICTED_COMMAND_SUMMARY_HEADER}\n${evictedLines.slice(start).join("\n")}`;
+    if (content.length > MAX_EVICTED_COMMAND_SUMMARY_CHARS) continue;
+    const note: AgentMessage = {
+      role: "system",
+      runtimeSystemOrigin: "main_runtime_v2",
+      content,
+    };
+    if (measureMessages([...retainedMessages, note]) <= budgetLimit) {
+      return note;
+    }
+  }
+  return null;
 }
 
 function messageFingerprint(message: AgentMessage | undefined): string {
@@ -543,6 +702,7 @@ function hasUnmaterializedReplayInTail(
   rawTail: readonly AgentMessage[],
   prefixMessages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
+  workspace?: string,
 ): boolean {
   if (!effects?.replayedToolCallIds?.size) return false;
   const replayedCallIds = rawTail
@@ -554,42 +714,63 @@ function hasUnmaterializedReplayInTail(
   if (replayedCallIds.length === 0) return false;
   const visiblePrefixSources = collectTranscriptToolGroups(prefixMessages).flatMap((group) =>
     group.calls.flatMap((call) => {
-      const source = transcriptSourceWindow(group, call, effects);
+      const source = transcriptSourceWindow(group, call, effects, workspace);
       return source && !source.replayed ? [source] : [];
     })
   );
+  const tailCallById = new Map<string, {
+    group: RuntimeV2TranscriptToolGroup;
+    call: RuntimeV2TranscriptToolGroup["calls"][number];
+  }>();
+  for (const group of collectTranscriptToolGroups(rawTail)) {
+    for (const call of group.calls) tailCallById.set(call.id, { group, call });
+  }
   for (const callId of replayedCallIds) {
+    if (effects.invalidatedSourceReadToolCallIds?.has(callId)) return true;
+    const tailEntry = tailCallById.get(callId);
+    if (tailEntry) {
+      if (isVerifiedMaterializedReplayWindow(tailEntry.group, tailEntry.call, effects, workspace)) {
+        continue;
+      }
+      const tailResult = tailEntry.group.resultsByCallId.get(tailEntry.call.id);
+      if (typeof tailResult?.content === "string" && tailResult.content.startsWith("READ_FILE_RESULT\n")) {
+        return true;
+      }
+    }
     const fact = effects.sourceReadVersionsByToolCallId.get(callId);
     if (!fact) return true;
     const covered = visiblePrefixSources.some((source) =>
-      sourceTargetsOverlap(source.path, fact.target) && source.version === fact.version
+      (workspace
+        ? sameRuntimeV2File(source.path, fact.target, workspace)
+        : sourceTargetsOverlap(source.path, fact.target)) &&
+      source.version === fact.version
     );
     if (!covered) return true;
   }
   return false;
 }
 
-function canReuseStickyExecutePrefix(
+function stickyExecutePrefixInvalidationReason(
   messages: readonly AgentMessage[],
   options: {
     readonly preferWorkset?: boolean;
     readonly pruneStaleExamplesForAlternativeRecovery?: boolean;
+    readonly workspace?: string;
   },
   effects: RuntimeV2ProviderEffectFacts | undefined,
   stickyState: ExecuteHistoryCompactionState,
-): boolean {
-  if (stickyState.canonicalLength <= 0 || stickyState.prefixMessages.length === 0) return false;
-  if (messages.length < stickyState.canonicalLength) return false;
-  if (messageFingerprint(messages[0]) !== stickyState.canonicalHeadFingerprint) return false;
+): ExecuteCompactionInvalidationReason | null {
+  if (messages.length < stickyState.canonicalLength) return "boundary_mismatch";
+  if (messageFingerprint(messages[0]) !== stickyState.canonicalHeadFingerprint) return "boundary_mismatch";
   if (messageFingerprint(messages[stickyState.canonicalLength - 1]) !== stickyState.canonicalBoundaryFingerprint) {
-    return false;
+    return "boundary_mismatch";
   }
   if (Boolean(options.pruneStaleExamplesForAlternativeRecovery) !== stickyState.prunedStaleExamples) {
-    return false;
+    return "options_changed";
   }
-  if (Boolean(options.preferWorkset) !== stickyState.preferWorkset) return false;
+  if (Boolean(options.preferWorkset) !== stickyState.preferWorkset) return "options_changed";
   const rawTail = messages.slice(stickyState.canonicalLength);
-  if (rawTail[0]?.role === "tool") return false;
+  if (rawTail[0]?.role === "tool") return "boundary_mismatch";
   if (effects?.latestWorkspaceCommand) {
     const cmdId = effects.latestWorkspaceCommand.id;
     const obsFp = JSON.stringify(effects.latestWorkspaceCommand.observed);
@@ -597,7 +778,7 @@ function canReuseStickyExecutePrefix(
       stickyState.prefixMessages.some((message) => message.role === "tool" && message.tool_call_id === cmdId) &&
       (stickyState.latestWorkspaceCommandId !== cmdId || stickyState.latestWorkspaceCommandObservedFingerprint !== obsFp)
     ) {
-      return false;
+      return "workspace_cmd";
     }
     if (
       stickyState.postWriteSourceCallIdsInPrefix.some((id) =>
@@ -605,13 +786,13 @@ function canReuseStickyExecutePrefix(
         effects.committedMutationTargetsByToolCallId.has(id)
       )
     ) {
-      return false;
+      return "workspace_cmd";
     }
   }
   if (effects?.correctiveMutationFailureToolCallIds?.size) {
     const prev = new Set(stickyState.correctiveFailureCallIds);
     if ([...effects.correctiveMutationFailureToolCallIds].some((id) => !prev.has(id))) {
-      return false;
+      return "corrective_failure";
     }
   }
   if (
@@ -619,12 +800,12 @@ function canReuseStickyExecutePrefix(
     rawTail.some((message) => message.role === "system" && messageText(message).startsWith("[runtime-v2 provider feedback:")) &&
     stickyState.prefixMessages.some((message) => message.role === "system" && messageText(message).startsWith("[runtime-v2 provider feedback:"))
   ) {
-    return false;
+    return "alt_feedback";
   }
-  if (hasUnmaterializedReplayInTail(rawTail, stickyState.prefixMessages, effects)) {
-    return false;
+  if (hasUnmaterializedReplayInTail(rawTail, stickyState.prefixMessages, effects, options.workspace)) {
+    return "unmaterialized_replay";
   }
-  return true;
+  return null;
 }
 
 /**
@@ -910,6 +1091,7 @@ export function boundRuntimeV2ProviderConversation(
     readonly pruneStaleExamplesForAlternativeRecovery?: boolean;
     readonly stickyState?: ExecuteHistoryCompactionState;
     readonly pendingTargetPaths?: readonly string[];
+    readonly workspace?: string;
     readonly measureMessages?: (messages: AgentMessage[]) => number;
   },
   effects?: RuntimeV2ProviderEffectFacts,
@@ -920,13 +1102,18 @@ export function boundRuntimeV2ProviderConversation(
   ).inputBudget;
   const measureMessages = options.measureMessages || estimateMessagesTokens;
   const stickyState = options.stickyState;
-  if (stickyState && stickyState.canonicalLength > 0 && canReuseStickyExecutePrefix(canonicalMessages, options, effects, stickyState)) {
+  const hasPriorSticky = Boolean(stickyState && stickyState.canonicalLength > 0 && stickyState.prefixMessages.length > 0);
+  const invalidationReason = hasPriorSticky && stickyState
+    ? stickyExecutePrefixInvalidationReason(canonicalMessages, options, effects, stickyState)
+    : null;
+  if (hasPriorSticky && stickyState && invalidationReason === null) {
     const rawTail = canonicalMessages.slice(stickyState.canonicalLength);
     const processedTail = runtimeDecisionMessageCopy(rawTail, effects, {
       stripInvalidatedPostWriteSource: Boolean(effects?.latestWorkspaceCommand),
     });
     const candidate = [...stickyState.prefixMessages, ...processedTail];
     if (measureMessages(candidate) <= inputBudget) {
+      stickyState.lastDisposition = "reused";
       return candidate;
     }
   }
@@ -937,8 +1124,9 @@ export function boundRuntimeV2ProviderConversation(
     ? pruneAlternativeRecoveryStaleExamplesAndFeedback(fastMessages)
     : fastMessages;
   if (!options.preferWorkset && measureMessages([...prunedFastMessages]) <= inputBudget) {
-    if (stickyState && stickyState.canonicalLength > 0) {
-      resetExecuteCompactionState(stickyState);
+    if (stickyState) {
+      if (stickyState.canonicalLength > 0) resetExecuteCompactionState(stickyState);
+      stickyState.lastDisposition = "under_budget";
     }
     return [...prunedFastMessages];
   }
@@ -1000,19 +1188,30 @@ export function boundRuntimeV2ProviderConversation(
       const finalMessages = knowledgeParts
         ? fitKnowledgeHistory(bounded, knowledgeParts, expansions, reclaimBudget, measureMessages)
         : bounded;
+      const summaryNote = buildEvictedCommandSummaryNote(
+        canonicalMessages,
+        finalMessages,
+        effects,
+        Math.min(reclaimBudget, inputBudget),
+        measureMessages,
+      );
+      const compactedMessages = summaryNote ? [...finalMessages, summaryNote] : finalMessages;
       if (stickyState) {
-        stickyState.prefixMessages = [...finalMessages];
+        stickyState.prefixMessages = [...compactedMessages];
         stickyState.canonicalLength = canonicalMessages.length;
         stickyState.canonicalHeadFingerprint = messageFingerprint(canonicalMessages[0]);
         stickyState.canonicalBoundaryFingerprint = messageFingerprint(canonicalMessages[canonicalMessages.length - 1]);
         stickyState.prunedStaleExamples = Boolean(options.pruneStaleExamplesForAlternativeRecovery);
         stickyState.preferWorkset = Boolean(options.preferWorkset);
-        stickyState.postWriteSourceCallIdsInPrefix = collectPostWriteSourceCallIds(finalMessages, effects);
+        stickyState.postWriteSourceCallIdsInPrefix = collectPostWriteSourceCallIds(compactedMessages, effects);
         stickyState.latestWorkspaceCommandId = effects?.latestWorkspaceCommand?.id ?? null;
         stickyState.latestWorkspaceCommandObservedFingerprint = JSON.stringify(effects?.latestWorkspaceCommand?.observed ?? []);
         stickyState.correctiveFailureCallIds = [...(effects?.correctiveMutationFailureToolCallIds || [])];
+        stickyState.lastDisposition = invalidationReason
+          ? `compacted_invalidated:${invalidationReason}`
+          : "compacted_budget";
       }
-      return finalMessages;
+      return compactedMessages;
     }
     for (const window of newlyEvicted) evictedIds.add(window.callId);
   }

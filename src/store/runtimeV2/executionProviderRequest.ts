@@ -446,9 +446,11 @@ async function performRuntimeV2ProviderRequest(
     ],
   });
   let executeRequest: ReturnType<typeof activeExecuteRequestAssembler> | null = null;
+  let usedExecuteStickyState = false;
   if (!readOnly) {
     try {
       executeRequest = activeExecuteRequestAssembler(canonicalDecisionConversation);
+      usedExecuteStickyState = Boolean(baseExecuteRequestAssemblerInput.stickyState);
     } catch (error) {
       if (requestMode === "conclude" && isRuntimeContextBudgetExceededError(error)) {
         wireTools = input.textEnvelope ? [] : providerTools;
@@ -469,6 +471,7 @@ async function performRuntimeV2ProviderRequest(
         });
         try {
           executeRequest = activeExecuteRequestAssembler(compactedConversation);
+          usedExecuteStickyState = false;
         } catch (fallbackError) {
           throw reclassifyMemoryConstrainedBudgetError(fallbackError, budget);
         }
@@ -540,19 +543,25 @@ async function performRuntimeV2ProviderRequest(
       previousInputTokens: rebuild.previousTokens, estimatedInputTokens, inputBudget, maxOutputTokens,
     });
   }
-  input.ports.logStoreEvent("runtime_v2_context_prepared", buildRuntimeV2ContextPreparedEvent({
-    command: input.command, ports: input.ports, live: input.live, aggregate, messages,
-    standardConversation, canonicalDecisionConversation, historyMessagesCount: history.messages.length,
-    historyTotalMessages: history.historyMessages, priorConversationTurns: history.priorTurns,
-    providerTools, wireTools, toolNames, hasMutationTool, approximateMessageChars,
-    preferredValidation, effectiveToolChoice, sourceOnlyFrontier, actionWindow,
-    executionContract, executionContractAdvance, validationCorrection,
-    structuredActionRequired, forceStructuredAction, actionOnlyCharLimit,
-    maxOutputTokens, inputBudget, estimatedInputTokens, requestSettings, settings,
-    reasoningRequest, preAcquireReasoningOnlyTimeoutMs, reuseReasoningFallback,
-    compilerDiagnosticsRepeated: compilerDecision?.repeated ?? null,
-    recoveryPressure, readOnly, removedDecisionMessages,
-  }));
+  const stickyCompactionStatus = usedExecuteStickyState
+    ? (input.live.executeCompaction?.lastDisposition ?? null)
+    : null;
+  input.ports.logStoreEvent("runtime_v2_context_prepared", {
+    ...buildRuntimeV2ContextPreparedEvent({
+      command: input.command, ports: input.ports, live: input.live, aggregate, messages,
+      standardConversation, canonicalDecisionConversation, historyMessagesCount: history.messages.length,
+      historyTotalMessages: history.historyMessages, priorConversationTurns: history.priorTurns,
+      providerTools, wireTools, toolNames, hasMutationTool, approximateMessageChars,
+      preferredValidation, effectiveToolChoice, sourceOnlyFrontier, actionWindow,
+      executionContract, executionContractAdvance, validationCorrection,
+      structuredActionRequired, forceStructuredAction, actionOnlyCharLimit,
+      maxOutputTokens, inputBudget, estimatedInputTokens, requestSettings, settings,
+      reasoningRequest, preAcquireReasoningOnlyTimeoutMs, reuseReasoningFallback,
+      compilerDiagnosticsRepeated: compilerDecision?.repeated ?? null,
+      recoveryPressure, readOnly, removedDecisionMessages,
+    }),
+    ...(stickyCompactionStatus ? { stickyCompactionStatus } : {}),
+  });
   // Even a read proposed during intake needs the real next-request budget.
   // No native transport has been proven and no source has been shown yet.
   if (input.preparedRead) {

@@ -49,6 +49,7 @@ export function createRuntimeV2ExecuteRequestAssembler(input: ExecuteRequestCont
           pruneStaleExamplesForAlternativeRecovery: input.pruneStaleExamplesForAlternativeRecovery,
           stickyState: input.stickyState,
           pendingTargetPaths: input.pendingTargetPaths,
+          workspace: input.workspace,
           measureMessages: messages => measureMessages([...withInstructions(messages), ...input.visualMessages]),
         }, providerEffectFacts)
       : input.pruneStaleExamplesForAlternativeRecovery

@@ -298,6 +298,11 @@ export function deriveRuntimeV2ProviderEffectFacts(
             sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version });
           }
         }
+        for (const [id, target] of replayedSourceTargetsByToolCallId) {
+          if (childMutationTargets.some((mutationTarget) => sameFile(mutationTarget, target))) {
+            invalidatedSourceReadToolCallIds.add(id);
+          }
+        }
       } else {
         invalidateWorkspaceReads();
       }
@@ -344,6 +349,11 @@ export function deriveRuntimeV2ProviderEffectFacts(
           invalidatedSourceReadToolCallIds.add(id);
         } else {
           sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version });
+        }
+      }
+      for (const [id, target] of replayedSourceTargetsByToolCallId) {
+        if (targets.some((mutationTarget) => sameFile(mutationTarget, target))) {
+          invalidatedSourceReadToolCallIds.add(id);
         }
       }
     }
