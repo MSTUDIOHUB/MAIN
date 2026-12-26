@@ -7,7 +7,7 @@ import type { MainModeKey } from "../../lib/mainModes";
 import type { MainIntentShortcut } from "../../lib/runIntent";
 
 export interface ComposerCommandSelection {
-  readonly mode: "grill" | "rules";
+  readonly mode: "grill" | "rules" | "collaborate";
 }
 
 export interface WorkspaceSlice {

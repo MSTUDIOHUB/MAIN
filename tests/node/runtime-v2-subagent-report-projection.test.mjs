@@ -68,6 +68,7 @@ function restoreCompletedChild() {
       createRuntimeV2LiveExecutionState: () => ({}),
     }],
     ["./proactiveSubagents", {}],
+    ["./sessionCollaborationTools", { collaborationRole: () => undefined }],
     ["./planQuestionTool", {}],
   ]));
   const evidence = [];

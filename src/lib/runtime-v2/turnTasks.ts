@@ -32,7 +32,7 @@ function finalizeTaskStatusesOnTerminal(
   const kind = aggregate.terminalOutcome.resultKind;
   return tasks.map(task => {
     if (task.status !== "pending" && task.status !== "in_progress") return task;
-    if (kind === "canceled") return { ...task, status: "canceled" };
+    if (kind === "canceled") return { ...task, status: "canceled", interrupted: true };
     if (kind === "blocked" && task.status === "in_progress") return { ...task, status: "blocked" };
     if (kind === "error" && task.status === "in_progress") return { ...task, status: "failed" };
     return { ...task, status: "needs_attention" };

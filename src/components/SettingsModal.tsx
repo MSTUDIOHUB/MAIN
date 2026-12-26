@@ -70,6 +70,9 @@ import {
 } from "../lib/debugLog";
 import { exportTextFile } from "../lib/ipc";
 import { useAppStore } from "../store/useAppStore";
+import { CollaborationDeleteDialog } from "./CollaborationDeleteDialog";
+import { hasCollaborationGroup } from "../store/sessionCollaborationDeletion";
+import { resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import {
   DEFAULT_CLOUD_ENDPOINTS,
   createDefaultCloudConfig,
@@ -1522,6 +1525,7 @@ function DataManagerPanel({ t, language }: { t: any; language: "zh" | "en" }) {
   const clearChatHistory = useAppStore((s) => s.clearChatHistory);
   const resetAllSettings = useAppStore((s) => s.resetAllSettings);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [groupClear, setGroupClear] = useState<string>();
   const [clearingHistory, setClearingHistory] = useState(false);
   const [clearHistoryError, setClearHistoryError] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
@@ -1530,6 +1534,12 @@ function DataManagerPanel({ t, language }: { t: any; language: "zh" | "en" }) {
     <div className="settings-page">
       <p className="settings-help">{copy.dataPanelDesc}</p>
 
+      {groupClear && <CollaborationDeleteDialog workspace={groupClear} title={groupClear}
+        zh={language === "zh"} onCancel={() => setGroupClear(undefined)}
+        onConfirm={async (review, discard) => {
+          await clearChatHistory(groupClear, review, discard);
+          setGroupClear(undefined);
+        }}/>}
       {/* Clear Chat History */}
       <div className="settings-card settings-row is-responsive">
         <div>
@@ -1547,7 +1557,10 @@ function DataManagerPanel({ t, language }: { t: any; language: "zh" | "en" }) {
           <button
             onClick={() => {
               setClearHistoryError("");
-              setConfirmClear(true);
+              const state = useAppStore.getState();
+              const workspace = resolveSessionWorkspaceKey(state.currentWorkspace);
+              if (hasCollaborationGroup(state, workspace)) setGroupClear(workspace);
+              else setConfirmClear(true);
             }}
             className="settings-button is-danger"
           >

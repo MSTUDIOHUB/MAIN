@@ -93,6 +93,7 @@ export function isRuntimeV2WorkspaceReadToolName(toolName: string): boolean {
 }
 
 export function isRuntimeV2ReadOnlyToolName(toolName: string): boolean {
+  if (toolName === "prepare_session_change") return true;
   return toolName === "read_command_output" || toolName === "wait_command_job" || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(toolName) ||

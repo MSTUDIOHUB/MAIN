@@ -63,6 +63,7 @@ pub mod planner;
 pub mod remote_control;
 mod remote_git;
 mod remote_pty;
+mod collaboration_exit;
 mod remote_tray;
 pub mod runtime;
 pub mod session_store;
@@ -6235,23 +6236,26 @@ fn delete_project_session(
     session_id: Value,
     expected_revision: Option<u64>,
     expected_epoch: Option<String>,
+    expected_members: Option<Vec<session_store::SessionDeleteMember>>,
 ) -> Result<Vec<Value>, String> {
     let session_id = session_id_from_value(&session_id)?;
     let key = project_session_key(&workspace, session_id);
     let store = open_project_session_store(&app)?;
     import_legacy_project_sessions_if_needed(&app, &store, &workspace)?;
     store
-        .delete_session_if_current(&key, expected_revision, expected_epoch.as_deref())
+        .delete_session_group_if_current(&key, expected_revision, expected_epoch.as_deref(), expected_members.as_deref())
         .map_err(project_session_store_error)?;
     list_sqlite_project_sessions(&store, &workspace)
 }
 
 #[tauri::command]
-fn clear_project_sessions(app: AppHandle, workspace: String) -> Result<(), String> {
+fn clear_project_sessions(
+    app: AppHandle, workspace: String, expected_sessions: Option<Vec<session_store::SessionDeleteMember>>,
+) -> Result<(), String> {
     let store = open_project_session_store(&app)?;
     import_legacy_project_sessions_if_needed(&app, &store, &workspace)?;
     store
-        .clear_workspace(&normalize_workspace_for_sessions(&workspace))
+        .clear_workspace_if_current(&normalize_workspace_for_sessions(&workspace), expected_sessions.as_deref())
         .map_err(project_session_store_error)?;
     Ok(())
 }
@@ -15057,6 +15061,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(WorkspaceState::new(workspace_root))
         .manage(PtyManager::default())
+        .manage(collaboration_exit::TemporaryDrafts::default())
         .manage(remote_control::RemoteControlManager::default())
         .manage(web_search_config::WebSearchServiceManager::default())
         .plugin(tauri_plugin_dialog::init())
@@ -15095,13 +15100,15 @@ pub fn run() {
                 return;
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if remote_tray::hide_on_close(window, &quitting_for_window) {
+                if remote_tray::hide_on_close(window, &quitting_for_window) ||
+                    collaboration_exit::intercept(window.app_handle(), &quitting_for_window, None) {
                     api.prevent_close();
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_workspace_root,
+            collaboration_exit::set_temporary_collaboration_drafts,
             set_workspace_root,
             canonicalize_workspace_path,
             inspect_workspace_engine_profile,
@@ -15312,6 +15319,10 @@ pub fn run() {
         match event {
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => remote_tray::restore(app_handle),
+            tauri::RunEvent::ExitRequested { api, code, .. }
+                if collaboration_exit::intercept(app_handle, &quitting_for_run, code) => {
+                api.prevent_exit();
+            }
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                 quitting_for_run.store(true, std::sync::atomic::Ordering::SeqCst);
                 if let Some(rc) = app_handle.try_state::<remote_control::RemoteControlManager>() {

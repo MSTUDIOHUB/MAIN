@@ -21,6 +21,9 @@ import { ensureVersionedReadFileResultForModel, extractReadFileWindowMetadata } 
 import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, parseSourceNavigationReceipt, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
+import { COORDINATE_SESSIONS, PREPARE_SESSION_CHANGE } from "../../lib/sessionCollaboration";
+import { prepareSessionChange, recordSessionWrite } from "./sessionWork";
+import { coordinateSessions } from "./sessionCoordinator";
 import { RESERVED_READ_RECEIPT_UNAVAILABLE } from "../../lib/runtime-v2/toolReceipt";
 import {
   executeUpdateTurnTasksReceiptJson,
@@ -56,10 +59,7 @@ import {
   type RuntimeV2ToolDeadlineBoundary,
 } from "./executionToolDeadline";
 import { collectRuntimeV2WorkspaceObservation } from "./executionObservation";
-import {
-  runtimeV2ProviderReusableReadReceipt,
-  runtimeV2ProviderToolCallIdentity,
-} from "./providerToolSurface";
+import { runtimeV2ProviderReusableReadReceipt, runtimeV2ProviderToolCallIdentity } from "./providerToolSurface";
 import { runtimeV2MutationFailureContextTarget } from "./correctiveMutationPolicy";
 import { applyRuntimeV2PostWriteSourceReceipt } from "./executionMutationRejection";
 import {
@@ -83,91 +83,7 @@ import { RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "../../lib/runtime-v2/execut
 import { executeRuntimeV2FileAssertions } from "./executionFileAssertions";
 import { preflightRuntimeV2ContractValidators } from "./executionValidationCommand";
 
-const MAX_COMMAND_ERROR_EXCERPT_CHARS = 320;
-const ANSI_ESCAPE_PATTERN = /\x1b\[[0-9;]*[a-zA-Z]/g;
-
-function workspaceRelativeLogCwd(rawCwd: unknown, workspace: string | undefined): string | undefined {
-  if (typeof rawCwd !== "string") return undefined;
-  const trimmed = rawCwd.trim();
-  if (!trimmed) return undefined;
-  const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
-  const isAbsolute = normalized.startsWith("/") || /^[a-zA-Z]:(?:\/|$)/.test(normalized);
-  if (!isAbsolute) {
-    return normalized.replace(/^\.\/+/, "") || ".";
-  }
-  const base = workspace?.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-  if (!base) return undefined;
-  const cmpCwd = /^[a-zA-Z]:/.test(normalized) ? normalized.toLowerCase() : normalized;
-  const cmpBase = /^[a-zA-Z]:/.test(base) ? base.toLowerCase() : base;
-  if (cmpCwd === cmpBase) return ".";
-  if (cmpCwd.startsWith(`${cmpBase}/`)) {
-    return normalized.slice(base.length + 1) || ".";
-  }
-  return undefined;
-}
-
-function sanitizeCommandErrorExcerpt(
-  parsedResult: Record<string, unknown> | null,
-  rawOutput: unknown,
-  workspace: string | undefined,
-): string | undefined {
-  const candidates = [
-    parsedResult?.stderr,
-    parsedResult?.stdout,
-    parsedResult?.error,
-    parsedResult?.message,
-    parsedResult ? undefined : rawOutput,
-  ];
-  const raw = candidates.find((entry) => typeof entry === "string" && entry.trim().length > 0);
-  if (typeof raw !== "string") return undefined;
-  let cleaned = raw
-    .replace(ANSI_ESCAPE_PATTERN, "")
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return undefined;
-  const ws = workspace?.trim().replace(/\/+$/, "");
-  if (ws) {
-    cleaned = cleaned.split(ws).join(".");
-    const wsBackslash = ws.replace(/\//g, "\\");
-    if (wsBackslash !== ws) cleaned = cleaned.split(wsBackslash).join(".");
-  }
-  cleaned = cleaned
-    .replace(/Bearer\s+[\w.+/=-]+/gi, "Bearer [REDACTED]")
-    .replace(/("(?:authorization|api[-_]?key|x-api-key|token|password|secret)"\s*:\s*)"[^"]*"/gi, "$1\"[REDACTED]\"")
-    .replace(/((?:authorization|api[-_]?key|x-api-key|token|password|secret)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
-  if (cleaned.length > MAX_COMMAND_ERROR_EXCERPT_CHARS) {
-    cleaned = `${cleaned.slice(0, MAX_COMMAND_ERROR_EXCERPT_CHARS - 1)}…`;
-  }
-  return cleaned;
-}
-
-function buildCommandLogDiagnostics(input: {
-  readonly commandKind: string;
-  readonly toolName: string;
-  readonly args: Record<string, unknown>;
-  readonly nativeCommand: Record<string, unknown> | null;
-  readonly rawOutput: unknown;
-  readonly workspace: string | undefined;
-  readonly semanticStatus: string;
-}): Record<string, unknown> {
-  if (input.toolName !== "run_command" && input.commandKind !== "execute_validation") {
-    return {};
-  }
-  const parsed = input.nativeCommand ?? parseResultRecord(input.rawOutput);
-  const exitCode = typeof parsed?.exitCode === "number" && Number.isFinite(parsed.exitCode)
-    ? parsed.exitCode
-    : undefined;
-  const cwd = workspaceRelativeLogCwd(input.args.cwd, input.workspace);
-  const errorExcerpt = input.semanticStatus === "failed"
-    ? sanitizeCommandErrorExcerpt(parsed, input.rawOutput, input.workspace)
-    : undefined;
-  return {
-    ...(exitCode !== undefined ? { exitCode } : {}),
-    ...(cwd !== undefined ? { cwd } : {}),
-    ...(errorExcerpt !== undefined ? { errorExcerpt } : {}),
-  };
-}
+import { buildCommandLogDiagnostics } from "./executionCommandLog";
 
 export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
   return withRuntimeV2ModelReceipt(ports, {
@@ -198,6 +114,10 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         ? command.payload.arguments as Record<string, unknown>
         : {};
       const target = getToolTarget(toolName, args);
+      const logRejected = (reason: string) => input.logStoreEvent("runtime_v2_tool_execution_rejected", {
+        turnId: command.run.turnId, runId: command.run.runId, commandKind: command.kind, toolName,
+        target: target || null, reason,
+      });
       const deadline = (name: string) => ({
         lifecycleDeadlineAt: input.lifecycleDeadlineAt,
         now: input.now,
@@ -229,14 +149,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           status: "failed",
           content: `UNKNOWN_TOOL: ${toolName}`,
         });
-        input.logStoreEvent("runtime_v2_tool_execution_rejected", {
-          turnId: command.run.turnId,
-          runId: command.run.runId,
-          commandKind: command.kind,
-          toolName,
-          target: target || null,
-          reason: "unknown_tool",
-        });
+        logRejected("unknown_tool");
         return toolCompletionFor(
           input,
           command,
@@ -257,14 +170,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           status: "failed",
           content: `VALIDATION_TOOL_REJECTED: ${toolName}`,
         });
-        input.logStoreEvent("runtime_v2_tool_execution_rejected", {
-          turnId: command.run.turnId,
-          runId: command.run.runId,
-          commandKind: command.kind,
-          toolName,
-          target: target || null,
-          reason: "validation_tool_required",
-        });
+        logRejected("validation_tool_required");
         return toolCompletionFor(
           input,
           command,
@@ -419,6 +325,8 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
                 logStoreEvent: input.logStoreEvent,
                 ...deadline(toolName),
                 task: async (deadlineUnixMs, commandPermissionWatch) => {
+                  if (toolName === COORDINATE_SESSIONS) return coordinateSessions(input, command, executionArgs, signal);
+                  if (toolName === PREPARE_SESSION_CHANGE) return prepareSessionChange(input, command, executionArgs, signal);
                   if (toolName === UNITY_GAME_VIEW_TOOL && runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "built_in")
                     return captureRuntimeV2UnityGameView(input, command, executionArgs, signal);
                   if (toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL)
@@ -553,6 +461,10 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           status: semanticStatus,
           mutatedTargets: completion.type === "tool.completed" ? completion.evidence.filter((e) => e.kind === "mutation").map((e) => e.target) : [],
         });
+        if (completion.type === "tool.completed" && completion.effectKind === "workspace_change" &&
+            semanticStatus === "succeeded" && isWorkspaceMutationToolName(toolName)) {
+          recordSessionWrite(input, completion.evidence.filter(e => e.kind === "mutation" && e.version).map(e => e.target));
+        }
         const postWrite = applyRuntimeV2PostWriteSourceReceipt({
           toolName, completion, diffPreview, aggregate: aggregateForCurrentTurn(input),
           replaceText: typeof args.replace_text === "string" ? args.replace_text : typeof args.new_text === "string" ? args.new_text : "",
@@ -580,11 +492,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           runtimeToolReceipt: authorization.approvalRequiredCapability ? "user_approved" : "executed",
         });
         const evidenceVersions = completion.type === "tool.completed"
-          ? completion.evidence.map((entry) => ({
-              kind: entry.kind,
-              target: entry.target,
-              version: entry.version,
-            }))
+          ? completion.evidence.map(({ kind, target, version }) => ({ kind, target, version }))
           : [];
         const mutationCommitted = effectCommitted && effectKind === "workspace_change";
         const validationPassed = completion.type === "validation.completed" ? completion.passed : null;
@@ -604,13 +512,8 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           ...(typeof nativeCommand?.durationMs === "number" ? { processDurationMs: nativeCommand.durationMs } : {}),
           ...(nativeCommand && outcome.failureReasonCode ? { failureReasonCode: outcome.failureReasonCode } : {}),
           ...buildCommandLogDiagnostics({
-            commandKind: command.kind,
-            toolName,
-            args,
-            nativeCommand,
-            rawOutput,
-            workspace: input.context.runWorkspace,
-            semanticStatus,
+            commandKind: command.kind, toolName, args, nativeCommand, rawOutput,
+            workspace: input.context.runWorkspace, semanticStatus,
           }),
           ...(effectKind ? { effectKind } : {}),
           ...runtimeV2EditorConsoleDebugSummary(completion.type === "tool.completed" ? completion.editorConsole : undefined),

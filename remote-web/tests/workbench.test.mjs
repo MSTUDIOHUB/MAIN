@@ -90,6 +90,14 @@ async function open(t, options = {}) {
           expectedDir: "c2d", minSeqExclusive: 0, pairing: false, frame,
         });
         app.frames.push(payload);
+        if (app.handleCollaboration && payload.commandId) {
+          const preview = payload.action === "preview" ? { title: "修复音量保存", targets: ["volume.cjs"],
+            report: "已提交修改，等待核对。", activity: [{kind:"tool",text:"read_file volume.cjs"}],
+            drafts: [{path:"volume.cjs",before:"null",after:"value"}] } : undefined;
+          const deletion = payload.action === "review_delete" ? { reviewId: "review-A", members: 3, batches: 2,
+            drafts: ["volume.cjs"], draftCount: 1, uncertain: 0 } : undefined;
+          await this.payload({type:"command_ack",commandId:payload.commandId,ok:true,preview,deletion});
+        }
         if (payload.type === "request_snapshot") await this.payload(session);
         if (payload.type === "workbench" && payload.action.kind === "history") {
           await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true,
@@ -644,7 +652,7 @@ test("search and collaboration stay selected when queued references clear, witho
   const page = await connect(t);
   const composer = page.locator(".compose-box textarea");
   await page.getByRole("button", { name: "联网搜索" }).click();
-  await page.getByRole("button", { name: "优先协作" }).click();
+  await page.getByRole("button", { name: "子智能体偏好" }).click();
   await page.getByRole("button", { name: "附加文件" }).click();
   await page.getByRole("button", { name: "引用知识库" }).click();
   await expect(page.locator(".tools-pane").getByRole("button", { name: "引用", exact: true })).toHaveCount(1);
@@ -676,7 +684,7 @@ test("search and collaboration stay selected when queued references clear, witho
   await page.evaluate(() => window.fixture.socket.payload({
     type: "delta", baseSeq: 2, seq: 3, isGenerating: false, canGuide: false, guidanceTarget: null,
   }));
-  for (const name of ["联网搜索", "优先协作"]) {
+  for (const name of ["联网搜索", "子智能体偏好"]) {
     const option = page.getByRole("button", { name, exact: true });
     await expect(option).toHaveAttribute("aria-pressed", "true");
     await option.click();
@@ -870,7 +878,7 @@ test("turn headers, subagent activity and saved plans follow desktop deltas on n
   await expect(notice).toContainText("正在分析范围内证据");
   await expect(page.getByLabel("本轮已开启联网搜索")).toBeVisible();
   await button("联网搜索").click();
-  await button("优先协作").click();
+  await button("子智能体偏好").click();
   for (const [theme, width] of [["light", 390], ["dark", 360], ["black", 320]]) {
     await page.setViewportSize({ width, height: 740 });
     await button("项目").click();
@@ -1726,4 +1734,50 @@ test("switching the mobile top model sends set_active_model and follows confirme
     await socket.payload({ type: "command_ack", commandId, ok: true });
   }, cmd.commandId);
   await expect(select).toHaveValue("local");
+});
+
+test("mobile collaboration groups preview in place and require a matching deletion review", async t => {
+  const page = await connect(t);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(async () => {
+    const {socket,session} = window.fixture;
+    window.fixture.handleCollaboration = true;
+    session.sessions[0].title = "修复游戏存档";
+    session.sessions[0].collaboration = { members: [
+      {id:3,epoch:"m1",batchId:"b",startedAt:1700000000000,title:"修复背包保存",state:"applied"},
+      {id:4,epoch:"m2",batchId:"b",startedAt:1700000000000,title:"修复音量保存",state:"review"},
+      {id:5,epoch:"m3",batchId:"a",startedAt:1699000000000,title:"兼容旧存档",state:"applied"},
+    ],resume:{turnId:"t2",checklist:false,applied:1,drafts:1,remaining:1} };
+    await socket.payload({...session,seq:2});
+  });
+  const input = page.getByTestId("composer-textarea");
+  await input.fill("我的补充指令");
+  await expect(page.getByTestId("continue-collaboration")).toBeVisible();
+  await page.getByRole("button",{name:"项目",exact:true}).click();
+  await page.getByRole("button",{name:/3 个二级会话/}).click();
+  await expect(page.getByText("兼容旧存档")).toHaveCount(0);
+  await page.getByRole("button",{name:/更早的协作/}).click();
+  await expect(page.getByText("兼容旧存档")).toBeVisible();
+  if (process.env.MAIN_MOBILE_SHOTS) await page.screenshot({path:process.env.MAIN_MOBILE_SHOTS+"/mobile-sidebar.png"});
+  await page.getByRole("button",{name:/修复音量保存/}).click();
+  await expect(page.getByTestId("member-preview")).toContainText("等待核对");
+  if (process.env.MAIN_MOBILE_SHOTS) await page.screenshot({path:process.env.MAIN_MOBILE_SHOTS+"/mobile-preview.png"});
+  const box = await page.getByTestId("member-open").boundingBox();
+  assert.ok(box.width > 75 && box.height < 55 && box.x + box.width < 390);
+  await page.getByTestId("member-open").click();
+  await expect(page.getByTestId("member-transcript")).toContainText("只读");
+  await expect(page.getByTestId("member-transcript").locator("textarea,input")).toHaveCount(0);
+  await page.getByRole("button",{name:"返回主会话"}).click();
+  assert.equal(await page.evaluate(() => window.fixture.frames.some(m => m.type==="switch_session")),false);
+  await expect(input).toHaveValue("我的补充指令");
+  await page.getByRole("button",{name:"会话操作"}).click();
+  await page.getByRole("button",{name:"查看删除范围"}).click();
+  const confirm = page.getByRole("button",{name:"确认整组删除"});
+  await expect(confirm).toBeDisabled();
+  await page.getByRole("checkbox",{name:/永久删除/}).check();
+  await confirm.click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.type === "delete_session"));
+  const cmd = await page.evaluate(() => window.fixture.frames.find(m => m.type === "delete_session"));
+  assert.equal(cmd.reviewId,"review-A");
+  assert.equal(cmd.discardDrafts,true);
 });

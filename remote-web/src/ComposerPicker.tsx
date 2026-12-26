@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
-import { IconAt, IconBook, IconCircleHelp, IconFile, IconFolder, IconNote } from "../../src/components/Icons";
+import { IconAt, IconBook, IconCircleHelp, IconFile, IconFolder, IconGitBranch, IconNote } from "../../src/components/Icons";
 import { GRILL_ME_COMMAND, GRILL_ME_COMMAND_ALIASES } from "../../src/lib/grillMe";
 import { applyKnowledgePickerSelection, getKnowledgePickerSession } from "../../src/lib/knowledgePicker";
 import { getMainIntentShortcuts } from "../../src/lib/runIntent";
@@ -8,6 +8,7 @@ import type { RemoteSnapshotPayload, RemoteWorkbenchAction, RemoteWorkbenchResul
 export type Request = (action: RemoteWorkbenchAction) => Promise<RemoteWorkbenchResult>;
 type Selection =
   | { type: "plan" }
+  | { type: "collaborate" }
   | { type: "interview" }
   | { type: "file"; path: string }
   | { type: "knowledge"; kbId: string; indexRevision: string; name: string };
@@ -55,6 +56,11 @@ export function useComposerPicker(
   if (token === "/") {
     if (plan && [plan.command.slice(1), ...plan.aliases].some(name => name.startsWith(query))) {
       choices.push({ label: plan.command, detail: plan.description, action: { type: "plan" } });
+    }
+    if (trigger?.atStart && !snapshot.workspace.global && snapshot.sessions.some(s => s.active && s.collaboration) &&
+        ["协作","collaborate","collab"].some(name => name.startsWith(query))) {
+      choices.push({ label: zh ? "/协作" : "/collaborate", detail: zh ? "由主会话分派和核对本批任务" : "Coordinate this batch across sessions",
+        action: { type: "collaborate" } });
     }
     if (trigger?.atStart && GRILL_ME_COMMAND_ALIASES.some(name => name.slice(1).startsWith(query))) {
       choices.push({ label: GRILL_ME_COMMAND[language], detail: zh ? "先提问，澄清需求" : "Clarify requirements first", action: { type: "interview" } });
@@ -155,7 +161,7 @@ export function useComposerPicker(
     })}><IconFolder className="icon" />{zh ? "上一级" : "Parent folder"}</button>}
     {!choices.length && <p>{loaded?.error || (!loaded ? (zh ? "加载中…" : "Loading…") : (zh ? "无匹配项" : "No matches"))}</p>}
     {choices.map(({ label, detail, action }, i) => {
-      const Icon = action.type === "folder" ? IconFolder : action.type === "file" ? IconFile : action.type === "interview" ? IconCircleHelp : Label;
+      const Icon = action.type === "folder" ? IconFolder : action.type === "file" ? IconFile : action.type === "interview" ? IconCircleHelp : action.type === "collaborate" ? IconGitBranch : Label;
       return <button role="option" id={"composer-option-" + i} aria-selected={i === index} key={i}
         onPointerDown={e => { if (e.pointerType === "mouse") e.preventDefault(); }}
         onClick={() => choose(action)}>

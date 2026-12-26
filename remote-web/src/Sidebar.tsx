@@ -6,6 +6,7 @@ import {
 } from "../../src/components/Icons";
 import type { RemoteSnapshotPayload, RemoteWorkspaceInfo } from "./protocol";
 import type { SendAction } from "./useRemoteSession";
+import { DeleteGroupButton, MemberList } from "./SessionCollaboration";
 import { iconLabel } from "./iconLabel";
 
 export const sidebarTools = [
@@ -88,6 +89,8 @@ export function Sidebar({ snapshot, send, disabled, active, toggle, showConnecti
         {s.active && target && <button {...iconLabel(zh ? "会话操作" : "Session actions")} aria-expanded={manage}
           onClick={() => setManage(!manage)}><IconEllipsis className="icon" /></button>}
       </div>
+      {target && s.collaboration && s.collaboration.members.length > 0 && <MemberList
+        key={target.sessionEpoch} state={s.collaboration} zh={zh} target={target} send={send} disabled={disabled}/>}
       {s.active && target && current && manage && <div className="manage">
         {!!current.forkedFromId && <button disabled={disabled} {...iconLabel(zh ? "来源" : "Source")}
           onClick={() => void switchTo(workspace.path, current.forkedFromId)}><IconFork className="icon" /></button>}
@@ -96,12 +99,15 @@ export function Sidebar({ snapshot, send, disabled, active, toggle, showConnecti
           if (title && title !== current.title) void send(commandId => ({ type: "rename_session", commandId, target, title }));
           setManage(false);
         }}><IconEdit className="icon" /></button>
+        {current.collaboration?.members.length || current.collaboration?.resume && !current.collaboration.resume.checklist
+          ? <DeleteGroupButton zh={zh} disabled={disabled || snapshot.isGenerating || !!snapshot.activeActionRequest ||
+            !!snapshot.pendingRunDecision} target={target} send={send}/> :
         <button disabled={disabled || snapshot.isGenerating || !!snapshot.activeActionRequest || !!snapshot.pendingRunDecision}
           {...iconLabel(zh ? "删除会话" : "Delete session")} onClick={() => {
             if (confirm(zh ? "确认删除「" + current.title + "」及其会话记录？" : "Delete “" + current.title + "” and its history?")) {
               void send(commandId => ({ type: "delete_session", commandId, target, confirmed: true }));
             }
-          }}><IconTrash className="icon" /></button>
+          }}><IconTrash className="icon" /></button>}
       </div>}
     </div>)}
   </div>;

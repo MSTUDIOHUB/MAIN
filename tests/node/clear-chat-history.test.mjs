@@ -215,14 +215,14 @@ test("an auto-created workspace session keeps the submitted composer preferences
 
 test("clearChatHistory revokes workspace owners before durable clear and only then clears local state", () => {
   const source = readSource("src/store/useAppStore.ts");
-  const start = source.indexOf("clearChatHistory: (workspacePath) => {");
+  const start = source.indexOf("clearChatHistory: (workspacePath, review, discardDrafts) => {");
   const end = source.indexOf("\n\n  resetAllSettings:", start);
   assert.notEqual(start, -1);
   assert.notEqual(end, -1);
   const body = source.slice(start, end);
 
   const revokeIndex = body.indexOf("revokeWorkspaceSessionRuntimesBeforeClear({");
-  const durableClearIndex = body.indexOf("await clearProjectSessions(workspaceKey, Array.from(sessionIds))");
+  const durableClearIndex = body.indexOf("await clearProjectSessions(workspaceKey, Array.from(sessionIds), review?.persisted)");
   const localClearIndex = body.indexOf("set((s) => {");
   assert.ok(revokeIndex >= 0);
   assert.ok(durableClearIndex > revokeIndex);

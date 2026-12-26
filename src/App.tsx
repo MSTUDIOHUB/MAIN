@@ -10,6 +10,8 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import Sidebar from "./components/Sidebar";
+import { SessionMemberViewer } from "./components/SessionMemberViewer";
+import type { MemberSelection } from "./store/sessionCollaborationView";
 import "./components/Workbench.css";
 import ChatArea from "./components/ChatArea";
 import FilePanel from "./components/FilePanel";
@@ -30,6 +32,8 @@ import { ingestCanvasAssetFile, readCanvasAssetContent, readCanvasImage } from "
 import { tableToJson, tableToMarkdown } from "./lib/canvasTable";
 import { MAX_TURN_IMAGE_PARTS } from "./lib/visualContext";
 import { compressImage } from "./utils/imageUtils";
+import { CollaborationDeleteDialog } from "./components/CollaborationDeleteDialog";
+import { deleteReviewedGroup, hasCollaborationGroup, type DeletionReview } from "./store/sessionCollaborationDeletion";
 import WorkspaceActionDialog, { type WorkspaceDestructiveAction } from "./components/WorkspaceActionDialog";
 import {
   useAppStore,
@@ -121,6 +125,7 @@ import {
   resolveComposerSubmissionText,
   type WorkspaceComposerIntentSnapshot,
 } from "./store/workspaceComposerIntentAdmission";
+import { watchTemporaryDrafts } from "./store/sessionCollaborationExit";
 import { mountRemoteControlController } from "./store/remoteControlController";
 
 const CanvasWorkspace = lazy(() => import("./components/canvas/CanvasWorkspace"));
@@ -567,7 +572,7 @@ function markAllSessionsInactive(scopeKey: string) {
 }
 
 function chooseSessionAfterDelete(sessions: any[], deletedId: number) {
-  const orderedSessions = sortSessionsByRecent(sessions || []);
+  const orderedSessions = sortSessionsByRecent(sessions || []).filter(s => !s.collaborationMember);
   const index = orderedSessions.findIndex((session) => session.id === deletedId);
   const remaining = orderedSessions.filter((session) => session.id !== deletedId);
   if (remaining.length === 0) return null;
@@ -817,6 +822,8 @@ export default function App() {
   );
   const canvasLanguage = config.language === "en" ? "en" : "zh";
   const [canvasMode, setCanvasMode] = useState(() => localStorage.getItem(CANVAS_SURFACE_KEY) === "canvas");
+  const [memberPreview, setMemberPreview] = useState<MemberSelection | null>(null);
+  useEffect(() => setMemberPreview(null), [activeSessionKey, canvasMode]);
   const [canvasChatRatio, setCanvasChatRatio] = useState(readCanvasRatio);
   const [canvasTarget, setCanvasTarget] = useState<CanvasAnswerTarget | null>(null);
   const [canvasReturn, setCanvasReturn] = useState<CanvasAnswerTarget | null>(null);
@@ -3031,7 +3038,8 @@ export default function App() {
       const shouldRebuildIndex = options.rebuildIndex ?? !wasKnownWorkspace;
       addWorkspaceEntry(stablePath);
       const rememberedSessionId = useAppStore.getState().activeSessionByWorkspace[stablePath] ?? null;
-      const existing = await refreshSessionsForScope(stablePath, { rebuildIndex: shouldRebuildIndex });
+      const existing = (await refreshSessionsForScope(stablePath, { rebuildIndex: shouldRebuildIndex }))
+        .filter((s: any) => !s.collaborationMember);
       if (!useAppStore.getState().workspaces.some((entry) => entry.path === stablePath) ||
           isWorkspaceClearSubmissionBarrierActive(stablePath)) return;
       const targetSession =
@@ -3194,7 +3202,7 @@ export default function App() {
     setPendingWorkspaceAction({ action, path, workspaceName: workspace.name, busy: false, error: "" });
   };
 
-  const confirmWorkspaceAction = async () => {
+  const confirmWorkspaceAction = async (review?: DeletionReview, discard?: boolean) => {
     if (!pendingWorkspaceAction || pendingWorkspaceAction.busy) return;
     const { action, path } = pendingWorkspaceAction;
     const state = useAppStore.getState();
@@ -3209,7 +3217,7 @@ export default function App() {
       } else {
         const generations = workspaceSessionReadGenerations.current;
         generations.set(path, (generations.get(path) ?? 0) + 1);
-        await state.clearChatHistory(path);
+        await state.clearChatHistory(path, review, discard);
         for (const key of sessionTranscriptCacheRef.current.keys()) {
           if (parseSessionRuntimeKey(key)?.workspaceKey === path) sessionTranscriptCacheRef.current.delete(key);
         }
@@ -3226,6 +3234,7 @@ export default function App() {
         busy: false,
         error: config.language === "en" ? "Unable to complete the action. Try again." : "操作失败，请重试。",
       });
+      if (review) throw error;
     }
   };
 
@@ -3311,6 +3320,12 @@ export default function App() {
   const handleSelectSession = async (scopeKey: string, id: number) => {
     if (isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
     const state = useAppStore.getState();
+    const member = state.sessionsByWorkspace[scopeKey]?.find(s => s.id === id && s.collaborationMember);
+    if (member?.planLifecycleEpoch) {
+      setMemberPreview({ workspace: scopeKey, sessionId: id, epoch: member.planLifecycleEpoch });
+      return;
+    }
+    setMemberPreview(null);
     const currentScopeKey = resolveSessionWorkspaceKey(state.currentWorkspace);
     if (state.currentSessionId && (currentScopeKey !== scopeKey || state.currentSessionId !== id)) {
       persistCurrentSessionInBackground();
@@ -3342,7 +3357,7 @@ export default function App() {
     },
   }), [handleSelectSession, selectWorkbenchSurface]);
 
-  const performDeleteSession = useCallback((scopeKey: string, id: number) => {
+  const performDeleteSession = useCallback((scopeKey: string, id: number, reviewed?: DeletionReview) => {
     setPendingSessionDelete((current) =>
       current?.scopeKey === scopeKey && current?.id === id ? null : current,
     );
@@ -3350,6 +3365,19 @@ export default function App() {
 
     const state = useAppStore.getState();
     const generation = workspaceSessionReadGenerations.current.get(scopeKey);
+    if (reviewed) {
+      workspaceSessionReadGenerations.current.set(scopeKey, (generation ?? 0) + 1);
+      setMemberPreview(selection => selection?.workspace === scopeKey &&
+        reviewed.memberIds.includes(selection.sessionId) ? null : selection);
+      for (const memberId of reviewed.memberIds) {
+        const key = resolveSessionRuntimeKey(scopeKey, memberId)!;
+        sessionTranscriptCacheRef.current.delete(key);
+        removeSession(scopeKey, memberId);
+        void deleteChatSessionTempFiles(key).catch(() => appendDebugLog("warn", "session.temp", {
+          phase: "member_delete_failed", sessionId: memberId,
+        }));
+      }
+    } else if (hasCollaborationGroup(state, scopeKey, id)) return;
     const wasCurrent = scopeKey === resolveSessionWorkspaceKey(state.currentWorkspace) && id === state.currentSessionId;
     const sessionTempKey = resolveSessionRuntimeKey(scopeKey, id);
     const sessionsBeforeDelete = state.sessionsByWorkspace[scopeKey] || [];
@@ -3374,7 +3402,7 @@ export default function App() {
         resetToEmptyChatView();
       }
     }
-    void deleteProjectSession(scopeKey, id).then((sessions) => {
+    if (!reviewed) void deleteProjectSession(scopeKey, id).then((sessions) => {
       if (generation !== workspaceSessionReadGenerations.current.get(scopeKey) ||
           isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
       useAppStore.setState((latest: any) => ({
@@ -3793,6 +3821,8 @@ export default function App() {
     persistCurrentSessionInBackground,
     setCurrentSessionId,
   ]);
+
+  useEffect(watchTemporaryDrafts, []);
 
   useEffect(() => {
     if (!sessionMigrationReady) return;
@@ -4236,6 +4266,8 @@ export default function App() {
         selectedWorkspace={sidebarWorkspace}
         workspaces={workspaces}
         sessionsByWorkspace={sessionsByWorkspace}
+        previewMember={memberPreview}
+        onPreviewMember={setMemberPreview}
         globalSessions={globalSessions}
         currentSessionId={currentSessionId}
         activeSessionByWorkspace={activeSessionByWorkspace}
@@ -4368,9 +4400,16 @@ export default function App() {
           </Suspense>
         </div>
       </>}
-      <FilePanel onStartResizing={(event) => startPanelResize(event, "files")} />
-      <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
-      {pendingWorkspaceAction && (
+      {memberPreview ? <SessionMemberViewer key={memberPreview.epoch} selection={memberPreview}
+        sidebarWidth={activeSidebarWidth} onClose={() => setMemberPreview(null)} /> : <>
+        <FilePanel onStartResizing={(event) => startPanelResize(event, "files")} />
+        <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
+      </>}
+      {pendingWorkspaceAction?.action === "clear-sessions" &&
+        hasCollaborationGroup(useAppStore.getState(), pendingWorkspaceAction.path) ?
+        <CollaborationDeleteDialog workspace={pendingWorkspaceAction.path} title={pendingWorkspaceAction.workspaceName}
+          zh={config.language !== "en"} onCancel={() => setPendingWorkspaceAction(null)}
+          onConfirm={confirmWorkspaceAction}/> : pendingWorkspaceAction && (
         <WorkspaceActionDialog
           action={pendingWorkspaceAction.action}
           workspaceName={pendingWorkspaceAction.workspaceName}
@@ -4381,7 +4420,13 @@ export default function App() {
           onConfirm={() => void confirmWorkspaceAction()}
         />
       )}
-      {pendingSessionDelete && (
+      {pendingSessionDelete && hasCollaborationGroup(useAppStore.getState(), pendingSessionDelete.scopeKey, pendingSessionDelete.id) ?
+        <CollaborationDeleteDialog workspace={pendingSessionDelete.scopeKey} parentId={pendingSessionDelete.id}
+          title={pendingSessionDelete.title} zh={config.language !== "en"} onCancel={() => setPendingSessionDelete(null)}
+          onConfirm={async (review, discard) => {
+            await deleteReviewedGroup(review, discard, () => !isWorkspaceClearSubmissionBarrierActive(review.workspace));
+            performDeleteSession(review.workspace, review.parentId!, review);
+          }}/> : pendingSessionDelete && (
         <div
           data-testid="delete-session-confirmation"
           className="fixed inset-0 z-[80] flex items-center justify-center bg-black/70 px-4"

@@ -3,12 +3,13 @@ import { createPortal } from "react-dom";
 import type { PlanReviewActionRequest } from "../lib/actionRequest";
 import MarkdownRenderer from "./MarkdownRenderer";
 
-export default function PlanApprovalDialog({ request, markdown, language, onClose, onApprove }: {
+export default function PlanApprovalDialog({ request, markdown, language, initiallyCollaborating, onClose, onApprove }: {
   request: PlanReviewActionRequest;
   markdown: string;
   language: "zh" | "en";
   onClose: () => void;
-  onApprove: (request: PlanReviewActionRequest) => Promise<boolean> | boolean | void;
+  initiallyCollaborating?: boolean;
+  onApprove: (request: PlanReviewActionRequest, collaborate: boolean) => Promise<boolean> | boolean | void;
 }) {
   const zh = language === "zh";
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -18,6 +19,7 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
   const submitting = useRef(false);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [collaborate, setCollaborate] = useState(initiallyCollaborating === true);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -37,7 +39,7 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
     setPending(true);
     setFailed(false);
     try {
-      if (await onApprove(request) === false) setFailed(true);
+      if (await onApprove(request, collaborate) === false) setFailed(true);
       else onClose();
     } catch {
       setFailed(true);
@@ -84,6 +86,14 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
         </div>
         <footer className="flex flex-wrap justify-end gap-2 border-t px-5 py-3" style={{ borderColor: "var(--surface-border)" }}>
           {failed && <p role="alert" className="w-full text-xs text-[var(--surface-text-muted)]">{zh ? "未能确认此版计划，请重试。" : "Could not confirm this revision. Try again."}</p>}
+          <label className="mr-auto inline-flex min-h-8 cursor-pointer items-center gap-2 text-xs"
+            title={zh ? "批准后由当前会话分配独立任务，逐项核对并写入。本批暂停子智能体。" :
+              "After approval this session assigns independent work and checks each change. Subagents pause for this batch."}>
+            <input type="checkbox" data-testid="plan-collaboration-checkbox" checked={collaborate}
+              disabled={pending} onChange={event => setCollaborate(event.currentTarget.checked)}
+              className="h-3.5 w-3.5 accent-[var(--accent)]" />
+            {zh ? "多会话协作" : "Collaborate across sessions"}
+          </label>
           <button ref={closeRef} type="button" disabled={pending} className={`${button} hover:bg-[var(--surface-3)]`} style={{ borderColor: "var(--surface-border)" }} onClick={onClose}>{zh ? "稍后审阅" : "Review later"}</button>
           <button type="button" data-testid="plan-approve-button" disabled={pending} className={`${button} theme-plan-primary`} onClick={() => void confirm()}>
             {pending ? zh ? "正在确认…" : "Confirming…" : zh ? "批准并执行" : "Approve and run"}

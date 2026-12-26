@@ -286,6 +286,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
         <ExecutionCapsule snapshot={snapshot} active={panels.chat} request={req}>
           {req?.status === "pending" && <ApprovalDock key={JSON.stringify(req.identity)}
             req={req} blocks={snapshot.blocks} send={send} language={snapshot.language} disabled={disabled || !panels.chat}
+            collaboration={snapshot.sessions.find(s => s.active)?.collaboration}
             stopTarget={snapshot.stopTarget} openDiff={req.kind === "tool_permission" ? () => selectDiff(req.identity.taskId) : undefined}
             openPlan={() => open("plan")} />}
         </ExecutionCapsule>

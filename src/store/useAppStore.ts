@@ -2,6 +2,10 @@ import { normalizeTurnCapabilityRestrictions, normalizeTurnApprovalCapabilities 
 import { admittedSessionRun, captureSessionCaller, managedCaller, isCompleteSessionBase, sameSessionRun, sessionControlFailure,
   sessionRequiresHydration, staleCaller, staleTarget, type ManagedSessionCaller, type MainControlRequest, type SessionRunTarget } from "./managedSessionControl";
 import { isStoredSessionRecord } from "../lib/sessionTypes";
+import { logCollaboration } from "../lib/sessionCollaborationLog";
+import { activeCollaboration, newSessionCollaboration } from "../lib/sessionCollaboration";
+import { stopCollaborationForTurn } from "./sessionCollaborationStop";
+import { continueSessionCollaboration, restoredCollaboration, type CollaborationResume } from "./sessionCollaborationRecovery";
 import { archiveEditedCancellation } from "./interruptedMessage";
 import { resolvePlanDocumentFromAggregate, resolvePlanDraftFromAggregate, resolveSessionPlanDocument } from "../lib/planDocumentRecords";
 import { normalizePlanDocumentRef, samePlanDocumentRef, type PlanDocumentRef } from "../lib/planDocuments";
@@ -1076,6 +1080,7 @@ export interface Session {
   date: string;
   active: boolean;
   managedByParentSessionKey?: string | null;
+  collaborationMember?: import("../lib/sessionCollaboration").SessionMember;
   creationOperationId?: string;
   managedDispatch?: { operationId: string; turnId: string; created: boolean; mode: "analyze" | "execute" };
   sessionModeAffinity?: SessionModeAffinity;
@@ -1115,6 +1120,7 @@ export type AgentStatus = "idle" | "running" | "pending_review" | "error";
 
 export interface AcceptWorkspaceInstructionInput {
   text: string;
+  collaborationResume?: CollaborationResume;
   images?: string[];
   contextMentions?: string[];
   attachedFiles?: Array<AttachedFile | string>;
@@ -1175,6 +1181,9 @@ export interface AppState {
   abortController: AbortController | null;
   closeTurnAsCanceled: (turnId: string, options?: { reason?: string; message?: string; returnQueuedMessages?: boolean }) => boolean;
   stopGeneration: (options?: { returnQueuedMessages?: boolean }) => void;
+  enableSessionCollaboration: (sessionKey: string, turnId: string) => boolean;
+  continueSessionCollaboration: (turnId: string) => Promise<boolean>;
+  recheckCollaborationStop: (turnId: string) => Promise<boolean>;
 
   // Layout panels
   showDiff: boolean;
@@ -1357,7 +1366,8 @@ export interface AppState {
   revertDiffGroups: (groups: DiffRevertRequest[]) => Promise<DiffRevertResult[]>;
 
   // Data management
-  clearChatHistory: (workspacePath?: string) => Promise<void>;
+  clearChatHistory: (workspacePath?: string, review?: import("./sessionCollaborationDeletion").DeletionReview,
+    discardDrafts?: boolean) => Promise<void>;
   resetAllSettings: () => void;
 
   // Workflow mode
@@ -1395,7 +1405,7 @@ export interface AppState {
   deleteBrowserValidationArtifacts: () => Promise<void>;
   setPlanTasks: (tasks: PlanTask[]) => void;
   setNormalizedStreamState: (state: NormalizedStreamState) => void;
-  approvePlan: (approvalChoice?: string, expected?: PlanReviewResolutionIdentity) => Promise<boolean>;
+  approvePlan: (approvalChoice?: string, expected?: PlanReviewResolutionIdentity, collaborate?: boolean) => Promise<boolean>;
   requestPlanRevision: (request: PlanReviewActionRequest, text: string) => Promise<boolean>;
   isPlanReviewDecisionPending: (sessionKey: string) => boolean;
   resumePlanExecution: (instruction: string) => boolean;
@@ -1486,7 +1496,11 @@ export interface AppState {
     reason?: string;
   }) => boolean;
   setActiveGuidance: (text: string, target: CanonicalRunIdentity) => boolean;
-  guideWorkspaceRun: (input: { text?: string; receiptId?: string; queuedMessageId?: string; target: CanonicalRunIdentity }) => Promise<boolean>;
+  guideWorkspaceRun: (input: { text?: string; receiptId?: string; queuedMessageId?: string; target: CanonicalRunIdentity;
+    coordinator?: typeof memberGuidanceAuthority }) => Promise<boolean>;
+  guideCollaborationMember: (input: ManagedSessionCaller & {
+    workspace: string; target: CanonicalRunIdentity; text: string;
+  }) => Promise<boolean>;
   clearActiveGuidance: () => void;
   acceptWorkspaceInstruction: (
     input: AcceptWorkspaceInstructionInput,
@@ -1594,6 +1608,7 @@ export interface AppState {
   performMainControl: (input: MainControlRequest) => Promise<Record<string, unknown>>;
   launchWorkspaceSessionTask: (input: ManagedSessionCaller & {
     workspace: string;
+    collaborationMember?: import("../lib/sessionCollaboration").SessionMember;
     sessionId?: number;
     targetEpoch?: string;
     title?: string;
@@ -1620,6 +1635,7 @@ export interface AppState {
   >;
   cancelWorkspaceSessionTask: (input: ManagedSessionCaller & {
     expectedTarget?: SessionRunTarget;
+    stoppingBatch?: string;
     workspace: string;
     sessionId: number;
     callerSessionKey: string;
@@ -5092,6 +5108,13 @@ export function normalizeSessionRuntimeSnapshot(
       exactMarkerStarts.length === 1 &&
       inspection.terminals.length === 0 &&
       !markerHasTerminalBoundary;
+    if (options?.coldRestore && inspection.owner?.turn.collaboration && !projectionConflict &&
+        inspection.owner.turn.workspaceInstructionReceiptId === entry.receipt.receiptId) {
+      // A restored batch is resumed explicitly after reviewing prior receipts.
+      // Do not let a never-started queued /协作 race that manual decision.
+      restoredAdoptedOwners.push(ownerIdentity);
+      continue;
+    }
     if (markerOwnsExactPausedRun) {
       restoredAdoptedOwners.push(ownerIdentity);
       continue;
@@ -5294,8 +5317,11 @@ export function normalizeSessionRuntimeSnapshot(
       const source = normalizePlanDraftRecord(turn.sourcePlanDraft);
       const canonicalSource = source ? resolvePlanDraftFromAggregate(restoredRuntimeV2Checkpoints[source.documentRef.owner.turnId]?.aggregate) : null;
       const elapsedTime = runtimeV2CompletedTurnElapsedSeconds(aggregate);
+      const recovered = options?.coldRestore && turn.collaboration && checkpointBackedActionRequest?.turnId !== turn.id
+        ? restoredCollaboration(turn.collaboration, aggregate) : turn.collaboration;
       return {
         ...turn,
+        ...(recovered ? { collaboration: recovered, ...(recovered.state === "paused" && { status: "paused" as const }) } : {}),
         ...(elapsedTime === undefined ? {} : { elapsedTime }),
         ...(document ? { planDocument: document.documentRef } : {}),
         planDraft: draft || undefined,
@@ -5672,6 +5698,11 @@ function pickSessionRuntimePatch(source: Partial<SessionRuntimeState> | Record<s
     }
   }
   return patch;
+}
+
+function currentSessionIsMember(state: AppState) {
+  return !!state.sessionsByWorkspace[resolveSessionWorkspaceKey(state.currentWorkspace)]?.some(
+    session => session.id === state.currentSessionId && session.collaborationMember);
 }
 
 function isSessionRuntimeActive(state: Pick<AppState, "currentWorkspace" | "currentSessionId">, sessionKey: string | null) {
@@ -8390,6 +8421,7 @@ function enqueueWorkspaceInstructionAdmission<T>(
 const pendingApprovedPlanFollowups = new Map<string, { sessionKey: string; turnId: string }>();
 const pendingPlanReviewDecisions = new Set<string>();
 const pendingWorkspaceGuidance = new Set<string>();
+const memberGuidanceAuthority = Symbol("member-guidance");
 
 function isCurrentPlanReview(state: AppState, expected: PlanReviewResolutionIdentity): boolean {
   const request = state.activeActionRequest;
@@ -8642,7 +8674,9 @@ const createAppState = (
       logStoreEvent,
     });
 
+    let memberStops: Promise<void> | undefined;
     const cancellationStart = beginSessionCancellation(sessionKey, turnId, async () => {
+      if (memberStops) await memberStops;
       if (pendingAdmissions) await pendingAdmissions;
       const result = await commitCanceledTurn({
         sessionKey,
@@ -8736,6 +8770,7 @@ const createAppState = (
       },
     });
     if (!cancellationStart.started) return true;
+    memberStops = stopCollaborationForTurn(sessionGet, sessionSet, scopeKey, sessionKey, turnId);
 
     // The fence above must exist before revoking any transient control-plane
     // capability. Keep the Turn visibly running/paused until commitCanceledTurn
@@ -8766,6 +8801,32 @@ const createAppState = (
     });
     return true;
   },
+  continueSessionCollaboration: turnId => continueSessionCollaboration(get, turnId),
+  recheckCollaborationStop: async turnId => {
+    const state = get();
+    const key = state.getCurrentSessionKey();
+    if (!key || !state.currentWorkspace) return false;
+    const check = stopCollaborationForTurn(get, set, state.currentWorkspace, key, turnId, true);
+    if (!check) return false;
+    await check;
+    return get().conversationTurns.some(t => t.id === turnId && t.collaboration?.state === "stopped");
+  },
+  enableSessionCollaboration: (sessionKey, turnId) => {
+    const state = get();
+    if (!state.currentWorkspace || state.currentTurnId !== turnId || state.getCurrentSessionKey() !== sessionKey ||
+        state.planLifecycle.sessionKey !== sessionKey || managedCaller(state, sessionKey, turnId) ||
+        !state.conversationTurns.some(t => t.id === turnId && !t.runtimeOutcome?.resultKind) ||
+        (!state.isGenerating && state.agentStatus !== "running" && !state.activeActionRequest)) return false;
+    const existing = state.conversationTurns.find(turn => turn.id === turnId)?.collaboration;
+    if (existing && existing.state !== "active") return false;
+    if (!existing) {
+      const batch = newSessionCollaboration(turnId, Date.now());
+      state.updateConversationTurn(turnId, { collaboration: batch });
+      logCollaboration("enabled", { batch, origin: "running" });
+    }
+    return !!activeCollaboration(get(), turnId);
+  },
+
   stopGeneration: (options) => {
     const { currentTurnId, agentStatus, abortController } = get();
     const clearCurrentTurnOptions = () => {
@@ -10216,6 +10277,7 @@ const createAppState = (
 
   setCurrentSessionId: (id: number | null) => {
     const workspaceKey = resolveSessionWorkspaceKey(get().currentWorkspace);
+    if (id && get().sessionsByWorkspace[workspaceKey]?.some(s => s.id === id && s.collaborationMember)) return;
     if (get().currentSessionId !== id) {
       workspaceClearSubmissionReplayReadySessionKeys.delete(workspaceKey);
     }
@@ -10810,13 +10872,18 @@ const createAppState = (
 
   // ── Data Management ──────────────────────────────────────────────────
 
-  clearChatHistory: (workspacePath) => {
+  clearChatHistory: (workspacePath, review, discardDrafts) => {
     const current = get();
     const visibleWorkspaceKey = resolveSessionWorkspaceKey(current.currentWorkspace);
     const workspaceKey = workspacePath === undefined
       ? visibleWorkspaceKey
       : resolveSessionWorkspaceKey(workspacePath);
     const activeSessionId = workspaceKey === visibleWorkspaceKey ? current.currentSessionId : null;
+    if ((review && (review.workspace !== workspaceKey || review.parentId !== undefined || review.scope.running ||
+         !review.current() || (review.scope.drafts.length && !discardDrafts))) ||
+        (!review && current.sessionsByWorkspace[workspaceKey]?.some(s => s.collaborationMember))) {
+      return Promise.reject(new Error("Review all collaboration records before clearing history."));
+    }
     const existingTransaction = workspaceClearTransactions.get(workspaceKey);
     if (existingTransaction) return existingTransaction;
     let resolveTransaction!: () => void;
@@ -10916,7 +10983,7 @@ const createAppState = (
     });
 
     try {
-      await clearProjectSessions(workspaceKey, Array.from(sessionIds));
+      await clearProjectSessions(workspaceKey, Array.from(sessionIds), review?.persisted);
     } catch (error) {
       if (invalidatedWorkspaceClearTransactions.has(transaction)) {
         logStoreEvent("workspace_history_clear_recovery_skipped_invalidated", {
@@ -11997,9 +12064,16 @@ const createAppState = (
       pendingPlanReviewDecisions.delete(request.sessionKey);
     }
   },
-  approvePlan: async (approvalChoice, expectedIdentity) => {
+  approvePlan: async (approvalChoice, expectedIdentity, collaborate) => {
     const initial = get();
     const request = initial.activeActionRequest?.kind === "plan_review" ? initial.activeActionRequest : null;
+    if (collaborate !== undefined && (!expectedIdentity || !request || typeof collaborate !== "boolean")) return false;
+    const collaborationChoice = (turn: ConversationTurn) => {
+      if (collaborate === undefined || turn.id !== request?.turnId || turn.collaboration?.assignments.length) return {};
+      const collaboration = collaborate ? turn.collaboration ?? newSessionCollaboration(turn.id, Date.now()) : undefined;
+      if (collaboration) logCollaboration("enabled", { batch: collaboration, origin: "approval" });
+      return { collaboration };
+    };
     if (expectedIdentity && (!request || !isCurrentPlanReview(initial, expectedIdentity))) return false;
     if (request && (pendingPlanReviewDecisions.has(request.sessionKey) || hasQueuedPlanReviewRevision(initial, request) ||
         isPlanCleanupPending(initial.planFileAvailability, request.sessionKey))) return false;
@@ -12116,6 +12190,7 @@ const createAppState = (
                 turn.id === runtimeV2PlanTurnId
                   ? {
                       ...turn,
+                      ...collaborationChoice(turn),
                       status: "executing" as const,
                       summary: current.config.language === "en"
                         ? "The Runtime v2 WorkPlan is approved and sealed as the execution input."
@@ -12531,6 +12606,7 @@ const createAppState = (
               turn.id === approvedTurnId
                 ? {
                     ...turn,
+                    ...collaborationChoice(turn),
                     status: "paused" as const,
                     summary: language === "zh"
                       ? "计划已批准，正在接纳新的执行 Run。"
@@ -13145,12 +13221,32 @@ const createAppState = (
     });
     return true;
   },
-  guideWorkspaceRun: async ({ text, receiptId, queuedMessageId, target }) => {
+  guideCollaborationMember: async (input) => {
+    const { target, text, callerRun, workspace, callerSessionKey } = input;
+    const current = captureSessionCaller(get, workspace, input);
+    const state = get();
+    if (!callerRun || !current() || managedCaller(state, callerSessionKey, callerRun.turnId)) return false;
+    const parent = isSessionRuntimeActive(state, callerSessionKey) ? state : state.runtimeBySessionKey[callerSessionKey];
+    const batch = parent && activeCollaboration(parent, callerRun.turnId);
+    const order = batch?.assignments.find(a => a.phase === "running" && a.member?.sessionKey === target.sessionKey);
+    if (!order?.member || !sameSessionRun(order.member, target)) return false;
+    const child = state.sessionsByWorkspace[workspace]?.find(s => s.id === order.member?.sessionId);
+    const link = child?.collaborationMember;
+    if (!link || link.taskId !== order.taskId || link.attempt !== order.attempt || link.batchId !== batch?.id ||
+        child?.planLifecycleEpoch !== target.sessionEpoch || child.managedDispatch?.turnId !== target.turnId ||
+        link.parent.sessionKey !== callerSessionKey || !sameSessionRun(link.parent, callerRun)) return false;
+    const bound = bindSessionActions({ sessionKey: target.sessionKey, sessionEpoch: target.sessionEpoch,
+      get, set, pick: pickSessionRuntimePatch, createActions: createAppState });
+    return !!bound && current() && bound.guideWorkspaceRun({ text, target, coordinator: memberGuidanceAuthority });
+  },
+  guideWorkspaceRun: async ({ text, receiptId, queuedMessageId, target, coordinator }) => {
     const initial = get();
     const scopeKey = resolveSessionWorkspaceKey(initial.currentWorkspace);
     const sessionId = initial.currentSessionId;
     const sessionKey = resolveSessionRuntimeKey(scopeKey, sessionId);
     if (!sessionKey || sessionKey !== target.sessionKey || pendingWorkspaceGuidance.has(sessionKey)) return false;
+    if (initial.sessionsByWorkspace[scopeKey]?.some(s => s.id === sessionId && s.collaborationMember) &&
+        coordinator !== memberGuidanceAuthority) return false;
     const ingress = selectCurrentTurnIngress(initial);
     if (!ingress.runtimeV2Guidance || ingress.guidancePending || !ingress.guidanceTarget ||
       !isSameCanonicalRunIdentity(ingress.guidanceTarget, target)) return false;
@@ -13293,6 +13389,7 @@ const createAppState = (
   },
   acceptWorkspaceInstruction: async (input) => {
     let initial = get();
+    if (currentSessionIsMember(initial)) return { accepted: false, reason: "admission_conflict", retryable: false };
     const text = String(input.text || "");
     const images = Array.isArray(input.images)
       ? input.images.filter((value): value is string => typeof value === "string" && value.length > 0)
@@ -13861,6 +13958,16 @@ const createAppState = (
         language,
         blockIds: [userBlockId],
       });
+      const resume = input.collaborationResume;
+      if (resume) {
+        const prior = state.conversationTurns.find(t => t.id === resume.sourceTurn.id);
+        if (!turn.collaboration || !prior || prior.collaboration !== resume.sourceTurn.collaboration ||
+            prior.workspaceInstructionReceiptId !== resume.sourceTurn.workspaceInstructionReceiptId ||
+            state.conversationTurns.some(t => t.collaboration?.previousTurnId === prior.id) ||
+            state.isGenerating || state.abortController || state.activeActionRequest || currentQueue.entries.length ||
+            resume.sessionKey !== sessionKey || resume.sessionEpoch !== admissionEpoch) return {};
+        turn.collaboration = resume.build(turnId, submittedAt);
+      }
       const editedTurnId = instructionSource === "composer" && input.dispatchHints?.fromHistory === true
         ? input.dispatchHints.editedTurnId : undefined;
       const conversationTurns = [...archiveEditedCancellation(state.conversationTurns, editedTurnId), turn];
@@ -13912,6 +14019,13 @@ const createAppState = (
       return { accepted: false, reason: "session_changed", retryable: true };
     }
     const admittedReceipt = receipt as WorkspaceInstructionReceipt;
+    if (input.dispatchHints?.sessionCollaboration === true) {
+      const latest = get();
+      const runtime = isSessionRuntimeActive(latest, sessionKey) ? latest : latest.runtimeBySessionKey[sessionKey];
+      const batch = runtime && activeCollaboration(runtime, admittedReceipt.turnId);
+      if (batch) logCollaboration("enabled", { batch, origin: input.collaborationResume ? "continuation" :
+        instructionSource === "remote_web" ? "mobile" : "composer" });
+    }
 
     const persistOwnerProjection = async (): Promise<"session" | "memory"> => {
       const latest = get();
@@ -14361,6 +14475,7 @@ const createAppState = (
   },
   dispatchNextWorkspaceInstruction: (expectedSessionKey) => {
     let state = get();
+    if (currentSessionIsMember(state)) return false;
     const sessionKey = resolveSessionRuntimeKey(
       resolveSessionWorkspaceKey(state.currentWorkspace),
       state.currentSessionId,
@@ -14975,7 +15090,8 @@ const createAppState = (
         admittedUserBlockId: admittedUserBlock!.id,
         workspaceInstructionClaim: exactClaim,
         ...(hints.remoteWeb === true ? { remoteWebSubmission: true } : {}),
-        ...(head.instruction.source === "managed_session" ? {
+        ...(head.instruction.source === "managed_session" ||
+            activeCollaboration(state, head.receipt.turnId)?.previousTurnId ? {
           suppressFullAccess: true as const,
           managedLimits: {
             restrictions: normalizeTurnCapabilityRestrictions(hints.inheritedRestrictions),
@@ -15509,6 +15625,7 @@ const createAppState = (
     subagentPreferenceOverride?: SubagentDelegationPreference;
   }) => {
     let state = get();
+    if (currentSessionIsMember(state)) return false;
     // The visible Composer and the background Web host can drain the same
     // Global Chat slot. Its owner, not the UI that drains it, sets the origin.
     const queuedEntry = options?.queuedUserMessageId && options.queuedUserMessageId === state.queuedUserMessage?.id
@@ -16740,7 +16857,9 @@ const createAppState = (
     const turnId = turnDraft.turnId;
     const uiDisplayTurnId = turnDraft.uiDisplayTurnId;
     const currentImages = turnDraft.currentImages;
-    const turnInputContextSignals = turnDraft.turnInputContextSignals;
+    const turnInputContextSignals = activeCollaboration(state, turnId)
+      ? { ...turnDraft.turnInputContextSignals, subagentPreference: "forbidden" as const, subagentRequirement: "optional" as const }
+      : turnDraft.turnInputContextSignals;
     const userContextItems = turnDraft.userContextItems;
     const existingTurn = turnDraft.existingTurn;
     const titleDecision = turnDraft.titleDecision;
@@ -17023,6 +17142,21 @@ const createAppState = (
         message: "Managed workspace child sessions cannot spawn or message nested child sessions (max recursion depth is 1).",
       };
     }
+    const member = input.collaborationMember;
+    const caller = parseSessionRuntimeKey(cleanCallerKey);
+    const owner = source.sessionsByWorkspace[scopeKey]?.find(s => s.id === caller?.sessionId);
+    if (member) {
+      const runtime = isSessionRuntimeActive(source, cleanCallerKey) ? source : source.runtimeBySessionKey[cleanCallerKey];
+      const batch = runtime?.conversationTurns.find(turn => turn.id === member.parent.turnId)?.collaboration;
+      const order = batch?.assignments.find(item => item.taskId === member.taskId);
+      if (!input.callerRun || !sameSessionRun(input.callerRun, member.parent) || member.parent.sessionKey !== cleanCallerKey ||
+          !owner || owner.planLifecycleEpoch !== member.parent.sessionEpoch || !input.operationId ||
+          batch?.state !== "active" || batch.id !== member.batchId || order?.phase !== "queued" ||
+          order.attempt !== member.attempt || JSON.stringify(order.targets) !== JSON.stringify(member.targets) ||
+          mode !== "analyze" || sessionId != null) {
+        return sessionControlFailure("STALE_ASSIGNMENT", "This order is not active in the coordinating turn.");
+      }
+    }
 
     // A delegated execution has its own objective. The parent only requested
     // dispatch, so neither its acceptance channel nor its permission mode
@@ -17051,6 +17185,9 @@ const createAppState = (
     let diskSession: Session | null = null;
     if (sessionId != null) {
       const numericId = Number(sessionId);
+      if (source.sessionsByWorkspace[scopeKey]?.some(s => s.id === numericId && s.collaborationMember)) {
+        return sessionControlFailure("MEMBER_READ_ONLY", "Only the coordinator can assign collaborative work.");
+      }
       if (!Number.isSafeInteger(numericId) || numericId <= 0) {
         return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${sessionId} was not found.` };
       }
@@ -17240,10 +17377,11 @@ const createAppState = (
         updatedAtMs: now,
         active: false,
         managedByParentSessionKey: cleanCallerKey || null,
+        ...(member ? { collaborationMember: member } : {}),
         sessionModeAffinity: affinity,
         titleSource: "manual",
         storageStatus: "temporary",
-        recordingDisabled: !state.config.sessionRecordingEnabled,
+        recordingDisabled: !state.config.sessionRecordingEnabled || (!!member && owner?.recordingDisabled === true),
         messages: [],
         runtimeSnapshot: emptySnapshot,
       };
@@ -17436,7 +17574,7 @@ const createAppState = (
         imageParts: 0,
         mentionedFilePaths: [],
         attachedFilePaths: [],
-        subagentPreference: "unspecified",
+        subagentPreference: member ? "forbidden" : "unspecified",
         subagentRequirement: "optional",
       },
       options: {
@@ -17508,6 +17646,7 @@ const createAppState = (
     });
 
     const finish = () => {
+      if (member) void import("./runtimeV2/sessionCoordinator").then(m => m.notifySessionCoordinators());
       if (admitted) return;
       elapsedTimer.dispose();
       if (hasSessionRuntimeOwnership() && sessionGet().currentTurnId === turnId && sessionGet().isGenerating) {
@@ -17576,6 +17715,18 @@ const createAppState = (
 
     if (!inMemorySession) return staleTarget();
     const latest = get();
+    const link = inMemorySession.collaborationMember;
+    if (link) {
+      const owner = isSessionRuntimeActive(latest, cleanCallerKey) ? latest : latest.runtimeBySessionKey[cleanCallerKey];
+      const batch = owner?.conversationTurns?.find(t => t.id === link.parent.turnId)?.collaboration;
+      const order = batch?.assignments.find(o => o.taskId === link.taskId);
+      if (!order || order.attempt !== link.attempt || batch?.id !== link.batchId ||
+          link.parent.sessionKey !== cleanCallerKey || link.parent.sessionEpoch !== input.callerEpoch ||
+          !(input.callerRun && sameSessionRun(input.callerRun, link.parent) && batch.state === "active" ||
+            input.stoppingBatch === batch.id && batch.state === "stopping")) {
+        return sessionControlFailure("COORDINATOR_REQUIRED", "Only the owning collaboration can stop this member.");
+      }
+    }
     const targetActive = isSessionRuntimeActive(latest, targetSessionKey);
     const runtime = targetActive ? createSessionRuntimeFromState(latest) : latest.runtimeBySessionKey[targetSessionKey];
     const isBusy = Boolean(
@@ -17651,7 +17802,9 @@ const createAppState = (
       createDefaultCurrentTurnState,
       logStoreEvent,
     });
+    let memberStops: Promise<void> | undefined;
     const cancellationStart = beginSessionCancellation(targetSessionKey, turnId, async () => {
+      if (memberStops) await memberStops;
       const result = await commitCanceledTurn({
         sessionKey: targetSessionKey,
         scopeKey,
@@ -17711,6 +17864,7 @@ const createAppState = (
     if (cancellationStart.cancellation.turnId !== turnId) return staleTarget();
     if (cancellationStart.started) {
       // Install the exact-turn fence before triggering any synchronous callbacks.
+      memberStops = stopCollaborationForTurn(sessionGet, sessionSet, scopeKey, targetSessionKey, turnId);
       runtime.abortController?.abort();
       runtime.pendingReviewResolve?.({ action: "reject" });
       sessionSet((s) => ({

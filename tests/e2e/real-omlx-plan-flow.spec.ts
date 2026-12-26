@@ -46,6 +46,7 @@ import {
 } from "./realOmlxMdViewerPlanOracle";
 import { expectRuntimeV2ReadOnlyCollaboration } from "./runtimeV2StructuralAssertions";
 import { invokeRuntimeToolBridge } from "./runtimeToolBridge";
+import { exerciseSessionCollaboration } from "./sessionCollaborationFlow";
 import { comparisonCommandAllowed } from "../../scripts/runtime-comparison.mjs";
 import { runComparison, verifyComparisonTarget, type Span } from "./runtimeComparison";
 import { createCsvCreatorMappingOracle, csvRepairSeedFiles, prepareCsvDirectEditRepairFixture, useDefaultCsvBehaviorOracle, verifyCsvDirectEditRepairFixture } from "./realOmlxDirectEditFixture";
@@ -1784,6 +1785,12 @@ test.beforeEach(async ({ page }, testInfo) => {
 
   await page.exposeFunction("__MAIN_E2E_PROXY_REQUEST", async (args: Record<string, unknown>) => {
     const url = String(args.url || "");
+    if (testInfo.title.startsWith("MAIN collaborative session ")) {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/models/status")) return JSON.stringify({ loaded_count: 0, models: [] });
+      if (path.endsWith("/models")) return JSON.stringify({ data: [{id: models[0], object:"model"}] });
+      throw Error("No live requests in collaboration fixtures.");
+    }
     if (comparison) verifyComparisonTarget(url, omlxEndpoint, args.body, models[0]);
     const method = String(args.method || "POST").toUpperCase();
     const response = await fetch(url, {
@@ -2456,7 +2463,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (productionTools && ["isolated_test_preflight", "run_isolated_test"].includes(cmd)) {
         throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}. Use fixture checks or report this check as not executed.`);
       }
-      if (productionTools && ["store_command_diagnostic", "read_command_diagnostic", "observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "delete_project_session", "list_project_sessions"].includes(cmd)) {
+      if (productionTools && ["store_command_diagnostic", "read_command_diagnostic", "observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "delete_project_session", "clear_project_sessions", "list_project_sessions"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (productionTools && ["browser_evaluate", "spawn_pty", "write_pty"].includes(cmd)) throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}`);
@@ -3268,6 +3275,17 @@ test.afterEach(async ({ page }, testInfo) => {
 });
 
 
+
+for (const scenario of ["handoff, capacity 2", "handoff, capacity 1", "stop while waiting", "stop in queue",
+  "stop after write", "stop temporary", "historical list", "blocked member",
+  "replace interrupted member", "stale draft", "member preview", "cold resume", "delete drafts", "mid-run", "plan approval"] as const) {
+  test("MAIN collaborative session " + scenario, async ({ page }, testInfo) => {
+    test.skip(process.env.MAIN_WORKBENCH_E2E !== "1" || process.env.MAIN_DETERMINISTIC_PAUSE_E2E !== "1" ||
+      !!process.env.REAL_OMLX_WORKSPACE);
+    test.setTimeout(60_000);
+    await exerciseSessionCollaboration(page, testInfo, (page as any).__realOmlxWorkspace, models[0], scenario);
+  });
+}
 
 // Exercise the same Composer, intent preflight, controller, native session
 // database and foreground selection for both scripted and local providers.

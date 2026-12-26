@@ -18,6 +18,7 @@ before(async () => {
         return `
           import React from "react";
           import { createRoot } from "react-dom/client";
+          import { flushSync } from "react-dom";
           import { Composer, useDrafts } from "./Composer";
           import { useTheme } from "./useTheme";
           import "./styles.css";
@@ -62,12 +63,15 @@ before(async () => {
           function Demo(){
             window.theme = useTheme().setTheme;
             const [snapshot, set] = React.useState({
-              workspace:{path:"/demo"}, language:"zh", autoReview:{locked:false, enabled:false},
+              workspace:{path:"/demo"}, sessions:[{id:1, active:true}], language:"zh", autoReview:{locked:false, enabled:false},
               usage:{profile:"local", historyTokens:2048, contextLimit:8192, api:null},
               sessionTarget:{workspaceKey:"/demo", sessionKey:"s", sessionEpoch:"current"},
               isGenerating:false, canGuide:false, guidanceTarget:null, stopTarget:null,
             });
             window.update = patch => set(s => ({...s, ...patch}));
+            // A mirrored host receipt must be committed before the next keypress.
+            // The optimistic label already matches, so its text cannot signal that commit.
+            window.mirrorControls = controls => flushSync(() => window.update({reasoningControls: controls}));
             const drafts = useDrafts(snapshot);
             window.setModelId = modelId => drafts.edit({ modelId });
             const requestForWorkspace = React.useCallback(action => request(action, snapshot.workspace.path), [snapshot.workspace.path]);
@@ -141,7 +145,7 @@ test("references and /plan are consumed on receipt while search and delegation s
   await button("引用知识库").click();
   assert(await page.evaluate(() => window.knowledge));
   await button("联网搜索").click();
-  await button("优先协作").click();
+  await button("子智能体偏好").click();
   await input.fill("测试计划");
   await button("发送").click();
   const cmd = await page.evaluate(() => window.commands.at(-1));
@@ -152,7 +156,7 @@ test("references and /plan are consumed on receipt while search and delegation s
   assert(cmd.webSearchEnabled && cmd.preferSubagents);
   await expect(input).toHaveValue("");
   await expect(button("移除计划")).toHaveCount(0);
-  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "true");
+  for (const name of ["联网搜索", "子智能体偏好"]) await expect(button(name)).toHaveAttribute("aria-pressed", "true");
   await input.press("Shift+Tab");
   await button("移除计划").click();
   await input.fill("/plan 先分析");
@@ -164,11 +168,11 @@ test("references and /plan are consumed on receipt while search and delegation s
   assert.deepEqual(plan.contextMentions, []);
   assert.deepEqual(plan.knowledgeReferences, []);
   await page.evaluate(() => window.selectWorkspace("/other"));
-  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
+  for (const name of ["联网搜索", "子智能体偏好"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
   await page.evaluate(() => window.selectWorkspace("/demo"));
-  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "true");
+  for (const name of ["联网搜索", "子智能体偏好"]) await expect(button(name)).toHaveAttribute("aria-pressed", "true");
   await page.evaluate(() => window.update({ sessionTarget: { workspaceKey: "/demo", sessionKey: "s", sessionEpoch: "new" } }));
-  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
+  for (const name of ["联网搜索", "子智能体偏好"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
 });
 
 test("the active toolbar retains its fill, border and contrast when controls lock after sending", async t => {
@@ -619,7 +623,7 @@ test("reasoning capsule popover matches desktop Codex design across themes, touc
   await page.mouse.up();
   assert.equal(await page.evaluate(() => window.commands.length), countBeforeDrag + 1);
   assert.equal(await page.evaluate(() => window.commands.at(-1).reasoningEffort), "xhigh");
-  await page.evaluate((controls) => window.update({ reasoningControls: controls }), [
+  await page.evaluate(controls => window.mirrorControls(controls), [
     { ...localQwen4, reasoningMode: "on", reasoningEffort: "xhigh" }, cloudResponses, cloudKimi,
   ]);
   await expect(activeLabel).toHaveText("XHigh");
@@ -693,4 +697,44 @@ test("reasoning capsule popover matches desktop Codex design across themes, touc
   await expect(panel).toBeHidden();
   await expect(trigger).toBeDisabled();
   await expect(button("停止运行")).toBeVisible();
+});
+
+test("mobile collaboration sends one batch, preserves delegation and can join the exact running turn", async t => {
+  const {page, input, button} = await open(t);
+  await page.evaluate(() => window.update({ sessions: [{ id:1, active:true, collaboration: { members:[] } }],
+    composerPreferences:{webSearchEnabled:true,preferSubagents:true} }));
+  await input.fill("/");
+  await page.getByRole("option", {name:/协作/}).click();
+  await expect(page.getByTestId("composer-mode-chip-collaborate")).toBeVisible();
+  await expect(button("子智能体偏好")).toBeDisabled();
+  await input.fill("修复保存问题");
+  await button("发送").click();
+  const submission = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(submission.sessionCollaboration,true);
+  assert.equal(submission.preferSubagents,false);
+  assert.equal(submission.text,"修复保存问题");
+  await expect(button("子智能体偏好")).toHaveAttribute("aria-pressed","true");
+  await page.evaluate(() => window.update({isGenerating:true,agentStatus:"running",
+    stopTarget:{sessionKey:"s",sessionEpoch:"current",turnId:"t",runId:"r",attemptId:"a",parentRunId:null}}));
+  await input.fill("/协作");
+  await page.getByRole("option",{name:/协作/}).click();
+  const cmd = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(cmd.action,"enable");
+  assert.equal(cmd.run.runId,"r");
+  assert.equal(cmd.target.sessionEpoch,"current");
+  await expect(input).toHaveValue("");
+  await page.evaluate(() => window.update({sessions:[{id:1, active:true,collaboration:{active:true,members:[]}}]}));
+  await expect(page.getByText("协作中")).toBeVisible();
+  await page.evaluate(() => window.update({ canGuide:true,
+    guidanceTarget:{sessionKey:"s",sessionEpoch:"current",turnId:"t",runId:"r",attemptId:"a",parentRunId:null} }));
+  await input.fill("/协作 新玩家默认用中画质");
+  await page.getByTestId("enable-collaboration-now").click();
+  const guidance = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(guidance.type,"guide_run");
+  assert.equal(guidance.text,"新玩家默认用中画质");
+  assert.equal(guidance.target.runId,"r");
+  await expect(input).toHaveValue("");
+  await expect(page.getByTestId("composer-stop-button")).toHaveAttribute("aria-label","停止整批协作");
+  await page.getByTestId("composer-stop-button").click();
+  assert.equal(await page.evaluate(() => window.commands.at(-1).type),"stop_generation");
 });

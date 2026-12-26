@@ -15,6 +15,8 @@ export interface RuntimeV2TurnTaskItem {
   readonly id: string;
   readonly title: string;
   readonly status: RuntimeV2TurnTaskStatus;
+  /** Terminal cancellation interrupted a pending task. An explicit per-item cancellation is final. */
+  readonly interrupted?: boolean;
   readonly kind?: "inspect" | "change" | "compile" | "verify";
   readonly targets?: readonly string[];
   readonly directories?: readonly string[];

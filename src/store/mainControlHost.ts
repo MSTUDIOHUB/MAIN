@@ -118,6 +118,7 @@ export async function performMainControl(input: MainControlRequest): Promise<Rec
   }
 
   const sessionId = Number(args.session_id ?? caller.sessionId);
+  if (record(sessionId)?.collaborationMember) return failure("COORDINATOR_REQUIRED", "This member belongs to a collaboration. Use its main session.");
   const self = sessionId === caller.sessionId;
   const sessionEpoch = args.session_epoch ?? (self ? input.callerEpoch : undefined);
   if (!sessionEpoch || sessionEpoch !== record(sessionId)?.planLifecycleEpoch) return staleTarget();

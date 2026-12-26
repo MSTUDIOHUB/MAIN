@@ -43,6 +43,7 @@ import { canonicalJson } from "../../lib/canonicalJson";
 import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { defaultReadWorkspaceFileVersion } from "./sessionSourceCarryover";
+import { collaborationRole } from "./sessionCollaborationTools";
 
 function fallbackScheduleScopeKey(command: Parameters<NonNullable<SchedulerPort["prepareSchedule"]>>[0]["command"]): string {
   const args = command.payload.arguments && typeof command.payload.arguments === "object" && !Array.isArray(command.payload.arguments)
@@ -83,7 +84,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
   const checkedSourceScopes = new Set<string>();
   const automaticReviewAdmission = (command: RuntimeV2Command) => {
     const state = aggregateForCurrentTurn(input);
-    if (!state || input.context.turnInputContextSignals?.subagentPreference !== "preferred" ||
+    if (!state || collaborationRole(input) || input.context.turnInputContextSignals?.subagentPreference !== "preferred" ||
       canonicalJson(state.run?.identity ?? null) !== canonicalJson(command.run) ||
       state.turn.workspaceKey !== input.context.runWorkspace ||
       !runtimeV2SubagentStartHasRunway({ now: input.now(), lifecycleDeadlineAt: input.lifecycleDeadlineAt })) return;
@@ -177,6 +178,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
   return {
     async prepareSchedule({ command }) {
       if (command.kind !== "schedule_subagents") return null;
+      if (collaborationRole(input)) rejectOptional(command, "session_collaboration_active");
       const automaticReview = command.payload.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
       if (!automaticReview && command.payload.proactiveKey && !command.payload.toolCallId) return null;
       if (typeof command.payload.optionalDelegationRejected === "string") rejectOptional(command, command.payload.optionalDelegationRejected);
@@ -283,6 +285,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         const jobs = runSubagents.filter((job) =>
           (job.status === "queued" || job.status === "running") && runtimeV2JobMatchesSchedule(job, command)
         );
+        if (collaborationRole(input)) return cancelUnopenedJobs(command, jobs, "多会话协作期间暂停新建子智能体。");
         if (!automaticReview && command.payload.proactiveKey && !command.payload.toolCallId) {
           // Reconcile jobs created by the retired automatic scheduler without
           // reopening a provider stream or creating another child identity.

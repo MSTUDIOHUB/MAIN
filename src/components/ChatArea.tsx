@@ -8,6 +8,8 @@ import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronR
 import { collectNonForkableTurnIds, isForkableCompletedTurn } from "../lib/sessionFork";
 import StudioHexCheckbox from "./StudioHexCheckbox";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
+import { SessionCollaborationActions } from "./SessionCollaborationActions";
+import { remainingChangeTask } from "../lib/sessionCollaboration";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
 import { turnTaskStateLabel, type ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
@@ -4223,6 +4225,9 @@ export default function ChatArea({
     const isTurnCompletedOrStopped =
       turnPresentation.lifecycle !== "active" ||
       isPausedWithFinalConclusion;
+    const projectedTasks = deriveRuntimeV2TurnTasks(turnCheckpointAggregate, language);
+    const historicalCollaboration = !turn.collaboration && !isActiveRunningTurn && turn.workspaceInstructionSource !== "managed_session" &&
+      turnCheckpointAggregate?.strategy === "execute" && projectedTasks.some(remainingChangeTask);
     const turnTasks: ExplicitTurnTaskInput[] = (() => {
       if (isPlanTurn && (isPlanExecutionVisible || (pinnedPlanTurn?.id === turn.id && shouldShowPinnedPlanTasks)) && auditedPlanTasks.length > 0) {
         return auditedPlanTasks.map((task) => ({
@@ -4238,7 +4243,7 @@ export default function ChatArea({
                 : "none",
         }));
       }
-      const runtimeTasks = deriveRuntimeV2TurnTasks(turnCheckpointAggregate, language);
+      const runtimeTasks = projectedTasks.length ? projectedTasks : turn.collaboration?.sourceTasks ?? [];
       if (runtimeTasks.length > 0) {
         return runtimeTasks.map((task) => ({
           id: task.id,
@@ -4638,6 +4643,7 @@ export default function ChatArea({
             <TurnTaskProgressCard
               key="turn-task-progress-card"
               tasks={turnTasks}
+              collaboration={turn.collaboration}
               currentPlanTaskId={pinnedPlanTurn?.id === turn.id ? currentPlanTaskId : null}
               language={language}
               processFontStyle={getTurnProcessFontStyle(resolvedTurnProcessFontSize)}
@@ -4645,6 +4651,9 @@ export default function ChatArea({
               isLive={isActiveRunningTurn}
             />
           )}
+          {!isGlobalChat && (turn.collaboration || historicalCollaboration) &&
+            <SessionCollaborationActions turnId={turn.id} batch={turn.collaboration} zh={language === "zh"}
+              historical={historicalCollaboration} />}
           {(!isTurnExpanded || shouldArchiveCompletedProcess) ? (
             <>
               {!isTurnExpanded && additionalVisibleUserBlocks.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
@@ -5776,8 +5785,11 @@ export default function ChatArea({
       />
       {approvalDialogRequest && isApprovalDialogCurrent && reviewDialogBinding && (
         <PlanApprovalDialog request={approvalDialogRequest} markdown={reviewDialogBinding.markdown} language={language}
+          key={JSON.stringify([approvalDialogRequest.sessionKey, approvalDialogRequest.turnId, approvalDialogRequest.requestId,
+            approvalDialogRequest.planRevision, approvalDialogRequest.artifactHash])}
+          initiallyCollaborating={conversationTurns.find(t => t.id === approvalDialogRequest.turnId)?.collaboration?.state === "active"}
           onClose={() => setApprovalDialogRequest(null)}
-          onApprove={request => approvePlan(undefined, request)} />
+          onApprove={(request, collaborate) => approvePlan(undefined, request, collaborate)} />
       )}
     </div>
   );

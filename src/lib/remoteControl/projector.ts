@@ -45,6 +45,7 @@ const MAX_BLOCKS_IN_SNAPSHOT = 160;
 const MAX_REMOTE_VISUAL_THUMBNAILS = 8;
 
 export interface RemoteProjectableSession {
+  collaboration?: RemoteSessionSummary["collaboration"];
   id: number;
   title: string;
   updatedAtMs?: number;
@@ -529,6 +530,7 @@ export function buildRemoteSnapshot(
     ? (state.sessionsByWorkspace[workspacePath] || [])
         .map((s) => ({
           id: s.id,
+          ...(s.collaboration && { collaboration: s.collaboration }),
           title: s.title || `Session ${s.id}`,
           ...(s.forkedFrom ? { forkedFromId: s.forkedFrom.sourceSessionId } : {}),
           updatedAtMs: s.updatedAtMs || 0,

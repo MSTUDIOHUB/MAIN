@@ -3,7 +3,7 @@ import { ACTION_REQUEST_SCHEMA_VERSION } from "../../src/lib/userChoiceContract"
 import { UserQuestionnaireForm } from "../../src/components/UserQuestionnaireForm";
 import { IconColumns, IconInfo, IconShield, IconTerminal, IconTool } from "../../src/components/Icons";
 import { autoReviewDescription } from "./AutoReviewButton";
-import type { RemoteActionRequest, RemoteCanonicalRunIdentity, RemoteRunDecision, RemoteTaskBlock } from "./protocol";
+import type { RemoteCollaboration, RemoteActionRequest, RemoteCanonicalRunIdentity, RemoteRunDecision, RemoteTaskBlock } from "./protocol";
 import type { SendAction } from "./useRemoteSession";
 import "../../src/components/ToolReview.css";
 import "./approval.css";
@@ -17,6 +17,7 @@ interface ApprovalProps {
   openPlan: () => void;
   openDiff?: () => void;
   stopTarget?: RemoteCanonicalRunIdentity | null;
+  collaboration?: RemoteCollaboration;
 }
 
 const risks: Record<string, [string, string]> = {
@@ -33,7 +34,8 @@ const risks: Record<string, [string, string]> = {
   unknown: ["未知风险", "Unknown risk"],
 };
 
-export function ApprovalDock({ req, send, disabled, language, openPlan, openDiff, stopTarget, blocks }: ApprovalProps) {
+export function ApprovalDock({ req, send, disabled, language, openPlan, openDiff, stopTarget, blocks, collaboration }: ApprovalProps) {
+  const [collaborate, setCollaborate] = useState<boolean>();
   const [text, setText] = useState("");
   const zh = language === "zh";
   if (req.kind === "run_decision") {
@@ -130,6 +132,7 @@ export function ApprovalDock({ req, send, disabled, language, openPlan, openDiff
     const revising = !!text.trim();
     const decide = (decision: "approve" | "revise" | "reject") => send(commandId => ({
       type: "plan_review_decision", commandId, decision, identity: req.identity,
+      ...(decision === "approve" && collaboration && { sessionCollaboration: collaborate ?? !!collaboration.active }),
       ...(decision === "revise" ? { feedback: text.trim() } : {}),
     }));
     return (
@@ -139,6 +142,9 @@ export function ApprovalDock({ req, send, disabled, language, openPlan, openDiff
         <textarea className="composer-input" rows={2} aria-label={zh ? "计划修改意见" : "Plan feedback"}
           placeholder={zh ? "补充要求或说明需要修改的内容，提交后重新审阅" : "Add requirements or describe changes for a new review"}
           value={text} onChange={e => setText(e.target.value)} />
+        {collaboration && <label className="collab-plan"><input type="checkbox" data-testid="plan-collaborate"
+          checked={collaborate ?? !!collaboration.active} onChange={e => setCollaborate(e.target.checked)}
+          disabled={disabled || revising}/> {zh ? "多会话协作" : "Collaborate across sessions"}</label>}
         <div className="tool-review-actions">
           <button onClick={openPlan}>{zh ? "查看计划" : "Open Plan"}</button>
           <button disabled={disabled} onClick={() => void decide("reject")}>{zh ? "拒绝计划" : "Reject"}</button>

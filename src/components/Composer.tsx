@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
-import { resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
+import { parseCollaborationCommand, resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
+import { activeCollaboration } from "../lib/sessionCollaboration";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
 import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconZap, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
 import ComposerEngineManual from "./ComposerEngineManual";
@@ -325,6 +326,10 @@ export default function Composer({
   // An open owner includes a paused review owner. Only composerCanStop means
   // that a live process can be canceled from this surface.
   const composerRunActive = resolvedTurnIngressMode !== "submit";
+  const currentCollaboration = useAppStore(s => activeCollaboration(s, s.currentTurnId ?? undefined));
+  const collaborationRunning = !!currentCollaboration && composerRunActive && !isChatComposer;
+  const collaborationSelected = !isChatComposer && (selectedCommand?.mode === "collaborate" ||
+    parseCollaborationCommand(draftInput) !== null);
   const composerGuidanceAvailable = resolvedTurnIngressMode === "guidance_or_queue" &&
     !!(guidanceTarget as CanonicalRunIdentity | null | undefined);
   const isComposerSubmitting = isSubmitPending;
@@ -357,11 +362,11 @@ export default function Composer({
       : "回车默认排队。当前回合正常结束后按顺序发送，手动停止时退回输入框。");
   const subagentPreferenceTitle = language === "en"
     ? preferSubagents
-      ? "Collaboration on. MAIN prioritizes independent research, reviews and authorized edits in parallel. The lead agent integrates and verifies results. Simple tasks can run solo."
-      : "Enable collaboration. Independent research, reviews, and authorized file edits can run in parallel throughout the turn, pausing or stopping automatically under low memory. Subagents are disabled when off."
+      ? "Subagents enabled. MAIN can delegate independent research, reviews and authorized edits in this session."
+      : "Enable subagents for independent research, reviews and authorized edits in this session."
     : preferSubagents
-      ? "已开启优先协作。独立调查、复核和已授权的独立修改优先分工，主智能体负责整合与验证。简单任务可以单独完成。"
-      : "开启优先协作。整个执行过程中，独立调查、复核与获准的独立代码修改可并行分工，内存不足时自动暂停或停止子智能体。关闭时不使用子智能体。";
+      ? "已开启子智能体。独立调查、复核和已授权的独立修改优先分工，主智能体负责整合与验证。简单任务可以单独完成。"
+      : "开启子智能体。当前会话中的独立调查、复核与获准的独立代码修改可并行分工。";
   const subagentPreferenceLockedTitle = language === "en"
     ? "Subagent collaboration is captured for the current run and can be changed after it stops."
     : "本轮已捕获子智能体协作设置，执行停止后才能更改。";
@@ -436,8 +441,10 @@ export default function Composer({
         : draftHasExplicitTurnIntent
           ? "计划等显式意图必须排队为独立回合。"
           : "在下一次模型迭代引导当前执行，不创建新回合。";
-  const subagentPreferenceToggleDisabled = Boolean(composerRunActive);
-  const subagentPreferenceButtonTitle = subagentPreferenceToggleDisabled
+  const subagentPreferenceToggleDisabled = Boolean(composerRunActive || collaborationSelected);
+  const subagentPreferenceButtonTitle = collaborationSelected || collaborationRunning
+    ? (language === "en" ? "Subagents are paused for this batch. Your preference is saved." : "本批多会话协作期间暂停子智能体，结束后恢复原设置。")
+    : subagentPreferenceToggleDisabled
     ? subagentPreferenceLockedTitle
     : subagentPreferenceTitle;
   const normalizedWebSearchConfig = useMemo(
@@ -629,7 +636,7 @@ export default function Composer({
     },
     selectedCommand && {
       id: selectedCommand.mode,
-      label: selectedCommand.mode === "grill"
+      label: selectedCommand.mode === "collaborate" ? (language === "en" ? "Collaborate" : "协作") : selectedCommand.mode === "grill"
         ? (language === "en" ? "Ask" : "询问")
         : (language === "en" ? "Rules" : "规则"),
       remove: () => setLockedComposerCommand(null),
@@ -1016,6 +1023,17 @@ export default function Composer({
         aliases: ["rules", "agents", "规则", "约束"],
         disabled: !currentWorkspace || composerRunActive,
       },
+      ...(currentWorkspace ? [{
+        kind: "workspace_command" as const,
+        key: "workspace:collaborate",
+        optionId: "collaborate",
+        command: language === "en" ? "/collaborate" : "/协作",
+        label: language === "en" ? "Parallel sessions" : "多会话协作",
+        description: language === "en" ? "This session assigns work, reviews drafts and brings the results together."
+          : "由当前会话分配任务，多个会话并行执行，完成后统一汇总。",
+        aliases: ["collaborate", "collab", "协作", "多会话"],
+        disabled: collaborationRunning,
+      }] : []),
     ];
     const query = slashQuery.trim().toLowerCase();
     if (!query) return commands;
@@ -1025,7 +1043,7 @@ export default function Composer({
         .toLowerCase();
       return haystack.includes(query);
     });
-  }, [composerRunActive, currentWorkspace, language, slashQuery]);
+  }, [composerRunActive, currentWorkspace, language, slashQuery, collaborationRunning]);
 
   const mainIntentSlashGroups = useMemo(() => {
     if (filteredSlashItems.length === 0) return [];
@@ -1502,7 +1520,12 @@ export default function Composer({
     const slashAnchor = slashAnchorRef.current;
     const nextInput = removeSlashSessionToken(draftInput, slashAnchor, slashQuery);
     if (entry.kind === "workspace_command") {
-      setLockedComposerCommand(entry.optionId === "rules" ? "rules" : "grill");
+      if (entry.optionId === "collaborate") {
+        const state = useAppStore.getState();
+        if (!composerRunActive || !state.enableSessionCollaboration(activeSessionKey, state.currentTurnId)) {
+          setLockedComposerCommand("collaborate");
+        }
+      } else setLockedComposerCommand(entry.optionId === "rules" ? "rules" : "grill");
     } else {
       setLockedComposerIntent(entry.item.intent);
     }
@@ -1576,16 +1599,43 @@ export default function Composer({
     const knowledgeOwnerToSend = knowledgeOwnerKey;
     const lockedIntentToConsume = lockedComposerIntent;
     const commandToConsume = selectedCommand;
+    const request = currentWorkspace ? parseCollaborationCommand(draftInput) : null;
+    if (request !== null && (!request || composerRunActive) && !skillChips.length && !imagesToSend.length && !attachedFilesToSend.length &&
+        !contextMentionsToSend.length && !knowledgeToSend.length) {
+      const live = useAppStore.getState();
+      if (composerRunActive && live.enableSessionCollaboration(activeSessionKey, live.currentTurnId)) {
+        if (request && (!guidanceTarget || !await live.guideWorkspaceRun({ text: request, target: guidanceTarget }))) {
+          setDraftInput(request);
+          setStoreInput(request);
+          return;
+        }
+        closeSlashMenu();
+        setDraftInput("");
+        setStoreInput("", { preserveLockedComposerIntent: true });
+        return;
+      } else if (!request) {
+        setLockedComposerCommand("collaborate");
+        closeSlashMenu();
+        setDraftInput("");
+        setStoreInput("", { preserveLockedComposerIntent: true });
+        return;
+      }
+    }
     const composerIntent = {
       mainModeKey: "main_mode",
       lockedComposerIntent: lockedIntentToConsume,
       ...(commandToConsume?.mode === "grill" ? { lockedComposerGrill: true } : {}),
       ...(commandToConsume?.mode === "rules" ? { lockedComposerRules: true } : {}),
+      ...(commandToConsume?.mode === "collaborate" || request !== null ? { sessionCollaboration: true } : {}),
       subagentPreference: preferSubagents ? "preferred" : "unspecified",
     };
     const textToSend = skillChips.length
-      ? encodeSkillDraft(resolveComposerSubmissionText(draftInput, composerIntent, language), skillChips)
-      : draftInput;
+      ? encodeSkillDraft(resolveComposerSubmissionText(request ?? draftInput, composerIntent, language), skillChips)
+      : request ?? draftInput;
+    if (composerIntent.sessionCollaboration && !textToSend.trim()) {
+      textareaRef.current?.focus();
+      return;
+    }
     if (!currentWorkspace && (commandToConsume?.mode === "rules" || parseProjectInitCommand(draftInput))) {
       setAttachmentNotice(language === "en" ? "Open a project to write AGENTS.md rules." : "请先打开项目，再编写 AGENTS.md 规则。");
       return;
@@ -1696,7 +1746,7 @@ export default function Composer({
       submitPendingRef.current = false;
       setIsSubmitPending(false);
     }
-  }, [activeSessionKey, attachedFiles, closeSlashMenu, closeSkillMenu, contextMentions, currentWorkspace, draftInput, draftOwnerKey, encodedDraft, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, onSendMessage, pendingImages, preferSubagents, selectedCommand, setLockedComposerCommand, setLockedComposerIntent, setStoreInput, skillChips]);
+  }, [activeSessionKey, attachedFiles, closeSlashMenu, closeSkillMenu, composerRunActive, contextMentions, currentWorkspace, draftInput, draftOwnerKey, encodedDraft, guidanceTarget, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, onSendMessage, pendingImages, preferSubagents, selectedCommand, setLockedComposerCommand, setLockedComposerIntent, setStoreInput, skillChips]);
 
   const handleGuideCurrentRun = useCallback(async () => {
     const guidanceText = draftInput.trim();
@@ -2037,7 +2087,7 @@ export default function Composer({
         />
       )}
       <div
-        className={`absolute chat-overlay-inset ${showUsageTooltip ? "z-50" : "z-20 has-[.composer-permissions-panel,.composer-reasoning-panel]:z-50"} pointer-events-none flex justify-center`}
+        className={`absolute chat-overlay-inset ${showUsageTooltip || showSlashMenu ? "z-50" : "z-20 has-[.composer-permissions-panel,.composer-reasoning-panel]:z-50"} pointer-events-none flex justify-center`}
         style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem - ${COMPOSER_BOTTOM_EXTENSION_PX}px)` }}
       >
         <div
@@ -2773,7 +2823,7 @@ export default function Composer({
                   disabled={subagentPreferenceToggleDisabled}
                   className={`panel-tab-icon-button flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-[7px] transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-70 ${preferSubagents ? "is-active w-auto px-2" : "w-7 p-0"}`}
                   title={subagentPreferenceButtonTitle}
-                  aria-label={language === "en" ? "Enable subagent collaboration" : "开启子智能体协作"}
+                  aria-label={language === "en" ? "Subagents" : "子智能体"}
                   aria-pressed={!!preferSubagents}
                 >
                   <IconSubagent className="h-4 w-4 shrink-0" />
@@ -2782,7 +2832,7 @@ export default function Composer({
                       data-testid="composer-subagent-preference-status"
                       className="text-[9px] font-semibold leading-none"
                     >
-                      {language === "en" ? "Collaboration on" : "协作已开启"}
+                      {language === "en" ? "Subagents" : "子智能体"}
                     </span>
                   )}
                 </button>
@@ -2822,6 +2872,10 @@ export default function Composer({
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
+              {collaborationRunning && <span data-testid="composer-collaboration-active"
+                className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] px-2 text-[11px] font-medium text-[var(--accent-light)]">
+                {language === "en" ? "Collaborating" : "协作中"}
+              </span>}
               {!activeDiffTask && composerModeChips.map(({ id, label, remove }) => (
                 <button
                   key={id}
@@ -2903,7 +2957,8 @@ export default function Composer({
                         data-testid="composer-stop-button"
                         onClick={onStopGeneration}
                         className="flex h-8 w-8 items-center justify-center rounded-md border border-[#7f1d1d] bg-[#09090b] text-[#f48771] shadow-sm transition-colors hover:bg-[#7f1d1d] hover:text-white"
-                        title={language === "en" ? "Stop current run" : "停止当前执行"}
+                        title={collaborationRunning ? (language === "en" ? "Stop entire batch" : "停止整批协作") :
+                          (language === "en" ? "Stop current run" : "停止当前执行")}
                       >
                         <IconStop className="h-4 w-4" />
                       </button>

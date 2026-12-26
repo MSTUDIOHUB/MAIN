@@ -414,7 +414,8 @@ test("MAIN shortcut order, keyboard selection, and labels stay aligned", async (
   const shortcutIds = await page
     .locator("[data-testid^='main-shortcut-item-']")
     .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-testid")));
-  expect(shortcutIds).toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules"]);
+  expect(shortcutIds).toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules",
+    "main-shortcut-item-collaborate"]);
 
   await page.keyboard.press("Enter");
 

@@ -32,7 +32,7 @@ export const IconConnector = createIcon(<><path d="M7 3v4m10-4v4M5 7h14v3a7 7 0 
 export const IconColumns = createIcon(<><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><line x1="12" y1="3" x2="12" y2="21" /></>);
 export const IconClose = createIcon(<><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></>);
 export const IconImageIcon = createIcon(<><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></>);
-export const IconSubagent = createIcon(<><rect x="5" y="5" width="14" height="11" rx="3" /><path d="M9 16v2" /><path d="M15 16v2" /><path d="M8 21c.8-1.3 2.2-2 4-2s3.2.7 4 2" /><circle cx="9.5" cy="10.5" r=".75" fill="currentColor" stroke="none" /><circle cx="14.5" cy="10.5" r=".75" fill="currentColor" stroke="none" /><path d="M12 5V2" /></>);
+export const IconSubagent = createIcon(<g strokeWidth="1.65"><rect x="4" y="5" width="16" height="13" rx="4" /><path d="M12 2v3M2 10v3M22 10v3M8 21l2-3h4l2 3M9 10v2M15 10v2" /></g>);
 export const IconSubagentClosed = createIcon(<><rect x="5" y="4" width="14" height="11" rx="3" /><circle cx="9.5" cy="9.5" r=".75" fill="currentColor" stroke="none" /><circle cx="14.5" cy="9.5" r=".75" fill="currentColor" stroke="none" /><path d="M8 20h8" /></>);
 export const IconChat = createIcon(<><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></>);
 export const IconCloud = createIcon(<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />);

@@ -1,3 +1,4 @@
+import { newSessionCollaboration } from "../lib/sessionCollaboration";
 import { normalizePlanDraftRecord } from "../lib/planDrafts";
 import { createDisabledNetworkReadPolicy, normalizeNetworkRead } from "../lib/networkRead";
 import type { TaskBlock } from "../lib/taskTypes";
@@ -154,6 +155,7 @@ export function resolveWorkspaceInstructionIntentHint(
  * in dispatchHints; this projection only keeps the queued UI semantically
  * truthful before dispatch starts.
  */
+
 export function buildWorkspaceInstructionConversationTurn(input: {
   instruction: WorkspaceInstruction;
   receipt: WorkspaceInstructionReceipt;
@@ -185,6 +187,9 @@ export function buildWorkspaceInstructionConversationTurn(input: {
 
   return {
     id: input.receipt.turnId,
+    ...((input.instruction.source === "composer" || input.instruction.source === "remote_web") &&
+      input.instruction.payload.dispatchHints?.sessionCollaboration === true
+      ? { collaboration: newSessionCollaboration(input.receipt.turnId, input.receipt.acceptedAt) } : {}),
     clientSubmissionId: input.instruction.clientSubmissionId,
     ...(boundSourcePlanDraft ? { sourcePlanDraft: boundSourcePlanDraft } : {}),
     ...(parentPlanTurnId && parentPlanTurnId !== input.receipt.turnId ? { parentPlanTurnId } : {}),

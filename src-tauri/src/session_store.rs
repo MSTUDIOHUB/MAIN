@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod collaboration;
+pub use collaboration::SessionDeleteMember;
 pub mod diagnostics;
 mod summary;
 
@@ -504,6 +506,16 @@ impl SessionStore {
         expected_revision: Option<u64>,
         expected_epoch: Option<&str>,
     ) -> SessionStoreResult<DeleteSessionSnapshotResult> {
+        self.delete_session_group_if_current(key, expected_revision, expected_epoch, None)
+    }
+
+    pub fn delete_session_group_if_current(
+        &self,
+        key: &SessionKey,
+        expected_revision: Option<u64>,
+        expected_epoch: Option<&str>,
+        expected_members: Option<&[SessionDeleteMember]>,
+    ) -> SessionStoreResult<DeleteSessionSnapshotResult> {
         let guard = match (expected_revision, expected_epoch) {
             (None, None) => None,
             (Some(revision), Some(epoch)) if revision > 0 && !epoch.trim().is_empty() => {
@@ -535,6 +547,15 @@ impl SessionStore {
                 .with_entity("session_snapshot"));
             }
         }
+        let members = collaboration::review(
+            &transaction, &key.workspace, Some((&key.session_id, expected_epoch)), expected_members,
+        )?;
+        for member in members {
+            transaction.execute(
+                "DELETE FROM session_snapshots WHERE workspace = ?1 AND session_id = ?2",
+                params![&key.workspace, member.session_id],
+            ).map_err(SessionStoreError::database)?;
+        }
         let deleted = transaction
             .execute(
                 "DELETE FROM session_snapshots WHERE workspace = ?1 AND session_id = ?2",
@@ -548,11 +569,18 @@ impl SessionStore {
     }
 
     pub fn clear_workspace(&self, workspace: &str) -> SessionStoreResult<ClearWorkspaceResult> {
+        self.clear_workspace_if_current(workspace, None)
+    }
+
+    pub fn clear_workspace_if_current(
+        &self, workspace: &str, expected: Option<&[SessionDeleteMember]>,
+    ) -> SessionStoreResult<ClearWorkspaceResult> {
         validate_identity("workspace", workspace)?;
         let mut connection = self.lock_connection()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(SessionStoreError::database)?;
+        collaboration::review(&transaction, workspace, None, expected)?;
         let deleted_sessions = transaction
             .execute(
                 "DELETE FROM session_snapshots WHERE workspace = ?1",
@@ -621,6 +649,7 @@ impl SessionStore {
         if let Some(revision) = current_revision {
             summary::check_append(&transaction, &request.key, revision, &request.snapshot)?;
         }
+        collaboration::check_link(&transaction, &request.key, current_revision, &request.snapshot)?;
         let next_revision = request.expected_revision.checked_add(1).ok_or_else(|| {
             SessionStoreError::invalid("expectedRevision", "Session revision overflowed.")
         })?;
@@ -993,6 +1022,49 @@ mod tests {
             })
             .expect("create snapshot")
             .snapshot
+    }
+
+    #[test]
+    fn collaboration_deletion_checks_every_batch_under_the_delete_lock() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::open(&dir.path().join("sessions.sqlite3")).unwrap();
+        let save = |id: &str, revision, parent: Option<&str>| {
+            let mut snapshot = json!({"planLifecycleEpoch":id});
+            if let Some(owner) = parent {
+                snapshot["collaborationMember"] = json!({"batchId":id,"parent":{
+                    "sessionKey":format!("/workspace/main:{owner}"),"sessionEpoch":owner
+                }});
+            }
+            store.compare_and_swap_session_snapshot(CompareAndSwapSessionSnapshotRequest {
+                key:key(id), expected_revision:revision, snapshot, updated_at_ms:500,
+            })
+        };
+        let member = |id: &str, revision| SessionDeleteMember {
+            session_id:id.into(), revision, epoch:id.into()
+        };
+        for id in ["p", "unrelated"] { save(id, 0, None).unwrap(); }
+        save("first", 0, Some("p")).unwrap();
+        let delete = |expected: &[SessionDeleteMember]| store.delete_session_group_if_current(
+            &key("p"), Some(1), Some("p"), Some(expected));
+        assert!(store.delete_session_snapshot(&key("p")).is_err());
+        assert!(store.delete_session_snapshot(&key("first")).is_err());
+        assert!(store.clear_workspace("/workspace/main").is_err());
+        assert!(save("first", 1, None).is_err());
+        save("second", 0, Some("p")).unwrap();
+        assert!(delete(&[member("first", 1)]).is_err());
+        save("first", 1, Some("p")).unwrap();
+        assert!(delete(&[member("first", 1), member("second", 1)]).is_err());
+        assert!(delete(&[member("unrelated", 1), member("second", 1)]).is_err());
+        assert_eq!(store.list_session_summaries("/workspace/main").unwrap().len(), 4);
+        assert!(delete(&[member("second", 1),member("first", 2)]).unwrap().deleted);
+        assert!(save("late", 0, Some("p")).is_err());
+        let remaining = store.list_session_summaries("/workspace/main").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_id, "unrelated");
+        save("child", 0, Some("unrelated")).unwrap();
+        assert!(store.clear_workspace_if_current("/workspace/main", Some(&[member("unrelated", 1)])).is_err());
+        let all = [member("unrelated", 1), member("child", 1)];
+        assert_eq!(store.clear_workspace_if_current("/workspace/main", Some(&all)).unwrap().deleted_sessions, 2);
     }
 
     #[test]

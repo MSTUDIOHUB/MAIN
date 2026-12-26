@@ -686,6 +686,8 @@ export interface DurableTurnContext {
 }
 
 export interface ConversationTurn {
+  collaboration?: import("./sessionCollaboration").SessionCollaboration;
+  sessionWorkReport?: import("./sessionCollaboration").SessionWorkReport;
   planDraft?: import("./planDrafts").PlanDraftRecord;
   /** Exact data source for a new Plan Turn; never approval authority. */
   sourcePlanDraft?: import("./planDrafts").PlanDraftRecord;

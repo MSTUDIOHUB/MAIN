@@ -1,6 +1,8 @@
 import React, { useId, useState } from "react";
 import { IconChevronDown, IconChevronRight } from "./Icons";
 import StudioHexCheckbox from "./StudioHexCheckbox";
+import type { SessionCollaboration } from "../lib/sessionCollaboration";
+import { memberLabels } from "../lib/sessionCollaborationUI";
 import {
   buildTurnTaskProgressModel,
   formatTurnTaskDetail,
@@ -15,6 +17,7 @@ export interface TurnTaskProgressCardProps {
   processFontStyle: React.CSSProperties;
   turnStatus?: string;
   isLive?: boolean;
+  collaboration?: SessionCollaboration;
 }
 
 export default function TurnTaskProgressCard({
@@ -24,6 +27,7 @@ export default function TurnTaskProgressCard({
   processFontStyle,
   turnStatus,
   isLive = false,
+  collaboration,
 }: TurnTaskProgressCardProps) {
   // Retained visible right above the final conclusion even after tasks finish;
   // user may still collapse/expand manually via the card header.
@@ -99,6 +103,10 @@ export default function TurnTaskProgressCard({
             className="divide-y divide-[var(--surface-border-soft)] border-t border-[var(--surface-border-soft)]"
           >
             {progressModel.items.map((item, idx) => {
+              const assignment = collaboration?.assignments.find(a => a.taskId === item.id);
+              const phase = assignment?.notice ?? (assignment?.phase === "canceled" ? "stopped" :
+                assignment?.phase === "running" && collaboration?.state === "paused" ? "paused" : assignment?.phase);
+              const status = phase && memberLabels[phase][zh ? 0 : 1];
               const isRunningItem = item.status === "in_progress";
               const isPendingItem = item.status === "pending";
 
@@ -146,7 +154,15 @@ export default function TurnTaskProgressCard({
                         </div>
                       )}
                   </div>
-                  {turnTaskStateLabel(item.status, language) && (
+                  {collaboration?.assignments.length ? (
+                    <span className="max-w-[45%] shrink-0 truncate text-[11px] leading-5 text-[var(--surface-text-muted)]"
+                      data-testid="task-assignee" title={assignment?.message}>
+                      {assignment && assignment.phase !== "returned" && assignment.phase !== "queued"
+                        ? (zh ? "成员 " : "Member ") + (collaboration.assignments.indexOf(assignment) + 1)
+                        : assignment?.phase === "queued" ? "" : (zh ? "主会话" : "Main")}
+                      {status && (assignment?.phase === "queued" ? status : " · " + status)}
+                    </span>
+                  ) : turnTaskStateLabel(item.status, language) && (
                     <span className="task-state-label text-[11px] leading-5">
                       {turnTaskStateLabel(item.status, language)}
                     </span>

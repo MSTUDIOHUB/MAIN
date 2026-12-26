@@ -1,3 +1,5 @@
+import { logCollaboration } from "../../lib/sessionCollaborationLog";
+import { hasOutstandingSessionWork } from "../../lib/sessionCollaboration";
 import { buildDurableTurnContext } from "../../lib/durableTurnContext";
 import {
   appendRuntimeEvent,
@@ -295,6 +297,12 @@ export function reconcileRuntimeV2FinalStoreProjection(input: {
         ? (() => {
             const nextTurn = {
               ...turn,
+              ...(turn.collaboration?.state === "active" && {
+                collaboration: { ...turn.collaboration,
+                  state: aggregate.terminalOutcome?.resultKind === "success" && !hasOutstandingSessionWork(turn.collaboration)
+                    ? "completed" :
+                    aggregate.terminalOutcome?.resultKind === "canceled" ? "stopped" : "paused" },
+              }),
               status: expectedTurnStatus,
               summary: visibleProjection.markdown,
               collapsed: false,
@@ -339,6 +347,10 @@ export function reconcileRuntimeV2FinalStoreProjection(input: {
               fallbackAssistantText: visibleProjection.markdown,
               inspectedFiles,
               now: timestampMs,
+            });
+            if (turn.collaboration?.state === "active") logCollaboration("closed", {
+              batch: nextTurn.collaboration, reason: aggregate.terminalOutcome?.resultKind,
+              applied: turn.collaboration.assignments.filter((a: {phase:string}) => a.phase === "applied").length,
             });
             return durableContext
               ? { ...nextTurn, durableContext }

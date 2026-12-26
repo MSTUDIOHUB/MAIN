@@ -1,9 +1,8 @@
 import { latestRuntimeV2Answer } from "../../lib/runtime-v2/providerAnswer";
+import { activeCollaboration } from "../../lib/sessionCollaboration";
 import { inspectUnitySourceFragment } from "../../lib/ipc";
 import { cancelActiveRuntimeV2CommandJobs } from "./executionCommandJob";
-import {
-  abortedAgentLoopOutcome,
-} from "../../lib/runOutcome";
+import { abortedAgentLoopOutcome } from "../../lib/runOutcome";
 import type { RuntimeRunSettlement } from "../../lib/runtimeRunSettlement";
 import type { SubmitSessionPersistence } from "../persistSubmitRuntimeProjection";
 import {
@@ -44,9 +43,7 @@ import {
   createRuntimeV2SchedulerPort,
   createRuntimeV2ToolPort,
 } from "./executionPorts";
-import {
-  runtimeV2ExecuteAcceptanceEvidenceRequirements,
-} from "./executionAcceptance";
+import { runtimeV2ExecuteAcceptanceEvidenceRequirements } from "./executionAcceptance";
 import {
   runtimeV2DirectUnityCSharpSettlement,
   runtimeV2ExecutionRecoveryBlocker,
@@ -81,10 +78,7 @@ import { createRuntimeV2PlanReviewCommit, resolveApprovedRuntimeV2WorkPlanFromAg
 import { deriveProactiveCollaboration } from "./proactiveSubagents";
 import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { checkApprovedPlanArtifact, checkCarriedWorkPlanTargets, resolveApprovedWorkPlanContinuation, verifyApprovedWorkPlanContinuation } from "./approvedPlanContinuation";
-import {
-  resolveRuntimeV2ObjectiveAdmission,
-  type RuntimeV2SubmissionContext,
-} from "./submissionContext";
+import { resolveRuntimeV2ObjectiveAdmission, type RuntimeV2SubmissionContext } from "./submissionContext";
 
 type StoreGet = () => any;
 type StoreSet = (patchOrUpdater: any) => void;
@@ -601,7 +595,8 @@ export async function runSubmitRuntimeV2Execute(
       const subagentPolicy = await resolveFreshSubagentCapacityPolicy(
         input.get().config,
       );
-      const subagentPreference = input.context.turnInputContextSignals.subagentPreference;
+      const subagentPreference = activeCollaboration(input.get(), input.context.turnId)
+        ? "forbidden" : input.context.turnInputContextSignals.subagentPreference;
       const tests = projectValidators.filter(option => option.capability === "test");
       const sameProject = new Set(projectValidators.map(check => check.manifestPath)).size === 1;
       const preferred = sameProject && tests.length === 1 ? tests[0] : projectValidators.length === 1 ? projectValidators[0] : undefined;

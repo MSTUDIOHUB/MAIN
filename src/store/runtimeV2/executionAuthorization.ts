@@ -1,4 +1,5 @@
 import { mainToolPolicy } from "./executionMainPolicy";
+import { sessionToolDecision, sessionWriteRejection } from "./sessionAuthorization";
 import { fullAccessCriticalShellDecision, resolveRuntimeV2FullAccessBuiltIn, resolveRuntimeV2ShellTarget } from "./executionFullAccess";
 import { isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import {
@@ -15,10 +16,7 @@ import {
   getShellPermissionCommandForTool,
   resolveShellAutoApproval,
 } from "../../lib/shellAutoApproval";
-import {
-  isWorkspaceMutationToolName,
-  resolveWorkspaceMutationTargets,
-} from "../../lib/workspaceMutationTools";
+import { isWorkspaceMutationToolName, resolveWorkspaceMutationTargets } from "../../lib/workspaceMutationTools";
 import type { WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
 import { directMutationScopeRejection } from "./executionDirectMutationScope";
 import { isAllowedBySessionAutoApprove } from "../../lib/runtimeTools";
@@ -32,9 +30,7 @@ import {
   ENABLE_UNITY_OFFICIAL_MCP_TOOL, CREATE_SKILL_TOOL_NAME,
   isRuntimeV2ReadOnlyToolName,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
-import {
-  aggregateForCurrentTurn,
-} from "./executionAggregate";
+import { aggregateForCurrentTurn } from "./executionAggregate";
 import {
   activeRuntimeV2ChildWriteConflict,
   activeRuntimeV2SubagentJobWriteConflict,
@@ -45,9 +41,7 @@ import { finiteValidationCommandRejection, isShellInputPreflightRejected } from 
 import { runtimeV2InvestigationWriteRejection } from "./executionCapabilityRestrictions";
 import { approvedPlanMutationPostImages, validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
 import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
-import {
-  RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
-} from "./executionContract";
+import { RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME } from "./executionContract";
 import {
   authorizationFor,
   isolatedRequestForReview,
@@ -78,16 +72,12 @@ export {
   type RuntimeV2ToolAuthorizationResult,
 } from "./executionAuthorizationContext";
 
-export {
-  runtimeV2ProviderActionWindowFor,
-} from "./executionProviderActionWindow";
+export { runtimeV2ProviderActionWindowFor } from "./executionProviderActionWindow";
 export {
   finiteValidationCommandRejection,
   type RuntimeV2FiniteValidationRejection,
 } from "./executionValidationCommand";
-export {
-  runtimeV2MutationLeaseRejectionReason,
-} from "./executionMutationRejection";
+export { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 
 export function validateToolAgainstPhaseAndPlan(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -99,6 +89,8 @@ export function validateToolAgainstPhaseAndPlan(input: {
   readonly deferDirectDeleteSourceLease?: boolean;
 }): RuntimeV2PlanToolAuthorizationResult {
   const aggregate = aggregateForCurrentTurn(input.ports);
+  const session = sessionToolDecision(input);
+  if (session) return session;
   if (input.toolName === "run_isolated_test" && (aggregate?.strategy !== "execute" ||
       input.command.kind !== "execute_tool" || !input.ports.context.runWorkspace || runtimeV2CatalogToolSource(authorizationFor(input.ports), input.toolName) !== "built_in")) {
     return { allowed: false, reason: "An isolated check needs a direct execution workspace. It cannot replace a reviewed validator.",
@@ -249,6 +241,8 @@ export function validateToolAgainstPhaseAndPlan(input: {
       input.args,
       input.target,
     );
+    const conflict = sessionWriteRejection(input, requestedTargets);
+    if (conflict) return conflict;
     const childConflict = activeRuntimeV2ChildWriteConflict({
       live: input.ports.live,
       targets: requestedTargets,

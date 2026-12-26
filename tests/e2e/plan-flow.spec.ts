@@ -209,6 +209,22 @@ for (const viewportWidth of [900, 1100] as const) {
   });
 }
 
+test("collaboration is a one-review choice until the current plan is approved", async ({page}) => {
+  await page.goto("/?e2eScenario=plan-flow");
+  const open = page.getByTestId("plan-review-capsule-approve");
+  const option = page.getByTestId("plan-collaboration-checkbox");
+  await open.click();
+  await expect(option).not.toBeChecked();
+  await option.check();
+  await page.getByRole("button", {name: "稍后审阅"}).click();
+  await expect(page.getByTestId("plan-stage-badge")).toContainText("待审批");
+  await open.click();
+  await expect(option).not.toBeChecked();
+  await option.check();
+  await page.getByTestId("plan-approve-button").click();
+  await expect(page.getByTestId("plan-approval-dialog")).toBeHidden();
+});
+
 test("plan flow supports save then approve and finish", async ({ page }) => {
   await page.goto("/?e2eScenario=plan-flow");
 

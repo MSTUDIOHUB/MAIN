@@ -1,11 +1,10 @@
+import { logCollaboration } from "../../lib/sessionCollaborationLog";
+import { sessionMemberFor, activeCollaboration } from "../../lib/sessionCollaboration";
 import { commitProviderToolPrefix, projectProviderToolPrefix } from "./providerToolPrefix";
 import { markRuntimeV2AnchorSent } from "./executionProviderAnchors";
 import { RuntimeV2InputRebuild } from "./executionInputRecovery";
 import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
-import {
-  isRuntimeContextBudgetExceededError,
-  RuntimeContextBudgetExceededError,
-} from "../../lib/runtimeContextBudgetError";
+import { isRuntimeContextBudgetExceededError, RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
 import { reclassifyMemoryConstrainedBudgetError } from "../../lib/runtimeContextBudget";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
@@ -14,6 +13,7 @@ import { runtimeV2CommandFailureForReport } from "../../lib/runtime-v2/completio
 import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
 import { boundReadOnlyHistory, createReadOnlyHistoryCompactionState } from "./readOnlyHistory";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
+import { collaborationInstruction } from "./sessionCoordinator";
 import { buildCapsuleModelActivityContext } from "../../lib/capsuleModelContext";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { runtimeV2MainProviderContextAudit, runtimeV2ProviderTimingLogger } from "./providerContextAudit";
@@ -24,23 +24,13 @@ import {
   hasNonLeadingMainDynamicSystemMessage,
   projectOmlxOutboundMessages,
 } from "../../lib/omlxOutboundCacheCompatibility";
-import {
-  deriveBudgetedStreamSettings,
-  deriveProviderAdapterCapabilities,
-} from "../../lib/providerLaneSettings";
-import {
-  acquireModelLane,
-  getModelLaneActiveRequestCount,
-} from "../../lib/modelLaneCoordinator";
+import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
+import { acquireModelLane, getModelLaneActiveRequestCount } from "../../lib/modelLaneCoordinator";
 import {
   buildCompactRuntimeV2ConcludeConversation,
   buildRuntimeV2ConcludeReceiptMessage,
 } from "./executionConcludeContext";
-import {
-  isLocalProfile,
-  streamChatCompletion,
-  type OpenAiToolChoice,
-} from "../../lib/streaming";
+import { isLocalProfile, streamChatCompletion, type OpenAiToolChoice } from "../../lib/streaming";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { runtimeV2UnityRouteGuidance, runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
 import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepairLoop";
@@ -67,23 +57,16 @@ import {
   type RuntimeV2LiveExecutionState,
 } from "./executionContext";
 import type { RuntimeV2NextRequestReadBudgetContext } from "./executionBatchReadBudget";
-import {
-  prepareRuntimeV2DecisionInstruction,
-  buildRuntimeV2NextRequestReadBudget,
-} from "./executionNextRequestBudget";
+import { prepareRuntimeV2DecisionInstruction, buildRuntimeV2NextRequestReadBudget } from "./executionNextRequestBudget";
 import {
   collectOutboundRejectedActionIdentities,
   isRepetitionFeedback,
   shouldPruneAlternativeRecoveryExamples,
 } from "./executionProviderFeedback";
 import { projectFiniteValidationCommands, projectValidationRecoveryReceipt } from "./executionProviderContext";
-import {
-  deriveRuntimeV2ExecutionContract,
-} from "./executionContract";
+import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractAdvance } from "./executionContractAdvance";
-import {
-  deriveRuntimeV2ValidationCorrectionWindow,
-} from "./executionValidationCorrection";
+import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 import {
   RUNTIME_V2_EXECUTION_ACTIONLESS_CHAR_LIMIT,
   RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT,
@@ -109,10 +92,7 @@ import {
 import { createRuntimeV2ExecuteRequestAssembler } from "./executionProviderRequestContext";
 import { createExecuteHistoryCompactionState } from "./executionProviderDecisionView";
 import { runRuntimeV2ReasoningTruncationRetry } from "./executionProviderReasoningRetry";
-import {
-  buildRuntimeV2ContextPreparedEvent,
-  resolveRuntimeV2ConcludeWireTools,
-} from "./executionProviderRequestTelemetry";
+import { buildRuntimeV2ContextPreparedEvent, resolveRuntimeV2ConcludeWireTools } from "./executionProviderRequestTelemetry";
 
 export * from "./executionProviderRequestPolicy";
 
@@ -355,7 +335,7 @@ async function performRuntimeV2ProviderRequest(
     preferredValidation,
     hasBaselineTopology: Boolean(input.ports.context.projectBaselineContext?.topology.length),
     approvedPlan,
-    editorInstruction: [editorGuidance.instruction, runtimeV2UnityRouteGuidance(
+    editorInstruction: [collaborationInstruction(input.ports), editorGuidance.instruction, runtimeV2UnityRouteGuidance(
       aggregate, toolNames, runtimeV2WorkspaceMcpSnapshot(input.ports), input.ports.context.runWorkspace,
     )].filter(Boolean).join("\n"),
     editorDiagnosticRepair: editorRepair,
@@ -590,6 +570,10 @@ async function performRuntimeV2ProviderRequest(
   });
   activity.acquiringLane();
   const laneStartedAt = Date.now();
+  const link = sessionMemberFor(state, input.ports.context);
+  const batch = activeCollaboration(state, input.ports.context.turnId);
+  const collaboration = link || batch ? { link, batch, sessionId: link ? input.ports.context.runSessionId ?? undefined : undefined } : null;
+  if (collaboration) logCollaboration("model_wait", collaboration);
   logRequestTiming("lane_requested");
   const lane = await acquireModelLane({
     config: state.config,
@@ -641,7 +625,12 @@ async function performRuntimeV2ProviderRequest(
   let dispatchCount = 0;
   const withheldDraft = executing && !canReportValidation ? heldDraft(aggregate) : undefined;
   const wireCallbacks = createRuntimeV2WireCallbacks({
-    onResponseStarted: () => { responseStarted = true; },
+    onResponseStarted: () => {
+      if (!responseStarted && collaboration) logCollaboration("model_started", {
+        ...collaboration, elapsedMs: Date.now() - laneStartedAt,
+      });
+      responseStarted = true;
+    },
     onDispatch: () => { dispatchCount++; },
     lane,
     activity,
@@ -740,6 +729,8 @@ async function performRuntimeV2ProviderRequest(
     });
   } finally {
     lane.release();
+    if (collaboration) logCollaboration("model_finished", { ...collaboration, elapsedMs: Date.now() - streamWallStartedAt,
+      reason: input.signal.aborted ? "aborted" : responseStarted ? "output" : "no_output" });
   }
   visualContext.record(result.visualTransportReceipt);
   const protocolContent = result.actionableContent || result.content || streamedText;

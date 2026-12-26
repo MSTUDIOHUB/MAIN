@@ -1,4 +1,5 @@
 import { getShellToolCwd, shellCommandIdentity } from "../toolExecutionContract";
+import { sha256Hex } from "../sha256";
 import { normalizeValidationReceiptPath } from "../validationContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Command } from "./contracts";
@@ -64,6 +65,11 @@ function executionIdentity(command: RuntimeV2Command, workspace: string) {
   return JSON.stringify([toolName, scoped, targets, editorCheckKind, raw ? undefined : target], (_key, item) =>
     item && typeof item === "object" && !Array.isArray(item)
       ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
+}
+
+/** Only the digest is carried across a user-requested session continuation. */
+export function effectIdentityDigest(command: RuntimeV2Command, workspace: string) {
+  return sha256Hex(executionIdentity(command, workspace));
 }
 
 export function repeatsUncertainEffect(state: TurnAggregateV1, command: RuntimeV2Command) {

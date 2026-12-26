@@ -1,3 +1,4 @@
+import { parseCollaborationCommand } from "../lib/sessionCollaborationUI";
 import type { MainModeKey } from "../lib/mainModes";
 import type { AttachedFile } from "../lib/attachments";
 import {
@@ -31,6 +32,7 @@ export interface WorkspaceComposerIntentSnapshot {
   readonly lockedComposerIntent: MainIntentShortcut | null;
   readonly lockedComposerGrill?: boolean;
   readonly lockedComposerRules?: boolean;
+  readonly sessionCollaboration?: boolean;
   readonly subagentPreference: SubagentDelegationPreference;
 }
 
@@ -78,6 +80,8 @@ export function resolveComposerSubmissionText(
   }
   return text;
 }
+
+export { parseCollaborationCommand };
 
 /**
  * Converts an explicit shortcut or one-shot Composer capsule into JSON-only
@@ -176,15 +180,19 @@ export function buildWorkspaceComposerIntentDispatchHints(
 export function acceptWorkspaceComposerInstruction<TAcceptance>(
   input: WorkspaceComposerInstructionAdmissionInput<TAcceptance>,
 ): Promise<TAcceptance> {
-  const dispatchHints = input.intentSnapshot
+  const request = parseCollaborationCommand(input.text);
+  const text = request ?? input.text;
+  const collaborate = request !== null || input.intentSnapshot?.sessionCollaboration === true;
+  const hints = input.intentSnapshot
     ? buildWorkspaceComposerIntentDispatchHints({
-        text: input.text,
+        text,
         language: input.language,
         snapshot: input.intentSnapshot,
       })
     : undefined;
+  const dispatchHints = collaborate ? { ...hints, sessionCollaboration: true } : hints;
   return input.acceptWorkspaceInstruction({
-    text: resolveComposerSubmissionText(input.text, input.intentSnapshot, input.language),
+    text: resolveComposerSubmissionText(text, input.intentSnapshot, input.language),
     ...(input.images?.length ? { images: [...input.images] } : {}),
     contextMentions: [...input.payloadSnapshot.contextMentions],
     attachedFiles: input.payloadSnapshot.attachedFiles.map((file) => ({ ...file })),

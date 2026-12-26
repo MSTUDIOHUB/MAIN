@@ -495,6 +495,7 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
         | "save_project_session"
         | "load_project_session"
         | "delete_project_session"
+        | "clear_project_sessions"
         | "load_project_session_meta"
         | "list_project_sessions") => {
             // Existing-project runs keep their disposable store in the owned
@@ -522,13 +523,19 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
                 return store.read_command_diagnostic(&key, &owner, args["stream"].as_str().unwrap_or_default(),
                     args["fullAccess"].as_bool().unwrap_or(false)).map(Value::String).map_err(|e| e.to_string());
             }
+            if cmd == "clear_project_sessions" {
+                let expected: Option<Vec<_>> = serde_json::from_value(args["expectedSessions"].clone()).map_err(|e| e.to_string())?;
+                store.clear_workspace_if_current(&project, expected.as_deref()).map_err(|e| e.to_string())?;
+                return Ok(Value::Null);
+            }
             if cmd == "delete_project_session" {
                 let id = &args["sessionId"];
                 let key = SessionKey {
                     workspace: project.clone(),
                     session_id: id.as_str().map(str::to_owned).unwrap_or_else(|| id.to_string()),
                 };
-                store.delete_session_if_current(&key, args["expectedRevision"].as_u64(), args["expectedEpoch"].as_str())
+                let members: Option<Vec<_>> = serde_json::from_value(args["expectedMembers"].clone()).map_err(|e| e.to_string())?;
+                store.delete_session_group_if_current(&key, args["expectedRevision"].as_u64(), args["expectedEpoch"].as_str(), members.as_deref())
                     .map_err(|e| serde_json::to_string(&e).unwrap_or_else(|_| e.to_string()))?;
             }
             if matches!(cmd, "list_project_sessions" | "delete_project_session") {

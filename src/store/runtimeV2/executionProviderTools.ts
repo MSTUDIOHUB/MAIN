@@ -1,4 +1,6 @@
 import { mainOperationProgress } from "../../lib/runtime-v2/mainOperationProgress";
+import { COORDINATE_SESSIONS } from "../../lib/sessionCollaboration";
+import { canCoordinate, collaborationRole, memberToolAllowed } from "./sessionCollaborationTools";
 import { managedCaller } from "../managedSessionControl";
 import { MAIN_CONTROL_TOOLS, mainOperationTool } from "../../lib/mainOperations";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
@@ -147,6 +149,10 @@ function runtimeV2CollaborationProviderToolNames(input: {
     return names;
   }
   if (input.command.payload.collaborationAllowed !== true) return names;
+  if (collaborationRole(input.ports)) {
+    if (active.length) names.add("wait_subagents");
+    return names;
+  }
   const hasWorkspace = !!String(input.ports.context.runWorkspace || "").trim();
   if (mode === "chat" || !hasWorkspace || isChatContext(input.ports)) {
     return names;
@@ -281,6 +287,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     );
   }
   if (mode === "analyze") {
+    if (collaborationRole(input.ports) === "member") {
+      return available.filter(tool => memberToolAllowed(tool.function.name) &&
+        input.capabilityRegistry?.tools[tool.function.name]?.source === "built_in");
+    }
     const readCandidates = !hasWorkspace
       ? input.available.filter((definition) => {
           const name = definition.function.name;
@@ -342,6 +352,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const managed = sessionKey && aggregate && managedCaller(input.ports.get(), sessionKey, aggregate.turn.turnId);
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
+    if (name === COORDINATE_SESSIONS) return !managed && canCoordinate(input.ports);
+    if (WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name) && collaborationRole(input.ports)) return false;
     if (managed && MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(name)) return false;
     if (requestedControls.length && !supportsMainOperation(requestedControls, name, launched)) return false;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
@@ -419,6 +431,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ...(hasReadCommandOutput ? [READ_COMMAND_OUTPUT] : []),
       ...(hasWaitCommandJob ? [WAIT_COMMAND_JOB] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
+      COORDINATE_SESSIONS,
     ]),
   });
   return selected.map((definition) => {

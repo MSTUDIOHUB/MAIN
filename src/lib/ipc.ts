@@ -1859,28 +1859,41 @@ export function loadProjectSessionPage(
   });
 }
 
+export function setTemporaryCollaborationDrafts(count: number, english: boolean): Promise<void> {
+  return invoke<void>("set_temporary_collaboration_drafts", { count, english });
+}
+
+export interface SessionDeleteMember { sessionId: string; revision: number; epoch: string }
+
 export function deleteProjectSession(workspace: string, sessionId: number | string, guard?: {
   expectedRevision: number; expectedEpoch: string; isCurrent: () => boolean;
+  expectedMembers?: SessionDeleteMember[];
 }): Promise<any[]> {
   const ownerKey = projectSessionOwnerKey(workspace, sessionId);
-  return projectSessionMutations.delete(ownerKey, async () => {
+  const keys = [ownerKey, ...(guard?.expectedMembers ?? []).map(row => projectSessionOwnerKey(workspace, row.sessionId))];
+  const remove = async () => {
     if (guard && !guard.isCurrent()) throw new Error("Session changed before deletion.");
     const sessions = await invoke<any[]>("delete_project_session", { workspace, sessionId,
       ...(guard && { expectedRevision: guard.expectedRevision, expectedEpoch: guard.expectedEpoch }),
+      ...(guard?.expectedMembers && { expectedMembers: guard.expectedMembers }),
     });
-    clearProjectSessionRevision(ownerKey);
+    keys.forEach(key => clearProjectSessionRevision(key));
     rememberProjectSessionList(workspace, sessions);
     return sessions;
-  });
+  };
+  return guard?.expectedMembers
+    ? projectSessionMutations.deleteGroup(keys, remove)
+    : projectSessionMutations.delete(ownerKey, remove);
 }
 
 export function clearProjectSessions(
   workspace: string,
   sessionIds: readonly (number | string)[] = [],
+  expectedSessions?: SessionDeleteMember[],
 ): Promise<void> {
   const ownerKeys = sessionIds.map((sessionId) => projectSessionOwnerKey(workspace, sessionId));
   return projectSessionMutations.clear(workspace, ownerKeys, async () => {
-    await invoke<void>("clear_project_sessions", { workspace });
+    await invoke<void>("clear_project_sessions", { workspace, ...(expectedSessions && { expectedSessions }) });
     clearWorkspaceProjectSessionRevisions(workspace);
   });
 }
