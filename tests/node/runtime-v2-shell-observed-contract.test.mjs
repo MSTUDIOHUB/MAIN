@@ -472,3 +472,63 @@ test("shell failure hints explain automatic exit codes and effective cwd across 
   const escapeIsolatedEn = await runAuth("en", "run_isolated_test", { command: "cat ../secret" }, "trusted_execution::WorkspacePathEscape", "shell path must remain within the canonical workspace");
   assert.doesNotMatch(escapeIsolatedEn.modelContent, /Effective cwd:/);
 });
+
+test("ordinary execute_tool run_command forwards valid relative subdirectory cwd to shellPermissionPreflight", async () => {
+  const calls = [];
+  const loadAuth = createTsModuleLoader({
+    "../../lib/ipc": {
+      isolatedTestPreflight: async () => { throw new Error("unexpected isolated preflight"); },
+      shellPermissionPreflight: async (...args) => {
+        calls.push(args);
+        return { command: args[0], decision: "allow", riskLevel: "low", segmentDecisions: [] };
+      },
+    },
+  });
+  const { authorizeToolForCurrentTurn } = loadAuth("src/store/runtimeV2/executionAuthorization.ts");
+  const { createRuntimeV2LiveExecutionState } = loadAuth("src/store/runtimeV2/executionTypes.ts");
+  const live = createRuntimeV2LiveExecutionState();
+  const state = {
+    config: {},
+    currentTurnExecutionConsent: { turnId: "turn-cwd", granted: true },
+    autoApproveTools: false,
+    autoApproveToolScopes: [],
+    approvedShellPermissionRules: [],
+    approvedLocalFileReadPaths: [],
+    currentWorkspace: "/repo",
+    currentSessionId: 1,
+    fullAccess: false,
+  };
+  const ports = {
+    live,
+    aggregate: {
+      turn: { workspaceKey: "/repo", turnId: "turn-cwd", sessionKey: "session-cwd", sessionEpoch: "epoch-shell" },
+      strategy: "execute",
+      events: [],
+    },
+    context: {
+      turnId: "turn-cwd",
+      runWorkspace: "/repo",
+      runSessionKey: "session-cwd",
+      runtimeRunIntent: "execute",
+      fullAccess: false,
+      capabilityRestrictions: [],
+      approvalRequiredCapabilities: [],
+    },
+    get: () => state,
+  };
+
+  const cases = [
+    [{ command: "node render.mjs --props ../../artifacts/t.json", cwd: "packages/video-template", description: "render" }, ["node render.mjs --props ../../artifacts/t.json", "/repo", { cwd: "packages/video-template" }]],
+    [{ command: "node render.mjs", description: "render" }, ["node render.mjs", "/repo"]],
+    [{ command: "node render.mjs", cwd: ".", description: "render" }, ["node render.mjs", "/repo"]],
+    [{ command: "node render.mjs", cwd: "./", description: "render" }, ["node render.mjs", "/repo"]],
+    [{ command: "node render.mjs", cwd: "/other/cache", description: "render" }, ["node render.mjs", "/repo"]],
+    [{ command: "node render.mjs", cwd: "../outside", description: "render" }, ["node render.mjs", "/repo"]],
+  ];
+  for (const [args, expected] of cases) {
+    calls.length = 0;
+    const cmd = { idempotencyKey: "k", kind: "execute_tool", run: { ...run, turnId: "turn-cwd", sessionKey: "session-cwd" }, payload: { toolName: "run_command", arguments: args } };
+    const result = await authorizeToolForCurrentTurn(ports, "run_command", args, { command: cmd, target: args.command });
+    assert.deepEqual(calls, [expected], `${JSON.stringify(args)} -> ${JSON.stringify(result)}`);
+  }
+});
