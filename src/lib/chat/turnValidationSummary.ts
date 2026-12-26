@@ -46,6 +46,10 @@ export function turnValidationSummary(
     !facts.hasApprovedWorkPlan && !facts.hasExecutionContract && !facts.latestMutationSequence &&
     state.events.every(event => !isRuntimeV2ValidationAttempt(event) || event.presentation?.toolName === "run_command");
   if (facts.documentReadbackVerified) labels.push(zh ? "文档已回读" : "Documents read back");
+  if (validation.reproductions?.length) {
+    labels.push(zh ? "原失败命令复跑成功" : "Failed command passed on rerun");
+    pending ||= !validation.allRequiredPassed;
+  }
   if (standalone && validation.totalCount) {
     const checks = runtimeV2CommandResults(state).filter(result => result.validation);
     const passed = checks.filter(result => result.status === "completed").length;

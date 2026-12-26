@@ -25,6 +25,8 @@ export interface RuntimeV2TurnTaskItem {
     "no_change" | "skipped" | "canceled" | "missing_receipt";
   /** Display link to an actual run_command receipt. Never scheduled or replayed. */
   readonly command?: string;
+  /** Current-run command receipts, for checklist display only. */
+  readonly evidenceIds?: readonly string[];
   readonly cwd?: string;
   /** Factual runtime-derived explanation when an item is not completed. */
   readonly statusReason?: string;

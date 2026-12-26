@@ -1,3 +1,4 @@
+import { commandObservation } from "../../lib/runtime-v2/commandObservation";
 import type {
   RuntimeV2Command,
   TurnAggregateV1,
@@ -42,6 +43,7 @@ export interface RuntimeV2ProviderEffectFacts {
   };
   /** Latest succeeded check receipt per action identity at the current mutation boundary. */
   readonly postMutationCheckToolCallIds?: ReadonlySet<string>;
+  readonly inconclusiveInspectionIds?: ReadonlySet<string>;
   readonly failedToolCallIds?: ReadonlySet<string>;
   /** Standard tool pairs closed without executing a canceled dependency.
    * These are transport completions, never attempted semantic effects. */
@@ -213,6 +215,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     remainingTargets: readonly string[];
   }>();
   const sourceReadProtectedIdentities = new Set<string>();
+  const inconclusiveInspectionIds = new Set<string>();
   const failedToolCallIds = new Set<string>();
   const unexecutedToolCallIds = new Set<string>();
   const observationActionsByFingerprint =
@@ -355,6 +358,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     const toolName = String(
       command?.payload.toolName || "",
     ).trim();
+    if (toolCallId && commandObservation(command, event)?.kind === "inconclusive") inconclusiveInspectionIds.add(toolCallId);
     if (toolCallId && event.status !== "succeeded") failedToolCallIds.add(toolCallId);
     if (knowledge && toolCallId && RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES.has(toolName) &&
         command?.kind === "execute_tool" && aggregate?.run && isSameCanonicalRunIdentity(event.run, aggregate.run.identity) &&
@@ -568,7 +572,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     correctiveMutationFailureToolCallIds,
     correctiveMutationRequirementsByToolCallId,
     failedValidationToolCallIds,
-    rejectedActionIdentities, failedToolCallIds,
+    rejectedActionIdentities, failedToolCallIds, inconclusiveInspectionIds,
     repeatedObservationToolNames,
   };
 }

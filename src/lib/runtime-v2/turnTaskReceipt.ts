@@ -105,6 +105,12 @@ export function validateRuntimeV2TurnTasksSubmission(
     if (record.command !== undefined && (!command || command.length > RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars)) {
       return { ok: false, message: `Task at index ${idx} requires a non-empty command within the length limit.` };
     }
+    const ids = record.evidence_ids ?? record.evidenceIds;
+    if (ids !== undefined && (command || kind === "change" || kind === "inspect" ||
+        !Array.isArray(ids) || ids.length < 1 || ids.length > 12 ||
+        ids.some(id => typeof id !== "string" || !/^E[1-9]\d{0,9}$/.test(id)) || new Set(ids).size !== ids.length)) {
+      return { ok: false, message: "Use distinct run_command evidence_ids for a command step, without command or cwd." };
+    }
     const cwd = normalizeValidationWorkspaceCwd(record.cwd);
     if (record.cwd !== undefined && (!command || !cwd || typeof record.cwd !== "string" ||
         record.cwd.length > RUNTIME_V2_CONTRACT_LIMITS.validationCwdMaxChars)) {
@@ -118,6 +124,7 @@ export function validateRuntimeV2TurnTasksSubmission(
       ...(files.size ? { targets: [...files] } : {}),
       ...(scopes.size ? { directories: [...scopes] } : {}),
       ...(reason && ["blocked", "failed", "skipped", "no_change"].includes(status) ? { reason } : {}),
+      ...(Array.isArray(ids) ? { evidenceIds: ids as string[] } : {}),
       ...(command ? { command, ...(cwd && cwd !== "." ? { cwd } : {}) } : {}),
     });
   }
@@ -174,7 +181,7 @@ export function latestTurnTaskReceipt(
         // v1 lists could omit kind on a batch of explicit edit targets.
         // Recover that link only from a real matching write in this batch.
         // A bare title, tool suggestion or read must never create edit scope.
-        const untyped = tasks.filter(t => !t.kind && t.targets?.length && !t.command && t.status !== "skipped");
+        const untyped = tasks.filter(t => !t.kind && t.targets?.length && !t.command && !t.evidenceIds && t.status !== "skipped");
         if (untyped.length && aggregate.strategy === "execute") {
           const changed = new Set(runtimeV2DeliveredWorkspacePaths(aggregate)
             .map(path => normalizeRuntimeV2FileIdentity(path, aggregate.turn.workspaceKey)));

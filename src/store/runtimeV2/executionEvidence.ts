@@ -14,6 +14,7 @@ import {
 } from "../../lib/runtime-v2";
 import { parseBrowserInteractionEvidence } from "../../lib/planEvidence";
 import {
+  analyzeValidationCommand,
   evaluateValidationSpec,
   type ValidationEvidence,
   type ValidationPrimitiveSpec,
@@ -222,7 +223,7 @@ export function isRuntimeV2ValidationPassed(
   }
   if (primitive?.kind === "finite_command") {
     // A package selector can match nothing and still return zero.
-    if (primitive.segments?.some(segment => /^pnpm\s/.test(segment.command)) &&
+    if (primitive.segments?.some(segment => segment.role === "validator" && /^pnpm\s/.test(segment.command)) &&
         [result.stdout, result.stderr].some(text => typeof text === "string" &&
           /^\s*No projects (?:matched the filters|had any of the scripts)\b/im.test(text))) return false;
     const exitCode =
@@ -328,13 +329,9 @@ export function isRuntimeV2ValidationPassed(
   if (typeof result.exitCodeAfter === "number") {
     return result.exitCodeAfter === 0;
   }
-  if (result.passed === true || result.success === true || result.ok === true) {
-    return true;
-  }
-  // PTY dispatch only confirms that input was accepted; it does not establish
-  // a completed validation process and must not close acceptance.
+  // A shell dispatch acknowledgement never establishes process completion.
   if (/^(?:run_command|execute_command)$/i.test(toolName)) return false;
-  return false;
+  return result.passed === true || result.success === true || result.ok === true;
 }
 
 export function runtimeV2ValidationEvidenceVersion(output: unknown): string {
@@ -494,9 +491,10 @@ export function toolCompletionFor(
       projection.operationName,
     );
   }
+  const validator = toolName === "run_command" ? analyzeValidationCommand(String(args.command || args.cmd || "")).spec : null;
   const passed = status === "succeeded" &&
     runtimeV2ToolHasStructuredValidatorContract(input, toolName) &&
-    isRuntimeV2ValidationPassed(toolName, output, undefined);
+    isRuntimeV2ValidationPassed(toolName, output, validator?.kind === "finite_command" ? validator : undefined);
   const validationFailureKind =
     failureKind === "source_mismatch" ||
       failureKind === "target_invalid" ||

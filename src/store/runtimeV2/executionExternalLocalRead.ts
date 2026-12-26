@@ -20,6 +20,11 @@ import { dismissRuntimeV2UnityOfficialMcpOffer } from "./executionUnityOfficialM
 import { isTrustedValidationPreflightRejection, TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE, TRUSTED_VALIDATION_PREFLIGHT_REASON } from "./executionValidationCommand";
 
 const shellDenialRecovery = new Map([
+  ["trusted_execution::CommandSubstitution", {
+    code: "trusted_execution_rejected",
+    en: "Run the inner command separately and use its returned value as a literal argument.",
+    zh: "先单独执行内部命令，再将返回值作为字面量参数传入。",
+  }],
   ["trusted_execution::PathnameExpansion", {
     code: "shell_pathname_expansion",
     en: 'Reuse exact paths from earlier results. For filename patterns use glob_search or pass a quoted pattern to find -name, such as "*.hlsl". Use grep_search for text.',

@@ -180,8 +180,17 @@ export function recordApprovedPlanContext(
     targetPaths: finding.targetPaths,
     statement: finding.statement,
   }));
+  const pendingTargets = frontier
+    ? [...new Set([
+        ...frontier.readyMutationTargets,
+        ...frontier.steps
+          .filter((step) => step.status !== "completed" && step.operation !== "preserve")
+          .flatMap((step) => step.targets),
+      ])]
+    : [];
   return {
     approvalKey: approvalEvent.eventId,
+    pendingTargets,
     frontierInstruction: [
       "Approved WorkPlan progress:",
       JSON.stringify({
@@ -295,6 +304,10 @@ export function projectValidationRecoveryReceipt(aggregate: TurnAggregateV1 | nu
     event.run.runId === runId && commands.has(event.idempotencyKey));
   if (result?.type !== "validation.completed" || result.mutationBoundarySequence !== deriveRuntimeV2ValidationBoundary(aggregate, []).mutationBoundarySequence) return "";
   const payload = commands.get(result.idempotencyKey);
+  if (result.passed && result.commandScope?.reason) {
+    return "[Project validation receipt] The command exited successfully with limited scope (" + result.commandScope.reason +
+      "). Covered changes " + JSON.stringify(result.commandScope.targets.slice(0, 8)) + ". Check the remaining changes directly.";
+  }
   // A runtime recheck has no assistant tool call. Its successful receipt
   // otherwise never reaches the next decision after the prior failure.
   if (Number.isInteger(payload?.retryValidationSequence) && result.passed) {

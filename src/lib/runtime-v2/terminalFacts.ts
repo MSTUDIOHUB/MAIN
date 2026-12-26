@@ -225,6 +225,17 @@ export function renderRuntimeV2AcceptanceSection(
     lines.push(zh ? "- 文档核验：已完整回读所有交付文档，内容与最新写入版本一致。"
       : "- Document verification: Complete readbacks matched the latest written versions of all delivered documents.");
   }
+  for (const retry of auto.reproductions?.slice(0, 4) || []) {
+    const file = markdownCode(retry.target);
+    const detail = retry.artifactVerified
+      ? (zh ? "，已核实输出文件内容发生变化" : ", output file content changed")
+      : "";
+    const probe = retry.probeId
+      ? (zh ? "，后续引用该输出路径的命令也成功退出" : ", a subsequent command referencing the output path also exited successfully")
+      : "";
+    lines.push(zh ? `- ${file} 修改前失败的同一命令已成功复跑${detail}${probe}。`
+      : `- The same invocation of ${file} failed before the edit and passed on rerun${detail}${probe}.`);
+  }
   if (auto.totalCount > 0) {
     if (auto.standaloneNonzeroExitCount && auto.requiredCount === 0) {
       lines.push(zh
@@ -243,10 +254,14 @@ export function renderRuntimeV2AcceptanceSection(
           : `- Automated checks after latest change: ${auto.currentPassedCount} passed, ${auto.currentFailedCount} failed at current boundary (${auto.totalCount} total runs).`,
       );
     }
+    if (auto.unscopedPassedCount) {
+      lines.push(zh ? `- 另有 ${auto.unscopedPassedCount} 次命令成功退出，但无法确认覆盖了修改文件，未计入通过次数。`
+        : `- ${auto.unscopedPassedCount} successful exits lacked confirmed coverage of the changes and were excluded.`);
+    }
     if (auto.staticChecksOnly?.length) {
       const labels = zh
-        ? { build: "构建", typecheck: "类型检查", lint: "代码规范检查" }
-        : { build: "build", typecheck: "type checking", lint: "lint" };
+        ? { build: "构建", typecheck: "类型检查", lint: "代码规范检查", check: "静态检查" }
+        : { build: "build", typecheck: "type checking", lint: "lint", check: "static checks" };
       const checks = auto.staticChecksOnly.map(kind => labels[kind]).join(zh ? "、" : ", ");
       lines.push(zh
         ? `- 最新修改后通过的自动检查只涉及${checks}。仅凭这些检查无法确认运行时表现。`
@@ -274,7 +289,7 @@ export function renderRuntimeV2AcceptanceSection(
   } else if (facts.isolatedTests?.length && !facts.documentReadbackVerified) {
     lines.push(zh ? "- 局部测试只反映隔离环境中的结果。当前版本没有通过项目级自动验收的记录。"
       : "- Local checks cover only the isolated environment. No project-level automated check passed for the current changes.");
-  } else if (!facts.documentReadbackVerified && !facts.unityChecks.length && !facts.consoleObservation) {
+  } else if (!auto.reproductions?.length && !facts.documentReadbackVerified && !facts.unityChecks.length && !facts.consoleObservation) {
     lines.push(
       zh
         ? "- 最新修改后的自动验证：0 次通过。"

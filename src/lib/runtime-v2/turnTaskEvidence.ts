@@ -1,3 +1,4 @@
+import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
@@ -74,6 +75,7 @@ export function taskVerificationStatus(
       isBuild(event.presentation.target));
     if (latest?.type === "validation.completed") {
       if (!latest.passed) return "failed";
+      if (latest.commandScope && !latest.commandScope.targets.length) return "needs_attention";
       if (latest.evidence.some(item => item.kind === "validation")) return "completed";
     }
   } else {
@@ -102,8 +104,8 @@ export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt,
   const required = toSet(contract ? runtimeV2ExecutionContractMutationTargets(contract) : []);
   const targets = [...new Set([...settled, ...coverage.pendingTargets])];
   const legacy = list.tasks.map(task => legacyChangeTarget(task, targets));
-  const commandStatus = list.event.run.runId === state.run?.identity.runId
-    ? commandTaskProgress(state, list.tasks) : undefined;
+  const commandStatus = state.run && isSameCanonicalRunIdentity(list.event.run, state.run.identity)
+    ? commandTaskProgress(state, list.tasks, list.event.sequence) : undefined;
   const running = state.run?.status === "running";
   const succeeded = state.terminalOutcome?.resultKind === "success";
   let next = -1;
@@ -118,6 +120,7 @@ export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt,
       return { ...task, status: task.status === "in_progress" ? "in_progress" : "pending" };
     }
     if (inspected(task)) return { ...task, status: "completed" };
+    if (task.evidenceIds && !commandStatus) return { ...task, status: "needs_attention" };
     const result = commandStatus?.(task, index);
     if (result && !taskChangeTargets(task)?.length && !(task.kind === "inspect" && task.targets?.length)) {
       return reportedIssue && result === "pending" ? task : { ...task, status: result };
@@ -134,6 +137,11 @@ export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt,
     const paths = taskChangeTargets(task) ??
       (target && legacy.indexOf(target) === legacy.lastIndexOf(target) ? [target] : undefined);
     if (!paths?.length) {
+      // A free-form statement has no auditable target, operation or read.
+      // Keep the submitted status in the original receipt and qualify its projection.
+      if (state.objective.completionRequirement?.kind === "workspace_change" && task.status === "completed" && !task.kind) {
+        return { ...task, status: "needs_attention", reasonCode: "unverified" };
+      }
       if (task.status === "completed" && task.kind) return { ...task, status: "pending" };
       return task;
     }

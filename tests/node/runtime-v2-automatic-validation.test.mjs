@@ -932,3 +932,262 @@ test("a failed isolated check returns its binding and a retry reauthorizes the r
   assert.deepEqual(review.isolatedRequest, requests.at(-1));
   assert.equal(runs.length, 2);
 });
+const { commandReproductions } = load("src/lib/runtime-v2/commandReproduction.ts");
+const { packageScriptScope } = load("src/store/runtimeV2/executionCommandScope.ts");
+const { analyzeValidationCommand, checkedSourceFiles } = load("src/lib/validationContract.ts");
+
+test("fail-fast checks retain only mandatory inputs, never promote an optional or masked check", () => {
+  const required = "python3 -m py_compile src/task.py";
+  const optional = "npm run test --if-present";
+  for (const text of [optional, required + " | head", required + " ; " + optional,
+    required + " || " + optional, required + " && echo ignored && false"]) {
+    assert.equal(analyzeValidationCommand(text).spec, null, text);
+  }
+  const text = required + " && " + optional;
+  assert.deepEqual(analyzeValidationCommand(text).segments.map(s => s.role), ["validator", "optional"]);
+  assert.deepEqual(checkedSourceFiles(text, ".", "/sandbox"), ["src/task.py"]);
+  for (const [path, requirement, expected] of [
+    ["src/task.py", null, true], ["other.py", null, false], ["src/task.py", "behavioral", false],
+  ]) {
+    const f = fixture({ acceptanceEvidenceRequirements: [requirement] });
+    f.edit(path, hash("a"));
+    f.request("run_command", { command: text, cwd: "." });
+    f.validate(f.next(), true);
+    f.replay();
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), expected);
+    assert.equal(runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state).automatedValidations.currentPassedCount,
+      path === "other.py" ? 0 : 1);
+  }
+});
+
+test("script aliases can only narrow validation scope, including nested and optional checks", () => {
+  const targets = ["web/a.ts", "web/b.js", "lib/a.ts"];
+  const scope = (script, extra = {}, text = "pnpm run typecheck") =>
+    packageScriptScope(text, { typecheck: script, ...extra }, "web", "/sandbox", targets);
+  assert.deepEqual(scope("tsc --noEmit").targets, ["web/a.ts"]);
+  assert.deepEqual(scope("pnpm run local", { local: "node --check b.js" }).targets, ["web/b.js"]);
+  assert.deepEqual(scope("pnpm -r --if-present typecheck").targets, []);
+  assert.equal(scope("npm run typecheck --if-present").reason, "optional_script");
+  assert.equal(scope("npm run --if-present verify").reason, "optional_script");
+  assert.deepEqual(scope("pnpm run local", { local: "yarn typecheck" }).targets, []);
+  for (const command of ["echo ok", "node --check b.js | head", "false || true", "node --check ../other.js"]) {
+    assert.deepEqual(scope(command).targets, []);
+  }
+  assert.deepEqual(scope("npm run lint --if-present", {}, "node --check b.js && pnpm run typecheck").targets, ["web/b.js"]);
+  assert.deepEqual(scope("pnpm -r --if-present typecheck", {}, "pnpm run typecheck -- --silent").targets, []);
+  const f = fixture();
+  f.edit("web/b.js", hash("c"));
+  f.request("run_command", { command: "pnpm run typecheck", cwd: "web" });
+  const command = f.next();
+  f.emit("command.scheduled", { command });
+  const authority = command.payload.validationAuthority;
+  f.emit("validation.completed", { idempotencyKey: command.idempotencyKey, passed: true, authority,
+    ...runtime.deriveRuntimeV2ValidationBoundary(f.state, authority.targetPaths),
+    commandScope: scope("pnpm -r --if-present typecheck"),
+    evidence: [{ kind: "validation", id: "E2", target: "pnpm run typecheck", version: hash("a") }],
+    presentation: { toolName: "run_command", target: "pnpm run typecheck" } });
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  const report = runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state);
+  assert.equal(report.automatedValidations.currentPassedCount, 0);
+  assert.equal(report.automatedValidations.unscopedPassedCount, 1);
+  assert.equal(turnValidationSummary(f.state, "en").level, "pending");
+});
+
+function runShell(f, args, fields) {
+  f.request("run_command", args);
+  const command = f.next();
+  assert.equal(command.kind, "execute_tool");
+  f.emit("command.scheduled", { command });
+  f.emit("tool.completed", { idempotencyKey: command.idempotencyKey,
+    presentation: { toolName: "run_command", target: args.command }, status: "succeeded",
+    evidence: [{ id: "E" + f.state.nextSequence, kind: "tool", target: args.command, version: hash("d") }],
+    ...fields });
+  return f.state.events.at(-1);
+}
+
+function rerun({ cwd = "tools", version = hash("b"), old = hash("a"), requirement = null, reason = "command_exit_nonzero",
+    output = hash("c"), probe = "inspect dist/data.bin", command = "python3 emit.py --format fast -o dist/data.bin" } = {}) {
+  const f = fixture({ acceptanceEvidenceRequirements: [requirement] });
+  const target = "tools/emit.py";
+  const invocation = { command: "python3 emit.py --format fast -o dist/data.bin", cwd: "tools" };
+  runShell(f, invocation, { status: "failed", failureKind: "execution_failed", failureReasonCode: reason,
+    diagnosticVersion: hash("f"), evidence: [], verifiedUnchangedWorkspaceVersions: [{ target, version: old }] });
+  f.edit(target, hash("b"), hash("a"));
+  const after = { verifiedUnchangedWorkspaceVersions: [{ target, version }] };
+  const retry = runShell(f, { command, cwd }, { ...after,
+    ...(output ? { commandArtifact: { path: "tools/dist/data.bin", previousVersion: hash("e"), version: output } } : {}) });
+  const consumer = runShell(f, { command: probe, cwd }, after);
+  f.replay();
+  return { f, retry, consumer, target };
+}
+
+test("only a native changed artifact on the same versioned invocation can cover an untyped smoke check", () => {
+  const { f } = rerun();
+  const [pair] = commandReproductions(f.state);
+  assert.ok(pair?.artifactVerified && pair.probeId);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+  assert.equal(turnValidationSummary(f.state, "en").level, "passed");
+  assert.match(runtime.renderRuntimeV2AcceptanceSection(runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state), "en"),
+    /output file content changed/);
+  for (const override of [
+    { reason: "command_timed_out" }, { version: hash("a") }, { old: hash("d") }, { cwd: "." },
+    { command: "python3 emit.py --format slow -o dist/data.bin" },
+    { output: null }, { output: hash("e") }, { requirement: "behavioral" }, { requirement: "interaction" },
+  ]) {
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(rerun(override).f.state), false, JSON.stringify(override));
+  }
+  const { f: legacy } = rerun({ output: null });
+  assert.ok(commandReproductions(legacy.state)[0]?.probeId);
+  assert.equal(commandReproductions(rerun({ probe: "inspect other.bin" }).f.state)[0]?.probeId, undefined);
+  f.edit("tools/emit.py", hash("d"), hash("b"));
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  assert.deepEqual(commandReproductions(f.state), []);
+});
+
+test("checklist receipt links bind to a current attempt and earlier receipts without granting acceptance", () => {
+  const { f, retry, consumer, target } = rerun({ output: null });
+  const { commandTaskProgress } = load("src/lib/runtime-v2/turnTaskCommands.ts");
+  const ids = [retry.evidence[0].id, consumer.evidence[0].id];
+  const row = { title: "Generate sample", status: "completed", evidence_ids: ids };
+  const submission = tasks => runtime.validateRuntimeV2TurnTasksSubmission({ tasks });
+  assert.equal(submission([{ ...row, command: "echo done" }]).ok, false);
+  assert.equal(submission([{ ...row, evidence_ids: [ids[0], ids[0]] }]).ok, false);
+  const item = submission([row]).tasks[0];
+  const status = (task, until, state = f.state) => commandTaskProgress(state, [task], until)(task, 0);
+  assert.equal(status(item), "completed");
+  assert.equal(status(item, consumer.sequence), "needs_attention");
+  assert.equal(status(item, Infinity, { ...f.state, run: { ...f.state.run, identity: { ...run, attemptId: "later" } } }), "needs_attention");
+  assert.equal(status({ ...item, evidenceIds: ["E9999"] }), "needs_attention");
+  const short = { title: "Export", targets: [target], status: "completed",
+    command: "python3 emit.py ... -o dist/data.bin && inspect output" };
+  assert.equal(status(short), "completed");
+  assert.notEqual(status({ ...short, command: short.command.replace("data.bin", "another.bin") }), "completed");
+  assert.notEqual(status({ ...short, cwd: "lib" }), "completed");
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+});
+test("inconclusive stages cannot refresh progress or close the provider's exact-action history", () => {
+  const { inspectCommandOutput } = load("src/lib/runtime-v2/commandObservation.ts");
+  const { runtimeV2NovelExecutionObservationSequences } = load("src/lib/runtime-v2/executionObservationProgress.ts");
+  const { deriveRuntimeV2ProviderEffectFacts } = load("src/store/runtimeV2/executionProviderEffectFacts.ts");
+  const { completedRuntimeV2ProviderToolCallIdentities } = load("src/store/runtimeV2/providerReadReceipts.ts");
+  const { executionRecoveryContext } = load("src/store/runtimeV2/executionRecoveryContext.ts");
+  const f = fixture();
+  const messages = [];
+  function inspect(command, stdout, stderr = "") {
+    const args = { command };
+    const commandObservation = inspectCommandOutput(args, stdout, stderr);
+    const receipt = runShell(f, args, { commandObservation });
+    const id = f.state.events.find(e => e.type === "command.scheduled" &&
+      e.command.idempotencyKey === receipt.idempotencyKey).command.payload.toolCallId;
+    messages.push({ role: "assistant", tool_calls: [{ id, function: { name: "run_command", arguments: JSON.stringify(args) } }] },
+      { role: "tool", tool_call_id: id, content: "exitCode: 0" });
+    return receipt.sequence;
+  }
+  const listing = inspect("ls", "lib.txt");
+  const more = inspect("grep -l item lib.txt | head", "other.txt");
+  const first = inspect("cat lib.txt", "alpha\nbeta");
+  const copy = inspect("head lib.txt", "beta\nalpha");
+  const empty = inspect("grep missing lib.txt | head", "");
+  const bad = inspect("grep missing xyz | tail", "partial", "private-diagnostic");
+  f.replay();
+  const novel = runtimeV2NovelExecutionObservationSequences(f.state);
+  assert.deepEqual([listing, more, first, copy, empty, bad].map(x => novel.has(x)), [true, false, true, false, false, false]);
+  const effects = deriveRuntimeV2ProviderEffectFacts(f.state);
+  assert.equal(effects.inconclusiveInspectionIds.size, 1);
+  assert.equal(completedRuntimeV2ProviderToolCallIdentities(messages, effects).size, 5);
+  assert.equal(inspectCommandOutput({ command: "cat a" }, "answer", "warning").kind, "content");
+  assert.equal(inspectCommandOutput({ command: "node --test | head" }, "ok", "error"), undefined);
+  const request = { run, payload: { recoveryPressure: { stage: "alternative", reason: "non_novel_evidence" } } };
+  const context = executionRecoveryContext(f.state, request);
+  assert.match(context, /masked_exit/);
+  assert.doesNotMatch(context, /private-diagnostic|xyz/);
+  assert.equal(executionRecoveryContext(f.state, { ...request, run: { ...run, sessionEpoch: "foreign" } }), "");
+});
+
+test("only stalled local auto reasoning gets a proportional private-draft guard and the existing retry", () => {
+  const policy = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
+  const pressure = { reason: "non_novel_evidence", stage: "alternative" };
+  assert.equal(policy.stalledReasoningCharLimit(pressure, 8192, true), 16384);
+  assert.equal(policy.stalledReasoningCharLimit(pressure, 8192, false), null);
+  assert.equal(policy.stalledReasoningCharLimit(null, 8192, true), null);
+  assert.equal(policy.stalledReasoningCharLimit({ ...pressure, stage: "reconsider" }, 8192, true), null);
+  assert.equal(policy.runtimeV2RecoveryRequiresStructuredAction(pressure), false);
+  assert.equal(policy.shouldRetryRuntimeV2WithoutReasoning({ finishReason: "length", toolCallCount: 0,
+    availableToolCount: 3, reasoningRequest: "auto", providerSupportsReasoningToggle: true,
+    reasoningChars: 16384, clientStopReason: "reasoning_char_limit" }), true);
+});
+
+test("the native command adapter compares manifest versions and fails closed without a live read capability", async () => {
+  let allowed = true;
+  let reads = 0;
+  let version = hash("a");
+  const sandbox = createTsModuleLoader({
+    "../../lib/ipc": { readFileWindow: async path => {
+      reads++;
+      return { path, content: JSON.stringify({ scripts: { typecheck: "tsc --noEmit" } }), contentVersion: version };
+    } },
+    "./executionAuthorizationContext": {
+      runtimeV2ToolCapabilityRestriction: () => !allowed, runtimeV2ToolApprovalCapability: () => false,
+    },
+  });
+  const { beginCommandObservation } = sandbox("src/store/runtimeV2/executionCommandEvidence.ts");
+  const command = { kind: "execute_validation", payload: { toolName: "run_command", arguments: { command: "npm run typecheck" } } };
+  const begin = () => beginCommandObservation({ context: { runWorkspace: "/fixture" } }, command,
+    { kind: "direct_execute", targetPaths: ["a.ts", "b.mjs"] });
+  const ok = { type: "validation.completed", passed: true };
+  const finish = await begin();
+  assert.deepEqual((await finish(ok, null)).commandScope.targets, ["a.ts"]);
+  version = hash("b");
+  assert.equal((await finish(ok, null)).commandScope.reason, "scope_changed");
+  allowed = false;
+  const before = reads;
+  assert.deepEqual((await (await begin())(ok, null)).commandScope.targets, []);
+  assert.equal(reads, before);
+});
+test("the live completion factory distinguishes a skipped optional stage, an empty selector and a dispatch-only result", () => {
+  const { toolCompletionFor } = load("src/store/runtimeV2/executionEvidence.ts");
+  function pass(command, output) {
+    const args = { command };
+    return toolCompletionFor({ live: { evidenceCounter: 0 } },
+      { kind: "execute_validation", run, idempotencyKey: "check", payload: { toolName: "run_command", arguments: args } },
+      "run_command", args, command, output, "succeeded").passed;
+  }
+  const skipped = { exitCode: 0, stdout: "No projects had any of the scripts build" };
+  assert.equal(pass("node --check app.js && pnpm -r --if-present build", skipped), true);
+  assert.equal(pass("pnpm --filter site build", skipped), false);
+  assert.equal(pass("node --check app.js", { success: true }), false);
+  assert.equal(pass("node --check app.js", { exitCode: 0, timedOut: true }), false);
+});
+test("artifact observations require a fresh authorized file hash on both sides of the dispatch", async () => {
+  const f = fixture();
+  f.edit("tools/emit.py", hash("b"), hash("a"));
+  let version = "deleted";
+  let allowed = true;
+  const paths = [];
+  const sandbox = createTsModuleLoader({
+    "../../lib/ipc": { observeWorktreeVersions: async (workspace, files) => {
+      paths.push(...files);
+      return files.map(file => [file, version]);
+    } },
+    "./executionAggregate": { aggregateForCurrentTurn: () => f.state },
+    "./executionAuthorizationContext": {
+      runtimeV2ToolCapabilityRestriction: () => !allowed, runtimeV2ToolApprovalCapability: () => false,
+    },
+  });
+  const { commandArtifactObserver } = sandbox("src/store/runtimeV2/executionEffectEvidence.ts");
+  const begin = output => commandArtifactObserver({ context: { runWorkspace: turn.workspaceKey } },
+    { kind: "execute_tool", payload: { toolName: "run_command", arguments: { command: "python3 emit.py --output=" + output, cwd: "tools" } } });
+  const finish = await begin("result.bin");
+  version = hash("a");
+  assert.deepEqual(await finish(), { path: "tools/result.bin", previousVersion: "deleted", version });
+  assert.equal(await (await begin("result.bin"))(), undefined);
+  const denied = await begin("result.bin");
+  const reads = paths.length;
+  version = hash("b");
+  allowed = false;
+  assert.equal(await denied(), undefined);
+  allowed = true;
+  assert.equal(await begin("/outside/result.bin"), undefined);
+  assert.equal(paths.length, reads);
+});

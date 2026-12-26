@@ -1,3 +1,4 @@
+import { commandObservation } from "./commandObservation";
 import { READ_COMMAND_OUTPUT } from "../commandDiagnostics";
 import { extractReadFileWindowMetadata, recordReadWindowCoverage } from "../readFileWindow";
 import { resolveWorkspaceMutationTargets } from "../workspaceMutationTools";
@@ -171,6 +172,14 @@ export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregate
     // not restart discovery. File reads and validation have their own evidence.
     const shell = event.type === "tool.completed" && tool === "run_command"
       ? commands.get(event.idempotencyKey) : undefined;
+    const inspection = event.type === "tool.completed" && shell && commandObservation(shell, event);
+    if (inspection) {
+      if (inspection.digest && inspection.kind === "content") {
+        if (remember("content:" + inspection.digest, event.sequence)) discoveryOpen = false;
+      } else if (inspection.digest && inspection.kind === "discovery" &&
+          remember("discovery:" + inspection.digest, event.sequence, true)) discoveryOpen = true;
+      continue;
+    }
     const discovery = tool === "grep_search" || tool === "glob_search" ||
       (event.type === "tool.completed" && shell?.kind === "execute_tool" &&
         !runtimeV2ToolMayChangeWorkspace(shell, event));

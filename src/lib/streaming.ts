@@ -209,6 +209,10 @@ export interface StreamRequestOptions {
   /** Limit decoded reasoning before the first semantic body or tool action.
    * The clock begins on reasoning, not on dispatch or connection traffic. */
   reasoningOnlyTimeoutMs?: number;
+  /** Optional live resolver for the reasoning-only budget. Callers re-derive it
+   * from current lane concurrency and the remaining deadline, so a request
+   * admitted alone is not judged by a solo budget after siblings join. */
+  resolveReasoningOnlyTimeoutMs?: () => number | undefined;
   /** Cancel a decision that emits excessive visible/hidden prose before any
    * structured action. Tool arguments are unaffected once a call begins. */
   actionOnlyCharLimit?: number;
@@ -490,11 +494,63 @@ export function isStreamOutputLimited(input: {
     input.clientStopReason === "action_char_limit";
 }
 
-function createReasoningOnlyTimer(timeoutMs: number | undefined, onTimeout: () => void) {
+/** Time-limits reasoning that has produced neither text nor a tool call.
+ * The elapsed share of the budget is accumulated, so a budget that grows or
+ * shrinks mid-stream (lane contention, deadline) rescales the remaining wait
+ * instead of restarting or firing at a stale value. */
+export function createReasoningOnlyTimer(
+  timeoutMs: number | undefined,
+  onTimeout: () => void,
+  options: {
+    readonly resolveTimeoutMs?: () => number | undefined;
+    readonly now?: () => number;
+  } = {},
+) {
+  const nowFn = options.now ?? Date.now;
+  const validBudget = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+  const currentBudgetMs = () =>
+    validBudget(options.resolveTimeoutMs?.()) ?? validBudget(timeoutMs);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let started = false;
+  let lastUpdatedAt = 0;
+  let consumedFraction = 0;
+  let scheduledBudgetMs: number | undefined;
+  let fired = false;
   const clear = () => {
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
+    started = false;
+    lastUpdatedAt = 0;
+    consumedFraction = 0;
+    scheduledBudgetMs = undefined;
+  };
+  const fire = () => {
+    fired = true;
+    clear();
+    onTimeout();
+  };
+  const charge = (now: number, budgetMs: number) => {
+    const elapsed = Math.max(0, now - lastUpdatedAt);
+    consumedFraction += elapsed / Math.max(scheduledBudgetMs ?? budgetMs, budgetMs);
+    lastUpdatedAt = Math.max(lastUpdatedAt, now);
+  };
+  const arm = (budgetMs: number, armedAt: number) => {
+    if (timer !== undefined) clearTimeout(timer);
+    scheduledBudgetMs = budgetMs;
+    const delayMs = Math.max(1, Math.ceil(Math.max(0, 1 - consumedFraction) * budgetMs));
+    const dueAt = armedAt + delayMs;
+    timer = setTimeout(() => {
+      if (fired || !started) {
+        timer = undefined;
+        return;
+      }
+      const latest = currentBudgetMs() ?? budgetMs;
+      const now = Math.max(nowFn(), dueAt);
+      charge(now, latest);
+      if (consumedFraction >= 1 - 1e-9) fire();
+      else arm(latest, now);
+    }, delayMs);
   };
   return {
     observe(input: {
@@ -503,14 +559,37 @@ function createReasoningOnlyTimer(timeoutMs: number | undefined, onTimeout: () =
       readonly toolCalls: Iterable<StreamedToolCall>;
       readonly finished: boolean;
     }) {
-      if (!timeoutMs || !Number.isFinite(timeoutMs) || timeoutMs < 0) return;
+      if (!options.resolveTimeoutMs && (!timeoutMs || !Number.isFinite(timeoutMs) || timeoutMs < 0)) return;
       const hasToolProgress = Array.from(input.toolCalls).some(call =>
         call.name.trim() || call.arguments.trim()
       );
       if (input.finished || input.visibleChars > 0 || hasToolProgress) {
         clear();
-      } else if (input.reasoningChars > 0 && timer === undefined) {
-        timer = setTimeout(onTimeout, timeoutMs);
+        return;
+      }
+      if (input.reasoningChars <= 0 || fired) return;
+      const now = nowFn();
+      if (!started) {
+        const budgetMs = currentBudgetMs();
+        if (budgetMs === undefined) return;
+        started = true;
+        lastUpdatedAt = now;
+        consumedFraction = 0;
+        arm(budgetMs, now);
+        return;
+      }
+      const budgetMs = currentBudgetMs();
+      if (budgetMs === undefined) return;
+      charge(now, budgetMs);
+      if (consumedFraction >= 1 - 1e-9) {
+        fire();
+        return;
+      }
+      if (scheduledBudgetMs === undefined ||
+          Math.abs(budgetMs - scheduledBudgetMs) >= Math.max(1, scheduledBudgetMs * 0.05)) {
+        arm(budgetMs, lastUpdatedAt);
+      } else {
+        scheduledBudgetMs = Math.max(scheduledBudgetMs, budgetMs);
       }
     },
     clear,
@@ -2189,7 +2268,9 @@ function createUnifiedStreamSession(params: {
       )
     : null;
 
-  const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, onReasoningTimeout);
+  const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, onReasoningTimeout, {
+    resolveTimeoutMs: options.resolveReasoningOnlyTimeoutMs,
+  });
 
   const buildSemanticDiagnostics = (): StreamSemanticDiagnostics => ({
     rawContentChars: semanticProgress.rawContentChars,
@@ -2509,7 +2590,7 @@ function createUnifiedStreamSession(params: {
   const processChunk = (rawChunk: string): UnifiedStreamGuardAction => {
     if (anthropicProcessor) {
       anthropicProcessor.processChunk(rawChunk);
-      if (options.reasoningOnlyTimeoutMs) reasoningOnlyTimer.observe(anthropicProcessor.getProgress());
+      if (options.reasoningOnlyTimeoutMs || options.resolveReasoningOnlyTimeoutMs) reasoningOnlyTimer.observe(anthropicProcessor.getProgress());
       return { kind: "continue" };
     }
     sseBuffer += rawChunk;

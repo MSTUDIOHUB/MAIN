@@ -98,7 +98,8 @@ function fixtureChildReportTool(evidenceIds) {
 
 async function runChildFixture({ finalKind = "cited", readSource = true, sourceToolName = "read_file", sourceFails = false,
   scheduledJob, schedulerLive, readResult, onFirstRequest, parentSignal, overrideStep, contextBudgetRefresh,
-  reasoningToggle = true, paths = ["src/main.js"], taskKind = "explore" } = {}) {
+  reasoningToggle = true, paths = ["src/main.js"], taskKind = "explore",
+  childScopeAllows = () => true, useRealToolCallDedup = false, maxRounds } = {}) {
   const runtime = loadTsWithMocks(
     path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"),
     new Map(),
@@ -131,7 +132,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
     requestedOutputBudgets.push(maxOutputTokens);
     requestedTools.push(tools.map((tool) => tool.function.name));
     requestedMessages.push(messages.map((message) => ({ ...message })));
-    if (providerRound > (overrideStep ? 5 : 3)) throw new Error("Unexpected extra report repair attempt");
+    if (providerRound > (maxRounds ?? (overrideStep ? 5 : 3))) throw new Error("Unexpected extra report repair attempt");
     callbacks.onLifecycle?.({
       phase: "model_progress",
       chunkCount: 1,
@@ -242,7 +243,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
         toolArguments.push(args);
         executedTools += 1;
         if (sourceFails) throw new Error("source read failed");
-        return readResult ?? "export const saveReady = true;";
+        return typeof readResult === "function" ? readResult(args, executedTools) : (readResult ?? "export const saveReady = true;");
       },
     }],
     ["../../lib/toolTarget", {
@@ -266,7 +267,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
         toolResultRole: "tool",
       }),
       boundedRuntimeV2ToolContent: (_name, value) => String(value),
-      childScopeAllows: () => true,
+      childScopeAllows,
       compactTextEnvelopeCatalog: () => "",
       containsProviderTextEnvelopePrompt: () => "",
       runtimeV2ContextBoundToolArguments,
@@ -285,16 +286,19 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
         return { context: "", inheritedEvidence: [], sourceTargets: [] };
       },
     }],
-    ["./providerToolSurface", {
-      boundRuntimeV2ProviderToolCalls: (calls) => ({
-        accepted: [...calls],
-        discarded: [],
-        selection: calls.length > 0 ? "first" : "empty",
-      }),
-      completedRuntimeV2ProviderToolCallIdentities: () => new Set(),
-      scopeRuntimeV2ProviderToolCallIds: (calls, allocateId) =>
-        calls.map((call) => ({ ...call, id: allocateId() })),
-    }],
+    ...(!useRealToolCallDedup ? [[
+      "./providerToolSurface",
+      {
+        boundRuntimeV2ProviderToolCalls: (calls) => ({
+          accepted: [...calls],
+          discarded: [],
+          selection: calls.length > 0 ? "first" : "empty",
+        }),
+        completedRuntimeV2ProviderToolCallIdentities: () => new Set(),
+        scopeRuntimeV2ProviderToolCallIds: (calls, allocateId) =>
+          calls.map((call) => ({ ...call, id: allocateId() })),
+      },
+    ]] : []),
   ]);
   const runner = loadTsWithMocks(
     path.join(
@@ -604,10 +608,12 @@ test("a second truncation retains evidence and the actual cause without a retry 
 test("a recovered child may request a missing fact while cancellation stops recovery", async () => {
   const read = { id: "verify", index: 0, name: "read_file", arguments: JSON.stringify({ path: "src/main.js", start_line: 12 }) };
   const recovered = await runChildFixture({
+    readResult: (_args, callNumber) => callNumber > 1 ? "export const line12Fact = true;" : "export const saveReady = true;",
     overrideStep: round => round === 2 ? reasoningLimit : round === 3
       ? { content: "", toolCalls: [read], finishReason: "tool_calls" } : undefined,
   });
   assert.equal(recovered.executedTools, 2);
+  assert.equal(recovered.result.evidence.length, 2);
   assert.deepEqual(recovered.settingsHistory.map(s => s.reasoningRequest), ["auto", "auto", "off", "auto"]);
   assert.equal(recovered.result.status, "completed");
   const controller = new AbortController();
@@ -625,26 +631,246 @@ test("a recovered child may request a missing fact while cancellation stops reco
   assert.equal(stopped.logs.some(e => e.eventName === "runtime_v2_subagent_reasoning_retry"), false);
 });
 
-test("reasoning recovery needs evidence, a toggle and no visible or in-progress action", async () => {
-  for (const [options, fields] of [
-    [{ readSource: false }, {}],
-    [{ reasoningToggle: false }, {}],
-    [{}, { streamDiagnostics: { firstToolElapsedMs: 0 } }],
-    [{}, { toolCalls: [{ id: "partial", name: "read_file", arguments: '{"path":' }] }],
-    [{}, { actionableContent: "<tool_call>" }],
-    [{}, { clientStopReason: "action_char_limit", finishReason: null }],
-    [{}, { reasoningContent: "" }],
+test("truncation recovery guards block partial actions, non-reasoning limits, and zero-evidence prose", async () => {
+  for (const [label, options, fields] of [
+    ["firstToolElapsedMs", {}, { streamDiagnostics: { firstToolElapsedMs: 0 } }],
+    ["partial tool call", {}, { toolCalls: [{ id: "partial", name: "read_file", arguments: '{"path":' }] }],
+    ["tool_call markup", {}, { actionableContent: "<tool_call>" }],
+    ["action_char_limit", {}, { clientStopReason: "action_char_limit", finishReason: null }],
+    ["empty reasoningContent", {}, { reasoningContent: "" }],
+    ["zero-evidence prose truncation", { readSource: false }, {
+      content: "Partial prose without evidence",
+      semanticContent: "Partial prose without evidence",
+      actionableContent: "Partial prose without evidence",
+    }],
   ]) {
     const source = options.readSource !== false;
     const { result, executedTools, requestedTools, logs } = await runChildFixture({
       ...options, overrideStep: round => round === (source ? 2 : 1) ? { ...reasoningLimit, ...fields } : undefined,
     });
-    assert.equal(result.status, source ? "degraded" : "failed");
-    assert.equal(result.reasonCode, "output_truncated");
-    assert.equal(requestedTools.length, source ? 2 : 1);
-    assert.equal(executedTools, source ? 1 : 0);
-    assert.equal(logs.some(e => e.eventName === "runtime_v2_subagent_reasoning_retry"), false);
+    assert.equal(result.status, source ? "degraded" : "failed", label);
+    assert.equal(result.reasonCode, "output_truncated", label);
+    assert.equal(requestedTools.length, source ? 2 : 1, label);
+    assert.equal(executedTools, source ? 1 : 0, label);
+    assert.equal(logs.some(e => e.eventName === "runtime_v2_subagent_reasoning_retry"), false, label);
+    if (!source) {
+      const truncation = logs.find(e => e.eventName === "runtime_v2_subagent_output_truncated");
+      assert.equal(truncation?.data?.reviewTextTruncated, true, label);
+      assert.equal(truncation?.data?.reasoningOnly, false, label);
+    }
   }
+});
+
+test("zero-evidence step-1 reasoning-only truncation recovers once with action-first prompt and fails cleanly without looping on repeat", async () => {
+  const readMain = {
+    content: "", semanticContent: "", actionableContent: "", finishReason: "tool_calls",
+    toolCalls: [{ id: "step2-read", index: 0, name: "read_file", arguments: JSON.stringify({ path: "src/main.js" }) }],
+  };
+  const cases = [
+    {
+      label: "reasoning_only_timeout",
+      truncation: {
+        content: "", semanticContent: "", actionableContent: "", reasoningContent: "",
+        finishReason: null, clientStopReason: "reasoning_only_timeout", toolCalls: [], usage: { outputTokens: 0 },
+      },
+      expectedTruncationReason: "reasoning_only_timeout",
+      expectedReasonCode: "reasoning_timeout",
+      expectedSummaryPattern: /timed out during internal reasoning.*No evidence was retained/i,
+    },
+    {
+      label: "length",
+      truncation: reasoningLimit,
+      expectedTruncationReason: "output_limit",
+      expectedReasonCode: "output_truncated",
+      expectedSummaryPattern: /output limit.*No evidence was retained/i,
+    },
+  ];
+
+  for (const scenario of cases) {
+    const recovered = await runChildFixture({
+      readSource: false,
+      overrideStep: round => round === 1 ? scenario.truncation : round === 2 ? readMain : undefined,
+    });
+    assert.equal(recovered.result.status, "completed", scenario.label);
+    assert.equal(recovered.executedTools, 1, scenario.label);
+    assert.equal(recovered.result.evidence.length, 1, scenario.label);
+    assert.deepEqual(recovered.result.report?.findings[0]?.evidenceIds, [recovered.result.evidence[0].id], scenario.label);
+    assert.deepEqual(recovered.settingsHistory.map(s => s.reasoningRequest), ["auto", "off", "auto"], scenario.label);
+    assert.equal(recovered.settingsHistory[1].preserveAssistantReasoning, false, scenario.label);
+    const retryPrompt = recovered.requestedMessages[1].find(
+      m => m.role === "user" && String(m.content || "").includes("CHILD_OUTPUT_LIMIT"),
+    );
+    assert.ok(retryPrompt, `${scenario.label}: retry prompt must include CHILD_OUTPUT_LIMIT`);
+    assert.match(retryPrompt.content, /No observation has been retained yet.*take the first allowed action now/i, scenario.label);
+    assert.doesNotMatch(retryPrompt.content, /Use the retained observations directly/i, scenario.label);
+    const retryLogs = recovered.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry");
+    assert.equal(retryLogs.length, 1, scenario.label);
+    assert.equal(retryLogs[0].data.evidenceCount, 0, scenario.label);
+    assert.equal(retryLogs[0].data.recoveryMode, "disable_reasoning", scenario.label);
+    assert.equal(retryLogs[0].data.truncationReason, scenario.expectedTruncationReason, scenario.label);
+
+    const failed = await runChildFixture({
+      readSource: false,
+      overrideStep: () => scenario.truncation,
+    });
+    assert.equal(failed.result.status, "failed", scenario.label);
+    assert.equal(failed.result.report, null, scenario.label);
+    assert.equal(failed.result.evidence.length, 0, scenario.label);
+    assert.equal(failed.result.reasonCode, scenario.expectedReasonCode, scenario.label);
+    assert.match(failed.result.summary, scenario.expectedSummaryPattern, scenario.label);
+    assert.equal(failed.requestedTools.length, 2, scenario.label);
+    assert.equal(failed.executedTools, 0, scenario.label);
+    assert.deepEqual(failed.settingsHistory.map(s => s.reasoningRequest), ["auto", "off"], scenario.label);
+    assert.equal(failed.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry").length, 1, scenario.label);
+    assert.equal(failed.logs.filter(e => e.eventName === "runtime_v2_subagent_output_truncated").length, 2, scenario.label);
+  }
+});
+
+test("non-toggle providers use bounded_feedback recovery without mutating reasoningRequest and never loop", async () => {
+  const readMain = {
+    content: "", semanticContent: "", actionableContent: "", finishReason: "tool_calls",
+    toolCalls: [{ id: "cloud-read", index: 0, name: "read_file", arguments: JSON.stringify({ path: "src/main.js" }) }],
+  };
+  const partialReviewText = "[ADVISORY] src/main.js:4 Discard this truncated cloud finding";
+  const truncatedReview = {
+    ...reasoningLimit,
+    content: partialReviewText,
+    semanticContent: partialReviewText,
+    actionableContent: partialReviewText,
+  };
+
+  const zeroEvidence = await runChildFixture({
+    reasoningToggle: false,
+    readSource: false,
+    overrideStep: round => round === 1 ? reasoningLimit : round === 2 ? readMain : undefined,
+  });
+  assert.equal(zeroEvidence.result.status, "completed");
+  assert.equal(zeroEvidence.executedTools, 1);
+  assert.deepEqual(zeroEvidence.settingsHistory.map(s => s.reasoningRequest), ["auto", "auto", "auto"]);
+  assert.ok(zeroEvidence.settingsHistory.every(s => s.preserveAssistantReasoning === true));
+  assert.ok(zeroEvidence.requestedMessages[1].some(m => m.role === "user" && String(m.content || "").includes("CHILD_OUTPUT_LIMIT")));
+  const zeroRetryLogs = zeroEvidence.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry");
+  assert.equal(zeroRetryLogs.length, 1);
+  assert.equal(zeroRetryLogs[0].data.recoveryMode, "bounded_feedback");
+  assert.equal(zeroRetryLogs[0].data.evidenceCount, 0);
+
+  const withEvidence = await runChildFixture({
+    reasoningToggle: false,
+    overrideStep: round => round === 2 ? reasoningLimit : undefined,
+  });
+  assert.equal(withEvidence.result.status, "completed");
+  assert.equal(withEvidence.executedTools, 1);
+  assert.deepEqual(withEvidence.settingsHistory.map(s => s.reasoningRequest), ["auto", "auto", "auto"]);
+  assert.ok(withEvidence.settingsHistory.every(s => s.preserveAssistantReasoning === true));
+  assert.ok(withEvidence.requestedMessages[2].some(m => m.role === "user" && String(m.content || "").includes("Use the retained observations directly")));
+  const evidenceRetryLogs = withEvidence.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry");
+  assert.equal(evidenceRetryLogs.length, 1);
+  assert.equal(evidenceRetryLogs[0].data.recoveryMode, "bounded_feedback");
+  assert.equal(evidenceRetryLogs[0].data.evidenceCount, 1);
+
+  const reviewTruncated = await runChildFixture({
+    reasoningToggle: false,
+    taskKind: "review",
+    overrideStep: round => round === 2 ? truncatedReview : undefined,
+  });
+  assert.equal(reviewTruncated.result.status, "completed");
+  assert.equal(reviewTruncated.executedTools, 1);
+  assert.deepEqual(reviewTruncated.settingsHistory.map(s => s.reasoningRequest), ["auto", "auto", "auto"]);
+  assert.ok(reviewTruncated.settingsHistory.every(s => s.preserveAssistantReasoning === true));
+  assert.doesNotMatch(JSON.stringify([reviewTruncated.requestedMessages, reviewTruncated.result]), /Discard this truncated cloud finding/);
+  const reviewTruncationLog = reviewTruncated.logs.find(e => e.eventName === "runtime_v2_subagent_output_truncated");
+  assert.equal(reviewTruncationLog?.data?.reviewTextTruncated, true);
+  assert.equal(reviewTruncationLog?.data?.reasoningOnly, false);
+  const reviewRetryLogs = reviewTruncated.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry");
+  assert.equal(reviewRetryLogs.length, 1);
+  assert.equal(reviewRetryLogs[0].data.recoveryMode, "bounded_feedback");
+  assert.equal(reviewRetryLogs[0].data.evidenceCount, 1);
+
+  const zeroLoopGuard = await runChildFixture({
+    reasoningToggle: false,
+    readSource: false,
+    overrideStep: () => reasoningLimit,
+  });
+  assert.equal(zeroLoopGuard.result.status, "failed");
+  assert.equal(zeroLoopGuard.result.reasonCode, "output_truncated");
+  assert.equal(zeroLoopGuard.requestedTools.length, 2);
+  assert.deepEqual(zeroLoopGuard.settingsHistory.map(s => s.reasoningRequest), ["auto", "auto"]);
+  assert.equal(zeroLoopGuard.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry").length, 1);
+  assert.equal(zeroLoopGuard.logs.filter(e => e.eventName === "runtime_v2_subagent_output_truncated").length, 2);
+
+  const evidenceLoopGuard = await runChildFixture({
+    reasoningToggle: false,
+    overrideStep: round => round >= 2 ? reasoningLimit : undefined,
+  });
+  assert.equal(evidenceLoopGuard.result.status, "degraded");
+  assert.equal(evidenceLoopGuard.result.reasonCode, "output_truncated");
+  assert.equal(evidenceLoopGuard.result.evidence.length, 1);
+  assert.equal(evidenceLoopGuard.requestedTools.length, 3);
+  assert.deepEqual(evidenceLoopGuard.settingsHistory.map(s => s.reasoningRequest), ["auto", "auto", "auto"]);
+  assert.equal(evidenceLoopGuard.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry").length, 1);
+  assert.equal(evidenceLoopGuard.logs.filter(e => e.eventName === "runtime_v2_subagent_output_truncated").length, 2);
+});
+
+test("truncation recovery stays sticky across non-progressing tool steps until real progress restores auto and retry budget", async () => {
+  const readCall = (id, file) => ({
+    content: "", semanticContent: "", actionableContent: "", finishReason: "tool_calls",
+    toolCalls: [{ id, index: 0, name: "read_file", arguments: JSON.stringify({ path: file }) }],
+  });
+
+  const blocked = await runChildFixture({
+    readSource: false,
+    paths: ["src/main.js"],
+    childScopeAllows: (job, args) => job.allowedPaths.includes(args.path),
+    overrideStep: round => {
+      if (round === 1) return reasoningLimit;
+      if (round === 2) return readCall("blocked-read", "src/outside.js");
+      if (round === 3) return readCall("allowed-read", "src/main.js");
+      if (round === 4) return reasoningLimit;
+      return undefined;
+    },
+  });
+  assert.equal(blocked.result.status, "completed");
+  assert.equal(blocked.executedTools, 1);
+  assert.equal(blocked.result.evidence.length, 1);
+  assert.deepEqual(blocked.settingsHistory.map(s => s.reasoningRequest), ["auto", "off", "off", "auto", "off"]);
+  assert.ok(blocked.requestedMessages[2].some(m => m.role === "tool" && String(m.content || "").includes("TOOL_BLOCKED")));
+  assert.equal(blocked.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry").length, 2);
+
+  const repeated = await runChildFixture({
+    paths: ["src/main.js", "src/next.js"],
+    useRealToolCallDedup: true,
+    maxRounds: 6,
+    overrideStep: round => {
+      if (round === 1) return readCall("read-main-1", "src/main.js");
+      if (round === 2) return reasoningLimit;
+      if (round === 3) return readCall("read-main-dup", "src/main.js");
+      if (round === 4) return readCall("read-next", "src/next.js");
+      if (round === 5) return reasoningLimit;
+      return undefined;
+    },
+  });
+  assert.equal(repeated.result.status, "completed");
+  assert.equal(repeated.executedTools, 2);
+  assert.equal(repeated.result.evidence.length, 2);
+  assert.deepEqual(repeated.settingsHistory.map(s => s.reasoningRequest), ["auto", "auto", "off", "off", "auto", "off"]);
+  assert.ok(repeated.requestedMessages[3].some(m => m.role === "tool" && String(m.content || "").includes("REPEATED_ACTION_REJECTED")));
+  assert.equal(repeated.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry").length, 2);
+
+  const noLoopBeforeProgress = await runChildFixture({
+    readSource: false,
+    paths: ["src/main.js"],
+    childScopeAllows: (job, args) => job.allowedPaths.includes(args.path),
+    overrideStep: round => {
+      if (round === 1) return reasoningLimit;
+      if (round === 2) return readCall("blocked-read", "src/outside.js");
+      return reasoningLimit;
+    },
+  });
+  assert.equal(noLoopBeforeProgress.result.status, "failed");
+  assert.equal(noLoopBeforeProgress.result.reasonCode, "output_truncated");
+  assert.equal(noLoopBeforeProgress.requestedTools.length, 3);
+  assert.deepEqual(noLoopBeforeProgress.settingsHistory.map(s => s.reasoningRequest), ["auto", "off", "off"]);
+  assert.equal(noLoopBeforeProgress.logs.filter(e => e.eventName === "runtime_v2_subagent_reasoning_retry").length, 1);
 });
 
 test("child evidence ids bind the complete child Run identity", () => {

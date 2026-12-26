@@ -4,8 +4,8 @@ import {
   normalizeKnowledgeReferences,
   type KnowledgeContextHit,
   type KnowledgeContextPacket,
-  type KnowledgeReference,
 } from "../lib/knowledgeReferences";
+import type { knowledgeSearch } from "../lib/ipc";
 import type { RuntimeContextBudget } from "../lib/runtimeContextBudget";
 
 export async function prepareKnowledgeContext(input: {
@@ -15,8 +15,8 @@ export async function prepareKnowledgeContext(input: {
   readonly reservedInputTokens: number;
   readonly signal: AbortSignal;
 }, dependencies: {
-  readonly search?: (query: string, refs: readonly KnowledgeReference[], limit: number) => Promise<{ hits: readonly KnowledgeContextHit[]; note?: string }>;
-} = {}): Promise<KnowledgeContextPacket | undefined> {
+  readonly search: typeof knowledgeSearch;
+}): Promise<KnowledgeContextPacket | undefined> {
   const references = normalizeKnowledgeReferences(input.references);
   if (!references) throw new Error("INVALID_KNOWLEDGE_REFERENCES");
   if (!references.length) return undefined;
@@ -41,11 +41,7 @@ export async function prepareKnowledgeContext(input: {
   }
   const query = input.query.trim() || explicitRefs.map(ref => ref.label || "").filter(Boolean).join(" ") || "资料概览";
   try {
-    const search = dependencies.search || (async (text, scope, limit) => {
-      const { knowledgeSearch } = await import("../lib/ipc");
-      return knowledgeSearch(text, scope, limit, { mode: "local" }, input.signal);
-    });
-    const result = await search(query, explicitRefs, 6);
+    const result = await dependencies.search(query, explicitRefs, 6, { mode: "local" }, input.signal);
     input.signal.throwIfAborted();
     // The final decision-view budget still accounts for complete prompts and schemas.
     // RAG uses at most half the currently available input and one shared read window.

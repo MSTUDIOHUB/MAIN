@@ -92,6 +92,7 @@ import {
   buildRuntimeV2ConcludePrompt,
   canRuntimeV2RequestConcludeWithProse,
   deriveRuntimeV2ReasoningOnlyTimeoutMs,
+  stalledReasoningCharLimit,
   providerMessageChars,
   runtimeV2ExecutionEffectiveToolChoice,
   runtimeV2ExecutionProviderOutputTokenLimit,
@@ -106,6 +107,7 @@ import {
   heldDraft, createRuntimeV2WireCallbacks,
 } from "./executionProviderStream";
 import { createRuntimeV2ExecuteRequestAssembler } from "./executionProviderRequestContext";
+import { createExecuteHistoryCompactionState } from "./executionProviderDecisionView";
 import { runRuntimeV2ReasoningTruncationRetry } from "./executionProviderReasoningRetry";
 import {
   buildRuntimeV2ContextPreparedEvent,
@@ -299,9 +301,6 @@ async function performRuntimeV2ProviderRequest(
       recoveryPressure as RuntimeV2ProviderRecoveryPressure | null,
     ));
   const recoveryStage = String(recoveryPressure?.stage || "").trim();
-  const reasoningOnlyCharLimit = structuredActionRequired
-    ? RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT
-    : null;
   const forceStructuredAction = !readOnly && !canReportValidation && (
     trailingRepetitionFeedback ||
     !!actionWindow ||
@@ -338,6 +337,9 @@ async function performRuntimeV2ProviderRequest(
     input.live.latestProviderActionWindow,
     { reasoningActive: reasoningRequest !== "off" },
   );
+  const reasoningOnlyCharLimit = structuredActionRequired ? RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT
+    : stalledReasoningCharLimit(recoveryPressure as RuntimeV2ProviderRecoveryPressure | null, maxOutputTokens,
+        guardReasoningOnly && executing && !canReportValidation && !readOnly && reasoningRequest !== "off");
   const requestSettings = reasoningRequest === settings.reasoningRequest
     ? settings
     : {
@@ -412,6 +414,11 @@ async function performRuntimeV2ProviderRequest(
     recoveryReason: recoveryPressure?.reason,
     liveMessages: input.live.messages,
   });
+  if (rebuild) input.live.executeCompaction = undefined;
+  const pendingTargetPaths = [...new Set([
+    ...executionContractAdvance.pendingTargets,
+    ...(approvedPlan?.pendingTargets || []),
+  ])];
   const baseExecuteRequestAssemblerInput = {
     workspace: input.ports.context.runWorkspace || "",
     contextLimit: budget?.contextLimit,
@@ -421,6 +428,8 @@ async function performRuntimeV2ProviderRequest(
     providerEffectFacts,
     preferWorkset: Boolean(compilerDecision && (reuseReasoningFallback || compilerDecision.repeated || recoveryPressure?.stage === "reframe")),
     pruneStaleExamplesForAlternativeRecovery,
+    stickyState: rebuild ? undefined : (input.live.executeCompaction ??= createExecuteHistoryCompactionState()),
+    pendingTargetPaths,
     decisionInstructionFor,
     visualMessages: visualContext.messages,
     projectHistory,
@@ -454,6 +463,7 @@ async function performRuntimeV2ProviderRequest(
         );
         activeExecuteRequestAssembler = createRuntimeV2ExecuteRequestAssembler({
           ...baseExecuteRequestAssemblerInput,
+          stickyState: undefined,
           toolSchemaTokens,
           protocolInstructions: [...textEnvelopeInstructions, ...concludeInstructions],
         });
@@ -588,15 +598,18 @@ async function performRuntimeV2ProviderRequest(
       }),
   });
   logRequestTiming("lane_acquired", { elapsedMs: Date.now() - laneStartedAt });
-  const reasoningOnlyTimeoutMs = guardReasoningOnly && reasoningRequest !== "off"
-    ? deriveRuntimeV2ReasoningOnlyTimeoutMs({
+  const streamWallStartedAt = Date.now();
+  const resolveReasoningOnlyTimeoutMs = guardReasoningOnly && reasoningRequest !== "off"
+    ? () => deriveRuntimeV2ReasoningOnlyTimeoutMs({
         isLocal: isLocalProfile(requestSettings),
         activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config)),
         estimatedInputTokens,
         contextLimit: budget?.contextLimit,
-        remainingDeadlineMs: input.timeoutMs,
+        remainingDeadlineMs: typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+          ? Math.max(1, input.timeoutMs - (Date.now() - streamWallStartedAt)) : input.timeoutMs,
       })
     : undefined;
+  const reasoningOnlyTimeoutMs = resolveReasoningOnlyTimeoutMs?.();
   let result: Awaited<ReturnType<typeof streamChatCompletion>>;
   let reasoningFallbackApplied = false;
   let carryReasoningFallback = reuseReasoningFallback;
@@ -660,6 +673,7 @@ async function performRuntimeV2ProviderRequest(
         contextOwnership: "caller",
         reasoningOnlyCharLimit,
         reasoningOnlyTimeoutMs,
+        ...(resolveReasoningOnlyTimeoutMs ? { resolveReasoningOnlyTimeoutMs } : {}),
         actionOnlyCharLimit,
         ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
       },

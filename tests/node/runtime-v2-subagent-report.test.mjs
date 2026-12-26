@@ -314,6 +314,46 @@ test("truncated child summaries identify the output limit and retained evidence 
   }
 });
 
+test("reasoning timeout child summaries distinguish internal reasoning timeout from output truncation in both languages", () => {
+  const summary = (reasonCode, language, items) => subagentApi.runtimeV2SubagentFailureSummary({
+    canceled: false, deadlineExceeded: false, reasonCode, language, evidence: items,
+  });
+
+  const zhZero = summary("reasoning_timeout", "zh", []);
+  const enZero = summary("reasoning_timeout", "en", []);
+  assert.match(zhZero, /思考超时.*请求已被中止.*没有形成可交接的证据/);
+  assert.doesNotMatch(zhZero, /输出上限/);
+  assert.notEqual(zhZero, summary("output_truncated", "zh", []));
+  assert.match(enZero, /timed out during internal reasoning.*No evidence was retained/);
+  assert.doesNotMatch(enZero, /output limit/i);
+  assert.notEqual(enZero, summary("output_truncated", "en", []));
+
+  for (const language of ["zh", "en"]) {
+    const one = summary("reasoning_timeout", language, evidence.slice(0, 1));
+    assert.match(
+      one,
+      language === "zh"
+        ? /思考超时.*保留 1 条证据/
+        : /timed out during internal reasoning.*retained 1 piece of evidence/,
+    );
+    assert.ok(one.includes(evidence[0].target));
+    assert.doesNotMatch(one, language === "zh" ? /输出上限/ : /output limit/i);
+    assert.doesNotMatch(one, /采纳|重试|adopt|retried/i);
+    assert.notEqual(one, summary("output_truncated", language, evidence.slice(0, 1)));
+
+    const two = summary("reasoning_timeout", language, evidence.slice(0, 2));
+    assert.match(
+      two,
+      language === "zh"
+        ? /思考超时.*保留 2 条证据/
+        : /timed out during internal reasoning.*retained 2 pieces of evidence/,
+    );
+    assert.ok(two.includes(evidence[0].target));
+    assert.ok(two.includes(evidence[1].target));
+    assert.notEqual(two, summary("output_truncated", language, evidence.slice(0, 2)));
+  }
+});
+
 test("parent adoption accepts sentence punctuation but never an extended evidence id", () => {
   const id = "child:source:E1";
   const referenced = (visibleText) => handoffApi.referencedRuntimeV2SubagentEvidenceIds({

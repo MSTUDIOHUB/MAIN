@@ -3,6 +3,8 @@
 // Implements tool discovery (tools/list) and tool execution (tools/call)
 // with session initialization compatible with Unity MCP / OpenCode style flows.
 
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+
 export interface MCPServer {
   name: string;
   type: "http" | "stdio";
@@ -179,7 +181,7 @@ class MCPRequestError extends Error {
 }
 
 let rpcIdCounter = 0;
-let invokePromise: Promise<InvokeFn | null> | null = null;
+let invoke: InvokeFn | null = tauriInvoke;
 const mcpSessions = new Map<string, McpSessionState>();
 const MCP_DISCOVERY_FAILURE_BACKOFF_MS = 60_000;
 const MCP_DISCOVERY_FAILURE_BACKOFF_CATEGORIES = new Set<MCPDiagnosticCategory>([
@@ -323,8 +325,8 @@ export function getMcpServerUrl(toolName: string): string | undefined {
   return toolServerMap[toolName];
 }
 
-export function __setMcpInvokeForTests(invoke: InvokeFn | null): void {
-  invokePromise = Promise.resolve(invoke);
+export function __setMcpInvokeForTests(replacement: InvokeFn | null): void {
+  invoke = replacement;
 }
 
 export function __clearMcpDiscoveryFailureCacheForTests(): void {
@@ -522,22 +524,12 @@ function buildHttpErrorMessage(
   return `HTTP ${status}.`;
 }
 
-async function getInvoke(): Promise<InvokeFn | null> {
-  if (!invokePromise) {
-    invokePromise = import("@tauri-apps/api/core")
-      .then((mod) => mod.invoke as InvokeFn)
-      .catch(() => null);
-  }
-  return invokePromise;
-}
-
 async function requestViaRustProxy(
   url: string,
   method: "GET" | "POST" | "DELETE",
   headers: Record<string, string>,
   body?: string,
 ): Promise<ProxyDetailedResponse> {
-  const invoke = await getInvoke();
   if (!invoke) {
     throw new MCPRequestError({
       category: "unreachable",
@@ -765,7 +757,6 @@ async function invokeStdioListCommand(
       url,
     });
   }
-  const invoke = await getInvoke();
   if (!invoke) {
     throw new MCPRequestError({
       category: "unreachable",
@@ -788,7 +779,6 @@ async function invokeStdioListCommand(
 export async function stopStdioMcpServer(name: string): Promise<boolean> {
   const trimmed = String(name || "").trim();
   if (!trimmed) return false;
-  const invoke = await getInvoke();
   if (!invoke) return false;
   try {
     return Boolean(await invoke<boolean>("mcp_stdio_stop_server", { name: trimmed }));
@@ -804,7 +794,6 @@ export async function probeLocalExecutables(executables: string[]): Promise<Stdi
   if (normalized.length === 0) return [];
   const fallback = (): StdioMcpProbeResult[] =>
     normalized.map((executable) => ({ executable, found: false, resolvedPath: null }));
-  const invoke = await getInvoke();
   if (!invoke) return fallback();
   try {
     const response = await invoke<StdioMcpProbeResult[]>("mcp_probe_executables", {
@@ -1144,7 +1133,6 @@ async function callStdioMcpTool(
       `MCP_STDIO_APPROVAL_REQUIRED: Stdio MCP server "${server.name}" requires explicit approval before launching local command.`,
     );
   }
-  const invoke = await getInvoke();
   if (!invoke) {
     throw new Error("MCP_CALL_FAILURE[unreachable] Stdio MCP runner unavailable in current runtime.");
   }

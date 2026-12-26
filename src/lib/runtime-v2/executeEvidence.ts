@@ -1,3 +1,4 @@
+import { commandReproductions } from "./commandReproduction";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DocumentReadback, verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import { unresolvedDirectChecks } from "./validationRetry";
@@ -240,6 +241,24 @@ function validationAuthorityWasAdmitted(
     );
 }
 
+const validationCommands = new WeakMap<TurnAggregateV1, ReturnType<typeof scheduledCommandsByKey>>();
+
+/** A validator's authority defines an upper bound. Its actual checked
+ * inputs and any observed manifest scope may only narrow that set. */
+export function checkedMutationTargets(state: TurnAggregateV1,
+    event: Extract<RuntimeV2Event, { type: "validation.completed" }>) {
+  const authority = event.authority;
+  if (!authority) return [];
+  const commands = validationCommands.get(state) ?? scheduledCommandsByKey(state);
+  validationCommands.set(state, commands);
+  const payload = commands.get(event.idempotencyKey)?.payload;
+  const args = payload?.arguments as Record<string, unknown> | undefined;
+  const files = !authority.contractSlot && payload?.toolName === "run_command" && typeof args?.command === "string"
+    ? checkedSourceFiles(args.command, getShellToolCwd(args), state.turn.workspaceKey) : undefined;
+  return authority.targetPaths.filter(path => [files, event.commandScope?.targets].every(scope =>
+    !scope || scope.some(file => sameRuntimeV2File(file, path, state.turn.workspaceKey))));
+}
+
 function currentDirectExecuteValidationPasses(
   state: TurnAggregateV1,
 ): Extract<RuntimeV2Event, { type: "validation.completed" }>[] {
@@ -262,8 +281,7 @@ function currentDirectExecuteValidationPasses(
   );
   const validPasses = validations.filter((event) => {
     const authority = event.authority;
-    return event.passed &&
-      authority?.kind === "direct_execute" &&
+    return event.passed && authority?.kind === "direct_execute" && checkedMutationTargets(state, event).length > 0 &&
       authority.id === state.turn.turnId &&
       authority.revision === 1 &&
       authority.digest === expectedDigest &&
@@ -303,11 +321,32 @@ export function runtimeV2DirectExecuteContractCoverage(state: TurnAggregateV1) {
   return deriveRuntimeV2ExecutionContractCoverage(state, currentDirectExecuteValidationPasses(state));
 }
 
+/** A failed invocation repaired in this run can establish a narrow smoke
+ * check for one untyped entry point. It cannot discharge an explicit test,
+ * a reviewed plan, another edit or any outstanding validator failure. */
+export function directReproductionCheck(state: TurnAggregateV1) {
+  if (state.strategy !== "execute" || state.workPlan || state.sealedWorkPlan ||
+      state.objective.completionRequirement?.kind !== "workspace_change" ||
+      state.objective.desktopValidationRequested || state.objective.acceptanceEvidenceRequirements?.some(Boolean) ||
+      runtimeV2DirectExecuteCriterionIds(state.objective).length !== 1 ||
+      deriveRuntimeV2ExecutionContract(state) || isRuntimeV2EditorDiagnosticRepair(state)) return;
+  const targets = runtimeV2DirectExecuteMutationTargets(state);
+  if (targets.length !== 1) return;
+  const mutation = latestRuntimeV2WorkspaceChange(state);
+  if (!mutation || state.events.some(event => event.sequence > mutation.sequence &&
+      isRuntimeV2ValidationAttempt(event) && !event.passed)) return;
+  const boundary = deriveRuntimeV2ValidationBoundary(state, targets);
+  if (!runtimeV2ValidationBoundaryMatchesCurrent({ aggregate: state, targetPaths: targets, ...boundary })) return;
+  return commandReproductions(state).find(item => item.artifactVerified &&
+    sameRuntimeV2File(item.target, targets[0]!, state.turn.workspaceKey));
+}
+
 /** The latest admitted real pass at the current mutation boundary. Earlier
  * failed attempts may be superseded by this final workspace validation. */
 export function latestRuntimeV2DirectExecuteValidationSequence(state: TurnAggregateV1): number {
   const editor = verifiedUnityConsoleRepair(state);
   return Math.max(verifiedDirectUnityBuild(state)?.sequence ?? -1,
+    directReproductionCheck(state)?.passedSequence ?? -1,
     verifiedDirectDocumentReadbackSequence(state),
     latestSequence([...currentDirectExecuteValidationPasses(state), ...(editor?.receipts ?? [])].map(event => event.sequence)));
 }
@@ -330,7 +369,7 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
   const currentSlots = contract ? new Set(runtimeV2ContractValidationAttempts(state, contract).values()) : null;
   const validPasses = passes.filter(event => (!currentSlots || currentSlots.has(event)) && (!editor?.requiresBehavioralValidation ||
     validationSupportsRequirement(event, "behavioral") && unityValidationInvocations(event.presentation?.target || "").length > 0));
-  if (!validPasses.length) return false;
+  if (!validPasses.length) return !!directReproductionCheck(state);
   const criterionIds = runtimeV2DirectExecuteCriterionIds(state.objective);
   const mutationTargets = runtimeV2DirectExecuteMutationTargets(state);
   const allCriteriaCovered = criterionIds.every((criterionId, index) =>
@@ -339,14 +378,7 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
       validationSupportsRequirement(event, requirements[index])
     )
   );
-  const scheduled = scheduledCommandsByKey(state);
-  const coveredTargets = validPasses.flatMap(event => {
-    const payload = scheduled.get(event.idempotencyKey)?.payload;
-    const args = payload?.arguments as Record<string, unknown> | undefined;
-    const files = !contract && payload?.toolName === "run_command" && typeof args?.command === "string"
-      ? checkedSourceFiles(args.command, getShellToolCwd(args), state.turn.workspaceKey) : undefined;
-    return event.authority!.targetPaths.filter(path => !files || files.some(file => sameRuntimeV2File(file, path, state.turn.workspaceKey)));
-  });
+  const coveredTargets = validPasses.flatMap(event => checkedMutationTargets(state, event));
   const allMutationTargetsCovered = mutationTargets.every(path =>
     coveredTargets.some(target => sameRuntimeV2File(path, target, state.turn.workspaceKey)));
   return allCriteriaCovered && allMutationTargetsCovered &&
@@ -451,7 +483,7 @@ export function summarizeRuntimeV2ExecuteEvidence(
     mutationCount: mutations.length,
     passedValidationCount: state.events.filter((event) =>
       isRuntimeV2ValidationAttempt(event) &&
-      event.passed &&
+      event.passed && (event.authority?.kind !== "direct_execute" || checkedMutationTargets(state, event).length > 0) &&
       event.sequence > latestMutationSequence
     ).length + (editor?.receipts.length ?? 0) + (verifiedDirectUnityBuild(state) ? 1 : 0),
     failedValidationCount: failedValidations.total,

@@ -3,7 +3,8 @@ import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "./canvasFileReference";
 import type { CanvasBoard, CanvasNode } from "./canvasBoard";
 import { evaluateCanvas, frameSnapshot, isLocalNode, type LocalFrame } from "./canvasCompute";
 import { tableToJson, tableToMarkdown } from "./canvasTable";
-import type { CanvasAssetContent } from "./canvasStorage";
+import { readCanvasAssetContent, readCanvasImage, type CanvasAssetContent } from "./canvasStorage";
+import { readFile } from "./ipc";
 
 export interface CanvasUpstreamSource {
   nodeId: string;
@@ -47,16 +48,6 @@ export interface CollectUpstreamContextOptions {
   maxTotalChars?: number;
   maxImages?: number;
   deps?: Partial<CanvasContextDeps>;
-}
-
-async function resolveDeps(partial?: Partial<CanvasContextDeps>): Promise<CanvasContextDeps> {
-  if (partial?.readFile && partial.readCanvasImage && partial.readCanvasAssetContent) return partial as CanvasContextDeps;
-  const [ipc, storage] = await Promise.all([import("./ipc"), import("./canvasStorage")]);
-  return {
-    readFile: partial?.readFile ?? ipc.readFile,
-    readCanvasImage: partial?.readCanvasImage ?? storage.readCanvasImage,
-    readCanvasAssetContent: partial?.readCanvasAssetContent ?? storage.readCanvasAssetContent,
-  };
 }
 
 function compareNodes(a: CanvasNode, b: CanvasNode): number {
@@ -205,7 +196,11 @@ export async function collectUpstreamContext(
   const unavailable: string[] = [];
   const empty: CanvasUpstreamContext = { sources: [], promptSection: "", images: [], workspaceFiles: [], unavailable };
   if (!ordered.length) return empty;
-  const deps = await resolveDeps(options.deps);
+  const deps: CanvasContextDeps = {
+    readFile: options.deps?.readFile ?? readFile,
+    readCanvasImage: options.deps?.readCanvasImage ?? readCanvasImage,
+    readCanvasAssetContent: options.deps?.readCanvasAssetContent ?? readCanvasAssetContent,
+  };
   const frames = ordered.some(({ node }) => isLocalNode(node)) ? evaluateCanvas(board) : null;
 
   // Budgets go to the closest nodes first; output keeps sources-first order.

@@ -472,6 +472,161 @@ function transcriptToolGroupMessages(
 
 export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions;
 
+const EXECUTE_COMPACTION_HYSTERESIS_MIN_BUDGET = 8_192;
+const EXECUTE_COMPACTION_RECLAIM_RATIO = 0.72;
+
+export interface ExecuteHistoryCompactionState {
+  prefixMessages: AgentMessage[];
+  canonicalLength: number;
+  canonicalHeadFingerprint: string;
+  canonicalBoundaryFingerprint: string;
+  prunedStaleExamples: boolean;
+  preferWorkset: boolean;
+  postWriteSourceCallIdsInPrefix: string[];
+  latestWorkspaceCommandId: string | null;
+  latestWorkspaceCommandObservedFingerprint: string;
+  correctiveFailureCallIds: string[];
+}
+
+export function createExecuteHistoryCompactionState(): ExecuteHistoryCompactionState {
+  return {
+    prefixMessages: [],
+    canonicalLength: 0,
+    canonicalHeadFingerprint: "",
+    canonicalBoundaryFingerprint: "",
+    prunedStaleExamples: false,
+    preferWorkset: false,
+    postWriteSourceCallIdsInPrefix: [],
+    latestWorkspaceCommandId: null,
+    latestWorkspaceCommandObservedFingerprint: "",
+    correctiveFailureCallIds: [],
+  };
+}
+
+function resetExecuteCompactionState(state: ExecuteHistoryCompactionState): void {
+  state.prefixMessages = [];
+  state.canonicalLength = 0;
+  state.canonicalHeadFingerprint = "";
+  state.canonicalBoundaryFingerprint = "";
+  state.prunedStaleExamples = false;
+  state.preferWorkset = false;
+  state.postWriteSourceCallIdsInPrefix = [];
+  state.latestWorkspaceCommandId = null;
+  state.latestWorkspaceCommandObservedFingerprint = "";
+  state.correctiveFailureCallIds = [];
+}
+
+function messageFingerprint(message: AgentMessage | undefined): string {
+  return message ? JSON.stringify(message) : "";
+}
+
+function collectPostWriteSourceCallIds(
+  messages: readonly AgentMessage[],
+  effects?: RuntimeV2ProviderEffectFacts,
+): string[] {
+  const ids: string[] = [];
+  for (const message of messages) {
+    if (
+      message.role === "tool" &&
+      typeof message.content === "string" &&
+      message.content.includes("\nREAD_FILE_RESULT\n") &&
+      message.tool_call_id &&
+      effects?.committedMutationTargetsByToolCallId.has(message.tool_call_id)
+    ) {
+      ids.push(message.tool_call_id);
+    }
+  }
+  return ids;
+}
+
+function hasUnmaterializedReplayInTail(
+  rawTail: readonly AgentMessage[],
+  prefixMessages: readonly AgentMessage[],
+  effects?: RuntimeV2ProviderEffectFacts,
+): boolean {
+  if (!effects?.replayedToolCallIds?.size) return false;
+  const replayedCallIds = rawTail
+    .filter((message) =>
+      message.role === "tool" &&
+      Boolean(message.tool_call_id && effects.replayedToolCallIds.has(message.tool_call_id))
+    )
+    .map((message) => message.tool_call_id!);
+  if (replayedCallIds.length === 0) return false;
+  const visiblePrefixSources = collectTranscriptToolGroups(prefixMessages).flatMap((group) =>
+    group.calls.flatMap((call) => {
+      const source = transcriptSourceWindow(group, call, effects);
+      return source && !source.replayed ? [source] : [];
+    })
+  );
+  for (const callId of replayedCallIds) {
+    const fact = effects.sourceReadVersionsByToolCallId.get(callId);
+    if (!fact) return true;
+    const covered = visiblePrefixSources.some((source) =>
+      sourceTargetsOverlap(source.path, fact.target) && source.version === fact.version
+    );
+    if (!covered) return true;
+  }
+  return false;
+}
+
+function canReuseStickyExecutePrefix(
+  messages: readonly AgentMessage[],
+  options: {
+    readonly preferWorkset?: boolean;
+    readonly pruneStaleExamplesForAlternativeRecovery?: boolean;
+  },
+  effects: RuntimeV2ProviderEffectFacts | undefined,
+  stickyState: ExecuteHistoryCompactionState,
+): boolean {
+  if (stickyState.canonicalLength <= 0 || stickyState.prefixMessages.length === 0) return false;
+  if (messages.length < stickyState.canonicalLength) return false;
+  if (messageFingerprint(messages[0]) !== stickyState.canonicalHeadFingerprint) return false;
+  if (messageFingerprint(messages[stickyState.canonicalLength - 1]) !== stickyState.canonicalBoundaryFingerprint) {
+    return false;
+  }
+  if (Boolean(options.pruneStaleExamplesForAlternativeRecovery) !== stickyState.prunedStaleExamples) {
+    return false;
+  }
+  if (Boolean(options.preferWorkset) !== stickyState.preferWorkset) return false;
+  const rawTail = messages.slice(stickyState.canonicalLength);
+  if (rawTail[0]?.role === "tool") return false;
+  if (effects?.latestWorkspaceCommand) {
+    const cmdId = effects.latestWorkspaceCommand.id;
+    const obsFp = JSON.stringify(effects.latestWorkspaceCommand.observed);
+    if (
+      stickyState.prefixMessages.some((message) => message.role === "tool" && message.tool_call_id === cmdId) &&
+      (stickyState.latestWorkspaceCommandId !== cmdId || stickyState.latestWorkspaceCommandObservedFingerprint !== obsFp)
+    ) {
+      return false;
+    }
+    if (
+      stickyState.postWriteSourceCallIdsInPrefix.some((id) =>
+        effects.invalidatedSourceReadToolCallIds?.has(id) &&
+        effects.committedMutationTargetsByToolCallId.has(id)
+      )
+    ) {
+      return false;
+    }
+  }
+  if (effects?.correctiveMutationFailureToolCallIds?.size) {
+    const prev = new Set(stickyState.correctiveFailureCallIds);
+    if ([...effects.correctiveMutationFailureToolCallIds].some((id) => !prev.has(id))) {
+      return false;
+    }
+  }
+  if (
+    options.pruneStaleExamplesForAlternativeRecovery &&
+    rawTail.some((message) => message.role === "system" && messageText(message).startsWith("[runtime-v2 provider feedback:")) &&
+    stickyState.prefixMessages.some((message) => message.role === "system" && messageText(message).startsWith("[runtime-v2 provider feedback:"))
+  ) {
+    return false;
+  }
+  if (hasUnmaterializedReplayInTail(rawTail, stickyState.prefixMessages, effects)) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Project the live protocol transcript into a causal decision workset.
  *
@@ -484,7 +639,11 @@ export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions;
 function projectRuntimeV2Decision(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
-  options: RuntimeV2DecisionViewOptions & { retainEarlierSources?: boolean; retainKnowledge?: boolean } = {},
+  options: RuntimeV2DecisionViewOptions & {
+    retainEarlierSources?: boolean;
+    retainKnowledge?: boolean;
+    pendingTargetPaths?: readonly string[];
+  } = {},
 ) {
   const groups = collectTranscriptToolGroups(messages);
   const frontier = groups[groups.length - 1] || null;
@@ -498,6 +657,12 @@ function projectRuntimeV2Decision(
   // original. A cached search still needs its ordinary call/result pair.
   const replayedWindows = new Set(sourceWindows.filter(source => source.replayed).map(source => source.callId));
   const { windows, replayRecoveryVersionsByPath } = activeSourceWindows(groups, effects);
+  const correctiveRecoverySources = correctiveRecoverySourceWindows(
+    groups,
+    sourceWindows,
+    effects,
+  );
+  const correctiveRecoveryCallIds = new Set(correctiveRecoverySources.map((source) => source.callId));
   const activeSources = minimumSourceWindowCover(
     deduplicatedSourceWindows([
       ...windows,
@@ -506,11 +671,7 @@ function projectRuntimeV2Decision(
       ...sourceWindows.filter(source =>
         effects?.sourceReadVersionsByToolCallId.get(source.callId)?.laterWriteVersion === source.version
       ),
-      ...correctiveRecoverySourceWindows(
-        groups,
-        sourceWindows,
-        effects,
-      ),
+      ...correctiveRecoverySources,
     ]),
   );
   const activeSourceCallIds = new Set(
@@ -646,16 +807,9 @@ function projectRuntimeV2Decision(
       : []),
     ...(frontier?.calls || []).filter(call => !replayedWindows.has(call.id)).map(call => call.id),
   ]);
-  const compactSourceByCallId = new Map(
-    sourceWindows
-      .filter((source) =>
-        selectedCallIds.has(source.callId) &&
-        !activeSourceCallIds.has(source.callId)
-      )
-      .map((source) => [source.callId, source]),
-  );
   // Earlier reads may still fit after removing obsolete searches and drafts.
   // Keep the latest real versions on untouched paths behind the active work.
+  const pendingTargetCallIds = new Set<string>();
   const spareIds = new Set<string>();
   const secondaryMessages = new Set<AgentMessage>();
   const expansions = new Map<AgentMessage[], AgentMessage[]>();
@@ -665,8 +819,28 @@ function projectRuntimeV2Decision(
     const current = new Set(activeSources.map(source => source.path));
     const spare = sourceWindows.filter(source => !source.replayed && latest.get(source.path) === source.version &&
       !current.has(source.path) && !changed.some(path => sourceTargetsOverlap(source.path, path)));
-    for (const source of minimumSourceWindowCover(spare)) spareIds.add(source.callId);
+    const pendingTargets = (options.pendingTargetPaths || []).map((target) => target.trim()).filter(Boolean);
+    for (const source of minimumSourceWindowCover(spare)) {
+      if (pendingTargets.length > 0 && pendingTargets.some((target) => sourceTargetsOverlap(source.path, target))) {
+        selectedCallIds.add(source.callId);
+        pendingTargetCallIds.add(source.callId);
+      } else {
+        spareIds.add(source.callId);
+      }
+    }
   }
+  const compactSourceByCallId = new Map(
+    sourceWindows
+      .filter((source) =>
+        selectedCallIds.has(source.callId) &&
+        !activeSourceCallIds.has(source.callId) &&
+        !pendingTargetCallIds.has(source.callId)
+      )
+      .map((source) => [source.callId, source]),
+  );
+  const hardBudgetToolCallIds = new Set<string>(
+    [latestFailedValidation?.callId, latestCorrectiveMutationFailure?.callId].filter((id): id is string => Boolean(id)),
+  );
   const anchors = runtimeDecisionAnchorIndices(messages, options);
   const knowledge = knowledgeLookups(groups, options.retainKnowledge ? effects?.knowledge : undefined);
   const orderedParts: Array<KnowledgePart & { order: number }> = [...anchors].map((index) => ({
@@ -704,10 +878,18 @@ function projectRuntimeV2Decision(
   // even when that pair is chronologically first in the projected history.
   const priorityToolCallIds = new Set(activeSources.filter(source =>
     options.pruneStaleExamplesForAlternativeRecovery ||
+    correctiveRecoveryCallIds.has(source.callId) ||
     (!source.replayed && replayRecoveryVersionsByPath.get(source.path) === source.version)
   ).map(source => source.callId));
-  return { messages: orderedParts.flatMap(part => part.messages), priorityToolCallIds, secondaryMessages, expansions,
-    knowledgeParts: knowledge.size ? orderedParts : undefined };
+  return {
+    messages: orderedParts.flatMap(part => part.messages),
+    priorityToolCallIds,
+    pendingTargetCallIds,
+    hardBudgetToolCallIds,
+    secondaryMessages,
+    expansions,
+    knowledgeParts: knowledge.size ? orderedParts : undefined,
+  };
 }
 
 export function buildRuntimeV2DecisionView(
@@ -726,35 +908,62 @@ export function boundRuntimeV2ProviderConversation(
     readonly inputBudget?: number;
     readonly preferWorkset?: boolean;
     readonly pruneStaleExamplesForAlternativeRecovery?: boolean;
+    readonly stickyState?: ExecuteHistoryCompactionState;
+    readonly pendingTargetPaths?: readonly string[];
     readonly measureMessages?: (messages: AgentMessage[]) => number;
   },
   effects?: RuntimeV2ProviderEffectFacts,
 ): AgentMessage[] {
-  const fastMessages = runtimeDecisionMessageCopy(messages, effects, {
+  const canonicalMessages = messages;
+  const inputBudget = options.inputBudget ?? computeContextBudgets(
+    options.contextLimit, options.reservedOutputTokens,
+  ).inputBudget;
+  const measureMessages = options.measureMessages || estimateMessagesTokens;
+  const stickyState = options.stickyState;
+  if (stickyState && stickyState.canonicalLength > 0 && canReuseStickyExecutePrefix(canonicalMessages, options, effects, stickyState)) {
+    const rawTail = canonicalMessages.slice(stickyState.canonicalLength);
+    const processedTail = runtimeDecisionMessageCopy(rawTail, effects, {
+      stripInvalidatedPostWriteSource: Boolean(effects?.latestWorkspaceCommand),
+    });
+    const candidate = [...stickyState.prefixMessages, ...processedTail];
+    if (measureMessages(candidate) <= inputBudget) {
+      return candidate;
+    }
+  }
+  const fastMessages = runtimeDecisionMessageCopy(canonicalMessages, effects, {
     stripInvalidatedPostWriteSource: Boolean(effects?.latestWorkspaceCommand),
   });
   const prunedFastMessages = options.pruneStaleExamplesForAlternativeRecovery
     ? pruneAlternativeRecoveryStaleExamplesAndFeedback(fastMessages)
     : fastMessages;
-  const inputBudget = options.inputBudget ?? computeContextBudgets(
-    options.contextLimit, options.reservedOutputTokens,
-  ).inputBudget;
-  const measureMessages = options.measureMessages || estimateMessagesTokens;
   if (!options.preferWorkset && measureMessages([...prunedFastMessages]) <= inputBudget) {
+    if (stickyState && stickyState.canonicalLength > 0) {
+      resetExecuteCompactionState(stickyState);
+    }
     return [...prunedFastMessages];
   }
-  messages = runtimeDecisionMessageCopy(messages, effects, {
+  const reclaimBudget = stickyState && inputBudget >= EXECUTE_COMPACTION_HYSTERESIS_MIN_BUDGET
+    ? Math.floor(inputBudget * EXECUTE_COMPACTION_RECLAIM_RATIO)
+    : inputBudget;
+  messages = runtimeDecisionMessageCopy(canonicalMessages, effects, {
     stripInvalidatedPostWriteSource: true,
   });
   if (options.pruneStaleExamplesForAlternativeRecovery) {
     messages = pruneAlternativeRecoveryStaleExamplesAndFeedback(messages);
   }
-  const { messages: decision, priorityToolCallIds, secondaryMessages, expansions, knowledgeParts } =
-    projectRuntimeV2Decision(messages, effects, {
-      ...options,
-      retainEarlierSources: !options.preferWorkset && !options.pruneStaleExamplesForAlternativeRecovery,
-      retainKnowledge: true,
-    });
+  const {
+    messages: decision,
+    priorityToolCallIds,
+    pendingTargetCallIds,
+    hardBudgetToolCallIds,
+    secondaryMessages,
+    expansions,
+    knowledgeParts,
+  } = projectRuntimeV2Decision(messages, effects, {
+    ...options,
+    retainEarlierSources: !options.preferWorkset && !options.pruneStaleExamplesForAlternativeRecovery,
+    retainKnowledge: true,
+  });
   const guidance = activeRuntimeV2SkillGuidanceWindows(decision);
   for (const window of guidance) priorityToolCallIds.add(window.callId);
   const objectiveIndex = runtimeV2CurrentObjectiveIndex(decision);
@@ -768,7 +977,15 @@ export function boundRuntimeV2ProviderConversation(
     const evicted = guidance.filter((window) => evictedIds.has(window.callId));
     const candidates = evicted.length
       ? [...decision, runtimeV2EvictedSkillGuidanceNotice(evicted)] : decision;
-    let bounded = boundRuntimeMessageGroupsToInputBudget(candidates, inputBudget, { priorityToolCallIds, priorityMessages, secondaryMessages, measureMessages });
+    let bounded = boundRuntimeMessageGroupsToInputBudget(candidates, inputBudget, {
+      priorityToolCallIds,
+      secondaryPriorityToolCallIds: pendingTargetCallIds,
+      hardBudgetToolCallIds,
+      priorityMessages,
+      secondaryMessages,
+      reclaimTargetBudget: reclaimBudget,
+      measureMessages,
+    });
     const visibleIds = new Set(bounded.flatMap((message) => message.tool_calls?.map((call) => call.id) || []));
     const newlyEvicted = guidance.filter((window) => !visibleIds.has(window.callId) && !evictedIds.has(window.callId));
     if (!newlyEvicted.length) {
@@ -778,9 +995,24 @@ export function boundRuntimeV2ProviderConversation(
         const index = bounded.indexOf(primary[0]!);
         if (index < 0) continue;
         const candidate = [...bounded.slice(0, index), ...expanded, ...bounded.slice(index + primary.length)];
-        if (measureMessages(candidate) <= inputBudget) bounded = candidate;
+        if (measureMessages(candidate) <= reclaimBudget) bounded = candidate;
       }
-      return knowledgeParts ? fitKnowledgeHistory(bounded, knowledgeParts, expansions, inputBudget, measureMessages) : bounded;
+      const finalMessages = knowledgeParts
+        ? fitKnowledgeHistory(bounded, knowledgeParts, expansions, reclaimBudget, measureMessages)
+        : bounded;
+      if (stickyState) {
+        stickyState.prefixMessages = [...finalMessages];
+        stickyState.canonicalLength = canonicalMessages.length;
+        stickyState.canonicalHeadFingerprint = messageFingerprint(canonicalMessages[0]);
+        stickyState.canonicalBoundaryFingerprint = messageFingerprint(canonicalMessages[canonicalMessages.length - 1]);
+        stickyState.prunedStaleExamples = Boolean(options.pruneStaleExamplesForAlternativeRecovery);
+        stickyState.preferWorkset = Boolean(options.preferWorkset);
+        stickyState.postWriteSourceCallIdsInPrefix = collectPostWriteSourceCallIds(finalMessages, effects);
+        stickyState.latestWorkspaceCommandId = effects?.latestWorkspaceCommand?.id ?? null;
+        stickyState.latestWorkspaceCommandObservedFingerprint = JSON.stringify(effects?.latestWorkspaceCommand?.observed ?? []);
+        stickyState.correctiveFailureCallIds = [...(effects?.correctiveMutationFailureToolCallIds || [])];
+      }
+      return finalMessages;
     }
     for (const window of newlyEvicted) evictedIds.add(window.callId);
   }

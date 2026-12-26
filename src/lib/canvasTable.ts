@@ -1,4 +1,5 @@
 import { createCanvasNodeId, type CanvasTableColumn, type CanvasTableNode, type CanvasTableRow } from "./canvasBoard";
+import { readFile, writeFile } from "./ipc";
 
 export interface CanvasTableData {
   columns: CanvasTableColumn[];
@@ -14,11 +15,6 @@ type TableShape = Pick<CanvasTableNode, "columns" | "rows">;
 export interface CanvasTableFileDeps {
   readFile: (path: string, workspace?: string) => Promise<string>;
   writeFile: (path: string, content: string, workspace?: string) => Promise<void>;
-}
-
-async function defaultFileDeps(): Promise<CanvasTableFileDeps> {
-  const ipc = await import("./ipc");
-  return { readFile: ipc.readFile, writeFile: ipc.writeFile };
 }
 
 // ── helpers ─────────────────────────────────────────────────────────
@@ -301,7 +297,7 @@ export async function syncTableToWorkspaceFile(
   const binding = table.binding;
   if (!binding) throw new Error("This table is not bound to a workspace file.");
   if (!workspace) throw new Error("A workspace is required to sync a table file.");
-  const write = deps?.writeFile ?? (await defaultFileDeps()).writeFile;
+  const write = deps?.writeFile ?? writeFile;
   const content = binding.format === "csv" ? tableToCsv(table) : tableToJson(table);
   await write(binding.path, content, workspace);
   return Date.now();
@@ -315,7 +311,7 @@ export async function reloadTableFromWorkspaceFile(
   const binding = table.binding;
   if (!binding) throw new Error("This table is not bound to a workspace file.");
   if (!workspace) throw new Error("A workspace is required to reload a table file.");
-  const read = deps?.readFile ?? (await defaultFileDeps()).readFile;
+  const read = deps?.readFile ?? readFile;
   const content = await read(binding.path, workspace);
   return binding.format === "csv" ? parseCsvToTableData(content, table) : parseJsonToTableData(content, table);
 }

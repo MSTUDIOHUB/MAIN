@@ -1,3 +1,4 @@
+import { executionRecoveryContext } from "./executionRecoveryContext";
 import { projectProviderToolPrefix } from "./providerToolPrefix";
 import { runtimeV2CommandTaskReadyForConclusion } from "../../lib/runtime-v2/completion";
 import { mainOperationProgress } from "../../lib/runtime-v2/mainOperationProgress";
@@ -245,6 +246,9 @@ export function prepareRuntimeV2DecisionInstruction(
   const contractCoverage = aggregate?.strategy === "execute" && executionContract
     ? runtimeV2DirectExecuteContractCoverage(aggregate) : null;
   const playMode = requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "";
+  const recovery = direct && !checked && !canReportValidation && !validationCorrection.active &&
+    aggregate.objective.completionRequirement?.kind === "workspace_change"
+    ? executionRecoveryContext(aggregate, input.command) : "";
   const citations = childCitationInstruction(input);
   const localCheck = aggregate && toolNames.has("run_isolated_test") ? isolatedTestReminder(aggregate) : "";
   return coverage => ({
@@ -261,6 +265,7 @@ export function prepareRuntimeV2DecisionInstruction(
       ].filter(Boolean).join(" ") : "",
       localCheck,
       playMode,
+      recovery,
       suggestChecklist
         ? input.phaseLanguage === "zh"
           ? "对于多步骤工作，首次行动时一并调用 update_tasks，向用户展示简短清单并随进展更新。"

@@ -62,7 +62,7 @@ export type ValidationShellConnector = "start" | "and" | "or" | "sequence";
 export interface ValidationCommandSegment {
   command: string;
   connector: ValidationShellConnector;
-  role: "prelude" | "validator" | "service" | "unknown";
+  role: "prelude" | "validator" | "optional" | "service" | "unknown";
   capability?: FiniteValidationCommandCapability;
 }
 
@@ -245,6 +245,12 @@ export type ValidationCommandRejectionReason =
   | "inline_assertion_missing_failure_semantics"
   | "inline_check_unscoped"
   | "no_validation_segment";
+
+export interface CommandValidationScope {
+  readonly targets: readonly string[];
+  readonly reason?: "optional_script" | "unverified_script" | "scope_changed" | "unrelated_targets";
+  readonly manifestVersion?: string;
+}
 
 export interface ValidationCommandAnalysis {
   command: string;
@@ -498,7 +504,7 @@ export function checkedSourceFiles(command: string, cwd: string, workspace: stri
       return base && checkedPath(base === "." ? path : base.replace(/\/$/, "") + "/" + path);
     };
     if (directory) { base = localPath(directory); continue; }
-    if (segment.role === "prelude") continue;
+    if (segment.role === "prelude" || segment.role === "optional") continue;
     const python = /^python3?\s+-m\s+py_compile\s+(.+)$/.exec(text)?.[1];
     const single = fileCheckCapability(text) && !text.startsWith("tsc --noEmit --project ") &&
       !text.startsWith("dart analyze") && text !== "tsc --noEmit"
@@ -509,7 +515,8 @@ export function checkedSourceFiles(command: string, cwd: string, workspace: stri
       if (path) paths.push(path);
     }
   }
-  return paths.length ? paths : undefined;
+  // Unresolvable explicit paths must not widen a file check to project scope.
+  return segments.some(segment => segment.role === "validator") ? paths : undefined;
 }
 
 function fileCheckCapability(command: string): FiniteValidationCommandCapability | null {
@@ -523,6 +530,19 @@ function fileCheckCapability(command: string): FiniteValidationCommandCapability
   if (checker!.endsWith("-fsyntax-only")) return /\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|m|mm)$/i.test(file) ? "check" : null;
   if (checker!.startsWith("tsc ")) return (checker!.endsWith("--project") ? /\.json$/i : /\.[cm]?tsx?$/i).test(file) ? "typecheck" : null;
   return checker === "swiftc -typecheck" || checker === "dart analyze" ? "typecheck" : "check";
+}
+
+/** A wrapper may delegate to a script whose name has no validator meaning. */
+export function optionalPackageScript(value: string): boolean {
+  const raw = value.trim();
+  return /^(?:npm|pnpm|yarn|bun)(?:\s+[\w.:/@-]+)+$/.test(raw) && /\s--if-present(?:\s|$)/.test(raw);
+}
+
+/** Only a separate, mandatory segment in a fail-fast chain can supply a verdict. */
+function optionalPackageCheck(value: string): boolean {
+  if (!optionalPackageScript(value)) return false;
+  const required = value.trim().replace(/\s--if-present(?=\s|$)/g, "");
+  return !looksLikeServiceSegment(required) && !!classifyFiniteSegment(required).capability;
 }
 
 function classifyFiniteSegment(
@@ -628,6 +648,9 @@ export function analyzeValidationCommand(
         role: "validator" as const,
         capability: classified.capability,
       };
+    }
+    if (segment.connector === "and" && validatorCount > 0 && optionalPackageCheck(segment.command)) {
+      return { ...segment, role: "optional" as const };
     }
     if (segment.connector === "and" && validatorCount > 0 && isPureLiteralStatusOutput(segment.command)) {
       return { ...segment, role: "prelude" as const };

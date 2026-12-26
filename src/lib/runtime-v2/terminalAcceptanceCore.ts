@@ -1,3 +1,4 @@
+import { commandReproductions, type Reproduction } from "./commandReproduction";
 import { isolatedTestHistory, type LocalCheck } from "./isolatedTest";
 import { sameRuntimeV2File } from "./fileIdentity";
 import { currentUnityEditorIssue } from "./unityEditorIssue";
@@ -16,6 +17,7 @@ import {
 } from "./executionContract";
 import { runtimeV2ContractValidationAttempts } from "./executionContractCoverage";
 import {
+  checkedMutationTargets,
   runtimeV2DirectExecuteContractCoverage,
   runtimeV2DirectExecuteReadyForConclusion,
 } from "./executeEvidence";
@@ -96,10 +98,12 @@ export interface RuntimeV2TerminalAcceptanceFacts {
   readonly isolatedTests: readonly LocalCheck[];
   readonly deniedIsolatedProbes?: number;
   readonly automatedValidations: {
+    readonly reproductions?: readonly Reproduction[];
     readonly totalCount: number;
     readonly standaloneNonzeroExitCount?: number;
     readonly currentPassedCount: number;
-    readonly staticChecksOnly?: readonly ("build" | "typecheck" | "lint")[];
+    readonly unscopedPassedCount?: number;
+    readonly staticChecksOnly?: readonly ("build" | "typecheck" | "lint" | "check")[];
     readonly currentFailedCount: number;
     readonly requiredCount: number;
     readonly passedRequiredCount: number;
@@ -225,7 +229,7 @@ function staticChecksOnly(
 ) {
   if (!passed.length) return;
   const commands = scheduledCommandsByKey(state);
-  const kinds = new Set<"build" | "typecheck" | "lint">();
+  const kinds = new Set<"build" | "typecheck" | "lint" | "check">();
   for (const event of passed) {
     const command = commands.get(event.idempotencyKey);
     if (command?.kind !== "execute_validation" || command.payload.toolName !== "run_command") return;
@@ -234,8 +238,8 @@ function staticChecksOnly(
     const { spec } = analyzeValidationCommand(text);
     if (spec?.kind !== "finite_command") return;
     for (const { role, capability } of spec.segments) {
-      if (role === "prelude") continue;
-      if (capability !== "build" && capability !== "typecheck" && capability !== "lint") return;
+      if (role === "prelude" || role === "optional") continue;
+      if (capability !== "build" && capability !== "typecheck" && capability !== "lint" && capability !== "check") return;
       kinds.add(capability);
     }
   }
@@ -371,7 +375,10 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
       validatedMutationVersions: event.validatedMutationVersions,
     }),
   );
-  const currentPassed = currentValidations.filter((event) => event.passed);
+  const reproductions = commandReproductions(aggregate);
+  const currentPassed = currentValidations.filter((event) => event.passed &&
+    (event.authority?.kind !== "direct_execute" || checkedMutationTargets(aggregate, event).length));
+  const unscopedPassedCount = currentValidations.filter(event => event.passed).length - currentPassed.length;
   const currentFailed = currentValidations.filter((event) => !event.passed);
   const passedTargets = [...new Set(
     currentPassed.map((event) => event.presentation?.target?.trim() || "").filter(Boolean),
@@ -567,10 +574,12 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
       event.type === "tool.completed" && isDeniedIsolatedProbe(event) && event.run.runId === aggregate.run?.identity.runId &&
       event.run.attemptId === aggregate.run?.identity.attemptId).length,
     automatedValidations: {
+      ...(reproductions.length ? { reproductions } : {}),
+      ...(unscopedPassedCount ? { unscopedPassedCount } : {}),
       totalCount: allValidationAttempts.length,
       ...(standaloneNonzeroExitCount ? { standaloneNonzeroExitCount } : {}),
       currentPassedCount: currentPassed.length,
-      staticChecksOnly: staticChecksOnly(aggregate, currentPassed),
+      staticChecksOnly: reproductions.length ? undefined : staticChecksOnly(aggregate, currentPassed),
       currentFailedCount: currentFailed.length,
       requiredCount,
       passedRequiredCount,

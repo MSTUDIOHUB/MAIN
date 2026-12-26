@@ -1,3 +1,6 @@
+import { literalInvocation } from "../../lib/runtime-v2/commandReproduction";
+import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
+import { sha256Hex } from "../../lib/sha256";
 import {
   BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES,
   resolveWorkspaceMutationTargets,
@@ -39,6 +42,34 @@ async function observeFileVersions(
   const external = paths.some(isAbsoluteWorkspacePath) && runtimeV2FullAccess(ports, command);
   const authorized = external ? paths : paths.filter(path => !isAbsoluteWorkspacePath(path));
   return new Map(authorized.length ? await observeWorktreeVersions(workspace, authorized, external) : []);
+}
+
+/** Positive observations only. Unknown, oversized, unauthorized and stale
+ * paths cannot create artifact evidence. Never read content into the prompt. */
+export async function commandArtifactObserver(ports: RuntimeV2ExecutionPortsInput, command: RuntimeV2Command) {
+  if (command.kind !== "execute_tool" || command.payload.toolName !== "run_command") return;
+  const workspace = runtimeV2FileRoot(ports, command);
+  const state = aggregateForCurrentTurn(ports);
+  if (!workspace || !state || state.strategy !== "execute" || state.workPlan) return;
+  const inv = literalInvocation(command.payload.arguments as Record<string, unknown> || {}, workspace);
+  if (!inv?.target || inv.outputs.length !== 1 || !latestRuntimeV2WorkspaceChange(state)?.evidence.some(
+      item => item.kind === "mutation" && sameRuntimeV2File(item.target, inv.target!, workspace))) return;
+  const path = inv.outputs[0]!;
+  const observe = async () => {
+    if (runtimeV2ToolCapabilityRestriction(ports, "read_file") || runtimeV2ToolApprovalCapability(ports, "read_file") ||
+        runtimeV2FileRoot(ports, command) !== workspace) return;
+    try {
+      return (await observeFileVersions(ports, workspace, [path], command)).get(path);
+    } catch { return; }
+  };
+  const previousVersion = await observe();
+  if (!previousVersion) return;
+  return async () => {
+    const version = await observe();
+    if (version && version !== previousVersion && version !== "deleted" && version !== "sha256-" + sha256Hex("")) {
+      return { path, previousVersion, version };
+    }
+  };
 }
 
 export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2ExecutionPortsInput, command?: RuntimeV2Command): Promise<{

@@ -149,8 +149,10 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
                 description: "Optional inspection scopes. Add the specific files in targets once known. Reading a sample proves partial coverage only." },
               reason: { type: "string", maxLength: 360,
                 description: "Brief explanation of blocked, failed or skipped work. For no_change explain why inspected targets need no edit." },
+              evidence_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 12,
+                description: "Link one or more actual run_command receipt IDs from the current checklist context. For display only. Omit command and cwd." },
               command: { type: "string", maxLength: 4096,
-                description: "For a command step, give the exact run_command text when known so progress follows its receipt. This field never executes or authorizes it." },
+                description: "Exact single command with its cwd. Never abbreviate or combine separate invocations. Prefer evidence_ids for executed steps." },
               cwd: { type: "string", maxLength: 400, description: "Workspace-relative directory for command, default workspace root." },
               status: {
                 type: "string",

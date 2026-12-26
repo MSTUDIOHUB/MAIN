@@ -2,8 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
-const load = createTsModuleLoader();
+const load = createTsModuleLoader({
+  "@tauri-apps/api/core": {
+    invoke: async () => {
+      throw new Error("unexpected invoke");
+    },
+  },
+  "@tauri-apps/api/event": {
+    listen: async () => () => {},
+  },
+});
 const policy = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
+const { createReasoningOnlyTimer } = load("src/lib/streaming.ts");
 const {
   RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS,
   deriveRuntimeV2ReasoningOnlyTimeoutMs,
@@ -211,4 +221,200 @@ test("remaining deadline bounds derived timeout for cloud and local including su
     }),
     90_000,
   );
+});
+
+test("createReasoningOnlyTimer fires at expected time under constant timeout", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  let firedCount = 0;
+  let firedAt = null;
+  const timer = createReasoningOnlyTimer(100, () => {
+    firedCount += 1;
+    firedAt = Date.now();
+  });
+  t.after(() => timer.clear());
+
+  timer.observe({ reasoningChars: 10, visibleChars: 0, toolCalls: [], finished: false });
+  t.mock.timers.tick(40);
+  timer.observe({ reasoningChars: 25, visibleChars: 0, toolCalls: [], finished: false });
+  t.mock.timers.tick(59);
+  assert.equal(firedCount, 0);
+
+  t.mock.timers.tick(1);
+  assert.equal(firedCount, 1);
+  assert.equal(firedAt, 1_100);
+
+  // Subsequent observations or ticks must not double-fire.
+  timer.observe({ reasoningChars: 40, visibleChars: 0, toolCalls: [], finished: false });
+  t.mock.timers.tick(200);
+  assert.equal(firedCount, 1);
+});
+
+test("createReasoningOnlyTimer smoothly extends budget on mid-stream concurrency increase without firing at stale solo mark", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  let budgetMs = 100;
+  let firedCount = 0;
+  let firedAt = null;
+  const timer = createReasoningOnlyTimer(
+    100,
+    () => {
+      firedCount += 1;
+      firedAt = Date.now();
+    },
+    { resolveTimeoutMs: () => budgetMs },
+  );
+  t.after(() => timer.clear());
+
+  timer.observe({ reasoningChars: 10, visibleChars: 0, toolCalls: [], finished: false });
+  t.mock.timers.tick(40);
+  // 40 / 100 = 0.40 consumed while solo.
+  timer.observe({ reasoningChars: 20, visibleChars: 0, toolCalls: [], finished: false });
+
+  t.mock.timers.tick(10);
+  // Sibling joins: budget jumps 100 -> 250; 10 / 250 = 0.04 -> 0.44 consumed, 0.56 * 250 = 140ms remaining (fires at 1190).
+  budgetMs = 250;
+  timer.observe({ reasoningChars: 30, visibleChars: 0, toolCalls: [], finished: false });
+
+  // Stale solo deadline (t=100) must not fire.
+  t.mock.timers.tick(50);
+  assert.equal(firedCount, 0);
+
+  t.mock.timers.tick(89);
+  assert.equal(firedCount, 0);
+
+  t.mock.timers.tick(1);
+  assert.equal(firedCount, 1);
+  assert.equal(firedAt, 1_190);
+});
+
+test("createReasoningOnlyTimer reconciles and reschedules during a quiet stall when concurrency spikes", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  let budgetMs = 100;
+  let firedCount = 0;
+  let firedAt = null;
+  const timer = createReasoningOnlyTimer(
+    100,
+    () => {
+      firedCount += 1;
+      firedAt = Date.now();
+    },
+    { resolveTimeoutMs: () => budgetMs },
+  );
+  t.after(() => timer.clear());
+
+  timer.observe({ reasoningChars: 10, visibleChars: 0, toolCalls: [], finished: false });
+  // Concurrency spikes while stream emits no further chunks.
+  t.mock.timers.tick(40);
+  budgetMs = 250;
+
+  // Original 100ms timer wakes at t=100, charges 100/250 = 0.40, reschedules for 150ms (t=250).
+  t.mock.timers.tick(60);
+  assert.equal(firedCount, 0);
+
+  t.mock.timers.tick(149);
+  assert.equal(firedCount, 0);
+
+  t.mock.timers.tick(1);
+  assert.equal(firedCount, 1);
+  assert.equal(firedAt, 1_250);
+});
+
+test("createReasoningOnlyTimer preserves remaining normalized budget fraction when contention drops back to solo", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  let budgetMs = 250;
+  let firedCount = 0;
+  let firedAt = null;
+  const timer = createReasoningOnlyTimer(
+    250,
+    () => {
+      firedCount += 1;
+      firedAt = Date.now();
+    },
+    { resolveTimeoutMs: () => budgetMs },
+  );
+  t.after(() => timer.clear());
+
+  timer.observe({ reasoningChars: 10, visibleChars: 0, toolCalls: [], finished: false });
+  // Spend 150ms under contention (150/250 = 0.60 consumed, exceeding the 100ms solo budget).
+  t.mock.timers.tick(150);
+  budgetMs = 100;
+  timer.observe({ reasoningChars: 35, visibleChars: 0, toolCalls: [], finished: false });
+
+  // Must not fire immediately when siblings finish; remaining 0.40 * 100 = 40ms (fires at 1190).
+  assert.equal(firedCount, 0);
+
+  t.mock.timers.tick(39);
+  assert.equal(firedCount, 0);
+
+  t.mock.timers.tick(1);
+  assert.equal(firedCount, 1);
+  assert.equal(firedAt, 1_190);
+});
+
+test("createReasoningOnlyTimer clears cleanly on visible output, tool call progress, or finish", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+
+  // Visible text clears timer.
+  let visibleFired = 0;
+  const visibleTimer = createReasoningOnlyTimer(100, () => {
+    visibleFired += 1;
+  });
+  t.after(() => visibleTimer.clear());
+  visibleTimer.observe({ reasoningChars: 10, visibleChars: 0, toolCalls: [], finished: false });
+  t.mock.timers.tick(50);
+  visibleTimer.observe({ reasoningChars: 20, visibleChars: 1, toolCalls: [], finished: false });
+  t.mock.timers.tick(300);
+  assert.equal(visibleFired, 0);
+
+  // Tool call name or arguments progress clears timer; whitespace-only placeholder does not.
+  let toolFired = 0;
+  const toolTimer = createReasoningOnlyTimer(100, () => {
+    toolFired += 1;
+  });
+  t.after(() => toolTimer.clear());
+  toolTimer.observe({ reasoningChars: 10, visibleChars: 0, toolCalls: [], finished: false });
+  t.mock.timers.tick(40);
+  toolTimer.observe({
+    reasoningChars: 15,
+    visibleChars: 0,
+    toolCalls: [{ id: "tc-blank", name: "  ", arguments: " " }],
+    finished: false,
+  });
+  t.mock.timers.tick(30);
+  toolTimer.observe({
+    reasoningChars: 20,
+    visibleChars: 0,
+    toolCalls: [{ id: "tc-1", name: "read_file", arguments: "" }],
+    finished: false,
+  });
+  t.mock.timers.tick(300);
+  assert.equal(toolFired, 0);
+
+  // Tool call arguments delta alone clears timer.
+  let argFired = 0;
+  const argTimer = createReasoningOnlyTimer(100, () => {
+    argFired += 1;
+  });
+  t.after(() => argTimer.clear());
+  argTimer.observe({ reasoningChars: 10, visibleChars: 0, toolCalls: [], finished: false });
+  t.mock.timers.tick(50);
+  argTimer.observe({
+    reasoningChars: 15,
+    visibleChars: 0,
+    toolCalls: [{ id: "tc-2", name: "", arguments: "{\"path\":" }],
+    finished: false,
+  });
+  t.mock.timers.tick(300);
+  assert.equal(argFired, 0);
+
+  // Finished stream clears timer.
+  let finishedFired = 0;
+  const finishedTimer = createReasoningOnlyTimer(100, () => {
+    finishedFired += 1;
+  });
+  t.after(() => finishedTimer.clear());
+  finishedTimer.observe({ reasoningChars: 10, visibleChars: 0, toolCalls: [], finished: false });
+  t.mock.timers.tick(50);
+  finishedTimer.observe({ reasoningChars: 15, visibleChars: 0, toolCalls: [], finished: true });
+  t.mock.timers.tick(300);
+  assert.equal(finishedFired, 0);
 });

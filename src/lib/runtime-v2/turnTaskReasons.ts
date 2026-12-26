@@ -4,7 +4,7 @@ import { normalizeValidationWorkspaceCwd } from "../validationContract";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets, scheduledCommandsByKey } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import { sameRuntimeV2File } from "./fileIdentity";
-import { legacyTaskNamesCommand } from "./turnTaskCommands";
+import { abbreviatedTaskCommand, legacyTaskNamesCommand } from "./turnTaskCommands";
 import { taskSourceIndex, inspectionCoverage, type TaskSourceIndex } from "./turnTaskTargets";
 import { pendingTurnTaskTargets, taskChangeTargets, type latestTurnTaskReceipt, type RuntimeV2TurnTaskItem } from "./turnTaskReceipt";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
@@ -113,6 +113,10 @@ export function annotateTurnTaskReasons(input: {
     if (task.status === "skipped") return task.reason ? explain("skipped", task.reason) : task;
     if (task.status === "canceled") return explain("canceled", zh ? "本轮已停止，未继续执行" : "Turn stopped before this task finished");
     if ((task.status === "blocked" || task.status === "failed") && task.reason) return explain(task.status, task.reason);
+    if (task.reasonCode === "unverified") return explain("unverified", zh
+      ? "仅有清单自述，尚未关联读取、修改或命令回执" : "Reported complete without linked read, edit or command receipts.");
+    if (task.evidenceIds || abbreviatedTaskCommand(task.command)) return explain("missing_receipt", zh
+      ? "尚未匹配当前版本的完整命令回执" : "No complete set of current command receipts matched.");
     if (task.kind === "inspect" && (task.targets?.length || task.directories?.length)) {
       const { unread, openScopes, inspected } = inspectionCoverage(task, sources);
       const parts = [

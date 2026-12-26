@@ -1,3 +1,4 @@
+import { beginCommandObservation, commandFeedback } from "./executionCommandEvidence";
 import { observeCommandImages, type CommandImageBaseline } from "./executionCommandVisuals";
 import { mainToolReceipts } from "./executionMainPolicy";
 import { resolveRuntimeV2ToolNativeRoot, runtimeV2FullAccessOption } from "./executionFullAccess";
@@ -7,8 +8,6 @@ import { executeBackgroundRunCommand, executeWaitCommandJob } from "./executionC
 import { handleRuntimeV2ToolExecutionFailure } from "./executionToolFailure";
 import { captureCommandFailure, commandReceiptLimit, executeCommandLookup } from "./executionCommandDiagnostics";
 import { executeIsolatedTest } from "./executionIsolatedTest";
-import { analyzeValidationCommand, commandContainsFiniteValidator } from "../../lib/validationContract";
-import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
 import { sha256Hex } from "../../lib/sha256";
 import { withToolPresentation } from "./executionEvidence";
 import { knowledgeSearchTraceFields } from "../../lib/knowledgeReferences";
@@ -82,7 +81,7 @@ import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorConsoleDebugSummary, 
 import { captureRuntimeV2UnityGameView } from "./executionUnityGameView";
 import { RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "../../lib/runtime-v2/executionContract";
 import { executeRuntimeV2FileAssertions } from "./executionFileAssertions";
-import { preflightRuntimeV2ContractValidators, validationCommandFixHint } from "./executionValidationCommand";
+import { preflightRuntimeV2ContractValidators } from "./executionValidationCommand";
 
 export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
   return withRuntimeV2ModelReceipt(ports, {
@@ -313,6 +312,8 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
             allowed: false, reason: rejection, failureKind: "protocol_invalid", reasonCode: "execution_contract_validator_unavailable",
           } });
         }
+        const finishObservation = toolName === "run_command" ? await beginCommandObservation(input, command, approval) : undefined;
+        signal.throwIfAborted();
         const ioStartedAt = input.now();
         let verifiedMcpWriteVersions: readonly { target: string; version: string; previousVersion: string }[] = [];
         let postPlayModeConsole: RuntimeV2PipelineConsoleSample | undefined;
@@ -417,6 +418,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           ? await captureCommandFailure(input, command, consoleReceipt,
               commandReceiptLimit(input, parallelReadCount, admittedReadWindowChars), signal)
           : null;
+        const nativeCommand = toolName === "run_command" ? parseResultRecord(rawOutput) : null;
         const content = failure?.content ?? runtimeV2ToolModelContent(input, toolName, consoleReceipt, { parallelReadCount, maxWindowChars: admittedReadWindowChars });
         const output = consoleVerification?.message ?? (outcome.failureReasonCode === "unity_validation_verdict_unverified"
           ? `The project Editor did not return a verified compilation or test result.\n${content}` : content);
@@ -425,6 +427,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           consoleVerification || outcome.failureReasonCode === "unity_validation_verdict_unverified" ? output : consoleReceipt,
           outcome.status, outcome.failureKind, sourceVersion, diffPreview, outcome.failureReasonCode,
         ), toolName, content, input.context.phaseLanguage, !!connectorTool?.observation, failure);
+        if (finishObservation) completion = await finishObservation(completion, nativeCommand);
         if (completion.type === "tool.completed" && completion.status === "succeeded" &&
             isMainSelfControlToolName(toolName) && runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "built_in") {
           completion = { ...completion, ...mainToolReceipts(toolName, executionArgs, rawOutput) };
@@ -472,35 +475,24 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           output,
         });
         completion = postWrite.completion;
-        // An ordinary command can exit successfully even when its pipeline
-        // hides a failed check. Keep the exit status and the validator's reason.
-        const currentAggregate = aggregateForCurrentTurn(input);
-        const rawShellCommand = String(args.command || "");
-        const shellOnly = command.kind === "execute_tool" && toolName === "run_command"
-          ? analyzeValidationCommand(rawShellCommand).rejectionReason : undefined;
-        const notifyShellOnly = Boolean(
-          shellOnly && (
-            command.phase === "validating" ||
-            shellOnly === "inline_check_unscoped" ||
-            (currentAggregate && latestRuntimeV2WorkspaceChange(currentAggregate) && commandContainsFiniteValidator(rawShellCommand))
-          ),
-        );
         const modelReceiptText = completion.type === "tool.completed" && completion.observedAbsentDeleteTarget
           ? completion.modelContent || postWrite.modelReceiptText : postWrite.modelReceiptText;
         if (completion.type === "validation.completed") {
           input.live.correctiveValidationCommand = null;
           if (postPlayModeConsole) completion = { ...completion, postPlayModeConsole };
         }
+        const scope = completion.type === "validation.completed" ? completion.commandScope : undefined;
+        const inspection = completion.type === "tool.completed" ? completion.commandObservation : undefined;
+        const guidance = commandFeedback(input, command, completion);
         recordToolResultHistory({
           ports: input,
           command,
           toolName,
           target,
           status: semanticStatus,
-          content: notifyShellOnly ? `Shell result only (${shellOnly}). ${validationCommandFixHint(shellOnly!)}\n${modelReceiptText}` : modelReceiptText,
+          content: guidance ? guidance + "\n" + modelReceiptText : modelReceiptText,
           runtimeToolReceipt: authorization.approvalRequiredCapability ? "user_approved" : "executed",
         });
-        const nativeCommand = toolName === "run_command" ? parseResultRecord(rawOutput) : null;
         input.logStoreEvent("runtime_v2_tool_execution_completed", {
           turnId: command.run.turnId,
           runId: command.run.runId,
@@ -510,6 +502,8 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           sessionKey: command.run.sessionKey,
           target: toolName === "knowledge_search" || toolName === "run_command" ? null : target || null,
           status: semanticStatus,
+          ...(inspection ? { inspection: inspection.kind } : {}),
+          ...(scope ? { validationScope: scope.reason || "covered", coveredTargets: scope.targets.length } : {}),
           ioElapsedMs: input.now() - ioStartedAt,
           ...(typeof nativeCommand?.durationMs === "number" ? { processDurationMs: nativeCommand.durationMs } : {}),
           ...(nativeCommand && outcome.failureReasonCode ? { failureReasonCode: outcome.failureReasonCode } : {}),

@@ -30,7 +30,7 @@ export interface RuntimeV2ExecutionAuthorization {
 }
 
 export interface RuntimeV2ChildResult {
-  readonly reasonCode?: "output_truncated";
+  readonly reasonCode?: "output_truncated" | "reasoning_timeout";
   readonly resourceInterruption?: "memory" | "provider_capacity";
   readonly resourceInterruptionReason?: RuntimeV2SubagentResourceReason;
   readonly job: RuntimeV2SubagentJob;
@@ -155,6 +155,8 @@ export interface RuntimeV2LiveExecutionState {
   actionReasoningScope?: string;
   /** Sticky compaction decisions for read-only/analyze transcripts to preserve KV prefix cache. */
   readOnlyCompaction?: import("./readOnlyHistory").ReadOnlyHistoryCompactionState;
+  /** Sticky compaction snapshot for execute/validate/conclude transcripts to preserve KV prefix cache. */
+  executeCompaction?: import("./executionProviderDecisionView").ExecuteHistoryCompactionState;
   /** A different owner, action phase, model, guidance or protocol starts
    * fresh. Never record endpoint identity in durable events. */
   reasoningObservationScope?: string;

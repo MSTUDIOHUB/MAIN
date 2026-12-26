@@ -58,9 +58,17 @@ export type RuntimeV2ChildResponseMode =
   | "action_or_final"
   | "report_required";
 
+export type RuntimeV2ChildOutputRecoveryMode = "disable_reasoning" | "bounded_feedback";
+
 export interface RuntimeV2ChildStepResult extends RuntimeV2NormalizedProviderResult {
-  /** Preserve the negotiated transport when a fresh decision can omit reasoning. */
+  /** Preserve the negotiated transport when a fresh decision can recover from truncation. */
   readonly retryWithoutReasoning?: ProviderTransportAttempt;
+  /** How the retry recovers: switch reasoning off where the adapter can, or
+   * keep the wire request and rely on bounded feedback where it cannot. */
+  readonly outputRecoveryMode?: RuntimeV2ChildOutputRecoveryMode;
+  /** Truncated during private reasoning, before visible prose or any tool call. */
+  readonly reasoningOnlyTruncation?: boolean;
+  readonly truncationReason?: "reasoning_only_timeout" | "reasoning_char_limit" | "output_limit";
 }
 
 /** This instruction stays after source observations and any citation correction.
@@ -85,6 +93,7 @@ export async function requestRuntimeV2ChildStep(input: {
   readonly deadlineAt: number;
   readonly recoveryOccurrence: number;
   readonly retryWithoutReasoning?: ProviderTransportAttempt;
+  readonly outputRecoveryMode?: RuntimeV2ChildOutputRecoveryMode;
 }): Promise<RuntimeV2ChildStepResult> {
   const profile = {
     ...baseProviderProfile(input.ports.get()),
@@ -234,24 +243,28 @@ export async function requestRuntimeV2ChildStep(input: {
               1,
               Math.min(remainingMs, input.deadlineAt - Date.now()),
             );
-            const localReasoningTimeoutMs =
+            // Re-derived while streaming: siblings joining or leaving the lane
+            // change this request's effective throughput after admission.
+            const streamBeganAt = Date.now();
+            const resolveLocalReasoningTimeoutMs =
               localProfile &&
               !input.retryWithoutReasoning &&
               settings.reasoningRequest === "auto" &&
               deriveProviderAdapterCapabilities(settings).reasoningToggle
-                ? deriveRuntimeV2ReasoningOnlyTimeoutMs({
+                ? () => deriveRuntimeV2ReasoningOnlyTimeoutMs({
                     baseTimeoutMs: RUNTIME_V2_SUBAGENT_LOCAL_REASONING_ONLY_TIMEOUT_MS,
                     isLocal: localProfile,
                     activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config)),
                     estimatedInputTokens,
                     contextLimit: budget?.contextLimit,
-                    remainingDeadlineMs: streamTimeoutMs,
+                    remainingDeadlineMs: Math.max(1, streamTimeoutMs - (Date.now() - streamBeganAt)),
                   })
                 : undefined;
+            const localReasoningTimeoutMs = resolveLocalReasoningTimeoutMs?.();
             try {
               return await streamChatCompletion(
                 boundedRequestMessages,
-                input.retryWithoutReasoning
+                input.retryWithoutReasoning && input.outputRecoveryMode !== "bounded_feedback"
                   ? { ...settings, reasoningRequest: "off", preserveAssistantReasoning: false }
                   : settings,
                 {
@@ -308,7 +321,9 @@ export async function requestRuntimeV2ChildStep(input: {
                   timeoutMs: streamTimeoutMs,
                   contextOwnership: "caller",
                   reasoningOnlyCharLimit: localProfile ? 96_000 : null,
-                  ...(localReasoningTimeoutMs ? { reasoningOnlyTimeoutMs: localReasoningTimeoutMs } : {}),
+                  ...(localReasoningTimeoutMs && resolveLocalReasoningTimeoutMs
+                    ? { reasoningOnlyTimeoutMs: localReasoningTimeoutMs, resolveReasoningOnlyTimeoutMs: resolveLocalReasoningTimeoutMs }
+                    : {}),
                   ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
                 },
               );
@@ -383,7 +398,8 @@ export async function requestRuntimeV2ChildStep(input: {
         ).trim();
         const actionText = (wire.actionableContent ?? wire.content ?? streamedText).trim();
         const interruptedReasoning = outputTruncated && wire.clientStopReason !== "action_char_limit" &&
-          (!!wire.reasoningContent?.trim() || wire.clientStopReason === "reasoning_only_timeout") &&
+          (!!wire.reasoningContent?.trim() || wire.clientStopReason === "reasoning_only_timeout" ||
+            wire.clientStopReason === "reasoning_char_limit") &&
           !wire.protocolViolation &&
           !wire.toolCalls.length && !wire.protocolActualToolCalls?.length &&
           wire.streamDiagnostics?.firstToolElapsedMs == null;
@@ -475,14 +491,23 @@ export async function requestRuntimeV2ChildStep(input: {
         const replay = !attempt.textEnvelope && !outputTruncated && !wire.protocolViolation
           ? wire.providerAssistantReplay : undefined;
         const providerToolCallIds = mapProviderToolCallIds(replay, wire.toolCalls, toolCalls);
+        const canRecoverOutput = (reasoningOnly || reviewTextTruncated) &&
+          input.responseMode === "action_or_final" && !input.retryWithoutReasoning;
         return {
           ...normalized,
           visibleText: outputTruncated ? "" : visibleText,
           toolCalls,
-          ...((reasoningOnly || reviewTextTruncated) && input.responseMode === "action_or_final" &&
-              !input.retryWithoutReasoning && settings.reasoningRequest !== "off" &&
-              deriveProviderAdapterCapabilities(settings).reasoningToggle
-            ? { retryWithoutReasoning: attempt } : {}),
+          ...(canRecoverOutput ? {
+            retryWithoutReasoning: attempt,
+            outputRecoveryMode: deriveProviderAdapterCapabilities(settings).reasoningToggle &&
+                settings.reasoningRequest !== "off" ? "disable_reasoning" as const : "bounded_feedback" as const,
+            ...(reasoningOnly ? { reasoningOnlyTruncation: true } : {}),
+          } : {}),
+          ...(outputTruncated ? {
+            truncationReason: wire.clientStopReason === "reasoning_only_timeout" ||
+                wire.clientStopReason === "reasoning_char_limit"
+              ? wire.clientStopReason : "output_limit" as const,
+          } : {}),
           ...(replay ? { providerAssistantReplay: replay } : {}),
           ...(providerToolCallIds ? { providerToolCallIds } : {}),
         };

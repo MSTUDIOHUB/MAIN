@@ -52,8 +52,8 @@ export async function resolveActiveEngineKnowledgeReferences(input: {
   readonly boundPresetId: EngineManualPresetId | null;
   readonly knowledgeBases: readonly KnowledgeBase[];
   readonly explicitReferences?: readonly KnowledgeReference[];
-}, dependencies = {
-  listBases: async () => (await import("./ipc")).knowledgeListBases(),
+}, dependencies: {
+  readonly listBases: () => Promise<readonly KnowledgeBase[]>;
 }): Promise<{
   readonly references: readonly KnowledgeReference[];
   readonly activePresetIds: readonly string[];
@@ -65,7 +65,12 @@ export async function resolveActiveEngineKnowledgeReferences(input: {
   };
   const { boundPresetId } = input;
   if (!boundPresetId) return withoutWorkspaceManual;
-  const bases = await dependencies.listBases().catch(() => input.knowledgeBases);
+  let bases: readonly KnowledgeBase[];
+  try {
+    bases = await dependencies.listBases();
+  } catch {
+    bases = input.knowledgeBases;
+  }
   // Existing message references retain their scope, including those saved by earlier versions of the picker.
   if (explicit.some(ref => bases.some(base => ref.kbId === base.id && base.presetId))) return withoutWorkspaceManual;
   const selected = bases

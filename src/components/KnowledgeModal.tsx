@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { engineManualFamilyId, getEngineManualDetails, isEngineManualIndexed } from "../lib/engineManualDetails";
@@ -471,9 +472,9 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
     const eventName = isEmbed ? "knowledge-embedding-progress" : "knowledge-import-progress";
     let active = true;
     let dispose: (() => void) | undefined;
-    void import("@tauri-apps/api/event").then(({ listen }) => listen<Progress>(eventName, ({ payload }) => {
+    void listen<Progress>(eventName, ({ payload }) => {
       if (active && ((isImport || isEmbed) ? payload.kbId === progressOwner : payload.presetId === progressOwner)) setProgress(payload);
-    })).then((unlisten) => {
+    }).then((unlisten) => {
       if (active) dispose = unlisten;
       else unlisten();
     }).catch(() => {});

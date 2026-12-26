@@ -121,7 +121,7 @@ export function completedRuntimeV2ProviderToolCallIdentities(
     }
     if (message.role !== "tool" || !message.tool_call_id) continue;
     if (effects?.unexecutedToolCallIds?.has(message.tool_call_id)) continue;
-    if (effects?.failedToolCallIds?.has(message.tool_call_id)) continue;
+    if (effects?.failedToolCallIds?.has(message.tool_call_id) || effects?.inconclusiveInspectionIds?.has(message.tool_call_id)) continue;
     const call = callsById.get(message.tool_call_id);
     // The monitored run, active tab, review and model can all change without
     // a mutation in this workspace. A prior snapshot is never current proof.
@@ -503,7 +503,8 @@ export function runtimeV2ProviderExactReadReceipt(
       continue;
     }
     if (message.role !== "tool" || !message.tool_call_id) continue;
-    if (effects?.unexecutedToolCallIds?.has(message.tool_call_id) || effects?.failedToolCallIds?.has(message.tool_call_id)) continue;
+    if (effects?.unexecutedToolCallIds?.has(message.tool_call_id) || effects?.failedToolCallIds?.has(message.tool_call_id) ||
+        effects?.inconclusiveInspectionIds?.has(message.tool_call_id)) continue;
     const call = callsById.get(message.tool_call_id);
     if (!call) continue;
     if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;

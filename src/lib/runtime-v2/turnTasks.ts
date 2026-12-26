@@ -8,9 +8,10 @@ import { workspacePathsReferToSameFile } from "../workspacePaths";
 
 import { projectExecutionTasks, taskVerificationStatus } from "./turnTaskEvidence";
 import { taskSourceIndex } from "./turnTaskTargets";
+import { runtimeV2CommandResults } from "./turnTaskCommands";
 import { annotateTurnTaskReasons } from "./turnTaskReasons";
 import { latestTurnTaskReceipt, stripTaskMarkdown, taskChangeTargets, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
-import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
+import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 export * from "./turnTaskReceipt";
 
 function summarizeSentence(text: string, maxChars = 120): string {
@@ -44,7 +45,7 @@ function projectSubmittedTasks(
   sources?: ReturnType<typeof taskSourceIndex>,
 ): RuntimeV2TurnTaskItem[] {
   const tracked = aggregate.strategy === "execute" || submitted.tasks.some(task =>
-    task.kind || task.command || task.targets?.length || task.directories?.length);
+    task.kind || task.command || task.evidenceIds || task.targets?.length || task.directories?.length);
   return finalizeTaskStatusesOnTerminal(tracked ? projectExecutionTasks(aggregate, submitted, sources) : submitted.tasks, aggregate);
 }
 
@@ -102,7 +103,13 @@ export function formatRuntimeV2TurnTasksAnchor(
   const updateRule = uneditedTargets.length
     ? "Do not call update_tasks again unless the work, targets, or a task status changes."
     : "Do not call update_tasks again unless the work or a task status changes.";
-  return `[turn_tasks_v1] ${submission} Current progress from linked receipts: ${JSON.stringify(projected)}${uneditedNotice} MAIN tracks file targets and exact commands. Keep other steps current with update_tasks as work advances. ${updateRule} Never repeat successful actions for the list.`;
+  const boundary = latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? -1;
+  const links = runtimeV2CommandResults(aggregate).filter(r => r.evidenceId && r.status === "completed" &&
+    r.sequence > boundary).sort((a, b) => a.sequence - b.sequence).slice(-5).map(r => [
+      r.evidenceId, r.cwd.slice(0, 90), r.command.split(/\s+/, 1)[0]!.slice(0, 36),
+    ]);
+  const linkHint = links.length ? " Recent command receipts [id, cwd, executable] for evidence_ids, in order: " + JSON.stringify(links) + "." : "";
+  return `[turn_tasks_v1] ${submission} Current progress from linked receipts: ${JSON.stringify(projected)}${uneditedNotice} MAIN tracks file targets and exact commands. Keep other steps current with update_tasks as work advances. ${updateRule} Never repeat successful actions for the list.${linkHint}`;
 }
 
 function collectActiveExecutionTargets(aggregate: TurnAggregateV1): string[] {

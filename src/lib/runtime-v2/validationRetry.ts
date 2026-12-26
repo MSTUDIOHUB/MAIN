@@ -107,6 +107,7 @@ export function unresolvedDirectChecks(state: TurnAggregateV1) {
     if (!cwd || !command || !args || Object.keys(args).some(key => !["cwd", "workdir", "Cwd", "command", "description", "timeout_ms"].includes(key))) continue;
     const key = validationKey(state, event, commands);
     if (event.passed && authority) {
+      if (event.commandScope && !event.commandScope.targets.length) continue;
       if (event.sequence > mutation.sequence && event.evidence.some(item => item.kind === "validation") &&
           runtimeV2ValidationBoundaryMatchesCurrent({ aggregate: state, targetPaths: authority.targetPaths,
             mutationBoundarySequence: event.mutationBoundarySequence, validatedMutationVersions: event.validatedMutationVersions })) {

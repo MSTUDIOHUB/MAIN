@@ -1,4 +1,5 @@
 import type { EngineManualPresetId } from "./engineManualSkills";
+import { inspectWorkspaceEngineProfile } from "./ipc";
 
 export interface WorkspaceEngineProfile {
   readonly kind: "unity" | "godot" | "unreal" | "uefn";
@@ -22,7 +23,6 @@ export async function resolveWorkspaceEngineProfile(
 ): Promise<WorkspaceEngineProfile | null> {
   if (!workspace?.trim()) return null;
   try {
-    const { inspectWorkspaceEngineProfile } = await import("./ipc");
     return await inspectWorkspaceEngineProfile(workspace, options.contextPaths || [], options.projectRootHint);
   } catch {
     return null;
