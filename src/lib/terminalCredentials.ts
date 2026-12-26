@@ -48,3 +48,12 @@ export function createKnownTerminalCredentialRedactor(values: ReadonlySet<string
     return text;
   };
 }
+
+export function redactPendingReviewSecrets(value: string): string {
+  return String(value || "")
+    .replace(/(authorization\s*:\s*bearer\s+)[^\s;]+/gi, "$1[redacted]")
+    .replace(/(authorization\s*:\s*basic\s+)[A-Za-z0-9+/=]+/gi, "$1[redacted]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s/:@]+):([^\s/@]+)@/gi, "$1[redacted]@")
+    .replace(/((?:api[_-]?key|access[_-]?token|token|password|secret)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s;]+)/gi, "$1[redacted]")
+    .replace(/(--(?:api[_-]?key|access[_-]?token|token|password|secret)(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s;]+)/gi, "$1[redacted]");
+}

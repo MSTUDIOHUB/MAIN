@@ -25,7 +25,7 @@ const target = "Assets/Pool.cs";
 const validator = "npm test";
 const version = (digit) => `sha256-${digit.repeat(64)}`;
 
-function fixture(requirements) {
+function fixture(requirements, completionRequirement = { kind: "workspace_change" }) {
   let state = null;
   function append(type, fields = {}) {
     const sequence = state?.nextSequence ?? 0;
@@ -36,7 +36,7 @@ function fixture(requirements) {
   }
   append("turn.admitted", {
     turn, strategy: "execute", objective: "Repair the source", constraints: [],
-    completionRequirement: { kind: "workspace_change" },
+    completionRequirement,
     acceptanceCriteria: ["Repair is verified"], acceptanceCriterionIds: ["verified"],
     ...(requirements ? { acceptanceEvidenceRequirements: requirements } : {}),
   });
@@ -427,6 +427,21 @@ test("only an identical rejected action that repeats an actual alternative reque
   assert.equal(f.stall(), true);
 });
 
+test("repeating a closed tool surface or invalid arguments after observing the rejection pauses even with deferred siblings", () => {
+  for (const reason of ["tool_surface_rejected", "tool_arguments_rejected"]) {
+    const f = fixture();
+    const blocked = rejectedReceipt("missing", reason, "unavailable_tool");
+    const sibling = { ...rejectedReceipt("other", "provider_batch_predecessor_failed", "load_skill", false),
+      status: "not_executed" };
+    for (let i = 0; i < 6; i++) reject(f, { ...blocked, priorFeedbackObserved: false }, sibling);
+    assert.equal(f.stall(), false);
+    reject(f, blocked, sibling);
+    assert.equal(f.stall(), true);
+    reject(f, { ...blocked, actionIdentity: "new-target" }, sibling);
+    assert.equal(f.stall(), false);
+  }
+});
+
 test("source visibility, mixed rejections and unobserved corrective feedback cannot pause early", () => {
   const visible = rejectedReceipt("same-reread", "source_already_visible", "read_file");
   const legacyVisible = rejectedReceipt("legacy-reread", "already_rejected", "read_file");
@@ -438,7 +453,10 @@ test("source visibility, mixed rejections and unobserved corrective feedback can
   }
 });
 
-test("only consecutive durable stream repetition can pause early, never unrelated failures or a stale prompt marker", async () => {
+for (const [code, reason] of [
+  ["STREAM_VISIBLE_TEXT_REPETITION", "provider_visible_stream_repetition"],
+  ["STREAM_TOOL_CALL_REPETITION", "provider_tool_stream_repetition"],
+]) test(code + " pauses only on consecutive durable observations, never unrelated failures or stale prompt markers", async () => {
   const f = fixture();
   const live = { messages: [] };
   const settle = (failureReasonCode) => {
@@ -446,7 +464,7 @@ test("only consecutive durable stream repetition can pause early, never unrelate
     f.append("command.completed", { idempotencyKey: command.idempotencyKey, status: "failed", failureReasonCode });
   };
   const command = f.schedule();
-  const repetition = Object.assign(new Error("Repeated response"), { code: "STREAM_VISIBLE_TEXT_REPETITION" });
+  const repetition = Object.assign(new Error("Repeated response"), { code });
   const error = providerErrors.classifyAndRecordRuntimeV2ProviderAttemptError({
     error: repetition, textEnvelope: false, attemptVariant: "native_auto", command, live, logStoreEvent() {},
   }).lastError;
@@ -459,9 +477,9 @@ test("only consecutive durable stream repetition can pause early, never unrelate
     },
     commit: async () => {}, signal: async () => {}, publish: async () => {},
   });
-  assert.equal(durableCode, "provider_visible_stream_repetition");
-  assert.match(JSON.stringify(live.messages), /visible_stream_repetition/);
-  const unrelated = new Error("Upstream rejected the request mentioning STREAM_VISIBLE_TEXT_REPETITION.");
+  assert.equal(durableCode, reason);
+  assert.ok(JSON.stringify(live.messages).includes(reason.slice("provider_".length)));
+  const unrelated = new Error("Upstream rejected the request mentioning " + code);
   assert.equal(providerErrors.classifyAndRecordRuntimeV2ProviderAttemptError({
     error: unrelated, textEnvelope: false, attemptVariant: "native_auto", command, live, logStoreEvent() {},
   }).lastError, unrelated, "provider prose cannot become a durable stream repetition fact");
@@ -485,4 +503,16 @@ test("recovery stall blocker explains repeated rejected actions without blaming 
   assert.equal(blocker?.blocker.reasonCode, "recovery_stalled");
   assert.match(blocker?.blocker.message, /重复提交/);
   assert.doesNotMatch(blocker?.blocker.message, /权限|资源/);
+});
+
+test("repeated prose cannot replace an unconfirmed MAIN operation after alternative recovery", () => {
+  const f = fixture(undefined, { kind: "requested_operation", channel: "external",
+    mainOperations: [{ operation: "new_session", excerpt: "Open another conversation" }] });
+  for (let i = 0; i < 3; i++) f.respond({ visibleText: "The session is open." });
+  assert.equal(f.stall(), false);
+  const alternative = f.respond({ visibleText: "The session is open." });
+  assert.equal(alternative.payload.recoveryPressure.stage, "alternative");
+  assert.equal(f.stall(), true);
+  f.respond({ visibleText: "I need the destination workspace." });
+  assert.equal(f.stall(), false);
 });

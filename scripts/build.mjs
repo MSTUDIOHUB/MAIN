@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildFeishuSidecar } from "./build-feishu-sidecar.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -45,5 +44,4 @@ if (viteResult.status !== 0) {
   process.exit(viteResult.status ?? 1);
 }
 
-await buildFeishuSidecar(path.join(rootDir, "src-tauri", "sidecars", "feishu_adapter_sidecar.mjs"));
 console.log("Frontend build completed successfully!");

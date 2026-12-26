@@ -1,3 +1,4 @@
+import { mainOperationProgress } from "./mainOperationProgress";
 import type { TurnAggregateV1 } from "./aggregate";
 import { verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import type { RuntimeV2CompletionRequirement, RuntimeV2ResultKind } from "./contracts";
@@ -46,6 +47,7 @@ export interface RuntimeV2CompletionFacts {
   readonly failedValidationCount: number;
   readonly stalledValidationCount: number;
   readonly hasProviderConclusion: boolean;
+  readonly hasControlAcknowledgement?: boolean;
 }
 
 export interface RuntimeV2CompletionDecision {
@@ -280,7 +282,9 @@ function completedRuntimeV2ActionFacts(
     });
   }
   const operations = new Set([...results.values()].map(result => result.operation));
-  const hasOperation = requirement?.channel === "network" && requirement.targetUrls?.length
+  const hasOperation = requirement?.channel === "external" && requirement.mainOperations?.length
+    ? afterSequence < 0 && mainOperationProgress(aggregate).filter(item => item.confirmed).length === requirement.mainOperations.length
+    : requirement?.channel === "network" && requirement.targetUrls?.length
     ? requirement.targetUrls.every(url => operations.has(url))
     : requirement?.channel === "command" && requirement.action === "git:commit_push" && !requirement.exactCommand
       ? operations.has("commit") && operations.has("push")
@@ -636,7 +640,8 @@ export function decideRuntimeV2TerminalOutcome(
       );
       if (!settled) return null;
     }
-    if (!facts.hasProviderConclusion) return null;
+    if (!facts.hasProviderConclusion && !(facts.hasControlAcknowledgement && commandReady &&
+        requirement?.kind === "requested_operation" && requirement.channel === "external" && requirement.mainOperations?.length)) return null;
     if (hasVerifiedEffect) {
       if (reviewLedger.breaksAcceptance) {
         const blockingDetail = reviewLedger.deferredUnresolvedFindings

@@ -1,3 +1,4 @@
+import { MAIN_CONTROL_TOOLS, MANAGED_SESSION_OPERATIONS } from "../../lib/mainOperations";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions, type TurnCapability } from "../../lib/turnCapabilities";
 import { classifyKnownBuiltInTool, type ToolRiskLevel } from "../../lib/toolCapabilities";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
@@ -33,6 +34,20 @@ export function runtimeV2ForbiddenToolCapability(input: {
   readonly source?: "built_in" | "mcp" | "skill" | null;
   readonly editorObservation?: boolean;
 }): TurnCapability | null {
+  // Managed dispatch is not an opaque shell: the child receives these
+  // exact limits before bootstrap, including future approval requirements.
+  if (input.source === "built_in" && (MANAGED_SESSION_OPERATIONS as readonly string[]).includes(input.toolName)) {
+    return input.restrictions.includes("external_interaction") ? "external_interaction" : null;
+  }
+  const control = input.source === "built_in" && MAIN_CONTROL_TOOLS.get(input.toolName);
+  if (control) {
+    // These calls use narrow host APIs. Connecting an arbitrary configured
+    // server and guiding an existing run remain opaque, unlike a new run.
+    if (control !== "connect_mcp" && control !== "refresh_mcp" && control !== "guide_run") {
+      return input.restrictions.find(item => item === "external_interaction" ||
+        (item === "workspace_read" && (control === "open_file" || control === "refresh_skills"))) ?? null;
+    }
+  }
   const mutation = isWorkspaceMutationToolName(input.toolName);
   const opaque = !mutation && ["shell", "external_write", "browser_control", "desktop_control", "destructive"].includes(input.risk || "");
   for (const restriction of input.restrictions) {

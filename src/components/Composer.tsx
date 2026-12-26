@@ -835,7 +835,14 @@ export default function Composer({
     if (!showUsageTooltip || !isOmlxLocalProfile) {
       setIsOmlxCacheConfirming(false);
     }
-  }, [showUsageTooltip, isOmlxLocalProfile, localProvider, localEndpoint]);
+  }, [showUsageTooltip, isOmlxLocalProfile]);
+
+  // Confirmation and in-flight UI belong only to this connection. Do not
+  // place credentials in a React element key, dataset or diagnostic.
+  useLayoutEffect(() => {
+    setIsOmlxCacheConfirming(false);
+    setIsOmlxCacheClearing(false);
+  }, [activeProfile, localProvider, localEndpoint, localApiKey]);
 
   useEffect(() => {
     if (!showUsageTooltip) return;
@@ -1713,26 +1720,13 @@ export default function Composer({
   const resizeTextarea = useCallback(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
-    const minHeight = textarea.dataset.minComposerHeight
-      ? Number(textarea.dataset.minComposerHeight)
-      : textarea.getBoundingClientRect().height;
+    // Measure the intrinsic height. CSS owns rows, min-height and the
+    // viewport cap, including height-only resizes and zoom changes.
     textarea.style.height = "auto";
-    const maxHeight = Math.round(window.innerHeight * 0.36);
-    const nextHeight = Math.min(Math.max(textarea.scrollHeight, minHeight), maxHeight);
-    textarea.style.height = `${nextHeight}px`;
-    textarea.style.overflowY = textarea.scrollHeight > maxHeight ? "auto" : "hidden";
+    textarea.style.height = `${textarea.scrollHeight}px`;
   }, []);
 
-  const handleTextareaRef = useCallback((node: HTMLTextAreaElement | null) => {
-    textareaRef.current = node;
-    if (!node) return;
-    requestAnimationFrame(() => {
-      node.dataset.minComposerHeight = String(node.getBoundingClientRect().height);
-      resizeTextarea();
-    });
-  }, [resizeTextarea]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     resizeTextarea();
   }, [activeDiffTask, draftInput, resizeTextarea, resolvedComposerFontSize]);
 
@@ -1740,13 +1734,21 @@ export default function Composer({
     const shell = composerShellRef.current;
     if (!shell) return;
     let width = shell.clientWidth;
+    let frame: number | undefined;
     const observer = new ResizeObserver(() => {
-      if (width === shell.clientWidth) return;
-      width = shell.clientWidth;
-      resizeTextarea();
+      if (width === shell.clientWidth || frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (shell !== composerShellRef.current || width === shell.clientWidth) return;
+        width = shell.clientWidth;
+        resizeTextarea();
+      });
     });
     observer.observe(shell);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
   }, [composerShellRef, resizeTextarea]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -2198,7 +2200,7 @@ export default function Composer({
           )}
           <div className="relative">
             <textarea
-              ref={handleTextareaRef}
+              ref={textareaRef}
               data-testid="composer-textarea"
               role={showSkillMenu || showSlashMenu ? "combobox" : undefined}
               aria-haspopup={showSkillMenu || showSlashMenu ? "listbox" : undefined}
@@ -2212,7 +2214,7 @@ export default function Composer({
                   : undefined
               }
               aria-autocomplete={showSkillMenu || showSlashMenu ? "list" : undefined}
-              className="block max-h-[36vh] min-h-[3rem] w-full resize-none overflow-hidden border-none bg-transparent px-4 pb-1.5 pt-2.5 text-[13px] leading-relaxed text-[var(--surface-text)] outline-none placeholder:text-[var(--surface-text-muted)]"
+              className="block max-h-[36vh] min-h-[3rem] w-full resize-none overflow-x-hidden overflow-y-auto border-none bg-transparent px-4 pb-1.5 pt-2.5 text-[13px] leading-relaxed text-[var(--surface-text)] outline-none placeholder:text-[var(--surface-text-muted)]"
               style={{ fontSize: `${resolvedComposerFontSize}px` }}
               rows={activeDiffTask ? 1 : 2}
               placeholder={composerPlaceholder}
@@ -2609,6 +2611,7 @@ export default function Composer({
                           <div className="composer-usage-head">
                             <span className="composer-usage-title">{usageEnglish ? "Context" : "上下文"}</span>
                             <span
+                              data-testid="composer-local-context-percent"
                               className={`composer-usage-pill${
                                 usagePercent > 90 ? " is-danger" : usagePercent >= 75 ? " is-warn" : ""
                               }`}

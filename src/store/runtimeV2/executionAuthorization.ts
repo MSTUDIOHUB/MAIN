@@ -1,3 +1,4 @@
+import { mainToolPolicy } from "./executionMainPolicy";
 import { fullAccessCriticalShellDecision, resolveRuntimeV2FullAccessBuiltIn, resolveRuntimeV2ShellTarget } from "./executionFullAccess";
 import { isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import {
@@ -348,6 +349,8 @@ export async function authorizeToolForCurrentTurn(
     };
   }
   const exposedName = catalogResolution.entry.exposedName;
+  const main = mainToolPolicy(aggregateForCurrentTurn(input), exposedName, args, catalogResolution.entry.source, input);
+  if (main.denial) return { allowed: false, allowExternalLocalRead: false, reason: main.denial };
   if (exposedName === "computer_use") {
     const rejection = desktopControlPreapprovalRejection({ ports: input, command: scopedCall?.command, args });
     if (rejection) return { allowed: false, reason: rejection.reason, allowExternalLocalRead: false };
@@ -401,7 +404,7 @@ export async function authorizeToolForCurrentTurn(
   if (exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL && Object.keys(args).length) {
     return { allowed: false, reason: "The Unity Official MCP setting takes no arguments.", allowExternalLocalRead: false };
   }
-  const approvalRequiredCapability = exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL || exposedName === CREATE_SKILL_TOOL_NAME
+  const approvalRequiredCapability = main.review || exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL || exposedName === CREATE_SKILL_TOOL_NAME
     ? "external_interaction" : runtimeV2ToolApprovalCapability(input, exposedName, args);
   const manualReview = approvalRequiredCapability ? {
     allowed: false as const,

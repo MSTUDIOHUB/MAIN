@@ -406,6 +406,8 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
   const executionProgress = useMemo(() => activeProgressMode === "execution"
     ? buildTurnTaskProgressModel({ tasks: executionSteps }) : null, [activeProgressMode, executionSteps]);
   const appliedCount = executionProgress?.appliedCount ?? 0;
+  const attentionCount = executionProgress ? executionProgress.partialCount + executionProgress.attentionCount +
+    executionProgress.blockedCount + executionProgress.failedCount : 0;
   const progressDetail = executionProgress ? formatTurnTaskDetail(executionProgress, language) : "";
 
   const copy = useMemo(() => ({
@@ -557,7 +559,8 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
   const progressBadge = hasTasks && (
     <span data-testid={activeProgressMode === "execution" ? "execution-capsule-execution-badge" : "execution-capsule-plan-badge"}
       title={progressDetail || copy.taskSummary} className={hasPendingToolReview ? "tool-review-progress" : "theme-plan-pill shrink-0 rounded-full border px-2 py-0.5 text-[10px]"}>
-      {activeProgressMode === "execution" ? copy.steps : copy.tasks} {completedCount + appliedCount}/{progressItems.length}
+      {activeProgressMode === "execution" ? copy.steps : copy.tasks} {completedCount}/{progressItems.length}
+      {attentionCount > 0 && (language === "zh" ? ` · 待处理 ${attentionCount}` : ` · ${attentionCount} unresolved`)}
       {appliedCount > 0 && (language === "zh" ? ` · 已写入 ${appliedCount}` : ` · ${appliedCount} applied`)}
     </span>
   );

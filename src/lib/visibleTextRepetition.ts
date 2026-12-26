@@ -11,7 +11,7 @@ export interface VisibleTextRepetitionMatch {
 
 const MIN_REPETITIONS = 3;
 const MIN_CYCLE_CHARS = 120;
-const MAX_TRAILING_UNITS = 96;
+export const MAX_TRAILING_UNITS = 96;
 const MAX_CYCLE_UNITS = 12;
 const LOW_ENTROPY_TRAILING_CHARS = 240;
 const MAX_LOW_ENTROPY_UNIQUE_CHARS = 4;
@@ -61,12 +61,16 @@ export function detectVisibleTextRepetition(value: string): VisibleTextRepetitio
     }
   }
 
-  const units = splitVisibleTextIntoUnits(value);
+  return detectRepeatedStreamUnits(splitVisibleTextIntoUnits(value));
+}
+
+/** Compare full units, preserving structured argument boundaries. */
+export function detectRepeatedStreamUnits(units: readonly string[]): VisibleTextRepetitionMatch | null {
   const maxWidth = Math.min(MAX_CYCLE_UNITS, Math.floor(units.length / MIN_REPETITIONS));
   for (let width = 1; width <= maxWidth; width += 1) {
     const cycle = units.slice(-width);
     const cycleText = cycle.join("\n");
-    if (cycleText.length < MIN_CYCLE_CHARS) continue;
+    if (cycleText.length < MIN_CYCLE_CHARS && width < MAX_CYCLE_UNITS) continue;
     let matches = true;
     for (let repeat = 2; repeat <= MIN_REPETITIONS; repeat += 1) {
       const previous = units.slice(-width * repeat, -width * (repeat - 1));

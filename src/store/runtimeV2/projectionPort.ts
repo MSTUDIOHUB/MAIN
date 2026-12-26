@@ -389,6 +389,19 @@ export function createRuntimeV2ProjectionPort(
             block.type === "tool" && block.turnId === run.turnId &&
             block.runId === run.runId && block.toolCallId === attachment.toolCallId);
           let insertTaskIndex = toolIndex >= 0 ? toolIndex + 1 : -1;
+          let anchorId = toolIndex >= 0 ? taskFlow[toolIndex].id : null;
+          if (toolIndex >= 0) {
+            while (
+              insertTaskIndex < taskFlow.length &&
+              isValidationVisualSystemBlock(taskFlow[insertTaskIndex]) &&
+              taskFlow[insertTaskIndex]?.turnId === run.turnId &&
+              taskFlow[insertTaskIndex]?.type === "system" &&
+              (taskFlow[insertTaskIndex] as Extract<TaskBlock, { type: "system" }>).validationVisual?.toolCallId === attachment.toolCallId
+            ) {
+              anchorId = taskFlow[insertTaskIndex].id;
+              insertTaskIndex += 1;
+            }
+          }
           if (insertTaskIndex < 0) {
             let lastTurnIndex = -1;
             for (let idx = taskFlow.length - 1; idx >= 0; idx -= 1) {
@@ -409,7 +422,6 @@ export function createRuntimeV2ProjectionPort(
               image: attachment.image,
               ...(attachment.validationVisual ? { validationVisual: attachment.validationVisual } : {}),
             };
-            const anchorId = toolIndex >= 0 ? taskFlow[toolIndex].id : null;
             taskFlow = [...taskFlow.slice(0, insertTaskIndex), captureBlock, ...taskFlow.slice(insertTaskIndex)];
             conversationTurns = conversationTurns.map((turn: any) => {
               if (turn.id !== run.turnId) return turn;

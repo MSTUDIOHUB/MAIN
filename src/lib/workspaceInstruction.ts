@@ -24,7 +24,8 @@ export const WORKSPACE_INSTRUCTION_SOURCES = Object.freeze([
   "plan_adjustment",
   "natural_language_approval",
   "slash_command",
-  "im_adapter",
+  "remote_web",
+  "managed_session",
   "replay",
 ] as const);
 

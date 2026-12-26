@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "./components/ExecutionCapsule.css";
+@import "./components/TurnTaskProgress.css";
 
 html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
   filter: brightness(0);

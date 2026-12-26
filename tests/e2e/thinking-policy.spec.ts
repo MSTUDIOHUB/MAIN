@@ -63,6 +63,7 @@ test("process display ignores legacy hidden policy and keeps process text hierar
   await expect(page.getByTestId("session-recording-switch")).toBeVisible();
   await expect(page.getByTestId("settings-tab-general")).not.toContainText("思考显示");
 
+  await page.getByTestId("settings-tab-appearance").click();
   await page.getByTestId("chat-font-size-slider").fill("18");
   await expect(page.getByText("18 px")).toBeVisible();
   await page.getByTestId("settings-close").click();

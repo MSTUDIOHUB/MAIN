@@ -134,6 +134,7 @@ function createRun(event, runIndex) {
     iterationLimit: asNonNegativeInteger(payload.maxIterations),
     maxIteration: 0,
     providerRequests: 0,
+    ...emptyProviderLatency(),
     providerProtocolFailures: 0,
     providerTransportFailures: 0,
     providerRequestTimeouts: 0,
@@ -281,6 +282,70 @@ function recordToolName(run, name, iteration, commandKind = null) {
 
 const publishedFinalProjectionIds = new WeakMap();
 const openedProviderCommands = new WeakMap();
+const providerTimings = new WeakMap();
+const emptyProviderLatency = () => ({
+  providerDispatches: 0,
+  reasoningOnlyTimeouts: 0,
+  timedReasoningOnlyTimeouts: 0,
+  reasoningOnlyTimeoutMs: 0,
+  reasoningTimeoutsWithoutUsage: 0,
+  reasoningRetryDispatches: 0,
+  timedReasoningRetries: 0,
+  reasoningRetryMs: 0,
+  reasoningFallbackReuses: 0,
+});
+const providerLatencyMetrics = Object.keys(emptyProviderLatency());
+
+// Debug timestamps are seconds. Durations below are per physical request,
+// never accumulated into token usage or presented as Turn wall-clock time.
+// A rotated log can contain just one end of a request.
+function recordProviderLatency(run, { event, payload, timestamp }) {
+  if (event === "store.runtime_v2_context_prepared" && payload.reuseReasoningFallback === true) {
+    run.reasoningFallbackReuses++;
+    return;
+  }
+  const dispatch = event === "store.runtime_v2_provider_request_timing" && payload.stage === "dispatched";
+  const truncated = event === "store.runtime_v2_provider_reasoning_truncated";
+  if (!dispatch && !truncated && event !== "store.runtime_v2_provider_wire_shape" &&
+      event !== "store.runtime_v2_provider_transport_failed") return;
+  const key = asString(payload.commandKey);
+  const at = timestamp && Number.isFinite(Number(timestamp)) ? Math.round(Number(timestamp) * 1000) : null;
+  let timings = providerTimings.get(run);
+  if (!timings) {
+    timings = { current: new Map(), seen: new Set() };
+    providerTimings.set(run, timings);
+  }
+  if (key && at != null) {
+    const identity = JSON.stringify([event, key, at, payload.attempt, payload.dispatchCount]);
+    if (timings.seen.has(identity)) return;
+    timings.seen.add(identity);
+  }
+  if (dispatch) {
+    run.providerDispatches++;
+    const retry = payload.attempt === "reasoning_retry";
+    if (retry) run.reasoningRetryDispatches++;
+    if (key) timings.current.set(key, { at, retry });
+    return;
+  }
+  const start = key && timings.current.get(key);
+  if (key) timings.current.delete(key);
+  const duration = start && start.at != null && at != null && at >= start.at ? at - start.at : null;
+  if (start?.retry && duration != null) {
+    run.timedReasoningRetries++;
+    run.reasoningRetryMs += duration;
+  }
+  if (truncated && payload.clientStopReason === "reasoning_only_timeout") {
+    run.reasoningOnlyTimeouts++;
+    if (duration != null) {
+      run.timedReasoningOnlyTimeouts++;
+      run.reasoningOnlyTimeoutMs += duration;
+    }
+    if (!Number.isFinite(payload.inputTokens) || !Number.isFinite(payload.outputTokens)) {
+      run.reasoningTimeoutsWithoutUsage++;
+    }
+  }
+}
+
 const committedWriteCommandKeys = new WeakMap();
 const committedMutationFileSets = new WeakMap();
 const completedValidationCommands = new WeakMap();
@@ -353,6 +418,7 @@ function applyEventToRun(run, event) {
   const { payload } = event;
   run.endedAt = event.timestamp;
   run.eventCount += 1;
+  recordProviderLatency(run, event);
   run.maxIteration = Math.max(run.maxIteration, asNonNegativeInteger(payload.iteration));
 
   if (event.event === "agent.tool_calls_detected") {
@@ -889,6 +955,7 @@ function buildAggregate(runs) {
     forcedContextPacks: 0,
     actualDroppedMessages: 0,
     providerRequests: 0,
+    ...emptyProviderLatency(),
     providerProtocolFailures: 0,
     providerTransportFailures: 0,
     providerRequestTimeouts: 0,
@@ -981,6 +1048,7 @@ function buildAggregate(runs) {
       "forcedContextPacks",
       "actualDroppedMessages",
       "providerRequests",
+      ...providerLatencyMetrics,
       "providerProtocolFailures",
       "providerTransportFailures",
       "providerRequestTimeouts",

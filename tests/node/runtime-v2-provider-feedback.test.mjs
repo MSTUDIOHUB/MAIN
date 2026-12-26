@@ -302,3 +302,20 @@ test("distinct post-mutation multi-language checks stay in decisionView and alre
   assert.match(dup.feedback, /Finished dev profile/);
   assert.match(dup.feedback, /Shell result only \(pipeline_exit_status_ambiguous\)/);
 });
+
+test("live workbench observations can be repeated without replaying past session effects", () => {
+  const { WORKSPACE_SESSION_READ_TOOL_NAMES, WORKSPACE_SESSION_WRITE_TOOL_NAMES } =
+    load("src/lib/runtime-v2/workspaceReadPolicy.ts");
+  const { runtimeV2ProviderReusableReadReceipt, runtimeV2ProviderCachedReadCanReplay } =
+    load("src/store/runtimeV2/providerReadReceipts.ts");
+  for (const name of [...WORKSPACE_SESSION_READ_TOOL_NAMES, ...WORKSPACE_SESSION_WRITE_TOOL_NAMES]) {
+    const call = { id: "op", name, arguments: {} };
+    const messages = [
+      { role: "assistant", tool_calls: [{ id: "op", function: { name, arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "op", content: JSON.stringify({ ok: true, sessions: [] }) },
+    ];
+    assert.equal(completed(messages).has(identity(call)), WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name), name);
+    assert.equal(runtimeV2ProviderCachedReadCanReplay(call), false, name);
+    assert.equal(runtimeV2ProviderReusableReadReceipt(call, messages), null, name);
+  }
+});

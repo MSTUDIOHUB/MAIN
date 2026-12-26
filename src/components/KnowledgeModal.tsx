@@ -28,6 +28,7 @@ import {
   knowledgeSetEmbeddingConfig,
   type EngineManualPreset,
   type KnowledgeBase,
+  type KnowledgeEmbeddingConfigView,
   type KnowledgeCatalogMatch,
   type KnowledgeSearchHit,
   type KnowledgeSource,
@@ -58,7 +59,8 @@ const COPY = {
       `${chunks} 个分块 · ${chars} 字符${embedded ? ` · ${embedded} 块已向量化` : ""}`,
     inspectPrev: "上一页", inspectNext: "下一页", closePreview: "关闭预览",
     embeddingMenu: "语义向量检索", embeddingTitle: "语义向量检索（可选）",
-    embeddingHint: "支持 OpenAI 兼容 / Ollama / oMLX 的 /v1/embeddings 接口。未配置时继续使用本地 FTS5 BM25 词面检索。",
+    embeddingHint: "生成时会把资料分块发送到已保存的接口。启用后，检索会将查询发到匹配的接口。更换接口请重新填写密钥。没有兼容向量时使用本地全文检索。",
+    embeddingDirty: "请先保存更改，再生成向量。", embeddingForce: "重新生成全部分块",
     embeddingEnable: "启用混合语义检索", embeddingEndpoint: "接口地址（Endpoint）", embeddingModel: "模型名称",
     embeddingApiKey: "API Key（选填）", embeddingKeySaved: "已保存 API Key（留空保持不变）", embeddingClearKey: "清除已保存的 Key",
     embeddingSave: "保存配置", embeddingSaved: "向量配置已保存。", embeddingBuild: "为当前知识库生成向量",
@@ -94,7 +96,8 @@ const COPY = {
       `${chunks} chunks · ${chars} chars${embedded ? ` · ${embedded} embedded` : ""}`,
     inspectPrev: "Previous", inspectNext: "Next", closePreview: "Close preview",
     embeddingMenu: "Semantic embeddings", embeddingTitle: "Semantic embeddings (optional)",
-    embeddingHint: "Supports OpenAI-compatible, Ollama, or oMLX /v1/embeddings endpoints. Uses local FTS5 BM25 when disabled.",
+    embeddingHint: "Building sends chunks to the saved endpoint. Enabled search sends queries to a matching endpoint. Re-enter the key when switching endpoints. Local full-text search works without compatible vectors.",
+    embeddingDirty: "Save the changes before building embeddings.", embeddingForce: "Rebuild all chunks",
     embeddingEnable: "Enable hybrid semantic search", embeddingEndpoint: "Endpoint URL", embeddingModel: "Model name",
     embeddingApiKey: "API key (optional)", embeddingKeySaved: "API key saved (leave blank to keep)", embeddingClearKey: "Clear saved key",
     embeddingSave: "Save settings", embeddingSaved: "Embedding settings saved.", embeddingBuild: "Embed this library",
@@ -378,10 +381,12 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
   const [inspectOffset, setInspectOffset] = useState(0);
   const [notice, setNotice] = useState("");
   const [embEnabled, setEmbEnabled] = useState(false);
-  const [embEndpoint, setEmbEndpoint] = useState("http://127.0.0.1:11434/v1");
+  const [embEndpoint, setEmbEndpoint] = useState("");
   const [embModel, setEmbModel] = useState("");
   const [embApiKey, setEmbApiKey] = useState("");
-  const [embHasKey, setEmbHasKey] = useState(false);
+  const [savedEmbedding, setSavedEmbedding] = useState<KnowledgeEmbeddingConfigView | null>(null);
+  const [forceEmbedding, setForceEmbedding] = useState(false);
+  const embHasKey = savedEmbedding?.hasApiKey && savedEmbedding.endpoint === embEndpoint.trim();
   const [embClearKey, setEmbClearKey] = useState(false);
   const [busy, setBusy] = useState<string | null>("load");
   const [error, setError] = useState("");
@@ -577,18 +582,25 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
     });
   }
 
+  const embeddingDirty = !savedEmbedding || savedEmbedding.enabled !== embEnabled
+    || savedEmbedding.endpoint !== embEndpoint.trim() || savedEmbedding.model !== embModel.trim()
+    || !!embApiKey.trim() || embClearKey;
+
+  function applyEmbeddingConfig(cfg: KnowledgeEmbeddingConfigView) {
+    setSavedEmbedding(cfg);
+    setEmbEnabled(cfg.enabled);
+    setEmbEndpoint(cfg.endpoint);
+    setEmbModel(cfg.model);
+    setEmbApiKey("");
+    setEmbClearKey(false);
+    setForceEmbedding(false);
+  }
+
   function openEmbeddingPanel() {
-    setError("");
-    setNotice("");
-    setPanel("embedding");
-    void knowledgeGetEmbeddingConfig().then((cfg) => {
-      setEmbEnabled(cfg.enabled);
-      setEmbEndpoint(cfg.endpoint || "http://127.0.0.1:11434/v1");
-      setEmbModel(cfg.model);
-      setEmbHasKey(cfg.hasApiKey);
-      setEmbApiKey("");
-      setEmbClearKey(false);
-    }).catch((err) => setError(errorMessage(err, copy)));
+    void perform("embedding-load", async () => {
+      applyEmbeddingConfig(await knowledgeGetEmbeddingConfig());
+      setPanel("embedding");
+    });
   }
 
   function saveEmbeddingSettings(event: FormEvent<HTMLFormElement>) {
@@ -601,16 +613,18 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
         apiKey: embApiKey || undefined,
         clearApiKey: embClearKey,
       });
-      setEmbHasKey(saved.hasApiKey);
-      setEmbApiKey("");
-      setEmbClearKey(false);
+      applyEmbeddingConfig(saved);
+      setInspection(null);
       setNotice(copy.embeddingSaved);
     });
   }
 
   function buildEmbeddings(base: KnowledgeBase) {
+    if (!savedEmbedding || embeddingDirty || !savedEmbedding.enabled) return;
     void perform("embedding", async () => {
-      const updated = await knowledgeGenerateEmbeddings(base.id, false);
+      setInspection(null);
+      const updated = await knowledgeGenerateEmbeddings(base.id, forceEmbedding, savedEmbedding);
+      setForceEmbedding(false);
       upsertBase(updated);
       setNotice(copy.embeddingDone);
     });
@@ -750,20 +764,25 @@ function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen
                 <h4 className="knowledge-section-label">{copy.embeddingTitle}</h4>
                 <p className="knowledge-muted">{copy.embeddingHint}</p>
                 <label className="knowledge-checkbox-row">
-                  <input type="checkbox" checked={embEnabled} onChange={(e) => setEmbEnabled(e.target.checked)} />
+                  <input disabled={!!busy} type="checkbox" checked={embEnabled} onChange={(e) => setEmbEnabled(e.target.checked)} />
                   <span>{copy.embeddingEnable}</span>
                 </label>
-                <label>{copy.embeddingEndpoint}<input type="url" value={embEndpoint} placeholder="http://127.0.0.1:11434/v1" onChange={(e) => setEmbEndpoint(e.target.value)} /></label>
-                <label>{copy.embeddingModel}<input value={embModel} placeholder="bge-m3 / nomic-embed-text" onChange={(e) => setEmbModel(e.target.value)} /></label>
-                <label>{copy.embeddingApiKey}<input type="password" value={embApiKey} placeholder={embHasKey ? copy.embeddingKeySaved : ""} onChange={(e) => setEmbApiKey(e.target.value)} /></label>
+                <label>{copy.embeddingEndpoint}<input disabled={!!busy} type="url" value={embEndpoint} placeholder="http://127.0.0.1:11434/v1" onChange={(e) => { setEmbEndpoint(e.target.value); setEmbClearKey(false); }} /></label>
+                <label>{copy.embeddingModel}<input disabled={!!busy} value={embModel} placeholder="bge-m3 / nomic-embed-text" onChange={(e) => setEmbModel(e.target.value)} /></label>
+                <label>{copy.embeddingApiKey}<input disabled={!!busy} type="password" value={embApiKey} placeholder={embHasKey ? copy.embeddingKeySaved : ""} onChange={(e) => { setEmbApiKey(e.target.value); setEmbClearKey(false); }} /></label>
                 {embHasKey && <label className="knowledge-checkbox-row">
-                  <input type="checkbox" checked={embClearKey} onChange={(e) => setEmbClearKey(e.target.checked)} />
+                  <input disabled={!!busy} type="checkbox" checked={embClearKey} onChange={(e) => { setEmbClearKey(e.target.checked); setEmbApiKey(""); }} />
                   <span>{copy.embeddingClearKey}</span>
                 </label>}
+                {embeddingDirty ? <p className="knowledge-muted" role="status">{copy.embeddingDirty}</p>
+                  : embEnabled && <label className="knowledge-checkbox-row">
+                    <input type="checkbox" disabled={!!busy} checked={forceEmbedding} onChange={(e) => setForceEmbedding(e.target.checked)} />
+                    <span>{copy.embeddingForce}</span>
+                  </label>}
                 <div className="knowledge-form-actions">
                   <button type="button" className="knowledge-button" disabled={!!busy} onClick={() => selectPanel(null)}>{copy.cancel}</button>
                   <button type="submit" className="knowledge-button" disabled={!!busy}>{copy.embeddingSave}</button>
-                  <button type="button" className="knowledge-button knowledge-primary" disabled={!!busy || !personalBase.sourceCount || !embEnabled || !embModel.trim()} onClick={() => buildEmbeddings(personalBase)}>{copy.embeddingBuild}</button>
+                  <button type="button" className="knowledge-button knowledge-primary" disabled={!!busy || embeddingDirty || !personalBase.sourceCount || !embEnabled || !embModel.trim()} onClick={() => buildEmbeddings(personalBase)}>{copy.embeddingBuild}</button>
                 </div>
               </form>}
               {panel === "web" && busy !== "web" && <WebImportForm key={personalBase.id} copy={copy} onCancel={() => selectPanel(null)}

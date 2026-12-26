@@ -1859,10 +1859,15 @@ export function loadProjectSessionPage(
   });
 }
 
-export function deleteProjectSession(workspace: string, sessionId: number | string): Promise<any[]> {
+export function deleteProjectSession(workspace: string, sessionId: number | string, guard?: {
+  expectedRevision: number; expectedEpoch: string; isCurrent: () => boolean;
+}): Promise<any[]> {
   const ownerKey = projectSessionOwnerKey(workspace, sessionId);
   return projectSessionMutations.delete(ownerKey, async () => {
-    const sessions = await invoke<any[]>("delete_project_session", { workspace, sessionId });
+    if (guard && !guard.isCurrent()) throw new Error("Session changed before deletion.");
+    const sessions = await invoke<any[]>("delete_project_session", { workspace, sessionId,
+      ...(guard && { expectedRevision: guard.expectedRevision, expectedEpoch: guard.expectedEpoch }),
+    });
     clearProjectSessionRevision(ownerKey);
     rememberProjectSessionList(workspace, sessions);
     return sessions;
@@ -2090,8 +2095,8 @@ export function knowledgeSetEmbeddingConfig(input: {
   return invoke<KnowledgeEmbeddingConfigView>("knowledge_set_embedding_config", input);
 }
 
-export function knowledgeGenerateEmbeddings(kbId: string, force = false): Promise<KnowledgeBase> {
-  return invoke<KnowledgeBase>("knowledge_generate_embeddings", { kbId, force });
+export function knowledgeGenerateEmbeddings(kbId: string, force: boolean, expectedConfig: KnowledgeEmbeddingConfigView): Promise<KnowledgeBase> {
+  return invoke<KnowledgeBase>("knowledge_generate_embeddings", { kbId, force, expectedConfig });
 }
 
 export function knowledgeRebuildBase(kbId: string): Promise<KnowledgeBase> {

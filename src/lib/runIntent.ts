@@ -107,13 +107,15 @@ export interface RunIntentResolution {
   controlAction?: RunIntentControlAction;
 }
 
+export const SEMANTIC_WORK_TYPES = ["answer", "investigate", "operate", "implement", "plan"] as const;
 export const SEMANTIC_ANSWER_FORMATS = ["answer", "analysis", "summary", "report", "plan", "canvas"] as const;
 
 /** Task semantics describe the current request, never permission or completion. */
 export interface SemanticTaskIntent {
+  mainOperations?: readonly import("./mainOperations").MainOperationGoal[];
   clarification?: import("./turnClarification").TurnClarification;
   objective: string;
-  workType: "answer" | "investigate" | "implement" | "operate" | "plan";
+  workType: typeof SEMANTIC_WORK_TYPES[number];
   answerFormat: typeof SEMANTIC_ANSWER_FORMATS[number];
   /** Named files whose current contents can settle a conditional edit. */
   conditionalTargets?: readonly string[];
@@ -462,17 +464,6 @@ export function looksLikeExplicitWorkspaceMutationRequest(input: string): boolea
       (matchesAny(clause, DIRECT_WORKSPACE_MUTATION_PATTERNS) ||
         (hasTarget && matchesAny(clause, STRONG_EXECUTE_PATTERNS)));
   });
-}
-
-const MAIN_SELF_CONTROL_ACTION_RE = /\b(?:create_skill|create_workspace_session|send_workspace_session_message|cancel_workspace_session)\b|(?:请\s*|帮我\s*)?(?:创建|新建|生成|编写|保存|注册|制作)[^。.!！？?\n]{0,40}?(?:skill|技能)|\b(?:create|new|write|save|build|register)\s+(?:[a-z0-9_'"-]+\s+){0,4}?skill\b|(?:请\s*|帮我\s*)?(?:创建|新建|开启|开|启动|派发|取消|停止)(?:一个|多个|几个|新的|并行|子|工作区)?(?:对话|会话|线程)|\b(?:create|open|start|launch|spawn|send|cancel|stop)\s+(?:a\s+|new\s+|multiple\s+|parallel\s+)*(?:workspace\s+)?(?:sessions?|conversations?|threads?)\b/i;
-const MAIN_SELF_CONTROL_QUESTION_EXCLUSION_RE = /^(?:请问|是否|有没有|能不能|可不可以|怎么|如何|为什么|说明|解释)|^(?:does|can|could|how|why|what|whether|if|explain|describe)\b|[？?]\s*$/i;
-
-export function looksLikeMainSelfControlActionRequest(input: string): boolean {
-  const normalizedInput = normalizeInput(input);
-  if (!normalizedInput || MAIN_SELF_CONTROL_QUESTION_EXCLUSION_RE.test(normalizedInput)) return false;
-  if (matchesAny(normalizedInput, STRONG_PLAN_PATTERNS)) return false;
-  if (hasReadOnlyWorkspaceConstraint(normalizedInput)) return false;
-  return MAIN_SELF_CONTROL_ACTION_RE.test(normalizedInput);
 }
 
 const COMPLEX_IMPLEMENTATION_PATTERNS = [
@@ -1639,8 +1630,6 @@ export function resolveTurnRunIntent(
   const hasStrongExecuteSignal =
     looksLikeExplicitShellCommandInput(normalizedInput) ||
     looksLikeExplicitWorkspaceMutationRequest(normalizedInput) ||
-    (!hasReadOnlyWorkspaceConstraint(normalizedInput) &&
-      looksLikeMainSelfControlActionRequest(normalizedInput)) ||
     (isWorkspaceTurn && !hasReadOnlyWorkspaceConstraint(normalizedInput) &&
       workspaceMutationRequestClauses(normalizedInput).some((clause) =>
         WORKSPACE_MUTATION_TARGET_RE.test(clause) &&

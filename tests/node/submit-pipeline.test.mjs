@@ -169,8 +169,6 @@ function baseEnvelopeState(overrides = {}) {
     attachedFiles: ["/tmp/notes.md"],
     currentWorkspace: "/tmp/main-project",
     currentSessionId: 7,
-    feishuLinkedSessionId: null,
-    feishuLinkedContext: null,
     preferredResponseLanguage: "zh",
     workspaceContentVersion: 3,
     config: {
@@ -218,13 +216,7 @@ test("submit input envelope resolves snapshots and parent turns", () => {
   assert.equal(envelope.hasSupplementalInput, true);
 });
 
-test("submit input envelope preserves hidden language and linked Feishu context", () => {
-  const linkedContext = {
-    adapter: "feishu",
-    chatId: "chat-1",
-    userId: "user-1",
-    userName: "Ada",
-  };
+test("submit input envelope preserves hidden language", () => {
   const envelope = buildSubmitInputEnvelope({
     text: "please answer in English",
     options: {
@@ -233,8 +225,6 @@ test("submit input envelope preserves hidden language and linked Feishu context"
     },
     state: baseEnvelopeState({
       preferredResponseLanguage: "zh",
-      feishuLinkedSessionId: 7,
-      feishuLinkedContext: linkedContext,
     }),
     cache: {},
   });
@@ -242,7 +232,6 @@ test("submit input envelope preserves hidden language and linked Feishu context"
   assert.equal(envelope.isHidden, true);
   assert.equal(envelope.createVisibleTurnForHiddenMessage, true);
   assert.equal(envelope.preferredLanguage, "zh");
-  assert.deepEqual(envelope.remoteFeishu, linkedContext);
 });
 
 test("submit pipeline reuses awaiting-choice turns only with exact request identity and option", () => {
@@ -1918,7 +1907,7 @@ test("preflight resume options preserve original options and force skip intent r
   assert.equal(options.intentSummary, "执行：修复文件");
 });
 
-test("resolveSubmitPreflightEffectAction promotes open-workspace analyze to execute unless explicitly constrained", () => {
+test("resolveSubmitPreflightEffectAction preserves open-workspace investigation even without an explicit ban", () => {
   const makeEffect = (overrides = {}) => ({
     request: { hasWorkspace: true, explicitIntent: undefined, ...overrides.request },
     originalText: "推进M4阶段的开发",
@@ -1947,7 +1936,7 @@ test("resolveSubmitPreflightEffectAction promotes open-workspace analyze to exec
 
   const promoted = runCase({ intent: "analyze", confidence: 0.8, semantic: baseSemantic });
   assert.equal(promoted.kind, "resume");
-  assert.equal(promoted.options.resolvedIntent, "execute");
+  assert.equal(promoted.options.resolvedIntent, "analyze");
 
   const forbidden = runCase({
     intent: "analyze", confidence: 0.9,

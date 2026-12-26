@@ -181,10 +181,14 @@ export function boundRuntimeV2ProviderToolCalls(
   }
   const hasMixedSpawn =
     calls.some((call) => call.name === "spawn_subagent") &&
-    calls.some((call) => FILE_EDIT_TOOL_NAMES.has(call.name)) &&
+    (calls.some((call) => FILE_EDIT_TOOL_NAMES.has(call.name)) ||
+      calls.some((call) => call.name === "run_command")) &&
+    !(calls.some((call) => FILE_EDIT_TOOL_NAMES.has(call.name)) &&
+      calls.some((call) => call.name === "run_command")) &&
     calls.every((call) =>
       call.name === "spawn_subagent" ||
       FILE_EDIT_TOOL_NAMES.has(call.name) ||
+      call.name === "run_command" ||
       isRuntimeV2ReadOnlyToolCall(call)
     );
   if (hasMixedSpawn) {
@@ -196,6 +200,7 @@ export function boundRuntimeV2ProviderToolCalls(
       options,
     );
     const hasWaitInAccepted = primaryResult.accepted.some((call) => call.name === "wait_subagents");
+    const acceptedHasShell = primaryResult.accepted.some((call) => call.name === "run_command");
     const acceptedMutationTargets = primaryResult.accepted.flatMap((call) =>
       FILE_EDIT_TOOL_NAMES.has(call.name)
         ? resolveWorkspaceMutationTargets(call.name, call.arguments)
@@ -214,6 +219,17 @@ export function boundRuntimeV2ProviderToolCalls(
       hasEligibleSpawn = true;
       if (attemptedIdentities.has(identity) || seenSpawnIds.has(identity)) return;
       hasNovelSpawn = true;
+      if (acceptedHasShell) {
+        const accessMode = String(call.arguments.access_mode || "").trim().toLowerCase();
+        const taskKind = String(call.arguments.task_kind || "").trim().toLowerCase();
+        const explicitReadOnly =
+          accessMode === "read" ||
+          (accessMode === "" && (taskKind === "investigate" || taskKind === "review"));
+        if (!explicitReadOnly || taskKind === "implement") {
+          hasOverlappingNovelSpawn = true;
+          return;
+        }
+      }
       if (acceptedMutationTargets.length > 0) {
         const spawnPaths = spawnSubagentDeclaredPaths(call);
         if (spawnPaths.length === 0 || !areRuntimeV2SubagentWriteScopesDisjoint(spawnPaths, acceptedMutationTargets)) {
@@ -236,7 +252,7 @@ export function boundRuntimeV2ProviderToolCalls(
           selection: "collaboration_batch",
         };
       }
-      if (!hasOverlappingNovelSpawn) {
+      if (!hasOverlappingNovelSpawn || acceptedHasShell) {
         const acceptedPrimary = new Set(primaryResult.accepted);
         return {
           accepted: calls.filter((call) => acceptedPrimary.has(call)),

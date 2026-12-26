@@ -1,3 +1,4 @@
+import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS } from "./mainOperations";
 import {
   ENABLE_UNITY_OFFICIAL_MCP_TOOL,
   RUNTIME_V2_EDITOR_READ_TOOL_NAMES,
@@ -49,5 +50,7 @@ const WORKSPACE_REQUIRED_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 export function builtInToolRequiresWorkspace(name: string): boolean {
-  return WORKSPACE_REQUIRED_TOOL_NAMES.has(name);
+  const operation = MAIN_CONTROL_TOOLS.get(name);
+  if (operation) return MAIN_CONTROL_CATALOG[operation].workspaceRequired;
+  return name !== "inspect_main" && WORKSPACE_REQUIRED_TOOL_NAMES.has(name);
 }

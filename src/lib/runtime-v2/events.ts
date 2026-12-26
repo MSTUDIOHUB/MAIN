@@ -158,6 +158,10 @@ export type RuntimeV2Event =
       readonly status: "succeeded" | "failed" | "blocked";
       readonly effectKind?: RuntimeV2ToolEffectKind;
       readonly operationName?: string;
+      readonly mainOperation?: import("../mainOperations").MainOperationReceipt;
+      readonly sessionResults?: readonly import("../mainOperations").MainResultReceipt[];
+      /** A live request for user input never settles the delegated run. */
+      readonly sessionWaits?: readonly import("../mainOperations").MainSessionRun[];
       /** Fingerprint of an attempted command's failure for recovery only. */
       readonly diagnosticVersion?: string;
       readonly editorConsole?: import("./editorConsoleEvidence").RuntimeV2EditorConsoleEvidence;

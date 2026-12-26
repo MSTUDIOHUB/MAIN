@@ -27,10 +27,10 @@ import type {
   RemoteSessionTarget,
 } from "./protocol";
 
-const LOCAL_REASONING_MODES = new Set<string>(["auto", "on", "off"]);
-const LOCAL_REASONING_EFFORTS = new Set<string>(["auto", "low", "medium", "high", "xhigh"]);
-const RESPONSES_REASONING_EFFORTS = new Set<string>(["none", "minimal", "low", "medium", "high", "xhigh"]);
-const KIMI_REASONING_EFFORTS = new Set<string>(["low", "high", "xhigh"]);
+export const LOCAL_REASONING_MODES = new Set<string>(["auto", "on", "off"]);
+export const LOCAL_REASONING_EFFORTS = new Set<string>(["auto", "low", "medium", "high", "xhigh"]);
+export const RESPONSES_REASONING_EFFORTS = new Set<string>(["none", "minimal", "low", "medium", "high", "xhigh"]);
+export const KIMI_REASONING_EFFORTS = new Set<string>(["low", "high", "xhigh"]);
 
 const MAX_IDEMPOTENCY_ENTRIES = 200;
 
@@ -74,7 +74,7 @@ export interface RemoteBridgeHost {
     webSearchEnabled?: boolean;
     preferSubagents?: boolean;
     knowledgeReferences?: { kbId: string; indexRevision: string }[];
-    source: "im_adapter" | "custom_reply" | "plan_adjustment";
+    source: "remote_web" | "custom_reply" | "plan_adjustment";
     clientSubmissionId?: string;
     dispatchHints?: Record<string, unknown>;
   }) => Promise<{ accepted: boolean; reason?: string; disposition?: string }>;
@@ -223,7 +223,7 @@ export class RemoteCommandBridge {
         }
         const acceptance = await this.host.acceptWorkspaceInstruction({
           text,
-          source: "im_adapter",
+          source: "remote_web",
           contextMentions: cmd.contextMentions ?? [],
           attachedFiles: cmd.attachedFiles ?? [],
           images: cmd.images,

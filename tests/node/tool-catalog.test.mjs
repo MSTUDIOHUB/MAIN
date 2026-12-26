@@ -296,3 +296,58 @@ test("unknown tool names fail closed instead of falling through to another sourc
     requestedName: "does_not_exist",
   });
 });
+
+test("executeToolSearch uses catalog IDF so ubiquitous domain words do not unlock unrelated session tools", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const load = createTsModuleLoader();
+  const { executeToolSearch, clearUnlockedToolsForSession } = load("src/lib/toolSearch.ts");
+  const def = (name, description) => ({
+    type: "function",
+    function: { name, description, parameters: { type: "object", properties: {} } },
+  });
+  const toolCatalog = buildToolCatalog({
+    builtInDefinitions: [
+      def("read_file", "Read a workspace file."),
+      def("write_file", "Write a workspace file."),
+      def("grep_search", "Search workspace files."),
+      def("glob_search", "Find workspace files."),
+      def("run_command", "Run a command in the workspace."),
+      def("apply_patch", "Patch a workspace file."),
+      def("delete_workspace_path", "Delete a workspace path."),
+      def("record_execution_contract", "Record execution contract changes and validations for this workspace."),
+      def("list_workspace_sessions", "List workspace sessions."),
+      def("read_workspace_session", "Read a workspace session transcript."),
+      def("search_workspace_sessions", "Search workspace sessions."),
+      def("monitor_workspace_sessions", "Monitor parallel workspace sessions."),
+      def("create_workspace_session", "Create a new workspace session."),
+      def("send_workspace_session_message", "Send a message to a workspace session."),
+      def("cancel_workspace_session", "Cancel a workspace session."),
+      def("browser_evaluate", "Evaluate a browser page with Playwright."),
+    ],
+  });
+
+  const sessionKey = "idf-test-session";
+  clearUnlockedToolsForSession?.(sessionKey);
+  const noisy = JSON.parse(executeToolSearch(
+    { query: "dependency workspace edit contract install pnpm lockfile", limit: 10 },
+    { sessionKey, toolCatalog },
+  ));
+  assert.equal(
+    noisy.newlyUnlocked.some((name) => name.includes("workspace_session")),
+    false,
+    `ubiquitous 'workspace' must not unlock session tools, got: ${noisy.newlyUnlocked.join(", ")}`,
+  );
+  assert.ok(noisy.newlyUnlocked.includes("record_execution_contract"));
+
+  const connectedWords = JSON.parse(executeToolSearch({ query: "新建会话" }, { sessionKey: "zh-continuous", toolCatalog }));
+  assert.ok(connectedWords.newlyUnlocked.includes("create_workspace_session"));
+  assert.ok(!connectedWords.newlyUnlocked.includes("cancel_workspace_session"));
+  for (const query of ["session", "parallel workspace session", "create_workspace_session", "会话", "list sessions"]) {
+    const key = `idf-ok-${query}`;
+    const res = JSON.parse(executeToolSearch({ query, limit: 10 }, { sessionKey: key, toolCatalog }));
+    assert.ok(
+      res.newlyUnlocked.some((name) => name.includes("workspace_session")),
+      `query "${query}" should still unlock matching session tools`,
+    );
+  }
+});

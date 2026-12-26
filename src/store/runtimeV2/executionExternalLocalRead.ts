@@ -1,3 +1,4 @@
+import { captureMainReviewTarget, type MainReviewTarget } from "./executionMainReview";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import type {
   RuntimeV2Command,
@@ -68,6 +69,7 @@ export type RuntimeV2ToolAuthorizationResolution =
   | {
       readonly allowed: true;
       readonly authorization: RuntimeV2ToolAuthorizationResult;
+      readonly mainReview?: MainReviewTarget;
     }
   | {
       readonly allowed: false;
@@ -89,6 +91,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   readonly signal?: AbortSignal;
 }): Promise<RuntimeV2ToolAuthorizationResolution> {
   input.signal?.throwIfAborted();
+  let mainReview: MainReviewTarget | undefined;
   let authorization = await authorizeToolForCurrentTurn(
     input.ports,
     input.toolName,
@@ -117,6 +120,8 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
         ),
       };
     }
+    mainReview = await captureMainReviewTarget(input.toolName, input.args, input.ports.context.runWorkspace ?? "", input.ports.get);
+    input.signal?.throwIfAborted();
     const review = await requestRuntimeV2ToolPermission({
       ports: input.ports,
       command: input.command,
@@ -226,7 +231,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
     }
   }
   if (authorization.allowed) {
-    return { allowed: true, authorization };
+    return { allowed: true, authorization, ...(mainReview ? { mainReview } : {}) };
   }
 
   const matchedRule = authorization.shellPermissionDecision?.matchedRule || "";

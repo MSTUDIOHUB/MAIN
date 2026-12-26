@@ -1,3 +1,4 @@
+import { commandVisualCandidates, verifiedCommandImage, type CommandImageBaseline } from "./executionCommandVisuals";
 import { readWorkspaceImage } from "../../lib/ipc";
 import { isProviderImageContentCompatibilityErrorMessage, type CompatibilityMessage } from "../../lib/providerCompatibility";
 import { runtimeV2WorkspaceChangeReceipts, type RuntimeV2Command, type TurnAggregateV1 } from "../../lib/runtime-v2";
@@ -5,6 +6,7 @@ import type { UserContextItem } from "../../lib/userContextItems";
 import {
   buildValidationVisualEvidence,
   getValidationVisualSourceByTool,
+  isSupportedValidationImageDataUrl,
   normalizeValidationScreenshotPath,
   VALIDATION_VISUAL_THUMBNAIL_DIMENSIONS,
   type ValidationVisualEvidence,
@@ -25,6 +27,8 @@ import {
 } from "./executionUnityGameView";
 
 const MAX_VISUAL_DATA_URL_CHARS = 7_000_000;
+const MAX_COMMAND_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_PENDING_VISUAL_PROJECTIONS = 24;
 
 export interface RuntimeV2ProjectedVisualAttachment {
   readonly variant: "unity_game_view_capture" | "validation_visual_capture";
@@ -35,12 +39,46 @@ export interface RuntimeV2ProjectedVisualAttachment {
 
 export interface RuntimeV2ValidationVisualCapture {
   readonly command: Pick<RuntimeV2Command, "run" | "idempotencyKey">;
-  readonly sourceTool: "browser_evaluate" | "computer_use";
+  readonly sourceTool: "browser_evaluate" | "computer_use" | "command_screenshot";
   readonly screenshotPath: string;
   readonly imageDataUrl: string;
   readonly thumbnailDataUrl?: string;
   readonly evidence?: ValidationVisualEvidence;
   sent?: true;
+}
+
+function recordVisualFileMtime(ports: RuntimeV2ExecutionPortsInput, relativePath: string, mtimeMs: number) {
+  if (!Number.isFinite(mtimeMs) || mtimeMs <= 0) return;
+  if (!ports.live.capturedVisualFileMtimes) {
+    ports.live.capturedVisualFileMtimes = new Map<string, number>();
+  }
+  const previous = ports.live.capturedVisualFileMtimes.get(relativePath) ?? 0;
+  if (mtimeMs > previous) {
+    ports.live.capturedVisualFileMtimes.set(relativePath, mtimeMs);
+  }
+}
+
+function recordPendingVisualProjection(
+  ports: RuntimeV2ExecutionPortsInput,
+  capture: RuntimeV2ValidationVisualCapture,
+) {
+  if (!ports.live.pendingValidationVisualProjections) {
+    ports.live.pendingValidationVisualProjections = [];
+  }
+  const queue = ports.live.pendingValidationVisualProjections;
+  const key = capture.evidence?.id ?? `${capture.sourceTool}:${capture.command.idempotencyKey}:${capture.screenshotPath}`;
+  const existingIndex = queue.findIndex((item) => {
+    const itemKey = item.evidence?.id ?? `${item.sourceTool}:${item.command.idempotencyKey}:${item.screenshotPath}`;
+    return itemKey === key;
+  });
+  if (existingIndex >= 0) {
+    queue[existingIndex] = capture;
+  } else {
+    queue.push(capture);
+  }
+  while (queue.length > MAX_PENDING_VISUAL_PROJECTIONS) {
+    queue.shift();
+  }
 }
 
 /**
@@ -96,7 +134,7 @@ export async function captureRuntimeV2ValidationVisual(
     capturedAtMs: ports.now(),
     language: ports.context.phaseLanguage === "en" ? "en" : "zh",
   });
-  ports.live.validationVisualCapture = {
+  const capture: RuntimeV2ValidationVisualCapture = {
     command: { run: command.run, idempotencyKey: command.idempotencyKey },
     sourceTool: descriptor.kind,
     screenshotPath,
@@ -104,7 +142,76 @@ export async function captureRuntimeV2ValidationVisual(
     thumbnailDataUrl: thumbnailDataUrl || undefined,
     evidence,
   };
+  ports.live.validationVisualCapture = capture;
+  recordVisualFileMtime(ports, screenshotPath, ports.now());
+  recordPendingVisualProjection(ports, capture);
   return true;
+}
+
+/**
+ * Inspect a succeeded foreground `run_command` output for freshly written
+ * workspace screenshot files. Keeps at most the latest single frame in
+ * `ports.live.validationVisualCapture` for the model, while queueing every
+ * fresh frame for UI projection so multi-screenshot scripts show as a filmstrip.
+ */
+export async function captureRuntimeV2CommandVisuals(
+  ports: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  output: unknown,
+  args: Readonly<Record<string, unknown>> | undefined,
+  commandStartedAtMs: number,
+  signal: AbortSignal,
+  baseline?: CommandImageBaseline,
+): Promise<number> {
+  const workspace = ports.context.runWorkspace;
+  if (!workspace || !output || typeof output !== "object" || Array.isArray(output)) return 0;
+  if (args?.background === true) return 0;
+  const record = output as Record<string, unknown>;
+  if (record.timedOut === true || record.exitCode !== 0 || record.success === false) return 0;
+
+  const candidates = commandVisualCandidates(workspace, command, args, record, baseline);
+  if (!candidates.length) return 0;
+  const completedAt = ports.now();
+
+  let capturedCount = 0;
+  const language = ports.context.phaseLanguage === "en" ? "en" : "zh";
+  for (const relativePath of candidates) {
+    signal.throwIfAborted();
+    const image = await verifiedCommandImage(workspace, relativePath, commandStartedAtMs, completedAt,
+      MAX_COMMAND_IMAGE_BYTES, signal, baseline, ports.live.capturedVisualFileMtimes?.get(relativePath));
+    if (!image) continue;
+    const { imageDataUrl, meta } = image;
+    if (!isSupportedValidationImageDataUrl(imageDataUrl) || imageDataUrl.length > MAX_VISUAL_DATA_URL_CHARS) {
+      continue;
+    }
+    const thumbnailDataUrl = await createPersistedImageThumbnail(
+      imageDataUrl,
+      VALIDATION_VISUAL_THUMBNAIL_DIMENSIONS,
+    ).catch(() => null);
+    signal.throwIfAborted();
+    const evidence = buildValidationVisualEvidence({
+      toolName: "run_command",
+      toolCallId: command.idempotencyKey,
+      output: { ...record, fileSizeBytes: meta.sizeBytes },
+      args,
+      screenshotPath: relativePath,
+      capturedAtMs: meta.modifiedMs || ports.now(),
+      language,
+    });
+    const capture: RuntimeV2ValidationVisualCapture = {
+      command: { run: command.run, idempotencyKey: command.idempotencyKey },
+      sourceTool: "command_screenshot",
+      screenshotPath: relativePath,
+      imageDataUrl,
+      thumbnailDataUrl: thumbnailDataUrl || undefined,
+      evidence,
+    };
+    recordVisualFileMtime(ports, relativePath, meta.modifiedMs);
+    recordPendingVisualProjection(ports, capture);
+    ports.live.validationVisualCapture = capture;
+    capturedCount += 1;
+  }
+  return capturedCount;
 }
 
 function runtimeV2ValidationVisualReceipt(
@@ -164,13 +271,16 @@ export function runtimeV2ValidationVisualMessage(
       return undefined;
     }
   }
+  const promptIntro = capture.sourceTool === "command_screenshot"
+    ? `Screenshot captured during command execution (${capture.screenshotPath}).`
+    : `Screenshot captured by MAIN during ${capture.sourceTool} (${capture.screenshotPath}).`;
   return {
     role: "user",
     runtimeTurnId: run.turnId,
     content: [
       {
         type: "text",
-        text: `Screenshot captured by MAIN during ${capture.sourceTool} (${capture.screenshotPath}). Inspect visible layout, alignment, clipping, and rendered state against the user's request. Report any visible defect or blank frame. A still screenshot alone cannot establish audio output or untested interactions.`,
+        text: `${promptIntro} Inspect visible layout, alignment, clipping, and rendered state against the user's request. Report any visible defect or blank frame. A still screenshot alone cannot establish audio output or untested interactions.`,
       },
       { type: "image_url", image_url: { url: capture.imageDataUrl } },
     ],
@@ -272,8 +382,9 @@ export function runtimeV2ValidationVisualAttachment(
 ): RuntimeV2ProjectedVisualAttachment | undefined {
   const receipt = runtimeV2ValidationVisualReceipt(aggregate, run, capture);
   if (!capture || !receipt) return undefined;
+  const toolName = capture.sourceTool === "command_screenshot" ? "run_command" : capture.sourceTool;
   const evidence = capture.evidence ?? buildValidationVisualEvidence({
-    toolName: capture.sourceTool,
+    toolName,
     toolCallId: receipt.idempotencyKey,
     output: receipt.type === "validation.completed" ? { ok: receipt.passed } : { ok: receipt.status === "succeeded" },
     screenshotPath: capture.screenshotPath,
@@ -298,20 +409,30 @@ export function runtimeV2ValidationVisualAttachment(
 export function runtimeV2TurnVisualAttachments(
   aggregate: TurnAggregateV1,
   run: RuntimeV2Command["run"],
-  live: Pick<RuntimeV2LiveExecutionState, "unityGameViewCapture" | "validationVisualCapture">,
+  live: Pick<RuntimeV2LiveExecutionState, "unityGameViewCapture" | "validationVisualCapture" | "pendingValidationVisualProjections">,
   language: "zh" | "en",
 ): RuntimeV2ProjectedVisualAttachment[] {
   const attachments: RuntimeV2ProjectedVisualAttachment[] = [];
+  const seenIds = new Set<string>();
+  const pushUnique = (item: RuntimeV2ProjectedVisualAttachment | undefined) => {
+    if (!item || seenIds.has(item.image.id)) return;
+    seenIds.add(item.image.id);
+    attachments.push(item);
+  };
   const unity = runtimeV2UnityGameViewAttachment(aggregate, run, live.unityGameViewCapture, language);
   if (unity) {
-    attachments.push({
+    pushUnique({
       variant: "unity_game_view_capture",
       ...unity,
     });
   }
-  const validation = runtimeV2ValidationVisualAttachment(aggregate, run, live.validationVisualCapture, language);
-  if (validation) {
-    attachments.push(validation);
+  const queued = live.pendingValidationVisualProjections?.length
+    ? live.pendingValidationVisualProjections
+    : live.validationVisualCapture
+      ? [live.validationVisualCapture]
+      : [];
+  for (const capture of queued) {
+    pushUnique(runtimeV2ValidationVisualAttachment(aggregate, run, capture, language));
   }
   return attachments;
 }

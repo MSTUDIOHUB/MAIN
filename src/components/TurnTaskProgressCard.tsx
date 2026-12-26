@@ -41,23 +41,13 @@ export default function TurnTaskProgressCard({
     return null;
   }
 
-  const progressedCount = progressModel.completedCount + progressModel.appliedCount;
   const zh = language === "zh";
-  const { appliedCount, failedCount, blockedCount } = progressModel;
-  const detail = formatTurnTaskDetail(progressModel, language);
-  const headerTitle = appliedCount || blockedCount || failedCount
-    ? `${zh ? "任务进度" : "Task progress"} · ${progressedCount}/${progressModel.totalCount}`
-    : progressModel.overallStatus === "completed"
-    ? (language === "zh"
-        ? `已完成 ${progressModel.completedCount}/${progressModel.totalCount} 项任务`
-        : `${progressModel.completedCount}/${progressModel.totalCount} tasks completed`)
-    : progressModel.overallStatus === "in_progress"
-      ? (language === "zh"
-          ? `任务进度 · ${progressModel.completedCount}/${progressModel.totalCount}`
-          : `Task progress · ${progressModel.completedCount}/${progressModel.totalCount}`)
-      : (language === "zh"
-          ? `任务清单 · 已完成 ${progressModel.completedCount}/${progressModel.totalCount}`
-          : `Tasks · ${progressModel.completedCount}/${progressModel.totalCount} done`);
+  const showDetail = progressModel.items.some(item => !!turnTaskStateLabel(item.status, language));
+  const detail = formatTurnTaskDetail(progressModel, language, false);
+  const ratio = `${progressModel.completedCount}/${progressModel.totalCount}`;
+  const headerTitle = progressModel.overallStatus === "completed"
+    ? (zh ? `已完成 ${ratio} 项任务` : `${ratio} tasks completed`)
+    : (zh ? `任务清单 · 已完成 ${ratio}` : `Tasks · ${ratio} done`);
 
   return (
     <div
@@ -80,14 +70,18 @@ export default function TurnTaskProgressCard({
           <StudioHexCheckbox status={progressModel.overallStatus} size="md" />
           <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-[12.5px] font-semibold tabular-nums text-[var(--surface-text-strong)]">
             {headerTitle}
-            {(appliedCount > 0 || failedCount > 0 || blockedCount > 0) && (
+            {showDetail && (
               <span className="text-[11.5px] font-normal text-[var(--surface-text-muted)]">{detail}</span>
             )}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-2.5 tabular-nums">
           <div
-            aria-hidden="true"
+            role="progressbar"
+            aria-label={zh ? "已完成的任务" : "Completed tasks"}
+            aria-valuenow={progressModel.completedCount}
+            aria-valuemin={0}
+            aria-valuemax={progressModel.totalCount}
             className="h-1.5 w-16 overflow-hidden rounded-full bg-[var(--surface-3)] sm:w-24"
           >
             <div
@@ -134,13 +128,7 @@ export default function TurnTaskProgressCard({
                     {item.statusReason && item.status !== "completed" && (
                       <div
                         data-testid="turn-task-reason"
-                        className={`mt-0.5 break-words text-[11px] leading-4 ${
-                          item.status === "failed"
-                            ? "text-[var(--danger-text,#f87171)]"
-                            : item.status === "blocked"
-                              ? "text-[#fbbf24]"
-                              : "text-[var(--surface-text-subtle)]"
-                        }`}
+                        className="task-reason mt-0.5 break-words text-[11px] leading-4"
                       >
                         {item.statusReason}
                       </div>
@@ -149,9 +137,8 @@ export default function TurnTaskProgressCard({
                       item.validationStatus !== "none" &&
                       item.status !== "completed" && (
                         <div
-                          className={`mt-0.5 text-[10.5px] leading-4 ${
-                            item.validationStatus === "user" ? "text-[#fbbf24]" : "text-[#93c5fd]"
-                          }`}
+                          className="task-validation mt-0.5 text-[10.5px] leading-4"
+                          data-validation={item.validationStatus}
                         >
                           {item.validationStatus === "user"
                             ? (language === "zh" ? "待用户验证" : "User validation")
@@ -159,8 +146,8 @@ export default function TurnTaskProgressCard({
                         </div>
                       )}
                   </div>
-                  {(item.status === "applied" || item.status === "failed" || item.status === "blocked") && (
-                    <span className="shrink-0 text-[11px] leading-5 text-[var(--surface-text-muted)]">
+                  {turnTaskStateLabel(item.status, language) && (
+                    <span className="task-state-label text-[11px] leading-5">
                       {turnTaskStateLabel(item.status, language)}
                     </span>
                   )}

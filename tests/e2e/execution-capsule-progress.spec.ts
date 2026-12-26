@@ -230,11 +230,11 @@ for (const mode of ["light", "dark", "black"] as const) {
     }, mode);
     const panel = page.locator("#progress-comparison");
     const badge = panel.getByTestId("execution-capsule-execution-badge");
-    await expect(badge).toContainText("步骤 2/3");
+    await expect(badge).toContainText("步骤 1/3");
     await expect(badge).toContainText("已写入 1");
     await expect(badge).toHaveAttribute("title", /完成 1.*已写入 1.*受阻 1/);
-    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("任务进度 · 2/3");
-    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("完成 1 · 已写入 1 · 受阻 1");
+    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("任务清单 · 已完成 1/3");
+    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("已写入 1 · 受阻 1");
     await expect(panel.locator('[data-task-status="applied"]')).toContainText("已写入");
     await expect(panel.locator('[data-task-status="blocked"]')).toContainText("受阻");
     const toggle = panel.getByTestId("turn-task-list-toggle");

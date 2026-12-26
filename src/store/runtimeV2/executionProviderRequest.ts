@@ -1,3 +1,5 @@
+import { commitProviderToolPrefix, projectProviderToolPrefix } from "./providerToolPrefix";
+import { markRuntimeV2AnchorSent } from "./executionProviderAnchors";
 import { RuntimeV2InputRebuild } from "./executionInputRecovery";
 import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
 import {
@@ -71,6 +73,7 @@ import {
 } from "./executionNextRequestBudget";
 import {
   collectOutboundRejectedActionIdentities,
+  isRepetitionFeedback,
   shouldPruneAlternativeRecoveryExamples,
 } from "./executionProviderFeedback";
 import { projectFiniteValidationCommands, projectValidationRecoveryReceipt } from "./executionProviderContext";
@@ -100,7 +103,7 @@ import {
 } from "./executionProviderRequestPolicy";
 import {
   createRuntimeV2RetryMessageRebuilder,
-  createRuntimeV2WireCallbacks,
+  heldDraft, createRuntimeV2WireCallbacks,
 } from "./executionProviderStream";
 import { createRuntimeV2ExecuteRequestAssembler } from "./executionProviderRequestContext";
 import { runRuntimeV2ReasoningTruncationRetry } from "./executionProviderReasoningRetry";
@@ -200,11 +203,6 @@ async function performRuntimeV2ProviderRequest(
   const projectValidationReceipt = projectValidationRecoveryReceipt(aggregate);
   const compilerDecision = runtimeV2UnityCompilerDecision(aggregate);
   const compilerRecoveryScope = approvedPlan ? undefined : compilerDecision?.key;
-  const { guardReasoningOnly, reasoningActionScope, reuseReasoningFallback } = beginRuntimeV2ActionReasoningScope({
-    live: input.live, run: input.command.run, mode: requestMode, approvalKey: approvedPlan?.approvalKey,
-    compilerKey: compilerRecoveryScope, settings, textEnvelope: input.textEnvelope,
-    eligible: input.tools.length > 0 && state.config.activeProfile === "local" && adapterCapabilities.reasoningToggle,
-  });
   if (!rebuild) restoreRuntimeV2ProviderRecoveryHistory(input.ports, aggregate, input.command);
   appendRuntimeV2GuidanceHistory(input.live.messages, aggregate, input.command.run, input.command.idempotencyKey);
   const providerEffectFacts = deriveRuntimeV2ProviderEffectFacts(aggregate);
@@ -242,13 +240,7 @@ async function performRuntimeV2ProviderRequest(
       providerEffectFacts,
     );
   const providerTools = input.tools;
-  if (
-    (requestMode === "execute" || requestMode === "validate") &&
-    !input.textEnvelope &&
-    providerTools.length > 0
-  ) {
-    input.live.lastExecutedProviderTools = [...providerTools];
-  }
+  const nativeDecision = !input.textEnvelope && requestMode !== "conclude" && providerTools.length > 0;
   const toolNames = new Set(providerTools.map(tool => tool.function.name));
   const editorGuidance = runtimeV2ExecutionEditorGuidance(aggregate, toolNames);
   const { editorRepair } = editorGuidance;
@@ -278,9 +270,7 @@ async function performRuntimeV2ProviderRequest(
     toolNames.has("replace_in_file") ||
     toolNames.has("apply_patch") ||
     toolNames.has("write_file");
-  const trailingRepetitionFeedback =
-    typeof input.live.messages[input.live.messages.length - 1]?.content === "string" &&
-    String(input.live.messages[input.live.messages.length - 1]?.content).includes("[runtime-v2 provider feedback: visible_stream_repetition]");
+  const trailingRepetitionFeedback = isRepetitionFeedback(input.live.messages[input.live.messages.length - 1]);
   const canConcludeWithProse = canRuntimeV2RequestConcludeWithProse({
     aggregate, requestMode, readOnly: readOnly || input.command.payload.readOnly === true,
   });
@@ -292,6 +282,13 @@ async function performRuntimeV2ProviderRequest(
       (compilerHandoffStatus(aggregate, true)?.delivered || runtimeV2VerificationObstacleHandoffReady(aggregate)) &&
         !projectFiniteValidationCommands(input.ports, aggregate).length));
   const canReportValidation = executing && (canConcludeWithProse || canReportPartial);
+  const { guardReasoningOnly, reasoningActionScope, reuseReasoningFallback } = beginRuntimeV2ActionReasoningScope({
+    live: input.live, run: input.command.run, mode: requestMode, approvalKey: approvedPlan?.approvalKey,
+    directPhase: executing && !canReportValidation && !readOnly ? input.command.phase : undefined,
+    guidanceSequence: aggregate?.events.reduce((latest, e) => e.type === "guidance.admitted" ? e.sequence : latest, 0),
+    compilerKey: compilerRecoveryScope, settings, textEnvelope: input.textEnvelope,
+    eligible: input.tools.length > 0 && state.config.activeProfile === "local" && adapterCapabilities.reasoningToggle,
+  });
   const structuredActionRequired = !readOnly && !canReportValidation && (
     trailingRepetitionFeedback ||
     !!actionWindow ||
@@ -305,7 +302,13 @@ async function performRuntimeV2ProviderRequest(
   const reasoningOnlyCharLimit = structuredActionRequired
     ? RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT
     : null;
-  const forceStructuredAction = structuredActionRequired;
+  const forceStructuredAction = !readOnly && !canReportValidation && (
+    trailingRepetitionFeedback ||
+    !!actionWindow ||
+    runtimeV2RecoveryRequiresStructuredAction(
+      recoveryPressure as RuntimeV2ProviderRecoveryPressure | null,
+    )
+  );
   const effectiveToolChoice = runtimeV2ExecutionEffectiveToolChoice({
     requested: input.toolChoice,
     tools: providerTools,
@@ -326,7 +329,6 @@ async function performRuntimeV2ProviderRequest(
     recoveringFromRejectedAction,
     recoveryStage,
     actionWindow,
-    consecutiveReasoningTruncations: input.live.consecutiveReasoningTruncations,
   });
   const reasoningRequest = reuseReasoningFallback ? "off" : derivedReasoningRequest;
   const maxOutputTokens = rebuild?.outputTokens ?? runtimeV2ExecutionProviderOutputTokenLimit(
@@ -400,6 +402,7 @@ async function performRuntimeV2ProviderRequest(
     requestMode, readOnly, textEnvelope: input.textEnvelope, isRebuild: Boolean(rebuild),
     providerTools, recoveryPressure, lastExecutedProviderTools: input.live.lastExecutedProviderTools,
   });
+  if (nativeDecision) wireTools = projectProviderToolPrefix(input.live, input.command.run, wireTools);
   let toolSchemaTokens = estimateTokens(JSON.stringify(wireTools));
   const pruneStaleExamplesForAlternativeRecovery = shouldPruneAlternativeRecoveryExamples({
     recoveryStage,
@@ -614,6 +617,7 @@ async function performRuntimeV2ProviderRequest(
   });
   let responseStarted = false;
   let dispatchCount = 0;
+  const withheldDraft = executing && !canReportValidation ? heldDraft(aggregate) : undefined;
   const wireCallbacks = createRuntimeV2WireCallbacks({
     onResponseStarted: () => { responseStarted = true; },
     onDispatch: () => { dispatchCount++; },
@@ -623,9 +627,11 @@ async function performRuntimeV2ProviderRequest(
     contextAudit: runtimeV2MainProviderContextAudit(input.command, input.ports, input.live.authorization?.toolCatalog, removedDecisionMessages > 0),
     // Transient native prose can be shown while the request runs. Only
     // commentary attached to an admitted action reaches the durable history.
-    // Avoid streaming repeated unaccepted prose during non_actionable_response recovery.
+    withheldDraft,
+    // If a compacted recovery has no surviving draft, the stream cannot
+    // be distinguished from a replay until the decision is admitted.
     allowPublicText: !input.textEnvelope &&
-      !(executing && !canReportValidation && recoveryPressure?.reason === "non_actionable_response") &&
+      !(executing && !canReportValidation && !withheldDraft && recoveryPressure?.reason === "non_actionable_response") &&
       (readOnly || requestMode === "conclude" || providerTools.length > 0),
     phaseLanguage: input.ports.context.phaseLanguage,
     appendStreamedText: (token) => {
@@ -634,6 +640,11 @@ async function performRuntimeV2ProviderRequest(
   });
   try {
     activity.preparing();
+    if (nativeDecision) {
+      commitProviderToolPrefix(input.live, input.command.run, wireTools);
+      if (executing) input.live.lastExecutedProviderTools = [...wireTools];
+    }
+    markRuntimeV2AnchorSent(input.live);
     result = await streamChatCompletion(
       messages,
       requestSettings,
@@ -676,7 +687,7 @@ async function performRuntimeV2ProviderRequest(
         signal: input.signal, activity, requestSettings, wireTools, maxOutputTokens,
         effectiveToolChoice, visualOptions: visualContext.options, timeoutMs: input.timeoutMs,
         reasoningOnlyCharLimit, actionOnlyCharLimit, omitMaxTokens,
-        reasoningToggle: adapterCapabilities.reasoningToggle,
+        reasoningToggle: adapterCapabilities.reasoningToggle && settings.reasoningRequest !== "explicit",
         compilerRecoveryScope, reasoningActionScope, streamedText, toolsClosed,
         structuredActionRequired, canConcludeWithProse, canReportPartial,
         rebuildRetryMessages, wireCallbacks,
@@ -684,6 +695,7 @@ async function performRuntimeV2ProviderRequest(
       streamedText = "";
       carryReasoningFallback = retry.carryReasoningFallback;
       result = retry.result;
+      if (!result.toolCalls.length || input.signal.aborted) input.live.consecutiveReasoningTruncations = 0;
     } else if (result.toolCalls.length > 0 || (result.semanticContent || result.content).trim()) {
       input.live.consecutiveReasoningTruncations = 0;
     }

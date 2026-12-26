@@ -1,3 +1,4 @@
+import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS } from "./mainOperations";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, UNITY_CLI_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime-v2/workspaceReadPolicy";
 
 export type ToolPresentationLanguage = "zh" | "en";
@@ -54,6 +55,8 @@ const TOOL_VERB_LABELS: Record<string, { zh: string; en: string }> = {
   manage_camera: { zh: "管理相机", en: "Manage camera" },
   execute_code: { zh: "执行代码", en: "Execute code" },
   list_workspace_sessions: { zh: "列出工作区对话", en: "List workspace sessions" },
+  inspect_main: { zh: "查看 MAIN 状态", en: "Inspect MAIN" },
+  ...Object.fromEntries([...MAIN_CONTROL_TOOLS].map(([name, operation]) => [name, MAIN_CONTROL_CATALOG[operation]])),
   read_workspace_session: { zh: "读取对话记录", en: "Read workspace session" },
   search_workspace_sessions: { zh: "检索历史对话", en: "Search workspace sessions" },
   monitor_workspace_sessions: { zh: "监控并行对话", en: "Monitor workspace sessions" },
@@ -96,6 +99,8 @@ const INSPECTION_TOOLS = new Set([
   "knowledge_get_excerpt",
   "web_fetch",
   "execute_code",
+  "inspect_main",
+  ...MAIN_CONTROL_TOOLS.keys(),
   "read_workspace_session",
   "monitor_workspace_sessions",
 ]);

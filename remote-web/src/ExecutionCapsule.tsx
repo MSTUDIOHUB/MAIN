@@ -28,7 +28,8 @@ function TaskList({ progress, language }: { progress: RemoteTurnTaskProgress; la
         <span>{index + 1}.</span>
         <div>
           {item.title}
-          {label && <small>{label}</small>}
+          {label && <small className="task-state-label">{label}</small>}
+          {item.statusReason && <small className="task-reason">{item.statusReason}</small>}
           {item.status !== "completed" && item.validationStatus === "user" &&
             <small className="user-validation">{zh ? "待用户验证" : "User validation"}</small>}
           {item.status !== "completed" && item.validationStatus === "browser" &&

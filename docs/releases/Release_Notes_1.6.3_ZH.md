@@ -46,7 +46,7 @@ MAIN 1.6.3 重点强化了“回复语言一致性控制”“Unity MCP 优先�
 - 新增 Node 测试：`tests/node/orchestrator-language-mismatch.test.mjs`，覆盖语言不匹配纠偏重试与一次性上限。
 - 新增/更新 Node 测试：`workflow-models` 覆盖语言策略归一化、显式语言指令识别、目标语言解析与自然语言失配检测。
 - 新增/更新 Node 测试：`tool-capabilities` 覆盖 Unity MCP-first 路由与 `read_console` 强制前置行为。
-- 更新 Node 测试：`run-intent`、`reply-options`、`system-prompt`、`game-studio-catalog`、`im-adapters`，覆盖新意图语义与语言约束文案。
+- 更新 Node 测试：`run-intent`、`reply-options`、`system-prompt`、`game-studio-catalog`，覆盖新意图语义与语言约束文案。
 - 更新 E2E：`tests/e2e/top-island-execution-progress.spec.ts`，验证无真实进度时不显示 Top Island 执行进度壳层。
 
 ## 下载说明

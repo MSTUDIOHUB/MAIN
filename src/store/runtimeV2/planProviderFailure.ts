@@ -6,7 +6,7 @@ import { PLAN_REQUIRED_COLLABORATION_PROVIDER_TIMEOUT_CODE } from "./planCollabo
 import type { PlanLedger } from "./planLedger";
 import { isPlanProviderRequestTimeout, type PlanModelStage, type PlanProviderTransport } from "./planModelProtocol";
 import type { PlanProviderStreamMetrics } from "./planProviderStream";
-import { isPlanStreamRepetition, PLAN_REPETITION_FALLBACK_FAILED, PLAN_STREAM_REPETITION_CODE } from "./planRepetitionRecovery";
+import { isPlanStreamRepetition, PLAN_REPETITION_FALLBACK_FAILED } from "./planRepetitionRecovery";
 import type { RuntimeV2PlanTerminalFailure } from "./planRequirement";
 import { PLAN_VALIDATION_REPAIR_FAILED } from "./planValidationRecovery";
 
@@ -47,7 +47,7 @@ export async function settleFailedPlanProviderRequest(input: {
     : providerRetryAt !== undefined ? PROVIDER_REQUEST_TRANSIENT
     : requestTimedOut && input.requiredSpawn ? PLAN_REQUIRED_COLLABORATION_PROVIDER_TIMEOUT_CODE
     : input.validationRecovery ? PLAN_VALIDATION_REPAIR_FAILED
-    : isPlanStreamRepetition(error) ? PLAN_STREAM_REPETITION_CODE
+    : isPlanStreamRepetition(error) ? (error as { code: string }).code
     : input.repetitionFallback ? PLAN_REPETITION_FALLBACK_FAILED : undefined;
   await input.ledger.settleCommand({
     type: "command.completed",

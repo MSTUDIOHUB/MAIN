@@ -1,11 +1,11 @@
+import { flushSync } from "react-dom";
+import { bindWorkbenchSurface } from "./store/workbenchSurface";
 import { shareSessionStartupMigration, mergeCommittedStartupSessions } from "./lib/retiredFeatureMigration";
 import { ensureRetiredFeatureMigration, importLocalStartupSession } from "./lib/retiredFeatureMigrationIpc";
 import { createTerminalCredentialProjection } from "./lib/terminalCredentialHistory";
 import { resolveSessionModeAffinity, type SessionModeAffinityLike, type SessionModeAffinity } from "./lib/mainModes";
 import { lazy, Suspense, useRef, useEffect, useCallback, useMemo, useState, type CSSProperties } from "react";
 import { open } from '@tauri-apps/plugin-dialog';
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
@@ -37,9 +37,7 @@ import {
   translations,
   THEMES,
   GLOBAL_CHAT_KEY,
-  buildFeishuApprovalStatusCard,
   type TaskBlock,
-  type FeishuPendingApproval,
   resolveSessionWorkspaceKey,
   resolveSessionRuntimeKey,
   sanitizeAgentMessagesForPersist,
@@ -47,6 +45,7 @@ import {
   syncTaskIdCounterFromBlocks,
   normalizeInterruptedConversationTurnsForRestore,
   buildEmptySessionRuntimeSnapshot,
+  foregroundSessionOwned,
   buildSessionRuntimeSnapshotFromStoreState,
   buildRestoredSessionRuntimePatch,
 } from "./store/useAppStore";
@@ -89,7 +88,6 @@ import {
   getAttachmentDisplayName,
   SUPPORTED_ATTACHMENT_EXTENSIONS,
 } from "./lib/attachments";
-import { } from "./lib/mainModes";
 import {
   resolveConversationTurnIntent,
   resolveWorkspaceAwareWorkflowMode,
@@ -108,8 +106,7 @@ import {
   type UserChoiceResolutionIdentity,
 } from "./lib/actionRequest";
 import { MAIN_THREAD_EVENT_SCHEMA_VERSION } from "./lib/turnEvents";
-import { } from "./lib/submit/turnSubmission";
-import { deferSubmissionForWorkspaceClear, isWorkspaceClearSubmissionBarrierActive } from "./store/workspaceClearSubmissionBarrier";
+import { isWorkspaceClearSubmissionBarrierActive } from "./store/workspaceClearSubmissionBarrier";
 import {
   captureSessionRestoreRevisionFence,
   isSessionRestoreRevisionFenceCurrent,
@@ -124,20 +121,6 @@ import {
   resolveComposerSubmissionText,
   type WorkspaceComposerIntentSnapshot,
 } from "./store/workspaceComposerIntentAdmission";
-import {
-  buildFeishuMarkdownCard,
-  createFeishuPairedUserFromMessage,
-  createFeishuPairingRequest,
-  createFeishuRemoteSessionTitle,
-  findFeishuPairedUser,
-  normalizeImAdaptersConfig,
-  parseFeishuTextCommand,
-  resolveFeishuRemoteIntentOverride,
-  upsertFeishuPairedUser,
-  type FeishuAdapterEvent,
-  type FeishuCardActionEvent,
-  type FeishuInboundMessage,
-} from "./lib/imAdapters";
 import { mountRemoteControlController } from "./store/remoteControlController";
 
 const CanvasWorkspace = lazy(() => import("./components/canvas/CanvasWorkspace"));
@@ -773,7 +756,6 @@ export default function App() {
   const setConfig = useAppStore((s) => s.setConfig);
 
   const t = translations[config.language] || translations.en;
-  const feishuStartingRef = useRef(false);
   const sessionSaveTimerRef = useRef<number | null>(null);
   const sessionTranscriptCacheRef = useRef<Map<string, SessionTranscriptCacheEntry>>(new Map());
   const workspaceSessionReadGenerations = useRef(new Map<string, number>());
@@ -1472,7 +1454,7 @@ export default function App() {
     if (!state.currentSessionId) return;
     const scopeKey = resolveSessionWorkspaceKey(state.currentWorkspace);
     const sessionKey = resolveSessionRuntimeKey(scopeKey, state.currentSessionId);
-    if (sessionKey && autosaveSuspendedForSessionRef.current === sessionKey) {
+    if (!foregroundSessionOwned(state, sessionKey) || autosaveSuspendedForSessionRef.current === sessionKey) {
       return;
     }
     const sessionRecord = (state.sessionsByWorkspace[scopeKey] || [])
@@ -1690,7 +1672,9 @@ export default function App() {
       window.clearTimeout(sessionSaveTimerRef.current);
       sessionSaveTimerRef.current = null;
     }
-    const admissionQueue = useAppStore.getState().workspaceTurnQueue;
+    const foreground = useAppStore.getState();
+    if (!foregroundSessionOwned(foreground, autosaveSessionKey, activeSessionRecord?.planLifecycleEpoch)) return;
+    const admissionQueue = foreground.workspaceTurnQueue;
     const admissionPersistencePending = admissionQueue?.sessionKey === autosaveSessionKey &&
       admissionQueue.entries.some((entry) => entry.status === "persisting");
     if (admissionPersistencePending) {
@@ -1814,8 +1798,7 @@ export default function App() {
             isCurrent: () => {
               const latest = useAppStore.getState();
               if (
-                latest.currentSessionId !== currentSessionId ||
-                resolveSessionWorkspaceKey(latest.currentWorkspace) !== activeSessionScope
+                !foregroundSessionOwned(latest, autosaveSessionKey, runtimeSnapshot.planLifecycle?.sessionEpoch)
               ) {
                 return false;
               }
@@ -2982,12 +2965,11 @@ export default function App() {
 
     const restoredMainMode = resolveSessionModeAffinity(target as SessionModeAffinityLike, "main_mode");
     if (!canPublishRestore("empty")) return;
+    // An empty durable session is the same owner boundary as a new one.
+    // In particular never retain a previous foreground run or lifecycle.
+    resetToEmptyChatView();
     useAppStore.setState({
-      taskFlow: [],
       selectedMainModeKey: restoredMainMode,
-      selectedDiffTaskId: null,
-      conversationTurns: [],
-      currentTurnId: null,
       currentTurnState: {
         interceptorHandled: false,
         interceptorThought: "",
@@ -2996,36 +2978,13 @@ export default function App() {
         capsuleExplanation: null,
         turnId: "",
       },
-      agentMessages: [],
-      contextMemoryState: null,
-      agentStatus: 'idle',
-      isGenerating: false,
-      abortController: null,
-      pendingReviewResolve: null,
-      pendingReviewTaskId: null,
-      pendingToolCall: null,
       fullAccess: false,
-      autoApproveTools: false,
-      autoApproveToolScopes: [],
-      preferSubagents: false,
       readOnlyAutoApproveForSession: false,
-      showPlanPanel: false,
-      showDiff: false,
-      showTerminal: false,
-      showFilePanel: false,
       fileViewerPath: "",
       fileViewerContent: "",
       fileViewerWindow: null,
       fileViewerError: "",
       fileViewerLoading: false,
-      rightPanelTab: 'plan',
-      planArtifacts: [],
-      planTasks: [],
-      planExecutionEvidenceLedger: [],
-      planExecutionEvidenceCount: 0,
-      planStage: 'idle',
-      isPlanApproved: false,
-      planApprovalChoice: null,
     });
     if (typeof window !== "undefined" && target?.storageStatus === "ok") {
       window.sessionStorage.setItem(`${SESSION_RECOVERY_SKIP_SAVE}:${scopeKey}:${id}`, "1");
@@ -3358,7 +3317,7 @@ export default function App() {
     }
 
     if (scopeKey !== GLOBAL_CHAT_KEY) addWorkspaceEntry(scopeKey);
-    openSessionScope(scopeKey);
+    if (currentScopeKey !== scopeKey) openSessionScope(scopeKey);
     markOnlySessionActive(scopeKey, id);
     setCurrentSessionId(id);
     const target = (useAppStore.getState().sessionsByWorkspace[scopeKey] || []).find((s: any) => s.id === id);
@@ -3366,8 +3325,22 @@ export default function App() {
     autosaveSuspendedForSessionRef.current = targetSessionKey || "";
     lastSessionRuntimeSignatureRef.current = "";
     useAppStore.setState({ ...CLOSED_SESSION_PANEL_STATE });
-    void restoreSessionState(target, id, scopeKey);
+    await restoreSessionState(target, id, scopeKey);
   };
+
+  useEffect(() => bindWorkbenchSurface({
+    select: handleSelectSession,
+    show: panel => {
+      const layout = layoutRef.current;
+      if (!layout) return false;
+      if (panel === "knowledge") {
+        flushSync(() => setIsKnowledgeOpen(true));
+        return !!layout.querySelector("dialog.knowledge-dialog[open]");
+      }
+      flushSync(() => selectWorkbenchSurface(panel === "canvas"));
+      return layout.dataset.workbenchSurface === panel;
+    },
+  }), [handleSelectSession, selectWorkbenchSurface]);
 
   const performDeleteSession = useCallback((scopeKey: string, id: number) => {
     setPendingSessionDelete((current) =>
@@ -3821,650 +3794,6 @@ export default function App() {
     setCurrentSessionId,
   ]);
 
-  const sendFeishuText = useCallback(async (
-    target: string | Pick<FeishuInboundMessage, "chatId" | "userId" | "messageId">,
-    text: string,
-  ) => {
-    const payload = typeof target === "string"
-      ? { chatId: target }
-      : {
-          chatId: target.chatId,
-          userId: target.userId,
-          openId: target.userId,
-          messageId: target.messageId,
-        };
-    const chatId = payload.chatId;
-    if (!chatId || !text.trim()) return;
-    try {
-      await invoke("send_feishu_message", { ...payload, text });
-    } catch (error) {
-      appendDebugLog("warn", "feishu.remote", {
-        phase: "send_failed",
-        chatId,
-        hasUserId: typeof target !== "string" && !!target.userId,
-        hasMessageId: typeof target !== "string" && !!target.messageId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }, []);
-
-  const patchFeishuApprovalCard = useCallback((
-    messageId: string | undefined,
-    approval: FeishuPendingApproval,
-    status: "approved" | "rejected" | "expired",
-    resolvedBy?: string,
-  ) => {
-    const cardMessageId = String(messageId || approval.cardMessageId || "").trim();
-    if (!cardMessageId) return;
-    const language = useAppStore.getState().config.language === "en" ? "en" : "zh";
-    const card = buildFeishuApprovalStatusCard(language, approval, status, resolvedBy);
-    void invoke("patch_feishu_card", {
-      messageId: cardMessageId,
-      card,
-    }).catch((error) => {
-      appendDebugLog("warn", "feishu.remote", {
-        phase: "patch_approval_card_failed",
-        approvalId: approval.approvalId,
-        messageId: cardMessageId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-  }, []);
-
-  const updateFeishuPairingConfig = useCallback((message: FeishuInboundMessage) => {
-    const pairedUser = createFeishuPairedUserFromMessage(message);
-    setConfig((prev: any) => {
-      const imAdapters = normalizeImAdaptersConfig(prev.imAdapters);
-      return {
-        ...prev,
-        imAdapters: {
-          ...imAdapters,
-          feishu: {
-            ...imAdapters.feishu,
-            pairedUsers: upsertFeishuPairedUser(imAdapters.feishu.pairedUsers, pairedUser),
-          },
-        },
-      };
-    });
-    useAppStore.getState().removeFeishuPairingRequest(message.userId);
-    return pairedUser;
-  }, [setConfig]);
-
-  const ensureFeishuRemoteSession = useCallback((message: FeishuInboundMessage) => {
-    const state = useAppStore.getState();
-    const workspace = state.currentWorkspace;
-    if (!workspace) return null;
-
-    const scopeKey = resolveSessionWorkspaceKey(workspace);
-    const title = createFeishuRemoteSessionTitle(message);
-    const sessions = state.sessionsByWorkspace[scopeKey] || [];
-    let target = sessions.find((session: any) => session.title === title) || null;
-
-    if (state.currentSessionId) {
-      state.updateSession(resolveSessionWorkspaceKey(state.currentWorkspace), state.currentSessionId, {
-        messages: sanitizeTaskBlocksForPersist(state.taskFlow),
-        active: false,
-      });
-    }
-
-    for (const session of sessions) {
-      if (session.active) state.updateSession(scopeKey, session.id, { active: false });
-    }
-
-    if (!target) {
-      const createdAt = Date.now();
-      const createdAtIso = new Date(createdAt).toISOString();
-      const planLifecycleEpoch = createPlanLifecycleSessionEpoch(createdAt);
-      target = {
-        id: createdAt,
-        planLifecycleEpoch,
-        title,
-        date: createdAtIso,
-        updatedAt: createdAtIso,
-        updatedAtMs: createdAt,
-        active: true,
-        storageStatus: "temporary",
-        recordingDisabled: !state.config.sessionRecordingEnabled,
-        messages: [] as TaskBlock[],
-        runtimeSnapshot: buildSessionRuntimeSnapshotFromStoreState({
-          ...state,
-          runtimeEvents: [],
-          harnessRunMarker: null,
-          activeActionRequest: null,
-          taskFlow: [],
-          agentMessages: [],
-          contextMemoryState: null,
-          contextMemoryStateByRuntimeKey: {},
-          providerCompatibilityByRuntimeKey: {},
-          conversationTurns: [],
-          currentTurnId: null,
-          selectedMainModeKey: "main_mode",
-          sessionModeAffinity: "main_mode",
-          planArtifacts: [],
-          planTasks: [],
-          planExecutionEvidenceLedger: [],
-          planExecutionEvidenceCount: 0,
-          planAutoResumeCount: 0,
-          planExecutionProgressSnapshot: null,
-          planLifecycle: createPlanLifecycleState({
-            sessionKey: resolveSessionRuntimeKey(scopeKey, createdAt)!,
-            sessionEpoch: planLifecycleEpoch,
-            updatedAt: createdAt,
-          }),
-          planStage: "idle",
-          isPlanApproved: false,
-          planApprovalChoice: null,
-          pendingPlanApprovalHandoff: null,
-          planApprovalExecutionStartedForTurnId: null,
-          clearedPlanTurnId: null,
-          input: "",
-          contextMentions: [],
-          attachedFiles: [],
-          pendingRunDecision: null,
-          pendingRunDecisionResolver: null,
-          currentTurnExecutionConsent: { turnId: null, granted: false },
-          approvedLocalFileReadPaths: [],
-          approvedShellPermissionRules: [],
-          queuedUserMessage: null,
-          activeGuidance: null,
-          isGenerating: false,
-          agentStatus: "idle",
-          abortController: null,
-          pendingReviewResolve: null,
-          pendingReviewTaskId: null,
-          pendingToolCall: null
-        }),
-      };
-      state.addSession(scopeKey, target);
-    } else {
-      state.updateSession(scopeKey, target.id, { active: true });
-    }
-
-    state.setCurrentSessionId(target.id);
-    void restoreSessionState(target, target.id, scopeKey);
-    return target.id;
-  }, []);
-
-  const runFeishuRemoteMessage = useCallback(async function runFeishuRemoteMessage(
-    message: FeishuInboundMessage,
-    fromQueue = false,
-  ) {
-    const state = useAppStore.getState();
-    const feishuConfig = normalizeImAdaptersConfig(state.config.imAdapters).feishu;
-    const pairedUser = findFeishuPairedUser(feishuConfig, message.userId);
-    if (!pairedUser) {
-      state.upsertFeishuPairingRequest(createFeishuPairingRequest(message));
-      const pairText = state.config.language === "en"
-        ? `This Feishu user is not paired yet. Open MAIN Settings > IM Adapters, or reply /pair ${feishuConfig.pairingCode} in this private chat.`
-        : `当前飞书用户尚未配对。请在 MAIN 的「系统设置 > 即时通讯适配器」中通过配对请求，或在飞书私聊里回复 /pair ${feishuConfig.pairingCode}。`;
-      void sendFeishuText(message, pairText);
-      return false;
-    }
-
-    if (!state.currentWorkspace) {
-      void sendFeishuText(
-        message,
-        state.config.language === "en"
-          ? "MAIN has no workspace open. Please open a project folder in the desktop app first."
-          : "MAIN 当前没有打开工作区。请先在桌面端打开项目文件夹。",
-      );
-      return false;
-    }
-
-    const workspaceKey = resolveSessionWorkspaceKey(state.currentWorkspace);
-    const linkedSessionId = state.feishuLinkedSessionId;
-    const workspaceSessions = state.sessionsByWorkspace[workspaceKey] || [];
-    const isLinkedSessionValid = !!linkedSessionId &&
-      workspaceSessions.some((session: any) => session.id === linkedSessionId);
-    const workspaceClearDeferral = deferSubmissionForWorkspaceClear({
-      currentWorkspaceKey: workspaceKey,
-      submissionOriginSessionKey: isLinkedSessionValid
-        ? resolveSessionRuntimeKey(workspaceKey, linkedSessionId)
-        : null,
-      submission: {
-        id: `workspace-clear-feishu-${message.messageId || Date.now()}`,
-        targetSessionKey: isLinkedSessionValid
-          ? resolveSessionRuntimeKey(workspaceKey, linkedSessionId)
-          : null,
-        createdAt: Date.now(),
-        replay: () => runFeishuRemoteMessage(message, true),
-        onDiscard: (reason) => {
-          appendDebugLog("warn", "feishu.workspace_clear_submission_discarded", {
-            workspaceKey,
-            messageId: message.messageId || null,
-            reason,
-          });
-          if (reason === "replay_failed") {
-            void useAppStore.getState().acceptWorkspaceInstruction({
-              text: message.text,
-              source: "im_adapter",
-              clientSubmissionId: `feishu-${message.messageId || `${message.chatId}-${message.timestamp || Date.now()}`}`,
-              remoteFeishu: {
-                adapter: "feishu",
-                chatId: message.chatId,
-                userId: message.userId,
-                userName: message.userName,
-                messageId: message.messageId,
-              },
-              forceVisibleErrorConclusion: "workspace_clear_replay_exhausted",
-            }).then((acceptance) => {
-              void sendFeishuText(
-                message,
-                acceptance.accepted
-                  ? useAppStore.getState().config.language === "en"
-                    ? `MAIN preserved this task as Turn ${acceptance.receipt.turnId} and closed it with a visible error after replay retries were exhausted.`
-                    : `MAIN 已将该任务保留为回合 ${acceptance.receipt.turnId}，并在重放重试耗尽后以可见错误结论收口。`
-                  : useAppStore.getState().config.language === "en"
-                    ? "MAIN could not preserve this task because its workspace owner changed. Please send it again."
-                    : "工作区所有者已变化，MAIN 无法保留该任务；请重新发送。",
-              );
-            });
-            return;
-          }
-          void sendFeishuText(
-            message,
-            state.config.language === "en"
-              ? `The retained remote task was not run (${reason}). Please send it again.`
-              : `保留的远程任务未执行（${reason}），请重新发送。`,
-          );
-        },
-      },
-    });
-    if (workspaceClearDeferral.deferred) {
-      appendDebugLog("info", "feishu.workspace_clear_submission_deferred", {
-        workspaceKey,
-        disposition: workspaceClearDeferral.disposition,
-        queuePosition: workspaceClearDeferral.queuePosition,
-        queuePolicy: "strict_fifo",
-      });
-      if (!fromQueue) {
-        void sendFeishuText(
-          message,
-          state.config.language === "en"
-            ? `Workspace history is being cleared. This remote task is held in the current app process at FIFO position ${workspaceClearDeferral.queuePosition}. Keep MAIN open until it runs; if MAIN exits, send it again.`
-            : `工作区历史正在清理；这条远程任务当前仅由应用进程保留在 FIFO 第 ${workspaceClearDeferral.queuePosition} 位。请保持 MAIN 运行直到任务开始；若 MAIN 退出，请重新发送。`,
-        );
-      }
-      return true;
-    }
-
-    const scopeKey = workspaceKey;
-    const sessions = workspaceSessions;
-
-    if (isLinkedSessionValid) {
-      if (state.currentSessionId !== linkedSessionId) {
-        if (state.currentSessionId) {
-          state.updateSession(scopeKey, state.currentSessionId, {
-            messages: sanitizeTaskBlocksForPersist(state.taskFlow),
-            active: false,
-          });
-        }
-        for (const session of sessions) {
-          if (session.active) state.updateSession(scopeKey, session.id, { active: false });
-        }
-        state.updateSession(scopeKey, linkedSessionId!, { active: true });
-        state.setCurrentSessionId(linkedSessionId!);
-        const target = sessions.find((s: any) => s.id === linkedSessionId);
-        if (target) void restoreSessionState(target, linkedSessionId!, scopeKey);
-      }
-    } else {
-      ensureFeishuRemoteSession(message);
-    }
-    await new Promise<void>((resolve) => scheduleRuntimeTask(resolve));
-    const latest = useAppStore.getState();
-    const intentOverride = resolveFeishuRemoteIntentOverride(message.text);
-    const acceptance = await latest.acceptWorkspaceInstruction({
-      text: message.text,
-      source: "im_adapter",
-      clientSubmissionId: `feishu-${message.messageId || `${message.chatId}-${message.timestamp || Date.now()}`}`,
-      dispatchHints: {
-        ...intentOverride,
-        ...(intentOverride.resolvedIntent === "analyze"
-          ? {
-              turnTitle: latest.config.language === "en" ? "Feishu remote analysis" : "飞书远程分析",
-              intentSummary: latest.config.language === "en"
-                ? "Feishu remote private-chat message defaults to read-only analysis in the current workspace."
-                : "飞书私聊远程消息默认按当前工作区的只读分析处理。",
-            }
-          : {}),
-      },
-      remoteFeishu: {
-        adapter: "feishu",
-        chatId: message.chatId,
-        userId: message.userId,
-        userName: message.userName,
-        messageId: message.messageId,
-      },
-    });
-    if (acceptance.accepted) {
-      void sendFeishuText(
-        message,
-        latest.config.language === "en"
-          ? `MAIN accepted this as Turn ${acceptance.receipt.turnId} (queue position ${acceptance.queuePosition}).`
-          : `MAIN 已将该指令接纳为回合 ${acceptance.receipt.turnId}（队列位置 ${acceptance.queuePosition}）。`,
-      );
-      return true;
-    }
-    appendDebugLog("warn", "feishu.workspace_instruction_acceptance_failed", {
-      workspaceKey,
-      messageId: message.messageId || null,
-      reason: acceptance.reason,
-      retainedForReplay: fromQueue,
-    });
-    if (!fromQueue) {
-      void sendFeishuText(
-        message,
-        latest.config.language === "en"
-          ? `MAIN could not accept this task (${acceptance.reason}). Please retry.`
-          : `MAIN 无法接纳该任务（${acceptance.reason}），请重试。`,
-      );
-    }
-    return false;
-  }, [ensureFeishuRemoteSession, sendFeishuText]);
-
-  const handleFeishuCardAction = useCallback((event: FeishuCardActionEvent) => {
-    const state = useAppStore.getState();
-    const feishuConfig = normalizeImAdaptersConfig(state.config.imAdapters).feishu;
-    if (!findFeishuPairedUser(feishuConfig, event.userId)) {
-      void sendFeishuText(
-        event,
-        state.config.language === "en"
-          ? "This Feishu user is not paired with MAIN, so the approval was ignored."
-          : "当前飞书用户尚未与 MAIN 配对，本次审批已忽略。",
-      );
-      return;
-    }
-
-    const result = state.resolvePendingFeishuApprovalAction({
-      userId: event.userId,
-      chatId: event.chatId,
-      approvalId: event.approvalId,
-      nonce: event.nonce,
-      action: event.action,
-    });
-
-    if (!result.ok) {
-      if (result.reason === "expired" && result.approval) {
-        patchFeishuApprovalCard(event.messageId, result.approval, "expired", event.userName);
-      }
-      const message = state.config.language === "en"
-        ? result.reason === "expired"
-          ? "This approval has expired. Please ask MAIN to request approval again."
-          : result.reason === "already_resolved"
-          ? "This approval has already been handled."
-          : "This approval button is no longer valid."
-        : result.reason === "expired"
-        ? "这条审批已过期。请让 MAIN 重新发起审批。"
-        : result.reason === "already_resolved"
-        ? "这条审批已经处理过。"
-        : "这个审批按钮已经失效。";
-      void sendFeishuText(event, message);
-      return;
-    }
-
-    useAppStore.getState().setFeishuApprovalCardMessageId(event.approvalId, event.messageId);
-    if (event.action === "approve") {
-      state.allowToolAction(result.approval.taskId);
-      patchFeishuApprovalCard(event.messageId, result.approval, "approved", event.userName);
-    } else if (event.action === "approve_session") {
-      state.approvePendingReviewForSession();
-      patchFeishuApprovalCard(event.messageId, result.approval, "approved", event.userName);
-    } else {
-      state.rejectToolAction(result.approval.taskId);
-      patchFeishuApprovalCard(event.messageId, result.approval, "rejected", event.userName);
-    }
-  }, [patchFeishuApprovalCard, sendFeishuText]);
-
-  const handleFeishuInboundMessage = useCallback((message: FeishuInboundMessage) => {
-    const state = useAppStore.getState();
-    const command = parseFeishuTextCommand(message.text);
-    const feishuConfig = normalizeImAdaptersConfig(state.config.imAdapters).feishu;
-
-    if (command.kind === "pair") {
-      if (command.code === feishuConfig.pairingCode) {
-        updateFeishuPairingConfig(message);
-        void sendFeishuText(
-          message,
-          state.config.language === "en"
-            ? "Pairing complete. You can now send MAIN tasks from this private chat."
-            : "配对完成。现在可以在这个飞书私聊里向 MAIN 发送任务了。",
-        );
-      } else {
-        void sendFeishuText(
-          message,
-          state.config.language === "en" ? "Pairing code is incorrect." : "配对码不正确。",
-        );
-      }
-      return;
-    }
-
-    if (command.kind === "approve" || command.kind === "approve_session" || command.kind === "reject") {
-      const approval = state.resolvePendingFeishuApproval(
-        message.userId,
-        command.code,
-        command.kind === "reject" ? "reject" : "approve"
-      );
-      if (!approval) {
-        void sendFeishuText(
-          message,
-          state.config.language === "en" ? "No matching pending approval was found." : "没有找到匹配的待审批操作。",
-        );
-        return;
-      }
-      if (command.kind === "approve") {
-        state.allowToolAction(approval.taskId);
-        patchFeishuApprovalCard(approval.cardMessageId, approval, "approved", message.userName);
-        void sendFeishuText(message, state.config.language === "en" ? "Approved." : "已允许执行。");
-      } else if (command.kind === "approve_session") {
-        state.approvePendingReviewForSession();
-        patchFeishuApprovalCard(approval.cardMessageId, approval, "approved", message.userName);
-        void sendFeishuText(message, state.config.language === "en" ? "Always approved." : "已全部批准（允许本会话）。");
-      } else {
-        state.rejectToolAction(approval.taskId);
-        patchFeishuApprovalCard(approval.cardMessageId, approval, "rejected", message.userName);
-        void sendFeishuText(message, state.config.language === "en" ? "Rejected." : "已拒绝执行。");
-      }
-      return;
-    }
-
-    if (command.kind === "help") {
-      const isEn = state.config.language === "en";
-      const helpText = isEn
-        ? [
-            "📋 **MAIN Feishu Remote Control Commands**",
-            "",
-            "• `/status` - View current work and adapter status",
-            "• `/stop` - Stop current task and clear the remote queue",
-            "• `/help` - Show this help message",
-            "• `/new` (or `/reset`) - Create a fresh dedicated session and archive history",
-            "• `/follow` - Link Feishu remote to the currently active desktop session",
-            "• `/approve <code>` - Allow the pending execution once",
-            "• `/always_allow <code>` (or `/approve_session <code>`) - Always allow/approve all for this session",
-            "• `/reject <code>` - Reject the pending execution",
-            "",
-            "💡 *Tip: You can send any descriptive task to start remote execution/analysis directly in the current workspace.*",
-          ].join("\n")
-        : [
-            "📋 **MAIN 飞书远程控制命令指南**",
-            "",
-            "• `/status` - 查看当前 MAIN 的工作状态与适配器连接",
-            "• `/stop` - 停止当前生成并清空远程待执行队列",
-            "• `/help` - 获取此命令帮助指南",
-            "• `/new` (或 `/reset`) - 开辟并激活全新飞书会话，并将旧会话归档",
-            "• `/follow` - 关联并锁定当前桌面端的活跃会话，开启离座双向追踪",
-            "• `/approve <code>` - 允许本次挂起的工具/脚本执行",
-            "• `/always_allow <code>` (或 `/approve_session <code>`) - 全部批准/允许本会话内的所有工具执行",
-            "• `/reject <code>` - 拒绝本次挂起的工具执行",
-            "",
-            "💡 *提示：您可以直接发送任何自然语言任务，机器人将在当前工作区为您启动远程分析或执行。*"
-          ].join("\n");
-      const title = isEn ? "MAIN Command Guide" : "MAIN 飞书命令指南";
-      const card = buildFeishuMarkdownCard(title, helpText, "blue");
-      void invoke("send_feishu_card", {
-        chatId: message.chatId,
-        userId: message.userId,
-        openId: message.userId,
-        messageId: message.messageId,
-        card,
-      }).catch(() => {});
-      return;
-    }
-
-    if (command.kind === "new") {
-      const workspace = state.currentWorkspace;
-      if (!workspace) {
-        void sendFeishuText(
-          message,
-          state.config.language === "en" ? "No workspace open." : "未打开工作区。",
-        );
-        return;
-      }
-      const scopeKey = resolveSessionWorkspaceKey(workspace);
-      const title = createFeishuRemoteSessionTitle(message);
-      const sessions = state.sessionsByWorkspace[scopeKey] || [];
-      const target = sessions.find((session: any) => session.title === title) || null;
-
-      if (target) {
-        const timeStr = new Date().toLocaleTimeString(state.config.language === "en" ? "en-US" : "zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: false,
-        });
-        const dateStr = new Date().toLocaleDateString(state.config.language === "en" ? "en-US" : "zh-CN", {
-          month: "2-digit",
-          day: "2-digit",
-        });
-        const archiveSuffix = state.config.language === "en"
-          ? ` (Archived ${dateStr} ${timeStr})`
-          : ` (归档 ${dateStr} ${timeStr})`;
-        state.updateSession(scopeKey, target.id, {
-          title: `${title}${archiveSuffix}`,
-          active: false,
-        });
-      }
-
-      state.setFeishuLinkedSession(null, null);
-
-      const responseText = state.config.language === "en"
-        ? "Successfully created a fresh remote conversation. Previous history archived."
-        : "已成功为您开辟并激活全新飞书会话，接下来的指令将使用干净的上下文运行！";
-      void sendFeishuText(message, responseText);
-      return;
-    }
-
-    if (command.kind === "follow") {
-      const currentSessionId = state.currentSessionId;
-      if (!currentSessionId || !state.currentWorkspace) {
-        void sendFeishuText(
-          message,
-          state.config.language === "en"
-            ? "MAIN has no active session open in the current workspace."
-            : "MAIN 当前在工作区中没有打开任何活动会话，无法进行关注。",
-        );
-        return;
-      }
-
-      const scopeKey = resolveSessionWorkspaceKey(state.currentWorkspace);
-      const sessions = state.sessionsByWorkspace[scopeKey] || [];
-      const currentSession = sessions.find((s: any) => s.id === currentSessionId);
-      const sessionTitle = currentSession?.title || "Unknown Session";
-
-      state.setFeishuLinkedSession(currentSessionId, {
-        adapter: "feishu",
-        chatId: message.chatId,
-        userId: message.userId,
-        userName: message.userName,
-        messageId: message.messageId,
-      });
-
-      const successText = state.config.language === "en"
-        ? `Successfully linked to desktop active session: 【${sessionTitle}】.\nCommands sent from Feishu will now execute in this session, and any execution updates will be streamed to you in real-time!`
-        : `已成功关联当前桌面端活动会话：【${sessionTitle}】。\n您接下来在飞书发送的消息将被直接发送到该会话中执行，且该会话的后续执行状态将实时同步至飞书！`;
-      void sendFeishuText(message, successText);
-      return;
-    }
-
-    if (command.kind === "status") {
-      const status = state.feishuAdapterStatus;
-      const workspaceLabel = state.currentWorkspace || (state.config.language === "en" ? "No workspace" : "未打开工作区");
-      const text = state.config.language === "en"
-        ? `Feishu adapter: ${status.status}\nMAIN: ${state.agentStatus}\nWorkspace: ${workspaceLabel}\nQueue: ${state.workspaceTurnQueue?.entries.length || 0}`
-        : `飞书适配器：${status.status}\nMAIN 状态：${state.agentStatus}\n工作区：${workspaceLabel}\n队列：${state.workspaceTurnQueue?.entries.length || 0}`;
-      void sendFeishuText(message, text);
-      return;
-    }
-
-    if (command.kind === "stop") {
-      state.stopGeneration({ returnQueuedMessages: false });
-      void sendFeishuText(message, state.config.language === "en" ? "Stopped the current generation. Admitted Turns remain in the durable queue." : "已停止当前生成；已接纳的回合仍保留在持久化队列中。");
-      return;
-    }
-
-    if (!findFeishuPairedUser(feishuConfig, message.userId)) {
-      state.upsertFeishuPairingRequest(createFeishuPairingRequest(message));
-      void sendFeishuText(
-        message,
-        state.config.language === "en"
-          ? `This Feishu user is not paired yet. Reply /pair ${feishuConfig.pairingCode} to pair.`
-          : `当前飞书用户尚未配对。请回复 /pair ${feishuConfig.pairingCode} 完成配对。`,
-      );
-      return;
-    }
-
-    runFeishuRemoteMessage({ ...message, text: command.text });
-  }, [patchFeishuApprovalCard, runFeishuRemoteMessage, sendFeishuText, updateFeishuPairingConfig]);
-
-  useEffect(() => {
-    if (!sessionMigrationReady) return;
-    const feishuConfig = normalizeImAdaptersConfig(config.imAdapters).feishu;
-    if (!feishuConfig.enabled) {
-      void invoke("stop_feishu_adapter").catch(() => {});
-      useAppStore.getState().setFeishuAdapterStatus({
-        status: "stopped",
-        running: false,
-        message: config.language === "en" ? "Feishu adapter is disabled." : "飞书适配器未启用。",
-      });
-      return;
-    }
-    if (!feishuConfig.appId.trim() || !feishuConfig.appSecret.trim()) {
-      useAppStore.getState().setFeishuAdapterStatus({
-        status: "idle",
-        running: false,
-        message: config.language === "en" ? "Waiting for Feishu App ID and App Secret." : "等待填写飞书 App ID 和 App Secret。",
-      });
-      return;
-    }
-    if (feishuStartingRef.current) return;
-    feishuStartingRef.current = true;
-    void invoke("start_feishu_adapter", {
-      config: {
-        appId: feishuConfig.appId,
-        appSecret: feishuConfig.appSecret,
-        domain: feishuConfig.domain,
-      },
-    })
-      .then((status: any) => {
-        useAppStore.getState().setFeishuAdapterStatus(status);
-      })
-      .catch((error) => {
-        useAppStore.getState().setFeishuAdapterStatus({
-          status: "error",
-          running: false,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      })
-      .finally(() => {
-        feishuStartingRef.current = false;
-      });
-  }, [
-    config.imAdapters?.feishu?.appId,
-    config.imAdapters?.feishu?.appSecret,
-    config.imAdapters?.feishu?.domain,
-    config.imAdapters?.feishu?.enabled,
-    config.language,
-    sessionMigrationReady,
-  ]);
-
   useEffect(() => {
     if (!sessionMigrationReady) return;
     return mountRemoteControlController({
@@ -4472,45 +3801,6 @@ export default function App() {
       isRestoring: key => autosaveSuspendedForSessionRef.current === key,
     });
   }, [sessionMigrationReady, refreshSessionsForScope]);
-
-  useEffect(() => {
-    if (!sessionMigrationReady) return;
-    let unlisten: (() => void) | null = null;
-    let disposed = false;
-    void listen<FeishuAdapterEvent>("feishu-adapter-event", (event) => {
-      const payload = event.payload;
-      if (payload.type === "status" || payload.type === "error") {
-        useAppStore.getState().setFeishuAdapterStatus({
-          status: payload.status || (payload.type === "error" ? "error" : "idle"),
-          running: payload.running === true,
-          message: payload.message || "",
-          pid: payload.pid ?? null,
-          updatedAt: payload.timestamp || Date.now(),
-        });
-        return;
-      }
-      if (payload.type === "message_sent") {
-        if (payload.approvalId && payload.messageId) {
-          useAppStore.getState().setFeishuApprovalCardMessageId(payload.approvalId, payload.messageId);
-        }
-        return;
-      }
-      if (payload.type === "card_action") {
-        handleFeishuCardAction(payload);
-        return;
-      }
-      if (payload.type === "message") {
-        handleFeishuInboundMessage(payload);
-      }
-    }).then((dispose) => {
-      if (disposed) dispose();
-      else unlisten = dispose;
-    });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [handleFeishuCardAction, handleFeishuInboundMessage, sessionMigrationReady]);
 
   const startPanelResize = useCallback((event: React.MouseEvent, panel: "sidebar" | "files" | "right") => {
     if (event.button !== 0) return;

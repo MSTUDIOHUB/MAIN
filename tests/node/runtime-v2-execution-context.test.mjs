@@ -11403,7 +11403,7 @@ test("outbound decisions omit 23 empty UI boundaries and coalesce only identical
     providerHistory.appendRuntimeV2ProviderFeedbackHistory(live, { visibleText: "", code: "empty_response", feedback: feedback.split("\n").slice(1).join("\n") });
     providerHistory.upsertRuntimeV2ContextAnchor(live, { key: "approved-work-plan", content: "Authority remains unchanged." });
   }
-  const latestFeedback = messages.at(-2);
+  const latestFeedback = [...messages].reverse().find((message) => message.role === "system" && message.content === feedback);
   const latestDifferentFeedback = { role: "system", content: differentFeedback };
   messages.push(latestDifferentFeedback);
   const canonical = structuredClone(messages);
@@ -12796,4 +12796,213 @@ test("wait_command_job is dynamically gated on activeCommandJobs", () => {
   live.activeCommandJobs.set("job-1", { command: "uv run dl.py", startedAt: 1 });
   const activeNames = selectRuntimeV2ProviderToolDefinitions({ ports, command: baseCommand, available, aggregate: { strategy: "execute", objective: { text: "run dl" }, subagents: [], events: [] }, hasWorkspace: true, sessionKey: "s", objectiveText: "run dl" }).map((t) => t.function.name);
   assert.equal(activeNames.includes("wait_command_job"), true, "wait_command_job must appear once a background job is active");
+  assert.deepEqual(activeNames.slice(0, idleNames.length), idleNames, "wait_command_job must append at the tail without shifting prior tool indices");
+
+  live.activeCommandJobs.clear();
+  const afterExitNames = selectRuntimeV2ProviderToolDefinitions({ ports, command: baseCommand, available, aggregate: { strategy: "execute", objective: { text: "run dl" }, subagents: [], events: [] }, hasWorkspace: true, sessionKey: "s", objectiveText: "run dl" }).map((t) => t.function.name);
+  assert.deepEqual(afterExitNames, activeNames, "once admitted in a turn, wait_command_job must remain stably present after the job exits");
+});
+
+test("upsertRuntimeV2ContextAnchor stays append-only and protects only the latest copy per key", () => {
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  live.messages = [
+    { role: "system", content: "[MAIN RUNTIME V2]" },
+    { role: "user", content: "work" },
+  ];
+  providerHistory.upsertRuntimeV2ContextAnchor(live, { key: "subagent-batch-settled", content: "Settled: 1" });
+  const firstIdx = live.messages.length - 1;
+  live.messages.push({ role: "assistant", content: "Continuing." });
+  providerHistory.upsertRuntimeV2ContextAnchor(live, { key: "subagent-batch-settled", content: "Settled: 2" });
+  assert.equal(live.messages[firstIdx].content, "[runtime-v2 context: subagent-batch-settled]\nSettled: 1", "earlier anchor must not be spliced out");
+  assert.equal(live.messages.at(-1).content, "[runtime-v2 context: subagent-batch-settled]\nSettled: 2");
+  const lenBeforeSame = live.messages.length;
+  providerHistory.upsertRuntimeV2ContextAnchor(live, { key: "subagent-batch-settled", content: "Settled: 2" });
+  assert.equal(live.messages.length, lenBeforeSame, "identical trailing anchor is a no-op");
+  providerHistory.upsertRuntimeV2ContextAnchor(live, { key: "subagent-batch-settled", content: "Settled: 3" });
+  assert.equal(live.messages.length, lenBeforeSame, "updating trailing anchor replaces in place");
+  const { runtimeDecisionAnchorIndices } = loadTs("src/store/runtimeV2/executionProviderAnchors.ts");
+  const protectedIndices = runtimeDecisionAnchorIndices(live.messages);
+  assert.equal(protectedIndices.has(firstIdx), false, "superseded anchor must not be pinned during compaction");
+  assert.equal(protectedIndices.has(live.messages.length - 1), true, "latest anchor stays pinned");
+  const { markRuntimeV2AnchorSent } = loadTs("src/store/runtimeV2/executionProviderAnchors.ts");
+  const committed = JSON.stringify(live.messages);
+  markRuntimeV2AnchorSent(live);
+  providerHistory.upsertRuntimeV2ContextAnchor(live, { key: "subagent-batch-settled", content: "Settled: 4" });
+  assert.equal(JSON.stringify(live.messages.slice(0, -1)), committed, "even a tail is immutable after dispatch");
+
+});
+
+test("subagent mutation invalidates only matching parent read leases while unknown effects invalidate all", () => {
+  const { deriveRuntimeV2ProviderEffectFacts } = loadTs("src/store/runtimeV2/executionProviderEffectFacts.ts");
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const verA = "sha256-" + "a".repeat(64);
+  const verB = "sha256-" + "b".repeat(64);
+  const verA2 = "sha256-" + "c".repeat(64);
+  const makeReadEvents = () => [
+    { type: "command.scheduled", sequence: 1, run, command: { kind: "execute_tool", idempotencyKey: "kA", run, phase: "acting", payload: { toolCallId: "tcA", toolName: "read_file", arguments: { path: "src/a.ts" } } } },
+    { type: "tool.completed", sequence: 2, run, idempotencyKey: "kA", status: "succeeded", evidence: [{ id: "e1", kind: "source", target: "src/a.ts", version: verA }], modelContent: "a" },
+    { type: "command.scheduled", sequence: 3, run, command: { kind: "execute_tool", idempotencyKey: "kB", run, phase: "acting", payload: { toolCallId: "tcB", toolName: "read_file", arguments: { path: "src/b.ts" } } } },
+    { type: "tool.completed", sequence: 4, run, idempotencyKey: "kB", status: "succeeded", evidence: [{ id: "e2", kind: "source", target: "src/b.ts", version: verB }], modelContent: "b" },
+  ];
+  const scopedAgg = {
+    run: { identity: run },
+    events: [
+      ...makeReadEvents(),
+      { type: "subagent.completed", sequence: 5, run, status: "completed", evidence: [{ id: "e3", kind: "mutation", target: "src/a.ts", version: verA2 }] },
+    ],
+  };
+  const scopedFacts = deriveRuntimeV2ProviderEffectFacts(scopedAgg);
+  assert.equal(scopedFacts.sourceReadVersionsByToolCallId.get("tcA")?.laterWriteVersion, verA2);
+  assert.equal(scopedFacts.invalidatedSourceReadToolCallIds.has("tcB"), false, "untouched B.ts lease must remain valid");
+  assert.equal(scopedFacts.sourceReadVersionsByToolCallId.get("tcB")?.laterWriteVersion, undefined);
+
+  const missingTargetAgg = {
+    run: { identity: run },
+    events: [
+      ...makeReadEvents(),
+      { type: "subagent.completed", sequence: 5, run, status: "completed", evidence: [{ id: "e3", kind: "mutation", target: "", version: verA2 }] },
+    ],
+  };
+  const mixed = deriveRuntimeV2ProviderEffectFacts({
+    run: { identity: run }, events: [...makeReadEvents(), {
+      type: "subagent.completed", sequence: 5, run, status: "completed", evidence: [
+        { id: "a", kind: "mutation", target: "src/a.ts", version: verA2 },
+        { id: "unknown", kind: "mutation", target: "  ", version: verA2 },
+      ],
+    }],
+  });
+  assert.equal(mixed.invalidatedSourceReadToolCallIds.has("tcB"), true, "one missing target makes the entire mutation set unbounded");
+  const missingTargetFacts = deriveRuntimeV2ProviderEffectFacts(missingTargetAgg);
+  assert.equal(missingTargetFacts.invalidatedSourceReadToolCallIds.has("tcA"), true);
+  assert.equal(missingTargetFacts.invalidatedSourceReadToolCallIds.has("tcB"), true);
+
+  const unknownAgg = {
+    run: { identity: run },
+    events: [
+      ...makeReadEvents(),
+      { type: "command.completed", sequence: 5, run, status: "failed", failureReasonCode: "effect_outcome_unknown" },
+    ],
+  };
+  const unknownFacts = deriveRuntimeV2ProviderEffectFacts(unknownAgg);
+  assert.equal(unknownFacts.invalidatedSourceReadToolCallIds.has("tcA"), true);
+  assert.equal(unknownFacts.invalidatedSourceReadToolCallIds.has("tcB"), true);
+});
+
+test("re-reading after a source-visibility rejection earns one bounded recovery progress credit", () => {
+  const { runtimeV2NovelExecutionObservationSequences } = loadTs("src/lib/runtime-v2/executionObservationProgress.ts");
+  const { repeatsCommittedRuntimeV2SourceEvidence } = loadTs("src/lib/runtime-v2/controllerRecovery.ts");
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const ver = "sha256-" + "1".repeat(64);
+  const windowContent = (start, end) => [
+    "READ_FILE_RESULT",
+    "path: src/index.tsx",
+    `contentVersion: ${ver}`,
+    "truncated: true",
+    "totalLines: 100",
+    "totalChars: 1000",
+    `returnedLines: ${start}-${end}`,
+    "returnedChars: 100",
+    "---CONTENT START---",
+    "code",
+    "---CONTENT END---",
+  ].join("\n");
+  const readCmd = (key, tc) => ({ type: "command.scheduled", sequence: key, run, command: { kind: "execute_tool", idempotencyKey: `r-${key}`, run, phase: "acting", payload: { toolCallId: tc, toolName: "read_file", arguments: { path: "src/index.tsx", start_line: 1, end_line: 65 } } } });
+  const readOk = (seq, key, start, end) => ({ type: "tool.completed", sequence: seq, run, idempotencyKey: `r-${key}`, status: "succeeded", presentation: { toolName: "read_file", target: "src/index.tsx" }, evidence: [{ id: `ev-${seq}`, kind: "source", target: "src/index.tsx", version: ver }], modelContent: windowContent(start, end) });
+  const patchCmd = (seq, key) => ({ type: "command.scheduled", sequence: seq, run, command: { kind: "execute_tool", idempotencyKey: `p-${key}`, run, phase: "acting", payload: { toolCallId: `tp-${key}`, toolName: "apply_patch", arguments: { path: "src/index.tsx" } } } });
+  const patchRejected = (seq, key) => ({ type: "tool.completed", sequence: seq, run, idempotencyKey: `p-${key}`, status: "blocked", failureKind: "protocol_invalid", failureReasonCode: "mutation_target_lease_mismatch", presentation: { toolName: "apply_patch", target: "src/index.tsx" }, evidence: [], modelContent: "MUTATION_SOURCE_RANGE_NOT_VISIBLE: src/index.tsx" });
+
+  const turn = { workspaceKey: "/fixture", sessionKey: "s", sessionEpoch: "e", turnId: "t", clientSubmissionId: "sub" };
+  const objective = { text: "edit" };
+  const eventsFirstRestore = [
+    readCmd(1, "tc1"), readOk(2, 1, 1, 65),
+    patchCmd(3, 1), patchRejected(4, 1),
+    readCmd(5, "tc2"),
+  ];
+  const restore1 = readOk(6, 5, 1, 65);
+  assert.equal(
+    repeatsCommittedRuntimeV2SourceEvidence({ aggregate: { turn, objective, run: { identity: run }, events: eventsFirstRestore }, event: restore1, command: eventsFirstRestore[4].command }),
+    false,
+    "first visibility-restoration re-read must not emit repeat signal",
+  );
+
+  const afterRestore1 = [...eventsFirstRestore, restore1];
+  assert.equal(
+    runtimeV2NovelExecutionObservationSequences({ turn, objective, run: { identity: run }, events: afterRestore1 }).has(6),
+    true,
+    "first visibility-restoration re-read must count as novel progress",
+  );
+
+  const eventsSecondRestore = [...afterRestore1, patchCmd(7, 2), patchRejected(8, 2), readCmd(9, "tc3")];
+  const restore2 = readOk(10, 9, 1, 65);
+  assert.equal(
+    repeatsCommittedRuntimeV2SourceEvidence({ aggregate: { turn, objective, run: { identity: run }, events: eventsSecondRestore }, event: restore2, command: eventsSecondRestore.at(-1).command }),
+    true,
+    "second identical re-read without expanding range must be flagged as repeat",
+  );
+  assert.equal(
+    runtimeV2NovelExecutionObservationSequences({ turn, objective, run: { identity: run }, events: [...eventsSecondRestore, restore2] }).has(10),
+    false,
+    "second identical re-read without expanding range must not get progress credit",
+  );
+  for (const [target, renew] of [["src/other.tsx", false], ["src/index.tsx", true], ["", true]]) {
+    const events = [...afterRestore1,
+      { type: "subagent.completed", sequence: 7, run, status: "completed",
+        evidence: [{ kind: "mutation", target, id: "changed", version: ver }] },
+      patchCmd(8, 3), patchRejected(9, 3), readCmd(10, "tc4"),
+    ];
+    const next = readOk(11, 10, 1, 65);
+    const prior = { turn, objective, run: { identity: run }, events };
+    assert.equal(repeatsCommittedRuntimeV2SourceEvidence({ aggregate: prior, event: next, command: events.at(-1).command }), !renew, target);
+    assert.equal(runtimeV2NovelExecutionObservationSequences({ ...prior, events: [...events, next] }).has(11), renew, target);
+  }
+});
+
+test("native schemas only append within an attempt and a budget probe cannot commit a tool", () => {
+  const { projectProviderToolPrefix, commitProviderToolPrefix } = loadTs("src/store/runtimeV2/providerToolPrefix.ts");
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  const def = (name, description = name) => ({ type: "function", function: { name, description } });
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", attemptId: "a" };
+  const original = [def("tool_search", "discover create_skill"), def("wait_command_job"), def("read_command_output")];
+  commitProviderToolPrefix(live, run, original);
+  projectProviderToolPrefix(live, run, [def("preview_only")]);
+  const current = [def("list_directory"), def("tool_search", "changed"), def("create_skill")];
+  const wire = projectProviderToolPrefix(live, run, current);
+  assert.deepEqual(wire, [...original, current[0], current[2]]);
+  assert.deepEqual(current.map(t => t.function.name), ["list_directory", "tool_search", "create_skill"]);
+  assert.deepEqual(projectProviderToolPrefix(live, { ...run, attemptId: "next" }, current), current);
+});
+
+test("rejected tool calls coalesce only by identity in the unsent tail and preserve dispatched siblings", () => {
+  const { markRuntimeV2AnchorSent } = loadTs("src/store/runtimeV2/executionProviderAnchors.ts");
+  const live = { messages: [] };
+  const reject = (id, actionIdentity) => {
+    const feedback = "No effect for " + actionIdentity;
+    providerHistory.appendRuntimeV2RejectedToolCallHistory(live, {
+      call: { id, name: "read_file", arguments: { path: actionIdentity } }, actionIdentity, feedback,
+    });
+    providerHistory.appendRuntimeV2ProviderFeedbackHistory(live, { code: "repeated_action_rejected", feedback });
+  };
+  reject("1", "first");
+  reject("2", "first");
+  const ids = () => live.messages.filter(m => m.role === "tool").map(m => m.tool_call_id);
+  assert.deepEqual(ids(), ["2"]);
+  reject("3", "second");
+  assert.deepEqual(ids(), ["2", "3"]);
+  markRuntimeV2AnchorSent(live);
+  const before = JSON.stringify(live.messages);
+  const dispatched = live.messages.length;
+  reject("4", "second");
+  reject("5", "first");
+  assert.deepEqual(ids(), ["2", "3", "4", "5"]);
+  assert.equal(JSON.stringify(live.messages.slice(0, dispatched)), before);
+  assert.deepEqual(live.messages.flatMap(m => (m.tool_calls || []).map(call => call.id)), ids());
+});
+
+test("mixed command output retains stream provenance including diagnostics without breaking single-stream JSON", () => {
+  const result = { exitCode: 0, stdout: '{"a":1}\n', stderr: "notice\n" };
+  assert.equal(evidence.toolResultContentForModel(result), 'exitCode: 0\nstdout:\n{"a":1}\nstderr:\nnotice');
+  assert.equal(evidence.toolResultContentForModel({ ...result, exitCode: 2 }),
+    'exitCode: 2\nstderr:\nnotice\nstdout:\n{"a":1}');
+  assert.equal(evidence.toolResultContentForModel({ ...result, stdout: "" }), 'exitCode: 0\nstderr:\nnotice');
+  assert.equal(evidence.toolResultContentForModel({ ...result, stderr: "" }), 'exitCode: 0\n{"a":1}');
 });

@@ -49,8 +49,10 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
   const reasoningOnly = (!!result.reasoningContent?.trim() || result.clientStopReason === "reasoning_only_timeout" ||
     result.clientStopReason === "reasoning_char_limit") && !partialToolCall &&
     !(result.actionableContent || result.semanticContent || result.content).trim();
-  if (reasoningOnly) {
+  if (reasoningOnly && input.reasoningToggle && live.reasoningObservationScope) {
     live.consecutiveReasoningTruncations += 1;
+  } else {
+    live.consecutiveReasoningTruncations = 0;
   }
   const carryReasoningFallback = !!input.reasoningActionScope && reasoningOnly;
   if (input.compilerRecoveryScope && input.reasoningActionScope && !partialToolCall && !input.signal.aborted) {

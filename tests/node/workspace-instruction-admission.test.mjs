@@ -82,8 +82,8 @@ test("same submission id cannot silently change intent or remote ownership paylo
     dispatchHints: { resolvedIntent: "respond", skipIntentResolution: true },
   }));
   assert.notEqual(
-    identity({ remoteContext: { adapter: "feishu", messageId: "message-1" } }),
-    identity({ remoteContext: { adapter: "feishu", messageId: "message-2" } }),
+    identity({ remoteContext: { adapter: "web", messageId: "message-1" } }),
+    identity({ remoteContext: { adapter: "web", messageId: "message-2" } }),
   );
 });
 

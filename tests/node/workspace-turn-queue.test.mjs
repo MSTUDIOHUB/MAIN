@@ -330,8 +330,8 @@ test("manual stop returns exact unsent receipts in FIFO order and preserves draf
   state = commit(state, "plan", 14);
   state = apply(state, {
     type: "append", expectedVersion: state.version, at: 15, receipt: receipt("remote", 15),
-    instruction: instruction("remote", 15, { source: "im_adapter", payload: {
-      text: "Remote task", dispatchHints: { explicitIntent: "plan", remoteFeishu: { messageId: "fixture" } },
+    instruction: instruction("remote", 15, { source: "remote_web", payload: {
+      text: "Remote task", dispatchHints: { explicitIntent: "plan", remoteEnvelope: { messageId: "fixture" } },
     } }),
   });
   state = commit(state, "remote", 16);
@@ -353,7 +353,7 @@ test("manual stop returns exact unsent receipts in FIFO order and preserves draf
   }).disposition, "idempotent");
 
   const recorded = JSON.parse(JSON.stringify(commit(returned.state, "persisting", 21)));
-  recorded.returnedDrafts[0].dispatchHints.remoteFeishu = { messageId: "untrusted" };
+  recorded.returnedDrafts[0].dispatchHints.remoteEnvelope = { messageId: "untrusted" };
   const restored = reconcileWorkspaceTurnQueueOnRestore({ snapshot: recorded, sessionKey, sessionEpoch, at: 22 });
   assert.deepEqual(restored.returnedDrafts, [planPayload, { text: "Remote task" }]);
   assert.ok(Object.isFrozen(restored.returnedDrafts));

@@ -80,6 +80,16 @@ function runIdForEvent(event: RuntimeV2Event): string | null {
   return "run" in event ? event.run.runId : event.type === "turn.completed" ? event.runId : null;
 }
 
+function requiresImmediateDurableFlush(
+  event: RuntimeV2Event,
+  hasGuidancePatch: boolean,
+): boolean {
+  if (hasGuidancePatch) return true;
+  if (event.type === "subagent.telemetry") return false;
+  if (event.type === "projection.published" && event.audience !== "final") return false;
+  return true;
+}
+
 const CHECKPOINT_PROJECTION_ATTEMPTS = 3;
 // User input may arrive while a controller is waiting for its provider. The
 // exact Session's append and publication form one writer boundary.
@@ -155,41 +165,43 @@ export function createRuntimeV2CheckpointPort(
           },
         };
         let durableState: any;
-        try {
-          durableState = await persistSubmitRuntimeProjection({
-            state: projectedState,
-            scopeKey: input.scopeKey,
-            sessionId: input.sessionId,
-            sanitizeTaskBlocksForPersist: input.sanitizeTaskBlocksForPersist,
-            buildRuntimeSnapshot: (candidate) => input.buildSessionRuntimeSnapshot(candidate),
-            persistSessionRecord: input.persistSessionRecord,
-            // Snapshot construction happens before the Session writer queue.
-            // Recheck the ledger at queue head so a newer terminal transaction
-            // cannot be overwritten by this captured checkpoint. The injected
-            // production writer additionally checks the Session owner lease.
-            isCurrent: () => {
-              const latest = input.get();
-              return !emergencyEnvelopeForOwner(latest, owner) &&
-                (checkpointForOwner(latest, owner)?.revision ?? 0) === expectedRevision &&
-                (!input.projectGuidance || !!input.projectGuidance(latest, "persist"));
-            },
-          });
-        } catch (error) {
-          if ((error as { code?: unknown })?.code === "project_session_stale_write_fenced") {
-            input.logStoreEvent("runtime_v2_checkpoint_projection_conflict", {
-              turnId: owner.turnId, revision: appended.checkpoint.revision,
-              disposition: "queued_snapshot_superseded", attempt,
+        if (requiresImmediateDurableFlush(event, Boolean(guidancePatch))) {
+          try {
+            durableState = await persistSubmitRuntimeProjection({
+              state: projectedState,
+              scopeKey: input.scopeKey,
+              sessionId: input.sessionId,
+              sanitizeTaskBlocksForPersist: input.sanitizeTaskBlocksForPersist,
+              buildRuntimeSnapshot: (candidate) => input.buildSessionRuntimeSnapshot(candidate),
+              persistSessionRecord: input.persistSessionRecord,
+              // Snapshot construction happens before the Session writer queue.
+              // Recheck the ledger at queue head so a newer terminal transaction
+              // cannot be overwritten by this captured checkpoint. The injected
+              // production writer additionally checks the Session owner lease.
+              isCurrent: () => {
+                const latest = input.get();
+                return !emergencyEnvelopeForOwner(latest, owner) &&
+                  (checkpointForOwner(latest, owner)?.revision ?? 0) === expectedRevision &&
+                  (!input.projectGuidance || !!input.projectGuidance(latest, "persist"));
+              },
             });
-            return { disposition: "conflict" as const, checkpoint: null };
+          } catch (error) {
+            if ((error as { code?: unknown })?.code === "project_session_stale_write_fenced") {
+              input.logStoreEvent("runtime_v2_checkpoint_projection_conflict", {
+                turnId: owner.turnId, revision: appended.checkpoint.revision,
+                disposition: "queued_snapshot_superseded", attempt,
+              });
+              return { disposition: "conflict" as const, checkpoint: null };
+            }
+            input.logStoreEvent("runtime_v2_checkpoint_persist_failed", {
+              turnId: owner.turnId,
+              revision: appended.checkpoint.revision,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            throw new RuntimeV2CheckpointWriteBoundaryError(
+              "checkpoint_persist_failed",
+            );
           }
-          input.logStoreEvent("runtime_v2_checkpoint_persist_failed", {
-            turnId: owner.turnId,
-            revision: appended.checkpoint.revision,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          throw new RuntimeV2CheckpointWriteBoundaryError(
-            "checkpoint_persist_failed",
-          );
         }
         const latestState = input.get();
         if (emergencyEnvelopeForOwner(latestState, owner)) {

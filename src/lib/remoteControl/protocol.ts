@@ -9,6 +9,12 @@ import type { SubagentRunRecord } from "../subagents";
 import type { LocalReasoningEffort, LocalReasoningMode, OpenAiReasoningEffort } from "../cloudProtocol";
 export type { RemoteEngineManualBinding, RemoteEngineManualPreset, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./workbench";
 
+import type {
+  ValidationVisualFactTone,
+  ValidationVisualSourceKind,
+  ValidationVisualStatus,
+} from "../validationVisual";
+
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_MAX_FRAME_BYTES = 128 * 1024;
 export const REMOTE_MAX_ONLINE_PHONES = 5;
@@ -212,6 +218,19 @@ export interface RemoteTurnDisplay {
   };
 }
 
+export interface RemoteValidationVisual {
+  id: string;
+  source: ValidationVisualSourceKind;
+  status: ValidationVisualStatus;
+  title: string;
+  summary?: string;
+  screenshotPath?: string;
+  dimensions?: { width: number; height: number };
+  facts?: Array<{ id: string; label: string; value: string; tone?: ValidationVisualFactTone }>;
+  diagnostics?: string[];
+  thumbnailDataUrl?: string;
+}
+
 export interface RemoteTaskBlock {
   id: number;
   type: "user" | "agent" | "tool" | "thought" | "progress" | "system" | "jobList";
@@ -232,6 +251,7 @@ export interface RemoteTaskBlock {
   diff?: RemoteDiffPreview;
   jobs?: RemoteJobItem[];
   variant?: string;
+  validationVisual?: RemoteValidationVisual;
   duration?: number;
   isGuidance?: boolean;
   contextItems?: Array<{

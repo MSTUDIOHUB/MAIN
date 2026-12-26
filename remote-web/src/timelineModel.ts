@@ -8,8 +8,9 @@ import type { RemoteTaskBlock, RemoteTurnDisplay, RemoteTurnTaskProgress } from 
 
 export type MessageRow = { kind: "message"; block: RemoteTaskBlock };
 export type ActivityRow = { kind: "activity"; blocks: RemoteTaskBlock[]; turnId?: string };
+export type VisualsRow = { kind: "visuals"; blocks: RemoteTaskBlock[]; turnId?: string };
 export type TasksRow = { kind: "tasks"; progress: RemoteTurnTaskProgress };
-export type TranscriptRow = MessageRow | ActivityRow | TasksRow
+export type TranscriptRow = MessageRow | ActivityRow | VisualsRow | TasksRow
   | { kind: "header"; turn: RemoteTurnDisplay }
   | { kind: "agents"; turn: RemoteTurnDisplay };
 export type ActivityStep = Pick<TurnArchiveStep, "kind" | "status" | "intent" | "activity"> & { items: RemoteTaskBlock[] };
@@ -18,6 +19,14 @@ const turnNotices = new Set([
   "context_compression", "plan_quality_gate", "plan_execution_checkpoint",
   "execution_checkpoint", "unity_game_view_capture", "validation_visual_capture", "game_studio_local_markdown",
 ]);
+
+function isVisualBlock(block: RemoteTaskBlock): boolean {
+  return block.type === "system" && (
+    Boolean(block.validationVisual) ||
+    block.variant === "validation_visual_capture" ||
+    block.variant === "unity_game_view_capture"
+  );
+}
 
 function isActivity(block: RemoteTaskBlock, index: number, blocks: RemoteTaskBlock[], hasTools: boolean, hasFinal: boolean) {
   if (block.type === "user") return false;
@@ -35,9 +44,19 @@ function isActivity(block: RemoteTaskBlock, index: number, blocks: RemoteTaskBlo
 }
 
 function matching(block: RemoteTaskBlock, query: string) {
-  return [block.content, block.toolName, block.executionName, block.target, block.diff?.path, block.message,
-    ...(block.contextItems || []).map(item => item.label)]
-    .some(value => value?.toLowerCase().includes(query));
+  return [
+    block.content,
+    block.toolName,
+    block.executionName,
+    block.target,
+    block.diff?.path,
+    block.message,
+    block.validationVisual?.title,
+    block.validationVisual?.summary,
+    block.validationVisual?.screenshotPath,
+    ...(block.validationVisual?.diagnostics || []),
+    ...(block.contextItems || []).map(item => item.label),
+  ].some(value => value?.toLowerCase().includes(query));
 }
 
 /** Paginated and legacy snapshots can omit either the prompt or turn ids.
@@ -76,8 +95,14 @@ export function transcriptRows(blocks: RemoteTaskBlock[], filter = "", globalCha
       .map(b => b.content));
     let group: ActivityRow | undefined;
     let beforeReply: number | undefined;
+    const visualBlocks: RemoteTaskBlock[] = [];
     turn.forEach((block, index) => {
       if (block.type === "jobList") return;
+      if (isVisualBlock(block)) {
+        if (!block.validationVisual && !block.content?.trim()) return;
+        if (!query || matching(block, query)) visualBlocks.push(block);
+        return;
+      }
       const process = isActivity(block, index, turn, hasTools, finals.size > 0);
       if (block.type === "agent") {
         if (process && !block.contentTruncated && finals.has(block.content)) return;
@@ -99,6 +124,9 @@ export function transcriptRows(blocks: RemoteTaskBlock[], filter = "", globalCha
       }
     });
     const insertAt = beforeReply ?? rows.length;
+    if (visualBlocks.length) {
+      rows.splice(insertAt, 0, { kind: "visuals", turnId, blocks: visualBlocks });
+    }
     if (tasks.length && (progress || !projected.has(key))) {
       // A page boundary or a guidance message can split one turn. The newest
       // explicit projection wins over old pages and legacy lists.

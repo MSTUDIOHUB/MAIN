@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { IconRefresh, IconTrash } from "./Icons";
 import {
   clearOmlxSsdCache,
@@ -84,15 +84,21 @@ export default function OmlxSsdCacheSection({
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const mountedRef = useRef(true);
+  const clearRef = useRef<AbortController | null>(null);
+  const runActive = useRef(composerRunActive);
+  useLayoutEffect(() => { runActive.current = composerRunActive; }, [composerRunActive]);
 
-  useEffect(() => {
-    mountedRef.current = true;
+  useLayoutEffect(() => {
+    setStats(null);
+    setStatsError(null);
+    setFeedback(null);
     return () => {
-      mountedRef.current = false;
+      requestSeqRef.current++;
       abortRef.current?.abort();
+      clearRef.current?.abort();
+      clearRef.current = null;
     };
-  }, []);
+  }, [endpoint, apiKey]);
 
   const loadStats = useCallback(async () => {
     const seq = requestSeqRef.current + 1;
@@ -106,27 +112,23 @@ export default function OmlxSsdCacheSection({
         { endpoint, apiKey },
         { signal: controller.signal },
       );
-      if (!mountedRef.current || requestSeqRef.current !== seq) return null;
+      if (controller.signal.aborted || requestSeqRef.current !== seq) return null;
       if (result.ok) {
         setStats(result.stats);
         setStatsError(null);
         return result.stats;
       }
+      setStats(null);
       setStatsError(result.kind);
       return null;
     } finally {
-      if (mountedRef.current && requestSeqRef.current === seq) {
+      if (!controller.signal.aborted && requestSeqRef.current === seq) {
         setIsLoadingStats(false);
       }
     }
   }, [endpoint, apiKey]);
 
-  useEffect(() => {
-    setStats(null);
-    setStatsError(null);
-    setFeedback(null);
-    void loadStats();
-  }, [loadStats]);
+  useEffect(() => { void loadStats(); }, [loadStats]);
 
   useEffect(() => {
     if (isConfirming) {
@@ -136,7 +138,7 @@ export default function OmlxSsdCacheSection({
 
   const serverBusy = (stats?.activeRequests ?? 0) > 0 || (stats?.waitingRequests ?? 0) > 0;
   const isBusy = composerRunActive || serverBusy;
-  const clearDisabled = isClearing || isBusy || stats?.unavailable === true;
+  const clearDisabled = isClearing || isLoadingStats || isBusy || !stats || stats.unavailable;
 
   const usagePercent =
     stats && stats.diskMaxBytes && stats.diskMaxBytes > 0
@@ -178,7 +180,10 @@ export default function OmlxSsdCacheSection({
   };
 
   const handleConfirmClear = async () => {
-    const beforeBytes = stats?.totalSizeBytes ?? null;
+    if (clearDisabled || !isConfirming || clearRef.current) return;
+    const controller = new AbortController();
+    clearRef.current = controller;
+    const current = () => clearRef.current === controller && !controller.signal.aborted;
     onRequestPin();
     onFocusTransitionStart();
     onConfirmingChange(false);
@@ -186,14 +191,27 @@ export default function OmlxSsdCacheSection({
     setFeedback(null);
 
     try {
-      const result = await clearOmlxSsdCache({ endpoint, apiKey });
-      if (!mountedRef.current) return;
+      const before = await loadStats();
+      if (!current()) return;
+      if (!before || before.unavailable || before.ssdCacheDir !== stats.ssdCacheDir) {
+        setFeedback({ type: "error", text: en
+          ? "Cache status changed or could not be verified. Refresh before clearing."
+          : "缓存目录已变化或状态无法确认，请刷新后再删除。" });
+        return;
+      }
+      if (runActive.current || before.activeRequests || before.waitingRequests) {
+        setFeedback({ type: "error", text: formatActionError("busy", undefined, en) });
+        return;
+      }
+      const beforeBytes = before.totalSizeBytes;
+      const result = await clearOmlxSsdCache({ endpoint, apiKey }, { signal: controller.signal });
+      if (!current()) return;
       if (result.ok) {
         const refreshed = await loadStats();
-        if (!mountedRef.current) return;
-        const afterBytes = refreshed?.totalSizeBytes ?? null;
+        if (!current()) return;
+        const afterBytes = refreshed?.ssdCacheDir === before.ssdCacheDir ? refreshed.totalSizeBytes : null;
         const freedBytes =
-          beforeBytes !== null && afterBytes !== null && beforeBytes > afterBytes
+          afterBytes !== null && beforeBytes > afterBytes
             ? beforeBytes - afterBytes
             : null;
         const count = result.totalDeleted;
@@ -226,9 +244,12 @@ export default function OmlxSsdCacheSection({
         });
       }
     } finally {
-      if (mountedRef.current) {
+      if (current()) {
+        clearRef.current = null;
         onClearingChange(false);
+        const seq = requestSeqRef.current;
         requestAnimationFrame(() => {
+          if (seq !== requestSeqRef.current) return;
           const active = document.activeElement;
           if (!active || active === document.body) {
             clearButtonRef.current?.focus();

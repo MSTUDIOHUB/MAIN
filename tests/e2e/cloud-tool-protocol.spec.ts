@@ -503,8 +503,8 @@ test("Composer shows local context figures only when the ring is hovered or focu
     await page.evaluate((mode) => (window as any).__CODELY_E2E__?.setThemeMode?.(mode), theme);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await localUsage.hover();
-    await expect(localTooltip).toContainText(/预估上下文消耗\s*\d+\.\d+%/);
-    await expect(localTooltip).toContainText(/~[\d,]+ \/ [\d,]+ tokens/);
+    await expect(localTooltip.getByTestId("composer-local-context-percent")).toHaveText(/^\d+\.\d+%$/);
+    await expect(localTooltip.getByTestId("composer-context-estimate")).toHaveText(/预估上下文消耗\s*~[\d,]+ \/ [\d,]+ tokens/);
     await expect(page.getByTestId("composer-turn-api-usage")).toHaveCount(0);
     await localTooltip.locator(":scope > div").screenshot({ path: testInfo.outputPath(`composer-local-context-${theme}.png`) });
     await page.mouse.move(0, 0);

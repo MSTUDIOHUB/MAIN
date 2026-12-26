@@ -1,11 +1,12 @@
 import { parsePlanJobs, type PlanJobItem } from "./planProposal";
 
-export type TurnProgressStatus = "pending" | "in_progress" | "applied" | "completed" | "failed" | "blocked";
+export type TurnProgressStatus = import("./runtime-v2/turnTaskReceipt").RuntimeV2TurnTaskStatus;
 
 export interface TurnProgressItem {
   id: string;
   text: string;
   status: TurnProgressStatus;
+  statusReason?: string;
 }
 
 interface ProgressBlock {

@@ -1151,6 +1151,10 @@ test("Execute shows a verification hold after an edit and clears it on new publi
   await expect(capsule).not.toContainText(draft);
   await expect(page.getByTestId("assistant-final")).toHaveCount(0);
   await capsule.screenshot({ path: testInfo.outputPath("withheld-verification.png"), animations: "disabled" });
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(3, { content }), draft);
+  await expect(capsule).toHaveAttribute("data-activity-kind", "receiving");
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText("回复暂未发布，仍需完成必要验证");
+  await expect(capsule).not.toContainText(draft);
   const update = "我会再检查另一个场景。";
   await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(3, { content }), update);
   await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(update);

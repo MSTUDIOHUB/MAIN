@@ -187,8 +187,6 @@ function IntegratedTerminal({
 }) {
   const termRef = useRef<HTMLDivElement>(null);
   const xtermRef = useRef<Terminal | null>(null);
-  const fitAddonRef = useRef<FitAddon | null>(null);
-  const ptyReadyRef = useRef<Promise<void> | null>(null);
   const terminalThemeRef = useRef(terminalTheme);
   terminalThemeRef.current = terminalTheme;
 
@@ -219,11 +217,31 @@ function IntegratedTerminal({
     fitAddon.fit();
 
     xtermRef.current = term;
-    fitAddonRef.current = fitAddon;
 
     let disposed = false;
     let unlisten: (() => void) | null = null;
     let ptyKnownRunning = false;
+    let connecting: Promise<void> | null = null;
+    let lastSize: { cols: number; rows: number } | undefined;
+    let resizePending = false;
+    const sendLatestSize = async () => {
+      if (resizePending || disposed || !ptyKnownRunning) return;
+      resizePending = true;
+      try {
+        while (!disposed && ptyKnownRunning) {
+          const cols = Math.max(term.cols, 20);
+          const rows = Math.max(term.rows, 5);
+          if (lastSize?.cols === cols && lastSize.rows === rows) break;
+          await resizePty(cols, rows, sessionKey);
+          lastSize = { cols, rows };
+        }
+      } catch {
+        // A later resize or reconnect may retry the latest dimensions.
+        lastSize = undefined;
+      } finally {
+        resizePending = false;
+      }
+    };
     let statusCheckedAt = 0;
     let hasRenderedInitialBuffer = false;
 
@@ -256,14 +274,14 @@ function IntegratedTerminal({
     };
 
     const ensurePtyReady = (forceStatusCheck = false): Promise<void> => {
-      if (ptyReadyRef.current) return ptyReadyRef.current;
+      if (connecting) return connecting;
 
       const checkedRecently = Date.now() - statusCheckedAt < 1_000;
       if (ptyKnownRunning && checkedRecently && !forceStatusCheck) {
         return Promise.resolve();
       }
 
-      ptyReadyRef.current = (async () => {
+      connecting = (async () => {
         let shouldSpawn = false;
         let shouldReplayBuffer = !hasRenderedInitialBuffer;
 
@@ -275,7 +293,9 @@ function IntegratedTerminal({
           shouldSpawn = true;
         }
 
+        if (disposed) return;
         if (shouldSpawn) {
+          lastSize = undefined;
           await spawnPty(Math.max(term.cols, 120), Math.max(term.rows, 32), sessionKey, workspace);
           ptyKnownRunning = true;
           statusCheckedAt = Date.now();
@@ -296,6 +316,7 @@ function IntegratedTerminal({
 
         if (shouldReplayBuffer) {
           const existingBuffer = await readPtyBuffer(undefined, sessionKey).catch(() => "");
+          if (disposed) return;
           if (existingBuffer) {
             term.write(existingBuffer);
           } else {
@@ -304,7 +325,7 @@ function IntegratedTerminal({
           hasRenderedInitialBuffer = true;
         }
 
-        await resizePty(Math.max(term.cols, 20), Math.max(term.rows, 5), sessionKey).catch(() => {});
+        await sendLatestSize();
       })().catch((error) => {
         ptyKnownRunning = false;
         statusCheckedAt = 0;
@@ -314,25 +335,31 @@ function IntegratedTerminal({
         }
         throw error;
       }).finally(() => {
-        ptyReadyRef.current = null;
+        connecting = null;
       });
 
-      return ptyReadyRef.current;
+      return connecting;
     };
 
     const writeInputToPty = async (data: string) => {
       await ensurePtyReady();
+      if (disposed) return;
       try {
         await writePty(data, sessionKey, undefined, undefined, true);
       } catch {
         ptyKnownRunning = false;
         statusCheckedAt = 0;
+        if (disposed) return;
         await ensurePtyReady(true);
+        if (disposed) return;
         await writePty(data, sessionKey, undefined, undefined, true);
       }
     };
 
+    let frame: number | undefined;
     const syncTerminalSize = () => {
+      frame = undefined;
+      if (disposed) return;
       try {
         fitAddon.fit();
       } catch {
@@ -340,11 +367,11 @@ function IntegratedTerminal({
       }
 
       void ensurePtyReady()
-        .then(() => resizePty(Math.max(term.cols, 20), Math.max(term.rows, 5), sessionKey))
+        .then(sendLatestSize)
         .catch(() => {});
     };
 
-    void ensurePtyReady();
+    void ensurePtyReady().catch(() => {});
     focusTerminalSoon(true);
 
     const disposable = term.onData((data) => {
@@ -356,7 +383,7 @@ function IntegratedTerminal({
     });
 
     const resizeObserver = new ResizeObserver(() => {
-      syncTerminalSize();
+      if (frame === undefined) frame = requestAnimationFrame(syncTerminalSize);
     });
     resizeObserver.observe(termRef.current);
 
@@ -364,11 +391,10 @@ function IntegratedTerminal({
       disposed = true;
       disposable.dispose();
       resizeObserver.disconnect();
+      if (frame !== undefined) cancelAnimationFrame(frame);
       unlisten?.();
       term.dispose();
       xtermRef.current = null;
-      fitAddonRef.current = null;
-      ptyReadyRef.current = null;
     };
   }, [sessionKey, workspace]);
 

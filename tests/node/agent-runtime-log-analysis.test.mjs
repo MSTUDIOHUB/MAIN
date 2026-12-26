@@ -577,3 +577,33 @@ test("isolated test diagnostics and cleanups count once per command, separately 
   assert.equal(aggregate.validationFailures, 0);
   assert.equal(aggregate.validationToolCalls, 0);
 });
+
+test("retry latency is paired by command and excludes missing usage and incomplete intervals", () => {
+  const event = (name, time, key, fields = {}) => ({ event: "store.runtime_v2_" + name, timestamp: String(time),
+    payload: { runId: "main", turnId: "turn", commandKey: key, ...fields } });
+  const dispatch = (time, key, attempt = "initial") =>
+    event("provider_request_timing", time, key, { stage: "dispatched", attempt, dispatchCount: 1 });
+  const stopped = (time, key) => event("provider_reasoning_truncated", time, key,
+    { clientStopReason: "reasoning_only_timeout", inputTokens: null, outputTokens: null });
+  const { aggregate, runs } = analyzeAgentRuntimeEvents([
+    event("provider_request_opened", 1, "a"), dispatch(1.001, "a"), dispatch(1.001, "a"),
+    event("provider_request_opened", 2, "b"), dispatch(2, "b"), stopped(3, "b"),
+    dispatch(3.01, "b", "reasoning_retry"), stopped(5.004, "a"),
+    dispatch(5.005, "a", "reasoning_retry"),
+    event("provider_wire_shape", 6.012, "b"), event("provider_wire_shape", 6.012, "b"),
+    event("provider_wire_shape", 7.005, "a"), stopped(8, "missing"),
+    event("context_prepared", 10, "c", { reuseReasoningFallback: true }),
+  ]);
+  for (const row of [aggregate, runs[0]]) {
+    assert.equal(row.providerRequests, 2);
+    assert.equal(row.providerDispatches, 4);
+    assert.equal(row.reasoningOnlyTimeouts, 3);
+    assert.equal(row.reasoningTimeoutsWithoutUsage, 3);
+    assert.equal(row.timedReasoningOnlyTimeouts, 2);
+    assert.equal(row.reasoningOnlyTimeoutMs, 5003);
+    assert.equal(row.reasoningRetryDispatches, 2);
+    assert.equal(row.timedReasoningRetries, 2);
+    assert.equal(row.reasoningRetryMs, 5002);
+    assert.equal(row.reasoningFallbackReuses, 1);
+  }
+});

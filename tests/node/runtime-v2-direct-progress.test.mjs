@@ -125,7 +125,7 @@ test("typed task targets can track multi-file writes without interpreting titles
   assert.equal(load("src/lib/runtime-v2/executionContract.ts").deriveRuntimeV2ExecutionContract(f.state), null);
   f.contract();
   f.edit(targets[0], hash("a"));
-  assert.deepEqual(statuses(f.state), ["completed", "in_progress", "pending"]);
+  assert.deepEqual(statuses(f.state), ["completed", "partial", "pending"]);
   f.edit(targets[1], hash("b"));
   assert.deepEqual(statuses(f.state), ["completed", "applied", "in_progress"]);
   assert.match(runtime.formatRuntimeV2TurnTasksAnchor(f.state), /applied/);
@@ -347,7 +347,7 @@ test("legacy display does not guess by position, substring, or duplicate filenam
   f.edit(targets[0], hash("a"));
   f.edit(targets[1], hash("b"));
   finish(f, "partial");
-  assert.deepEqual(statuses(f.state), ["pending", "pending", "pending"]);
+  assert.deepEqual(statuses(f.state), ["needs_attention", "needs_attention", "needs_attention"]);
 });
 
 test("typed reads and writes are not credited just because a checklist claimed completion", () => {
@@ -361,7 +361,7 @@ test("typed reads and writes are not credited just because a checklist claimed c
   read(0);
   f.edit(targets[0], hash("a"));
   finish(f, "partial");
-  assert.deepEqual(statuses(f.state), ["pending", "pending", "blocked"]);
+  assert.deepEqual(statuses(f.state), ["partial", "partial", "needs_attention"]);
   assert.deepEqual(runtime.deriveExplicitRuntimeV2TurnTasks(f.state).map(item => item.status), tasks.map(item => item.status));
 });
 
@@ -1507,7 +1507,7 @@ test("standalone checks advance only the matching steps in an older checklist an
   assert.equal(commandSummary(f.state).label, "已通过 1 项检查");
   finish(f, "success");
   const replay = runtime.replayRuntimeV2Events(f.state.events);
-  assert.deepEqual(statuses(replay), ["completed", "completed", "pending", "pending", "pending"]);
+  assert.deepEqual(statuses(replay), ["completed", "completed", "needs_attention", "needs_attention", "needs_attention"]);
   assert.equal(runtime.deriveExplicitRuntimeV2TurnTasks(replay)[0].status, "in_progress");
 });
 
@@ -1537,7 +1537,7 @@ test("an exact command is display metadata, scoped by directory and outcome, nev
   validationReceipt(f, "go test ./...", {}, "server");
   assert.equal(commandSummary(f.state).label, "已通过 2 项检查");
   finish(f, "canceled");
-  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["completed", "completed", "completed", "pending"]);
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["completed", "completed", "completed", "canceled"]);
 });
 
 test("a validation binds to the latest file revision and never checks off a separate commit", () => {
@@ -1572,7 +1572,7 @@ test("a legacy generated artifact needs independent confirmation and an unambigu
     });
     assert.deepEqual(statuses(f.state), ["pending"]);
     finish(f, variant === "partial" ? "partial" : "success");
-    assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), [variant === "confirmed" ? "completed" : "pending"], variant);
+    assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), [variant === "confirmed" ? "completed" : "needs_attention"], variant);
   }
 });
 
@@ -1590,7 +1590,7 @@ test("a different check, ambiguous directories and an uncommitted git action sta
   commandReceipt(f, "git commit -m trial || true");
   validationReceipt(f, "npm run build", {}, "app");
   finish(f, "success");
-  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["pending", "pending", "pending", "pending"]);
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["needs_attention", "needs_attention", "needs_attention", "needs_attention"]);
 });
 
 test("post-validation shell preflight rejections and failed isolated probes are superseded by corrected runs while real denials stay blocked", () => {
@@ -1844,10 +1844,10 @@ test("unedited change targets report the missing file in the task anchor and set
 
   const staleDone = [{ id: "t5", title: "P1 修复波形装饰化", kind: "change", targets: [edited, inspectedOnly], status: "completed" }];
   f.execute("update_tasks", { tasks: staleDone }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: staleDone }) });
-  assert.deepEqual(statuses(f.state), ["pending"]);
+  assert.deepEqual(statuses(f.state), ["partial"]);
   const anchor = runtime.formatRuntimeV2TurnTasksAnchor(f.state);
   assert.match(anchor, /Unedited change targets kept pending \(t5: apps\/desktop\/src\/lib\/audioSrc\.ts\)/);
-  assert.match(anchor, /remove files confirmed unchanged after inspection/);
+  assert.match(anchor, /no_change with the inspected paths/);
   assert.match(anchor, /Do not call update_tasks again unless the work, targets, or a task status changes\./);
 
   const trimmed = [{ id: "t5", title: "P1 修复波形装饰化", kind: "change", targets: [edited], status: "completed" }];
@@ -1860,7 +1860,7 @@ test("unedited change targets report the missing file in the task anchor and set
   assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["completed"]);
 });
 
-test("contract-superseded pre-inspection targets reconcile to completed while warning at contract revision", () => {
+test("contract revisions do not supply missing edits for checklist targets", () => {
   const { recordAdmittedRuntimeV2Contract } = load("src/store/runtimeV2/executionContract.ts");
   const f = start();
   const storePath = "apps/desktop/src/store/useProjectStore.ts";
@@ -1916,10 +1916,10 @@ test("contract-superseded pre-inspection targets reconcile to completed while wa
   finish(f, "success");
   const replayed = runtime.replayRuntimeV2Events(f.state.events);
   const finalTasks = runtime.deriveRuntimeV2TurnTasks(replayed, "zh");
-  assert.deepEqual(finalTasks.map(task => task.status), ["completed", "completed", "completed", "completed"]);
+  assert.deepEqual(finalTasks.map(task => task.status), ["completed", "completed", "partial", "completed"]);
 });
 
-test("single dropped target stays pending with contract-removal reason while partial unedited target warns when pending", () => {
+test("single dropped target needs attention with contract-removal reason while partial unedited target warns when pending", () => {
   const { recordAdmittedRuntimeV2Contract } = load("src/store/runtimeV2/executionContract.ts");
   const f = start();
   const kept = "src/kept.ts";
@@ -1945,7 +1945,7 @@ test("single dropped target stays pending with contract-removal reason while par
 
   const zh = runtime.deriveRuntimeV2TurnTasks(f.state, "zh");
   const en = runtime.deriveRuntimeV2TurnTasks(f.state, "en");
-  assert.equal(zh[0].status, "pending");
+  assert.equal(zh[0].status, "needs_attention");
   assert.equal(zh[0].statusReason, "目标文件未修改（已从执行契约移除）：dropped.ts");
   assert.equal(en[0].statusReason, "Target not modified (removed from execution contract): dropped.ts");
 
@@ -1963,7 +1963,7 @@ test("single dropped target stays pending with contract-removal reason while par
   validationReceipt(g, "pnpm run typecheck");
   finish(g, "success");
   const gZh = runtime.deriveRuntimeV2TurnTasks(g.state, "zh");
-  assert.equal(gZh[0].status, "pending");
+  assert.equal(gZh[0].status, "partial");
   assert.equal(gZh[0].statusReason, "已检查但未修改目标文件：audioSrc.ts");
 });
 
@@ -1983,9 +1983,9 @@ test("failed, stale, and unrun verification tasks report exact receipt-backed st
   const zh = runtime.deriveRuntimeV2TurnTasks(f.state, "zh");
   assert.equal(zh[0].status, "failed");
   assert.equal(zh[0].statusReason, "命令执行失败：pnpm lint");
-  assert.equal(zh[1].status, "pending");
+  assert.equal(zh[1].status, "needs_attention");
   assert.equal(zh[1].statusReason, "最新修改后未重新执行：pnpm test");
-  assert.equal(zh[2].status, "pending");
+  assert.equal(zh[2].status, "needs_attention");
   assert.equal(zh[2].statusReason, "未执行命令：pnpm build");
 });
 
@@ -2034,4 +2034,84 @@ test("open_workspace execute turn concludes in prose when unchanged, then enforc
     })?.resultKind,
     "partial",
   );
+});
+
+test("open inspection scopes, unread documents and inspected changes retain distinct evidence on replay", () => {
+  const f = start(commandOperation);
+  const files = ["lib/render/Panel.tsx", "lib/render/store.ts"];
+  f.execute("update_tasks", { tasks: [
+    { title: "Inspect", kind: "inspect", targets: files, status: "completed" },
+    { title: "Reconcile", kind: "inspect", targets: ["lib/render", "docs/spec.md"], status: "completed" },
+    { title: "Repair", kind: "change", targets: files, status: "completed" },
+    { title: "Check", kind: "verify", command: "pnpm run typecheck", targets: [], status: "pending" },
+  ] });
+  for (const path of [...files, ...files, "lib/renderer/other.ts", "/outside/lib/render/other.ts"]) {
+    f.execute("read_file", { path }, { evidence: [{ id: path, kind: "source", target: path, version: hash("a") }] });
+  }
+  validationReceipt(f, "pnpm run typecheck");
+  finish(f, "success");
+  for (const state of [f.state, runtime.replayRuntimeV2Events(f.state.events)]) {
+    const tasks = runtime.deriveRuntimeV2TurnTasks(state, "zh");
+    assert.deepEqual(statuses(state), ["completed", "partial", "needs_attention", "completed"]);
+    assert.equal(tasks[1].reasonCode, "inspection_partial");
+    assert.match(tasks[1].statusReason, /已读取 2 个文件，尚未读取 spec.md/);
+    assert.doesNotMatch(tasks[1].statusReason, /未读取 render/);
+    assert.equal(tasks[2].reasonCode, "inspected_unchanged");
+    assert.match(tasks[2].statusReason, /Panel.tsx、store.ts/);
+    assert.deepEqual(runtime.pendingTurnTaskTargets(state), files);
+  }
+});
+
+test("a bounded directory follows declared files only and no_change requires both a reason and reads", () => {
+  const f = start();
+  const path = "src/view/index.ts";
+  const tasks = [
+    { title: "Bounded", kind: "inspect", directories: ["src/view/"], targets: [path], status: "pending" },
+    { title: "Sample", kind: "inspect", directories: ["src"], status: "completed" },
+    { title: "No edit", kind: "change", targets: [path], status: "no_change", reason: "The invariant already holds" },
+  ];
+  f.execute("update_tasks", { tasks });
+  assert.deepEqual(runtime.pendingTurnTaskTargets(f.state), [path]);
+  f.execute("list_directory", { path: "src/view" });
+  assert.notEqual(statuses(f.state)[0], "completed");
+  f.execute("read_file", { path }, { evidence: [{ id: "read", kind: "source", target: path, version: hash("b") }] });
+  assert.deepEqual(statuses(f.state), ["completed", "partial", "no_change"]);
+  assert.deepEqual(runtime.pendingTurnTaskTargets(f.state), []);
+  assert.equal(runtime.validateRuntimeV2TurnTasksSubmission({ tasks: [{ ...tasks[2], reason: "" }] }).ok, false);
+  assert.equal(runtime.validateRuntimeV2TurnTasksSubmission({ tasks: [{ ...tasks[0], id: "x" }, { ...tasks[1], id: "x" }] }).ok, false);
+  assert.equal(runtime.validateRuntimeV2TurnTasksSubmission({ tasks: [{ ...tasks[0], directories: ["../x"] }] }).ok, false);
+  f.contract([path]);
+  assert.notEqual(statuses(f.state)[2], "no_change");
+});
+
+test("a deleted or replayed version is not a read and a stale observation cannot attest no_change", () => {
+  const f = start();
+  const path = "src/check.ts";
+  const tasks = [{ title: "Investigate", kind: "inspect", targets: [path], status: "pending" },
+    { title: "Decision", kind: "change", targets: [path], status: "no_change", reason: "Already correct" }];
+  f.execute("update_tasks", { tasks });
+  const read = (version, receiptOrigin) => f.execute("read_file", { path }, { receiptOrigin,
+    evidence: [{ id: "s" + f.state.nextSequence, kind: "source", target: path, version }] });
+  read("deleted");
+  read(hash("a"), "replayed");
+  assert.ok(statuses(f.state).every(s => !["completed", "no_change"].includes(s)));
+  read(hash("a"));
+  assert.deepEqual(statuses(f.state), ["completed", "no_change"]);
+  f.emit("observation.recorded", { evidence: { id: "changed", kind: "source", target: path, version: hash("b") } });
+  assert.deepEqual(statuses(f.state), ["completed", "needs_attention"]);
+  assert.equal(runtime.deriveRuntimeV2TurnTasks(f.state)[1].reasonCode, "stale_read");
+  assert.deepEqual(runtime.pendingTurnTaskTargets(f.state), [path]);
+  read(hash("b"));
+  assert.deepEqual(statuses(f.state), ["completed", "no_change"]);
+  f.contract([path]);
+  assert.deepEqual(runtime.pendingTurnTaskTargets(f.state), [path]);
+});
+
+test("changing only checklist language cannot create implementation targets or keep a pending note in acting", () => {
+  for (const title of ["Fix", "Read", "检查", "任意标题", "Vérifier", "修復する"]) {
+    const f = start();
+    f.execute("update_tasks", { tasks: [{ title, status: "pending", targets: ["src/doc.ts"] }] });
+    assert.deepEqual(runtime.pendingTurnTaskTargets(f.state), []);
+    assert.equal(runtime.hasPendingRuntimeV2ImplementationTasks(f.state), false);
+  }
 });

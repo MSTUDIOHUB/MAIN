@@ -14,7 +14,7 @@ import { EFFECT_OUTCOME_UNKNOWN } from "../../lib/runtime-v2/effectDispatch";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { commandContainsFiniteValidator } from "../../lib/validationContract";
 import { isRuntimeV2UnexecutedToolReceipt, runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "../../lib/runtime-v2/toolReceipt";
-import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
+import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import { runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
 import { RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES, UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type { KnowledgeReference } from "../../lib/knowledgeReferences";
@@ -279,7 +279,25 @@ export function deriveRuntimeV2ProviderEffectFacts(
     }
     if ((event.type === "subagent.completed" && writes.has(event)) ||
         (event.type === "command.completed" && event.failureReasonCode === EFFECT_OUTCOME_UNKNOWN)) {
-      invalidateWorkspaceReads();
+      const childMutationTargets = event.type === "subagent.completed" && event.status === "completed"
+        ? event.evidence.filter(item => item.kind === "mutation")
+          .map(item => normalizeRuntimeV2FileIdentity(item.target, aggregate?.turn?.workspaceKey)) : [];
+      // One unknown target makes this an unbounded write, even when some
+      // other targets were precisely identified in the same handoff.
+      if (childMutationTargets.length && childMutationTargets.every((target): target is string => !!target) &&
+          event.type === "subagent.completed") {
+        for (const [id, fact] of sourceReadVersionsByToolCallId) {
+          if (!childMutationTargets.some((target) => sameFile(target, fact.target))) continue;
+          const version = event.evidence.find((item) => item.kind === "mutation" && sameFile(item.target, fact.target))?.version;
+          if (event.run?.runId !== aggregate?.run?.identity.runId || !version || !/^sha256-[a-f0-9]{64}$/.test(version)) {
+            invalidatedSourceReadToolCallIds.add(id);
+          } else {
+            sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version });
+          }
+        }
+      } else {
+        invalidateWorkspaceReads();
+      }
       latestCheckByIdentity.clear();
       observationActionsByFingerprint.clear();
       repeatedObservationToolNames.clear();

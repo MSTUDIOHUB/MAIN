@@ -12,6 +12,7 @@ import {
 import {
   normalizeExternalSkillSelections, resolveExternalSkillMode, type ExternalSkillMode, type ExternalSkillSelection,
 } from "../lib/externalSkillSelections";
+import { subscribeSkillDiscovery } from "../lib/skillDiscoveryEvents";
 import { isExternalSkillSourceEnabled, normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
 import { inspectExternalSkillCompatibility } from "../lib/externalSkillCompatibility";
 import { isSafeProtocolPackagePath } from "../lib/protocolPackages";
@@ -474,13 +475,22 @@ export default function SkillsModal({
       setIsDiscoveryLoading(false);
       return;
     }
+    const apply = (entries: readonly DiscoveredPersonalAgentSkill[]) => {
+      setDiscoveredSkills(entries.filter(entry => !isInternalSystemSkillPath(entry.entryPath) &&
+        enabledSources.includes(entry.platformSource ?? "custom")).map(parseExternalSkill));
+      setDiscoveryWorkspace(workspace);
+      setDiscoverySources(externalSkillSources);
+      setDiscoveryFailed(false);
+      setIsDiscoveryLoading(false);
+    };
+    const unsubscribe = subscribeSkillDiscovery(event => {
+      if (event.workspace !== workspace || event.sources !== externalSkillSources) return;
+      current = false;
+      if (event.entries) apply(event.entries);
+      else setScanVersion(version => version + 1);
+    });
     void discoverPersonalAgentSkills(workspace || undefined, enabledSources).then((entries) => {
-      if (current) {
-        setDiscoveredSkills(entries.filter((entry) => !isInternalSystemSkillPath(entry.entryPath)).map(parseExternalSkill));
-        setDiscoveryWorkspace(workspace);
-        setDiscoverySources(externalSkillSources);
-        setIsDiscoveryLoading(false);
-      }
+      if (current) apply(entries);
     }).catch(() => {
       if (!current) return;
       setDiscoveryWorkspace(workspace);
@@ -488,7 +498,7 @@ export default function SkillsModal({
       setDiscoveryFailed(true);
       setIsDiscoveryLoading(false);
     });
-    return () => { current = false; };
+    return () => { current = false; unsubscribe(); };
   }, [isOpen, shouldScan, showDiscoveredSkills, workspace, externalSkillSources, customEnabled, scanVersion]);
 
   useEffect(() => {

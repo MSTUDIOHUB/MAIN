@@ -1,4 +1,9 @@
+import { runtimeV2ProviderAnswerText } from "../../lib/runtime-v2/providerAnswer";
+import { mainOperationProgress, mainSessionIncomplete, mainSessionWaitBlocker } from "../../lib/runtime-v2/mainOperationProgress";
+import { describeMainControl, MAIN_CONTROL_CATALOG } from "../../lib/mainOperations";
+import { runtimeV2CommandTaskReadyForConclusion } from "../../lib/runtime-v2/completion";
 import {
+  RUNTIME_V2_PROVIDER_TOOL_STREAM_REPETITION,
   RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION,
   RuntimeV2Controller,
   countDistinctRuntimeV2EvidenceFacts,
@@ -96,6 +101,21 @@ const webReadNotices = {
   },
 };
 
+/** A narrow host action has an authoritative acknowledgement. The
+ * ordinary acceptance checks still apply. Launched work, results to
+ * summarize, user guidance and incomplete batches require another decision. */
+function mainControlReport(state: TurnAggregateV1, language: "zh" | "en" = "zh") {
+  const request = state.objective.completionRequirement;
+  if (request?.kind !== "requested_operation" || request.channel !== "external" || !request.mainOperations?.length ||
+      state.run?.status !== "running" || state.recovery.exhausted || state.scheduledCommands.length ||
+      state.pendingToolCalls.length || state.events.some(e => e.type === "guidance.admitted") ||
+      !request.mainOperations.every(goal => Object.prototype.hasOwnProperty.call(MAIN_CONTROL_CATALOG, goal.operation) && !goal.waitForResult) ||
+      !runtimeV2CommandTaskReadyForConclusion(state)) return;
+  const lines = mainOperationProgress(state).map(item => item.receipt && describeMainControl(item.receipt, language)).filter(Boolean);
+  if (!lines.length) return;
+  return (language === "en" ? "Completed " : "已完成") + lines.join(language === "en" ? ", " : "、") + (language === "en" ? "." : "。");
+}
+
 export function runtimeV2ExecuteTerminalDecision(input: {
   aggregate: ReturnType<RuntimeV2Controller["snapshot"]>["aggregate"];
   signal: AbortSignal;
@@ -129,12 +149,15 @@ export function runtimeV2ExecuteTerminalDecision(input: {
       return { resultKind: "partial", resultReason: reason, finalMarkdown: "> " + reason + "\n\n" + report };
     }
   }
+  const unfinished = !signal.aborted && mainSessionIncomplete(aggregate, input.language ?? "zh");
+  if (unfinished) return unfinished;
   const deferred = !signal.aborted && deferredContractValidation(aggregate, input.language);
   if (deferred) return deferred;
   const evidence = summarizeRuntimeV2ExecuteEvidence(aggregate, {
     isMutationToolName: isWorkspaceMutationToolName,
   });
-  const finalMarkdown = sanitizeAssistantDisplayContent(latestRuntimeV2ProviderConclusionText(aggregate)).trim();
+  const report = !signal.aborted && mainControlReport(aggregate, input.language);
+  const finalMarkdown = report || sanitizeAssistantDisplayContent(latestRuntimeV2ProviderConclusionText(aggregate)).trim();
   const decision = decideRuntimeV2TerminalOutcome(aggregate, {
     canceled: signal.aborted,
     mutationCount: runtimeV2DeliveredWorkspacePaths(aggregate).length,
@@ -143,7 +166,8 @@ export function runtimeV2ExecuteTerminalDecision(input: {
       runtimeV2DirectExecuteReadyForConclusion(aggregate),
     failedValidationCount: evidence.failedValidationCount,
     stalledValidationCount: evidence.stalledValidationCount,
-    hasProviderConclusion: !!finalMarkdown,
+    hasProviderConclusion: !!finalMarkdown && !report,
+    hasControlAcknowledgement: !!report,
   });
   const verificationObstacle = !signal.aborted ? runtimeV2VerificationObstacleHandoffReady(aggregate) : null;
   if (verificationObstacle && finalMarkdown && decision?.resultKind === "success") {
@@ -444,18 +468,41 @@ export function isPostAlternativeRepetitionStall(
       if (
         event.status !== "failed" ||
         (event.failureReasonCode !== RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION &&
+          event.failureReasonCode !== RUNTIME_V2_PROVIDER_TOOL_STREAM_REPETITION &&
           event.failureReasonCode !== "output_truncated")
       ) return false;
       key = event.failureReasonCode;
     } else {
       const receipts = event.result.actionReceipts;
-      if (event.result.toolCalls.length || !receipts?.length || receipts.some(receipt =>
-        receipt.status !== "rejected" ||
-        (receipt.reasonCode !== "already_rejected" && receipt.reasonCode !== "already_completed") ||
-        receipt.call.name === "read_file" ||
-        (!latestKey && receipt.priorFeedbackObserved !== true),
-      )) return false;
-      key = JSON.stringify(receipts.map(receipt => receipt.actionIdentity).sort());
+      const requestGoal = before.objective.completionRequirement;
+      if (!event.result.toolCalls.length && !receipts?.length && requestGoal?.kind === "requested_operation" &&
+          requestGoal.channel === "external" && requestGoal.mainOperations?.length &&
+          !runtimeV2CommandTaskReadyForConclusion(before) && !event.result.diagnostics.length) {
+        // A second identical unverified answer after an actual alternative
+        // decision cannot complete a missing MAIN receipt. New actions, input
+        // and distinct replies continue through the ordinary recovery path.
+        const answer = runtimeV2ProviderAnswerText(before, event).trim();
+        if (!answer) return false;
+        key = JSON.stringify(["unconfirmed", answer]);
+      } else {
+        if (event.result.toolCalls.length || !receipts?.length) return false;
+        // A rejected batch can also contain work that was never attempted.
+        // Match the blocker, not those deferred siblings. A different target,
+        // corrected arguments or a successful intervening call reopens recovery.
+        const denied = receipts.filter(r => r.status === "rejected");
+        if (!denied.length || receipts.some(r => r.status !== "rejected" &&
+            (r.status !== "not_executed" || r.reasonCode !== "provider_batch_predecessor_failed"))) return false;
+        const identities: string[] = [];
+        for (const receipt of denied) {
+          const { actionIdentity, reasonCode, call } = receipt;
+          if (!actionIdentity || (!latestKey && receipt.priorFeedbackObserved !== true)) return false;
+          const invalid = reasonCode === "tool_surface_rejected" || reasonCode === "tool_arguments_rejected";
+          if (!invalid && (call.name === "read_file" ||
+              (reasonCode !== "already_rejected" && reasonCode !== "already_completed"))) return false;
+          identities.push(JSON.stringify([reasonCode, actionIdentity]));
+        }
+        key = JSON.stringify(identities.sort());
+      }
     }
     if (latestKey) return latestKey === key;
     const pressure = request.payload.recoveryPressure as ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>;
@@ -473,6 +520,8 @@ export function runtimeV2ExecutionRecoveryBlocker(input: {
   language: "zh" | "en";
 }) {
   const { aggregate, pressure } = input;
+  const waiting = mainSessionWaitBlocker(aggregate, input.language);
+  if (waiting) return { blocker: waiting, reason: waiting.reasonCode };
   if (!pressure) return;
   if (!runtimeV2ProviderRecoveryStallExpired(input.lease, input.now) &&
       !isPostAlternativeRepetitionStall(aggregate, pressure)) return;

@@ -46,7 +46,7 @@ export async function resolveRuntimeV2ToolEffectGate(input: Parameters<typeof re
       return { completion: runtimeV2ToolAuthorizationRejectionReceipt({ ...input, rejection: currentScope }) };
     }
   }
-  return { authorization: permission.authorization, preparedDelete };
+  return { authorization: permission.authorization, preparedDelete, mainReview: permission.mainReview };
 }
 
 /** An authorized live command cannot connect to a closed Editor. Reuse the

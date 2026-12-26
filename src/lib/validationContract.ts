@@ -2,6 +2,8 @@ import { getShellToolCwd, looksLongRunningShellCommand } from "./toolExecutionCo
 import { isAbsoluteWorkspacePath } from "./workspacePaths";
 import { unityCommandArguments, unityValidationInvocation } from "./unityValidation";
 
+export const MAX_COMMAND_SCREENSHOT_CANDIDATES = 6;
+
 /** Give a reviewed command and its execution receipt the same workspace-local
  * directory identity. The executor still resolves the real path and symlinks. */
 export function normalizeValidationWorkspaceCwd(value: unknown, workspace?: string): string | null {

@@ -1,3 +1,7 @@
+import { sameMainSessionRun, type MainOperationReceipt } from "./mainOperations";
+import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
+import { redactPendingReviewSecrets, redactTerminalCredentials } from "./terminalCredentials";
+import { normalizeRuntimeV2Checkpoint } from "./runtime-v2/checkpoint";
 import { sha256Hex } from "./sha256";
 import { resolveSessionRuntimeKey } from "./sessionTypes";
 import type { TaskBlock } from "./taskTypes";
@@ -13,6 +17,8 @@ export type ManagedSkillMode = "auto" | "manual";
 export type WorkspaceSessionLiveStatus = "running" | "awaiting_approval" | "error" | "idle";
 
 export interface WorkspaceSessionRuntimeLike {
+  readonly runtimeV2Checkpoints?: Readonly<Record<string, import("./runtime-v2/checkpoint").RuntimeV2CheckpointV4 | import("./runtime-v2/checkpoint").RuntimeV2PersistedCheckpointV5>>;
+  readonly planLifecycle?: { readonly sessionKey: string; readonly sessionEpoch: string };
   readonly currentTurnId?: string | null;
   readonly agentStatus?: string;
   readonly isGenerating?: boolean;
@@ -34,6 +40,10 @@ export interface WorkspaceSessionRuntimeLike {
 }
 
 export interface WorkspaceSessionLike {
+  readonly planLifecycleEpoch?: string;
+  readonly storageStatus?: string;
+  readonly storageRevision?: number;
+  readonly lastResultKind?: string;
   readonly id: number | string;
   readonly title?: string;
   readonly date?: string;
@@ -62,7 +72,16 @@ export interface MergedWorkspaceSessionRecord {
   readonly session: WorkspaceSessionLike;
 }
 
-export interface WorkspaceSessionSummaryItem {
+interface SessionRunDetails {
+  readonly storageRevision?: number;
+  readonly sessionEpoch?: string;
+  readonly turnId?: string;
+  readonly runId?: string;
+  readonly attemptId?: string;
+  readonly resultKind?: string;
+}
+
+export interface WorkspaceSessionSummaryItem extends SessionRunDetails {
   readonly sessionId: number;
   readonly title: string;
   readonly isCurrent: boolean;
@@ -112,7 +131,8 @@ export interface WorkspaceSessionSearchMatch {
   readonly assistantAnswerExcerpt: string;
 }
 
-export interface WorkspaceSessionMonitorEntry {
+export interface WorkspaceSessionMonitorEntry extends SessionRunDetails {
+  readonly lastCommand?: { readonly status: string; readonly receipt: string };
   readonly sessionId: number;
   readonly title: string;
   readonly isCurrent: boolean;
@@ -273,7 +293,8 @@ export function resolveWorkspaceSessionStatus(
   }
   const turns = Array.isArray(effective.conversationTurns) ? effective.conversationTurns : [];
   const latestTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-  if (effective.agentStatus === "error" || latestTurn?.status === "error") {
+  if (effective.agentStatus === "error" || latestTurn?.status === "error" ||
+      (latestTurn?.runtimeOutcome?.resultKind ?? session.lastResultKind) === "error") {
     return "error";
   }
   return "idle";
@@ -314,7 +335,7 @@ export function mergeWorkspaceSessionSources(input: {
   const byId = new Map<number, { live?: WorkspaceSessionLike; persisted?: WorkspaceSessionLike }>();
   const addRecord = (record: WorkspaceSessionLike, kind: "live" | "persisted") => {
     const id = Number(record?.id);
-    if (!Number.isSafeInteger(id) || id <= 0) return;
+    if (!Number.isSafeInteger(id) || id <= 0 || record.storageStatus === "missing") return;
     const entry = byId.get(id) || {};
     entry[kind] = record;
     byId.set(id, entry);
@@ -331,7 +352,8 @@ export function mergeWorkspaceSessionSources(input: {
     const sessionKey = resolveSessionRuntimeKey(input.workspace, sessionId);
     const keyedRuntime = sessionKey ? input.runtimeBySessionKey?.[sessionKey] : undefined;
     let runtime = mergeRuntimeLike(
-      persisted?.runtimeSnapshot,
+      live?.planLifecycleEpoch && live.planLifecycleEpoch !== persisted?.planLifecycleEpoch
+        ? null : persisted?.runtimeSnapshot,
       mergeRuntimeLike(live?.runtimeSnapshot, keyedRuntime),
     );
     if (isCurrent && input.activeRuntime) {
@@ -417,6 +439,57 @@ function findFinalAssistantAnswer(
   return String(turn.summary || turn.runtimeOutcome?.reason || "").trim();
 }
 
+// A summary of another conversation is not proof of a delegated command.
+// Forward a bounded, sanitized native observation only to its requesting
+// parent, after the exact admitted worker has settled. The child answer is
+// retained separately, and this preview never creates completion credit.
+export function delegatedCommandReceipt(aggregate: TurnAggregateV1, sessionId: number,
+    expected: readonly MainOperationReceipt[]): WorkspaceSessionMonitorEntry["lastCommand"] {
+  const run = aggregate.run;
+  if (!run?.terminalOutcome || !expected.some(receipt => receipt.mode === "execute" &&
+      sameMainSessionRun({ sessionId, ...run.identity }, receipt))) return;
+  const commands = new Set<string>();
+  let last: Extract<(typeof aggregate.events)[number], { type: "tool.completed" }> | undefined;
+  for (const event of aggregate.events) {
+    if (!("run" in event) || event.run.runId !== run.identity.runId ||
+        event.run.attemptId !== run.identity.attemptId || event.run.turnId !== run.identity.turnId ||
+        event.run.sessionEpoch !== run.identity.sessionEpoch || event.run.sessionKey !== run.identity.sessionKey) continue;
+    if (event.type === "command.scheduled" && event.command.kind === "execute_tool" &&
+        event.command.payload.toolName === "run_command") commands.add(event.command.idempotencyKey);
+    if (event.type === "tool.completed" && commands.has(event.idempotencyKey) &&
+        event.receiptOrigin !== "replayed" && event.status !== "blocked") last = event;
+  }
+  if (!last?.modelContent || !last.evidence.some(e => e.kind === "tool")) return;
+  return { status: last.status, receipt: boundedText(redactPendingReviewSecrets(redactTerminalCredentials(last.modelContent)), 1200) };
+}
+
+function sessionRunDetails(record: MergedWorkspaceSessionRecord, expected?: readonly MainOperationReceipt[]) {
+  const runtime = record.runtime;
+  const turns = runtime.conversationTurns ?? [];
+  const latest = turns[turns.length - 1];
+  const turnId = runtime.currentTurnId ?? latest?.id;
+  const sessionEpoch = runtime.planLifecycle?.sessionEpoch ?? record.session.planLifecycleEpoch;
+  // The durable representation only stores events. Resolve the same verified
+  // identity that admission and cancellation use, including after reload.
+  const aggregate = turnId && record.sessionKey && sessionEpoch ? normalizeRuntimeV2Checkpoint(
+    runtime.runtimeV2Checkpoints?.[turnId], { sessionKey: record.sessionKey, sessionEpoch, turnId },
+  )?.aggregate : undefined;
+  const checkpoint = aggregate?.run;
+  const run = checkpoint?.identity;
+  const lastCommand = expected?.length && aggregate ? delegatedCommandReceipt(aggregate, record.sessionId, expected) : undefined;
+  return {
+    sessionEpoch,
+    storageRevision: record.session.storageRevision ?? (record.session.storageStatus === "temporary" ? 0 : undefined),
+    ...(run ? { turnId, runId: run.runId, attemptId: run.attemptId } : {}),
+    ...(lastCommand && { lastCommand }),
+    // Never attach a previous turn's summary to a newly admitted run.
+    // A persisted terminal event binds the result to this specific attempt.
+    resultKind: run ? checkpoint.terminalOutcome?.resultKind :
+      (latest && turnId === latest.id ? latest.runtimeOutcome?.resultKind : undefined) ??
+      (record.status === "idle" || record.status === "error" ? record.session.lastResultKind : undefined),
+  };
+}
+
 export function summarizeWorkspaceSessionItem(
   record: MergedWorkspaceSessionRecord,
 ): WorkspaceSessionSummaryItem {
@@ -437,6 +510,7 @@ export function summarizeWorkspaceSessionItem(
     ? record.runtime.activeActionRequest
     : null;
   return {
+    ...sessionRunDetails(record),
     sessionId: record.sessionId,
     title: record.title,
     isCurrent: record.isCurrent,
@@ -697,11 +771,14 @@ export function buildWorkspaceSessionMonitorSnapshot(input: {
   readonly workspace: string;
   readonly sessions: readonly MergedWorkspaceSessionRecord[];
   readonly filterSessionIds?: readonly number[];
+  readonly expectedWorkers?: readonly MainOperationReceipt[];
   readonly waitedMs: number;
 }): {
   readonly workspace: string;
   readonly waitedMs: number;
   readonly allSettled: boolean;
+  readonly allSucceeded: boolean;
+  readonly missingSessionIds: readonly number[];
   readonly runningCount: number;
   readonly awaitingApprovalCount: number;
   readonly idleCount: number;
@@ -715,6 +792,8 @@ export function buildWorkspaceSessionMonitorSnapshot(input: {
     ? input.sessions.filter((record) => filterSet.has(record.sessionId))
     : input.sessions;
 
+  const found = new Set(targetSessions.map(s => s.sessionId));
+  const missingSessionIds = [...(filterSet || [])].filter(id => !found.has(id));
   let runningCount = 0;
   let awaitingApprovalCount = 0;
   let idleCount = 0;
@@ -741,6 +820,7 @@ export function buildWorkspaceSessionMonitorSnapshot(input: {
       ? findFinalAssistantAnswer(latestTurn, taskFlow, record.runtime.agentMessages)
       : "";
     return {
+      ...sessionRunDetails(record, input.expectedWorkers),
       sessionId: record.sessionId,
       title: record.title,
       isCurrent: record.isCurrent,
@@ -774,7 +854,10 @@ export function buildWorkspaceSessionMonitorSnapshot(input: {
   return {
     workspace: input.workspace,
     waitedMs: Math.max(0, Math.round(input.waitedMs)),
-    allSettled: runningCount === 0,
+    missingSessionIds,
+    allSettled: runningCount === 0 && awaitingApprovalCount === 0 && !missingSessionIds.length,
+    allSucceeded: !missingSessionIds.length && targetSessions.length > 0 &&
+      entries.every(entry => entry.status === "idle" && entry.resultKind === "success"),
     runningCount,
     awaitingApprovalCount,
     idleCount,

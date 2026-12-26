@@ -281,3 +281,38 @@ test('actual preflight Responses wire keeps a long current request complete with
   const user = bodies[0].input.find(x => x.role === 'user'); const content = typeof user.content === 'string' ? user.content : user.content.map(x => x.text || '').join('');
   assert.equal(JSON.parse(content).currentRequest, input); assert.doesNotMatch(content, /CONTEXT MEMORY|memory summary|truncated/i); assert.equal(bodies[0].tools, undefined);
 });
+
+test('a partially installed native listener pair is released before retry, including late registration', async () => {
+  for (const failing of ['chat-stream-chunk', 'chat-stream-done']) {
+    const active = new Map();
+    let rejectSetup = true;
+    let starts = 0;
+    const api = loadStreaming(async (name, args) => {
+      if (name !== 'start_chat_stream') return;
+      starts++;
+      const emit = (name, payload) => {
+        for (const handler of active.get(name) || []) handler({ payload: { stream_id: args.streamId, ...payload } });
+      };
+      queueMicrotask(() => {
+        emit('chat-stream-chunk', { chunk: 'data: {"choices":[{"delta":{"content":"once"},"finish_reason":"stop"}]}\n\n' });
+        emit('chat-stream-done', { status: 'ok' });
+      });
+    }, async (name, handle) => {
+      if (rejectSetup && name === failing) throw Error('listener registration unavailable');
+      await new Promise(resolve => setImmediate(resolve));
+      const entries = active.get(name) ?? new Set();
+      entries.add(handle);
+      active.set(name, entries);
+      return async () => { entries.delete(handle); };
+    });
+    const invoke = () => api.streamChatCompletion(messages, settings, { onToken() {}, onDone() {}, onError() {} });
+    await assert.rejects(invoke(), /listener registration unavailable/);
+    rejectSetup = false;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal([...active.values()].some(entries => entries.size), false);
+    const result = await invoke();
+    assert.equal(starts, 1);
+    assert.equal(result.content, 'once');
+    assert.equal([...active.values()].some(entries => entries.size), false);
+  }
+});

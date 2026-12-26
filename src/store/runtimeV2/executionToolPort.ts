@@ -1,3 +1,5 @@
+import { observeCommandImages, type CommandImageBaseline } from "./executionCommandVisuals";
+import { mainToolReceipts } from "./executionMainPolicy";
 import { resolveRuntimeV2ToolNativeRoot, runtimeV2FullAccessOption } from "./executionFullAccess";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
 import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
@@ -70,7 +72,7 @@ import { attachRuntimeV2WorkspaceObservations, boundUnityWorkspaceWriteVersions,
 import { continuedPlanDriftReceipt, prepareRuntimeV2AuthorizedMutation, projectValidationManifestDriftReceipt, resolveRuntimeV2ToolEffectGate, runtimeV2ToolAuthorizationRejectionReceipt, runtimeV2ToolPreExecutionReceipt } from "./executionToolGateReceipt";
 import { browserEvaluateToolTimeoutMs, runCommandToolTimeoutMs, runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./executionToolOutcome";
 import { getValidationVisualSourceByTool } from "../../lib/validationVisual";
-import { captureRuntimeV2ValidationVisual } from "./executionValidationVisual";
+import { captureRuntimeV2CommandVisuals, captureRuntimeV2ValidationVisual } from "./executionValidationVisual";
 import { runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2UnityTool } from "./executionUnityRepair";
@@ -314,6 +316,8 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         const ioStartedAt = input.now();
         let verifiedMcpWriteVersions: readonly { target: string; version: string; previousVersion: string }[] = [];
         let postPlayModeConsole: RuntimeV2PipelineConsoleSample | undefined;
+        let commandStartedAtMs = ioStartedAt;
+        let imageBaseline: CommandImageBaseline | undefined;
         const rawOutput =
           recordedContract
             ? recordedContract.modelContent
@@ -333,7 +337,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
                   if (toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL)
                     return enableRuntimeV2UnityOfficialMcp(input, executionArgs, signal);
                   if (isMainSelfControlToolName(toolName))
-                    return executeRuntimeV2MainSelfControlTool(input, toolName, executionArgs, signal);
+                    return executeRuntimeV2MainSelfControlTool(input, toolName, executionArgs, signal, command, effectGate.mainReview);
                   if (managedEditorTest) {
                     const checked = await executeManagedUnityPlayMode(input, command, executionArgs, authorization.shellPermissionApproval, signal, playMode);
                     postPlayModeConsole = checked.console;
@@ -343,6 +347,10 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
                   signal.throwIfAborted();
                   const options = toolName === "run_command"
                     ? { ...toolExecutionOptions, commandDeadlineUnixMs: deadlineUnixMs, commandPermissionWatch } : toolExecutionOptions;
+                  if (toolName === "run_command") {
+                    imageBaseline = await observeCommandImages(input.context.runWorkspace, executionArgs, signal);
+                    commandStartedAtMs = input.now();
+                  }
                   const result = await executeTool(toolName, executionArgs, nativeRoot, input.context.runSessionKey, options);
                   if (commandPermissionWatch || toolName === "web_search" || toolName === "web_fetch") signal.throwIfAborted();
                   if (verifyWrite && parseResultRecord(result)?.success === true) verifiedMcpWriteVersions = await verifyWrite();
@@ -351,6 +359,9 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
               });
         if (getValidationVisualSourceByTool(toolName)?.allowedRelativeDir && !signal.aborted) {
           await captureRuntimeV2ValidationVisual(input, command, toolName, rawOutput, signal, executionArgs).catch(() => {});
+        }
+        if (toolName === "run_command" && !signal.aborted) {
+          await captureRuntimeV2CommandVisuals(input, command, rawOutput, executionArgs, commandStartedAtMs, signal, imageBaseline).catch(() => {});
         }
         if (toolName === "knowledge_search") {
           const trace = knowledgeSearchTraceFields(rawOutput);
@@ -414,6 +425,10 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           consoleVerification || outcome.failureReasonCode === "unity_validation_verdict_unverified" ? output : consoleReceipt,
           outcome.status, outcome.failureKind, sourceVersion, diffPreview, outcome.failureReasonCode,
         ), toolName, content, input.context.phaseLanguage, !!connectorTool?.observation, failure);
+        if (completion.type === "tool.completed" && completion.status === "succeeded" &&
+            isMainSelfControlToolName(toolName) && runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "built_in") {
+          completion = { ...completion, ...mainToolReceipts(toolName, executionArgs, rawOutput) };
+        }
         if (recordedContract && completion.type === "tool.completed" && completion.status === "succeeded") {
           completion = { ...completion, executionContractReceipt: recordedContract.receipt };
         }

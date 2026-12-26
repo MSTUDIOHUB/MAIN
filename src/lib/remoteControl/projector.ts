@@ -1,3 +1,4 @@
+import { redactPendingReviewSecrets, redactTerminalCredentials } from "../terminalCredentials";
 import {
   getToolPermissionResolutionIdentity,
   perCallToolPermissionExplanation,
@@ -9,6 +10,12 @@ import { buildLineDiff } from "../diff";
 import { isInternalRuntimeProgressBlock } from "../runtimeProgressVisibility";
 import { GLOBAL_CHAT_KEY } from "../sessionTypes";
 import type { TaskBlock, ToolDiffSnapshot } from "../taskTypes";
+import {
+  extractValidationVisualFromBlock,
+  isValidationVisualSystemBlock,
+  sanitizeValidationVisualForPersist,
+  sanitizeValidationVisualImageForPersist,
+} from "../validationVisual";
 import {
   REMOTE_DIFF_DETAIL_MAX_LINES,
   REMOTE_DIFF_PREVIEW_MAX_LINES,
@@ -28,12 +35,14 @@ import {
   type RemoteTurnTaskProgress,
   type RemoteUserChoiceIdentity,
   type RemoteUserQuestionnaire,
+  type RemoteValidationVisual,
   type RemoteWorkspaceInfo,
 } from "./protocol";
 
 const MAX_TEXT_PREVIEW_CHARS = 12_000;
 const MAX_TOOL_MSG_CHARS = 2_000;
 const MAX_BLOCKS_IN_SNAPSHOT = 160;
+const MAX_REMOTE_VISUAL_THUMBNAILS = 8;
 
 export interface RemoteProjectableSession {
   id: number;
@@ -283,6 +292,7 @@ export function projectHistoryPage(
   reasoningVisible: boolean,
   before?: number,
   resolveTurnTasks?: RemoteProjectableState["resolveTurnTasks"],
+  language: "zh" | "en" = "zh",
 ) {
   const end = before === undefined ? taskFlow.length : taskFlow.findIndex(b => b.id === before);
   if (end < 0) throw new Error("历史定位已过期，请重新同步");
@@ -292,7 +302,7 @@ export function projectHistoryPage(
   }
   const more = page.length > MAX_BLOCKS_IN_SNAPSHOT;
   if (more) page.pop();
-  const blocks = projectTaskBlocks(page.reverse(), reasoningVisible);
+  const blocks = projectTaskBlocks(page.reverse(), reasoningVisible, language);
   // Annotate a real visible block per turn. Changes to a checklist alone now
   // travel through the same ordered deltas, including when a new reply arrives.
   const display = new Map<number, RemoteTurnDisplay>();
@@ -306,8 +316,12 @@ export function projectHistoryPage(
       const { turnId, currentPlanTaskId, turnStatus, isLive } = card;
       block.taskProgress = {
         turnId, currentPlanTaskId, turnStatus, isLive,
-        tasks: card.tasks.map(({ id, text, status, validationStatus }) => ({
-          id, text: truncateText(text, MAX_TOOL_MSG_CHARS).value, status, validationStatus,
+        tasks: card.tasks.map(({ id, text, status, validationStatus, statusReason }) => ({
+          id, text: truncateText(redactPendingReviewSecrets(redactTerminalCredentials(text)), MAX_TOOL_MSG_CHARS).value,
+          status, validationStatus,
+          ...(statusReason && status !== "completed" ? {
+            statusReason: truncateText(redactPendingReviewSecrets(redactTerminalCredentials(statusReason)), MAX_TOOL_MSG_CHARS).value,
+          } : {}),
         })),
       };
     }
@@ -323,13 +337,51 @@ export function projectHistoryPage(
   return { blocks, more };
 }
 
+function projectRemoteValidationVisual(
+  block: Extract<TaskBlock, { type: "system" }>,
+  language: "zh" | "en",
+  includeThumbnail: boolean,
+): RemoteValidationVisual | undefined {
+  const frame = extractValidationVisualFromBlock(block, language);
+  if (!frame) return undefined;
+  const evidence = sanitizeValidationVisualForPersist(frame.evidence);
+  if (!evidence) return undefined;
+  const sanitizedImage = includeThumbnail ? sanitizeValidationVisualImageForPersist(block.image) : undefined;
+  const thumbnailDataUrl = sanitizedImage?.thumbnailDataUrl?.startsWith("data:image/jpeg;base64,")
+    ? sanitizedImage.thumbnailDataUrl
+    : undefined;
+  return {
+    id: evidence.id,
+    source: evidence.source,
+    status: evidence.status,
+    title: evidence.title,
+    ...(evidence.summary ? { summary: evidence.summary } : {}),
+    ...(evidence.screenshotPath ? { screenshotPath: evidence.screenshotPath } : {}),
+    ...(evidence.dimensions ? { dimensions: evidence.dimensions } : {}),
+    ...(evidence.facts.length > 0 ? { facts: evidence.facts.map((fact) => ({ ...fact })) } : {}),
+    ...(evidence.diagnostics?.length ? { diagnostics: [...evidence.diagnostics] } : {}),
+    ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
+  };
+}
+
 export function projectTaskBlocks(
   taskFlow: TaskBlock[],
   reasoningVisible: boolean,
+  language: "zh" | "en" = "zh",
 ): RemoteTaskBlock[] {
+  const visible = taskFlow.filter((block) => isRemoteBlockVisible(block, reasoningVisible));
+  const bounded = visible.length > MAX_BLOCKS_IN_SNAPSHOT
+    ? visible.slice(visible.length - MAX_BLOCKS_IN_SNAPSHOT)
+    : visible;
+  const thumbnailAllowedIds = new Set<number>();
+  for (let i = bounded.length - 1; i >= 0 && thumbnailAllowedIds.size < MAX_REMOTE_VISUAL_THUMBNAILS; i -= 1) {
+    const candidate = bounded[i];
+    if (isValidationVisualSystemBlock(candidate)) {
+      thumbnailAllowedIds.add(candidate.id);
+    }
+  }
   const projected: RemoteTaskBlock[] = [];
-  for (const block of taskFlow) {
-    if (!isRemoteBlockVisible(block, reasoningVisible)) continue;
+  for (const block of bounded) {
 
     if (block.type === "thought") {
       projected.push({
@@ -437,6 +489,9 @@ export function projectTaskBlocks(
     }
 
     if (block.type === "system") {
+      const validationVisual = isValidationVisualSystemBlock(block)
+        ? projectRemoteValidationVisual(block, language, thumbnailAllowedIds.has(block.id))
+        : undefined;
       projected.push({
         id: block.id,
         type: "system",
@@ -444,12 +499,11 @@ export function projectTaskBlocks(
         content: truncateText(block.content || "", MAX_TOOL_MSG_CHARS).value,
         ...(block.content?.length > MAX_TOOL_MSG_CHARS ? { contentTruncated: true } : {}),
         variant: block.variant,
+        ...(validationVisual ? { validationVisual } : {}),
       });
     }
   }
-  return projected.length > MAX_BLOCKS_IN_SNAPSHOT
-    ? projected.slice(projected.length - MAX_BLOCKS_IN_SNAPSHOT)
-    : projected;
+  return projected;
 }
 
 export function workspaceBasename(path: string): string {
@@ -484,7 +538,7 @@ export function buildRemoteSnapshot(
     : [];
   const reasoningVisible = state.reasoningDisplay !== "hidden";
   const { blocks, more } = projectHistoryPage(state.taskFlow, reasoningVisible, undefined,
-    workspace.available && !workspace.global ? state.resolveTurnTasks : undefined);
+    workspace.available && !workspace.global ? state.resolveTurnTasks : undefined, state.language);
   const planArtifacts: RemotePlanArtifactSummary[] = (state.planArtifacts || [])
     .slice(-6)
     .map((art, index) => {

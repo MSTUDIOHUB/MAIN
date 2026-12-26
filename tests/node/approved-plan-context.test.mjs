@@ -345,3 +345,19 @@ test('invalidating an approved plan removes its obsolete approval projection', a
   assert.equal(f.live.messages.some(message => message.role === 'system' && message.content.startsWith('[runtime-v2 context: approved-work-plan]')), false);
   assert.equal(f.checkpoint.aggregate.workPlan.status, 'invalidated');
 });
+
+test('superseding a dispatched WorkPlan appends one revocation without touching the cached prefix', async () => {
+  const f = await fixture({ stale: true, cold: true });
+  const { markRuntimeV2AnchorSent, runtimeDecisionAnchorIndices } = load('src/store/runtimeV2/executionProviderAnchors.ts');
+  const approval = { role: 'system', content: '[runtime-v2 context: approved-work-plan]\nPreviously approved' };
+  const index = f.live.messages.push(approval) - 1;
+  markRuntimeV2AnchorSent(f.live);
+  const before = JSON.stringify(f.live.messages);
+  context.recordApprovedPlanContext(f.ports);
+  context.recordApprovedPlanContext(f.ports);
+  assert.equal(JSON.stringify(f.live.messages.slice(0, -1)), before);
+  assert.match(f.live.messages.at(-1).content, /approval is no longer effective/);
+  const pinned = runtimeDecisionAnchorIndices(f.live.messages);
+  assert.ok(!pinned.has(index));
+  assert.ok(pinned.has(index + 1));
+});

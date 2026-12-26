@@ -11,6 +11,9 @@ test.beforeEach(async ({ page }) => {
         usedBytes: initialUsedBytes,
         diskMaxBytes,
         files: 128,
+        waiting: 0,
+        pauseDeletion: false,
+        finishDeletion: null as null | (() => void),
         clearResponse: {
           status: 200,
           ok: true,
@@ -97,7 +100,7 @@ test.beforeEach(async ({ page }) => {
                 active_models: {
                   models: [],
                   total_active_requests: 0,
-                  total_waiting_requests: 0,
+                  total_waiting_requests: state.waiting,
                 },
                 runtime_cache: {
                   ssd_cache_dir: "/Users/test/.omlx/cache",
@@ -110,6 +113,9 @@ test.beforeEach(async ({ page }) => {
             };
           }
           if (String(args.url).includes("/admin/api/ssd-cache/clear")) {
+            if (state.pauseDeletion) {
+              return new Promise(resolve => { state.finishDeletion = () => resolve(state.clearResponse); });
+            }
             if (state.clearResponse.ok) {
               state.usedBytes = 0;
               state.files = 0;
@@ -310,4 +316,43 @@ test("Composer context/oMLX cache popover stays above live Execution Capsule", a
   await page.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
   expect(await getStackZIndexes()).toEqual({ shell: "20", overlay: "20" });
+});
+
+test("cache deletion is scoped to the confirmed connection and rechecks the scheduler", async ({ page }) => {
+  await page.goto("/?e2eScenario=cloud-tool-fallback");
+  await configureLocalProvider(page, { provider: "OMLX", apiKey: "first" });
+  await page.getByTestId("composer-local-context-usage").click();
+  const clear = page.getByTestId("composer-omlx-clear-cache-button");
+  const confirm = page.getByTestId("composer-omlx-clear-cache-confirm-button");
+  const feedback = page.getByTestId("composer-omlx-cache-feedback");
+  const change = async (patch: { apiKey?: string; endpoint?: string }) => page.evaluate(async local => {
+    const url = performance.getEntriesByType("resource").find(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts")!.name;
+    const { useAppStore } = await import(url);
+    useAppStore.getState().setConfig((c: any) => ({ ...c, local: { ...c.local, ...local } }));
+  }, patch);
+  const deletions = () => page.evaluate(() => (window as any).__OMLX_CACHE_TEST__.calls.filter((call: any) => call.method === "POST").length);
+  await clear.click();
+  await expect(confirm).toBeVisible();
+  await change({ apiKey: "second" });
+  await expect(confirm).toHaveCount(0);
+  await clear.click();
+  await page.evaluate(() => { (window as any).__OMLX_CACHE_TEST__.waiting = 1; });
+  await confirm.click();
+  await expect(feedback).toContainText("正忙");
+  expect(await deletions()).toBe(0);
+  await page.evaluate(() => {
+    const mock = (window as any).__OMLX_CACHE_TEST__;
+    mock.waiting = 0;
+    mock.pauseDeletion = true;
+  });
+  await page.getByTestId("composer-omlx-refresh-cache-button").click();
+  await clear.click();
+  await confirm.click();
+  await expect.poll(deletions).toBe(1);
+  await change({ endpoint: "http://127.0.0.1:8701/v1" });
+  await expect(clear).toBeEnabled();
+  await page.evaluate(() => (window as any).__OMLX_CACHE_TEST__.finishDeletion());
+  await expect(page.getByTestId("composer-omlx-cache-usage")).toHaveText("18.4 GB / 92 GB");
+  await expect(feedback).toHaveCount(0);
+  expect(await deletions()).toBe(1);
 });

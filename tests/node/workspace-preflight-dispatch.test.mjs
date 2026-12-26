@@ -638,6 +638,9 @@ test("an inactive workspace preflight releases only its origin claim and retries
     const receipt = await harness.accept();
     const active = harness.store.getState();
     const workspace = active.currentWorkspace;
+    assert.equal(active.planLifecycle.sessionKey, harness.sessionKey);
+    assert.equal(active.planLifecycle.sessionEpoch, harness.sessionEpoch);
+    assert.equal(active.runtimeBySessionKey[harness.sessionKey].planLifecycle.sessionEpoch, harness.sessionEpoch);
     const otherKey = `${workspace}:84`;
     harness.store.setState({ sessionsByWorkspace: { [workspace]: [
       ...active.sessionsByWorkspace[workspace],

@@ -62,3 +62,31 @@ test("does not classify punctuation-rich but meaningful output as low entropy", 
   ).join("\n"));
   assert.equal(result, null);
 });
+
+test("native call cycles use complete canonical arguments and never join interleaved or changing calls", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { createNativeToolRepetitionGuard } = createTsModuleLoader()("src/lib/nativeToolRepetition.ts");
+  const guard = createNativeToolRepetitionGuard();
+  const call = (index, args) => ({ index, id: String(index), name: "observe", arguments: args });
+  for (let i = 0; i < 250; i++) {
+    const unit = call(i, '{"path":"files/');
+    assert.ok(!guard(unit, true));
+    unit.arguments += i + '.ts"}';
+    assert.ok(!guard(unit, false));
+  }
+  const interleaved = createNativeToolRepetitionGuard();
+  for (let i = 0; i < 120; i++) {
+    assert.ok(!interleaved(call(i, '{"path":"same"}'), true));
+    assert.ok(!interleaved(call(i - 1, " "), false));
+  }
+  const repeated = createNativeToolRepetitionGuard();
+  let match;
+  for (let i = 0; i < 120 && !match; i++) {
+    const name = i % 2 === 0 ? "one" : "two";
+    const unit = call(i, '{"path":"');
+    match = repeated(unit, true);
+    unit.arguments += name + '"}';
+    repeated(unit, false);
+  }
+  assert.ok(match);
+});

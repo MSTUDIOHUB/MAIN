@@ -348,7 +348,7 @@ export async function clearOmlxSsdCache(
   }
 
   const trimmed = response.body.trim();
-  if (!trimmed) {
+  if (!trimmed && response.status === 204) {
     return { ok: true, totalDeleted: null, distributedRanks: null };
   }
 
@@ -356,11 +356,12 @@ export async function clearOmlxSsdCache(
   try {
     parsed = asRecord(JSON.parse(trimmed));
   } catch {
-    return { ok: true, totalDeleted: null, distributedRanks: null };
+    return { ok: false, kind: "unsupported", status: response.status };
   }
+  if (!parsed) return { ok: false, kind: "unsupported", status: response.status };
 
-  if (parsed && typeof parsed.status === "string" && parsed.status.toLowerCase() !== "ok") {
-    const detail = extractErrorDetail(trimmed) || parsed.status;
+  if (parsed.success === false || parsed.error || (typeof parsed.status === "string" && parsed.status.toLowerCase() !== "ok")) {
+    const detail = extractErrorDetail(trimmed) || String(parsed.status ?? "");
     return {
       ok: false,
       kind: classifyHttpError(response.status, detail),
@@ -369,9 +370,13 @@ export async function clearOmlxSsdCache(
     };
   }
 
+  const totalDeleted = asNonNegativeNumber(parsed.total_deleted);
+  if (totalDeleted === null && parsed.success !== true && String(parsed.status).toLowerCase() !== "ok") {
+    return { ok: false, kind: "unsupported", status: response.status };
+  }
   return {
     ok: true,
-    totalDeleted: asNonNegativeNumber(parsed?.total_deleted),
-    distributedRanks: asNonNegativeNumber(parsed?.distributed_ranks),
+    totalDeleted,
+    distributedRanks: asNonNegativeNumber(parsed.distributed_ranks),
   };
 }

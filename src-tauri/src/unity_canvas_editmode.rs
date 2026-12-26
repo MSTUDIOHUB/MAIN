@@ -281,12 +281,13 @@ pub fn run_canvas_editmode(
     if approval.command != command || approval.scope.as_deref() != Some("once") {
         return Err("CANVAS_EDITMODE_APPROVAL".into());
     }
-    let _lock = crate::get_workspace_write_lock()
-        .try_lock()
-        .map_err(|_| "CANVAS_EDITMODE_BUSY")?;
+    // A retryable busy signal must not hide a policy denial. On the
+    // dispatch path the same lock still covers authorization and execution.
+    let lock = crate::get_workspace_write_lock().try_lock();
     PermissionGuard::from_workspace(project)
         .and_then(|g| g.validate_with_approval(&command, Some(approval)))
         .map_err(|_| "CANVAS_EDITMODE_DENIED")?;
+    let _lock = lock.map_err(|_| "CANVAS_EDITMODE_BUSY")?;
     available_time(deadline, canceled, 300)?;
     let editor = ProjectEditor::read(project)?.ok_or("UNITY_PROJECT_REQUIRED")?;
     let methods = check_snapshot(project, path, revision, names)?;
@@ -590,6 +591,7 @@ mod tests {
             "shell:\n  allow: []\n  ask: []\n  deny:\n    - unity test\n",
         )
         .unwrap();
+        let _busy = crate::get_workspace_write_lock().lock().unwrap();
         assert_eq!(check(&names, &approval), "CANVAS_EDITMODE_DENIED");
     }
 }

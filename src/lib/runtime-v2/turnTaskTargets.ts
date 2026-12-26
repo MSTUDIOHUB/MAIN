@@ -1,0 +1,103 @@
+import type { TurnAggregateV1 } from "./aggregate";
+import { scheduledCommandsByKey } from "./executionContract";
+import { normalizeRuntimeV2FileIdentity as identity } from "./fileIdentity";
+import type { RuntimeV2TurnTaskItem } from "./turnTaskTypes";
+import { comparableMutationVersion, isRuntimeV2FileVersion, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
+import { isRuntimeV2UnexecutedToolReceipt, runtimeV2ObservedWorkspaceVersions } from "./toolReceipt";
+
+const byState = new WeakMap<TurnAggregateV1, ReturnType<typeof buildSourceIndex>>();
+export function taskSourceIndex(state: TurnAggregateV1) {
+  const existing = byState.get(state);
+  if (existing) return existing;
+  const index = buildSourceIndex(state);
+  byState.set(state, index);
+  return index;
+}
+
+/** Only a versioned, successful source receipt is a file read. Listing a
+ * directory proves that it exists, never that all of its contents were read. */
+function buildSourceIndex(state: TurnAggregateV1) {
+  const workspace = state.turn.workspaceKey;
+  const sources = new Set<string>();
+  const directories = new Map<string, number>();
+  const readCalls = new Set<string>();
+  const commands = scheduledCommandsByKey(state);
+  // Historical inspection remains true after an edit, but an unchanged
+  // decision is valid only for the latest observed version of that file.
+  const currentReads = new Map<string, string>();
+  const writes = new Set(runtimeV2WorkspaceChangeReceipts(state));
+  const observe = (target: string, version: string | null) => {
+    const path = identity(target, workspace);
+    if (path && currentReads.get(path) !== comparableMutationVersion(version)) currentReads.delete(path);
+  };
+  for (const event of state.events) {
+    if (event.type === "observation.recorded" && event.evidence.kind === "source" &&
+        isRuntimeV2FileVersion(event.evidence.version)) observe(event.evidence.target, event.evidence.version);
+    if ((event.type === "tool.completed" || event.type === "subagent.completed") && writes.has(event)) {
+      for (const item of event.evidence) if (item.kind === "mutation") observe(item.target, item.version);
+    }
+    if (event.type !== "tool.completed" || event.receiptOrigin === "replayed" || isRuntimeV2UnexecutedToolReceipt(event)) continue;
+    for (const item of runtimeV2ObservedWorkspaceVersions(event)) observe(item.target, item.version);
+    if (event.status !== "succeeded") continue;
+    const payload = commands.get(event.idempotencyKey)?.payload;
+    if (payload?.toolName !== "read_file" && payload?.toolName !== "list_directory") continue;
+    const path = identity((payload.arguments as { path?: string } | undefined)?.path, workspace);
+    if (!path) continue;
+    if (payload.toolName === "list_directory") {
+      if (!directories.has(path)) directories.set(path, 0);
+      continue;
+    }
+    const read = event.evidence.find(item => item.kind === "source" && isRuntimeV2FileVersion(item.version) &&
+      identity(item.target, workspace) === path);
+    const version = comparableMutationVersion(read?.version);
+    if (!version) continue;
+    if (version === "deleted") {
+      currentReads.delete(path);
+      continue;
+    }
+    currentReads.set(path, version);
+    if (event.run.runId === state.run?.identity.runId && event.run.attemptId === state.run.identity.attemptId &&
+        typeof payload.toolCallId === "string") readCalls.add(payload.toolCallId);
+    if (sources.has(path)) continue;
+    sources.add(path);
+    for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) {
+      const prefix = path.slice(0, i);
+      directories.set(prefix, (directories.get(prefix) || 0) + 1);
+    }
+  }
+  return { sources, currentReads, directories, readCalls };
+}
+
+export type TaskSourceIndex = ReturnType<typeof taskSourceIndex>;
+export function inspectionCoverage(task: RuntimeV2TurnTaskItem, index: TaskSourceIndex) {
+  const fileTargets = new Set<string>();
+  const scopes = new Set(task.directories);
+  for (const path of task.targets ?? []) {
+    if (index.directories.has(path) && !index.sources.has(path)) scopes.add(path);
+    else fileTargets.add(path);
+  }
+  const unread = [...fileTargets].filter(path => !index.sources.has(path));
+  const openScopes: string[] = [];
+  const inspectedFiles = new Set([...fileTargets].filter(path => index.sources.has(path)));
+  for (const path of scopes) {
+    const prefix = path + "/";
+    // A finite scope is the named files in that directory. An open scope
+    // cannot be proved complete by an edit, a directory listing or a sample.
+    if (![...fileTargets].some(file => file.startsWith(prefix))) openScopes.push(path);
+    if (index.directories.get(path)) {
+      for (const file of index.sources) if (file.startsWith(prefix)) inspectedFiles.add(file);
+    }
+  }
+  return {
+    unread, openScopes, inspected: inspectedFiles.size,
+    complete: !!fileTargets.size && !unread.length && !openScopes.length,
+  };
+}
+
+/** A reason can explain a decision but cannot excuse a missing required
+ * mutation. This result only retires the advisory checklist item. */
+export function verifiedNoChange(task: RuntimeV2TurnTaskItem, index: TaskSourceIndex,
+  delivered: ReadonlySet<string>, required: ReadonlySet<string>) {
+  return task.status === "no_change" && !!task.reason && task.kind === "change" &&
+    !!task.targets?.length && task.targets.every(path => index.currentReads.has(path) && !delivered.has(path) && !required.has(path));
+}

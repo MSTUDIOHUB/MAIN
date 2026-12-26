@@ -1,7 +1,6 @@
 import { semanticOperationKind, explicitShellRequest, inferCommandDirective, isEditorDiagnosticRepairRequest, looksLikeExplicitWorkspaceMutationRequest, type CommandDirective, type ResolvedRunIntent, type SemanticTaskIntent } from "../../lib/runIntent";
 import type { RuntimeV2CompletionRequirement } from "../../lib/runtime-v2/contracts";
 import {
-  isRuntimeV2WorkspaceSessionControlRequest,
   requestedRuntimeV2NetworkRead,
   requestedRuntimeV2SelfControlOperation,
 } from "../../lib/runtime-v2/completionRequirement";
@@ -177,7 +176,7 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   const required = context.requiredCapabilities || context.semanticIntent?.requiredCapabilities || [];
   const shellRequest = explicitShellRequest(request);
   const editorDiagnostics = isEditorDiagnosticRepairRequest(request);
-  const selfControlOp = requestedRuntimeV2SelfControlOperation(request);
+  const selfControlOp = requestedRuntimeV2SelfControlOperation(context.semanticIntent?.mainOperations);
   const workspaceChange = editorDiagnostics || directive?.kind === "file_modify" ||
     semanticOperationKind(context.semanticIntent?.workType, required) === "file_modify";
   const investigationOnly =
@@ -185,7 +184,7 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
     !required.includes("workspace_write") &&
     !workspaceChange;
   const investigationScope = investigationOnly ? { investigationOnly: true as const } : {};
-  if (selfControlOp && (!workspaceChange || isRuntimeV2WorkspaceSessionControlRequest(request))) {
+  if (selfControlOp) {
     return selfControlOp;
   }
   if (workspaceChange || (!context.semanticIntent && looksLikeExplicitWorkspaceMutationRequest(request))) {
@@ -231,7 +230,7 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
     context.semanticIntent.workType !== "implement" &&
     context.semanticIntent.workType !== "operate"
   ) {
-    return { kind: "open_workspace" };
+    return { kind: "open_workspace", ...investigationScope };
   }
   return { kind: "unspecified" };
 }

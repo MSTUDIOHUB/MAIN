@@ -1,3 +1,5 @@
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
+import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
 import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { shouldPublishPublicCommentary } from "../../lib/languageContract";
@@ -30,6 +32,25 @@ export function isPromptPrefillComplete(event: {
   );
 }
 
+/** Hide a replay of the pending draft while keeping genuinely new progress
+ * visible. This changes only the ephemeral display, never the wire transcript. */
+export function heldDraft(aggregate?: TurnAggregateV1 | null) {
+  if (!aggregate?.run) return;
+  for (let index = aggregate.events.length - 1; index >= 0; index--) {
+    const event = aggregate.events[index];
+    if (event.type !== "provider.responded") continue;
+    if (!event.result.withheldReason || !isSameCanonicalRunIdentity(aggregate.run.identity, event.run)) return;
+    return event.result.visibleText?.trim();
+  }
+}
+
+export function freshPublicText(text: string, withheld?: string) {
+  if (!withheld) return text;
+  const normalized = text.trimStart();
+  if (withheld.startsWith(normalized)) return "";
+  return normalized.startsWith(withheld) ? normalized.slice(withheld.length).trimStart() : text;
+}
+
 export function createRuntimeV2WireCallbacks(input: {
   lane: { markFirstToken: () => void };
   activity: ReturnType<typeof beginCapsuleModelActivity>;
@@ -39,6 +60,7 @@ export function createRuntimeV2WireCallbacks(input: {
   onDispatch?: () => void;
   contextAudit?: ProviderContextAudit;
   allowPublicText?: boolean;
+  withheldDraft?: string;
   phaseLanguage?: "zh" | "en";
 }) {
   return (
@@ -69,9 +91,10 @@ export function createRuntimeV2WireCallbacks(input: {
         ? {
             onPublicText: (text: string) => {
               if (text) input.onResponseStarted?.();
+              const fresh = freshPublicText(text, input.withheldDraft);
               const publicText = !hasRuntimeV2ToolMarkup(text) &&
-                (!input.phaseLanguage || shouldPublishPublicCommentary(text, input.phaseLanguage).allow)
-                ? text : "";
+                (!input.phaseLanguage || shouldPublishPublicCommentary(fresh, input.phaseLanguage).allow)
+                ? fresh : "";
               input.activity.reportPublicCommentary(publicText);
               if (!publicTextSeen && publicText.trim()) {
                 publicTextSeen = true;

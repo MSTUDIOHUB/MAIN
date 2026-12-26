@@ -1,3 +1,6 @@
+import { redactPendingReviewSecrets } from "./terminalCredentials";
+export { redactPendingReviewSecrets } from "./terminalCredentials";
+import { MAIN_CONTROL_TOOLS } from "./mainOperations";
 import { getShellToolCwd } from "./toolExecutionContract";
 import { summarizeApplyPatchTarget } from "./applyPatchTool";
 import type { TaskBlock } from "./taskTypes";
@@ -110,15 +113,6 @@ export function summarizeDesktopControlTarget(args: Record<string, unknown>): st
   return `${appName} · ${actionSummary}${screenshot}`;
 }
 
-export function redactPendingReviewSecrets(value: string): string {
-  return String(value || "")
-    .replace(/(authorization\s*:\s*bearer\s+)[^\s;]+/gi, "$1[redacted]")
-    .replace(/(authorization\s*:\s*basic\s+)[A-Za-z0-9+/=]+/gi, "$1[redacted]")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s/:@]+):([^\s/@]+)@/gi, "$1[redacted]@")
-    .replace(/((?:api[_-]?key|access[_-]?token|token|password|secret)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s;]+)/gi, "$1[redacted]")
-    .replace(/(--(?:api[_-]?key|access[_-]?token|token|password|secret)(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s;]+)/gi, "$1[redacted]");
-}
-
 export function summarizePendingReviewText(value: string, maxLength = 240): string {
   const redacted = redactPendingReviewSecrets(value)
     .replace(/\s+/g, " ")
@@ -166,6 +160,9 @@ export function derivePendingReviewArgumentDisclosure(
       ...(content ? [`content\n${content.slice(0, 1200)}${content.length > 1200 ? "\n..." : ""}`] : []),
     ].join("\n");
     return { argumentName: "create_skill", detail, summaryTruncated: content.length > 1200 };
+  }
+  if (MAIN_CONTROL_TOOLS.has(toolName)) {
+    return { argumentName: toolName, detail: redactPendingReviewSecrets(JSON.stringify(args, null, 2)), summaryTruncated: false };
   }
   if (toolName === "create_workspace_session" || toolName === "send_workspace_session_message") {
     const prompt = redactPendingReviewSecrets(String(args.prompt || "")).trim();

@@ -1328,7 +1328,7 @@ test("phone Tasks update live outside activity, stay above the final reply and f
     ],
   });
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
-  await expect(toggle).toContainText("任务进度 · 1/3");
+  await expect(toggle).toContainText("任务清单 · 已完成 1/3");
   await expect(items).toHaveCount(3);
   await expect(items.nth(1)).toHaveAttribute("data-task-status", "in_progress");
   await expect(items.nth(2)).toHaveAttribute("data-task-status", "pending");
@@ -1358,8 +1358,9 @@ test("phone Tasks update live outside activity, stay above the final reply and f
     } },
   ] });
   await expect(card).toHaveCount(1);
-  await expect(toggle).toContainText("任务进度 · 2/3");
-  await expect(toggle).toContainText("完成 1 · 已写入 1");
+  await expect(toggle).toContainText("任务清单 · 已完成 1/3");
+  await expect(toggle).toContainText("已写入 1");
+  await expect(toggle.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1");
   await expect(card).not.toContainText("待用户验证");
   await expect(items.nth(1)).toContainText("自动验证");
   await expect(items.nth(2)).toHaveAttribute("data-task-status", "in_progress");
@@ -1384,8 +1385,23 @@ test("phone Tasks update live outside activity, stay above the final reply and f
   await expect(items).toHaveCount(3);
   await expect(activity).toHaveAttribute("aria-expanded", "false");
 
+  await payload({ type: "delta", baseSeq: 4, seq: 5, upsertBlocks: [
+    { ...verify, toolStatus: "running", taskProgress: {
+      ...live, currentPlanTaskId: null,
+      tasks: [tasks[0], { ...tasks[1], status: "partial", statusReason: "还有一个商品入口未处理" },
+        { ...tasks[2], status: "needs_attention", statusReason: "等待复核" }],
+    } },
+  ] });
+  await expect(toggle).toContainText("已完成 1/3");
+  await expect(toggle).toContainText("部分完成 1 · 待处理 1");
+  await expect(items.nth(1)).toHaveAttribute("data-task-status", "partial");
+  await expect(items.nth(1)).toContainText("还有一个商品入口未处理");
+  await expect(items.nth(2)).toHaveAttribute("data-task-status", "needs_attention");
+  await expect(items.nth(2)).toContainText("等待复核");
+  await capture("attention-320");
+
   const conclusion = "最小购买数量已限制为 1 件，购物车的 8 项测试全部通过。";
-  await payload({ type: "delta", baseSeq: 4, seq: 5, isGenerating: false, canGuide: false,
+  await payload({ type: "delta", baseSeq: 5, seq: 6, isGenerating: false, canGuide: false,
     stopTarget: null, guidanceTarget: null, upsertBlocks: [
       { ...verify, toolStatus: "executed" },
       { id: 14, type: "agent", turnId, visibility: "assistant_final", content: conclusion, taskProgress: {
@@ -1413,7 +1429,7 @@ test("phone Tasks update live outside activity, stay above the final reply and f
   await toggle.click();
   await expect(items).toHaveCount(0);
   await expect(final).toBeVisible();
-  await payload({ type: "delta", baseSeq: 5, seq: 6, upsertBlocks: [
+  await payload({ type: "delta", baseSeq: 6, seq: 7, upsertBlocks: [
     { id: 15, type: "user", turnId: "follow-up", content: "改了哪个文件？" },
     { id: 16, type: "agent", turnId: "follow-up", visibility: "assistant_final", content: "修改了 src/cart.ts。" },
   ] });

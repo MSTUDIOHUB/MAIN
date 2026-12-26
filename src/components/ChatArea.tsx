@@ -3101,7 +3101,8 @@ export default function ChatArea({
       return runtimeTasks.map((task) => ({
         id: task.id,
         text: task.title,
-        status: task.status === "skipped" ? "completed" as const : task.status,
+        status: task.status,
+        statusReason: task.statusReason,
       }));
     }
     return deriveTurnProgressItems(capsuleControlTurnBlocks, language);
@@ -3130,6 +3131,7 @@ export default function ChatArea({
       text: step.text,
       complete: step.status === "completed",
       status: step.status || "pending",
+      statusReason: step.statusReason,
       validationStatus: "none" as const,
     }));
   }, [capsuleProgressMode, auditedPlanTasks, planExecutionEvidenceLedger, capsuleControlExecutionSteps]);
@@ -4054,8 +4056,11 @@ export default function ChatArea({
     const shouldKeepContinuousProcessTimeline =
       !turnPresentation.showStateAnchor &&
       !hasSubstantiveIntermediateAgentText;
+    // Historical turns may have a public update but no explicit final.
+    // A legacy text fallback cannot demote that update to process evidence.
     const shouldArchiveCompletedProcess =
       isFinishedTurn &&
+      (explicitFinalAgentIndex >= 0 || publicAssistantUpdates.length === 0) &&
       hasSubstantiveFinalConclusion &&
       !shouldKeepContinuousProcessTimeline &&
       (shouldRenderLiveProcessTimeline || publicAssistantUpdates.some(({ block }) => isTurnInterimFeedbackBlock(block)));
@@ -4545,6 +4550,9 @@ export default function ChatArea({
             }}
             className={`${turnHeaderClass} ${isPlanHeader ? "!gap-2" : ""}`}
           >
+            {isPlanHeader && <span className="shrink-0 text-[11px] font-medium text-[var(--surface-text-muted)]">
+              {language === "zh" ? "计划" : "Plan"}
+            </span>}
             {isPlanHeader && <span title={displayTurnTitle} className={`min-w-0 flex-1 truncate text-[13px] font-semibold ${turnTitleClass}`}>
               {displayTurnTitle}
             </span>}
@@ -5217,21 +5225,25 @@ export default function ChatArea({
     // scrollTop. Re-anchor after measuring the new layout only if still following.
     updateLayout(true);
     let frame = 0;
+    let needsLayout = false;
+    let retainedHeight = 0;
     const resizeObserver = new ResizeObserver((entries) => {
-      // The live output can disappear a render before its final message arrives.
-      // Preserve the reader's scroll range through that gap as the reply grows.
+      // Capture the live height before the final reply replaces the stream.
+      // Defer writes so an observed ancestor never changes mid-delivery.
       if (readingLiveTurn && history && liveOutputRef.current) {
         const size = entries.find(entry => entry.target === history);
-        if (size) history.style.minHeight = `${size.contentRect.height}px`;
+        if (size) retainedHeight = Math.max(retainedHeight, size.contentRect.height);
       }
-      if (entries.every(entry => entry.target === history)) {
-        followTranscriptTail();
-        return;
-      }
+      needsLayout ||= entries.some(entry => entry.target !== history);
       if (frame) return;
       frame = window.requestAnimationFrame(() => {
         frame = 0;
-        updateLayout();
+        if (history && retainedHeight && history.style.minHeight !== `${retainedHeight}px`) {
+          history.style.minHeight = `${retainedHeight}px`;
+        }
+        if (needsLayout) updateLayout();
+        else followTranscriptTail();
+        needsLayout = false;
       });
     });
     for (const element of [container, history, composer, ...capsules]) {
@@ -5544,6 +5556,7 @@ export default function ChatArea({
                         <div
                           key={`${task.id}-${index}`}
                           data-task-id={task.id}
+                          data-task-status={task.status}
                           data-testid={isCurrentPlanTask ? "execution-capsule-current-plan-task" : undefined}
                           className={`flex items-start gap-3 rounded-xl border px-3 py-2 transition-colors ${
                             isCurrentPlanTask ? currentTaskRowClass : taskRowClass
@@ -5560,9 +5573,12 @@ export default function ChatArea({
                               <div className="min-w-0 flex-1 [&_.markdown-body]:text-[12px] [&_.markdown-body]:leading-6 [&_.markdown-body_p]:mb-0 [&_.markdown-body_p]:text-inherit [&_.markdown-body_strong]:text-inherit [&_.markdown-body_code]:align-baseline">
                                 <MarkdownRenderer content={task.text} baseFontSize={12} linkWorkspaceFiles />
                                 {capsuleProgressMode === "execution" && turnTaskStateLabel(task.status, language) && (
-                                  <span className="text-[11px] text-[var(--surface-text-muted)]">
+                                  <span className="task-state-label text-[11px]">
                                     {turnTaskStateLabel(task.status, language)}
                                   </span>
+                                )}
+                                {"statusReason" in task && task.statusReason && (
+                                  <div className="task-reason text-[11px] leading-4">{task.statusReason}</div>
                                 )}
                                 {capsuleProgressMode === "plan" && task.validationStatus !== "none" && !task.complete && (
                                   <div className={`mt-1 text-[10px] leading-4 ${

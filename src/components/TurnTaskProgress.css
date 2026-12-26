@@ -1,0 +1,42 @@
+/* Shared by desktop, web and their progress popovers. Icons retain distinct
+   shapes without color. Text contrast follows the workbench surface. */
+:root {
+  --task-partial: #f4c465;
+  --task-attention: #ffaf78;
+  --task-error: #ff9393;
+  --task-neutral: var(--surface-text-muted);
+}
+:root[data-theme="light"] {
+  --task-partial: #895700;
+  --task-attention: #a04000;
+  --task-error: #b52633;
+}
+:is([data-task-status], [data-hex-status]) { --task-tone: var(--task-neutral); }
+:is([data-task-status="partial"], [data-hex-status="partial"]) { --task-tone: var(--task-partial); }
+:is([data-task-status="needs_attention"], [data-hex-status="needs_attention"],
+    [data-task-status="blocked"], [data-hex-status="blocked"]) { --task-tone: var(--task-attention); }
+:is([data-task-status="failed"], [data-hex-status="failed"]) { --task-tone: var(--task-error); }
+:is([data-task-status="applied"], [data-hex-status="applied"]) {
+  --task-tone: color-mix(in srgb, var(--accent) 68%, var(--surface-text-strong));
+}
+:root svg[data-hex-status]:not([data-hex-status="completed"], [data-hex-status="pending"], [data-hex-status="in_progress"]),
+:root [data-task-status] .task-state-label {
+  color: var(--task-tone);
+}
+:root [data-task-status] .task-state-label {
+  display: inline-block;
+  font-weight: 600;
+  max-width: 36%;
+  flex-shrink: 0;
+  padding-inline: 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--task-tone) 10%, transparent);
+  overflow-wrap: anywhere;
+}
+:root [data-task-status] .task-reason {
+  color: var(--surface-text-muted);
+  overflow-wrap: anywhere;
+}
+:root [data-task-status] > div { min-width: 0; overflow-wrap: anywhere; }
+:root [data-task-status] .task-validation { color: var(--task-partial); }
+:root [data-task-status] .task-validation[data-validation="browser"] { color: var(--surface-text-muted); }

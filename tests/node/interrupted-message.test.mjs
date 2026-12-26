@@ -26,7 +26,7 @@ test("only interrupted user instructions offer resubmission, never approvals, ac
     assert.equal(isInterruptedMessage({ ...turn, status, runtimeOutcome: null }, block), false);
   }
   for (const patch of [{ uiVisibility: "internal" }, { workspaceInstructionSource: "natural_language_approval" },
-    { approvedPlanContinuation: {} }, { sourcePlanDraft: {} }, { workspaceInstructionSource: "im_adapter" },
+    { approvedPlanContinuation: {} }, { sourcePlanDraft: {} }, { workspaceInstructionSource: "remote_web" },
     { runtimeOutcome: { status: "paused", pauseKind: "action_required" } },
     { status: "error", runtimeOutcome: { status: "completed", resultKind: "success" } }]) {
     assert.equal(isInterruptedMessage({ ...turn, ...patch }, block), false);

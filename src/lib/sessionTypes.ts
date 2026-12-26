@@ -131,3 +131,13 @@ export interface PlanApprovalHandoff {
   /** The planning run that produced the reviewed artifact. */
   parentRunId: string | null;
 }
+
+/** The storage adapter also returns placeholder objects for absent legacy
+ * sessions. Never interpret their id or a non-null object as a receipt. */
+export function isStoredSessionRecord(value: unknown, sessionId: number, workspace: string): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const root = typeof record.workspaceRoot === "string" ? record.workspaceRoot.trim() : "";
+  return record.storageStatus !== "missing" && String(record.id) === String(sessionId) &&
+    (!root || root === workspace || root.replace(/\\/g, "/").replace(/\/$/, "") === workspace.replace(/\\/g, "/").replace(/\/$/, ""));
+}

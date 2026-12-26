@@ -455,20 +455,6 @@ test("settings reset invalidates every active and settled workspace clear state"
   assert.equal(barrier.peekSettledWorkspaceClearSubmission(settledWorkspace), null);
 });
 
-test("Feishu enters the workspace clear fence before preparing a remote Session", () => {
-  const source = readSource("src/App.tsx");
-  const start = source.indexOf("const runFeishuRemoteMessage = useCallback");
-  const end = source.indexOf("const handleFeishuCardAction", start);
-  assert.notEqual(start, -1);
-  assert.notEqual(end, -1);
-  const body = source.slice(start, end);
-  assert.ok(body.indexOf("deferSubmissionForWorkspaceClear({") >= 0);
-  assert.ok(body.indexOf("deferSubmissionForWorkspaceClear({") < body.indexOf("ensureFeishuRemoteSession(message)"));
-  assert.match(body, /queuePolicy:\s*"strict_fifo"/);
-  assert.match(body, /await latest\.acceptWorkspaceInstruction\(/);
-  assert.doesNotMatch(body, /latest remote task|最新远程任务|single_slot_latest_wins/);
-});
-
 function executionTurn(id) {
   return {
     id,
@@ -1110,7 +1096,6 @@ function startDeferredRealBootstrap(controller, input) {
       mentionedFilePaths: [],
       attachedFilePaths: [],
     },
-    remoteFeishu: undefined,
     options: { executionConsentGranted: true },
     isHidden: false,
     createVisibleTurnForHiddenMessage: false,

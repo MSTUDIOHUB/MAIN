@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{
-    Child as ProcessChild, ChildStdin, Command as ProcessCommand, ExitStatus, Stdio,
+    Child as ProcessChild, Command as ProcessCommand, ExitStatus, Stdio,
 };
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -371,18 +371,8 @@ struct PtyManager {
     sessions: Mutex<HashMap<String, PtySession>>,
 }
 
-struct FeishuAdapterManager {
-    process: Mutex<Option<FeishuAdapterProcess>>,
-    status: Arc<Mutex<FeishuAdapterStatus>>,
-}
-
 struct WorkspaceState {
     root: Mutex<PathBuf>,
-}
-
-struct FeishuAdapterProcess {
-    child: ProcessChild,
-    writer: Arc<Mutex<ChildStdin>>,
 }
 
 struct PtySession {
@@ -561,71 +551,11 @@ struct GitNumstatCounts {
     deletions: usize,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FeishuAdapterStatus {
-    status: String,
-    running: bool,
-    message: String,
-    updated_at: u64,
-    pid: Option<u32>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FeishuAdapterConfigPayload {
-    app_id: String,
-    app_secret: String,
-    domain: Option<String>,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NodeRuntimeStatus {
-    found: bool,
-    executable: Option<String>,
-    version: Option<String>,
-    message: String,
-}
-
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PtyDataPayload {
     session_key: String,
     chunk: String,
-}
-
-impl Default for FeishuAdapterManager {
-    fn default() -> Self {
-        Self {
-            process: Mutex::new(None),
-            status: Arc::new(Mutex::new(FeishuAdapterStatus::default())),
-        }
-    }
-}
-
-impl Default for FeishuAdapterStatus {
-    fn default() -> Self {
-        Self {
-            status: "idle".to_string(),
-            running: false,
-            message: "Feishu adapter is idle.".to_string(),
-            updated_at: now_millis(),
-            pid: None,
-        }
-    }
-}
-
-impl FeishuAdapterProcess {
-    fn shutdown(&mut self) {
-        if let Ok(mut writer) = self.writer.lock() {
-            let _ = writeln!(writer, "{}", json!({ "type": "stop" }));
-            let _ = writer.flush();
-        }
-        thread::sleep(Duration::from_millis(120));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl PtySession {
@@ -5713,7 +5643,7 @@ fn list_sqlite_project_sessions(
     workspace: &str,
 ) -> Result<Vec<Value>, String> {
     store
-        .list_session_snapshots(&normalize_workspace_for_sessions(workspace))
+        .list_session_summaries(&normalize_workspace_for_sessions(workspace))
         .map_err(project_session_store_error)?
         .into_iter()
         .map(project_session_list_snapshot)
@@ -6303,13 +6233,15 @@ fn delete_project_session(
     app: AppHandle,
     workspace: String,
     session_id: Value,
+    expected_revision: Option<u64>,
+    expected_epoch: Option<String>,
 ) -> Result<Vec<Value>, String> {
     let session_id = session_id_from_value(&session_id)?;
     let key = project_session_key(&workspace, session_id);
     let store = open_project_session_store(&app)?;
     import_legacy_project_sessions_if_needed(&app, &store, &workspace)?;
     store
-        .delete_session_snapshot(&key)
+        .delete_session_if_current(&key, expected_revision, expected_epoch.as_deref())
         .map_err(project_session_store_error)?;
     list_sqlite_project_sessions(&store, &workspace)
 }
@@ -13233,6 +13165,7 @@ async fn knowledge_import_sources(
 
 #[tauri::command]
 fn knowledge_cancel_import(kb_id: String) -> Result<(), String> {
+    knowledge::vector_index::cancel(&kb_id);
     set_import_cancelled(&kb_id, true);
     Ok(())
 }
@@ -13367,52 +13300,30 @@ async fn knowledge_generate_embeddings(
     state: State<'_, WorkspaceState>,
     kb_id: String,
     force: Option<bool>,
+    expected_config: Option<knowledge::embeddings::KnowledgeEmbeddingConfigView>,
 ) -> Result<knowledge::KnowledgeBase, String> {
-    let app_data_dir = knowledge_app_data_dir(&app, &state)?;
-    let cfg = knowledge::embeddings::load_embedding_config(&app_data_dir);
-    if !cfg.enabled || cfg.endpoint.trim().is_empty() || cfg.model.trim().is_empty() {
-        return Err("请先启用并配置语义向量模型的 Endpoint 与模型名称。".into());
+    let root = knowledge_app_data_dir(&app, &state)?;
+    let cfg = knowledge::embeddings::load_embedding_config(&root);
+    if expected_config.is_some_and(|expected| expected != (&cfg).into()) {
+        return Err("向量配置已变更，请重新打开设置确认".into());
     }
-    knowledge::get_knowledge_base(&app_data_dir, &kb_id)?;
-    set_import_cancelled(&kb_id, false);
-    let pending = knowledge::list_chunks_for_embedding(&app_data_dir, &kb_id, force.unwrap_or(false))?;
-    let total = pending.len();
-    if total == 0 {
+    let mut job = knowledge::vector_index::Job::start(&root, &kb_id, &cfg, force.unwrap_or(false))?;
+    let progress = |current: usize, total: usize, status: &str| {
         let _ = app.emit(
             "knowledge-embedding-progress",
-            json!({ "kbId": kb_id, "current": 0, "total": 0, "status": "done" }),
+            json!({ "kbId": kb_id, "current": current, "total": total, "status": status }),
         );
-        return knowledge::get_knowledge_base(&app_data_dir, &kb_id);
-    }
-
-    let mut completed = 0usize;
-    for batch in pending.chunks(16) {
-        if is_import_cancelled(&kb_id) {
-            let _ = app.emit(
-                "knowledge-embedding-progress",
-                json!({ "kbId": kb_id, "current": completed, "total": total, "status": "cancelled" }),
-            );
-            return Err("向量生成已取消".into());
+    };
+    let client = knowledge::embeddings::client()?;
+    while job.completed < job.total {
+        if let Err(error) = job.advance(&client).await {
+            progress(job.completed, job.total, if job.is_cancelled() { "cancelled" } else { "error" });
+            return Err(error);
         }
-        let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
-        let vectors = knowledge::embeddings::embed_texts(&cfg, &texts).await?;
-        let updates: Vec<(String, Vec<f32>)> = batch
-            .iter()
-            .zip(vectors.into_iter())
-            .map(|((id, _), v)| (id.clone(), v))
-            .collect();
-        knowledge::store_chunk_embeddings(&app_data_dir, &kb_id, &cfg.model, &updates)?;
-        completed += updates.len();
-        let _ = app.emit(
-            "knowledge-embedding-progress",
-            json!({ "kbId": kb_id, "current": completed, "total": total, "status": "embedding" }),
-        );
+        progress(job.completed, job.total, "embedding");
     }
-    let _ = app.emit(
-        "knowledge-embedding-progress",
-        json!({ "kbId": kb_id, "current": total, "total": total, "status": "done" }),
-    );
-    knowledge::get_knowledge_base(&app_data_dir, &kb_id)
+    progress(job.completed, job.total, "done");
+    knowledge::get_knowledge_base(&root, &kb_id)
 }
 
 use std::collections::VecDeque;
@@ -14392,33 +14303,33 @@ async fn knowledge_search(
     let lease = ProxyRequestLease::acquire(normalize_proxy_request_id(request_id))?;
     let resolved_policy = policy.unwrap_or_default();
     if matches!(resolved_policy, KnowledgeLookupPolicy::Local) {
-        let has_hybrid_base = references.iter().any(|r| {
-            let kb_id = match r {
-                knowledge::KnowledgeReference::Base { kb_id, .. }
-                | knowledge::KnowledgeReference::Source { kb_id, .. } => kb_id,
-            };
-            knowledge::get_knowledge_base(&app_data_dir, kb_id)
-                .is_ok_and(|b| b.preset_id.is_none() && b.embedding_profile.starts_with("hybrid:"))
-        });
-        let query_vec = if has_hybrid_base {
-            let cfg = knowledge::embeddings::load_embedding_config(&app_data_dir);
-            if cfg.enabled && !cfg.endpoint.trim().is_empty() && !cfg.model.trim().is_empty() {
-                knowledge::embeddings::embed_texts(&cfg, &[query.clone()])
-                    .await
-                    .ok()
-                    .and_then(|mut vs| vs.pop())
-            } else {
-                None
+        let cfg = knowledge::embeddings::load_embedding_config(&app_data_dir);
+        let profile = knowledge::vector_index::profile(&cfg).ok();
+        let query_vec = match profile.as_deref() {
+            Some(space) if !query.trim().is_empty()
+                && knowledge::vector_index::has_vectors(&app_data_dir, &references, space)? =>
+            {
+                match knowledge::embeddings::client() {
+                    Ok(client) => await_proxy_abortable_phase(
+                        &lease,
+                        knowledge::embeddings::REQUEST_TIMEOUT,
+                        knowledge::embeddings::embed_with_client(&client, &cfg, &[query.as_str()]),
+                    ).await.ok().and_then(|mut vs| vs.pop())
+                        .filter(|_| cfg == knowledge::embeddings::load_embedding_config(&app_data_dir)),
+                    Err(_) => None,
+                }
             }
-        } else {
-            None
+            _ => None,
         };
+        if lease.is_cancelled() {
+            return Err("Aborted".into());
+        }
         let result = knowledge::search_hybrid(
             &app_data_dir,
             &query,
             &references,
             limit.unwrap_or(8),
-            query_vec.as_deref(),
+            profile.as_deref().zip(query_vec.as_deref()),
         )?;
         if !lease.try_settle_success() {
             return Err("Aborted".into());
@@ -14863,22 +14774,9 @@ fn delete_plan_files(
 
 // endregion
 
-// region: 飞书 IM Adapter
+// region: Runtime scripts and Node.js
 
-fn sanitize_feishu_domain(domain: Option<String>) -> String {
-    let trimmed = domain
-        .unwrap_or_else(|| "https://open.feishu.cn".to_string())
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
-    if trimmed.is_empty() {
-        "https://open.feishu.cn".to_string()
-    } else {
-        trimmed
-    }
-}
-
-fn feishu_project_root() -> PathBuf {
+fn development_project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .map(Path::to_path_buf)
@@ -14891,7 +14789,7 @@ fn runtime_script_path(file_name: &str) -> PathBuf {
 }
 
 fn runtime_script_path_for(file_name: &str, executable: Option<&Path>) -> PathBuf {
-    let source_path = feishu_project_root().join("scripts").join(file_name);
+    let source_path = development_project_root().join("scripts").join(file_name);
     let mut candidates = Vec::new();
     if let Some(binary_dir) = executable.and_then(Path::parent) {
         candidates.push(binary_dir.join("scripts").join(file_name));
@@ -14942,17 +14840,6 @@ fn browser_validation_node(script: &Path) -> Option<PathBuf> {
 
 fn computer_use_script_path() -> PathBuf {
     runtime_script_path("computer_use.mjs")
-}
-
-fn feishu_sidecar_script_path(app: &AppHandle) -> Result<PathBuf, String> {
-    // Only development builds may use the source checkout. A packaged app
-    // must send its configuration to the adapter in its own resources.
-    let root = if tauri::is_dev() {
-        feishu_project_root()
-    } else {
-        app.path().resource_dir().map_err(|e| e.to_string())?
-    };
-    Ok(root.join("scripts").join("feishu_adapter_sidecar.mjs"))
 }
 
 fn node_executable_name() -> &'static str {
@@ -15059,455 +14946,6 @@ fn resolve_node_executable() -> Option<PathBuf> {
     candidate_node_paths()
         .into_iter()
         .find(|path| path.is_file())
-}
-
-fn get_node_version(path: &Path) -> Option<String> {
-    let output = ProcessCommand::new(path).arg("-v").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if version.is_empty() {
-        None
-    } else {
-        Some(version)
-    }
-}
-
-#[tauri::command]
-fn get_feishu_node_runtime_status() -> Result<NodeRuntimeStatus, String> {
-    let Some(path) = resolve_node_executable() else {
-        return Ok(NodeRuntimeStatus {
-            found: false,
-            executable: None,
-            version: None,
-            message: "未找到 Node.js。请在飞书设置中使用快速配置，或手动安装 Node.js LTS。"
-                .to_string(),
-        });
-    };
-    let version = get_node_version(&path);
-    Ok(NodeRuntimeStatus {
-        found: true,
-        executable: Some(path.to_string_lossy().to_string()),
-        version: version.clone(),
-        message: match version {
-            Some(version) => format!("已找到 Node.js {version}"),
-            None => "已找到 Node.js，但无法读取版本号。".to_string(),
-        },
-    })
-}
-
-fn set_feishu_status(
-    status_slot: &Arc<Mutex<FeishuAdapterStatus>>,
-    status: &str,
-    running: bool,
-    message: impl Into<String>,
-    pid: Option<u32>,
-) -> FeishuAdapterStatus {
-    let next = FeishuAdapterStatus {
-        status: status.to_string(),
-        running,
-        message: message.into(),
-        updated_at: now_millis(),
-        pid,
-    };
-    if let Ok(mut guard) = status_slot.lock() {
-        *guard = next.clone();
-    }
-    next
-}
-
-fn update_feishu_status_from_event(
-    status_slot: &Arc<Mutex<FeishuAdapterStatus>>,
-    value: &Value,
-    fallback_pid: Option<u32>,
-) {
-    let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
-    if event_type != "status" && event_type != "error" {
-        return;
-    }
-
-    let status = value
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or(if event_type == "error" {
-            "error"
-        } else {
-            "idle"
-        });
-    let running = value
-        .get("running")
-        .and_then(Value::as_bool)
-        .unwrap_or(matches!(status, "starting" | "connected"));
-    let message =
-        value
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or(if event_type == "error" {
-                "Feishu adapter error."
-            } else {
-                ""
-            });
-    let pid = value
-        .get("pid")
-        .and_then(Value::as_u64)
-        .and_then(|raw| u32::try_from(raw).ok())
-        .or(fallback_pid);
-
-    let _ = set_feishu_status(status_slot, status, running, message, pid);
-}
-
-fn write_feishu_sidecar_command(
-    writer: &Arc<Mutex<ChildStdin>>,
-    command: Value,
-) -> Result<(), String> {
-    let mut guard = writer
-        .lock()
-        .map_err(|_| "无法写入飞书适配器：状态锁已损坏".to_string())?;
-    writeln!(guard, "{command}").map_err(|e| format!("写入飞书适配器失败: {e}"))?;
-    guard
-        .flush()
-        .map_err(|e| format!("刷新飞书适配器命令失败: {e}"))
-}
-
-#[tauri::command]
-fn get_feishu_adapter_status(
-    state: State<FeishuAdapterManager>,
-) -> Result<FeishuAdapterStatus, String> {
-    state
-        .status
-        .lock()
-        .map(|guard| guard.clone())
-        .map_err(|_| "无法读取飞书适配器状态：状态锁已损坏".to_string())
-}
-
-#[tauri::command]
-fn start_feishu_adapter(
-    app: AppHandle,
-    state: State<FeishuAdapterManager>,
-    config: FeishuAdapterConfigPayload,
-) -> Result<FeishuAdapterStatus, String> {
-    let app_id = config.app_id.trim().to_string();
-    let app_secret = config.app_secret;
-    if app_id.is_empty() || app_secret.trim().is_empty() {
-        return Err("请先填写飞书 App ID 和 App Secret".to_string());
-    }
-
-    let script_path = feishu_sidecar_script_path(&app)?;
-    if !script_path.is_file() {
-        return Err(format!("未找到飞书适配器脚本: {}", script_path.display()));
-    }
-
-    {
-        let mut process_guard = state
-            .process
-            .lock()
-            .map_err(|_| "无法启动飞书适配器：状态锁已损坏".to_string())?;
-        if let Some(mut existing) = process_guard.take() {
-            existing.shutdown();
-        }
-    }
-
-    let starting = set_feishu_status(
-        &state.status,
-        "starting",
-        true,
-        "正在启动飞书长连接...",
-        None,
-    );
-    let _ = app.emit(
-        "feishu-adapter-event",
-        json!({
-            "type": "status",
-            "adapter": "feishu",
-            "status": starting.status,
-            "running": starting.running,
-            "message": starting.message,
-            "timestamp": starting.updated_at,
-        }),
-    );
-
-    let node_path = resolve_node_executable().ok_or_else(|| {
-        "启动飞书适配器失败：未找到 Node.js。请在「系统设置 > 即时通讯适配器」点击「快速配置 Node.js」，或手动安装 Node.js LTS 后重启 MAIN。".to_string()
-    })?;
-    record_debug_log(
-        &app,
-        "info",
-        "feishu.adapter",
-        format!("using node runtime: {}", node_path.display()),
-    );
-
-    let mut command = ProcessCommand::new(&node_path);
-    command
-        .arg(&script_path)
-        .current_dir(script_path.parent().ok_or("飞书适配器目录无效")?)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("启动飞书适配器失败，请确认已安装 Node.js: {e}"))?;
-    let pid = child.id();
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "无法打开飞书适配器输入管道".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法打开飞书适配器输出管道".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "无法打开飞书适配器日志管道".to_string())?;
-    let writer = Arc::new(Mutex::new(stdin));
-    let status_slot = state.status.clone();
-    let app_for_stdout = app.clone();
-
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line_result in reader.lines() {
-            let Ok(line) = line_result else {
-                break;
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Value>(&line) {
-                Ok(value) => {
-                    update_feishu_status_from_event(&status_slot, &value, Some(pid));
-                    let _ = app_for_stdout.emit("feishu-adapter-event", value);
-                }
-                Err(err) => {
-                    record_debug_log(
-                        &app_for_stdout,
-                        "warn",
-                        "feishu.adapter",
-                        format!("忽略无法解析的飞书适配器输出: {err}"),
-                    );
-                }
-            }
-        }
-        let stopped = set_feishu_status(
-            &status_slot,
-            "stopped",
-            false,
-            "飞书适配器进程已退出。",
-            Some(pid),
-        );
-        let _ = app_for_stdout.emit(
-            "feishu-adapter-event",
-            json!({
-                "type": "status",
-                "adapter": "feishu",
-                "status": stopped.status,
-                "running": stopped.running,
-                "message": stopped.message,
-                "pid": stopped.pid,
-                "timestamp": stopped.updated_at,
-            }),
-        );
-    });
-
-    let app_for_stderr = app.clone();
-    thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().flatten() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            record_debug_log(&app_for_stderr, "info", "feishu.adapter", line);
-        }
-    });
-
-    write_feishu_sidecar_command(
-        &writer,
-        json!({
-            "type": "start",
-            "config": {
-                "appId": app_id,
-                "appSecret": app_secret,
-                "domain": sanitize_feishu_domain(config.domain),
-            },
-        }),
-    )?;
-
-    let status = set_feishu_status(
-        &state.status,
-        "starting",
-        true,
-        "飞书适配器已启动，正在等待长连接就绪...",
-        Some(pid),
-    );
-
-    let mut process_guard = state
-        .process
-        .lock()
-        .map_err(|_| "无法保存飞书适配器进程：状态锁已损坏".to_string())?;
-    *process_guard = Some(FeishuAdapterProcess { child, writer });
-
-    Ok(status)
-}
-
-#[tauri::command]
-fn stop_feishu_adapter(
-    app: AppHandle,
-    state: State<FeishuAdapterManager>,
-) -> Result<FeishuAdapterStatus, String> {
-    let mut process_guard = state
-        .process
-        .lock()
-        .map_err(|_| "无法停止飞书适配器：状态锁已损坏".to_string())?;
-    if let Some(mut process) = process_guard.take() {
-        process.shutdown();
-    }
-    let status = set_feishu_status(&state.status, "stopped", false, "飞书适配器已停止。", None);
-    let _ = app.emit(
-        "feishu-adapter-event",
-        json!({
-            "type": "status",
-            "adapter": "feishu",
-            "status": status.status,
-            "running": status.running,
-            "message": status.message,
-            "timestamp": status.updated_at,
-        }),
-    );
-    Ok(status)
-}
-
-#[tauri::command]
-fn send_feishu_message(
-    state: State<FeishuAdapterManager>,
-    chat_id: String,
-    text: String,
-    user_id: Option<String>,
-    open_id: Option<String>,
-    message_id: Option<String>,
-) -> Result<(), String> {
-    let process_guard = state
-        .process
-        .lock()
-        .map_err(|_| "无法发送飞书消息：状态锁已损坏".to_string())?;
-    let process = process_guard
-        .as_ref()
-        .ok_or_else(|| "飞书适配器尚未启动".to_string())?;
-    write_feishu_sidecar_command(
-        &process.writer,
-        json!({
-            "type": "send_text",
-            "chatId": chat_id,
-            "userId": user_id,
-            "openId": open_id,
-            "messageId": message_id,
-            "text": text,
-        }),
-    )
-}
-
-#[tauri::command]
-fn send_feishu_card(
-    state: State<FeishuAdapterManager>,
-    chat_id: String,
-    card: Value,
-    user_id: Option<String>,
-    open_id: Option<String>,
-    message_id: Option<String>,
-    approval_id: Option<String>,
-) -> Result<(), String> {
-    let process_guard = state
-        .process
-        .lock()
-        .map_err(|_| "无法发送飞书卡片：状态锁已损坏".to_string())?;
-    let process = process_guard
-        .as_ref()
-        .ok_or_else(|| "飞书适配器尚未启动".to_string())?;
-    write_feishu_sidecar_command(
-        &process.writer,
-        json!({
-            "type": "send_card",
-            "chatId": chat_id,
-            "userId": user_id,
-            "openId": open_id,
-            "messageId": message_id,
-            "approvalId": approval_id,
-            "messageKind": "approval_card",
-            "card": card,
-        }),
-    )
-}
-
-#[tauri::command]
-fn patch_feishu_card(
-    state: State<FeishuAdapterManager>,
-    message_id: String,
-    card: Value,
-) -> Result<(), String> {
-    let process_guard = state
-        .process
-        .lock()
-        .map_err(|_| "无法更新飞书卡片：状态锁已损坏".to_string())?;
-    let process = process_guard
-        .as_ref()
-        .ok_or_else(|| "飞书适配器尚未启动".to_string())?;
-    write_feishu_sidecar_command(
-        &process.writer,
-        json!({
-            "type": "patch_card",
-            "messageId": message_id,
-            "card": card,
-        }),
-    )
-}
-
-#[tauri::command]
-async fn test_feishu_adapter_connection(
-    app_id: String,
-    app_secret: String,
-    domain: Option<String>,
-) -> Result<String, String> {
-    let app_id = app_id.trim().to_string();
-    if app_id.is_empty() || app_secret.trim().is_empty() {
-        return Err("请先填写飞书 App ID 和 App Secret".to_string());
-    }
-    let url = format!(
-        "{}/open-apis/auth/v3/tenant_access_token/internal",
-        sanitize_feishu_domain(domain),
-    );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(HTTP_SHORT_TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("创建飞书测试客户端失败: {e}"))?;
-    let body = json!({
-        "app_id": app_id,
-        "app_secret": app_secret,
-    })
-    .to_string();
-    let response = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| format!("飞书连接测试失败: {e}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("读取飞书连接测试响应失败: {e}"))?;
-    let parsed = serde_json::from_str::<Value>(&body).unwrap_or_else(|_| json!({}));
-    let code = parsed.get("code").and_then(Value::as_i64).unwrap_or(-1);
-    if status.is_success() && code == 0 {
-        Ok("飞书凭据验证成功，长连接可在开启后建立。".to_string())
-    } else {
-        let message = parsed
-            .get("msg")
-            .and_then(Value::as_str)
-            .unwrap_or("飞书返回非成功状态");
-        Err(format!("飞书凭据验证失败: {message}"))
-    }
 }
 
 // endregion
@@ -15619,7 +15057,6 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(WorkspaceState::new(workspace_root))
         .manage(PtyManager::default())
-        .manage(FeishuAdapterManager::default())
         .manage(remote_control::RemoteControlManager::default())
         .manage(web_search_config::WebSearchServiceManager::default())
         .plugin(tauri_plugin_dialog::init())
@@ -15851,14 +15288,6 @@ pub fn run() {
             delete_chat_temp_path,
             run_hook_command,
             delete_plan_files,
-            start_feishu_adapter,
-            stop_feishu_adapter,
-            get_feishu_adapter_status,
-            get_feishu_node_runtime_status,
-            send_feishu_message,
-            send_feishu_card,
-            patch_feishu_card,
-            test_feishu_adapter_connection,
             apply_app_icon_variant,
             remote_control::remote_control_get_state,
             remote_control::lan::remote_control_lan_addresses,

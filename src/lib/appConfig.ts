@@ -13,7 +13,6 @@ import {
   createDefaultMcpRoutingConfig,
   createDefaultToolPermissionPolicy,
 } from "./toolCapabilities";
-import { createDefaultImAdaptersConfig } from "./imAdapters";
 import { getDefaultBlackThemeConfig, getDefaultThemeVariantConfig } from "./themePresets";
 import { createDefaultWebSearchAppConfig } from "./networkRead";
 
@@ -61,7 +60,6 @@ export function createDefaultAppConfig(): AppConfig {
     cloudServers: [],
     activeCloudServerId: "",
     cloudExperimentalLoginEnabled: CLOUD_EXPERIMENTAL_LOGIN_AVAILABLE,
-    imAdapters: createDefaultImAdaptersConfig(),
     webSearch: createDefaultWebSearchAppConfig(),
     workspace: "",
   };

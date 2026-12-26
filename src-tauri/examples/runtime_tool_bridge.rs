@@ -494,6 +494,7 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
         | "read_command_diagnostic"
         | "save_project_session"
         | "load_project_session"
+        | "delete_project_session"
         | "load_project_session_meta"
         | "list_project_sessions") => {
             // Existing-project runs keep their disposable store in the owned
@@ -521,9 +522,18 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
                 return store.read_command_diagnostic(&key, &owner, args["stream"].as_str().unwrap_or_default(),
                     args["fullAccess"].as_bool().unwrap_or(false)).map(Value::String).map_err(|e| e.to_string());
             }
-            if cmd == "list_project_sessions" {
+            if cmd == "delete_project_session" {
+                let id = &args["sessionId"];
+                let key = SessionKey {
+                    workspace: project.clone(),
+                    session_id: id.as_str().map(str::to_owned).unwrap_or_else(|| id.to_string()),
+                };
+                store.delete_session_if_current(&key, args["expectedRevision"].as_u64(), args["expectedEpoch"].as_str())
+                    .map_err(|e| serde_json::to_string(&e).unwrap_or_else(|_| e.to_string()))?;
+            }
+            if matches!(cmd, "list_project_sessions" | "delete_project_session") {
                 let rows = store
-                    .list_session_snapshots(&project)
+                    .list_session_summaries(&project)
                     .map_err(|e| serde_json::to_string(&e).unwrap_or_else(|_| e.to_string()))?;
                 return Ok(Value::Array(
                     rows.into_iter()

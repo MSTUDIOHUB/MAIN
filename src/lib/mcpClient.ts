@@ -1044,6 +1044,12 @@ export async function discoverAllMcpTools(
     return (statusOrder.get(keyA) ?? Number.MAX_SAFE_INTEGER) - (statusOrder.get(keyB) ?? Number.MAX_SAFE_INTEGER);
   });
 
+  return { ...orderedMcpDiscovery(allTools, map), serverStatuses: statusSnapshots };
+}
+
+/** Merge same-name registrations by their MAIN-owned origins. A disabled or
+ * replaced server must not hide a different server's copy of the same tool. */
+export function orderedMcpDiscovery(allTools: MCPTool[], map: Record<string, string>) {
   allTools.sort((left, right) => {
     const leftOrigin = getMcpToolOrigin(left);
     const rightOrigin = getMcpToolOrigin(right);
@@ -1063,7 +1069,7 @@ export async function discoverAllMcpTools(
     }
   }
 
-  return { tools: allTools, toolServerMap: deterministicToolServerMap, serverStatuses: statusSnapshots };
+  return { tools: allTools, toolServerMap: deterministicToolServerMap };
 }
 
 const mcpToolCalls = new Map<string, Promise<unknown>>();

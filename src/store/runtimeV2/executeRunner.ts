@@ -553,10 +553,10 @@ export async function runSubmitRuntimeV2Execute(
         aggregate: before, language: input.context.phaseLanguage,
         hasProjectValidation: projectValidators.length > 0, approvalPending,
       }, nextId)) continue;
-      const recoveryBlocker = runtimeV2ExecutionRecoveryBlocker({ aggregate: before, pressure: providerRecoveryPressure,
+      const recoveryBlocker = !signal.aborted && !approvalPending && runtimeV2ExecutionRecoveryBlocker({ aggregate: before, pressure: providerRecoveryPressure,
         lease: providerRecoveryLease, now: Date.now(), language: input.context.phaseLanguage });
       if (recoveryBlocker) {
-        input.logStoreEvent("runtime_v2_provider_recovery_stall_reached", {
+        input.logStoreEvent(recoveryBlocker.reason === "external_state_required" ? "runtime_v2_managed_session_wait" : "runtime_v2_provider_recovery_stall_reached", {
           turnId: identity.turn.turnId, runId: identity.run.runId, phase: before.phase, reason: recoveryBlocker.reason,
           occurrence: providerRecoveryPressure?.occurrence, recoveryStartedAt: providerRecoveryLease?.startedAt || null,
         });

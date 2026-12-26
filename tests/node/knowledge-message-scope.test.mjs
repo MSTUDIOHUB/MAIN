@@ -24,7 +24,7 @@ const { prepareKnowledgeContext } = load("src/store/prepareKnowledgeContext.ts",
 const { runtimeV2ChatToolNames } = load("src/store/runtimeV2/readOnlyPolicy.ts", {
   "../../lib/networkRead": load("src/lib/networkRead.ts"),
   "../../lib/runtimeEngineSelection": load("src/lib/runtimeEngineSelection.ts"),
-  "../../lib/runtime-v2/workspaceReadPolicy": load("src/lib/runtime-v2/workspaceReadPolicy.ts"),
+  "../../lib/runtime-v2/workspaceReadPolicy": load("src/lib/runtime-v2/workspaceReadPolicy.ts", { "../mainOperations": load("src/lib/mainOperations.ts") }),
 });
 
 test("message scope is explicit, versioned, copied and never falls back to enabled bases", () => {

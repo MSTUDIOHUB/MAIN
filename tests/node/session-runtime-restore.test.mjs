@@ -6642,3 +6642,49 @@ test("Full Access stays with its live session, never a new session or a persiste
     useAppStore.setState(original, true);
   }
 });
+
+test("foreground transitions publish the new owner and empty view together, including recycled ids", () => {
+  const initial = useAppStore.getState();
+  const workspace = "/switch";
+  const key = workspace + ":7";
+  const get = useAppStore.getState;
+  const owner = { id: 7, planLifecycleEpoch: "before" };
+  const peer = { id: 8, planLifecycleEpoch: "peer" };
+  const { foregroundSessionOwned } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/useAppStore.ts"));
+  const observed = [];
+  let unsubscribe;
+  try {
+    useAppStore.setState({ currentWorkspace: workspace, currentSessionId: 7, runtimeBySessionKey: {},
+      sessionsByWorkspace: { [workspace]: [owner, peer], [GLOBAL_CHAT_KEY]: [{ id: 7, planLifecycleEpoch: "chat" }] },
+      planLifecycle: createPlanLifecycleState({ sessionKey: key, sessionEpoch: "before", updatedAt: 1 }),
+      currentTurnId: "before", conversationTurns: [{ id: "before", status: "done", blockIds: [1] }],
+      taskFlow: [{ id: 1, turnId: "before", type: "user", content: "only in 7" }], fullAccess: true });
+    assert.ok(foregroundSessionOwned(get(), key, "before"));
+    unsubscribe = useAppStore.subscribe((s, prev) => {
+      if (s.currentWorkspace === prev.currentWorkspace && s.currentSessionId === prev.currentSessionId) return;
+      observed.push([s.currentSessionId, s.planLifecycle.sessionEpoch, s.currentTurnId, s.taskFlow.length,
+        s.conversationTurns.length, Object.keys(s.runtimeV2Checkpoints).length, s.fullAccess]);
+    });
+    get().setCurrentSessionId(8);
+    assert.deepEqual(observed.at(-1), [8, "peer", null, 0, 0, 0, false]);
+    assert.equal(get().runtimeBySessionKey[key].taskFlow[0].content, "only in 7");
+    get().setCurrentWorkspace("");
+    get().setCurrentSessionId(7);
+    assert.deepEqual(observed.at(-1), [7, "chat", null, 0, 0, 0, false]);
+    assert.equal(get().restoreRuntimeForSession(key), false);
+    get().setCurrentWorkspace(workspace);
+    get().setCurrentSessionId(7);
+    assert.equal(get().restoreRuntimeForSession(key), true);
+    assert.equal(get().taskFlow[0].content, "only in 7");
+    useAppStore.setState({ sessionsByWorkspace: { [workspace]: [{ id: 7, planLifecycleEpoch: "after" }] } });
+    assert.equal(foregroundSessionOwned(get(), key), false);
+    get().setCurrentSessionId(7);
+    assert.ok(foregroundSessionOwned(get(), key, "after"));
+    assert.equal(get().restoreRuntimeForSession(key), false);
+    assert.equal(get().taskFlow.length, 0);
+    assert.equal(get().fullAccess, false);
+  } finally {
+    unsubscribe?.();
+    useAppStore.setState(initial, true);
+  }
+});

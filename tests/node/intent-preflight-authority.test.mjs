@@ -755,3 +755,81 @@ test("local preflight drops responseFormat on recovery retry after malformed fir
   assert.deepEqual(calls[0].responseFormat, { type: "json_object" });
   assert.equal("responseFormat" in calls[1], false);
 });
+
+test("incomplete local decisions use one tool-free schema repair with original authority and no invented task", async () => {
+  const attempts = [];
+  const input = "In a new chat inspect app.log and tell me the time. Do not edit. Ask before opening the file.";
+  const operation = { operation: "new_session", source: "currentRequest", mode: "analyze", waitForResult: true };
+  const run = loadPreflight(null, async (messages, _settings, _callbacks, _signal, tools, _maxTokens, options) => {
+    assert.deepEqual(tools, []);
+    attempts.push({ messages, options });
+    const output = attempts.length === 1 ? { mainOperations: [{ ...operation, task: "untrusted proposal" }] } :
+      { ...candidate({ workType: "operate", requiredCapabilities: ["external_interaction"],
+        forbiddenCapabilities: ["workspace_write"], approvalRequiredCapabilities: ["workspace_read"] }),
+        mainOperations: [operation] };
+    return { content: JSON.stringify(output), finishReason: "stop", toolCalls: [] };
+  });
+  const result = await run({ ...params, input });
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].options.responseFormat.type, "json_schema");
+  assert.deepEqual(attempts[1].messages[1], attempts[0].messages[1]);
+  assert.ok(!JSON.stringify(attempts[1].messages).includes("untrusted proposal"));
+  assert.deepEqual(result.semantic.mainOperations, [{ operation: "create_workspace_session",
+    mode: "analyze", waitForResult: true, useRequestContext: true, excerpt: input }]);
+  assert.deepEqual(result.semantic.forbiddenCapabilities, ["workspace_write"]);
+  assert.deepEqual(result.semantic.approvalRequiredCapabilities, ["workspace_read"]);
+});
+
+test("a corrected classification cannot convert an explanation into an app command or bypass a conflict", async () => {
+  const action = { operation: "show_panel", mode: "none", waitForResult: false, source: "currentRequest" };
+  for (const workType of ["answer", "operate"]) {
+    const decision = candidate({ workType, forbiddenCapabilities: ["external_interaction"] });
+    const result = await loadPreflight({ ...decision, mainOperations: [action] })({ ...params, input: "How can I open Settings? Don't open it." });
+    if (workType === "answer") {
+      assert.equal(result.intent, "respond");
+      assert.equal(result.commandDirective.kind, "none");
+      assert.deepEqual(result.semantic.forbiddenCapabilities, ["external_interaction"]);
+      assert.equal(result.semantic.mainOperations, undefined);
+      assert.equal(result.preparedChatAnswer, undefined);
+    } else assert.equal(result.semantic.clarification.kind, "constraint_conflict");
+  }
+});
+
+test("fixed decision slots cannot start workers during unrelated controls or authorize tools for an answer", async () => {
+  const slot = { operation: "rename_session", mode: "empty", source: "currentRequest", waitForResult: false };
+  const run = (intent) => {
+    let attempt = 0;
+    return loadPreflight(null, async () => ({
+      content: JSON.stringify(attempt++ ? { ...intent, mainOperations: [slot], directAnswer: "I did it" } : { mainOperations: [slot] }),
+      finishReason: "stop", toolCalls: [],
+    }))({ ...params, input: "Rename the session", firstResponse: { language: "en", recentConversation: [], onOutcome() {} } });
+  };
+  const handled = await run(candidate({ workType: "operate", requiredCapabilities: ["external_interaction"] }));
+  assert.deepEqual(handled.semantic.mainOperations, [{ operation: "rename_session", excerpt: "Rename the session" }]);
+  const answer = await run(candidate());
+  assert.equal(answer.intent, "respond");
+  assert.equal(answer.preparedChatAnswer, undefined);
+  assert.equal(answer.semantic.mainOperations, undefined);
+  assert.equal(await run(candidate({ requiredCapabilities: ["command"] })), null);
+});
+
+test("bound workers classify their own task and keep explicit limits, never re-running a parent action during repair", async () => {
+  const requests = [];
+  const interpret = loadPreflight(null, async (messages, _settings, _callbacks, _signal, tools, _maxTokens, options) => {
+    requests.push({ messages, tools, options });
+    if (requests.length === 1) return { content: '{"semantic":', finishReason: "length", toolCalls: [] };
+    return { content: JSON.stringify(candidate({ workType: "operate", requiredCapabilities: ["command"],
+      forbiddenCapabilities: ["network"], approvalRequiredCapabilities: ["command"] })), finishReason: "stop", toolCalls: [] };
+  });
+  const result = await interpret({ ...params, input: "In another session run the check offline, ask before running.",
+    delegatedRequest: true, hasWorkspace: true, explicitIntent: "execute" });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].options.responseFormat.type, "json_schema");
+  assert.equal(requests[0].options.responseFormat.json_schema.schema.properties.mainOperations, undefined);
+  assert.equal(requests[1].options.responseFormat, undefined);
+  assert.deepEqual(requests[0].messages[1], requests[1].messages[1]);
+  assert.deepEqual(requests[0].tools, []);
+  assert.deepEqual(result.semantic.requiredCapabilities, ["command"]);
+  assert.deepEqual(result.semantic.approvalRequiredCapabilities, ["command"]);
+  assert.deepEqual(result.semantic.forbiddenCapabilities, ["network"]);
+});

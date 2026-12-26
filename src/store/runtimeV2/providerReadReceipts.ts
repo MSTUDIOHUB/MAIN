@@ -11,7 +11,7 @@ import { getShellToolCwd, SHELL_EXECUTION_TOOLS } from "../../lib/toolExecutionC
 import { sha256Hex } from "../../lib/sha256";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
-import { isRuntimeV2WorkspaceReadToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { isRuntimeV2WorkspaceReadToolName, WORKSPACE_SESSION_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type {
   RuntimeV2ProviderEffectFacts,
 } from "./executionProviderEffectFacts";
@@ -123,7 +123,9 @@ export function completedRuntimeV2ProviderToolCallIdentities(
     if (effects?.unexecutedToolCallIds?.has(message.tool_call_id)) continue;
     if (effects?.failedToolCallIds?.has(message.tool_call_id)) continue;
     const call = callsById.get(message.tool_call_id);
-    if (!call) continue;
+    // The monitored run, active tab, review and model can all change without
+    // a mutation in this workspace. A prior snapshot is never current proof.
+    if (!call || WORKSPACE_SESSION_READ_TOOL_NAMES.has(call.name)) continue;
     if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
     const mutationTargets = committedMutationTargets(
       message.tool_call_id,
@@ -193,7 +195,7 @@ function normalizedReadPath(value: unknown): string {
 export function runtimeV2ProviderCachedReadCanReplay(
   candidate: RuntimeV2NormalizedToolCall,
 ): boolean {
-  return isRuntimeV2WorkspaceReadToolName(candidate.name);
+  return isRuntimeV2WorkspaceReadToolName(candidate.name) && !WORKSPACE_SESSION_READ_TOOL_NAMES.has(candidate.name);
 }
 
 function isRuntimeV2ReusableReadResult(content: string): boolean {
@@ -479,7 +481,7 @@ export function runtimeV2ProviderExactReadReceipt(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
 ): string | null {
-  if (!isRuntimeV2WorkspaceReadToolName(candidate.name)) return null;
+  if (!runtimeV2ProviderCachedReadCanReplay(candidate)) return null;
   if (candidate.name === "read_file" && (candidate.arguments.symbol || candidate.arguments.expected_version)) return null;
   const candidateIdentity =
     runtimeV2ProviderToolCallIdentity(candidate);

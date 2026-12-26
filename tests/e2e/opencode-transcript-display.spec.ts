@@ -19,7 +19,7 @@ test("realistic plan prompt renders as narrative plus a folded process archive",
   await expect(page.getByTestId("turn-state-anchor")).toContainText("计划");
   const archiveToggle = page.getByTestId("turn-process-archive-toggle");
   await expect(archiveToggle).toHaveAttribute("aria-expanded", "false");
-  await expect(archiveToggle).toContainText("2 项活动");
+  await expect(archiveToggle).toContainText("已执行 2 步");
   await archiveToggle.click();
 
   const steps = page.getByTestId("turn-archive-step");

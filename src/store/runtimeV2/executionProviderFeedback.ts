@@ -338,6 +338,12 @@ export function collectOutboundRejectedActionIdentities(
   return outbound;
 }
 
+export function isRepetitionFeedback(message: AgentMessage | undefined): boolean {
+  return message?.role === "system" && typeof message.content === "string" &&
+    (message.content.startsWith("[runtime-v2 provider feedback: visible_stream_repetition]") ||
+      message.content.startsWith("[runtime-v2 provider feedback: tool_stream_repetition]"));
+}
+
 export function shouldPruneAlternativeRecoveryExamples(input: {
   readonly recoveryStage: string;
   readonly aggregate: TurnAggregateV1 | null;
@@ -356,9 +362,5 @@ export function shouldPruneAlternativeRecoveryExamples(input: {
     return true;
   }
   return (input.recoveringFromRejectedAction || input.recoveryReason === "provider_request_failed") &&
-    input.liveMessages.some((message) =>
-      message.role === "system" &&
-      typeof message.content === "string" &&
-      message.content.includes("[runtime-v2 provider feedback: visible_stream_repetition]")
-    );
+    input.liveMessages.some(isRepetitionFeedback);
 }

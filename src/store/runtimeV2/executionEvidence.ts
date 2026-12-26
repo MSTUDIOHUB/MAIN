@@ -191,11 +191,12 @@ export function toolResultContentForModel(output: unknown): string {
   const textFields = failed
     ? ["stderr", "error", "message", "stdout"] as const
     : ["stdout", "stderr", "message", "error"] as const;
-  const content = textFields
-    .map((field) => typeof result[field] === "string"
-      ? String(result[field]).trim()
-      : "")
-    .filter(Boolean);
+  // Mixed streams need explicit provenance. A package manager may print
+  // progress on stderr even when stdout contains the sole requested value.
+  // Preserve bare stdout (notably JSON) when there is no competing channel.
+  const fields = textFields.filter(field => typeof result[field] === "string" && result[field].trim());
+  const label = fields.length > 1 || fields[0] === "stderr";
+  const content = fields.map(field => (label ? field + ":\n" : "") + String(result[field]).trim());
   if (exitCode !== null) content.unshift(`exitCode: ${exitCode}`);
   if (result.timedOut === true || result.timeout === true) {
     content.unshift("timedOut: true");

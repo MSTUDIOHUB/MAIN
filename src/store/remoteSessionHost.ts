@@ -70,6 +70,8 @@ export interface RemoteSessionSelection {
 }
 
 export interface RemoteSessionCallbacks {
+  creationOperationId?: string;
+  isCurrent?: () => boolean;
   refreshSessions?: (workspaceKey: string) => Promise<unknown>;
   isRestoring?: (sessionKey: string) => boolean;
 }
@@ -192,7 +194,7 @@ function projectUsage(state: AppState, session: RemoteSessionTarget): RemoteUsag
   };
 }
 
-function modelOptions(config: AppState["config"]): RemoteModelOption[] {
+export function modelOptions(config: AppState["config"]): RemoteModelOption[] {
   const local = config.local.model.trim();
   return [
     ...(local ? [{ id: "local", label: local, active: config.activeProfile === "local" }] : []),
@@ -203,7 +205,7 @@ function modelOptions(config: AppState["config"]): RemoteModelOption[] {
   ];
 }
 
-function projectReasoningControls(config: AppState["config"]): RemoteReasoningControlModel[] {
+export function projectReasoningControls(config: AppState["config"]): RemoteReasoningControlModel[] {
   const localModel = config.local.model.trim();
   const isOmlxLocal = config.local.provider === "OMLX";
   const cap = isOmlxLocal
@@ -554,7 +556,7 @@ function restoreRuntime(record: Session, workspaceKey: string) {
   return runtime;
 }
 
-async function ensureSessionLoaded(selection: RemoteSessionSelection) {
+export async function ensureSessionLoaded(selection: RemoteSessionSelection, isCurrent = () => true) {
   const { workspaceKey, sessionId } = selection;
   const key = resolveSessionRuntimeKey(workspaceKey, sessionId);
   if (!key || !canAccess(workspaceKey)) return false;
@@ -565,7 +567,7 @@ async function ensureSessionLoaded(selection: RemoteSessionSelection) {
   if (initial.getCurrentSessionKey() === key || initial.runtimeBySessionKey[key]) return false;
   const needsLoad = record.storageStatus === "ok" && !record.recordingDisabled;
   const persisted = needsLoad ? await loadProjectSession(workspaceKey, sessionId) as Session : null;
-  if (!canAccess(workspaceKey)) return false;
+  if (!isCurrent() || !canAccess(workspaceKey)) return false;
   if (readRemoteSessionState(selection)) return true;
   const latest = useAppStore.getState();
   const current = findRecord(latest, selection);
@@ -589,7 +591,7 @@ async function ensureSessionLoaded(selection: RemoteSessionSelection) {
   return true;
 }
 
-function insertSession(workspaceKey: string, record: Session) {
+export function insertSession(workspaceKey: string, record: Session) {
   const session = { ...record, active: false };
   const key = resolveSessionRuntimeKey(workspaceKey, session.id)!;
   const initial = useAppStore.getState();
@@ -622,7 +624,7 @@ export function remoteSessionActions(selection: RemoteSessionSelection | null): 
 // turn also needs that wake-up if the previous Run finishes in the background.
 // Browsing historical snapshots by itself never schedules a dispatch.
 const watchedQueues = new Map<string, string>();
-function watchRemoteQueue({ sessionKey, sessionEpoch }: RemoteSessionTarget) {
+export function watchRemoteQueue({ sessionKey, sessionEpoch }: RemoteSessionTarget) {
   if (watchedQueues.get(sessionKey) === sessionEpoch) return;
   const ownsQueue = (s: AppState) => {
     const queue = s.runtimeBySessionKey[sessionKey]?.workspaceTurnQueue;
@@ -939,7 +941,7 @@ export function createRemoteSessionHost(
       const { workspaceKey, sessionId } = selection;
       const { sessionKey } = cmd.target;
       const state = readRemoteSessionState(selection);
-      const valid = () => sameRemoteSession(getState().sessionTarget, cmd.target);
+      const valid = () => (callbacks.isCurrent?.() ?? true) && sameRemoteSession(getState().sessionTarget, cmd.target);
       if (!state || !valid()) return "session_target_mismatch";
       const record = findRecord(state, selection)!;
       if (cmd.type === "rename_session") {
@@ -967,9 +969,14 @@ export function createRemoteSessionHost(
         });
         if (!fork.ok) return fork.reason;
         const forked: Session = { ...fork.session, active: false,
+          ...(callbacks.creationOperationId && { creationOperationId: callbacks.creationOperationId }),
           runtimeSnapshot: fork.session.runtimeSnapshot as Session["runtimeSnapshot"] };
         if (state.config.sessionRecordingEnabled && !forked.recordingDisabled) {
-          const saved = await saveProjectSession(workspaceKey, forked, { isCurrent: valid });
+          const saved = await saveProjectSession(workspaceKey, forked, {
+            isCurrent: () => valid() && !findRecord(useAppStore.getState(), { workspaceKey, sessionId: forked.id }),
+            exactStorageRevision: true,
+          });
+          if (!valid() || !saved?.storageRevision) return "session_target_mismatch";
           forked.storageRevision = saved.storageRevision;
           forked.storageStatus = "ok";
         }
@@ -982,8 +989,23 @@ export function createRemoteSessionHost(
       if (state.isGenerating || state.activeActionRequest || state.workspaceTurnQueue?.entries.length ||
           state.queuedUserMessage || state.pendingRunDecision || state.agentStatus === "pending_review" ||
           state.agentStatus === "running" || state.abortController) return "session_busy";
-      if (record.storageStatus === "ok") await deleteProjectSession(workspaceKey, sessionId);
-      if (!valid() || useAppStore.getState().getCurrentSessionKey() === sessionKey) return "session_target_mismatch";
+      const unchangedAndIdle = () => {
+        const current = useAppStore.getState();
+        if (!valid() || current.getCurrentSessionKey() === sessionKey || !canAccess(workspaceKey)) return false;
+        const latest = readRemoteSessionState(selection);
+        const target = findRecord(current, selection);
+        return !!latest && !!target && target.planLifecycleEpoch === cmd.target.sessionEpoch &&
+          target.storageRevision === record.storageRevision && !latest.isGenerating && !latest.activeActionRequest &&
+          !latest.workspaceTurnQueue?.entries.length && !latest.queuedUserMessage && !latest.pendingRunDecision &&
+          latest.agentStatus !== "pending_review" && latest.agentStatus !== "running" && !latest.abortController;
+      };
+      if (!unchangedAndIdle()) return "session_target_mismatch";
+      if (record.storageStatus === "ok" || record.storageRevision) {
+        if (!record.storageRevision || !record.planLifecycleEpoch) return "session_target_mismatch";
+        await deleteProjectSession(workspaceKey, sessionId, { expectedRevision: record.storageRevision,
+          expectedEpoch: record.planLifecycleEpoch, isCurrent: unchangedAndIdle });
+        if (!unchangedAndIdle()) return "session_target_mismatch";
+      }
       state.removeSession(workspaceKey, sessionId);
       setSelection({ workspaceKey, sessionId: 0 });
       await deleteChatSessionTempFiles(sessionKey);

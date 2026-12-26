@@ -40,6 +40,7 @@ test.beforeEach(async ({ page }) => {
     personal.sourceCount = personalSources.length;
     let currentWorkspace = workspaceA;
     let callbackId = 0;
+    let embedding = { enabled: true, endpoint: "http://localhost/v1", model: "model-a", hasApiKey: true };
     const globals = window as any;
     const calls: { command: string; args: any }[] = [];
     globals.__KNOWLEDGE_MODAL_CALLS__ = calls;
@@ -66,6 +67,11 @@ test.beforeEach(async ({ page }) => {
           case "plugin:event|listen": return ++callbackId;
           case "inspect_workspace_engine_profile": return null;
           case "knowledge_list_bases": return structuredClone(bases);
+          case "knowledge_get_embedding_config": return structuredClone(embedding);
+          case "knowledge_set_embedding_config":
+            embedding = { enabled: args.enabled, endpoint: args.endpoint, model: args.model, hasApiKey: !!args.apiKey };
+            return structuredClone(embedding);
+          case "knowledge_generate_embeddings": return structuredClone(personal);
           case "knowledge_list_presets": return structuredClone(presets);
           case "knowledge_refresh_unity_versions": {
             if (!presets.some(preset => preset.presetId === currentPreset.presetId)) {
@@ -459,4 +465,26 @@ test("displays garbled status diagnostics, previews outline/chunks, and deletes 
   await expect(knowledge.getByText("损坏PDF.pdf")).toHaveCount(0);
   await expect(knowledge.getByText("代码结构.md")).toBeVisible();
   await expect(knowledge.getByRole("heading", { name: "1 份资料" })).toBeVisible();
+});
+
+test("embedding jobs use only the saved endpoint and model confirmed in the panel", async ({ page }) => {
+  await page.getByRole("button", { name: "知识库", exact: true }).click();
+  const modal = page.getByRole("dialog", { name: "知识库" });
+  await modal.getByRole("button", { name: "管理知识库" }).click();
+  await modal.getByRole("button", { name: "语义向量检索" }).click();
+  const build = modal.getByRole("button", { name: "为当前知识库生成向量" });
+  await expect(build).toBeEnabled();
+  await modal.getByLabel("模型名称").fill("model-b");
+  await expect(build).toBeDisabled();
+  await modal.getByLabel(/接口地址/).fill("http://localhost/other");
+  await expect(modal.getByText("清除已保存的 Key")).toHaveCount(0);
+  await modal.getByRole("button", { name: "保存配置" }).click();
+  await expect(build).toBeEnabled();
+  await modal.getByLabel("重新生成全部分块").check();
+  await build.click();
+  await expect(modal.getByText("向量索引已更新。")).toBeVisible();
+  const calls = await page.evaluate(() => (window as any).__KNOWLEDGE_MODAL_CALLS__
+    .filter((call: any) => call.command === "knowledge_generate_embeddings").map((call: any) => call.args));
+  expect(calls).toEqual([{ kbId: "personal-1", force: true,
+    expectedConfig: { enabled: true, endpoint: "http://localhost/other", model: "model-b", hasApiKey: false } }]);
 });

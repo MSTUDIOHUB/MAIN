@@ -29,7 +29,7 @@ import {
   aggregateForCurrentTurn,
   approvedPlanForCurrentTurn,
 } from "./executionAggregate";
-import { RUNTIME_V2_CONTEXT_ANCHOR_PREFIX } from "./executionProviderAnchors";
+import { RUNTIME_V2_CONTEXT_ANCHOR_PREFIX, hasSentProviderBoundary, upsertRuntimeV2ContextAnchor } from "./executionProviderAnchors";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { approvedCrossFileUnityCorrectionVersion } from "./executionPlanAuthorization";
 import { resolveApprovedRuntimeV2WorkPlanFromAggregate } from "./workPlanAdapter";
@@ -71,10 +71,15 @@ export function recordApprovedPlanContext(
   offeredTools?: ReadonlySet<string>,
 ) {
   const prefix = `${RUNTIME_V2_CONTEXT_ANCHOR_PREFIX} approved-work-plan]`;
-  const existing = input.live.messages.findIndex(message =>
-    message.role === "system" && typeof message.content === "string" &&
-    message.content.startsWith(prefix)
-  );
+  const messages = input.live.messages;
+  let existing = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role === "system" && typeof message.content === "string" && message.content.startsWith(prefix)) {
+      existing = i;
+      break;
+    }
+  }
   const approved = resolveApprovedRuntimeV2WorkPlanFromAggregate(aggregate);
   const approvalEvent = aggregate && approved && [...aggregate.events].reverse().find(
     (event): event is Extract<RuntimeV2Event, { type: "work_plan.approved" }> =>
@@ -90,12 +95,19 @@ export function recordApprovedPlanContext(
       event.workPlan.projectionHash === approved.commit.authority.projectionHash,
   );
   if (!aggregate || !approved || !approvalEvent) {
-    if (existing >= 0) input.live.messages.splice(existing, 1);
+    if (existing >= 0) {
+      const revoked = "Previous WorkPlan approval is no longer effective. Do not execute any action based on that approval.";
+      if (existing === messages.length - 1 && !hasSentProviderBoundary(messages[existing]!) &&
+          !messages.slice(0, existing).some(m => m.role === "system" && String(m.content).startsWith(prefix))) {
+        messages.pop();
+      } else {
+        upsertRuntimeV2ContextAnchor(input.live, { key: "approved-work-plan", content: revoked });
+      }
+    }
     return null;
   }
   const continuation = approvedRuntimeV2PlanContinuation(aggregate.events)?.continuation;
   const content = [
-    prefix,
     continuation
       ? "MAIN verified the exact previously approved WorkPlan for the current continuation. Execute only its remaining bounded steps and validations under the current request's restrictions. Carry forward the confirmed choices and committed progress. Earlier interview answers supplied information, not execution approval. Changed plans, out-of-scope actions and separately gated high-risk operations still require their own approval. Existing source leases and tool permission checks remain in force. Execute continuously without pausing for routine confirmation between steps: resolve minor in-scope ambiguities with sound engineering judgment and briefly note the rationale, stopping to ask only for destructive/irreversible actions, security-sensitive changes, out-of-scope edits, or genuinely contradictory plan blockers."
       : "The user has already separately approved this exact WorkPlan through MAIN's plan-review request. This independent plan-review approval is effective now: execute only its bounded steps and validations. Earlier interview answers supplied information, not execution approval. Changed plans, out-of-scope actions and separately gated high-risk operations still require their own approval. Existing source leases and tool permission checks remain in force. Execute continuously without pausing for routine confirmation between steps: resolve minor in-scope ambiguities with sound engineering judgment and briefly note the rationale, stopping to ask only for destructive/irreversible actions, security-sensitive changes, out-of-scope edits, or genuinely contradictory plan blockers.",
@@ -129,11 +141,7 @@ export function recordApprovedPlanContext(
   ].join("\n\n");
   // Keep the immutable approval in the cacheable prefix. Only the decision
   // instruction at the end carries the changing execution frontier.
-  if (existing < 0) {
-    input.live.messages.unshift({ role: "system", content });
-  } else if (input.live.messages[existing]?.content !== content) {
-    input.live.messages[existing] = { role: "system", content };
-  }
+  upsertRuntimeV2ContextAnchor(input.live, { key: "approved-work-plan", content });
   const freshness = deriveRuntimeV2PlanSourceFreshness(aggregate);
   const frontier = deriveRuntimeV2PlanExecutionFrontier(aggregate);
   const coverage = deriveRuntimeV2PlanExecutionCoverage(aggregate);

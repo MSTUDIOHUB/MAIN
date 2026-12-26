@@ -1,3 +1,4 @@
+import { bindMainLaunch } from "./executionMainPolicy";
 import { runtimeV2ProviderOmittedKnowledgeCanReplay } from "./providerReadReceipts";
 import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
 import {
@@ -255,10 +256,9 @@ export function createRuntimeV2ProviderPort(
               result,
             });
           if (argumentRejection) return argumentRejection;
-          const providerEffectFacts =
-            deriveRuntimeV2ProviderEffectFacts(
-              aggregateForCurrentTurn(input),
-            );
+          const owner = aggregateForCurrentTurn(input);
+          if (result.toolCalls.length) result = { ...result, toolCalls: result.toolCalls.map(call => bindMainLaunch(owner, call)) };
+          const providerEffectFacts = deriveRuntimeV2ProviderEffectFacts(owner);
           const correctiveSourceRejection =
             rejectRuntimeV2InvalidCorrectiveSourceRead({
               ports: input,
@@ -471,7 +471,7 @@ export function createRuntimeV2ProviderPort(
             const receipt = coveredReads[index];
             return receipt ? { ...call, reusedReadReceiptDigest: sha256Hex(receipt) } : call;
           }), () => input.nextId("provider-tool-call"));
-          if (!signal.aborted && scopedCalls.length > 0 && reasoningActionScope) {
+          if (!signal.aborted && scopedCalls.some((_, i) => !coveredReads[i]) && reasoningActionScope) {
             input.live.actionReasoningScope = reasoningActionScope;
           }
           const parallelReadCount = runtimeV2ParallelReadCount(scopedCalls);
