@@ -384,3 +384,91 @@ test("post-validation shell-observed contract change invalidates stale validatio
     reason: "contract_validation_pending",
   });
 });
+
+test("shell failure hints explain automatic exit codes and effective cwd across card copy and tool feedback", async () => {
+  const { describeWorkspaceToolFailure } = load("src/lib/workspaceToolFailure.ts");
+
+  const varEn = describeWorkspaceToolFailure("shell_variable_expansion", "en", "run_command");
+  const varZh = describeWorkspaceToolFailure("shell_variable_expansion", "zh", "run_command");
+  assert.match(varEn.cardMessage, /automatically captures and returns the exit code/i);
+  assert.match(varEn.modelHint, /captures and returns the exit code automatically/i);
+  assert.match(varZh.cardMessage, /自动捕获并返回退出码/);
+
+  const escapeEn = describeWorkspaceToolFailure("shell_workspace_path_escape", "en", "run_command");
+  const escapeZh = describeWorkspaceToolFailure("shell_workspace_path_escape", "zh", "run_command");
+  assert.match(escapeEn.cardMessage, /effective cwd/i);
+  assert.match(escapeEn.modelHint, /effective cwd.*workspace root/i);
+  assert.match(escapeZh.cardMessage, /生效 cwd/);
+
+  const isolatedEscapeEn = describeWorkspaceToolFailure("shell_workspace_path_escape", "en", "run_isolated_test");
+  assert.match(isolatedEscapeEn.modelHint, /staging root/i);
+  assert.doesNotMatch(isolatedEscapeEn.modelHint, /effective cwd/i);
+
+  let nextAuthorization = null;
+  const loadAuth = createTsModuleLoader({
+    "./executionMainReview": { captureMainReviewTarget: async () => undefined },
+    "./executionFullAccess": { runtimeV2FullAccess: () => false },
+    "./executionAuthorization": { authorizeToolForCurrentTurn: async () => nextAuthorization },
+    "./executionEvidence": {
+      recordToolResultHistory: () => {},
+      toolCompletionFor: (_ports, _cmd, _tool, _args, _target, modelContent, status, failureKind, _a, _b, failureReasonCode) => ({
+        status,
+        failureKind,
+        failureReasonCode,
+        modelContent,
+      }),
+    },
+    "./executionToolPermission": { requestRuntimeV2ToolPermission: async () => ({ action: "reject" }) },
+    "./executionUnityOfficialMcp": { dismissRuntimeV2UnityOfficialMcpOffer: () => {} },
+    "./executionValidationCommand": {
+      isTrustedValidationPreflightRejection: () => false,
+      TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE: "",
+      TRUSTED_VALIDATION_PREFLIGHT_REASON: "trusted_execution_rejected",
+    },
+  });
+  const { resolveRuntimeV2ToolAuthorization } = loadAuth("src/store/runtimeV2/executionExternalLocalRead.ts");
+
+  const runAuth = async (language, toolName, args, matchedRule, reason) => {
+    nextAuthorization = {
+      allowed: false,
+      reason,
+      shellPermissionDecision: { command: args.command || "cmd", decision: "deny", matchedRule },
+    };
+    const result = await resolveRuntimeV2ToolAuthorization({
+      ports: {
+        context: { phaseLanguage: language, runWorkspace: "/repo" },
+        get: () => ({}),
+        logStoreEvent: () => {},
+      },
+      command: { idempotencyKey: "k", kind: "execute_tool", run },
+      toolName,
+      args,
+      target: args.command || "",
+      failureContextTarget: args.command || "",
+    });
+    assert.equal(result.allowed, false);
+    return result.completion;
+  };
+
+  const varFeedbackEn = await runAuth("en", "run_command", { command: 'ffprobe a.mp4; echo "exit=$?"' }, "trusted_execution::VariableExpansion", "unresolved shell variables are not permitted");
+  assert.equal(varFeedbackEn.failureReasonCode, "shell_variable_expansion");
+  assert.match(varFeedbackEn.modelContent, /automatically|captures and returns the exit code/i);
+  assert.match(varFeedbackEn.modelContent, /unnecessary and disallowed/i);
+
+  const varFeedbackZh = await runAuth("zh", "run_command", { command: 'ffprobe a.mp4; echo "exit=$?"' }, "trusted_execution::VariableExpansion", "unresolved shell variables are not permitted");
+  assert.match(varFeedbackZh.modelContent, /自动捕获并返回退出码/);
+
+  const escapeOmittedEn = await runAuth("en", "run_command", { command: "node render.mjs --props ../../artifacts/t.json" }, "trusted_execution::WorkspacePathEscape", "shell path must remain within the canonical workspace");
+  assert.equal(escapeOmittedEn.failureReasonCode, "shell_workspace_path_escape");
+  assert.match(escapeOmittedEn.modelContent, /workspace-relative/i);
+  assert.match(escapeOmittedEn.modelContent, /Effective cwd: "\." \(workspace root; cwd was omitted\)\./);
+
+  const escapeExplicitRootZh = await runAuth("zh", "run_command", { command: "node render.mjs --props ../x", cwd: "." }, "trusted_execution::WorkspacePathEscape", "shell path must remain within the canonical workspace");
+  assert.match(escapeExplicitRootZh.modelContent, /当前生效 cwd："\."（工作区根目录）。/);
+
+  const escapeSubdirEn = await runAuth("en", "run_command", { command: "node render.mjs --props ../../../x", cwd: "packages/video-template" }, "trusted_execution::WorkspacePathEscape", "shell path must remain within the canonical workspace");
+  assert.match(escapeSubdirEn.modelContent, /Effective cwd: "packages\/video-template"\./);
+
+  const escapeIsolatedEn = await runAuth("en", "run_isolated_test", { command: "cat ../secret" }, "trusted_execution::WorkspacePathEscape", "shell path must remain within the canonical workspace");
+  assert.doesNotMatch(escapeIsolatedEn.modelContent, /Effective cwd:/);
+});

@@ -15,8 +15,10 @@ const load = createTsModuleLoader({
 const policy = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
 const { createReasoningOnlyTimer } = load("src/lib/streaming.ts");
 const {
+  RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT,
   RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS,
   deriveRuntimeV2ReasoningOnlyTimeoutMs,
+  stalledReasoningCharLimit,
 } = policy;
 
 test("cloud requests stay at base timeout regardless of contention or context ratio", () => {
@@ -417,4 +419,39 @@ test("createReasoningOnlyTimer clears cleanly on visible output, tool call progr
   finishedTimer.observe({ reasoningChars: 15, visibleChars: 0, toolCalls: [], finished: true });
   t.mock.timers.tick(300);
   assert.equal(finishedFired, 0);
+});
+
+test("stalledReasoningCharLimit bounds repeated non-novel and repeated-rejection stalls without guarding first-time or debugging reasoning", () => {
+  for (const reason of ["non_novel_evidence", "repeated_action_rejected"]) {
+    for (const stage of ["reframe", "alternative"]) {
+      const pressure = { schemaVersion: "runtime-v2-provider-recovery.v1", reason, occurrence: stage === "reframe" ? 2 : 3, stage };
+      assert.equal(stalledReasoningCharLimit(pressure, 8_192, true), 16_384, `${reason}:${stage}`);
+      assert.equal(stalledReasoningCharLimit(pressure, 8_192, false), null, `${reason}:${stage}:non-local`);
+      assert.equal(stalledReasoningCharLimit(pressure, 0, true), null, `${reason}:${stage}:zero`);
+      assert.equal(stalledReasoningCharLimit(pressure, Number.NaN, true), null, `${reason}:${stage}:nan`);
+      assert.equal(
+        stalledReasoningCharLimit(pressure, 80_000, true),
+        RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT,
+        `${reason}:${stage}:cap`,
+      );
+    }
+    const reconsider = { schemaVersion: "runtime-v2-provider-recovery.v1", reason, occurrence: 1, stage: "reconsider" };
+    assert.equal(stalledReasoningCharLimit(reconsider, 8_192, true), null, `${reason}:reconsider`);
+  }
+
+  // First-time reasoning and active failure debugging stay unguarded.
+  assert.equal(stalledReasoningCharLimit(null, 8_192, true), null);
+  for (const reason of ["tool_execution_failed", "empty_response", "output_truncated"]) {
+    for (const stage of ["reconsider", "reframe", "alternative"]) {
+      assert.equal(
+        stalledReasoningCharLimit(
+          { schemaVersion: "runtime-v2-provider-recovery.v1", reason, occurrence: 3, stage },
+          8_192,
+          true,
+        ),
+        null,
+        `${reason}:${stage}`,
+      );
+    }
+  }
 });
