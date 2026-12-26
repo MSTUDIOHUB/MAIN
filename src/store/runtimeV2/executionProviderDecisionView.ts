@@ -562,6 +562,8 @@ function summarizeEvictedCommandStatus(
   if (
     !trimmed ||
     trimmed.startsWith("ACTION_NOT_EXECUTED:") ||
+    trimmed.startsWith("TOOL_BLOCKED:") ||
+    trimmed.startsWith("TOOL_NOT_EXECUTED:") ||
     trimmed.startsWith("VALIDATION_TOOL_REJECTED:") ||
     trimmed.startsWith("UNKNOWN_TOOL:")
   ) {

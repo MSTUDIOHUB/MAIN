@@ -48,7 +48,9 @@ export function isVerifiedMaterializedReplayWindow(
   const version = String(exact.metadata.contentVersion || "").trim();
   const rawPath = String(exact.metadata.path || "").trim();
   if (!version || !rawPath) return false;
-  if (exact.metadata.returnedChars > 0 && exact.content.length === 0) return false;
+  if (exact.metadata.returnedChars < 0 || Array.from(exact.content).length !== exact.metadata.returnedChars) {
+    return false;
+  }
   const normalizedTarget = workspace
     ? normalizeRuntimeV2FileIdentity(rawPath, workspace)
     : rawPath;

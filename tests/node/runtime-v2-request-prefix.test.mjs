@@ -796,11 +796,13 @@ test("stub, incomplete, mismatched, or invalidated replays still invalidate stic
   const fullV1 = readWindowResult("src/replay.ts", v1, body);
   const fullV2 = readWindowResult("src/replay.ts", v2, body + " // edited");
   const incompleteEnvelope = fullV1.replace("\n---CONTENT END---", "");
+  const truncatedNonEmptyEnvelope = fullV1.replace(body, body.slice(0, 20));
   const missingVersionEnvelope = fullV1.replace(`contentVersion: ${v1}\n`, "");
 
   const cases = [
     { name: "stub body", content: "SOURCE_ALREADY_MATERIALIZED: replay.ts", invalidateOrig: false, invalidateReplay: false },
     { name: "incomplete READ_FILE_RESULT", content: incompleteEnvelope, invalidateOrig: false, invalidateReplay: false },
+    { name: "truncated non-empty READ_FILE_RESULT body", content: truncatedNonEmptyEnvelope, invalidateOrig: false, invalidateReplay: false },
     { name: "missing contentVersion", content: missingVersionEnvelope, invalidateOrig: false, invalidateReplay: false },
     { name: "version mismatch", content: fullV2, invalidateOrig: false, invalidateReplay: false },
     { name: "invalidated original fact", content: fullV1, invalidateOrig: true, invalidateReplay: false },
@@ -882,10 +884,15 @@ test("full compaction emits one bounded evicted command summary note disclaiming
       { role: "tool", tool_call_id: `cmd-${i}`, content: `exitCode: ${exit}\n${"z".repeat(1_200)}` },
     );
   }
-  // Blocked pre-execution command must NOT appear in historical completed summary.
+  // Blocked / preflight-unexecuted commands must NOT appear in historical completed summary
+  // even when effects.failedToolCallIds records them as non-succeeded.
   messages.push(
     { role: "assistant", content: "", tool_calls: [{ id: "cmd-blocked", type: "function", function: { name: "run_command", arguments: JSON.stringify({ command: "rm -rf /nope" }) } }] },
     { role: "tool", tool_call_id: "cmd-blocked", content: "ACTION_NOT_EXECUTED: blocked by policy" },
+    { role: "assistant", content: "", tool_calls: [{ id: "cmd-tool-blocked", type: "function", function: { name: "run_command", arguments: JSON.stringify({ command: "echo $? # blocked-var" }) } }] },
+    { role: "tool", tool_call_id: "cmd-tool-blocked", content: "TOOL_BLOCKED: shell_variable_expansion" },
+    { role: "assistant", content: "", tool_calls: [{ id: "cmd-not-executed", type: "function", function: { name: "run_command", arguments: JSON.stringify({ command: "node render.mjs --props ../../outside.json" }) } }] },
+    { role: "tool", tool_call_id: "cmd-not-executed", content: "TOOL_NOT_EXECUTED: shell_workspace_path_escape" },
   );
   // One committed mutation after cmd-1..cmd-14 marks evicted pre-edit commands.
   messages.push(
@@ -903,7 +910,7 @@ test("full compaction emits one bounded evicted command summary note disclaiming
     replayedToolCallIds: new Set(),
     sourceReadVersionsByToolCallId: new Map(),
     invalidatedSourceReadToolCallIds: new Set(),
-    failedToolCallIds: new Set(["cmd-3"]),
+    failedToolCallIds: new Set(["cmd-3", "cmd-tool-blocked", "cmd-not-executed"]),
     failedValidationToolCallIds: new Set(),
     unexecutedToolCallIds: new Set(),
     latestWorkspaceCommand: { id: "cmd-latest", observed: [] },
@@ -936,7 +943,7 @@ test("full compaction emits one bounded evicted command summary note disclaiming
   assert.match(noteText, /pre-edit/);
   assert.match(noteText, /cwd=apps\/desktop/);
   assert.match(noteText, /exit=0/);
-  assert.doesNotMatch(noteText, /ACTION_NOT_EXECUTED|rm -rf \/nope/);
+  assert.doesNotMatch(noteText, /ACTION_NOT_EXECUTED|rm -rf \/nope|TOOL_BLOCKED|blocked-var|TOOL_NOT_EXECUTED|outside\.json/);
   assert.doesNotMatch(noteText, /node render\.mjs --final/);
   const bulletCount = noteText.split("\n").filter((line) => line.startsWith("- ")).length;
   assert.ok(bulletCount >= 1 && bulletCount <= 10, `expected 1..10 bullets, got ${bulletCount}`);
