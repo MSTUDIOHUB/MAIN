@@ -194,10 +194,28 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
     let root = trusted_execution::canonical_workspace_root(workspace).map_err(|e| e.to_string())?;
     let command = args["command"].as_str().unwrap_or_default();
     match request["cmd"].as_str().unwrap_or_default() {
-        "canvas_code_structure" => serde_json::to_value(tauri_app_lib::scan_canvas_structure(
-            &root, args["path"].as_str().unwrap_or_default(),
-        )?).map_err(|e| e.to_string()),
+        "canvas_code_structure" => {
+            let domain = args
+                .get("domain")
+                .and_then(|value| {
+                    serde_json::from_value::<Option<tauri_app_lib::StructureDomain>>(value.clone())
+                        .ok()
+                })
+                .flatten();
+            serde_json::to_value(tauri_app_lib::scan_canvas_structure_with_domain(
+                &root,
+                args["path"].as_str().unwrap_or_default(),
+                domain,
+            )?)
+            .map_err(|e| e.to_string())
+        }
         "canvas_run_editmode" => tauri_app_lib::run_canvas_editmode(
+            &root, args["path"].as_str().ok_or("Missing path")?, args["revision"].as_str().ok_or("Missing revision")?,
+            &serde_json::from_value::<Vec<String>>(args["names"].clone()).map_err(|e|e.to_string())?,
+            &serde_json::from_value(args["permissionApproval"].clone()).map_err(|e|e.to_string())?,
+            args["deadlineAt"].as_u64().ok_or("Missing deadline")?, &AtomicBool::new(false),
+        ),
+        "canvas_run_js_tests" => tauri_app_lib::run_canvas_js_tests(
             &root, args["path"].as_str().ok_or("Missing path")?, args["revision"].as_str().ok_or("Missing revision")?,
             &serde_json::from_value::<Vec<String>>(args["names"].clone()).map_err(|e|e.to_string())?,
             &serde_json::from_value(args["permissionApproval"].clone()).map_err(|e|e.to_string())?,

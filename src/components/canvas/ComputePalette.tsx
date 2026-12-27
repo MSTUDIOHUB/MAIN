@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { localNames, snapValue, validRange, type LocalNode } from "../../lib/canvasCompute";
-import { isStructurePath } from "../../lib/canvasStructure";
+import { isStructurePath, type StructureDomain } from "../../lib/canvasStructure";
 import { isImpactPath } from "../../lib/canvasImpact";
 import { IconCalculate, IconFolder, IconRelations, IconStructure } from "../Icons";
 import { localIcon } from "./ComputeNodeCard";
@@ -14,7 +14,7 @@ export default function ComputePalette({ language, project, onPick, onAdd, onAna
   project: boolean;
   onPick: () => Promise<string[]>;
   onAdd: (kind: SimpleKind | "review") => void;
-  onStructure: (path: string) => void;
+  onStructure: (path: string, domain?: StructureDomain) => void;
   onAnalyze: (path: string, review: boolean) => void;
 }) {
   const zh = language === "zh";
@@ -54,10 +54,27 @@ export default function ComputePalette({ language, project, onPick, onAdd, onAna
         {zh ? "附加评审估算，初始每项 8 分钟，预算 120 分钟" : "Add a review estimate. Start at 8 min each, 120 min budget."}</label>
       <button type="button" className="canvas-button compute-template" data-testid="add-structure"
         disabled={!canBrowse || picking} onClick={() => onStructure(path)}>
-        <IconStructure className="size-4" />{zh ? "查看 C# 代码结构" : "Explore C# structure"}
+        <IconStructure className="size-4" />{zh ? "查看项目图谱" : "Explore project map"}
       </button>
-      <p>{zh ? "留空查看整个项目，或输入目录、.cs 或 .asmdef 路径查看对应结构。" :
-        "Leave the path empty for the whole project, or enter a folder, .cs or .asmdef path."}</p>
+      <div className="compute-choices">
+        <button type="button" data-testid="add-structure-gdscript"
+          disabled={!canBrowse || picking || /\.(?:cs|asmdef|md|markdown|[cm]?[jt]s|[jt]sx)$/i.test(path)}
+          onClick={() => onStructure(path, "gdscript")}>
+          <IconStructure className="size-4" />GDScript (Godot)
+        </button>
+        <button type="button" data-testid="add-structure-typescript"
+          disabled={!canBrowse || picking || /\.(?:cs|asmdef|md|markdown|gd|tscn)$/i.test(path)}
+          onClick={() => onStructure(path, "typescript")}>
+          <IconStructure className="size-4" />TS / JS
+        </button>
+        <button type="button" data-testid="add-structure-markdown"
+          disabled={!canBrowse || picking || /\.(?:cs|asmdef|gd|tscn|[cm]?[jt]s|[jt]sx)$/i.test(path)}
+          onClick={() => onStructure(path, "markdown")}>
+          <IconStructure className="size-4" />{zh ? "Markdown 文档" : "Markdown docs"}
+        </button>
+      </div>
+      <p>{zh ? "留空自动识别项目，或输入目录、.gd、.tscn、.cs、.asmdef、.ts/.js 或 .md 路径。" :
+        "Leave empty to auto-detect, or enter a folder, .gd, .tscn, .cs, .asmdef, .ts/.js or .md path."}</p>
     </div>}
     <div className="compute-choices">
       {kinds.map(kind => {

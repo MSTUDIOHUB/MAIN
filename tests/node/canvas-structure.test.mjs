@@ -45,7 +45,7 @@ test("structure requests are strict, non-executable and never accept an index fr
   assert.equal(evaluateCanvas(result.blocks[0].graph).get("structure").error, "pending");
   for (const extra of [
     { path: "../secret" }, { path: "Library/cached.cs" }, { path: "Docs~/template" },
-    { path: "src/entry.ts" }, { path: "Assets/Ref.asmref" }, { path: "/repo" }, { path: "C:\\code" }, { path: ".MAIN/cache" }, { path: 1 }, { path: "x//y" },
+    { path: "src/entry.py" }, { path: "Assets/Ref.asmref" }, { path: "/repo" }, { path: "C:\\code" }, { path: ".MAIN/cache" }, { path: 1 }, { path: "x//y" },
     { snapshot }, { focus: 2 }, { selected: 0 }, { relation: "run" }, { includeExtras: 1 },
     { symbol: "Thing.Delete(path)" }, { symbol: "A\nB" }, { tool: "read_file" }, { x: 12 }, { workspace: "/repo" },
   ]) {

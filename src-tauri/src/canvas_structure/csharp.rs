@@ -358,6 +358,7 @@ impl Scan<'_> {
             methods: vec![],
             method_hashes: vec![],
             tests: vec![],
+            tags: vec![],
         };
         let edit_mode = self.snapshot.files[file].path.split('/').any(|part| {
             part.eq_ignore_ascii_case("EditMode") || part.eq_ignore_ascii_case("Editor")

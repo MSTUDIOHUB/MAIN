@@ -206,27 +206,49 @@ export function readImpact(raw: Record<string, unknown>, language: Language): Lo
 }
 
 export function readStructure(raw: Record<string, unknown>, language: Language): LocalGraph | null {
-  if (!fields(raw, [...baseFields, "path", "symbol", "includeExtras", "relation", "review"])) return null;
-  const { path = "", symbol, includeExtras, review } = raw;
+  if (!fields(raw, [...baseFields, "domain", "path", "symbol", "includeExtras", "relation", "review"])) return null;
+  const { path = "", symbol, includeExtras, review, domain } = raw;
+  if (domain !== undefined && domain !== "csharp" && domain !== "gdscript" && domain !== "markdown" && domain !== "typescript") return null;
   if (review !== undefined && typeof review !== "boolean") return null;
+  const isMdPath = typeof path === "string" && /\.(?:md|markdown)$/i.test(path);
+  const isTsPath = typeof path === "string" && /\.(?:[cm]?[jt]s|[jt]sx)$/i.test(path);
+  const isGdPath = typeof path === "string" && (/\.(?:gd|tscn)$/i.test(path) || /(?:^|\/)project\.godot$/i.test(path));
+  const isCsPath = typeof path === "string" && /\.(?:cs|asmdef)$/i.test(path);
+  const markdown = domain === "markdown" || (domain === undefined && isMdPath);
+  const gdscript = domain === "gdscript" || (domain === undefined && isGdPath);
+  const typescript = domain === "typescript" || (domain === undefined && isTsPath);
   // Some local models spell the interface filter out. Normalize only this
   // known relationship. Unknown operations and model-supplied graphs stay invalid.
   const relation = raw.relation === "implementations" ? "contracts"
     : raw.relation === undefined ? "all" : raw.relation;
-  if (!isStructurePath(path) || (symbol !== undefined && (!label(symbol, 96)
-      || !/^(?:[\p{L}_][\p{L}\p{N}_]*\.)*[\p{L}_][\p{L}\p{N}_]*(?:<,*>)?(?:\(\))?$/u.test(symbol)))
+  const parsedSymbol = symbol === undefined ? undefined
+    : label(symbol, 96) && (markdown || /^(?:[\p{L}_][\p{L}\p{N}_]*\.)*[\p{L}_][\p{L}\p{N}_]*(?:<,*>)?(?:\(\))?$/u.test(symbol))
+      ? symbol : null;
+  if (!isStructurePath(path) || parsedSymbol === null
+      || (domain === "csharp" && (isMdPath || isTsPath || isGdPath))
+      || (domain === "gdscript" && (isCsPath || isMdPath || isTsPath))
+      || (domain === "markdown" && (isCsPath || isTsPath || isGdPath))
+      || (domain === "typescript" && (isCsPath || isMdPath || isGdPath))
       || (includeExtras !== undefined && typeof includeExtras !== "boolean")
-      || (relation !== "all" && relation !== "contracts" && relation !== "calls" && relation !== "uses")) return null;
+      || (relation !== "all" && relation !== "contracts" && relation !== "calls" && relation !== "uses")
+      || (markdown && relation === "contracts")) return null;
   return { ...createCanvasBoard(), schemaVersion: 4, nodes: [{
-    id: "structure", kind: "structure", title: localNames[language].structure, x: 0, y: 0, ...sizes.structure,
-    path, symbol, includeExtras: includeExtras ?? isExtra(path), relation, review: review || undefined,
+    id: "structure", kind: "structure",
+    title: markdown ? (language === "zh" ? "文档图谱" : "Document map")
+      : gdscript ? (language === "zh" ? "GDScript 结构" : "GDScript structure")
+      : typescript ? (language === "zh" ? "TS/JS 结构" : "TS/JS structure")
+      : localNames[language].structure,
+    x: 0, y: 0, ...sizes.structure,
+    path, ...(domain ? { domain } : {}), symbol: parsedSymbol,
+    includeExtras: markdown ? false : (includeExtras ?? isExtra(path)),
+    relation, review: review || undefined,
   }] };
 }
 
 /** A page unfolds into real file references. Its edges only explain code, never run it. */
 export function structureDiagram(view: StructureView, page: number, selected: number | undefined, language: Language) {
   const group = createCanvasBoard();
-  const { data, focus } = view;
+  const { data, focus, markdown } = view;
   if (focus === undefined) return group;
   const trail = view.trail;
   const columns = structurePage(view, page).map(col => col.filter(p => !p.evidence.includes(trail[trail.length - 1])));
@@ -235,7 +257,7 @@ export function structureDiagram(view: StructureView, page: number, selected: nu
   const file = (index: number, x: number, y: number, method?: string, line?: number) => {
     const t = data.types[index];
     const id = createCanvasNodeId();
-    const title = method ? `${typeName(t)}.${method}()` : typeName(t);
+    const title = method ? (markdown ? `${typeName(t)} · ${method}` : `${typeName(t)}.${method}()`) : typeName(t);
     group.nodes.push({ id, kind: "file", x, y, width, title, path: data.files[t.file].path, referenceLine: line ?? t.line });
     return id;
   };
@@ -249,7 +271,8 @@ export function structureDiagram(view: StructureView, page: number, selected: nu
   columns.forEach((column, side) => column.forEach(({ id, evidence }, i) => {
     const index = selected !== undefined && evidence.includes(selected) ? selected : evidence[0];
     const [from, , kind, line, caller, callee] = data.links[index];
-    const member = view.method && kind === "calls" ? (from === focus ? callee : caller) : undefined;
+    const isMemberEdge = markdown ? (kind === "links" || kind === "embeds" || kind === "references") : kind === "calls";
+    const member = view.method && isMemberEdge ? (from === focus ? callee : caller) : undefined;
     const declaration = member ? data.types[id].methods.find(([name]) => name === member) : undefined;
     const peer = file(id, side ? group.nodes[0].x + pitch : 0, mid + (2 * i + 1 - column.length) * 103,
       declaration?.[0], declaration && (from === focus ? declaration[1] : line));

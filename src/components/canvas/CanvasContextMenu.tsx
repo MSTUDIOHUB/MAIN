@@ -14,7 +14,7 @@ export type CanvasContextMenuTarget =
 
 export type CanvasContextMenuAction =
   | { type: "compute"; flowPosition: XYPosition }
-  | { type: "structure"; path: string }
+  | { type: "structure"; path: string; domain?: "csharp" | "gdscript" | "markdown" | "typescript" }
   | { type: "impact"; path: string }
   | { type: "new-table"; flowPosition: XYPosition }
   | { type: "new-note"; flowPosition: XYPosition }
@@ -209,6 +209,27 @@ export default function CanvasContextMenu({
               onClick={() => { if (target.node.kind === "file") fire({ type: "structure", path: target.node.path }); }}>
               <IconStructure className="canvas-glyph" aria-hidden="true" />
               <span>{language === "zh" ? "查看代码结构" : "Explore code structure"}</span>
+            </button>
+          )}
+          {target.node.kind === "file" && /\.(?:gd|tscn)$/i.test(target.node.path) && (
+            <button type="button" role="menuitem" className="canvas-context-item"
+              onClick={() => { if (target.node.kind === "file") fire({ type: "structure", path: target.node.path, domain: "gdscript" }); }}>
+              <IconStructure className="canvas-glyph" aria-hidden="true" />
+              <span>{language === "zh" ? "查看 GDScript 图谱" : "Explore GDScript map"}</span>
+            </button>
+          )}
+          {target.node.kind === "file" && /\.(?:[cm]?[jt]s|[jt]sx)$/i.test(target.node.path) && (
+            <button type="button" role="menuitem" className="canvas-context-item"
+              onClick={() => { if (target.node.kind === "file") fire({ type: "structure", path: target.node.path, domain: "typescript" }); }}>
+              <IconStructure className="canvas-glyph" aria-hidden="true" />
+              <span>{language === "zh" ? "查看 TS/JS 图谱" : "Explore TS/JS map"}</span>
+            </button>
+          )}
+          {target.node.kind === "file" && /\.(?:md|markdown)$/i.test(target.node.path) && (
+            <button type="button" role="menuitem" className="canvas-context-item"
+              onClick={() => { if (target.node.kind === "file") fire({ type: "structure", path: target.node.path, domain: "markdown" }); }}>
+              <IconStructure className="canvas-glyph" aria-hidden="true" />
+              <span>{language === "zh" ? "查看文档图谱" : "Explore doc map"}</span>
             </button>
           )}
           {target.node.kind === "file" && isImpactPath(target.node.path) && (

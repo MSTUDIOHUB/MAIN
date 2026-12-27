@@ -114,45 +114,6 @@ pub(crate) fn supported(path: &str) -> bool {
                     || path.ends_with(".asmref")))
 }
 
-fn resolve_module(source: &str, specifier: &str, files: &HashMap<&str, usize>) -> Option<usize> {
-    let mut parts: Vec<&str> = source.split('/').collect();
-    parts.pop();
-    for part in specifier.split('/') {
-        match part {
-            "." | "" => {}
-            ".." => {
-                parts.pop()?;
-            }
-            _ => parts.push(part),
-        }
-    }
-    let path = parts.join("/");
-    if let Some(id) = files.get(path.as_str()) {
-        return Some(*id);
-    }
-    if let Some((stem, ext)) = path.rsplit_once('.') {
-        let replacements: &[&str] = match ext {
-            "js" | "jsx" => &["ts", "tsx"],
-            "mjs" => &["mts"],
-            "cjs" => &["cts"],
-            _ => &[],
-        };
-        for extension in replacements {
-            if let Some(id) = files.get(format!("{stem}.{extension}").as_str()) {
-                return Some(*id);
-            }
-        }
-    }
-    for suffix in ["", "/index"] {
-        for extension in EXTENSIONS {
-            if let Some(id) = files.get(format!("{path}{suffix}.{extension}").as_str()) {
-                return Some(*id);
-            }
-        }
-    }
-    None
-}
-
 fn type_only(statement: Node<'_>) -> bool {
     // Includes “import type …” and “import { type A, type B } …”.
     if statement.child(1).is_some_and(|n| n.kind() == "type") {
@@ -232,6 +193,7 @@ fn module_literal<'tree>(node: Node<'tree>, text: &[u8]) -> Option<(Node<'tree>,
 
 fn module_graph(workspace: &Path, entry: &str) -> Result<ImpactSnapshot, String> {
     let mut result = ImpactSnapshot::new("modules");
+    let ts_config = crate::canvas_structure::ts_paths::TsPathConfig::load(workspace);
     let mut paths = Vec::new();
     // Use only ignore rules in this workspace, independent of the user's global Git config.
     let walk = WalkBuilder::new(workspace)
@@ -345,9 +307,10 @@ fn module_graph(workspace: &Path, entry: &str) -> Result<ImpactSnapshot, String>
         let mut handles = Vec::new();
         let files = &files;
         let paths = &paths;
+        let ts_config = &ts_config;
         for start in 0..workers {
             let group = modules.iter().skip(start).step_by(workers);
-            handles.push(scope.spawn(move || parse_modules(group, paths, files)));
+            handles.push(scope.spawn(move || parse_modules(group, paths, files, ts_config)));
         }
         handles
             .into_iter()
@@ -373,6 +336,7 @@ fn parse_modules<'a>(
     group: impl Iterator<Item = &'a (usize, Vec<u8>)>,
     paths: &[String],
     files: &HashMap<&str, usize>,
+    ts_config: &crate::canvas_structure::ts_paths::TsPathConfig,
 ) -> Result<ImpactSnapshot, String> {
     let mut result = ImpactSnapshot::new("modules");
     let mut parser = Parser::new();
@@ -423,17 +387,27 @@ fn parse_modules<'a>(
                     result.unresolved += 1;
                 } else {
                     let spec = &raw[1..raw.len() - 1];
-                    if spec.starts_with("./") || spec.starts_with("../") {
-                        if let Some(to) = resolve_module(&paths[from], spec, files) {
+                    let is_relative = spec.starts_with("./") || spec.starts_with("../");
+                    let is_alias =
+                        crate::canvas_structure::ts_paths::matches_configured_alias(spec, ts_config);
+                    if is_relative || is_alias || ts_config.base_url.is_some() {
+                        if let Some(to) = crate::canvas_structure::ts_paths::resolve_ts_specifier(
+                            &paths[from],
+                            spec,
+                            files,
+                            ts_config,
+                        ) {
                             let link = (from, to, node.start_position().row + 1, types);
                             let previous = edges.entry(to).or_insert(link);
                             if previous.3 && !types {
                                 *previous = link;
                             }
-                        } else if !matches!(
-                            spec.rsplit('.').next(),
-                            Some("css" | "scss" | "less" | "json" | "svg" | "png" | "jpg")
-                        ) {
+                        } else if (is_relative || is_alias)
+                            && !matches!(
+                                spec.rsplit('.').next(),
+                                Some("css" | "scss" | "less" | "json" | "svg" | "png" | "jpg")
+                            )
+                        {
                             result.unresolved += 1;
                         }
                     }
@@ -746,5 +720,39 @@ import './app.css';"#,
             scan_canvas_dependencies(&root, "Assets/Extra/Other.cs").unwrap_err(),
             "CANVAS_IMPACT_AMBIGUOUS"
         );
+    }
+
+    #[test]
+    fn resolves_tsconfig_jsonc_paths_aliases_and_counts_broken_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write(
+            &root,
+            "tsconfig.json",
+            r#"{
+              // JSONC line comment with url "https://example.com"
+              "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                  "@/*": ["src/*"], /* trailing comma next */
+                },
+              },
+            }"#,
+        );
+        write(&root, "src/util.ts", "export const sum = (a: number, b: number) => a + b;\n");
+        write(
+            &root,
+            "src/app.ts",
+            "import { sum } from '@/util';\nimport { nope } from '@/missing';\nimport React from 'react';\nexport const run = () => sum(1, 2) + (nope ? 0 : 0) + (React ? 0 : 0);\n",
+        );
+        let snapshot = scan_canvas_dependencies(&root, "src/util.ts").unwrap();
+        assert_eq!(snapshot.kind, "modules");
+        assert!(snapshot.links.iter().any(|&(from, to, line, types)| {
+            snapshot.paths[from] == "src/app.ts"
+                && snapshot.paths[to] == "src/util.ts"
+                && line == 1
+                && !types
+        }));
+        assert_eq!(snapshot.unresolved, 1, "broken @/missing counts; npm react does not");
     }
 }

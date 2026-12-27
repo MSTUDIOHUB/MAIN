@@ -39,13 +39,13 @@ use std::{
 };
 
 type EditorCancellation = Arc<AtomicBool>;
-fn editor_cancellations() -> &'static Mutex<HashMap<String, (Instant, EditorCancellation)>> {
+pub(crate) fn editor_cancellations() -> &'static Mutex<HashMap<String, (Instant, EditorCancellation)>> {
     static CANCELLATIONS: OnceLock<Mutex<HashMap<String, (Instant, EditorCancellation)>>> =
         OnceLock::new();
     CANCELLATIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn editor_cancellation(operation_id: &str) -> Result<EditorCancellation, String> {
+pub(crate) fn editor_cancellation(operation_id: &str) -> Result<EditorCancellation, String> {
     if operation_id.len() != 36
         || !operation_id
             .bytes()
@@ -70,7 +70,7 @@ pub fn cancel_unity_editor_operation(operation_id: String) -> Result<(), String>
     Ok(())
 }
 
-fn available_time(deadline_at: u64, canceled: &AtomicBool, cap: u64) -> Result<Duration, String> {
+pub(crate) fn available_time(deadline_at: u64, canceled: &AtomicBool, cap: u64) -> Result<Duration, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

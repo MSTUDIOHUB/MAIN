@@ -27,7 +27,7 @@ import ComputeNodeCard from "./ComputeNodeCard";
 import ComputePalette, { EditComputeNode } from "./ComputePalette";
 import { evaluateCanvas, isLocalNode, localNames, type LocalFrame, type LocalNode, type LocalGraph } from "../../lib/canvasCompute";
 import { appendExperiment, defaultLocalNode, expandedRouteIds, expandedStructureIds, importLabel, readImpact, readStructure, reviewTemplate } from "../../lib/canvasExperiments";
-import { withStructure } from "../../lib/canvasStructure";
+import { withStructure, type StructureDomain } from "../../lib/canvasStructure";
 import { isImpactPath } from "../../lib/canvasImpact";
 import type { ImportRoute } from "./CanvasImpactPanel";
 import CanvasFocusButton, { type FocusProps } from "./CanvasFocusButton";
@@ -343,7 +343,7 @@ interface CardActionsValue {
   onEdit: (node: CanvasNode) => void;
   onPreview: (path: string, line?: number) => void;
   onAnalyze: (path: string) => void;
-  onStructure: (path: string) => void;
+  onStructure: (path: string, domain?: StructureDomain) => void;
   onExpandStructure: (diagram: CanvasBoard) => void;
   onAddZeroCheck: (nodeId: string) => void;
   onExpandRoute: (route: ImportRoute) => void;
@@ -461,6 +461,12 @@ const FileCard = memo(function FileCard({
         <ActionButton label={title} onClick={() => onEdit(node)}><IconEdit className="canvas-glyph" aria-hidden="true" /></ActionButton>
         {/\.(cs|asmdef)$/.test(node.path) && <ActionButton label={actions.language === "zh" ? "查看代码结构" : "Explore code structure"}
           onClick={() => actions.onStructure(node.path)}><IconStructure className="canvas-glyph" /></ActionButton>}
+        {/\.(?:gd|tscn)$/i.test(node.path) && <ActionButton label={actions.language === "zh" ? "查看 GDScript 图谱" : "Explore GDScript map"}
+          onClick={() => actions.onStructure(node.path, "gdscript")}><IconStructure className="canvas-glyph" /></ActionButton>}
+        {/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(node.path) && <ActionButton label={actions.language === "zh" ? "查看 TS/JS 图谱" : "Explore TS/JS map"}
+          onClick={() => actions.onStructure(node.path, "typescript")}><IconStructure className="canvas-glyph" /></ActionButton>}
+        {/\.(?:md|markdown)$/i.test(node.path) && <ActionButton label={actions.language === "zh" ? "查看文档图谱" : "Explore doc map"}
+          onClick={() => actions.onStructure(node.path, "markdown")}><IconStructure className="canvas-glyph" /></ActionButton>}
         {isImpactPath(node.path) && <ActionButton label={actions.language === "zh" ? "分析依赖" : "Analyze dependencies"}
           onClick={() => actions.onAnalyze(node.path)}><IconRelations className="canvas-glyph" /></ActionButton>}
         <ActionButton label={`${copy.openFile} ${node.title}`} onClick={() => onPreview(node.path, node.referenceLine)}>
@@ -2270,9 +2276,9 @@ function CanvasSurface({
     if (graph) addExperiment(graph, position);
   }, [language, workspace, addExperiment]);
 
-  const onStructure = useCallback((path: string, position?: XYPosition) => {
+  const onStructure = useCallback((path: string, domain?: StructureDomain, position?: XYPosition) => {
     if (!workspace) return;
-    const graph = readStructure({ path }, language);
+    const graph = readStructure({ path, ...(domain ? { domain } : {}) }, language);
     if (graph) addExperiment(graph, position);
   }, [language, workspace, addExperiment]);
 
@@ -2538,7 +2544,7 @@ function CanvasSurface({
         setModal({ type: "compute", position: action.flowPosition });
         break;
       case "structure":
-        onStructure(action.path);
+        onStructure(action.path, action.domain);
         break;
       case "impact":
         onAnalyze(action.path);
@@ -3075,7 +3081,7 @@ function CanvasSurface({
       {modal?.type === "compute" && <CanvasDialog title={language === "zh" ? "计算与交互" : "Interactive nodes"}
         copy={copy} onClose={closeModal}>
         <ComputePalette language={language} project={!!workspace} onPick={() => onImportFiles("dependency")}
-          onStructure={path => onStructure(path, modal.position)}
+          onStructure={(path, domain) => onStructure(path, domain, modal.position)}
           onAnalyze={(path, review) => onAnalyze(path, review, modal.position)}
           onAdd={kind => {
             if (kind === "review") addExperiment(reviewTemplate(language), modal.position);

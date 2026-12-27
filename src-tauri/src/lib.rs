@@ -42,10 +42,15 @@ mod canvas_assets;
 mod canvas_impact;
 #[doc(hidden)]
 pub use canvas_impact::scan_canvas_dependencies;
+mod canvas_js_tests;
+#[doc(hidden)]
+pub use canvas_js_tests::run_canvas_js_tests;
 mod canvas_store;
 mod canvas_structure;
 #[doc(hidden)]
-pub use canvas_structure::scan_canvas_structure;
+pub use canvas_structure::{
+    scan_canvas_structure, scan_canvas_structure_with_domain, StructureDomain,
+};
 pub mod code_ast;
 pub mod critic;
 pub mod eval;
@@ -15217,6 +15222,7 @@ pub fn run() {
             index_workspace_documents,
             canvas_impact::canvas_dependency_graph,
             canvas_structure::canvas_code_structure,
+            canvas_js_tests::canvas_run_js_tests,
             unity_editor::canvas_editmode::canvas_run_editmode,
             canvas_store::list_canvas_boards,
             canvas_store::load_canvas_board,

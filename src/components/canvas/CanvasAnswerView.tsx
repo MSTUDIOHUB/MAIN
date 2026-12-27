@@ -144,7 +144,10 @@ export default function CanvasAnswerView(props: Props) {
   const [busy, setBusy] = useState(false);
   const interactive = "graph" in answer;
   const scanned = answer.view === "impact" || answer.view === "structure";
-  const reviewing = answer.view === "structure" && answer.graph.nodes.some(n => n.kind === "structure" && n.review);
+  const markdownMap = answer.view === "structure" && answer.graph.nodes.some(n => n.kind === "structure" && (n.domain === "markdown" || n.snapshot?.domain === "markdown"));
+  const gdscriptMap = answer.view === "structure" && answer.graph.nodes.some(n => n.kind === "structure" && (n.domain === "gdscript" || n.snapshot?.domain === "gdscript"));
+  const typescriptMap = answer.view === "structure" && answer.graph.nodes.some(n => n.kind === "structure" && (n.domain === "typescript" || n.snapshot?.domain === "typescript"));
+  const reviewing = !markdownMap && answer.view === "structure" && answer.graph.nodes.some(n => n.kind === "structure" && n.review);
   const noWorkspace = scanned && !props.workspace;
   const pending = scanned && !answer.graph.nodes.some(n => (n.kind === "impact" || n.kind === "structure") && n.snapshot);
   const zh = language === "zh";
@@ -232,6 +235,9 @@ export default function CanvasAnswerView(props: Props) {
           : answer.view === "table" ? (zh ? "数据表" : "Table")
           : answer.view === "compute" ? (zh ? "本地试算" : "Local calculation")
           : reviewing ? (zh ? "变更与测试" : "Changes & tests")
+          : markdownMap ? (zh ? "文档图谱" : "Document map")
+          : gdscriptMap ? (zh ? "GDScript 结构" : "GDScript structure")
+          : typescriptMap ? (zh ? "TS/JS 结构" : "TS/JS structure")
           : answer.view === "structure" ? (zh ? "代码结构" : "Code structure")
           : answer.view === "impact" ? (zh ? "依赖分析" : "Dependencies") : (zh ? "关系图" : "Diagram")}
       </div>
@@ -302,6 +308,7 @@ export default function CanvasAnswerView(props: Props) {
           ? (zh ? "仅按需展示；勾选后才将当前 1 张截图加入下次提问" : "View-only by default; opt in to attach this single screenshot")
         : interactive && pinned ? (zh ? "完整画布会定位已保存的节点" : "Full canvas returns to your saved nodes")
         : reviewing ? (zh ? "只追踪静态直接调用。测试记录对应扫描快照。" : "Static direct calls only. Results refer to the scanned snapshot.")
+        : markdownMap ? (zh ? "只解析本地文档链接与代码引用，点击行号查看原文。" : "Local doc links and code refs only. Select a line to view source.")
         : answer.view === "structure" ? (zh ? "静态分析可能遗漏动态调用，点击行号查看源码" : "Static analysis can miss dynamic calls. Select a line to see source.")
         : answer.view === "impact" && answer.graph.nodes.length > 1 ? (zh ? "静态引用仅供排查，耗时为估算" : "Static references only. Times are estimates.")
         : answer.view === "impact" ? (zh ? "仅统计静态引用，点击路径可查看源码" : "Static references only. Open a path to inspect its source.")

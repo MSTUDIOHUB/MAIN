@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { CanvasAssetKind, CanvasAssetMeta, CanvasBoard } from "./canvasBoard";
 import { webFetch } from "./ipc";
-import type { StructureSnapshot } from "./canvasStructure";
+import type { StructureDomain, StructureSnapshot } from "./canvasStructure";
 import type { ImpactSnapshot } from "./canvasImpact";
 
 function workspaceScan<T>(command: string) {
@@ -16,8 +16,21 @@ function workspaceScan<T>(command: string) {
   };
 }
 
+const activeStructureScans = new Map<string, Promise<StructureSnapshot>>();
+export function scanCanvasStructure(workspace: string, path: string, domain?: StructureDomain): Promise<StructureSnapshot> {
+  const key = JSON.stringify([workspace, path, domain ?? ""]);
+  const running = activeStructureScans.get(key);
+  if (running) return running;
+  const scan = invoke<StructureSnapshot>("canvas_code_structure", {
+    workspace,
+    path,
+    ...(domain ? { domain } : {}),
+  }).finally(() => activeStructureScans.delete(key));
+  activeStructureScans.set(key, scan);
+  return scan;
+}
+
 export const scanCanvasDependencies = workspaceScan<ImpactSnapshot>("canvas_dependency_graph");
-export const scanCanvasStructure = workspaceScan<StructureSnapshot>("canvas_code_structure");
 
 export interface CanvasBoardMeta {
   id: string;
