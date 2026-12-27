@@ -24,6 +24,7 @@ interface Props {
   onExpand?: (route: ImportRoute) => void;
   onExpandStructure?: (diagram: CanvasBoard) => void;
   onAddZeroCheck?: (nodeId: string) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
   startScan?: boolean;
   onBusy?: (busy: boolean) => void;
 }

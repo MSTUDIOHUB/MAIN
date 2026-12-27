@@ -1202,6 +1202,178 @@ export default function App() {
     });
   }, [canvas.board, canvasLanguage, currentSessionId, currentWorkspace]);
 
+  const handOffCanvasPayload = useCallback(async (payload: { prompt: string; filePaths?: string[]; append?: boolean }) => {
+    const owner = useAppStore.getState();
+    if (owner.currentWorkspace !== currentWorkspace || owner.currentSessionId !== currentSessionId) return;
+    const requestId = ++canvasDraftRequestId.current;
+    const files: AttachedFile[] = [];
+    const seen = new Set<string>();
+    const unavailable: string[] = [];
+    const images: CanvasDraftRequest["images"] = [];
+    for (const rawPath of payload.filePaths ?? []) {
+      const path = rawPath.trim();
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      if (!currentWorkspace) {
+        unavailable.push(path);
+        continue;
+      }
+      if (classifyAttachment(path) === "image") {
+        if (images.length >= MAX_TURN_IMAGE_PARTS) {
+          unavailable.push(path);
+          continue;
+        }
+        try {
+          const dataUrl = await readCanvasImage(currentWorkspace, path);
+          if (canvasDraftRequestId.current !== requestId) return;
+          images.push({ path, dataUrl: await compressImage(dataUrl).catch(() => dataUrl) });
+        } catch {
+          unavailable.push(path);
+        }
+        continue;
+      }
+      const attachment = createAttachedFileDescriptor(path);
+      if (!attachment) {
+        unavailable.push(path);
+        continue;
+      }
+      files.push({
+        ...attachment,
+        id: CANVAS_FILE_REFERENCE_ID_PREFIX + path,
+        readable: true,
+        workspace: currentWorkspace,
+      });
+    }
+    const latest = useAppStore.getState();
+    if (canvasDraftRequestId.current !== requestId ||
+        latest.currentWorkspace !== currentWorkspace || latest.currentSessionId !== currentSessionId) return;
+    setCanvasDraft({
+      id: String(requestId),
+      workspace: currentWorkspace,
+      sessionId: currentSessionId,
+      prompt: payload.prompt,
+      files,
+      images,
+      unavailable,
+      append: payload.append,
+    });
+  }, [currentSessionId, currentWorkspace]);
+
+  const draftFromCanvasNodes = useCallback(async (nodeIds: string[]) => {
+    const uniqueIds = Array.from(new Set(nodeIds));
+    if (uniqueIds.length === 0) return;
+    if (uniqueIds.length === 1) {
+      await draftFromCanvasNote(uniqueIds[0]);
+      return;
+    }
+    const board = canvas.board;
+    if (!board) return;
+    const owner = useAppStore.getState();
+    if (owner.currentWorkspace !== currentWorkspace || owner.currentSessionId !== currentSessionId) return;
+    const requestId = ++canvasDraftRequestId.current;
+    const byId = new Map(board.nodes.map(n => [n.id, n]));
+    const selected = uniqueIds.map(id => byId.get(id)).filter((n): n is NonNullable<typeof n> => Boolean(n));
+    if (!selected.length) return;
+
+    const zh = canvasLanguage !== "en";
+    const sections: string[] = [
+      zh
+        ? `请结合以下 ${selected.length} 个画布节点完成任务（如涉及源码修改或文档同步，请先核对真实文件）：`
+        : `Please use the following ${selected.length} selected canvas nodes together:`,
+    ];
+    const filesById = new Map<string, AttachedFile>();
+    const unavailable = new Set<string>();
+    const images: CanvasDraftRequest["images"] = [];
+    const seenImgPaths = new Set<string>();
+    const appendImage = async (path: string, rawDataUrl: string) => {
+      if (seenImgPaths.has(path)) return;
+      if (images.length >= MAX_TURN_IMAGE_PARTS) {
+        unavailable.add(path);
+        return;
+      }
+      const compressed = await compressImage(rawDataUrl).catch(() => rawDataUrl);
+      if (canvasDraftRequestId.current !== requestId) return;
+      seenImgPaths.add(path);
+      images.push({ path, dataUrl: compressed });
+    };
+    const frames = selected.some(isLocalNode) ? evaluateCanvas(board) : null;
+
+    for (const node of selected) {
+      if (isLocalNode(node)) {
+        const frame = frames?.get(node.id);
+        if (frame) sections.push(`## ${node.title}\n${localSnapshot(frame, canvasLanguage)}`);
+        continue;
+      }
+      switch (node.kind) {
+        case "note":
+          sections.push(`## ${zh ? "笔记" : "Note"}: ${node.title}${node.binding ? ` (${node.binding.path})` : ""}\n${node.markdown.trim() || node.prompt?.trim() || ""}`);
+          break;
+        case "table":
+          sections.push(`## ${zh ? "表格" : "Table"}: ${node.title}\n${tableToMarkdown(node)}${node.binding ? `\n\n${zh ? "绑定文件" : "Bound file"}: ${node.binding.path}` : ""}`);
+          break;
+        case "web":
+          sections.push(`## ${zh ? "网页" : "Web"}: ${node.fetchedTitle || node.title}\nURL: ${node.url}\n\n${node.markdown.trim().slice(0, 6000)}`);
+          break;
+        case "tool":
+          sections.push(`## ${zh ? "外部工具" : "Tool"}: ${node.title}\n${[node.serverName, node.toolName].filter(Boolean).join(" / ")}${node.lastOutput?.trim() ? `\n\n${node.lastOutput.trim().slice(0, 4000)}` : ""}`);
+          break;
+        case "asset":
+          try {
+            const content = await readCanvasAssetContent(node.assetId);
+            if (canvasDraftRequestId.current !== requestId) return;
+            if (content.assetKind === "image" && content.dataUrl) {
+              await appendImage(`asset:${node.fileName}`, content.dataUrl);
+              sections.push(`## ${zh ? "图片素材" : "Image asset"}: ${node.fileName}`);
+            } else {
+              sections.push(`## ${zh ? "素材" : "Asset"}: ${node.fileName}\n${(content.text || node.previewText || "").slice(0, 6000)}`);
+            }
+          } catch {
+            unavailable.add(node.fileName);
+          }
+          break;
+        case "file": {
+          const rangeText = node.range
+            ? ` (L${node.range.startLine}-L${node.range.endLine}${node.range.symbol ? ` · ${node.range.symbol}` : ""})`
+            : "";
+          if (!currentWorkspace) {
+            unavailable.add(`${node.path}: no workspace`);
+          } else if (classifyAttachment(node.path) === "image") {
+            try {
+              const dataUrl = await readCanvasImage(currentWorkspace, node.path);
+              await appendImage(node.path, dataUrl);
+              sections.push(`## ${zh ? "图片文件" : "Image file"}: ${node.path}`);
+            } catch {
+              unavailable.add(node.path);
+            }
+          } else {
+            const attachment = createAttachedFileDescriptor(node.path);
+            if (!attachment) {
+              unavailable.add(node.path);
+            } else {
+              const id = CANVAS_FILE_REFERENCE_ID_PREFIX + node.path;
+              filesById.set(id, { ...attachment, id, readable: true, workspace: currentWorkspace });
+              sections.push(`## ${zh ? "项目文件" : "Project file"}: ${node.path}${rangeText}`);
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    const latest = useAppStore.getState();
+    if (canvasDraftRequestId.current !== requestId ||
+        latest.currentWorkspace !== currentWorkspace || latest.currentSessionId !== currentSessionId) return;
+    setCanvasDraft({
+      id: String(requestId),
+      workspace: currentWorkspace,
+      sessionId: currentSessionId,
+      prompt: sections.filter(Boolean).join("\n\n"),
+      files: Array.from(filesById.values()),
+      images,
+      unavailable: Array.from(unavailable),
+    });
+  }, [canvas.board, canvasLanguage, currentSessionId, currentWorkspace, draftFromCanvasNote]);
+
   const saveCanvasReply = useCallback((value: { markdown: string; source: CanvasReplySource }) => {
     const owner = useAppStore.getState();
     if (!activeSessionKey || value.source.sessionKey !== activeSessionKey ||
@@ -4393,6 +4565,8 @@ export default function App() {
               onImportExternalAssets={importCanvasExternalAssets}
               onPreviewFile={previewCanvasFile}
               onDraftFromNote={(id) => { setCanvasFocused(false); void draftFromCanvasNote(id); }}
+              onDraftFromNodes={(ids) => { setCanvasFocused(false); void draftFromCanvasNodes(ids); }}
+              onHandOffToChat={(payload) => { setCanvasFocused(false); void handOffCanvasPayload(payload); }}
               mcpServers={mcpServers}
               mcpDiscoveredTools={mcpDiscoveredTools}
               onOpenMcpSettings={() => { setSettingsTab("mcp"); setIsSettingsOpen(true); }}

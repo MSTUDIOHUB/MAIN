@@ -4,7 +4,9 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
 const { analyzeStructure, withStructure, structureText, structureMatches } = load("src/lib/canvasStructure.ts");
-const { analyzeReview, editModeCommand } = load("src/lib/canvasStructureReview.ts");
+const {
+  analyzeReview, buildBrokenLinksHandoff, buildReviewFixHandoff, buildStaleDocsHandoff, editModeCommand,
+} = load("src/lib/canvasStructureReview.ts");
 const { readStructure } = load("src/lib/canvasExperiments.ts");
 const { evaluateCanvas } = load("src/lib/canvasCompute.ts");
 const { parseCanvasDocument } = load("src/lib/canvasAnswerMarkdown.ts");
@@ -162,4 +164,55 @@ test("review entry points count methods while TestCase variants count individual
   const quote = structureText(partial, analyzeStructure(partial), "zh");
   assert.match(quote, /1 通过 · 0 失败 · 1 跳过 · 1 未定 · 1 个方法未运行/);
   assert.equal(analyzeReview(partial).failures, null);
+});
+
+test("review handoff builders bundle failed tests, stale docs, and broken links with deduped files", () => {
+  const failingReport = {
+    ...report,
+    summaries: { [names[1]]: "Expected true to equal false\n  at RollsBack line 15" },
+  };
+  const fixNode = { ...ready, report: failingReport };
+  assert.equal(buildReviewFixHandoff(ready, "en"), null);
+  const fix = buildReviewFixHandoff(fixNode, "en");
+  assert.ok(fix);
+  assert.match(fix.prompt, /Game\.App\.Initialize/);
+  assert.match(fix.prompt, /Game\.CoreTests\.RollsBack/);
+  assert.match(fix.prompt, /Expected true to equal false/);
+  assert.deepEqual(fix.filePaths, ["Core/App.cs", "Tests/EditMode/CoreTests.cs", "Core/Entry.cs"]);
+
+  const mdBase = {
+    domain: "markdown",
+    capturedAt: 1000,
+    scope: "docs",
+    revision: "1".repeat(64),
+    skipped: 0,
+    ambiguous: 0,
+    truncated: false,
+    assemblies: [],
+    files: [
+      { path: "docs/guide.md", assembly: null, digest: "a".repeat(64) },
+      { path: "src/app.ts", assembly: null, digest: "b".repeat(64) },
+    ],
+    types: [
+      { file: 0, name: "Guide", line: 1, namespace: "", kind: "doc", arity: 0, methods: [["Overview", 1]], methodHashes: ["h1"] },
+      { file: 1, name: "app.ts", line: 1, namespace: "", kind: "code", arity: 0, methods: [], methodHashes: [] },
+    ],
+    links: [[0, 1, "references", 8, "Overview", ""]],
+    brokenLinks: [{ source: 0, target: "docs/missing.md", reason: "missing_file", line: 14 }],
+  };
+  const mdNow = structuredClone(mdBase);
+  mdNow.revision = "2".repeat(64);
+  mdNow.files[1].digest = "c".repeat(64);
+  const mdReq = { kind: "structure", domain: "markdown", path: "docs", includeExtras: false, relation: "all", baseline: mdBase, snapshot: mdNow };
+  const staleDocs = buildStaleDocsHandoff(mdReq, "zh");
+  assert.ok(staleDocs);
+  assert.match(staleDocs.prompt, /docs\/guide\.md/);
+  assert.match(staleDocs.prompt, /src\/app\.ts:8/);
+  assert.deepEqual(staleDocs.filePaths, ["docs/guide.md", "src/app.ts"]);
+
+  const broken = buildBrokenLinksHandoff(mdReq, "zh");
+  assert.ok(broken);
+  assert.match(broken.prompt, /docs\/guide\.md:L14/);
+  assert.match(broken.prompt, /docs\/missing\.md/);
+  assert.deepEqual(broken.filePaths, ["docs/guide.md"]);
 });

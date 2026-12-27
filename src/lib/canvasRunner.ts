@@ -9,6 +9,8 @@ import type {
 } from "./canvasBoard";
 import {
   collectUpstreamContext,
+  computeCanvasNodeInputHash,
+  isCanvasNodeStale,
   planDownstreamExecution,
   type CanvasUpstreamContext,
 } from "./canvasGraph";
@@ -80,6 +82,7 @@ export interface CanvasNodeRunResult {
   rows?: CanvasTableRow[];
   unavailable: string[];
   imageCount: number;
+  inputHash?: string;
 }
 
 export interface CanvasRunnerDeps {
@@ -166,6 +169,7 @@ export async function runCanvasNodeGeneration(params: RunCanvasNodeParams): Prom
   const settings = resolveCanvasStreamSettings(config, params.modelRef);
   if (!settings.baseUrl || !settings.model) throw new Error("No model is configured for this canvas node.");
 
+  const inputHash = computeCanvasNodeInputHash(board, nodeId);
   const collect = params.deps?.collectContext ?? collectUpstreamContext;
   const context = await collect(board, nodeId, { workspace: params.workspace });
   if (signal?.aborted) throw abortError();
@@ -205,7 +209,7 @@ export async function runCanvasNodeGeneration(params: RunCanvasNodeParams): Prom
   if (failure) throw failure;
   const raw = (result.semanticContent?.trim() || result.content?.trim() || "");
   if (!raw) throw new Error("The model returned no content.");
-  const base = { nodeId, unavailable: context.unavailable, imageCount: context.images.length };
+  const base = { nodeId, unavailable: context.unavailable, imageCount: context.images.length, inputHash };
   if (node.kind === "note") {
     return { ...base, kind: "note", text: raw, markdown: raw };
   }
@@ -217,12 +221,16 @@ export type CanvasNodePatch = Partial<CanvasNoteNode> | Partial<CanvasTableNode>
 
 /** Converts a run result into the patch to apply onto the node (clears lastError). */
 export function canvasRunResultToPatch(result: CanvasNodeRunResult, node?: CanvasNode, now = Date.now()): CanvasNodePatch {
-  if (result.kind === "note") return { markdown: result.markdown ?? result.text, lastRunAt: now, lastError: undefined };
+  const hashPatch = result.inputHash !== undefined ? { lastInputHash: result.inputHash } : {};
+  if (result.kind === "note") {
+    return { markdown: result.markdown ?? result.text, ...hashPatch, lastRunAt: now, lastError: undefined };
+  }
   const retitle = result.title && (!node || !node.title.trim() || node.title === "Table");
   return {
     columns: result.columns,
     rows: result.rows,
     ...(retitle ? { title: result.title } : {}),
+    ...hashPatch,
     lastRunAt: now,
     lastError: undefined,
   };
@@ -235,6 +243,7 @@ export interface RunCanvasCascadeParams {
   applyNodeUpdate: (nodeId: string, patch: CanvasNodePatch) => void;
   startNodeId: string;
   includeSelf?: boolean;
+  staleOnly?: boolean;
   config: AppConfig;
   workspace?: string;
   language: "zh" | "en";
@@ -264,6 +273,12 @@ export async function runCanvasCascade(
     if (!instruction) {
       skipped.push(nodeId);
       params.onNodeStatus?.(nodeId, "skipped", "no prompt");
+      continue;
+    }
+    const isExplicitStart = nodeId === params.startNodeId && Boolean(params.includeSelf);
+    if (params.staleOnly && !isExplicitStart && typeof node.lastRunAt === "number" && !isCanvasNodeStale(board, nodeId)) {
+      skipped.push(nodeId);
+      params.onNodeStatus?.(nodeId, "skipped", "up to date");
       continue;
     }
     params.onNodeStatus?.(nodeId, "running");

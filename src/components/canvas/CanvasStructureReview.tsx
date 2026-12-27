@@ -1,7 +1,10 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { StructureNode } from "../../lib/canvasCompute";
 import { brokenReasonLabels, fileName, isGdscriptStructure, isMarkdownStructure, isTypescriptStructure, typeName } from "../../lib/canvasStructure";
-import { type analyzeReview, changeLabels, MAX_EDITMODE_METHODS, outcomeLabels, outcomeSummary, type ReviewCall } from "../../lib/canvasStructureReview";
+import {
+  buildBrokenLinksHandoff, buildReviewFixHandoff, buildStaleDocsHandoff,
+  type analyzeReview, changeLabels, MAX_EDITMODE_METHODS, outcomeLabels, outcomeSummary, type ReviewCall,
+} from "../../lib/canvasStructureReview";
 import { IconArrowRight, IconCheck, IconClose, IconDiff, IconFileCode, IconRunTests, IconStop, IconTestTube } from "../Icons";
 import { editModeError, useCanvasEditMode } from "./useCanvasEditMode";
 
@@ -15,6 +18,7 @@ interface Props {
   onChange: (patch: Partial<StructureNode>) => void;
   onFocus: (id: number, method?: string) => void;
   onPreview: (path: string, line?: number) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
 }
 type Review = ReturnType<typeof analyzeReview>;
 const time = (ms: number, lang: string) => new Date(ms).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -118,6 +122,11 @@ export default function CanvasStructureReview(props: Props) {
         <IconDiff className="size-4" />
         <strong>{zh ? `疑似过期文档 · ${affectedDocs.length} 篇` : `Potentially stale docs · ${affectedDocs.length}`}</strong>
         <small>{zh ? "关联源码或文档自基线后已变更" : "Linked code or docs changed since baseline"}</small>
+        {props.onHandOffToChat && <button type="button" className="review-run" data-testid="review-handoff-stale-docs"
+          onClick={() => {
+            const payload = buildStaleDocsHandoff(node, language, review);
+            if (payload) props.onHandOffToChat?.(payload);
+          }}>{zh ? "交给主对话同步文档" : "Sync docs in chat"}</button>}
       </div>
       <div className="review-cases">
         {affectedDocs.map(doc => <div className="review-case" key={doc.id}>
@@ -134,6 +143,11 @@ export default function CanvasStructureReview(props: Props) {
       <div className="structure-row">
         <IconClose className="size-4" />
         <strong>{zh ? `断链体检 · ${visibleBroken.length} 处` : `Broken links · ${visibleBroken.length}`}</strong>
+        {props.onHandOffToChat && <button type="button" className="review-run" data-testid="review-handoff-broken-links"
+          onClick={() => {
+            const payload = buildBrokenLinksHandoff(node, language, review);
+            if (payload) props.onHandOffToChat?.(payload);
+          }}>{zh ? "交给主对话修复断链" : "Fix links in chat"}</button>}
       </div>
       <div className="review-cases">
         {visibleBroken.slice(0, 30).map((b, idx) => {
@@ -192,6 +206,13 @@ export default function CanvasStructureReview(props: Props) {
             disabled={!workspace || !names.length || partial || scanning} onClick={() => prepare(names)}>
             <IconRunTests className="size-3.5" />{zh ? `运行 ${count} 项` : `Run ${count}`}
           </button>}
+          {props.onHandOffToChat && related.some(r => r.test.result === "failed") && (
+            <button type="button" className="review-run" data-testid="review-handoff-fix"
+              onClick={() => {
+                const payload = buildReviewFixHandoff(node, language, review, details);
+                if (payload) props.onHandOffToChat?.(payload);
+              }}>{zh ? "交给主对话修复" : "Fix in chat"}</button>
+          )}
           {(stage === "checking" || stage === "running") && <>
             <span role="status" className="review-running"><IconRunTests className="size-3.5" />
               {stage === "checking" ? (zh ? "检查权限…" : "Checking permissions…") : (zh ? "引擎测试中…" : "Running in Editor…")}</span>

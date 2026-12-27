@@ -12,6 +12,7 @@ import {
   IconRefresh, IconSave, IconTrash,
 } from "../Icons";
 import NodePromptBar, { type UpstreamNodeRef } from "./NodePromptBar";
+import type { CanvasUpstreamBudgetSummary } from "../../lib/canvasGraph";
 
 export interface TableNodeCardProps {
   node: CanvasTableNode;
@@ -21,6 +22,9 @@ export interface TableNodeCardProps {
   config: AppConfig;
   upstreamNodes: UpstreamNodeRef[];
   hasDownstream: boolean;
+  stale?: boolean;
+  staleDownstreamCount?: number;
+  budget?: CanvasUpstreamBudgetSummary;
   running: boolean;
   streamPreview?: string;
   canUndo: boolean;
@@ -32,6 +36,7 @@ export interface TableNodeCardProps {
   onRun: (nodeId: string) => void;
   onAbort: (nodeId: string) => void;
   onCascade: (nodeId: string) => void;
+  onCascadeStale?: (nodeId: string) => void;
   onUndo: (nodeId: string) => void;
   onExportJson: (nodeId: string) => void;
   onExportCsv: (nodeId: string) => void;
@@ -127,6 +132,9 @@ const TableNodeCard = memo(function TableNodeCard({
   config,
   upstreamNodes,
   hasDownstream,
+  stale = false,
+  staleDownstreamCount = 0,
+  budget,
   running,
   streamPreview,
   canUndo,
@@ -138,6 +146,7 @@ const TableNodeCard = memo(function TableNodeCard({
   onRun,
   onAbort,
   onCascade,
+  onCascadeStale,
   onUndo,
   onExportJson,
   onExportCsv,
@@ -350,6 +359,11 @@ const TableNodeCard = memo(function TableNodeCard({
             >
               {node.title}
             </h3>
+          )}
+          {stale && !running && (
+            <span className="canvas-stale-badge" data-testid="canvas-stale-badge">
+              {language === "zh" ? "上游已更新" : "Upstream changed"}
+            </span>
           )}
           {node.binding && (
             <span className="canvas-binding-badge" title={node.binding.path}>
@@ -587,6 +601,8 @@ const TableNodeCard = memo(function TableNodeCard({
         config={config}
         language={language}
         hasDownstream={hasDownstream}
+        staleDownstreamCount={staleDownstreamCount}
+        budget={budget}
         running={running}
         canUndo={canUndo}
         onPromptChange={onPromptChange}
@@ -594,6 +610,7 @@ const TableNodeCard = memo(function TableNodeCard({
         onRun={onRun}
         onAbort={onAbort}
         onCascade={onCascade}
+        onCascadeStale={onCascadeStale}
         onUndo={onUndo}
         onExpandPrompt={onExpandPrompt}
       />

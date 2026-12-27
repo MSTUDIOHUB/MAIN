@@ -239,3 +239,9 @@
 .compute-edit label { min-width: 0; }
 .compute-edit input { margin-top: 4px; width: 100%; }
 .compute-edit button { justify-self: end; }
+.compute-project-sub { display: grid; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--surface-border); }
+.compute-project-sub h5 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; font-weight: 550; color: var(--surface-text-muted); }
+.compute-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.compute-secondary-section { display: grid; gap: 10px; }
+.compute-section-divider { display: flex; align-items: center; gap: 8px; color: var(--surface-text-subtle); font-size: 11px; }
+.compute-section-divider::before, .compute-section-divider::after { content: ""; flex: 1; height: 1px; background: var(--surface-border); }

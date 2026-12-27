@@ -9,6 +9,7 @@ import type {
   CanvasToolNode,
 } from "../../lib/canvasBoard";
 import { listCanvasModelOptions } from "../../lib/canvasRunner";
+import type { CanvasUpstreamBudgetSummary } from "../../lib/canvasGraph";
 import { IconArrowUp, IconExpand, IconStop, IconZap } from "../Icons";
 
 export interface UpstreamNodeRef {
@@ -23,6 +24,8 @@ interface NodePromptBarProps {
   config: AppConfig;
   language: "zh" | "en";
   hasDownstream: boolean;
+  staleDownstreamCount?: number;
+  budget?: CanvasUpstreamBudgetSummary;
   running: boolean;
   canUndo: boolean;
   onPromptChange: (nodeId: string, prompt: string) => void;
@@ -30,15 +33,25 @@ interface NodePromptBarProps {
   onRun: (nodeId: string) => void;
   onAbort: (nodeId: string) => void;
   onCascade: (nodeId: string) => void;
+  onCascadeStale?: (nodeId: string) => void;
   onUndo: (nodeId: string) => void;
   onExpandPrompt: (nodeId: string) => void;
 }
+
+const formatChars = (count: number) =>
+  count >= 1000 ? `${(count / 1000).toFixed(count >= 10000 ? 0 : 1)}k` : String(count);
 
 const PROMPT_COPY = {
   zh: {
     refs: (count: number) => `${count} 个上游引用`,
     noRefs: "尚未连接上游节点",
     undo: "撤销",
+    rerunStale: (count: number) => `重跑 ${count} 个过期下游`,
+    truncated: "截断",
+    dropped: "超预算",
+    unsliced: "全文",
+    budgetTotal: (used: number, max: number) => `预估上下文 ~${formatChars(used)} / ${formatChars(max)} 字`,
+    budgetWarn: "部分引用可能截断或超出预算，可为文件设置行切片",
     tablePlaceholder: "描述要创建或修改的表格",
     notePlaceholder: "描述要起草或改写的内容",
     toolPlaceholder: "描述要让外部工具执行的操作（或留空直接按上方所选工具执行）",
@@ -63,6 +76,12 @@ const PROMPT_COPY = {
     refs: (count: number) => `${count} upstream`,
     noRefs: "No upstream nodes connected",
     undo: "Undo",
+    rerunStale: (count: number) => `Rerun ${count} stale`,
+    truncated: "truncated",
+    dropped: "over budget",
+    unsliced: "full",
+    budgetTotal: (used: number, max: number) => `Est. context ~${formatChars(used)} / ${formatChars(max)} chars`,
+    budgetWarn: "Some references may be clipped; set line ranges on files to reduce noise",
     tablePlaceholder: "Describe the table to create or edit",
     notePlaceholder: "Describe content to draft or rewrite",
     toolPlaceholder: "Describe what the external tool should build or export",
@@ -92,6 +111,8 @@ export default function NodePromptBar({
   config,
   language,
   hasDownstream,
+  staleDownstreamCount = 0,
+  budget,
   running,
   canUndo,
   onPromptChange,
@@ -99,6 +120,7 @@ export default function NodePromptBar({
   onRun,
   onAbort,
   onCascade,
+  onCascadeStale,
   onUndo,
   onExpandPrompt,
 }: NodePromptBarProps) {
@@ -106,6 +128,11 @@ export default function NodePromptBar({
   const [refsOpen, setRefsOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
   const options = useMemo(() => listCanvasModelOptions(config), [config]);
+  const budgetById = useMemo(
+    () => new Map((budget?.items ?? []).map(item => [item.nodeId, item])),
+    [budget],
+  );
+  const hasBudgetWarning = Boolean(budget?.anyTruncated || budget?.overBudget);
   // The floating prompt shares the board with the bottom viewport controls.
   const placement = useStore(state => {
     if (!selected) return null;
@@ -163,31 +190,71 @@ export default function NodePromptBar({
               className="canvas-prompt-pill"
               data-testid="canvas-prompt-refs"
               data-active={upstreamNodes.length > 0}
+              data-warning={hasBudgetWarning || undefined}
               aria-expanded={refsOpen}
               onClick={() => setRefsOpen(open => !open)}
             >
               {copy.refs(upstreamNodes.length)}
+              {hasBudgetWarning && <span aria-hidden="true"> · !</span>}
             </button>
             {refsOpen && (
               <div className="canvas-prompt-refs-popover" role="region" aria-label={copy.refs(upstreamNodes.length)}>
                 {upstreamNodes.length === 0 ? (
                   <p className="canvas-prompt-refs-empty">{copy.noRefs}</p>
                 ) : (
-                  <ul className="canvas-prompt-refs-list">
-                    {upstreamNodes.map(({ node: upstream, distance }) => (
-                      <li key={upstream.id} className="canvas-prompt-ref-item">
-                        <span className="canvas-prompt-ref-kind">{copy.kind[upstream.kind]}</span>
-                        <span className="canvas-prompt-ref-title" title={upstream.title}>{upstream.title}</span>
-                        <span className="canvas-prompt-ref-hop">
-                          {distance <= 1 ? copy.direct : copy.hops(distance)}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
+                  <>
+                    <ul className="canvas-prompt-refs-list">
+                      {upstreamNodes.map(({ node: upstream, distance }) => {
+                        const item = budgetById.get(upstream.id);
+                        return (
+                          <li key={upstream.id} className="canvas-prompt-ref-item">
+                            <span className="canvas-prompt-ref-kind">{copy.kind[upstream.kind]}</span>
+                            <span className="canvas-prompt-ref-title" title={upstream.title}>{upstream.title}</span>
+                            {item?.rangeLabel && (
+                              <span className="canvas-prompt-ref-meta" title={item.rangeLabel}>{item.rangeLabel}</span>
+                            )}
+                            {item?.isFileUnsliced && (
+                              <span className="canvas-prompt-ref-meta">{copy.unsliced}</span>
+                            )}
+                            {item && item.estimatedChars > 0 && (
+                              <span className="canvas-prompt-ref-meta">~{formatChars(item.estimatedChars)}</span>
+                            )}
+                            {item?.droppedByBudget && (
+                              <span className="canvas-prompt-ref-warn">{copy.dropped}</span>
+                            )}
+                            {item && !item.droppedByBudget && item.truncated && (
+                              <span className="canvas-prompt-ref-warn">{copy.truncated}</span>
+                            )}
+                            <span className="canvas-prompt-ref-hop">
+                              {distance <= 1 ? copy.direct : copy.hops(distance)}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    {budget && (
+                      <div className="canvas-prompt-refs-footer" data-warning={hasBudgetWarning || undefined}>
+                        <span>{copy.budgetTotal(budget.totalEstimatedChars, budget.maxTotalChars)}</span>
+                        {hasBudgetWarning && <small>{copy.budgetWarn}</small>}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}
           </div>
+
+          {staleDownstreamCount > 0 && onCascadeStale && (
+            <button
+              type="button"
+              className="canvas-prompt-pill canvas-prompt-stale"
+              data-testid="canvas-prompt-cascade-stale"
+              disabled={running}
+              onClick={() => onCascadeStale(node.id)}
+            >
+              {copy.rerunStale(staleDownstreamCount)}
+            </button>
+          )}
 
           {canUndo && (
             <button

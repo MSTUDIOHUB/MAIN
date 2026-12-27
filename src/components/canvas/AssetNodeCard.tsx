@@ -138,7 +138,7 @@ const AssetNodeCard = memo(function AssetNodeCard({
         data-selected={selected}
         onDoubleClick={() => onPreview(node, content)}
       >
-        <Handle type="target" position={Position.Left} aria-hidden="true" />
+        <Handle type="target" position={Position.Left} isConnectable={false} className="canvas-handle-visual-only" aria-hidden="true" />
         <Handle type="source" position={Position.Right} aria-hidden="true" />
 
         <div className="canvas-card-heading">

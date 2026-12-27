@@ -36,14 +36,28 @@ export interface CanvasReplySource {
   blockId?: string;
 }
 
+export interface CanvasNoteBinding {
+  /** Workspace-relative path of the synced Markdown file. */
+  path: string;
+  lastSyncedAt?: number;
+}
+
 export interface CanvasNoteNode extends CanvasNodeBase {
   kind: "note";
   markdown: string;
   source?: CanvasReplySource;
   prompt?: string;
   modelRef?: string;
+  binding?: CanvasNoteBinding;
+  lastInputHash?: string;
   lastRunAt?: number;
   lastError?: string;
+}
+
+export interface CanvasFileRange {
+  startLine: number;
+  endLine: number;
+  symbol?: string;
 }
 
 export interface CanvasFileNode extends CanvasNodeBase {
@@ -51,6 +65,8 @@ export interface CanvasFileNode extends CanvasNodeBase {
   path: string;
   /** Navigate to the import in this snapshot. This never narrows the file binding. */
   referenceLine?: number;
+  /** Optional 1-based inclusive line range slice for upstream context injection. */
+  range?: CanvasFileRange;
 }
 
 export interface CanvasTableColumn {
@@ -79,6 +95,7 @@ export interface CanvasTableNode extends CanvasNodeBase {
   prompt?: string;
   modelRef?: string;
   binding?: CanvasTableBinding;
+  lastInputHash?: string;
   lastRunAt?: number;
   lastError?: string;
 }
@@ -124,6 +141,7 @@ export interface CanvasToolNode extends CanvasNodeBase {
   modelRef?: string;
   outputDir?: string;
   lastOutput?: string;
+  lastInputHash?: string;
   lastRunAt?: number;
   lastError?: string;
 }
@@ -169,6 +187,7 @@ function normalizeToolNode(node: CanvasToolNode): CanvasToolNode {
   const modelRef = optStr(node.modelRef);
   const outputDir = optStr(node.outputDir);
   const lastOutput = optStr(node.lastOutput);
+  const lastInputHash = optStr(node.lastInputHash);
   const lastError = optStr(node.lastError);
   if (
     title === node.title &&
@@ -179,6 +198,7 @@ function normalizeToolNode(node: CanvasToolNode): CanvasToolNode {
     modelRef === node.modelRef &&
     outputDir === node.outputDir &&
     lastOutput === node.lastOutput &&
+    lastInputHash === node.lastInputHash &&
     lastError === node.lastError
   ) {
     return node;
@@ -193,6 +213,7 @@ function normalizeToolNode(node: CanvasToolNode): CanvasToolNode {
     modelRef,
     outputDir,
     lastOutput,
+    lastInputHash,
     lastError,
   };
 }
@@ -261,6 +282,23 @@ export function wouldCreateCanvasCycle(board: CanvasBoard, sourceId: string, tar
   return false;
 }
 
+export function isMarkdownBindingPath(path: string): boolean {
+  const trimmed = path.trim();
+  if (!trimmed || /^(\/|[a-zA-Z]:[\\/]|\\\\)/.test(trimmed)) return false;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  const parts = trimmed.replace(/\\/g, "/").split("/");
+  if (parts.some(segment => !segment || segment === ".." || segment === ".")) return false;
+  return /\.(?:md|markdown)$/i.test(trimmed);
+}
+
+const MAX_VISUAL_EDGE_LABEL = 100;
+
+function normalizeVisualLabel(label?: string): string | undefined {
+  const trimmed = label?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > MAX_VISUAL_EDGE_LABEL ? trimmed.slice(0, MAX_VISUAL_EDGE_LABEL) : trimmed;
+}
+
 function resolveConnection(board: CanvasBoard, sourceId: string, targetId: string, port?: string | null) {
   const source = board.nodes.find(node => node.id === sourceId);
   const target = board.nodes.find(node => node.id === targetId);
@@ -269,9 +307,61 @@ function resolveConnection(board: CanvasBoard, sourceId: string, targetId: strin
     const targetHandle = availableInput(board, source, target, port);
     return targetHandle ? { source: sourceId, target: targetId, targetHandle } : null;
   }
-  if (port || (isLocalNode(source) && !["note", "table", "tool"].includes(target.kind))) return null;
+  if (port) return null;
+  const validConsumer =
+    target.kind === "note" ||
+    target.kind === "table" ||
+    target.kind === "tool" ||
+    (target.kind === "file" && source.kind === "tool");
+  if (!validConsumer) return null;
   if (board.edges.some(edge => edge.source === sourceId && edge.target === targetId)) return null;
   return { source: sourceId, target: targetId };
+}
+
+/** Adds an illustrative visual edge (may loop, never affects data flow or execution). */
+export function addCanvasVisualEdge(
+  board: CanvasBoard,
+  sourceId: string,
+  targetId: string,
+  label?: string,
+): CanvasBoard {
+  const source = board.nodes.find(node => node.id === sourceId);
+  const target = board.nodes.find(node => node.id === targetId);
+  if (!source || !target) return board;
+  const normalized = normalizeVisualLabel(label);
+  const existing = board.visualEdges ?? [];
+  if (existing.some(edge =>
+    edge.source === sourceId &&
+    edge.target === targetId &&
+    (edge.label?.trim() || undefined) === normalized
+  )) {
+    return board;
+  }
+  const edge: CanvasEdge & { label?: string } = {
+    id: createCanvasNodeId(),
+    source: sourceId,
+    target: targetId,
+    ...(normalized ? { label: normalized } : {}),
+  };
+  return { ...board, visualEdges: [...existing, edge] };
+}
+
+export function updateCanvasVisualEdgeLabel(
+  board: CanvasBoard,
+  edgeId: string,
+  label: string,
+): CanvasBoard {
+  const existing = board.visualEdges;
+  if (!existing?.some(edge => edge.id === edgeId)) return board;
+  const normalized = normalizeVisualLabel(label);
+  return {
+    ...board,
+    visualEdges: existing.map(edge => {
+      if (edge.id !== edgeId) return edge;
+      const { label: _old, ...rest } = edge;
+      return normalized ? { ...rest, label: normalized } : rest;
+    }),
+  };
 }
 
 export function canConnectCanvasNodes(board: CanvasBoard, sourceId: string, targetId: string, port?: string | null): boolean {

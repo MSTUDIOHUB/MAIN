@@ -11,15 +11,16 @@ import {
 import { createDefaultAppConfig } from "../../lib/appConfig";
 import type { AppConfig } from "../../lib/appTypes";
 import {
-  addCanvasConnections, addCanvasEdge, canConnectCanvasNodes, canvasFileTitle, canvasRelativeFilePath,
+  addCanvasConnections, addCanvasEdge, addCanvasVisualEdge, canConnectCanvasNodes, canvasFileTitle, canvasRelativeFilePath,
   createAssetNode, createCanvasBoard, createCanvasNodeId, createDefaultTableNode, createDefaultToolNode,
-  createWebNode, duplicateCanvasNode, getCanvasIncomingNodes,
+  createWebNode, duplicateCanvasNode, getCanvasIncomingNodes, isMarkdownBindingPath,
   removeCanvasNodes, updateCanvasNode,
-  type CanvasAssetMeta, type CanvasAssetNode, type CanvasBoard, type CanvasFileNode,
+  type CanvasAssetMeta, type CanvasAssetNode, type CanvasBoard, type CanvasFileNode, type CanvasFileRange,
   type CanvasNode, type CanvasNoteNode, type CanvasPoint, type CanvasTableColumn, type CanvasTableNode,
   type CanvasTableRow, type CanvasToolNode,
   type CanvasWebNode,
 } from "../../lib/canvasBoard";
+import { reloadNoteFromWorkspaceFile, syncNoteToWorkspaceFile } from "../../lib/canvasNoteSync";
 import { pinnedAnswerIds, type CanvasAnswerTarget } from "../../lib/canvasAnswer";
 import { resolveWorkspaceFileDrag, WORKSPACE_FILE_MIME } from "../../lib/workspaceFileDrag";
 import CanvasAnswerView from "./CanvasAnswerView";
@@ -33,7 +34,11 @@ import type { ImportRoute } from "./CanvasImpactPanel";
 import CanvasFocusButton, { type FocusProps } from "./CanvasFocusButton";
 import { buildVisualEdges, visualEdgeTypes } from "./CanvasVisualEdge";
 import MermaidBlock from "../MermaidBlock";
-import { collectUpstreamNodesInOrder, planDownstreamExecution } from "../../lib/canvasGraph";
+import {
+  collectUpstreamNodesInOrder, computeCanvasNodeInputHash, estimateUpstreamBudgets,
+  getStaleCanvasNodeIds, isCanvasNodeStale, planDownstreamExecution,
+  type CanvasUpstreamBudgetSummary,
+} from "../../lib/canvasGraph";
 import {
   canvasRunResultToPatch, runCanvasNodeGeneration,
   type CanvasNodePatch,
@@ -52,7 +57,7 @@ import {
 } from "../../lib/mcpClient";
 import {
   IconCalculate, IconRelations, IconStructure, IconCanvas, IconCheck, IconChevronDown, IconClose, IconConversation, IconEdit, IconExpand, IconExternalLink, IconFile, IconFileCode, IconFolder,
-  IconFileTable, IconFileText, IconGlobe, IconImageIcon, IconPlus,
+  IconFileTable, IconFileText, IconGlobe, IconImageIcon, IconPlus, IconRefresh, IconSave,
   IconStop, IconTool, IconTrash, IconConnector, IconMinus, IconNote, IconPan, IconPaperclip, IconTableGrid,
 } from "../Icons";
 import MarkdownRenderer from "../MarkdownRenderer";
@@ -97,6 +102,8 @@ export interface CanvasWorkspaceProps extends FocusProps {
   onImportExternalAssets?: () => Promise<CanvasAssetMeta[]>;
   onPreviewFile: (path: string, line?: number) => void;
   onDraftFromNote: (nodeId: string) => void;
+  onDraftFromNodes?: (nodeIds: string[]) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
   mcpServers?: MCPServer[];
   mcpDiscoveredTools?: MCPTool[];
   onOpenMcpSettings?: () => void;
@@ -193,6 +200,9 @@ interface FlowNodeData extends Record<string, unknown> {
   allLinksAreFiles: boolean;
   upstreamNodes: UpstreamNodeRef[];
   hasDownstream: boolean;
+  stale: boolean;
+  staleDownstreamCount: number;
+  budget?: CanvasUpstreamBudgetSummary;
   running: boolean;
   streamPreview?: string;
   canUndo: boolean;
@@ -208,6 +218,8 @@ type Modal =
   | { type: "links"; noteId: string }
   | { type: "web"; node: CanvasWebNode | null; position?: XYPosition }
   | { type: "bind-table"; nodeId: string }
+  | { type: "bind-note"; nodeId: string }
+  | { type: "visual-edge"; sourceId: string; targetId: string }
   | { type: "expand-table"; nodeId: string }
   | { type: "expand-prompt"; nodeId: string }
   | { type: "preview-asset"; node: CanvasAssetNode; content: CanvasAssetContent | null }
@@ -357,7 +369,12 @@ interface CardActionsValue {
   onRunAi: (id: string) => void;
   onAbortAi: (id: string) => void;
   onCascadeFromBar: (id: string) => void;
+  onCascadeStale: (id: string) => void;
   onUndoAi: (id: string) => void;
+  onBindNote: (id: string) => void;
+  onSyncNote: (id: string) => void;
+  onReloadNote: (id: string) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
   onExportTableJson: (id: string) => void;
   onExportTableCsv: (id: string) => void;
   onBindTable: (id: string) => void;
@@ -422,17 +439,18 @@ const FileCard = memo(function FileCard({
   }, [isImage, workspace, node.path]);
 
   const title = `${copy.rename} ${node.title}`;
-  const code = node.referenceLine !== undefined && node.path.endsWith(".cs");
+  const code = (node.referenceLine !== undefined || node.range !== undefined) && /\.(cs|gd|ts|tsx|js|jsx|mjs|cjs)$/i.test(node.path);
   const split = node.path.lastIndexOf("/") + 1;
+  const openLine = node.range?.startLine ?? node.referenceLine;
   return (
     <article
       className="canvas-card canvas-file-card"
       data-testid="canvas-file-card"
       data-canvas-node={node.id}
       data-selected={selected}
-      onDoubleClick={() => onPreview(node.path, node.referenceLine)}
+      onDoubleClick={() => onPreview(node.path, openLine)}
     >
-      <Handle type="target" position={Position.Left} aria-hidden="true" />
+      <Handle type="target" position={Position.Left} isConnectable={false} className="canvas-handle-visual-only" aria-hidden="true" />
       <Handle type="source" position={Position.Right} aria-hidden="true" />
       <div className="canvas-card-heading">
         <span className="canvas-card-icon" title={copy.file} aria-hidden="true">
@@ -453,10 +471,15 @@ const FileCard = memo(function FileCard({
           <img className="canvas-file-thumb" src={thumbUrl} alt={node.title} draggable={false} />
         </div>
       )}
-      {code ? <p className="canvas-file-path canvas-code-path" title={`${node.path}:${node.referenceLine}`}>
+      {code ? <p className="canvas-file-path canvas-code-path" title={`${node.path}${openLine ? `:${openLine}` : ""}`}>
         {split > 0 && <span dir="rtl"><bdi dir="ltr">{node.path.slice(0, split)}</bdi></span>}
-        <span><span>{node.path.slice(split)}</span><b>:{node.referenceLine}</b></span>
-      </p> : <p className="canvas-file-path" title={node.path}>{node.path}{node.referenceLine && `:${node.referenceLine}`}</p>}
+        <span><span>{node.path.slice(split)}</span>{openLine && <b>:{openLine}</b>}</span>
+      </p> : <p className="canvas-file-path" title={node.path}>{node.path}{openLine && `:${openLine}`}</p>}
+      {node.range && (
+        <span className="canvas-file-range-badge" data-testid="canvas-file-range-badge" title={node.range.symbol || undefined}>
+          L{node.range.startLine}-{node.range.endLine}{node.range.symbol ? ` · ${node.range.symbol}` : ""}
+        </span>
+      )}
       <div className="canvas-card-actions" onDoubleClick={event => event.stopPropagation()}>
         <ActionButton label={title} onClick={() => onEdit(node)}><IconEdit className="canvas-glyph" aria-hidden="true" /></ActionButton>
         {/\.(cs|asmdef)$/.test(node.path) && <ActionButton label={actions.language === "zh" ? "查看代码结构" : "Explore code structure"}
@@ -469,7 +492,7 @@ const FileCard = memo(function FileCard({
           onClick={() => actions.onStructure(node.path, "markdown")}><IconStructure className="canvas-glyph" /></ActionButton>}
         {isImpactPath(node.path) && <ActionButton label={actions.language === "zh" ? "分析依赖" : "Analyze dependencies"}
           onClick={() => actions.onAnalyze(node.path)}><IconRelations className="canvas-glyph" /></ActionButton>}
-        <ActionButton label={`${copy.openFile} ${node.title}`} onClick={() => onPreview(node.path, node.referenceLine)}>
+        <ActionButton label={`${copy.openFile} ${node.title}`} onClick={() => onPreview(node.path, openLine)}>
           <IconExternalLink className="canvas-glyph" aria-hidden="true" />
         </ActionButton>
       </div>
@@ -489,11 +512,11 @@ const NoteCard = memo(function NoteCard({
   actions: CardActionsValue;
 }) {
   const {
-    copy, language, config, onSelect, onEdit, onDraft, onViewLinks, onUpdateNode, onResizeNode,
-    onPromptChange, onModelChange, onRunAi, onAbortAi, onCascadeFromBar, onUndoAi, onExpandPrompt,
-    autoEditNoteId, onConsumeAutoEdit,
+    copy, language, config, canImportFiles, onSelect, onEdit, onDraft, onViewLinks, onUpdateNode, onResizeNode,
+    onPromptChange, onModelChange, onRunAi, onAbortAi, onCascadeFromBar, onCascadeStale, onUndoAi, onExpandPrompt,
+    onSyncNote, onReloadNote, autoEditNoteId, onConsumeAutoEdit,
   } = actions;
-  const { linkedCount, allLinksAreFiles, upstreamNodes, hasDownstream, running, streamPreview, canUndo } = data;
+  const { linkedCount, allLinksAreFiles, upstreamNodes, hasDownstream, stale, staleDownstreamCount, budget, running, streamPreview, canUndo } = data;
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(node.title);
   const [editingBody, setEditingBody] = useState(false);
@@ -585,6 +608,11 @@ const NoteCard = memo(function NoteCard({
               {node.title}
             </h3>
           )}
+          {stale && !running && (
+            <span className="canvas-stale-badge" data-testid="canvas-stale-badge">
+              {language === "zh" ? "上游已更新" : "Upstream changed"}
+            </span>
+          )}
           <span onDoubleClick={event => event.stopPropagation()}>
             <ActionButton label={`${copy.select} ${node.title}`} pressed={selected} onClick={() => onSelect(node.id)}>
               {selected ? <IconCheck className="canvas-glyph" aria-hidden="true" /> : <span className="canvas-check-outline" aria-hidden="true" />}
@@ -630,6 +658,23 @@ const NoteCard = memo(function NoteCard({
               : displayBody || copy.noBody}
           </div>
         )}
+        {node.binding && (
+          <div className="canvas-note-binding-bar nodrag nopan nokey" data-testid="canvas-note-binding-bar">
+            <span className="canvas-binding-badge" title={node.binding.path}>{node.binding.path}</span>
+            {canImportFiles && (
+              <span className="canvas-note-binding-actions">
+                <button type="button" className="canvas-mini-button" onClick={event => { event.stopPropagation(); onSyncNote(node.id); }}>
+                  <IconSave className="canvas-glyph-sm" aria-hidden="true" />
+                  <span>{language === "zh" ? "同步" : "Sync"}</span>
+                </button>
+                <button type="button" className="canvas-mini-button" onClick={event => { event.stopPropagation(); onReloadNote(node.id); }}>
+                  <IconRefresh className="canvas-glyph-sm" aria-hidden="true" />
+                  <span>{language === "zh" ? "重载" : "Reload"}</span>
+                </button>
+              </span>
+            )}
+          </div>
+        )}
         <div className="canvas-card-actions" onDoubleClick={event => event.stopPropagation()}>
           {linkedCount > 0 && (
             <button type="button" className="canvas-card-primary canvas-card-links nodrag nopan nokey" aria-haspopup="dialog"
@@ -649,6 +694,8 @@ const NoteCard = memo(function NoteCard({
         config={config}
         language={language}
         hasDownstream={hasDownstream}
+        staleDownstreamCount={staleDownstreamCount}
+        budget={budget}
         running={running}
         canUndo={canUndo}
         onPromptChange={onPromptChange}
@@ -656,6 +703,7 @@ const NoteCard = memo(function NoteCard({
         onRun={onRunAi}
         onAbort={onAbortAi}
         onCascade={onCascadeFromBar}
+        onCascadeStale={onCascadeStale}
         onUndo={onUndoAi}
         onExpandPrompt={onExpandPrompt}
       />
@@ -678,6 +726,9 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
         config={actions.config}
         upstreamNodes={data.upstreamNodes}
         hasDownstream={data.hasDownstream}
+        stale={data.stale}
+        staleDownstreamCount={data.staleDownstreamCount}
+        budget={data.budget}
         running={data.running}
         streamPreview={data.streamPreview}
         canUndo={data.canUndo}
@@ -689,6 +740,7 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
         onRun={actions.onRunAi}
         onAbort={actions.onAbortAi}
         onCascade={actions.onCascadeFromBar}
+        onCascadeStale={actions.onCascadeStale}
         onUndo={actions.onUndoAi}
         onExportJson={actions.onExportTableJson}
         onExportCsv={actions.onExportTableCsv}
@@ -743,6 +795,9 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
         discoveredTools={actions.discoveredTools}
         upstreamNodes={data.upstreamNodes}
         hasDownstream={data.hasDownstream}
+        stale={data.stale}
+        staleDownstreamCount={data.staleDownstreamCount}
+        budget={data.budget}
         running={data.running}
         streamPreview={data.streamPreview}
         canUndo={data.canUndo}
@@ -754,6 +809,7 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
         onRun={actions.onRunAi}
         onAbort={actions.onAbortAi}
         onCascade={actions.onCascadeFromBar}
+        onCascadeStale={actions.onCascadeStale}
         onUndo={actions.onUndoAi}
         onExpandPrompt={actions.onExpandPrompt}
         onDraft={actions.onDraft}
@@ -770,7 +826,8 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
   if (isLocalNode(node)) return data.frame ? <ComputeNodeCard frame={data.frame} language={actions.language}
     workspace={actions.workspace} selected={selected} onUpdate={actions.onUpdateNode} onDraft={actions.onDraft}
     onEdit={actions.onEdit} onPreview={actions.onPreview} startScan={actions.startScanId === node.id}
-    onExpand={actions.onExpandRoute} onExpandStructure={actions.onExpandStructure} onAddZeroCheck={actions.onAddZeroCheck} /> : null;
+    onExpand={actions.onExpandRoute} onExpandStructure={actions.onExpandStructure} onAddZeroCheck={actions.onAddZeroCheck}
+    onHandOffToChat={actions.onHandOffToChat} /> : null;
 
   return <NoteCard node={node} data={data} selected={selected} actions={actions} />;
 });
@@ -813,20 +870,42 @@ function CanvasDialog({ title, copy, onClose, wide, children }: {
   );
 }
 
-function EditCardDialog({ node, copy, onClose, onSave }: {
+function EditCardDialog({ node, copy, language, onClose, onSave }: {
   node: CanvasNode | null;
   copy: Copy;
+  language: "zh" | "en";
   onClose: () => void;
-  onSave: (title: string, markdown: string) => void;
+  onSave: (title: string, markdown: string, range?: CanvasFileRange) => void;
 }) {
   const isNote = !node || node.kind === "note";
+  const isFile = node?.kind === "file";
+  const zh = language === "zh";
   const [title, setTitle] = useState(node?.title || "");
   const [markdown, setMarkdown] = useState(node?.kind === "note" ? node.markdown : "");
   const [preview, setPreview] = useState(false);
+  const [startLine, setStartLine] = useState(node?.kind === "file" && node.range ? String(node.range.startLine) : "");
+  const [endLine, setEndLine] = useState(node?.kind === "file" && node.range ? String(node.range.endLine) : "");
+  const [symbol, setSymbol] = useState(node?.kind === "file" && node.range?.symbol ? node.range.symbol : "");
+  const [rangeError, setRangeError] = useState("");
   const inputId = useId();
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    onSave(title.trim() || node?.title || copy.noteTitle, markdown);
+    let parsedRange: CanvasFileRange | undefined;
+    if (isFile) {
+      const sRaw = startLine.trim();
+      const eRaw = endLine.trim();
+      if (sRaw || eRaw) {
+        const s = Number(sRaw);
+        const e = Number(eRaw);
+        if (!Number.isInteger(s) || !Number.isInteger(e) || s < 1 || e < s || e > 1_048_577) {
+          setRangeError(zh ? "请输入有效的起止行号（起始 ≥ 1 且结束 ≥ 起始）。" : "Enter valid 1-based line bounds (end ≥ start ≥ 1).");
+          return;
+        }
+        const sym = symbol.trim();
+        parsedRange = { startLine: s, endLine: e, ...(sym ? { symbol: sym.slice(0, 160) } : {}) };
+      }
+    }
+    onSave(title.trim() || node?.title || copy.noteTitle, markdown, parsedRange);
   };
   return (
     <CanvasDialog title={node ? (isNote ? copy.edit : copy.rename) : copy.newNote} copy={copy} onClose={onClose}>
@@ -840,6 +919,33 @@ function EditCardDialog({ node, copy, onClose, onSave }: {
           value={title}
           onChange={event => setTitle(event.target.value)}
         />
+        {isFile && (
+          <div className="canvas-file-range-editor">
+            <div className="canvas-file-range-head">
+              <span>{zh ? "上下文切片行范围（可选）" : "Context slice line range (optional)"}</span>
+              {(startLine || endLine || symbol) && (
+                <button type="button" className="canvas-mini-button" onClick={() => { setStartLine(""); setEndLine(""); setSymbol(""); setRangeError(""); }}>
+                  {zh ? "清除切片" : "Clear slice"}
+                </button>
+              )}
+            </div>
+            <div className="canvas-file-range-grid">
+              <label>{zh ? "起始行" : "Start line"}
+                <input type="number" min={1} max={1048577} className="canvas-input" data-testid="file-range-start"
+                  value={startLine} onChange={e => { setStartLine(e.target.value); setRangeError(""); }} placeholder="1" />
+              </label>
+              <label>{zh ? "结束行" : "End line"}
+                <input type="number" min={1} max={1048577} className="canvas-input" data-testid="file-range-end"
+                  value={endLine} onChange={e => { setEndLine(e.target.value); setRangeError(""); }} placeholder="120" />
+              </label>
+              <label>{zh ? "符号/标题名" : "Symbol / heading"}
+                <input type="text" maxLength={160} className="canvas-input" data-testid="file-range-symbol"
+                  value={symbol} onChange={e => setSymbol(e.target.value)} placeholder="handleSubmit" />
+              </label>
+            </div>
+            {rangeError && <p className="canvas-inline-error" role="alert">{rangeError}</p>}
+          </div>
+        )}
         {isNote && (
           <>
             <div className="canvas-editor-switch">
@@ -1081,6 +1187,101 @@ function BindTableDialog({ node, copy, onClose, onBind, onUnbind }: {
             onClick={() => submitBinding(true)}
           >
             {copy.bindAndSync}
+          </button>
+        </footer>
+      </form>
+    </CanvasDialog>
+  );
+}
+
+function BindNoteDialog({ node, language, copy, onClose, onBind, onUnbind }: {
+  node: CanvasNoteNode;
+  language: "zh" | "en";
+  copy: Copy;
+  onClose: () => void;
+  onBind: (path: string, mode: "bind-only" | "write" | "load") => void;
+  onUnbind: () => void;
+}) {
+  const zh = language === "zh";
+  const [path, setPath] = useState(node.binding?.path ?? `docs/${slugifyFilename(node.title, "note")}.md`);
+  const [validationError, setValidationError] = useState("");
+  const pathId = useId();
+  const submit = (mode: "bind-only" | "write" | "load") => {
+    const trimmed = path.trim();
+    if (!isMarkdownBindingPath(trimmed)) {
+      setValidationError(zh ? "请输入有效的项目相对 .md 或 .markdown 路径。" : "Enter a valid relative .md or .markdown path.");
+      return;
+    }
+    setValidationError("");
+    onBind(trimmed, mode);
+  };
+  return (
+    <CanvasDialog title={zh ? "绑定项目 Markdown 文件" : "Bind workspace Markdown file"} copy={copy} onClose={onClose}>
+      <form className="canvas-dialog-form" onSubmit={e => { e.preventDefault(); submit("bind-only"); }}>
+        <label htmlFor={pathId}>{copy.bindPathLabel}</label>
+        <input id={pathId} className="canvas-input" data-initial-focus value={path} placeholder="docs/notes.md"
+          onChange={e => { setPath(e.target.value); if (validationError) setValidationError(""); }} />
+        {validationError && <p className="canvas-inline-error" role="alert">{validationError}</p>}
+        <footer className="canvas-dialog-footer">
+          {node.binding && <button type="button" className="canvas-button" onClick={onUnbind}>{copy.unbind}</button>}
+          <span className="canvas-spacer" />
+          <button type="button" className="canvas-button" onClick={onClose}>{copy.cancel}</button>
+          <button type="submit" className="canvas-button" disabled={!path.trim()}>{copy.bindSave}</button>
+          <button type="button" className="canvas-button" disabled={!path.trim()} onClick={() => submit("load")}>
+            {zh ? "绑定并载入" : "Bind & load"}
+          </button>
+          <button type="button" className="canvas-button canvas-button-primary" disabled={!path.trim()} onClick={() => submit("write")}>
+            {zh ? "绑定并写入" : "Bind & write"}
+          </button>
+        </footer>
+      </form>
+    </CanvasDialog>
+  );
+}
+
+function VisualEdgeDialog({ nodes, initialSourceId, initialTargetId, language, copy, onClose, onAdd }: {
+  nodes: CanvasNode[];
+  initialSourceId: string;
+  initialTargetId: string;
+  language: "zh" | "en";
+  copy: Copy;
+  onClose: () => void;
+  onAdd: (sourceId: string, targetId: string, label: string) => void;
+}) {
+  const zh = language === "zh";
+  const [sourceId, setSourceId] = useState(initialSourceId || nodes[0]?.id || "");
+  const [targetId, setTargetId] = useState(
+    initialTargetId || nodes.find(n => n.id !== (initialSourceId || nodes[0]?.id))?.id || nodes[0]?.id || "",
+  );
+  const [label, setLabel] = useState("");
+  return (
+    <CanvasDialog title={zh ? "添加说明连线" : "Add illustrative link"} copy={copy} onClose={onClose}>
+      <form className="canvas-dialog-form" onSubmit={e => { e.preventDefault(); if (sourceId && targetId) onAdd(sourceId, targetId, label); }}>
+        <p className="canvas-picker-status">
+          {zh ? "说明连线仅作结构标注，不会触发 AI 上下文传递或执行环检测。" : "Illustrative links are visual annotations only and never pass context or cause execution cycles."}
+        </p>
+        <label>{zh ? "起点节点" : "From"}
+          <select className="canvas-input" value={sourceId} onChange={e => setSourceId(e.target.value)}>
+            {nodes.map(n => <option key={n.id} value={n.id}>{n.title}</option>)}
+          </select>
+        </label>
+        <label>{zh ? "终点节点" : "To"}
+          <select className="canvas-input" value={targetId} onChange={e => setTargetId(e.target.value)}>
+            {nodes.map(n => <option key={n.id} value={n.id}>{n.title}</option>)}
+          </select>
+        </label>
+        <label>{zh ? "连线说明（可选，最多 100 字）" : "Label (optional, max 100 chars)"}
+          <input className="canvas-input" data-initial-focus maxLength={100} value={label}
+            onChange={e => setLabel(e.target.value)} placeholder={zh ? "例如：依赖 / 调用 / 同步到" : "e.g. depends on / syncs to"} />
+        </label>
+        <footer className="canvas-dialog-footer">
+          <button type="button" className="canvas-button" onClick={() => { setSourceId(targetId); setTargetId(sourceId); }}>
+            {zh ? "交换方向" : "Swap"}
+          </button>
+          <span className="canvas-spacer" />
+          <button type="button" className="canvas-button" onClick={onClose}>{copy.cancel}</button>
+          <button type="submit" className="canvas-button canvas-button-primary" disabled={!sourceId || !targetId}>
+            {copy.add}
           </button>
         </footer>
       </form>
@@ -1452,9 +1653,11 @@ function applyToolRunResult(
   result: CanvasToolRunResult,
   runAt: number,
   artifactIds: readonly string[],
+  inputHash?: string,
 ): CanvasBoard {
   let nextBoard = updateCanvasNode(board, toolNodeId, {
     lastOutput: result.summary || result.rawOutput,
+    ...(inputHash !== undefined ? { lastInputHash: inputHash } : {}),
     lastRunAt: runAt,
     lastError: undefined,
   });
@@ -1490,7 +1693,8 @@ function applyToolRunResult(
 function CanvasSurface({
   board, boardName, workspace = "", config, language, canImportFiles, saving, error, onRetry,
   isDraft, onOpenLibrary,
-  onChange, onImportFiles, onImportExternalAssets = DEFAULT_IMPORT_ASSETS, onPreviewFile, onDraftFromNote,
+  onChange, onImportFiles, onImportExternalAssets = DEFAULT_IMPORT_ASSETS, onPreviewFile,
+  onDraftFromNote, onDraftFromNodes, onHandOffToChat,
   mcpServers, mcpDiscoveredTools, onOpenMcpSettings,
   location, answerTarget, onShowOriginal, focused, canFocus, onFocusChange, sessionTitle, filesVisible, onToggleFiles,
 }: LoadedCanvasProps) {
@@ -1580,24 +1784,32 @@ function CanvasSurface({
   const frames = useMemo(() => evaluateCanvas(board, previousFrames.current), [board.nodes, board.edges]);
   useLayoutEffect(() => { previousFrames.current = frames; }, [frames]);
 
+  const staleNodeIds = useMemo(() => getStaleCanvasNodeIds(board, frames), [board, frames]);
+
   const nodeGraphMeta = useMemo(() => {
     const map = new Map<string, {
       linkedCount: number;
       allLinksAreFiles: boolean;
       upstreamNodes: UpstreamNodeRef[];
       hasDownstream: boolean;
+      stale: boolean;
+      staleDownstreamCount: number;
+      budget?: CanvasUpstreamBudgetSummary;
     }>();
     for (const node of board.nodes) {
       const incoming = getCanvasIncomingNodes(board, node.id);
       const allLinksAreFiles = incoming.length > 0 && incoming.every(item => item.kind === "file");
-      const upstreamNodes = (node.kind === "table" || node.kind === "note" || node.kind === "tool")
-        ? collectUpstreamNodesInOrder(board, node.id)
-        : [];
-      const hasDownstream = planDownstreamExecution(board, node.id, false).length > 0;
-      map.set(node.id, { linkedCount: incoming.length, allLinksAreFiles, upstreamNodes, hasDownstream });
+      const isRunnable = node.kind === "table" || node.kind === "note" || node.kind === "tool";
+      const upstreamNodes = isRunnable ? collectUpstreamNodesInOrder(board, node.id) : [];
+      const downstreamPlan = planDownstreamExecution(board, node.id, false);
+      const hasDownstream = downstreamPlan.length > 0;
+      const stale = staleNodeIds.has(node.id);
+      const staleDownstreamCount = downstreamPlan.filter(id => staleNodeIds.has(id)).length;
+      const budget = isRunnable ? estimateUpstreamBudgets(board, node.id, { frames }) : undefined;
+      map.set(node.id, { linkedCount: incoming.length, allLinksAreFiles, upstreamNodes, hasDownstream, stale, staleDownstreamCount, budget });
     }
     return map;
-  }, [board]);
+  }, [board, frames, staleNodeIds]);
 
   useLayoutEffect(() => {
     setNodes(current => {
@@ -1609,6 +1821,8 @@ function CanvasSurface({
           allLinksAreFiles: false,
           upstreamNodes: [],
           hasDownstream: false,
+          stale: false,
+          staleDownstreamCount: 0,
         };
         const running = Boolean(runningNodes[node.id]);
         const streamPreview = streamPreviews[node.id];
@@ -1635,6 +1849,9 @@ function CanvasSurface({
           && previous.data.allLinksAreFiles === meta.allLinksAreFiles
           && previous.data.upstreamNodes === meta.upstreamNodes
           && previous.data.hasDownstream === meta.hasDownstream
+          && previous.data.stale === meta.stale
+          && previous.data.staleDownstreamCount === meta.staleDownstreamCount
+          && previous.data.budget === meta.budget
           && previous.data.running === running
           && previous.data.streamPreview === streamPreview
           && previous.data.canUndo === canUndo
@@ -1656,6 +1873,9 @@ function CanvasSurface({
             allLinksAreFiles: meta.allLinksAreFiles,
             upstreamNodes: meta.upstreamNodes,
             hasDownstream: meta.hasDownstream,
+            stale: meta.stale,
+            staleDownstreamCount: meta.staleDownstreamCount,
+            budget: meta.budget,
             running,
             streamPreview,
             canUndo,
@@ -1928,9 +2148,10 @@ function CanvasSurface({
       const latestNode = boardRef.current.nodes.find(n => n.id === nodeId);
       if (latestNode) saveUndoSnapshot(latestNode);
       const runAt = Date.now();
+      const inputHash = computeCanvasNodeInputHash(boardRef.current, nodeId);
       const artifactIds = result.producedArtifacts.map(() => createCanvasNodeId());
-      boardRef.current = applyToolRunResult(boardRef.current, nodeId, result, runAt, artifactIds);
-      onChange(current => applyToolRunResult(current, nodeId, result, runAt, artifactIds));
+      boardRef.current = applyToolRunResult(boardRef.current, nodeId, result, runAt, artifactIds, inputHash);
+      onChange(current => applyToolRunResult(current, nodeId, result, runAt, artifactIds, inputHash));
       return true;
     }
 
@@ -2023,7 +2244,7 @@ function CanvasSurface({
     }
   }, [cascadeProgress]);
 
-  const runCascade = useCallback((startNodeId: string, includeSelf: boolean) => {
+  const runCascade = useCallback((startNodeId: string, includeSelf: boolean, staleOnly = false) => {
     const plan = planDownstreamExecution(boardRef.current, startNodeId, includeSelf);
     if (!plan.length) return;
     cascadeControllerRef.current?.abort();
@@ -2048,7 +2269,12 @@ function CanvasSurface({
           node.kind === "tool"
             ? Boolean(node.prompt?.trim() || node.toolName?.trim())
             : (node.kind === "note" || node.kind === "table") && Boolean(node.prompt?.trim());
-        if (!runnable) {
+        const isExplicitStart = nodeId === startNodeId && includeSelf;
+        const upToDate = staleOnly && !isExplicitStart &&
+          (node.kind === "note" || node.kind === "table" || node.kind === "tool") &&
+          typeof node.lastRunAt === "number" &&
+          !isCanvasNodeStale(boardRef.current, nodeId);
+        if (!runnable || upToDate) {
           finished += 1;
           setCascadeProgress(prev => prev ? { ...prev, completed: finished } : null);
           continue;
@@ -2105,6 +2331,42 @@ function CanvasSurface({
     );
     runCascade(nodeId, hasPrompt);
   }, [runCascade]);
+
+  const onCascadeStale = useCallback((nodeId: string) => {
+    runCascade(nodeId, false, true);
+  }, [runCascade]);
+
+  const onBindNote = useCallback((nodeId: string) => {
+    setModal({ type: "bind-note", nodeId });
+  }, []);
+
+  const onSyncNote = useCallback((nodeId: string) => {
+    const node = boardRef.current.nodes.find(n => n.id === nodeId);
+    if (!node || node.kind !== "note" || !node.binding || !workspace) return;
+    setImportError("");
+    void syncNoteToWorkspaceFile(node, workspace)
+      .then(lastSyncedAt => {
+        onChange(current => updateCanvasNode(current, nodeId, {
+          binding: { ...node.binding!, lastSyncedAt },
+        }));
+      })
+      .catch(err => setImportError(err instanceof Error ? err.message : String(err)));
+  }, [workspace, onChange]);
+
+  const onReloadNote = useCallback((nodeId: string) => {
+    const node = boardRef.current.nodes.find(n => n.id === nodeId);
+    if (!node || node.kind !== "note" || !node.binding || !workspace) return;
+    setImportError("");
+    void reloadNoteFromWorkspaceFile(node, workspace)
+      .then(({ markdown, loadedAt }) => {
+        saveUndoSnapshot(node);
+        onChange(current => updateCanvasNode(current, nodeId, {
+          markdown,
+          binding: { ...node.binding!, lastSyncedAt: loadedAt },
+        }));
+      })
+      .catch(err => setImportError(err instanceof Error ? err.message : String(err)));
+  }, [workspace, onChange, saveUndoSnapshot]);
 
   const onExportTableJson = useCallback((nodeId: string) => {
     const node = boardRef.current.nodes.find(n => n.id === nodeId);
@@ -2337,7 +2599,8 @@ function CanvasSurface({
     startScanId, onAnalyze, onStructure, onAddZeroCheck, onExpandStructure, onExpandRoute,
     onSelect, onEdit, onPreview: onPreviewFile, onDraft: onDraftFromNote, onViewLinks,
     onUpdateNode, onResizeNode, onPromptChange, onModelChange,
-    onRunAi, onAbortAi, onCascadeFromBar, onUndoAi,
+    onRunAi, onAbortAi, onCascadeFromBar, onCascadeStale, onUndoAi,
+    onBindNote, onSyncNote, onReloadNote, onHandOffToChat,
     onExportTableJson, onExportTableCsv, onBindTable, onSyncTable, onReloadTable,
     onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset,
     onRefreshWeb: fetchWebNode, onEditWebUrl, onPreviewWeb,
@@ -2348,7 +2611,8 @@ function CanvasSurface({
     startScanId, onAnalyze, onStructure, onAddZeroCheck, onExpandStructure, onExpandRoute,
     onSelect, onEdit, onPreviewFile, onDraftFromNote, onViewLinks,
     onUpdateNode, onResizeNode, onPromptChange, onModelChange,
-    onRunAi, onAbortAi, onCascadeFromBar, onUndoAi,
+    onRunAi, onAbortAi, onCascadeFromBar, onCascadeStale, onUndoAi,
+    onBindNote, onSyncNote, onReloadNote, onHandOffToChat,
     onExportTableJson, onExportTableCsv, onBindTable, onSyncTable, onReloadTable,
     onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset,
     fetchWebNode, onEditWebUrl, onPreviewWeb,
@@ -2397,12 +2661,15 @@ function CanvasSurface({
     setSelectedEdges(new Set());
   };
 
-  const saveCard = (node: CanvasNode | null, title: string, markdown: string, position?: XYPosition) => {
+  const saveCard = (node: CanvasNode | null, title: string, markdown: string, position?: XYPosition, range?: CanvasFileRange) => {
     if (node) {
       onChange(current => ({
         ...current,
         nodes: current.nodes.map(item =>
-          item.id !== node.id ? item : item.kind === "note" ? { ...item, title, markdown } : { ...item, title }),
+          item.id !== node.id ? item
+            : item.kind === "note" ? { ...item, title, markdown }
+            : item.kind === "file" ? { ...item, title, ...(range ? { range } : { range: undefined }) }
+            : { ...item, title }),
       }));
     } else {
       const id = createCanvasNodeId();
@@ -2573,6 +2840,23 @@ function CanvasSurface({
       case "run-cascade":
         runCascade(action.nodeId, false);
         break;
+      case "run-cascade-stale":
+        onCascadeStale(action.nodeId);
+        break;
+      case "add-visual-edge": {
+        const other = boardRef.current.nodes.find(n => n.id !== action.nodeId)?.id ?? "";
+        setModal({ type: "visual-edge", sourceId: action.nodeId, targetId: other });
+        break;
+      }
+      case "bind-note":
+        onBindNote(action.nodeId);
+        break;
+      case "sync-note":
+        onSyncNote(action.nodeId);
+        break;
+      case "reload-note":
+        onReloadNote(action.nodeId);
+        break;
       case "send-to-chat":
         onDraftFromNote(action.nodeId);
         break;
@@ -2615,7 +2899,8 @@ function CanvasSurface({
       }
     }
   }, [
-    onAnalyze, onStructure, createNoteAt, createTableAt, createToolAt, startAssetPicker, startPicker, onRunAi, runCascade, onDraftFromNote,
+    onAnalyze, onStructure, createNoteAt, createTableAt, createToolAt, startAssetPicker, startPicker, onRunAi, runCascade, onCascadeStale, onDraftFromNote,
+    onBindNote, onSyncNote, onReloadNote,
     onBindTable, onSyncTable, onReloadTable, onExportTableJson, onExportTableCsv,
     onPromoteAsset, fetchWebNode, onOpenMcpSettings, onChange,
   ]);
@@ -3022,6 +3307,34 @@ function CanvasSurface({
           {selectionCount > 0 && (
             <div className="canvas-dock-selection">
               <span>{copy.selectedCount(selectionCount)}</span>
+              {selectedNodeIds.length > 0 && (
+                <button
+                  type="button"
+                  className="canvas-button"
+                  data-testid="canvas-selection-send-chat"
+                  onClick={() => {
+                    if (onDraftFromNodes) onDraftFromNodes(selectedNodeIds);
+                    else onDraftFromNote(selectedNodeIds[0]);
+                  }}
+                >
+                  <IconConversation className="canvas-glyph" aria-hidden="true" />
+                  {language === "zh" ? "发送到主对话" : "Send to chat"}
+                </button>
+              )}
+              {selectedNodeIds.length > 0 && board.nodes.length > 1 && (
+                <button
+                  type="button"
+                  className="canvas-button"
+                  data-testid="canvas-add-visual-edge"
+                  onClick={() => setModal({
+                    type: "visual-edge",
+                    sourceId: selectedNodeIds[0],
+                    targetId: selectedNodeIds[1] ?? board.nodes.find(n => n.id !== selectedNodeIds[0])?.id ?? "",
+                  })}
+                >
+                  {language === "zh" ? "说明连线" : "Add relation"}
+                </button>
+              )}
               {selectedFilesOnly && notes.length > 0 && (
                 <button
                   type="button"
@@ -3073,6 +3386,11 @@ function CanvasSurface({
               ? planDownstreamExecution(board, contextMenu.target.node.id, false).length > 0
               : false
           }
+          staleDownstreamCount={
+            contextMenu.target.type === "node"
+              ? (nodeGraphMeta.get(contextMenu.target.node.id)?.staleDownstreamCount ?? 0)
+              : 0
+          }
           onClose={closeContextMenu}
           onAction={handleContextMenuAction}
         />
@@ -3098,8 +3416,65 @@ function CanvasSurface({
         <EditCardDialog
           node={modal.node}
           copy={copy}
+          language={language}
           onClose={closeModal}
-          onSave={(title, markdown) => saveCard(modal.node, title, markdown, modal.position)}
+          onSave={(title, markdown, range) => saveCard(modal.node, title, markdown, modal.position, range)}
+        />
+      )}
+      {modal?.type === "bind-note" && (() => {
+        const targetNote = board.nodes.find((n): n is CanvasNoteNode => n.id === modal.nodeId && n.kind === "note");
+        if (!targetNote) return null;
+        return (
+          <BindNoteDialog
+            node={targetNote}
+            language={language}
+            copy={copy}
+            onClose={closeModal}
+            onUnbind={() => {
+              onChange(current => updateCanvasNode(current, targetNote.id, { binding: undefined }));
+              closeModal();
+            }}
+            onBind={(path, mode) => {
+              const binding = { path };
+              const updatedNote: CanvasNoteNode = { ...targetNote, binding };
+              boardRef.current = updateCanvasNode(boardRef.current, targetNote.id, { binding });
+              onChange(current => updateCanvasNode(current, targetNote.id, { binding }));
+              closeModal();
+              if (mode === "write" && workspace) {
+                void syncNoteToWorkspaceFile(updatedNote, workspace)
+                  .then(lastSyncedAt => {
+                    onChange(current => updateCanvasNode(current, targetNote.id, {
+                      binding: { ...binding, lastSyncedAt },
+                    }));
+                  })
+                  .catch(err => setImportError(err instanceof Error ? err.message : String(err)));
+              } else if (mode === "load" && workspace) {
+                void reloadNoteFromWorkspaceFile(updatedNote, workspace)
+                  .then(({ markdown, loadedAt }) => {
+                    saveUndoSnapshot(targetNote);
+                    onChange(current => updateCanvasNode(current, targetNote.id, {
+                      markdown,
+                      binding: { ...binding, lastSyncedAt: loadedAt },
+                    }));
+                  })
+                  .catch(err => setImportError(err instanceof Error ? err.message : String(err)));
+              }
+            }}
+          />
+        );
+      })()}
+      {modal?.type === "visual-edge" && (
+        <VisualEdgeDialog
+          nodes={board.nodes}
+          initialSourceId={modal.sourceId}
+          initialTargetId={modal.targetId}
+          language={language}
+          copy={copy}
+          onClose={closeModal}
+          onAdd={(sourceId, targetId, label) => {
+            onChange(current => addCanvasVisualEdge(current, sourceId, targetId, label));
+            closeModal();
+          }}
         />
       )}
       {modal?.type === "links" && (

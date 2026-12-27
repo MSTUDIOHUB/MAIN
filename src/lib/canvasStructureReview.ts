@@ -342,3 +342,128 @@ export function reviewText(req: StructureRequest, language: "zh" | "en", review 
     f.members.slice(0, 6).map(m => `${change[m.change]} ${m.type}.${m.method}`).join(", "));
   return text.join("\n").slice(0, 4000);
 }
+
+export interface ReviewHandoffPayload {
+  prompt: string;
+  filePaths: string[];
+}
+
+function dedupeCap(paths: Iterable<string>, limit: number): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+    if (result.length >= limit) break;
+  }
+  return result;
+}
+
+/** Builds a main-chat fix request from failed tests on the focused structure symbol. */
+export function buildReviewFixHandoff(
+  req: StructureRequest,
+  language: "zh" | "en",
+  review = analyzeReview(req),
+  liveDetails?: Record<string, string>,
+): ReviewHandoffPayload | null {
+  const data = req.snapshot;
+  if (!data) return null;
+  const failed = review.related.filter(r => r.test.result === "failed");
+  if (!failed.length) return null;
+  const zh = language === "zh";
+  const change = changeLabels[language];
+  const { type, line, sites, files } = review;
+  const focusedPath = type ? data.files[type.file]?.path : undefined;
+  const symbolLabel = type ? [qualified(type), req.method].filter(Boolean).join(".") : (req.path || data.scope);
+  const callers = sites.filter(s => s.incoming && s.change !== "removed").slice(0, 10);
+  const lines: string[] = [
+    zh
+      ? `请修复项目图谱中定位到的失败测试（根因排查并重新运行受影响测试验证）：${symbolLabel}${focusedPath ? ` (${focusedPath}:${line ?? 1})` : ""}`
+      : `Please investigate and fix the failing tests found in Project Map for ${symbolLabel}${focusedPath ? ` (${focusedPath}:${line ?? 1})` : ""}, then re-run the affected tests.`,
+  ];
+  if (files.length) {
+    lines.push("", zh ? "## 基线变更" : "## Changes since baseline");
+    for (const f of files.slice(0, 10)) {
+      const membersText = f.members.slice(0, 6).map(m => `${change[m.change]} ${m.type}.${m.method}`).join(", ");
+      lines.push(`- [${change[f.change]}] ${f.path}${membersText ? ` (${membersText})` : ""}`);
+    }
+  }
+  if (callers.length) {
+    lines.push("", zh ? "## 直接非测试调用方" : "## Direct non-test callers");
+    for (const c of callers) lines.push(`- ${c.from} → ${c.to} (${c.path}:${c.line})`);
+  }
+  lines.push("", zh ? "## 失败测试与摘要" : "## Failing tests & summaries");
+  for (const r of failed.slice(0, 12)) {
+    lines.push(`- ${r.test.name} (${r.path}:${r.line})`);
+    const detail = liveDetails?.[r.test.name] || req.report?.summaries?.[r.test.name];
+    if (detail?.trim()) {
+      for (const dl of detail.trim().split(/\r?\n/).slice(0, 3)) {
+        lines.push(`  > ${dl}`);
+      }
+    }
+  }
+  const filePaths = dedupeCap([
+    ...(focusedPath ? [focusedPath] : []),
+    ...failed.map(r => r.path),
+    ...callers.slice(0, 3).map(c => c.path),
+  ], 8);
+  return { prompt: lines.join("\n"), filePaths };
+}
+
+/** Builds a main-chat doc-sync request for Markdown docs linked to changed source files. */
+export function buildStaleDocsHandoff(
+  req: StructureRequest,
+  language: "zh" | "en",
+  review = analyzeReview(req),
+): ReviewHandoffPayload | null {
+  if (!review.affectedDocs.length) return null;
+  const zh = language === "zh";
+  const change = changeLabels[language];
+  const lines: string[] = [
+    zh
+      ? "以下代码或上游文档自基线后已变更，请对照最新实现同步更新受影响的 Markdown 文档："
+      : "The following linked code or upstream docs changed since the baseline. Please inspect the diffs and sync the affected Markdown documentation:",
+    "",
+  ];
+  const docPaths: string[] = [];
+  const targetPaths: string[] = [];
+  for (const doc of review.affectedDocs.slice(0, 12)) {
+    docPaths.push(doc.path);
+    const refs = doc.reasons.slice(0, 6).map(r => {
+      targetPaths.push(r.target);
+      return `${r.target}:${r.line} (${change[r.change]})`;
+    }).join(", ");
+    lines.push(`- **${doc.path}** ← ${refs}`);
+  }
+  return { prompt: lines.join("\n"), filePaths: dedupeCap([...docPaths, ...targetPaths], 10) };
+}
+
+/** Builds a main-chat repair request for broken Markdown links and anchors. */
+export function buildBrokenLinksHandoff(
+  req: StructureRequest,
+  language: "zh" | "en",
+  review = analyzeReview(req),
+): ReviewHandoffPayload | null {
+  const data = req.snapshot;
+  if (!data) return null;
+  const visibleBroken = req.focus !== undefined
+    ? review.brokenLinks.filter(b => b.source === req.focus)
+    : review.brokenLinks;
+  if (!visibleBroken.length) return null;
+  const zh = language === "zh";
+  const lines: string[] = [
+    zh
+      ? `请修复项目文档中的 ${visibleBroken.length} 处断链或失效锚点（修正路径/标题或补齐缺失目标）：`
+      : `Please fix the ${visibleBroken.length} broken Markdown links or anchors below (update paths/headings or restore missing targets):`,
+    "",
+  ];
+  const sourcePaths: string[] = [];
+  for (const b of visibleBroken.slice(0, 30)) {
+    const srcPath = data.files[data.types[b.source]?.file]?.path ?? "";
+    if (srcPath) sourcePaths.push(srcPath);
+    lines.push(`- [${brokenReasonLabels[language][b.reason]}] ${srcPath}:L${b.line} → \`${b.target}\``);
+  }
+  return { prompt: lines.join("\n"), filePaths: dedupeCap(sourcePaths, 10) };
+}

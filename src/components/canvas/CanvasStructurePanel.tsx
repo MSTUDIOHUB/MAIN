@@ -23,6 +23,7 @@ interface Props {
   onPreview: (path: string, line?: number) => void;
   onExpandStructure?: (diagram: CanvasBoard) => void;
   onAddZeroCheck?: (nodeId: string) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
   onBusy?: (busy: boolean) => void;
 }
 
@@ -249,7 +250,7 @@ function TypeList({ view, query, onFocus, zh }: {
   </div>;
 }
 
-export default function CanvasStructurePanel({ node, view, workspace, language, startScan, onPreview, onExpandStructure, onAddZeroCheck, onUpdate, onBusy }: Props) {
+export default function CanvasStructurePanel({ node, view, workspace, language, startScan, onPreview, onExpandStructure, onAddZeroCheck, onHandOffToChat, onUpdate, onBusy }: Props) {
   const zh = language === "zh";
   const { snapshot, path, includeExtras } = node;
   const [search, setSearch] = useState("");
@@ -365,7 +366,7 @@ export default function CanvasStructurePanel({ node, view, workspace, language, 
       {view && snapshot
         ? query || (view.group && !review) ? <TypeList key={query || folder} {...{ query, view, zh, onFocus }} />
           : review && view.review ? <CanvasStructureReview review={view.review} key={JSON.stringify([workspace, node.id, snapshot.capturedAt, focus, node.method])}
-            {...{ node, language, workspace, onChange, onFocus, onPreview }} scanning={busy} onBusy={setReviewBusy} />
+            {...{ node, language, workspace, onChange, onFocus, onPreview, onHandOffToChat }} scanning={busy} onBusy={setReviewBusy} />
           : current ? <CanvasStructureGraph {...{ view, node, language, onChange, onPreview, onExpandStructure }}
             onFocus={focus => navigate({ focus, relation: node.relation })} />
           : markdown ? <MarkdownOverview {...{ view, zh, onFolder, onPreview, onFocus }} />
