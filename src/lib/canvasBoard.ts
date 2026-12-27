@@ -87,6 +87,8 @@ export interface CanvasTableBinding {
   lastSyncedAt?: number;
 }
 
+export type CanvasTableEditMode = "replace" | "append-rows" | "fill-empty" | "add-column";
+
 export interface CanvasTableNode extends CanvasNodeBase {
   kind: "table";
   source?: CanvasReplySource;
@@ -95,6 +97,7 @@ export interface CanvasTableNode extends CanvasNodeBase {
   prompt?: string;
   modelRef?: string;
   binding?: CanvasTableBinding;
+  editMode?: CanvasTableEditMode;
   lastInputHash?: string;
   lastRunAt?: number;
   lastError?: string;

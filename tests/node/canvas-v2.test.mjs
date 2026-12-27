@@ -1215,3 +1215,53 @@ test("noteSync round-trips bound .md files and rejects invalid bindings", async 
   assert.equal(board$.isMarkdownBindingPath("../escape.md"), false);
   assert.equal(board$.isMarkdownBindingPath("docs/guide.markdown"), true);
 });
+
+// ── Phase 3: incremental table AI edit modes ────────────────────────
+
+test("incremental table mergers append rows, fill empty cells only, and add columns safely", async () => {
+  const base = createDefaultTableNode({ x: 0, y: 0 }, "Items");
+  const [cName, cVal, cNote] = base.columns;
+  base.rows = [
+    { id: "r1", cells: { [cName.id]: "HP", [cVal.id]: "100", [cNote.id]: "" } },
+    { id: "r2", cells: { [cName.id]: "MP", [cVal.id]: "", [cNote.id]: "kept" } },
+  ];
+
+  // append-rows preserves existing rows untouched.
+  const appended = table$.mergeTableAppendRows(base, '{"columns":["Name","Value","Notes"],"rows":[["SP","50","stamina"]]}');
+  assert.equal(appended.rows.length, 3);
+  assert.equal(appended.rows[0].id, "r1");
+  assert.equal(appended.rows[2].cells[cName.id], "SP");
+  assert.equal(appended.rows[2].cells[cNote.id], "stamina");
+
+  // fill-empty NEVER overwrites non-empty cells.
+  const filled = table$.mergeTableFillEmpty(base, '{"updates":[{"row":0,"values":{"Name":"WRONG","Notes":"max health"}},{"row":1,"values":{"Value":"40","Notes":"OVERWRITE"}}]}');
+  assert.equal(filled.rows[0].cells[cName.id], "HP");
+  assert.equal(filled.rows[0].cells[cNote.id], "max health");
+  assert.equal(filled.rows[1].cells[cVal.id], "40");
+  assert.equal(filled.rows[1].cells[cNote.id], "kept");
+
+  // add-column appends a new column without altering existing columns/cells.
+  const widened = table$.mergeTableAddColumn(base, '{"column":"Tag","values":["core","magic"]}');
+  assert.equal(widened.columns.length, 4);
+  assert.equal(widened.columns[3].name, "Tag");
+  assert.equal(widened.rows[0].cells[cName.id], "HP");
+  assert.equal(widened.rows[0].cells[widened.columns[3].id], "core");
+  assert.equal(widened.rows[1].cells[widened.columns[3].id], "magic");
+
+  // runCanvasNodeGeneration respects editMode: "fill-empty".
+  const seen = [];
+  const fillTable = { ...base, editMode: "fill-empty" };
+  const result = await runner$.runCanvasNodeGeneration({
+    board: boardOf([fillTable]),
+    nodeId: fillTable.id,
+    instruction: "Fill missing notes",
+    config: appConfig(),
+    language: "en",
+    deps: {
+      stream: fakeStream('{"updates":[{"row":0,"values":{"Value":"999","Notes":"base hp"}}]}', seen),
+    },
+  });
+  assert.match(seen[0].messages[0].content, /ONLY empty cells/);
+  assert.equal(result.rows[0].cells[cVal.id], "100");
+  assert.equal(result.rows[0].cells[cNote.id], "base hp");
+});

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { StructureDomain } from "../../lib/canvasStructure";
-import { editModeCommand, jsTestCommand, type EditModeReport } from "../../lib/canvasStructureReview";
+import { editModeCommand, godotTestCommand, jsTestCommand, type EditModeReport } from "../../lib/canvasStructureReview";
 import { runUnityEditorOperation, shellPermissionPreflight } from "../../lib/ipc";
 
 export function editModeError(error: string, zh: boolean) {
@@ -11,6 +11,7 @@ export function editModeError(error: string, zh: boolean) {
   if (/CHANGED|INVALID/.test(error)) return zh ? "源码、测试范围或项目版本已变化。请重新扫描。" : "Source, tests or project version changed. Rescan before running.";
   if (/COMPILE_FAILED/.test(error)) return zh ? "项目编译失败，未取得测试结果。" : "Compilation failed. No test result.";
   if (/JS_TEST_RUNNER_REQUIRED/.test(error)) return zh ? "未检测到可用的本地测试运行器（Vitest / Jest / Node）。" : "No local test runner found (Vitest / Jest / Node).";
+  if (/GODOT_BINARY_REQUIRED/.test(error)) return zh ? "未找到 Godot 可执行文件，请安装 Godot 4 或设置 GODOT_BIN 环境变量。" : "Godot executable not found. Install Godot 4 or set GODOT_BIN.";
   if (/VERSION|PROJECT_REQUIRED/.test(error)) return zh ? "找不到项目指定版本的 Unity 或团结引擎。" : "Matching Unity or Tuanjie Editor unavailable.";
   if (/REPORT/.test(error)) return zh ? "未取得与所选测试完全一致的报告。请检查项目测试配置。" : "No matching report. Check project test settings.";
   return zh ? "无法确认测试结果。请检查本机运行器或编辑器状态。" : "No confirmed result. Check the runner or Editor state.";
@@ -21,6 +22,7 @@ interface Options {
   path: string;
   domain?: StructureDomain;
   runner?: string;
+  scope?: string;
   revision?: string;
   expected: Map<string, number>;
   onReport: (report?: EditModeReport) => void;
@@ -29,9 +31,14 @@ interface Options {
 
 /** Nothing executes on mount, on model output, or on opening a saved board.
  * The selected names and workspace stay fixed across preflight and approval. */
-export function useCanvasEditMode({ workspace, path, domain, runner, revision, expected, onReport, onBusy }: Options) {
+export function useCanvasEditMode({ workspace, path, domain, runner, scope, revision, expected, onReport, onBusy }: Options) {
   const isJs = domain === "typescript";
-  const commandFor = (names: string[]) => isJs ? jsTestCommand(runner || "node:test", names) : editModeCommand(names);
+  const isGodot = domain === "gdscript";
+  const commandFor = (names: string[]) => isJs
+    ? jsTestCommand(runner || "node:test", names)
+    : isGodot
+      ? godotTestCommand(runner || "GUT", scope || "", names)
+      : editModeCommand(names);
   const [stage, setStage] = useState<"idle" | "checking" | "confirm" | "running">("idle");
   const [error, setError] = useState("");
   const [details, setDetails] = useState<Record<string, string>>({});
@@ -77,10 +84,11 @@ export function useCanvasEditMode({ workspace, path, domain, runner, revision, e
     onReport(undefined);
     setStage("running");
     try {
-      const result = await runUnityEditorOperation(isJs ? "canvas_run_js_tests" : "canvas_run_editmode", {
+      const op = isJs ? "canvas_run_js_tests" : isGodot ? "canvas_run_godot_tests" : "canvas_run_editmode";
+      const result = await runUnityEditorOperation(op, {
         workspace, path, revision, names,
         permissionApproval: { command: commandFor(names), scope: "once", approvedAtMs: Date.now() },
-      }, controller.signal, Date.now() + (isJs ? 120_000 : 300_000)) as { report: EditModeReport; details: Record<string, string> };
+      }, controller.signal, Date.now() + (isJs ? 120_000 : isGodot ? 180_000 : 300_000)) as { report: EditModeReport; details: Record<string, string> };
       if (active.current !== controller) return;
       if (result.report?.revision !== revision || Object.keys(result.report.cases).length !== names.length ||
           names.some(n => {

@@ -161,4 +161,13 @@ test("native bridge scans Markdown temp workspace and MAIN docs/", {
   assert.equal(repoDocs.domain, "markdown");
   assert.ok(repoDocs.types.filter(node => node.kind === "doc").length >= 10);
   assert.ok(repoDocs.links.length >= 10);
+
+  const impact = JSON.parse(execFileSync("src-tauri/target/debug/examples/runtime_tool_bridge", [], {
+    input: JSON.stringify({ cmd: "canvas_dependency_graph", workspace: root, args: { path: "docs/notes.md" } }),
+    encoding: "utf8",
+    maxBuffer: 8 << 20,
+  }));
+  assert.equal(impact.ok, true, impact.error);
+  assert.equal(impact.body.kind, "markdown");
+  assert.ok(impact.body.links.some(([a, b]) => impact.body.paths[a] === "docs/index.md" && impact.body.paths[b] === "docs/notes.md"));
 });

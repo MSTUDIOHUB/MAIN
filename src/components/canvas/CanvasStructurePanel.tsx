@@ -3,8 +3,9 @@ import type { CanvasBoard } from "../../lib/canvasBoard";
 import type { StructureNode } from "../../lib/canvasCompute";
 import {
   brokenReasonLabels, fileName, isExtra, isGdscriptStructure, isMarkdownStructure, isTypescriptStructure,
-  parentDir, structureMatches, typeName, withStructure, type StructureDomain, type StructureView,
+  parentDir, structureMatches, typeName, withStructure, type StructureDomain, type StructureSnapshot, type StructureView,
 } from "../../lib/canvasStructure";
+import { isRunnableGodotEditor } from "../../lib/canvasStructureReview";
 import { scanCanvasStructure } from "../../lib/canvasStorage";
 import { IconArrowRight, IconChevronRight, IconDiff, IconExternalLink, IconFolder, IconRefresh, IconSearch, IconStructure } from "../Icons";
 import CanvasStructureGraph from "./CanvasStructureGraph";
@@ -24,6 +25,8 @@ interface Props {
   onExpandStructure?: (diagram: CanvasBoard) => void;
   onAddZeroCheck?: (nodeId: string) => void;
   onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
+  onPinStructureSlice?: (req: { nodeId: string; path: string; title: string; focus: number; method?: string; snapshot: StructureSnapshot }) => void;
+  onOpenMarkdownAsNote?: (req: { nodeId: string; path: string; title: string }) => void;
   onBusy?: (busy: boolean) => void;
 }
 
@@ -250,7 +253,7 @@ function TypeList({ view, query, onFocus, zh }: {
   </div>;
 }
 
-export default function CanvasStructurePanel({ node, view, workspace, language, startScan, onPreview, onExpandStructure, onAddZeroCheck, onHandOffToChat, onUpdate, onBusy }: Props) {
+export default function CanvasStructurePanel({ node, view, workspace, language, startScan, onPreview, onExpandStructure, onAddZeroCheck, onHandOffToChat, onPinStructureSlice, onOpenMarkdownAsNote, onUpdate, onBusy }: Props) {
   const zh = language === "zh";
   const { snapshot, path, includeExtras } = node;
   const [search, setSearch] = useState("");
@@ -367,7 +370,7 @@ export default function CanvasStructurePanel({ node, view, workspace, language, 
         ? query || (view.group && !review) ? <TypeList key={query || folder} {...{ query, view, zh, onFocus }} />
           : review && view.review ? <CanvasStructureReview review={view.review} key={JSON.stringify([workspace, node.id, snapshot.capturedAt, focus, node.method])}
             {...{ node, language, workspace, onChange, onFocus, onPreview, onHandOffToChat }} scanning={busy} onBusy={setReviewBusy} />
-          : current ? <CanvasStructureGraph {...{ view, node, language, onChange, onPreview, onExpandStructure }}
+          : current ? <CanvasStructureGraph {...{ view, node, language, onChange, onPreview, onExpandStructure, onPinStructureSlice, onOpenMarkdownAsNote }}
             onFocus={focus => navigate({ focus, relation: node.relation })} />
           : markdown ? <MarkdownOverview {...{ view, zh, onFolder, onPreview, onFocus }} />
           : gdscript ? <GdscriptOverview {...{ view, zh, onFolder, onFocus }} />
@@ -383,7 +386,7 @@ export default function CanvasStructurePanel({ node, view, workspace, language, 
         {zh ? `部分结果 · 异常或跳过 ${snapshot.skipped} · 歧义 ${snapshot.ambiguous}`
           : `Partial · ${snapshot.skipped} issues or skipped · ${snapshot.ambiguous} ambiguous`}
       </span>}
-      {!markdown && !gdscript && onExpandStructure && (review || node.metric) ? <div className="review-metric">
+      {!markdown && (!gdscript || isRunnableGodotEditor(snapshot.editor)) && onExpandStructure && (review || node.metric) ? <div className="review-metric">
         {zh ? "输出" : "Output"}
         <select aria-label={zh ? "结构节点输出" : "Structure output"} data-testid="review-metric" value={node.metric ?? "types"}
           onChange={e => onChange({ metric: e.target.value === "failures" ? "failures" : undefined })}>

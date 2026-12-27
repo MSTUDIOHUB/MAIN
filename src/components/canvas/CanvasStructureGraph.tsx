@@ -4,9 +4,9 @@ import type { StructureNode } from "../../lib/canvasCompute";
 import { structureDiagram } from "../../lib/canvasExperiments";
 import {
   brokenReasonLabels, fileName, filterLabels, followCall, linkCaption, markdownFilterLabels, PAGE_SIZE,
-  relationLabels, structurePage, typeName, type RelationFilter, type StructureView,
+  relationLabels, structurePage, typeName, type RelationFilter, type StructureSnapshot, type StructureView,
 } from "../../lib/canvasStructure";
-import { IconArrowRight, IconCanvas, IconChevronRight, IconClose, IconFileCode, IconFocusView } from "../Icons";
+import { IconArrowRight, IconCanvas, IconChevronRight, IconClose, IconFileCode, IconFocusView, IconNote } from "../Icons";
 
 interface Props {
   node: StructureNode;
@@ -16,9 +16,11 @@ interface Props {
   onFocus: (id: number) => void;
   onPreview: (path: string, line?: number) => void;
   onExpandStructure?: (diagram: CanvasBoard) => void;
+  onPinStructureSlice?: (req: { nodeId: string; path: string; title: string; focus: number; method?: string; snapshot: StructureSnapshot }) => void;
+  onOpenMarkdownAsNote?: (req: { nodeId: string; path: string; title: string }) => void;
 }
 
-export default function CanvasStructureGraph({ node, view, language, onChange, onFocus, onPreview, onExpandStructure }: Props) {
+export default function CanvasStructureGraph({ node, view, language, onChange, onFocus, onPreview, onExpandStructure, onPinStructureSlice, onOpenMarkdownAsNote }: Props) {
   const marker = useId().replace(/[^a-z0-9]/gi, "") + "Arrow";
   const zh = language === "zh";
   const { data, markdown, peers, trail, focusedBrokenLinks } = view;
@@ -103,6 +105,21 @@ export default function CanvasStructureGraph({ node, view, language, onChange, o
       {onExpandStructure && (!!peer || trail.length > 0) && <button type="button" className="structure-cta" data-testid="structure-expand"
         onClick={() => onExpandStructure(structureDiagram(view, page, selected, language))}>
         <IconCanvas className="size-3.5" />{pages > 1 ? (zh ? "展开本页" : "Unfold page") : (zh ? "展开为节点" : "Unfold as nodes")}
+      </button>}
+      {onPinStructureSlice && <button type="button" className="structure-cta" data-testid="structure-pin-canvas"
+        onClick={() => onPinStructureSlice({
+          nodeId: node.id,
+          path: file,
+          title: node.method ? (markdown ? `${t.name} · ${node.method}` : `${typeName(t)}.${node.method}`) : typeName(t),
+          focus,
+          method: node.method,
+          snapshot: data,
+        })}>
+        <IconFileCode className="size-3.5" />{zh ? "钉为切片" : "Pin slice"}
+      </button>}
+      {markdown && t.kind === "doc" && onOpenMarkdownAsNote && <button type="button" className="structure-cta" data-testid="structure-open-md-note"
+        onClick={() => onOpenMarkdownAsNote({ nodeId: node.id, path: file, title: t.name })}>
+        <IconNote className="size-3.5" />{zh ? "编辑为笔记" : "Open as .md note"}
       </button>}
     </div>
     <div className="structure-map" style={{ height }}>

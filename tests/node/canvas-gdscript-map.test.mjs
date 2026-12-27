@@ -9,8 +9,8 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 const load = createTsModuleLoader();
 const { parseCanvasDocument } = load("src/lib/canvasAnswerMarkdown.ts");
 const { readStructure, structureDiagram } = load("src/lib/canvasExperiments.ts");
-const { analyzeStructure, followCall, isExtra, structureMatches, structureText, withStructure } = load("src/lib/canvasStructure.ts");
-const { analyzeReview, reviewText } = load("src/lib/canvasStructureReview.ts");
+const { analyzeStructure, followCall, inferStructureSliceRange, isExtra, structureMatches, structureText, withStructure } = load("src/lib/canvasStructure.ts");
+const { analyzeReview, godotTestCommand, isRunnableGodotEditor, reviewText } = load("src/lib/canvasStructureReview.ts");
 
 const godotSnapshot = {
   domain: "gdscript",
@@ -122,4 +122,75 @@ test("native bridge scans a Godot 4 project fixture", {
   assert.ok(data.types.some(n => n.name === "Events" && n.kind === "autoload"));
   assert.ok(data.types.some(n => n.name === "Hero" && n.kind === "class"));
   assert.ok(data.types.some(n => n.name === "hero" && n.kind === "scene"));
+
+  // Impact graph through native bridge for Godot scene -> script.
+  const impact = JSON.parse(execFileSync("src-tauri/target/debug/examples/runtime_tool_bridge", [], {
+    input: JSON.stringify({ cmd: "canvas_dependency_graph", workspace: root, args: { path: "scripts/hero.gd" } }),
+    encoding: "utf8",
+    maxBuffer: 8 << 20,
+  }));
+  assert.equal(impact.ok, true, impact.error);
+  assert.equal(impact.body.kind, "gdscript");
+  assert.ok(impact.body.links.some(([a, b]) => impact.body.paths[a] === "scenes/hero.tscn" && impact.body.paths[b] === "scripts/hero.gd"));
+});
+
+test("GUT addon detection enables runnable Godot tests, canonical command, and slice range inference", async t => {
+  assert.equal(isRunnableGodotEditor("GUT · Godot 4.4"), true);
+  assert.equal(isRunnableGodotEditor("GdUnit4 · Godot 4.3"), true);
+  assert.equal(isRunnableGodotEditor("Godot 4.4"), false);
+  assert.equal(
+    godotTestCommand("GUT · Godot 4.4", "", ["tests/test_b.gd::test_two", "tests/test_a.gd::test_one"]),
+    "godot --headless --path . -s addons/gut/gut_cmdln.gd -gselect=tests/test_a.gd,tests/test_b.gd -gunit_test_name=test_one|test_two -gexit",
+  );
+  assert.equal(
+    godotTestCommand("GdUnit4 · Godot 4.3", "game", ["game/tests/test_player.gd::test_jump"]),
+    "godot --headless --path game -s addons/gdUnit4/runtest.gd --continue -a res://tests/test_player.gd",
+  );
+
+  // Slice range inference for GDScript, Markdown, and brace-delimited TS.
+  const gdCode = "class_name Player\nextends Node\nfunc jump() -> void:\n\tif true:\n\t\tpass\n\nfunc dash() -> void:\n\tpass\n";
+  const gdSlice = inferStructureSliceRange({
+    domain: "gdscript", scope: "", capturedAt: 1, assemblies: [], skipped: 0, ambiguous: 0, truncated: false,
+    files: [{ path: "player.gd", assembly: null }],
+    types: [{ file: 0, name: "Player", namespace: "", arity: 0, kind: "class", line: 1, methods: [["jump", 3], ["dash", 7]] }],
+    links: [],
+  }, 0, "jump", gdCode);
+  assert.deepEqual(gdSlice, { startLine: 3, endLine: 5, symbol: "Player.jump" });
+
+  const mdText = "# Top\nintro\n## Section A\nline1\n```\n## Not a heading\n```\nline2\n## Section B\nend\n";
+  const mdSlice = inferStructureSliceRange({
+    domain: "markdown", scope: "", capturedAt: 1, assemblies: [], skipped: 0, ambiguous: 0, truncated: false,
+    files: [{ path: "doc.md", assembly: null }],
+    types: [{ file: 0, name: "Top", namespace: "", arity: 0, kind: "doc", line: 1, methods: [["Section A", 3], ["Section B", 9]] }],
+    links: [],
+  }, 0, "Section A", mdText);
+  assert.deepEqual(mdSlice, { startLine: 3, endLine: 8, symbol: "Top · Section A" });
+
+  const tsText = "export function foo() {\n  const x = { a: 1 };\n  return x;\n}\nexport function bar() { return 2; }\n";
+  const tsSlice = inferStructureSliceRange({
+    domain: "typescript", scope: "", capturedAt: 1, assemblies: [], skipped: 0, ambiguous: 0, truncated: false,
+    files: [{ path: "mod.ts", assembly: null }],
+    types: [{ file: 0, name: "mod", namespace: "", arity: 0, kind: "module", line: 1, methods: [["foo", 1], ["bar", 5]] }],
+    links: [],
+  }, 0, "foo", tsText);
+  assert.deepEqual(tsSlice, { startLine: 1, endLine: 4, symbol: "mod.foo" });
+
+  if (process.env.MAIN_NATIVE_TOOL_BRIDGE_TEST === "1") {
+    const root = await mkdtemp(join(tmpdir(), "main-godot-gut-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(join(root, "addons/gut"), { recursive: true });
+    await mkdir(join(root, "tests"), { recursive: true });
+    await writeFile(join(root, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.4")\n');
+    await writeFile(join(root, "addons/gut/gut_cmdln.gd"), "extends SceneTree\n");
+    await writeFile(join(root, "tests/test_item.gd"), "extends GutTest\nfunc test_ok() -> void:\n\tpass\n");
+    const raw = JSON.parse(execFileSync("src-tauri/target/debug/examples/runtime_tool_bridge", [], {
+      input: JSON.stringify({ cmd: "canvas_code_structure", workspace: root, args: { path: "" } }),
+      encoding: "utf8",
+      maxBuffer: 8 << 20,
+    }));
+    assert.equal(raw.ok, true, raw.error);
+    assert.equal(raw.body.editor, "GUT · Godot 4.4");
+    const testType = raw.body.types.find(n => n.name === "test_item");
+    assert.deepEqual(testType.tests, [[0, 1]]);
+  }
 });

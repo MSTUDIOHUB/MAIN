@@ -101,6 +101,22 @@ function changesBetween(base: StructureSnapshot, data: StructureSnapshot): FileC
   return [...files.values()];
 }
 
+export const isRunnableGodotEditor = (editor?: string) =>
+  Boolean(editor && (editor.startsWith("GUT") || editor.startsWith("GdUnit4")));
+
+export function godotTestCommand(editor: string, scope: string, names: string[]): string {
+  const runner = editor.startsWith("GdUnit4") ? "GdUnit4" : "GUT";
+  const pathArg = scope.trim() || ".";
+  const files = [...new Set(names.map(n => n.slice(0, n.indexOf("::"))))].sort();
+  const methods = [...new Set(names.map(n => n.slice(n.indexOf("::") + 2)))].sort();
+  if (runner === "GdUnit4") {
+    const prefix = scope.trim() ? `${scope.trim()}/` : "";
+    const args = files.map(f => `-a res://${prefix && f.startsWith(prefix) ? f.slice(prefix.length) : f}`).join(" ");
+    return `godot --headless --path ${pathArg} -s addons/gdUnit4/runtest.gd --continue ${args}`;
+  }
+  return `godot --headless --path ${pathArg} -s addons/gut/gut_cmdln.gd -gselect=${files.join(",")} -gunit_test_name=${methods.join("|")} -gexit`;
+}
+
 function direct(data: StructureSnapshot, focus: number, method?: string) {
   const markdown = isMarkdownStructure(data);
   const gdscript = isGdscriptStructure(data);
@@ -129,10 +145,13 @@ function direct(data: StructureSnapshot, focus: number, method?: string) {
     const test = !markdown && focus === b ? src.tests?.find(([i]) => src.methods[i][0] === caller) : undefined;
     if (test) {
       const name = (typescript || gdscript) ? `${data.files[src.file].path}::${caller}` : qualified(src) + "." + caller;
-      const eligible = !gdscript && !!data.editor && !data.skipped && !data.truncated && test[1] !== null && names.get(name) === 1 &&
-        name.length <= 384 && (typescript
-          ? (!caller.includes("::") && !name.includes("'"))
-          : /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(name));
+      const eligible = gdscript
+        ? isRunnableGodotEditor(data.editor) && !data.skipped && !data.truncated && test[1] !== null &&
+          names.get(name) === 1 && name.length <= 384 && /^[^'"]+\.gd::test_[A-Za-z0-9_]+$/i.test(name)
+        : !!data.editor && !data.skipped && !data.truncated && test[1] !== null && names.get(name) === 1 &&
+          name.length <= 384 && (typescript
+            ? (!caller.includes("::") && !name.includes("'"))
+            : /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(name));
       call.test = { name, method: caller, eligible, count: test[1] || 1, outcomes: [], result: "pending" };
     }
     calls.set(id, call);

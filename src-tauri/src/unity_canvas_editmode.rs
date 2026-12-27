@@ -114,14 +114,20 @@ fn declared(snapshot: &StructureSnapshot, names: &[String]) -> Option<Declaratio
 
 impl EditModeReport {
     pub(crate) fn valid(&self, data: &StructureSnapshot) -> bool {
-        if matches!(data.domain, StructureDomain::Markdown | StructureDomain::Gdscript) {
+        if data.domain == StructureDomain::Markdown {
+            return false;
+        }
+        if data.domain == StructureDomain::Gdscript
+            && !crate::canvas_godot_tests::is_runnable_godot_editor(data.editor.as_deref())
+        {
             return false;
         }
         let names_valid = self.cases.iter().all(|(name, v)| {
             let ok_name = match data.domain {
                 StructureDomain::Csharp => valid_name(name),
                 StructureDomain::Typescript => crate::canvas_js_tests::valid_js_test_name(name),
-                StructureDomain::Markdown | StructureDomain::Gdscript => false,
+                StructureDomain::Gdscript => crate::canvas_godot_tests::valid_godot_test_name(name),
+                StructureDomain::Markdown => false,
             };
             ok_name && (1..=MAX_TEST_VARIANTS).contains(&v.len())
         });
@@ -132,7 +138,10 @@ impl EditModeReport {
                 StructureDomain::Typescript => {
                     crate::canvas_js_tests::declared_js_tests(data, &keys)
                 }
-                StructureDomain::Markdown | StructureDomain::Gdscript => None,
+                StructureDomain::Gdscript => {
+                    crate::canvas_godot_tests::declared_godot_tests(data, &keys)
+                }
+                StructureDomain::Markdown => None,
             };
             found.is_some_and(|d| all_present(&d, &self.cases))
         };

@@ -4,6 +4,7 @@ import type {
   CanvasNode,
   CanvasNoteNode,
   CanvasTableColumn,
+  CanvasTableEditMode,
   CanvasTableNode,
   CanvasTableRow,
 } from "./canvasBoard";
@@ -14,7 +15,7 @@ import {
   planDownstreamExecution,
   type CanvasUpstreamContext,
 } from "./canvasGraph";
-import { parseAiTableOutput, tableToJson } from "./canvasTable";
+import { applyTableAiOutput, tableToJson } from "./canvasTable";
 import { cloudConfigFromServer } from "./cloudServers";
 import { deriveStreamSettings } from "./providerLaneSettings";
 import type { StreamResult, StreamSettings, streamChatCompletion, resolveJsonObjectOutputOptions } from "./streaming";
@@ -111,9 +112,37 @@ async function loadStreamModule(deps?: CanvasRunnerDeps): Promise<StreamModule> 
 
 type RunnableCanvasNode = CanvasNoteNode | CanvasTableNode;
 
-function systemPromptFor(node: RunnableCanvasNode, language: "zh" | "en"): string {
+function systemPromptFor(
+  node: RunnableCanvasNode,
+  language: "zh" | "en",
+  tableMode: CanvasTableEditMode = "replace",
+): string {
   const respond = language === "zh" ? "Respond in Simplified Chinese unless the instruction says otherwise." : "Respond in English unless the instruction says otherwise.";
   if (node.kind === "table") {
+    if (tableMode === "append-rows") {
+      return [
+        "You append NEW rows to an existing canvas table. Do NOT repeat existing rows. Use the exact existing column names.",
+        'Return exactly one JSON object and nothing else: {"columns": [string, ...], "rows": [[string, ...], ...]}.',
+        "Every row must have as many cells as columns; all cell values are strings.",
+        respond,
+      ].join("\n");
+    }
+    if (tableMode === "fill-empty") {
+      return [
+        "You fill ONLY empty cells of an existing canvas table. Never alter cells that already have non-empty values.",
+        'Return exactly one JSON object and nothing else: {"updates": [{"row": number, "values": {"ColumnName": "value"}}]}.',
+        "Row indices are 0-based matching the current table snapshot provided below.",
+        respond,
+      ].join("\n");
+    }
+    if (tableMode === "add-column") {
+      return [
+        "You add ONE new column to an existing canvas table without modifying existing columns or cells.",
+        'Return exactly one JSON object and nothing else: {"column": string, "values": [string, ...]}.',
+        "The values array must have one string entry per existing row, in order.",
+        respond,
+      ].join("\n");
+    }
     return [
       "You fill a data table on a canvas. Use the upstream context as ground truth; never invent facts it does not support, and leave a cell empty when unknown.",
       'Return exactly one JSON object and nothing else (no prose, no code fences): {"title": string, "columns": [string, ...], "rows": [[string, ...], ...]}.',
@@ -132,14 +161,24 @@ function buildUserContent(
   node: RunnableCanvasNode,
   instruction: string,
   context: CanvasUpstreamContext,
+  tableMode: CanvasTableEditMode = "replace",
 ): ChatMessage["content"] {
   const parts = [`## Instruction\n${instruction.trim()}`];
   if (context.promptSection) parts.push(context.promptSection);
   if (context.unavailable.length) parts.push(`## Unavailable references\n${context.unavailable.map(item => `- ${item}`).join("\n")}`);
-  const existing = node.kind === "table" ? (node.rows.length ? tableToJson(node) : "") : node.markdown.trim();
+  const existing = node.kind === "table"
+    ? (node.rows.length
+      ? (tableMode === "fill-empty" || tableMode === "add-column"
+        ? JSON.stringify(node.rows.map((r, row) => ({
+            row,
+            ...Object.fromEntries(node.columns.map(c => [c.name, r.cells[c.id] ?? ""])),
+          })), null, 2)
+        : tableToJson(node))
+      : "")
+    : node.markdown.trim();
   if (existing) {
     const clipped = existing.length > EXISTING_CONTENT_CHARS ? `${existing.slice(0, EXISTING_CONTENT_CHARS)}\n…[truncated]` : existing;
-    parts.push(`## Current content of "${node.title}" (revise or replace as the instruction requires)\n${clipped}`);
+    parts.push(`## Current content of "${node.title}" (mode: ${node.kind === "table" ? tableMode : "revise"})\n${clipped}`);
   }
   const text = parts.join("\n\n");
   if (!context.images.length) return text;
@@ -175,9 +214,11 @@ export async function runCanvasNodeGeneration(params: RunCanvasNodeParams): Prom
   if (signal?.aborted) throw abortError();
   const stream = await loadStreamModule(params.deps);
 
+  const effectiveMode: CanvasTableEditMode =
+    node.kind === "table" && node.rows.length > 0 && node.editMode ? node.editMode : "replace";
   const messages: ChatMessage[] = [
-    { role: "system", content: systemPromptFor(node, params.language) },
-    { role: "user", content: buildUserContent(node, params.instruction, context) },
+    { role: "system", content: systemPromptFor(node, params.language, effectiveMode) },
+    { role: "user", content: buildUserContent(node, params.instruction, context, effectiveMode) },
   ];
   let failure: Error | null = null;
   let tokenText = "";
@@ -213,7 +254,7 @@ export async function runCanvasNodeGeneration(params: RunCanvasNodeParams): Prom
   if (node.kind === "note") {
     return { ...base, kind: "note", text: raw, markdown: raw };
   }
-  const parsed = parseAiTableOutput(raw, node);
+  const parsed = applyTableAiOutput(node, raw, effectiveMode);
   return { ...base, kind: "table", text: raw, title: parsed.title, columns: parsed.columns, rows: parsed.rows };
 }
 

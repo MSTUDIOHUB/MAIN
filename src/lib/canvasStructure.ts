@@ -437,3 +437,122 @@ export function structureText(req: StructureRequest, view: StructureView, langua
   }
   return parts.join("\n").slice(0, 4000);
 }
+
+/** Infers a 1-based inclusive line slice for a focused type, doc heading, or method. */
+export function inferStructureSliceRange(
+  data: StructureSnapshot,
+  focus: number,
+  method?: string,
+  fileContent?: string,
+): { startLine: number; endLine: number; symbol: string } {
+  const t = data.types[focus];
+  if (!t) return { startLine: 1, endLine: 1, symbol: "" };
+  const markdown = isMarkdownStructure(data);
+  const gdscript = isGdscriptStructure(data);
+  const symbol = method
+    ? (markdown ? `${t.name} · ${method}` : `${typeName(t)}.${method}`)
+    : typeName(t);
+  const methodLine = method ? t.methods.find(([m]) => m === method)?.[1] : undefined;
+  const startLine = Math.max(1, methodLine ?? t.line ?? 1);
+
+  if (fileContent !== undefined) {
+    const lines = fileContent.split(/\r?\n/);
+    const total = Math.max(1, lines.length);
+    const start = Math.min(startLine, total);
+    if (!method && (markdown || gdscript)) {
+      return { startLine: 1, endLine: total, symbol };
+    }
+    if (markdown) {
+      const heading = /^(#{1,6})\s+/.exec(lines[start - 1] ?? "");
+      if (!heading) return { startLine: start, endLine: total, symbol };
+      const level = heading[1].length;
+      let fence: string | null = null;
+      let end = total;
+      for (let i = start; i < total; i += 1) {
+        const line = lines[i];
+        const fenceMatch = /^(`{3,}|~{3,})/.exec(line.trimStart());
+        if (fenceMatch) {
+          const ch = fenceMatch[1][0];
+          if (!fence) fence = ch;
+          else if (fence === ch) fence = null;
+          continue;
+        }
+        if (fence) continue;
+        const nextHeading = /^(#{1,6})\s+/.exec(line);
+        if (nextHeading && nextHeading[1].length <= level) {
+          end = i;
+          break;
+        }
+      }
+      while (end > start && !lines[end - 1].trim()) end -= 1;
+      return { startLine: start, endLine: Math.max(start, end), symbol };
+    }
+    if (gdscript) {
+      const indentWidth = (s: string) => {
+        let w = 0;
+        for (const ch of s) {
+          if (ch === " ") w += 1;
+          else if (ch === "\t") w += 4;
+          else break;
+        }
+        return w;
+      };
+      const baseIndent = indentWidth(lines[start - 1] ?? "");
+      let end = total;
+      for (let i = start; i < total; i += 1) {
+        const trimmed = lines[i].trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        if (indentWidth(lines[i]) <= baseIndent && !trimmed.startsWith("@")) {
+          end = i;
+          break;
+        }
+      }
+      while (end > start && !lines[end - 1].trim()) end -= 1;
+      return { startLine: start, endLine: Math.max(start, end), symbol };
+    }
+    // Brace-delimited languages (C#, TS, JS).
+    let depth = 0;
+    let sawOpen = false;
+    let inString: string | null = null;
+    let inBlockComment = false;
+    for (let i = start - 1; i < total; i += 1) {
+      const line = lines[i];
+      for (let j = 0; j < line.length; j += 1) {
+        const ch = line[j];
+        const next = line[j + 1];
+        if (inBlockComment) {
+          if (ch === "*" && next === "/") { inBlockComment = false; j += 1; }
+          continue;
+        }
+        if (inString) {
+          if (ch === "\\") { j += 1; continue; }
+          if (ch === inString) inString = null;
+          continue;
+        }
+        if (ch === "/" && next === "/") break;
+        if (ch === "/" && next === "*") { inBlockComment = true; j += 1; continue; }
+        if (ch === '"' || ch === "'" || ch === "`") { inString = ch; continue; }
+        if (ch === "{") { depth += 1; sawOpen = true; }
+        else if (ch === "}") {
+          depth -= 1;
+          if (sawOpen && depth <= 0) {
+            return { startLine: start, endLine: i + 1, symbol };
+          }
+        } else if (!sawOpen && ch === ";" && i - (start - 1) <= 5) {
+          return { startLine: start, endLine: i + 1, symbol };
+        }
+      }
+    }
+    return { startLine: start, endLine: Math.min(total, start + 40), symbol };
+  }
+
+  const nextMethodLine = t.methods
+    .map(([, l]) => l)
+    .filter(l => l > startLine)
+    .sort((a, b) => a - b)[0];
+  return {
+    startLine,
+    endLine: nextMethodLine ? Math.max(startLine, nextMethodLine - 1) : startLine + 40,
+    symbol,
+  };
+}

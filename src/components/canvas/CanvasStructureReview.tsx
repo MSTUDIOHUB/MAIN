@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import type { StructureNode } from "../../lib/canvasCompute";
 import { brokenReasonLabels, fileName, isGdscriptStructure, isMarkdownStructure, isTypescriptStructure, typeName } from "../../lib/canvasStructure";
 import {
-  buildBrokenLinksHandoff, buildReviewFixHandoff, buildStaleDocsHandoff,
+  buildBrokenLinksHandoff, buildReviewFixHandoff, buildStaleDocsHandoff, isRunnableGodotEditor,
   type analyzeReview, changeLabels, MAX_EDITMODE_METHODS, outcomeLabels, outcomeSummary, type ReviewCall,
 } from "../../lib/canvasStructureReview";
 import { IconArrowRight, IconCheck, IconClose, IconDiff, IconFileCode, IconRunTests, IconStop, IconTestTube } from "../Icons";
@@ -97,7 +97,7 @@ export default function CanvasStructureReview(props: Props) {
   const { type, line, sites, related, stale, partial, outcomes, targets, affectedDocs, brokenLinks } = review;
   const expected = new Map(related.filter(r => r.test.eligible).map(r => [r.test.name, r.test.count]));
   const { stage, run, prepare, details, error, cancel } = useCanvasEditMode({
-    workspace, path: node.path, domain: node.domain ?? data.domain, runner: data.editor,
+    workspace, path: node.path, domain: node.domain ?? data.domain, runner: data.editor, scope: data.scope,
     revision: data.revision, expected, onBusy, onReport: report => onChange({ report }),
   });
   const locked = scanning || stage !== "idle";
@@ -246,10 +246,13 @@ export default function CanvasStructureReview(props: Props) {
           </div>)}
         </div>}
         {stage === "confirm" && <div ref={prompt} className="review-approval" data-testid="review-confirmation" role="group">
-          <strong>{data.editor}{typescript ? "" : " · EditMode"} · {zh ? `运行所选 ${count} 项测试？` : `Run ${count} selected tests?`}</strong>
+          <strong>{data.editor}{typescript || gdscript ? "" : " · EditMode"} · {zh ? `运行所选 ${count} 项测试？` : `Run ${count} selected tests?`}</strong>
           <p>{typescript
             ? (zh ? "将在当前工作区运行所选测试文件与用例。测试代码可能写入文件或更新缓存。"
               : "Runs the selected test files and cases in this workspace. Tests may write files or update caches.")
+            : gdscript
+              ? (zh ? "将以无头模式（godot --headless）运行所选 GUT / GdUnit4 测试。测试代码可能写入临时文件或更新缓存。"
+                : "Runs selected GUT / GdUnit4 tests via godot --headless. Tests may write temporary files or update caches.")
             : (zh ? "将以批处理方式打开下方项目，执行项目代码和测试，可能更新缓存或写入项目文件。请先关闭该项目的编辑器。"
               : "Batch mode runs project and test code, which may update caches or write files. Close this project's Editor first.")}</p>
           <code>{workspace}</code>
@@ -261,7 +264,10 @@ export default function CanvasStructureReview(props: Props) {
           </div>
         </div>}
         {related.length > 0 && stage === "idle" && <p className="review-note">
-          {gdscript ? (zh ? "已在源码中发现关联的 GUT / GdUnit4 测试，请在 Godot 中运行核对。" : "Discovered GUT / GdUnit4 tests in source. Run them in Godot to verify.")
+          {gdscript ? (isRunnableGodotEditor(data.editor)
+              ? `${data.editor} · ${zh ? "仅保留最近一次运行记录与失败摘要" : "Most recent run & failure summaries only"}`
+              : (zh ? "已在源码中发现关联的 GUT / GdUnit4 测试。安装 GUT 或 GdUnit4 插件后可直接在此运行。"
+                : "Discovered GUT / GdUnit4 tests in source. Install GUT or GdUnit4 addon to run them here."))
             : typescript ? (!data.editor ? (zh ? "未检测到本地测试运行器（需 Vitest / Jest 或 node:test）。" : "No local test runner found (Vitest, Jest, or node:test).")
               : `${data.editor} · ${zh ? "仅保留最近一次运行记录与失败摘要" : "Most recent run & failure summaries only"}`)
             : !data.editor ? (zh ? "请打开 Unity 或团结引擎项目根目录才能运行。" : "Open a Unity or Tuanjie project root to run tests.")

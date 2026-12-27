@@ -28,7 +28,8 @@ import ComputeNodeCard from "./ComputeNodeCard";
 import ComputePalette, { EditComputeNode } from "./ComputePalette";
 import { evaluateCanvas, isLocalNode, localNames, type LocalFrame, type LocalNode, type LocalGraph } from "../../lib/canvasCompute";
 import { appendExperiment, defaultLocalNode, expandedRouteIds, expandedStructureIds, importLabel, readImpact, readStructure, reviewTemplate } from "../../lib/canvasExperiments";
-import { withStructure, type StructureDomain } from "../../lib/canvasStructure";
+import { inferStructureSliceRange, withStructure, type StructureDomain, type StructureSnapshot } from "../../lib/canvasStructure";
+import { readFile } from "../../lib/ipc";
 import { isImpactPath } from "../../lib/canvasImpact";
 import type { ImportRoute } from "./CanvasImpactPanel";
 import CanvasFocusButton, { type FocusProps } from "./CanvasFocusButton";
@@ -375,6 +376,8 @@ interface CardActionsValue {
   onSyncNote: (id: string) => void;
   onReloadNote: (id: string) => void;
   onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
+  onPinStructureSlice?: (req: { nodeId: string; path: string; title: string; focus: number; method?: string; snapshot: StructureSnapshot }) => void;
+  onOpenMarkdownAsNote?: (req: { nodeId: string; path: string; title: string }) => void;
   onExportTableJson: (id: string) => void;
   onExportTableCsv: (id: string) => void;
   onBindTable: (id: string) => void;
@@ -827,7 +830,9 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
     workspace={actions.workspace} selected={selected} onUpdate={actions.onUpdateNode} onDraft={actions.onDraft}
     onEdit={actions.onEdit} onPreview={actions.onPreview} startScan={actions.startScanId === node.id}
     onExpand={actions.onExpandRoute} onExpandStructure={actions.onExpandStructure} onAddZeroCheck={actions.onAddZeroCheck}
-    onHandOffToChat={actions.onHandOffToChat} /> : null;
+    onHandOffToChat={actions.onHandOffToChat}
+    onPinStructureSlice={actions.onPinStructureSlice}
+    onOpenMarkdownAsNote={actions.onOpenMarkdownAsNote} /> : null;
 
   return <NoteCard node={node} data={data} selected={selected} actions={actions} />;
 });
@@ -2594,13 +2599,90 @@ function CanvasSurface({
     insertGroup(group, { x: 48, y: bottom + 420 });
   }, [insertGroup, language]);
 
+  const onPinStructureSlice = useCallback((req: {
+    nodeId: string;
+    path: string;
+    title: string;
+    focus: number;
+    method?: string;
+    snapshot: StructureSnapshot;
+  }) => {
+    void (async () => {
+      const content = workspace ? await readFile(req.path, workspace).catch(() => undefined) : undefined;
+      const range = inferStructureSliceRange(req.snapshot, req.focus, req.method, content);
+      const existing = boardRef.current.nodes.find(
+        (n): n is CanvasFileNode =>
+          n.kind === "file" &&
+          n.path === req.path &&
+          n.range?.startLine === range.startLine &&
+          n.range?.endLine === range.endLine,
+      );
+      if (existing) {
+        void fitView({ nodes: [{ id: existing.id }], padding: 0.25, maxZoom: 1 });
+        return;
+      }
+      const source = boardRef.current.nodes.find(n => n.id === req.nodeId);
+      const anchor: XYPosition = source
+        ? { x: source.x + getCanvasNodeSize(source).width + CARD_GAP, y: source.y }
+        : { x: 400, y: 80 };
+      const id = createCanvasNodeId();
+      onChange(current => ({
+        ...current,
+        nodes: [
+          ...current.nodes,
+          {
+            id,
+            kind: "file",
+            title: req.title || canvasFileTitle(req.path),
+            path: req.path,
+            referenceLine: range.startLine,
+            range,
+            ...placeCard(current.nodes, anchor, 1, 0, { width: CARD_WIDTH, height: ROW_HEIGHT }),
+          },
+        ],
+      }));
+    })();
+  }, [workspace, fitView, onChange]);
+
+  const onOpenMarkdownAsNote = useCallback((req: { nodeId: string; path: string; title: string }) => {
+    const existing = boardRef.current.nodes.find(
+      (n): n is CanvasNoteNode => n.kind === "note" && n.binding?.path === req.path,
+    );
+    if (existing) {
+      void fitView({ nodes: [{ id: existing.id }], padding: 0.25, maxZoom: 1 });
+      return;
+    }
+    void (async () => {
+      const content = workspace ? await readFile(req.path, workspace).catch(() => "") : "";
+      const source = boardRef.current.nodes.find(n => n.id === req.nodeId);
+      const anchor: XYPosition = source
+        ? { x: source.x + getCanvasNodeSize(source).width + CARD_GAP, y: source.y }
+        : { x: 400, y: 80 };
+      const id = createCanvasNodeId();
+      onChange(current => ({
+        ...current,
+        nodes: [
+          ...current.nodes,
+          {
+            id,
+            kind: "note",
+            title: req.title || canvasFileTitle(req.path),
+            markdown: content,
+            binding: { path: req.path, lastSyncedAt: Date.now() },
+            ...placeCard(current.nodes, anchor, 1),
+          },
+        ],
+      }));
+    })();
+  }, [workspace, fitView, onChange]);
+
   const cardActions = useMemo<CardActionsValue>(() => ({
     copy, language, workspace, config: resolvedConfig, canImportFiles,
     startScanId, onAnalyze, onStructure, onAddZeroCheck, onExpandStructure, onExpandRoute,
     onSelect, onEdit, onPreview: onPreviewFile, onDraft: onDraftFromNote, onViewLinks,
     onUpdateNode, onResizeNode, onPromptChange, onModelChange,
     onRunAi, onAbortAi, onCascadeFromBar, onCascadeStale, onUndoAi,
-    onBindNote, onSyncNote, onReloadNote, onHandOffToChat,
+    onBindNote, onSyncNote, onReloadNote, onHandOffToChat, onPinStructureSlice, onOpenMarkdownAsNote,
     onExportTableJson, onExportTableCsv, onBindTable, onSyncTable, onReloadTable,
     onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset,
     onRefreshWeb: fetchWebNode, onEditWebUrl, onPreviewWeb,
@@ -2612,7 +2694,7 @@ function CanvasSurface({
     onSelect, onEdit, onPreviewFile, onDraftFromNote, onViewLinks,
     onUpdateNode, onResizeNode, onPromptChange, onModelChange,
     onRunAi, onAbortAi, onCascadeFromBar, onCascadeStale, onUndoAi,
-    onBindNote, onSyncNote, onReloadNote, onHandOffToChat,
+    onBindNote, onSyncNote, onReloadNote, onHandOffToChat, onPinStructureSlice, onOpenMarkdownAsNote,
     onExportTableJson, onExportTableCsv, onBindTable, onSyncTable, onReloadTable,
     onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset,
     fetchWebNode, onEditWebUrl, onPreviewWeb,

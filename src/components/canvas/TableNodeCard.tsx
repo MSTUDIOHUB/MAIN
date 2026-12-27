@@ -613,6 +613,7 @@ const TableNodeCard = memo(function TableNodeCard({
         onCascadeStale={onCascadeStale}
         onUndo={onUndo}
         onExpandPrompt={onExpandPrompt}
+        onTableEditModeChange={(id, editMode) => onUpdate(id, { editMode })}
       />
     </>
   );

@@ -42,6 +42,9 @@ mod canvas_assets;
 mod canvas_impact;
 #[doc(hidden)]
 pub use canvas_impact::scan_canvas_dependencies;
+mod canvas_godot_tests;
+#[doc(hidden)]
+pub use canvas_godot_tests::run_canvas_godot_tests;
 mod canvas_js_tests;
 #[doc(hidden)]
 pub use canvas_js_tests::run_canvas_js_tests;
@@ -15223,6 +15226,7 @@ pub fn run() {
             canvas_impact::canvas_dependency_graph,
             canvas_structure::canvas_code_structure,
             canvas_js_tests::canvas_run_js_tests,
+            canvas_godot_tests::canvas_run_godot_tests,
             unity_editor::canvas_editmode::canvas_run_editmode,
             canvas_store::list_canvas_boards,
             canvas_store::load_canvas_board,

@@ -5,6 +5,7 @@ import type { AppConfig } from "../../lib/appTypes";
 import type {
   CanvasNode,
   CanvasNoteNode,
+  CanvasTableEditMode,
   CanvasTableNode,
   CanvasToolNode,
 } from "../../lib/canvasBoard";
@@ -36,6 +37,7 @@ interface NodePromptBarProps {
   onCascadeStale?: (nodeId: string) => void;
   onUndo: (nodeId: string) => void;
   onExpandPrompt: (nodeId: string) => void;
+  onTableEditModeChange?: (nodeId: string, mode: CanvasTableEditMode) => void;
 }
 
 const formatChars = (count: number) =>
@@ -123,6 +125,7 @@ export default function NodePromptBar({
   onCascadeStale,
   onUndo,
   onExpandPrompt,
+  onTableEditModeChange,
 }: NodePromptBarProps) {
   const copy = PROMPT_COPY[language];
   const [refsOpen, setRefsOpen] = useState(false);
@@ -254,6 +257,21 @@ export default function NodePromptBar({
             >
               {copy.rerunStale(staleDownstreamCount)}
             </button>
+          )}
+
+          {node.kind === "table" && onTableEditModeChange && (
+            <select
+              className="canvas-prompt-mode nodrag nopan nokey"
+              data-testid="canvas-table-edit-mode"
+              aria-label={language === "zh" ? "表格 AI 更新模式" : "Table AI edit mode"}
+              value={node.editMode ?? "replace"}
+              onChange={event => onTableEditModeChange(node.id, event.target.value as CanvasTableEditMode)}
+            >
+              <option value="replace">{language === "zh" ? "整表重写" : "Replace table"}</option>
+              <option value="append-rows">{language === "zh" ? "追加新行" : "Append rows"}</option>
+              <option value="fill-empty">{language === "zh" ? "补全空单元格" : "Fill empty"}</option>
+              <option value="add-column">{language === "zh" ? "新增列" : "Add column"}</option>
+            </select>
           )}
 
           {canUndo && (

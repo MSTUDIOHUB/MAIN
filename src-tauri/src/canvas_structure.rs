@@ -1,7 +1,7 @@
 //! Bounded, read-only C# structure for Canvas. Store declarations and line
 //! references, never file bodies, expressions, project settings or provider data.
 mod csharp;
-mod gdscript;
+pub(crate) mod gdscript;
 mod markdown;
 pub(crate) mod ts_paths;
 mod typescript;

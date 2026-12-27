@@ -68,7 +68,7 @@ export default function ComputePalette({ language, project, onPick, onAdd, onAna
         </button>
       </div>
       <div className="compute-project-sub">
-        <h5><IconRelations className="size-3.5" />{zh ? "单文件依赖影响分析" : "Single-file dependency impact"}</h5>
+        <h5><IconRelations className="size-3.5" />{zh ? "单文件依赖影响分析（JS/TS · GDScript/场景 · Markdown · Unity）" : "Single-file dependency impact (JS/TS · GDScript/scene · Markdown · Unity)"}</h5>
         <div className="compute-row">
           <label><input type="checkbox" checked={review} onChange={e => setReview(e.target.checked)} />
             {zh ? "附加评审估算（每项 8 分钟，预算 120 分钟）" : "Add review estimate (8 min each, 120 min budget)"}</label>

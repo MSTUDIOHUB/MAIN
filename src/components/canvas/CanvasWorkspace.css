@@ -2021,3 +2021,15 @@
   background: var(--surface-3);
   color: var(--surface-text-strong);
 }
+
+.canvas-prompt-mode {
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--surface-border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--surface-text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}

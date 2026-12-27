@@ -183,6 +183,8 @@ enum NodeContent {
         _model_ref: Option<String>,
         #[serde(default)]
         binding: Option<TableBinding>,
+        #[serde(default, rename = "editMode")]
+        edit_mode: Option<String>,
         #[serde(default, rename = "lastInputHash")]
         last_input_hash: Option<String>,
     },
@@ -606,11 +608,11 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
                 .or(*domain)
                 .unwrap_or_default();
             let is_markdown = effective_domain == crate::canvas_structure::StructureDomain::Markdown;
-            let no_batch_runner = matches!(
-                effective_domain,
-                crate::canvas_structure::StructureDomain::Markdown
-                    | crate::canvas_structure::StructureDomain::Gdscript
-            );
+            let no_batch_runner = is_markdown
+                || (effective_domain == crate::canvas_structure::StructureDomain::Gdscript
+                    && !snapshot.as_ref().is_some_and(|s| {
+                        crate::canvas_godot_tests::is_runnable_godot_editor(s.editor.as_deref())
+                    }));
             let relation_ok_for_method = if is_markdown {
                 matches!(relation.as_str(), "all" | "calls" | "uses")
             } else {
@@ -764,9 +766,15 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
             columns,
             rows,
             binding,
+            edit_mode,
             last_input_hash,
             ..
         } => {
+            if edit_mode.as_deref().is_some_and(|m| {
+                !matches!(m, "replace" | "append-rows" | "fill-empty" | "add-column")
+            }) {
+                return Err(invalid_board("Invalid table edit mode."));
+            }
             if last_input_hash
                 .as_deref()
                 .is_some_and(|h| h.len() > 64 || h.chars().any(|c| c.is_control()))
@@ -2085,5 +2093,68 @@ mod tests {
             n["lastInputHash"] = json!(bad_hash);
             assert!(store.save(scope, 1, board_v2(vec![n], vec![])).is_err());
         }
+    }
+
+    #[test]
+    fn gut_godot_report_and_table_edit_mode_round_trip_and_reject_invalid() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("addons/gut")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("project.godot"),
+            "[application]\nconfig/features=PackedStringArray(\"4.4\")\n",
+        )
+        .unwrap();
+        fs::write(root.join("addons/gut/gut_cmdln.gd"), "extends SceneTree\n").unwrap();
+        fs::write(
+            root.join("tests/test_item.gd"),
+            "extends GutTest\nfunc test_ok() -> void:\n\tpass\n",
+        )
+        .unwrap();
+        let gd_snap = crate::canvas_structure::scan_canvas_structure_with_domain(
+            &root,
+            "",
+            Some(crate::canvas_structure::StructureDomain::Gdscript),
+        )
+        .unwrap();
+        assert_eq!(gd_snap.editor.as_deref(), Some("GUT · Godot 4.4"));
+        let scope = root.to_str().unwrap();
+        let mut t_ok = table("t_mode");
+        t_ok["editMode"] = json!("fill-empty");
+        let mut b = board_v2(
+            vec![
+                json!({
+                    "id":"gd", "kind":"structure", "x":0, "y":0, "title":"Godot GUT",
+                    "path":"", "domain":"gdscript", "relation":"calls", "includeExtras":false,
+                    "review":true, "metric":"failures", "snapshot":gd_snap,
+                    "report":{
+                        "revision": gd_snap.revision,
+                        "finishedAt": gd_snap.captured_at,
+                        "cases": { "tests/test_item.gd::test_ok": ["failed"] },
+                        "summaries": { "tests/test_item.gd::test_ok": "Expected ok" }
+                    }
+                }),
+                t_ok,
+            ],
+            vec![],
+        );
+        b["schemaVersion"] = json!(4);
+        let db = root.join("gut.sqlite3");
+        CanvasStore::open(&db)
+            .unwrap()
+            .save(scope, 0, b.clone())
+            .unwrap();
+        assert_eq!(
+            CanvasStore::open(&db).unwrap().load(scope).unwrap().unwrap().board,
+            b
+        );
+
+        let mut bad_table = table("t_bad");
+        bad_table["editMode"] = json!("drop-table");
+        assert!(CanvasStore::open(&db)
+            .unwrap()
+            .save(scope, 1, board_v2(vec![bad_table], vec![]))
+            .is_err());
     }
 }

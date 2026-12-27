@@ -227,6 +227,36 @@ fn find_project_godot(root: &Path, scope: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn find_godot_root_rel(root: &Path, scope: &str) -> String {
+    find_project_godot(root, scope)
+        .as_deref()
+        .map_or_else(String::new, parent_dir)
+}
+
+pub(crate) fn detect_godot_test_runner(
+    root: &Path,
+    godot_root_rel: &str,
+) -> Option<(&'static str, String)> {
+    let candidates = [
+        ("GUT", "addons/gut/gut_cmdln.gd"),
+        ("GdUnit4", "addons/gdUnit4/runtest.gd"),
+    ];
+    for (label, rel_entry) in candidates {
+        let rel = if godot_root_rel.is_empty() {
+            rel_entry.to_owned()
+        } else {
+            format!("{godot_root_rel}/{rel_entry}")
+        };
+        if valid_entry(&rel) {
+            let abs = root.join(&rel);
+            if abs.is_file() && abs.canonicalize().ok().as_deref() == Some(&abs) {
+                return Some((label, rel));
+            }
+        }
+    }
+    None
+}
+
 fn resolve_res_path(godot_root_rel: &str, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let inner = trimmed.strip_prefix("res://")?;
@@ -295,7 +325,7 @@ fn parse_project_godot(
     (Some(label), autoloads, Some((project_godot_rel.to_owned(), digest)))
 }
 
-fn parse_tscn_script_refs(bytes: &[u8], godot_root_rel: &str) -> Vec<(String, usize)> {
+fn parse_tscn_resource_refs(bytes: &[u8], godot_root_rel: &str) -> Vec<(String, usize)> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
     };
@@ -314,9 +344,14 @@ fn parse_tscn_script_refs(bytes: &[u8], godot_root_rel: &str) -> Vec<(String, us
         };
         let raw_path = &rest[..end];
         let is_script_attr = line.contains("type=\"Script\"");
-        if is_script_attr || raw_path.to_ascii_lowercase().ends_with(".gd") {
+        let is_scene_attr = line.contains("type=\"PackedScene\"");
+        if is_script_attr
+            || is_scene_attr
+            || raw_path.to_ascii_lowercase().ends_with(".gd")
+            || raw_path.to_ascii_lowercase().ends_with(".tscn")
+        {
             if let Some(rel) = resolve_res_path(godot_root_rel, raw_path) {
-                if is_gdscript_file(&rel) {
+                if is_gdscript_file(&rel) || is_tscn_file(&rel) {
                     refs.push((rel, idx + 1));
                 }
             }
@@ -663,14 +698,28 @@ pub(super) fn extract(
         .map_or_else(String::new, parent_dir);
 
     let mut config_digests = Vec::new();
+    let detected_runner = detect_godot_test_runner(root, &godot_root_rel);
+    if let Some((_, ref addon_rel)) = detected_runner {
+        if let Some(bytes) = read_source(root, addon_rel) {
+            config_digests.push((addon_rel.clone(), format!("{:x}", Sha256::digest(&bytes))));
+        }
+    }
+    let has_test_runner = detected_runner.is_some();
     let autoloads = if let Some(pg) = project_godot_rel.as_deref() {
         let (label, map, digest) = parse_project_godot(root, pg, &godot_root_rel);
-        view.editor = label;
+        view.editor = match (detected_runner, label) {
+            (Some((runner, _)), Some(godot_label)) => Some(format!("{runner} · {godot_label}")),
+            (Some((runner, _)), None) => Some(runner.to_owned()),
+            (None, godot_label) => godot_label,
+        };
         if let Some(d) = digest {
             config_digests.push(d);
         }
         map
     } else {
+        if let Some((runner, _)) = detected_runner {
+            view.editor = Some(runner.to_owned());
+        }
         HashMap::new()
     };
     let autoload_by_path: HashMap<&str, &str> = autoloads
@@ -980,7 +1029,7 @@ pub(super) fn extract(
                 .iter()
                 .enumerate()
                 .filter(|(_, (name, _))| name.starts_with("test_"))
-                .map(|(idx, _)| (idx, None))
+                .map(|(idx, _)| (idx, has_test_runner.then_some(1)))
                 .collect()
         } else {
             Vec::new()
@@ -1024,21 +1073,33 @@ pub(super) fn extract(
         return Err("CANVAS_STRUCTURE_EMPTY".into());
     }
 
-    // Pass 1B: Attach `.tscn` scenes that reference any scanned `.gd` script (or are explicitly requested).
+    // Pass 1B: Pre-read `.tscn` scenes so `.tscn -> .tscn` PackedScene refs are order-independent.
+    let mut loaded_scenes: Vec<(String, Vec<u8>, Vec<(String, usize)>)> = Vec::new();
+    let tscn_set: HashSet<String> = tscn_paths.iter().cloned().collect();
     for tscn_path in tscn_paths {
-        if view.files.len() >= MAX_FILES || view.types.len() >= MAX_TYPES {
-            view.truncated = true;
-            break;
-        }
         let Some(bytes) = read_source(root, &tscn_path) else {
             if tscn_path == entry {
                 return Err("CANVAS_STRUCTURE_NOT_FOUND".into());
             }
             continue;
         };
-        let script_refs: Vec<(String, usize)> = parse_tscn_script_refs(&bytes, &godot_root_rel)
+        let refs = parse_tscn_resource_refs(&bytes, &godot_root_rel);
+        for (target_rel, _) in &refs {
+            if is_tscn_file(target_rel) && tscn_set.contains(target_rel) {
+                referenced_scenes.insert(target_rel.clone());
+            }
+        }
+        loaded_scenes.push((tscn_path, bytes, refs));
+    }
+
+    for (tscn_path, bytes, all_refs) in loaded_scenes {
+        if view.files.len() >= MAX_FILES || view.types.len() >= MAX_TYPES {
+            view.truncated = true;
+            break;
+        }
+        let script_refs: Vec<(String, usize)> = all_refs
             .into_iter()
-            .filter(|(rel, _)| path_to_type.contains_key(rel))
+            .filter(|(rel, _)| path_to_type.contains_key(rel) || referenced_scenes.contains(rel))
             .collect();
         let is_autoload_scene = autoload_by_path.contains_key(tscn_path.as_str());
         if script_refs.is_empty()
