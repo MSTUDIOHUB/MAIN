@@ -40,6 +40,10 @@ import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidation
 import { deriveRuntimeV2TerminalAcceptanceFacts } from "../../lib/runtime-v2/terminalFacts";
 import { analyzeValidationCommand } from "../../lib/validationContract";
 import { runtimeV2BuiltinCapabilityRestriction } from "./executionCapabilityRestrictions";
+import { deriveRuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
+import { runtimeV2ProviderToolCallIdentity } from "./providerReadReceipts";
+import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 
 /** The final C# check already tried its eligible routes. Keep this fallback
  * local to a delivered direct repair with no other acceptance work to run. */
@@ -450,13 +454,13 @@ export function isPostAlternativeRepetitionStall(
     event.type === "command.scheduled" && event.run.runId === runId && event.command.kind === "request_model"
       ? [[event.command.idempotencyKey, event.command] as const] : [],
   ));
-  // An actual alternative request must confirm the same closed action or
-  // stream failure. Unrelated failures and repeated reads still use the
-  // ordinary progress-based recovery lease.
+  // Only a repeated closed action after an actual alternative request can
+  // pause early. A normal read, even a cache hit, is still eligible work.
+  let replayTargets: string[] | undefined;
   let latestKey: string | undefined;
   for (let index = before.events.length - 1; index >= 0; index -= 1) {
     const event = before.events[index]!;
-    if (!("run" in event) || event.run.runId !== runId) continue;
+    if (!("run" in event) || !isSameCanonicalRunIdentity(event.run, before.run.identity)) continue;
     if (event.type === "run.started" || event.type === "run.resumed" || event.type === "phase.changed" ||
         event.type === "tool.completed" || event.type === "validation.completed" || event.type === "observation.recorded" ||
         event.type === "subagent.completed" || event.type === "guidance.admitted") return false;
@@ -493,11 +497,18 @@ export function isPostAlternativeRepetitionStall(
         if (!denied.length || receipts.some(r => r.status !== "rejected" &&
             (r.status !== "not_executed" || r.reasonCode !== "provider_batch_predecessor_failed"))) return false;
         const identities: string[] = [];
+        const visibleReads = receipts.every(r => r.status === "rejected" &&
+          r.reasonCode === "source_already_visible" && r.call.name === "read_file");
         for (const receipt of denied) {
           const { actionIdentity, reasonCode, call } = receipt;
           if (!actionIdentity || (!latestKey && receipt.priorFeedbackObserved !== true)) return false;
           const invalid = reasonCode === "tool_surface_rejected" || reasonCode === "tool_arguments_rejected";
-          if (!invalid && (call.name === "read_file" ||
+          if (visibleReads) {
+            replayTargets ??= [...(deriveRuntimeV2ProviderEffectFacts(before).verifiedSourceReplays?.values() || [])]
+              .filter(proof => proof.receipt !== undefined).map(proof => proof.target);
+            if (actionIdentity !== runtimeV2ProviderToolCallIdentity(call) ||
+                !replayTargets.some(path => sameRuntimeV2File(path, String(call.arguments.path || ""), before.turn.workspaceKey))) return false;
+          } else if (!invalid && (call.name === "read_file" ||
               (reasonCode !== "already_rejected" && reasonCode !== "already_completed"))) return false;
           identities.push(JSON.stringify([reasonCode, actionIdentity]));
         }

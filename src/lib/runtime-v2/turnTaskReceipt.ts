@@ -144,14 +144,15 @@ export function executeUpdateTurnTasksReceiptJson(
   });
 }
 
-export function latestTurnTaskReceipt(
+export function* turnTaskReceipts(
   aggregate: TurnAggregateV1 | null | undefined,
+  beforeSequence = Infinity,
 ) {
-  if (!aggregate) return null;
+  if (!aggregate) return;
   const commands = scheduledCommandsByKey(aggregate);
   for (let idx = aggregate.events.length - 1; idx >= 0; idx -= 1) {
     const event = aggregate.events[idx];
-    if (event.type !== "tool.completed" || event.status !== "succeeded") continue;
+    if (event.type !== "tool.completed" || event.status !== "succeeded" || event.sequence >= beforeSequence) continue;
     const command = commands.get(event.idempotencyKey);
     if (
       command?.kind !== "execute_tool" ||
@@ -192,10 +193,14 @@ export function latestTurnTaskReceipt(
             }
           }
         }
-        return { tasks, toolCallId: command.payload.toolCallId, event };
+        yield { tasks, toolCallId: command.payload.toolCallId, event };
       }
     }
   }
+}
+
+export function latestTurnTaskReceipt(aggregate: TurnAggregateV1 | null | undefined) {
+  for (const list of turnTaskReceipts(aggregate)) return list;
   return null;
 }
 

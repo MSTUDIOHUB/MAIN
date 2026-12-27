@@ -13,15 +13,28 @@ export function executionRecoveryContext(state: TurnAggregateV1, request: Runtim
   const scheduled = scheduledCommandsByKey(state);
   const boundary = latestRuntimeV2WorkspaceChange(state)?.sequence ?? -1;
   const sources = new Set<string>();
+  const replayedTargets = new Set<string>();
   const issues = new Set<string>();
   let latest: string | undefined;
   let nonzeroExits = 0;
   for (let i = state.events.length - 1; i >= 0; i--) {
     const event = state.events[i]!;
     if (event.sequence <= boundary) break;
-    if (event.type !== "tool.completed" || event.receiptOrigin === "replayed" ||
+    if (event.type !== "tool.completed" ||
         !isSameCanonicalRunIdentity(event.run, request.run)) continue;
     const command = scheduled.get(event.idempotencyKey);
+    if (event.receiptOrigin === "replayed") {
+      if (command?.payload.toolName === "read_file" && event.status === "succeeded") {
+        latest ??= "replayed_read";
+        const rawPath = String(
+          (command.payload.arguments as Record<string, unknown> | undefined)?.path ||
+            event.presentation?.target ||
+            "",
+        ).trim();
+        if (rawPath && rawPath.length <= 160 && replayedTargets.size < 4) replayedTargets.add(rawPath);
+      }
+      continue;
+    }
     if (!command || command.payload.toolName === "update_tasks") continue;
     const observation = commandObservation(command, event);
     const issue = event.failureReasonCode || (observation?.kind === "inconclusive" ? "masked_exit" : undefined);
@@ -34,13 +47,21 @@ export function executionRecoveryContext(state: TurnAggregateV1, request: Runtim
     }
   }
   if (!latest || (pressure.stage === "reconsider" && latest !== "masked_exit")) return "";
-  const facts = { latest, recentReadIds: [...sources], issues: [...issues], nonzeroExits };
-  const next = latest === "masked_exit" || latest === "target_not_found" || [...issues].some(code => code.startsWith("shell_"))
-    ? "Resolve one exact path from the returned names and cwd. Inspect that file or run the failing stage directly with literal arguments."
-    : nonzeroExits
-      ? "Compare the failing diagnostic with the source at the failure site. Test one specific cause before repeating an invocation."
-      : sources.size
-        ? "Use the source already read. Identify the missing fact and check it directly, or make the supported change."
-        : "Open a relevant result or test a specific hypothesis instead of listing more candidates.";
+  const facts = {
+    latest,
+    recentReadIds: [...sources],
+    issues: [...issues],
+    nonzeroExits,
+    ...(replayedTargets.size ? { replayedTargets: [...replayedTargets] } : {}),
+  };
+  const next = latest === "replayed_read" && replayedTargets.size > 0
+    ? "Cache hits add no new evidence. Check [editable_source_v1] for visible ranges. Read only missing lines or use the visible source to make the supported change or verify it."
+    : latest === "masked_exit" || latest === "target_not_found" || [...issues].some(code => code.startsWith("shell_"))
+      ? "Resolve one exact path from the returned names and cwd. Inspect that file or run the failing stage directly with literal arguments."
+      : nonzeroExits
+        ? "Compare the failing diagnostic with the source at the failure site. Test one specific cause before repeating an invocation."
+        : sources.size
+          ? "Use the source already read. Identify the missing fact and check it directly, or make the supported change."
+          : "Open a relevant result or test a specific hypothesis instead of listing more candidates.";
   return "Since the last edit or attempt boundary " + JSON.stringify(facts) + ". " + next;
 }

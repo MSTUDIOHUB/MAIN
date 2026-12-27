@@ -214,6 +214,7 @@ import {
 } from "./runtimeV2/planHandoff";
 import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtimeV2/workPlanAdapter";
+import { notifySessionCoordinators } from "./runtimeV2/sessionCoordinator";
 import {
   normalizeSubagentClosureReceiptLedger,
   type SubagentClosureReceiptLedger,
@@ -17646,16 +17647,19 @@ const createAppState = (
     });
 
     const finish = () => {
-      if (member) void import("./runtimeV2/sessionCoordinator").then(m => m.notifySessionCoordinators());
-      if (admitted) return;
-      elapsedTimer.dispose();
-      if (hasSessionRuntimeOwnership() && sessionGet().currentTurnId === turnId && sessionGet().isGenerating) {
-        sessionSet({ isGenerating: false, agentStatus: "error", abortController: null });
+      try {
+        if (admitted) return;
+        elapsedTimer.dispose();
+        if (hasSessionRuntimeOwnership() && sessionGet().currentTurnId === turnId && sessionGet().isGenerating) {
+          sessionSet({ isGenerating: false, agentStatus: "error", abortController: null });
+        }
+        settle(callerCurrent()
+          ? { ...sessionControlFailure("DISPATCH_OUTCOME_UNKNOWN", "Run admission was not confirmed. Inspect the target before retrying."),
+              sessionId: targetSessionId, sessionKey: targetSessionKey, turnId }
+          : staleCaller());
+      } finally {
+        if (member) notifySessionCoordinators();
       }
-      settle(callerCurrent()
-        ? { ...sessionControlFailure("DISPATCH_OUTCOME_UNKNOWN", "Run admission was not confirmed. Inspect the target before retrying."),
-            sessionId: targetSessionId, sessionKey: targetSessionKey, turnId }
-        : staleCaller());
     };
     void dispatch.then(finish, finish);
     return admission;

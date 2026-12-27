@@ -27,9 +27,9 @@ const load = createTsModuleLoader({
 });
 const lib = load("src/lib/sessionCollaboration.ts");
 const { planSessionAssignments: plan, scopeOverlaps, remainingChangeTask } = lib;
-const { canCoordinate, memberToolAllowed } = load("src/store/runtimeV2/sessionCollaborationTools.ts");
+const { canCoordinate, memberToolAllowed, sessionCollaborationTools } = load("src/store/runtimeV2/sessionCollaborationTools.ts");
 const { collaborationGroups, findAssignment, memberState } = load("src/store/sessionCollaborationView.ts");
-const { coordinateSessions, observeAssignment } = load("src/store/runtimeV2/sessionCoordinator.ts");
+const { coordinateSessions, observeAssignment, collaborationInstruction } = load("src/store/runtimeV2/sessionCoordinator.ts");
 const { prepareSessionChange, bindSessionDraft, sessionWriteConflict } = load("src/store/runtimeV2/sessionWork.ts");
 const { memberApproval } = load("src/store/sessionCollaborationApproval.ts");
 const { temporaryDraftCount } = load("src/store/sessionCollaborationExit.ts");
@@ -94,6 +94,57 @@ test("shared files stay with the coordinator and held scope cannot be double-boo
   assert.equal(plan(source, [{task_id:"volume",targets:["Volume.cs"]}], held).ok, true);
   assert.equal(plan(source, ["bag"], [], bag.targets).ok, false);
   assert.deepEqual(plan(source, ["bag"], [], ["Bag.cs"]).assignments[0].targets, ["SaveData.cs"]);
+});
+
+function assignmentOptions(ports) {
+  const line = collaborationInstruction(ports).split("\n").find(s => s.startsWith("Checklist: "));
+  return JSON.parse(line.slice("Checklist: ".length));
+}
+
+test("coordinator sees the same assignable unfinished tasks as dispatch, including the next in-progress task", () => {
+  const { main, batch, parent } = fixture();
+  batch.assignments = [];
+  const schema = sessionCollaborationTools.find(t => t.function.name === "coordinate_sessions");
+  assert.doesNotMatch(schema.function.parameters.properties.tasks.description, /pending change/i);
+  const before = JSON.stringify(schema);
+  for (const status of ["pending", "in_progress", "partial", "blocked", "failed", "needs_attention", "completed", "canceled", "applied", "no_change", "skipped"]) {
+    parent.checkpoint.tasks = [
+      { ...task("done", "first.ts"), status: "applied" },
+      { ...task("next", "next.ts"), status }, task("unscoped"),
+    ];
+    const rows = assignmentOptions(main);
+    const [done, next, unscoped] = rows;
+    assert.equal(done.assignable_targets, undefined);
+    assert.match(unscoped.unavailable, /update_tasks/);
+    assert.equal(unscoped.assignable_targets, undefined);
+    assert.equal(!!next.assignable_targets, plan(parent.checkpoint.tasks, ["next"], []).ok, status);
+    if (next.assignable_targets) assert.deepEqual(next.assignable_targets, ["next.ts"]);
+    assert.deepEqual(batch.assignments, [], "offering work never creates a member");
+  }
+  assert.equal(JSON.stringify(schema), before, "eligibility stays in the current instruction");
+});
+
+test("the offer omits delivered and held paths and preserves the explicit narrowing requirement", () => {
+  const { main, parent, batch, assignment } = fixture();
+  parent.checkpoint.tasks = [bag, { ...task("rest", "SaveData.cs", "done.cs", "prior.cs", "free.cs"), status: "partial" }];
+  parent.checkpoint.delivered = ["done.cs"];
+  batch.delivered = ["prior.cs"];
+  const [owned, rest] = assignmentOptions(main);
+  assert.ok(owned.unavailable);
+  assert.deepEqual(rest.assignable_targets, ["free.cs"]);
+  assert.equal(rest.specify_targets, true);
+  const delivered = [...parent.checkpoint.delivered, ...batch.delivered];
+  assert.equal(plan(parent.checkpoint.tasks, ["rest"], batch.assignments, delivered).ok, false);
+  assert.equal(plan(parent.checkpoint.tasks, [{ task_id: "rest", targets: rest.assignable_targets }], batch.assignments, delivered).ok, true);
+  assignment.phase = "failed";
+  assignment.stoppedByUser = true;
+  assert.ok(assignmentOptions(main)[0].unavailable);
+  assignment.stoppedByUser = false;
+  assignment.drafts = [{ id: "still-reviewing" }];
+  assert.ok(assignmentOptions(main)[0].unavailable);
+  assignment.drafts = [];
+  assignment.applied = ["Bag.cs"];
+  assert.deepEqual(assignmentOptions(main)[0].assignable_targets, ["SaveData.cs"]);
 });
 
 test("only a technical failure can be reassigned once outstanding drafts and completed targets are removed", () => {

@@ -1,8 +1,11 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import {
+  collectTranscriptToolGroups,
   sourceTargetsOverlap,
   transcriptSourceWindow,
+  verifiedTranscriptReplay,
   type RuntimeV2TranscriptSourceWindow,
   type RuntimeV2TranscriptToolGroup,
 } from "./executionProviderSourceTranscript";
@@ -174,11 +177,13 @@ function sharedSemanticSourceTokens(
 export function activeSourceWindows(
   groups: readonly RuntimeV2TranscriptToolGroup[],
   effects?: RuntimeV2ProviderEffectFacts,
+  workspace?: string,
 ) {
   let active: RuntimeV2TranscriptSourceWindow[] = [];
   let realSourcesSinceMutation:
     RuntimeV2TranscriptSourceWindow[] = [];
   const replayRecoveryVersionsByPath = new Map<string, string>();
+  const replayRecoveryOrderByPath = new Map<string, number>();
   let latestMutationOrder = -1;
   const tokensBySource =
     new Map<RuntimeV2TranscriptSourceWindow, Set<string>>();
@@ -199,6 +204,7 @@ export function activeSourceWindows(
         latestMutationOrder = group.order;
         realSourcesSinceMutation = [];
         replayRecoveryVersionsByPath.clear();
+        replayRecoveryOrderByPath.clear();
         active = active.filter((source) =>
           !mutationTargets.some((target) =>
             sourceTargetsOverlap(source.path, target)
@@ -207,7 +213,7 @@ export function activeSourceWindows(
       }
     }
     const batch = group.calls.flatMap((call) => {
-      const source = transcriptSourceWindow(group, call, effects);
+      const source = transcriptSourceWindow(group, call, effects, workspace);
       return source?.path && source.version ? [source] : [];
     });
     if (batch.length === 0) continue;
@@ -216,6 +222,7 @@ export function activeSourceWindows(
     for (const source of batch) {
       if (source.replayed) {
         replayRecoveryVersionsByPath.set(source.path, source.version);
+        replayRecoveryOrderByPath.set(source.path, group.order);
       }
     }
     const currentPaths = new Set(batch.map((source) => source.path));
@@ -325,7 +332,7 @@ export function activeSourceWindows(
       ]);
     }
   }
-  return { windows: minimumSourceWindowCover(active), replayRecoveryVersionsByPath };
+  return { windows: minimumSourceWindowCover(active), replayRecoveryVersionsByPath, replayRecoveryOrderByPath };
 }
 
 /**
@@ -448,4 +455,128 @@ export function transcriptToolGroupMessages(
       ].join("\n"),
     }];
   })];
+}
+
+function overlapsReplay(source: RuntimeV2TranscriptSourceWindow, replayed: RuntimeV2TranscriptSourceWindow) {
+  return source.path === replayed.path && source.version === replayed.version && source.totalLines === replayed.totalLines &&
+    source.startLine <= replayed.endLine && source.endLine >= replayed.startLine;
+}
+
+/** One line of overlap is not delivery. Require an unbroken interval in
+ * the same file version, including when several old pages supply it. */
+export function coversReplayedSourceWindow(
+  sources: readonly RuntimeV2TranscriptSourceWindow[],
+  replayed: RuntimeV2TranscriptSourceWindow,
+): boolean {
+  const matching = sources.filter(source => overlapsReplay(source, replayed))
+    .sort((a, b) => a.startLine - b.startLine);
+  let cursor = replayed.startLine;
+  for (const source of matching) {
+    if (source.startLine > cursor) return false;
+    cursor = Math.max(cursor, source.endLine + 1);
+    if (cursor > replayed.endLine) return true;
+  }
+  return false;
+}
+
+export function partitionReplaySourcePriorities(input: {
+  readonly activeSources: readonly RuntimeV2TranscriptSourceWindow[];
+  readonly frontierReplayedSources: readonly RuntimeV2TranscriptSourceWindow[];
+  readonly replayRecoveryVersionsByPath: ReadonlyMap<string, string>;
+  readonly replayRecoveryOrderByPath: ReadonlyMap<string, number>;
+  readonly correctiveRecoveryCallIds: ReadonlySet<string>;
+  readonly promoteAllActive: boolean;
+}) {
+  const priorityToolCallIds = new Set<string>();
+  const reclaimPriorityToolCallIds = new Set<string>();
+  const priorityOrderByToolCallId = new Map<string, number>();
+  for (const source of input.activeSources) {
+    const isReplayRecovery = !source.replayed && input.replayRecoveryVersionsByPath.get(source.path) === source.version;
+    if (isReplayRecovery) {
+      const replayOrder = input.replayRecoveryOrderByPath.get(source.path);
+      if (replayOrder !== undefined) {
+        const previous = priorityOrderByToolCallId.get(source.callId);
+        if (previous === undefined || replayOrder > previous) {
+          priorityOrderByToolCallId.set(source.callId, replayOrder);
+        }
+      }
+    }
+    const isFrontierReplayOriginal = !source.replayed && input.frontierReplayedSources.some((replayed) =>
+      overlapsReplay(source, replayed)
+    );
+    if (input.promoteAllActive || input.correctiveRecoveryCallIds.has(source.callId) || isFrontierReplayOriginal) {
+      priorityToolCallIds.add(source.callId);
+    } else if (isReplayRecovery) {
+      reclaimPriorityToolCallIds.add(source.callId);
+    }
+  }
+  return { priorityToolCallIds, reclaimPriorityToolCallIds, priorityOrderByToolCallId };
+}
+
+export function missingFrontierReplay(
+  messages: readonly AgentMessage[],
+  omitted: readonly RuntimeV2TranscriptSourceWindow[],
+  effects?: RuntimeV2ProviderEffectFacts,
+  workspace?: string,
+): boolean {
+  if (!omitted.length) return false;
+  const visible = collectTranscriptToolGroups(messages).flatMap(group =>
+    group.calls.flatMap(call => {
+      const source = transcriptSourceWindow(group, call, effects, workspace);
+      return source ? [source] : [];
+    })
+  );
+  return omitted.some(replayed => !coversReplayedSourceWindow(visible, replayed));
+}
+
+export function hasUnmaterializedReplayInTail(
+  rawTail: readonly AgentMessage[],
+  prefixMessages: readonly AgentMessage[],
+  effects?: RuntimeV2ProviderEffectFacts,
+  workspace?: string,
+): boolean {
+  if (!effects?.replayedToolCallIds?.size) return false;
+  const replayedCallIds = rawTail
+    .filter((message) =>
+      message.role === "tool" &&
+      Boolean(message.tool_call_id && effects.replayedToolCallIds.has(message.tool_call_id))
+    )
+    .map((message) => message.tool_call_id!);
+  if (replayedCallIds.length === 0) return false;
+  const visiblePrefixSources = collectTranscriptToolGroups(prefixMessages).flatMap((group) =>
+    group.calls.flatMap((call) => {
+      const source = transcriptSourceWindow(group, call, effects, workspace);
+      return source && !source.replayed ? [source] : [];
+    })
+  );
+  const tailCallById = new Map<string, {
+    group: RuntimeV2TranscriptToolGroup;
+    call: RuntimeV2TranscriptToolGroup["calls"][number];
+  }>();
+  for (const group of collectTranscriptToolGroups(rawTail)) {
+    for (const call of group.calls) tailCallById.set(call.id, { group, call });
+  }
+  for (const callId of replayedCallIds) {
+    if (effects.invalidatedSourceReadToolCallIds?.has(callId)) return true;
+    const tailEntry = tailCallById.get(callId);
+    if (tailEntry) {
+      // An exact character page can also stay in the tail. It carries
+      // no editable lines, so checking only edit authority would repack it.
+      if (verifiedTranscriptReplay(tailEntry.group, tailEntry.call, effects, workspace)) continue;
+      const tailResult = tailEntry.group.resultsByCallId.get(tailEntry.call.id);
+      if (typeof tailResult?.content === "string" && tailResult.content.startsWith("READ_FILE_RESULT\n")) {
+        return true;
+      }
+    }
+    const fact = effects.sourceReadVersionsByToolCallId.get(callId);
+    if (!fact) return true;
+    const covered = visiblePrefixSources.some((source) =>
+      (workspace
+        ? sameRuntimeV2File(source.path, fact.target, workspace)
+        : sourceTargetsOverlap(source.path, fact.target)) &&
+      source.version === fact.version
+    );
+    if (!covered) return true;
+  }
+  return false;
 }

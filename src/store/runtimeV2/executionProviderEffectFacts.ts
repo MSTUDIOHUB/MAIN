@@ -1,4 +1,5 @@
 import { commandObservation } from "../../lib/runtime-v2/commandObservation";
+import { createRuntimeV2SourceReplayIndex, type RuntimeV2SourceReplay } from "./executionSourceReplay";
 import type {
   RuntimeV2Command,
   TurnAggregateV1,
@@ -25,12 +26,16 @@ import { MUTATION_SOURCE_CHANGED_REASON } from "./executionMutationRejection";
 interface SourceVersionFact {
   readonly target: string;
   readonly version: string;
+  /** Compare a projected read with the actual receipt, even if only its
+   * body was shortened or replaced and the metadata stayed intact. */
+  readonly receipt?: string;
   /** A later committed write supersedes this window, even if its call was compacted. */
   readonly laterWriteVersion?: string;
 }
 
 export interface RuntimeV2ProviderEffectFacts {
   readonly workspaceMayHaveChanged: boolean;
+  readonly workspaceKey?: string;
   /** Manual lookups belong to the admitted references, independently of file edits. */
   readonly knowledge?: {
     readonly references: readonly KnowledgeReference[];
@@ -69,6 +74,10 @@ export interface RuntimeV2ProviderEffectFacts {
   /** Successful reads and post-write versions proven by the effect ledger. Failed/rejected
    * tool text must never replace a current source artifact in the workset. */
   readonly sourceReadVersionsByToolCallId: ReadonlyMap<string, SourceVersionFact>;
+  /** Re-materializations tied to an earlier successful same-attempt read. */
+  readonly verifiedSourceReplays?: ReadonlyMap<string, RuntimeV2SourceReplay>;
+  /** A blocked proposal still needs exact coverage in the current request. */
+  readonly replayRepairableActions?: ReadonlySet<string>;
   /** Source and search results made stale by a child write, a shell
    * operation, or a proven disk mismatch carry no current authority. */
   readonly invalidatedSourceReadToolCallIds: ReadonlySet<string>;
@@ -169,7 +178,9 @@ export function deriveRuntimeV2ProviderEffectFacts(
   const sourceReadVersionsByToolCallId = new Map<string, SourceVersionFact>();
   const failedValidationToolCallIds = new Set<string>();
   const invalidatedSourceReadToolCallIds = new Set<string>();
+  const replays = createRuntimeV2SourceReplayIndex(aggregate?.turn?.workspaceKey, invalidatedSourceReadToolCallIds);
   const workspaceReads = new Set<string>();
+  const latestSourceVersion = new Map<string, string>();
   let workspaceMayHaveChanged = writes.size > 0;
   let latestWorkspaceCommand: RuntimeV2ProviderEffectFacts["latestWorkspaceCommand"];
   const latestCheckByIdentity = new Map<string, string>();
@@ -180,21 +191,39 @@ export function deriveRuntimeV2ProviderEffectFacts(
     workspaceMayHaveChanged = true;
     for (const id of [...workspaceReads]) {
       const fact = sourceReadVersionsByToolCallId.get(id);
-      const effectiveVersion = fact?.laterWriteVersion || fact?.version;
-      const stillUnchanged = Boolean(
-        verifiedUnchanged?.length &&
-        fact &&
-        effectiveVersion &&
-        verifiedUnchanged.some(entry =>
-          entry.version === effectiveVersion &&
-          sameFile(entry.target, fact.target)
-        ),
+      const source = fact || replays.proofs.get(id);
+      const stillUnchanged = source && verifiedUnchanged?.some(entry =>
+        entry.version === (fact?.laterWriteVersion || source.version) && sameFile(entry.target, source.target)
       );
       if (stillUnchanged) continue;
       invalidatedSourceReadToolCallIds.add(id);
       workspaceReads.delete(id);
     }
     replayedSourceReceiptCountSinceMutation = 0;
+  };
+  const invalidateWrittenSources = (event: Extract<TurnAggregateV1["events"][number],
+    { type: "tool.completed" | "subagent.completed" }>) => {
+    const mutations = event.evidence.filter(item => item.kind === "mutation");
+    const keys = mutations.map(item => normalizeRuntimeV2FileIdentity(item.target, aggregate?.turn?.workspaceKey));
+    // A partially specified change cannot prove that any sibling was untouched.
+    if (!keys.length || !keys.every((key): key is string => !!key && key !== "*")) {
+      invalidateWorkspaceReads();
+      return;
+    }
+    replays.invalidate(keys);
+    for (const [id, fact] of sourceReadVersionsByToolCallId) {
+      const change = mutations.find(item => sameFile(item.target, fact.target));
+      if (!change) continue;
+      const version = change.version;
+      if (event.run?.runId !== aggregate?.run?.identity.runId || !version || !/^sha256-[a-f0-9]{64}$/.test(version)) {
+        invalidatedSourceReadToolCallIds.add(id);
+      } else {
+        sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version });
+      }
+    }
+    for (const [id, target] of replayedSourceTargetsByToolCallId) {
+      if (keys.some(key => sameFile(key, target))) invalidatedSourceReadToolCallIds.add(id);
+    }
   };
   const correctiveReplayTargetsByToolCallId =
     new Map<string, readonly string[]>();
@@ -213,6 +242,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
   const sourcePrerequisites = new Map<string, {
     readonly command: RuntimeV2Command;
     remainingTargets: readonly string[];
+    readonly replayIds?: Set<string>;
   }>();
   const sourceReadProtectedIdentities = new Set<string>();
   const inconclusiveInspectionIds = new Set<string>();
@@ -282,30 +312,8 @@ export function deriveRuntimeV2ProviderEffectFacts(
     }
     if ((event.type === "subagent.completed" && writes.has(event)) ||
         (event.type === "command.completed" && event.failureReasonCode === EFFECT_OUTCOME_UNKNOWN)) {
-      const childMutationTargets = event.type === "subagent.completed" && event.status === "completed"
-        ? event.evidence.filter(item => item.kind === "mutation")
-          .map(item => normalizeRuntimeV2FileIdentity(item.target, aggregate?.turn?.workspaceKey)) : [];
-      // One unknown target makes this an unbounded write, even when some
-      // other targets were precisely identified in the same handoff.
-      if (childMutationTargets.length && childMutationTargets.every((target): target is string => !!target) &&
-          event.type === "subagent.completed") {
-        for (const [id, fact] of sourceReadVersionsByToolCallId) {
-          if (!childMutationTargets.some((target) => sameFile(target, fact.target))) continue;
-          const version = event.evidence.find((item) => item.kind === "mutation" && sameFile(item.target, fact.target))?.version;
-          if (event.run?.runId !== aggregate?.run?.identity.runId || !version || !/^sha256-[a-f0-9]{64}$/.test(version)) {
-            invalidatedSourceReadToolCallIds.add(id);
-          } else {
-            sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version });
-          }
-        }
-        for (const [id, target] of replayedSourceTargetsByToolCallId) {
-          if (childMutationTargets.some((mutationTarget) => sameFile(mutationTarget, target))) {
-            invalidatedSourceReadToolCallIds.add(id);
-          }
-        }
-      } else {
-        invalidateWorkspaceReads();
-      }
+      if (event.type === "subagent.completed") invalidateWrittenSources(event);
+      else invalidateWorkspaceReads();
       latestCheckByIdentity.clear();
       observationActionsByFingerprint.clear();
       repeatedObservationToolNames.clear();
@@ -341,21 +349,12 @@ export function deriveRuntimeV2ProviderEffectFacts(
         .map((evidence) => String(evidence.target || "").trim())
         .filter(Boolean),
     )] : [];
-    if (targets.length) {
-      for (const [id, fact] of sourceReadVersionsByToolCallId) {
-        if (!targets.some(target => sameFile(target, fact.target))) continue;
-        const version = event.evidence.find(item => item.kind === "mutation" && sameFile(item.target, fact.target))?.version;
-        if (event.run?.runId !== aggregate?.run?.identity.runId || !version || !/^sha256-[a-f0-9]{64}$/.test(version)) {
-          invalidatedSourceReadToolCallIds.add(id);
-        } else {
-          sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version });
-        }
-      }
-      for (const [id, target] of replayedSourceTargetsByToolCallId) {
-        if (targets.some((mutationTarget) => sameFile(mutationTarget, target))) {
-          invalidatedSourceReadToolCallIds.add(id);
-        }
-      }
+    if (writes.has(event)) {
+      invalidateWrittenSources(event);
+    } else if (event.status === "succeeded" && event.receiptOrigin !== "replayed" &&
+        event.effectKind === "workspace_change") {
+      // A malformed change receipt has no authority to prove a bounded edit.
+      invalidateWorkspaceReads();
     }
     const toolCallId = toolCallIdsByCommand.get(event.idempotencyKey);
     const rawArguments = command?.payload.arguments;
@@ -398,10 +397,14 @@ export function deriveRuntimeV2ProviderEffectFacts(
         : candidates;
       if (needsFreshSource) {
         for (const [readCallId, source] of sourceReadVersionsByToolCallId) {
-          if (rejectedTargets.some(target => sameFile(target, source.target))) invalidatedSourceReadToolCallIds.add(readCallId);
+          if (rejectedTargets.some(target => sameFile(target, source.target))) {
+            invalidatedSourceReadToolCallIds.add(readCallId);
+          }
         }
         for (const [readCallId, target] of replayedSourceTargetsByToolCallId) {
-          if (rejectedTargets.some(drifted => sameFile(drifted, target))) invalidatedSourceReadToolCallIds.add(readCallId);
+          if (rejectedTargets.some(drifted => sameFile(drifted, target))) {
+            invalidatedSourceReadToolCallIds.add(readCallId);
+          }
         }
       }
       if (toolCallId) {
@@ -441,21 +444,38 @@ export function deriveRuntimeV2ProviderEffectFacts(
         // The actual ToolPort rechecks every target at execution time.
         if (!targets.length && rejectedTargets.length && (changedSourceRejection || leasePrerequisiteRejected) &&
             !sourceReadProtectedIdentities.has(identity)) {
-          sourcePrerequisites.set(identity, { command, remainingTargets: rejectedTargets });
+          const allowReplay = leasePrerequisiteRejected && (
+            event.failureReasonCode === "mutation_source_lease_missing" || event.failureReasonCode === "mutation_target_lease_mismatch"
+          );
+          sourcePrerequisites.set(identity, { command, remainingTargets: rejectedTargets,
+            ...(allowReplay && { replayIds: new Set<string>() }) });
         } else {
           sourcePrerequisites.delete(identity);
           sourceReadProtectedIdentities.add(identity);
         }
       }
     }
+    if (event.status === "succeeded" && isWorkspaceMutationToolName(toolName) && sourcePrerequisites.size) {
+      // A successful call consumes its proposal even if the executor did
+      // not report a versioned workspace change. Never infer a new write.
+      const identity = runtimeV2ProviderToolCallIdentity({ name: toolName, arguments: argumentsValue });
+      if (sourcePrerequisites.delete(identity)) rejectedActionIdentities.delete(identity);
+    }
+    const currentRead = command?.kind === "execute_tool" && toolName === "read_file" &&
+      event.status === "succeeded" && command.run && event.run && isSameCanonicalRunIdentity(command.run, event.run) &&
+      (!aggregate?.run || isSameCanonicalRunIdentity(event.run, aggregate.run.identity));
     if (toolCallId && event.receiptOrigin === "replayed") {
       replayedToolCallIds.add(toolCallId);
-      if (toolName === "read_file" && typeof argumentsValue.path === "string") replayedSourceTargetsByToolCallId.set(toolCallId, argumentsValue.path);
+      if (toolName === "read_file" && typeof argumentsValue.path === "string") {
+        replayedSourceTargetsByToolCallId.set(toolCallId, argumentsValue.path);
+        if (currentRead && aggregate?.run) {
+          replays.replay(toolCallId, argumentsValue.path, event, command.payload.reusedReadReceiptDigest);
+        }
+      }
       replayedSourceReceiptCountSinceMutation += 1;
     }
-    const source = event.evidence.find(
-      (evidence) => evidence.kind === "source",
-    );
+    const source = event.status === "succeeded" && event.receiptOrigin !== "replayed"
+      ? event.evidence.find(evidence => evidence.kind === "source") : undefined;
     if (runtimeV2ToolMayChangeWorkspace(command, event)) {
       invalidateWorkspaceReads(event.verifiedUnchangedWorkspaceVersions);
       if (toolCallId) latestWorkspaceCommand = { id: toolCallId, observed: runtimeV2ObservedWorkspaceVersions(event) };
@@ -464,26 +484,44 @@ export function deriveRuntimeV2ProviderEffectFacts(
       workspaceReads.add(toolCallId);
     }
     if (toolCallId && source) {
-      sourceReadVersionsByToolCallId.set(toolCallId, {
-        target: String(source.target || "").trim(),
-        version: String(source.version || "").trim(),
-      });
+      const target = String(source.target || "").trim();
+      const version = String(source.version || "").trim();
+      const key = normalizeRuntimeV2FileIdentity(target, aggregate?.turn?.workspaceKey);
+      if (currentRead && key && version && sameFile(String(argumentsValue.path || ""), target)) {
+        // Never let an older, wider window fill holes in a changed file.
+        const priorVersion = latestSourceVersion.get(key);
+        if (priorVersion && priorVersion !== version) {
+          workspaceMayHaveChanged = true;
+          for (const id of workspaceReads) {
+            const prior = sourceReadVersionsByToolCallId.get(id) || replays.proofs.get(id);
+            if (prior && prior.version !== version && sameFile(prior.target, target)) {
+              invalidatedSourceReadToolCallIds.add(id);
+              workspaceReads.delete(id);
+            }
+          }
+        }
+        latestSourceVersion.set(key, version);
+        if (!replays.read(target, { id: toolCallId, version, event })) invalidatedSourceReadToolCallIds.add(toolCallId);
+      } else if (toolName === "read_file" && aggregate?.run) {
+        invalidatedSourceReadToolCallIds.add(toolCallId);
+      }
+      sourceReadVersionsByToolCallId.set(toolCallId, { target, version,
+        ...(currentRead && event.modelContent !== undefined && { receipt: event.modelContent }) });
     }
-    if (event.status === "succeeded" && command?.kind === "execute_tool" &&
-        toolName === "read_file" && source?.version) {
+    const replay = toolCallId && replays.proofs.get(toolCallId);
+    const supplied = source || (replay && !replay.characterPage && replay.receipt !== undefined ? replay : undefined);
+    if (toolCallId && currentRead && !invalidatedSourceReadToolCallIds.has(toolCallId) && supplied?.version &&
+        sameFile(String(argumentsValue.path || ""), supplied.target)) {
       for (const [identity, prerequisite] of sourcePrerequisites) {
-        const priorRun = prerequisite.command.run;
-        const readRun = command.run;
-        if (!priorRun || !readRun ||
-            priorRun.sessionKey !== readRun.sessionKey || priorRun.sessionEpoch !== readRun.sessionEpoch ||
-            priorRun.turnId !== readRun.turnId || priorRun.runId !== readRun.runId ||
-            priorRun.parentRunId !== readRun.parentRunId || priorRun.attemptId !== readRun.attemptId) continue;
-        prerequisite.remainingTargets = prerequisite.remainingTargets.filter(target =>
-          !sameFile(target, source.target));
-        if (prerequisite.remainingTargets.length > 0) continue;
-        // This only reopens provider eligibility for an unexecuted proposal.
-        // The next request must still materialize current source and pass the
-        // unchanged Tool-port lease, scope, permission and mutation preflight.
+        if (!prerequisite.command.run || !isSameCanonicalRunIdentity(prerequisite.command.run, command.run) ||
+            (replay && !prerequisite.replayIds)) continue;
+        const remaining = prerequisite.remainingTargets.filter(target => !sameFile(target, supplied.target));
+        if (remaining.length === prerequisite.remainingTargets.length) continue;
+        if (replay) prerequisite.replayIds!.add(toolCallId);
+        prerequisite.remainingTargets = remaining;
+        if (remaining.length || prerequisite.replayIds?.size) continue;
+        // Only the proposal reopens. Actual execution still requires
+        // a current ToolPort lease, scope, permission and preflight.
         rejectedActionIdentities.delete(identity);
         sourcePrerequisites.delete(identity);
       }
@@ -547,6 +585,8 @@ export function deriveRuntimeV2ProviderEffectFacts(
       ) {
         const mut = event.evidence.find((evidence) => evidence.kind === "mutation");
         if (mut?.target && mut.version && /^sha256-[a-f0-9]{64}$/.test(mut.version)) {
+          const key = normalizeRuntimeV2FileIdentity(mut.target, aggregate?.turn?.workspaceKey);
+          if (key) latestSourceVersion.set(key, mut.version);
           sourceReadVersionsByToolCallId.set(toolCallId, {
             target: String(mut.target).trim(),
             version: String(mut.version).trim(),
@@ -565,9 +605,22 @@ export function deriveRuntimeV2ProviderEffectFacts(
   }
   // Keep cached reads and the provider's editable ranges on the same version.
   for (const [id, fact] of sourceReadVersionsByToolCallId) {
-    if (fact.laterWriteVersion && fact.laterWriteVersion !== fact.version) invalidatedSourceReadToolCallIds.add(id);
+    if (fact.laterWriteVersion && fact.laterWriteVersion !== fact.version) {
+      invalidatedSourceReadToolCallIds.add(id);
+    }
+  }
+  for (const [id, proof] of replays.proofs) {
+    if (invalidatedSourceReadToolCallIds.has(id) || proof.sourceCallIds.some(origin => invalidatedSourceReadToolCallIds.has(origin))) {
+      replays.proofs.delete(id);
+    }
+  }
+  const replayRepairableActions = new Set<string>();
+  for (const [identity, prerequisite] of sourcePrerequisites) {
+    if (!prerequisite.remainingTargets.length && prerequisite.replayIds?.size &&
+        [...prerequisite.replayIds].every(id => replays.proofs.has(id))) replayRepairableActions.add(identity);
   }
   return {
+    workspaceKey: aggregate?.turn?.workspaceKey,
     ...(knowledge?.receipts.size ? { knowledge } : {}),
     unexecutedToolCallIds,
     workspaceMayHaveChanged,
@@ -577,6 +630,8 @@ export function deriveRuntimeV2ProviderEffectFacts(
     replayedToolCallIds,
     replayedSourceReceiptCountSinceMutation,
     sourceReadVersionsByToolCallId,
+    verifiedSourceReplays: replays.proofs,
+    replayRepairableActions,
     invalidatedSourceReadToolCallIds,
     correctiveReplayTargetsByToolCallId,
     correctiveMutationFailureToolCallIds,

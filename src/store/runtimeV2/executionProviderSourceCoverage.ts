@@ -1,76 +1,42 @@
 import type { AgentMessage } from "../../lib/agentMessages";
-import { extractExactReadFileWindow } from "../../lib/readFileWindow";
-import {
-  normalizeRuntimeV2FileIdentity,
-  sameRuntimeV2File,
-} from "../../lib/runtime-v2/fileIdentity";
+import { normalizeRuntimeV2FileIdentity } from "../../lib/runtime-v2/fileIdentity";
 import { isAbsoluteWorkspacePath } from "../../lib/workspacePaths";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import { minimumSourceWindowCover } from "./executionProviderSourceCover";
 import {
   collectTranscriptToolGroups,
-  sourceTargetsOverlap,
   transcriptSourceWindow,
+  verifiedTranscriptReplay,
   type RuntimeV2TranscriptToolGroup,
 } from "./executionProviderSourceTranscript";
 import type {
   RuntimeV2MaterializedSourceCoverage,
 } from "./executionTypes";
 
-function sourceFactsMatchTarget(
-  factTarget: string,
-  windowPath: string,
-  workspace?: string,
-): boolean {
-  return workspace
-    ? sameRuntimeV2File(factTarget, windowPath, workspace)
-    : sourceTargetsOverlap(factTarget, windowPath);
-}
-
-/**
- * Verify that a replayed `read_file` tool message carries a complete,
- * exact `READ_FILE_RESULT` envelope whose canonical target and version match
- * an unchanged, non-invalidated entry in `effects.sourceReadVersionsByToolCallId`.
- * Keeps `receiptOrigin: "replayed"` and `evidence: []` untouched in the ledger.
- */
+/** Use the same event-ordered proof for prefix reuse and write coverage. */
 export function isVerifiedMaterializedReplayWindow(
   group: RuntimeV2TranscriptToolGroup,
   call: RuntimeV2TranscriptToolGroup["calls"][number],
   effects: RuntimeV2ProviderEffectFacts | undefined,
   workspace?: string,
 ): boolean {
-  if (!effects || call.function.name !== "read_file") return false;
-  if (effects.invalidatedSourceReadToolCallIds?.has(call.id)) return false;
-  const result = group.resultsByCallId.get(call.id);
-  if (!result || typeof result.content !== "string") return false;
-  const exact = extractExactReadFileWindow(result.content);
-  if (!exact) return false;
-  const version = String(exact.metadata.contentVersion || "").trim();
-  const rawPath = String(exact.metadata.path || "").trim();
-  if (!version || !rawPath) return false;
-  if (exact.metadata.returnedChars < 0 || Array.from(exact.content).length !== exact.metadata.returnedChars) {
-    return false;
+  return !!effects?.verifiedSourceReplays?.has(call.id) &&
+    transcriptSourceWindow(group, call, effects, workspace)?.replayed === true;
+}
+
+/** Incomplete character pages are visible observations only. Do not add
+ * them to the editable line ranges, even when the entire page survived. */
+export function visibleRuntimeV2CharacterReplays(
+  messages: readonly AgentMessage[], effects?: RuntimeV2ProviderEffectFacts,
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  if (!effects?.verifiedSourceReplays?.size) return ids;
+  for (const group of collectTranscriptToolGroups(messages)) {
+    for (const call of group.calls) {
+      if (verifiedTranscriptReplay(group, call, effects)?.characterPage) ids.add(call.id);
+    }
   }
-  const normalizedTarget = workspace
-    ? normalizeRuntimeV2FileIdentity(rawPath, workspace)
-    : rawPath;
-  if (!normalizedTarget) return false;
-  if (isAbsoluteWorkspacePath(normalizedTarget) && !/^sha256-[a-f0-9]{64}$/.test(version)) {
-    return false;
-  }
-  const ownFact = effects.sourceReadVersionsByToolCallId.get(call.id);
-  if (ownFact) {
-    return (!ownFact.laterWriteVersion || ownFact.laterWriteVersion === ownFact.version) &&
-      ownFact.version === version &&
-      sourceFactsMatchTarget(ownFact.target, rawPath, workspace);
-  }
-  for (const [factCallId, fact] of effects.sourceReadVersionsByToolCallId) {
-    if (effects.invalidatedSourceReadToolCallIds?.has(factCallId)) continue;
-    if (fact.laterWriteVersion && fact.laterWriteVersion !== fact.version) continue;
-    if (fact.version !== version) continue;
-    if (sourceFactsMatchTarget(fact.target, rawPath, workspace)) return true;
-  }
-  return false;
+  return ids;
 }
 
 function completeSourceCoverage(
@@ -128,15 +94,12 @@ export function materializedRuntimeV2SourceCoverage(
     groups.flatMap((group) =>
       group.calls.flatMap((call) => {
         const source = transcriptSourceWindow(group, call, effects, workspace);
-        return source ? [source] : [];
+        if (!source || (source.replayed && !effects?.verifiedSourceReplays?.has(call.id))) return [];
+        return [source];
       })
     ),
   );
   for (const source of projectedSources) {
-    // Replay receipts never create write/mutation authority directly;
-    // `isVerifiedMaterializedReplayWindow` is used solely by sticky KV prefix
-    // retention to recognize complete version-verified replay envelopes in tail.
-    if (effects && (source.replayed || !effects.sourceReadVersionsByToolCallId.has(source.callId))) continue;
     const target = normalizeRuntimeV2FileIdentity(source.path, workspace);
     const version = source.version;
     if (!target || !version) continue;

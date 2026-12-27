@@ -15,6 +15,7 @@ import { boundReadOnlyHistory, createReadOnlyHistoryCompactionState } from "./re
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { collaborationInstruction } from "./sessionCoordinator";
 import { buildCapsuleModelActivityContext } from "../../lib/capsuleModelContext";
+import { visibleRuntimeV2CharacterReplays } from "./executionProviderSourceCoverage";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { runtimeV2MainProviderContextAudit, runtimeV2ProviderTimingLogger } from "./providerContextAudit";
 import { computeContextBudgets, estimateMessagesTokens, estimateTokens } from "../../lib/contextTrim";
@@ -498,6 +499,7 @@ async function performRuntimeV2ProviderRequest(
     .map(({ documentKey, version, returnedRange, readTarget }) => ({ documentKey, version, returnedRange, readTarget }));
   sourceOnlyFrontier = effectPressure?.reason === "source_only_frontier" && input.live.latestProviderRequestSourceCoverage.length > 0;
   const estimatedInputTokens = executeRequest?.tokens || measureMessages(preparedMessages) + toolSchemaTokens;
+  input.live.latestProviderRequestCharacterPages = visibleRuntimeV2CharacterReplays(messages, providerEffectFacts);
   input.live.latestProviderRequestRejectedIdentities = collectOutboundRejectedActionIdentities(
     messages,
     aggregate,

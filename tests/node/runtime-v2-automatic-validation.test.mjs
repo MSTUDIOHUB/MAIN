@@ -1191,3 +1191,41 @@ test("artifact observations require a fresh authorized file hash on both sides o
   assert.equal(await begin("/outside/result.bin"), undefined);
   assert.equal(paths.length, reads);
 });
+
+test("executionRecoveryContext surfaces bounded replayedTargets on reframe/alternative non_novel_evidence", () => {
+  const { executionRecoveryContext } = load("src/store/runtimeV2/executionRecoveryContext.ts");
+  const f = fixture();
+  const cmd1 = {
+    kind: "execute_tool", phase: "acting", run, idempotencyKey: "rr-cmd-1",
+    payload: { toolName: "read_file", toolCallId: "rr-1", arguments: { path: "packages/video-template/render.mjs" } },
+  };
+  f.emit("command.scheduled", { command: cmd1 });
+  f.emit("tool.completed", {
+    idempotencyKey: cmd1.idempotencyKey, status: "succeeded", receiptOrigin: "replayed", evidence: [],
+    modelContent: "READ_FILE_RESULT\nSECRET_FILE_BODY",
+    presentation: { toolName: "read_file", target: "packages/video-template/render.mjs" },
+  });
+  const cmd2 = {
+    kind: "execute_tool", phase: "acting", run, idempotencyKey: "rr-cmd-2",
+    payload: { toolName: "read_file", toolCallId: "rr-2", arguments: { path: "apps/desktop/src-tauri/src/commands/llm.rs" } },
+  };
+  f.emit("command.scheduled", { command: cmd2 });
+  f.emit("tool.completed", {
+    idempotencyKey: cmd2.idempotencyKey, status: "succeeded", receiptOrigin: "replayed", evidence: [],
+    presentation: { toolName: "read_file", target: "apps/desktop/src-tauri/src/commands/llm.rs" },
+  });
+  assert.equal(
+    executionRecoveryContext(f.state, { run, payload: { recoveryPressure: { stage: "reconsider", reason: "non_novel_evidence" } } }),
+    "",
+  );
+  for (const stage of ["reframe", "alternative"]) {
+    const context = executionRecoveryContext(f.state, {
+      run, payload: { recoveryPressure: { stage, reason: "non_novel_evidence" } },
+    });
+    assert.match(context, /"latest":"replayed_read"/);
+    assert.match(context, /packages\/video-template\/render\.mjs/);
+    assert.match(context, /apps\/desktop\/src-tauri\/src\/commands\/llm\.rs/);
+    assert.match(context, /\[editable_source_v1\]/);
+    assert.doesNotMatch(context, /SECRET_FILE_BODY/);
+  }
+});

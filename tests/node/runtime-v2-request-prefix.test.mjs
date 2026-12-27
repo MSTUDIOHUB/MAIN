@@ -735,12 +735,15 @@ test("complete version-verified READ_FILE_RESULT replay preserves sticky prefix 
     true,
     "isVerifiedMaterializedReplayWindow must recognize complete version-verified replay envelope",
   );
-  // Replay receipts still never grant write/mutation authority directly.
-  assert.deepEqual(
-    materializedRuntimeV2SourceCoverage(second.slice(-2), "/fixture", replayEffects),
-    [],
-    "materializedRuntimeV2SourceCoverage must keep excluding replay receipts from write authority",
-  );
+  // Verified same-boundary replay restores visible write coverage matching
+  // isVerifiedMaterializedReplayWindow while keeping ledger anti-loop semantics.
+  const replayCoverage = materializedRuntimeV2SourceCoverage(second.slice(-2), "/fixture", replayEffects);
+  assert.equal(replayCoverage.length, 1);
+  assert.equal(replayCoverage[0].target, "src/replay.ts");
+  assert.equal(replayCoverage[0].version, version);
+  assert.equal(replayCoverage[0].complete, true);
+  const fullCoverage = materializedRuntimeV2SourceCoverage(second, "/fixture", replayEffects);
+  assert.equal(fullCoverage.some((entry) => entry.target === "src/replay.ts" && entry.version === version && entry.complete), true);
 
   // A subsequent direct mutation of src/replay.ts invalidates both r-orig and r-replay.
   add({
@@ -762,6 +765,11 @@ test("complete version-verified READ_FILE_RESULT replay preserves sticky prefix 
   assert.equal(
     isVerifiedMaterializedReplayWindow(replayGroups[0], replayGroups[0].calls[0], afterMutationEffects, "/fixture"),
     false,
+  );
+  assert.deepEqual(
+    materializedRuntimeV2SourceCoverage(second.slice(-2), "/fixture", afterMutationEffects),
+    [],
+    "mutation must revoke replay write coverage immediately",
   );
   boundRuntimeV2ProviderConversation(messages, baseOpts, afterMutationEffects);
   assert.equal(stickyState.lastDisposition, "compacted_invalidated:unmaterialized_replay");
@@ -1142,4 +1150,353 @@ test("lastDisposition reports exact states and requestRuntimeV2ProviderOnce atta
   await requestRuntimeV2ProviderOnce({ live, ports, command: { ...command, idempotencyKey: "req-2" }, tools, textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
   const prepared = events.filter((entry) => entry.event === "runtime_v2_context_prepared").map((entry) => entry.payload.stickyCompactionStatus);
   assert.deepEqual(prepared, ["compacted_budget", "reused"]);
+});
+
+test("frontier replay promotes oldest replayed files over older post-mutation replays and keeps prior assistant anchor", () => {
+  const { boundRuntimeV2ProviderConversation, createExecuteHistoryCompactionState } = loadTs(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderDecisionView.ts"),
+    new Map(),
+  );
+  const { materializedRuntimeV2SourceCoverage } = loadTs(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderSourceCoverage.ts"),
+    new Map(),
+  );
+  const { deriveRuntimeV2ProviderEffectFacts } = loadTs(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderEffectFacts.ts"),
+    new Map(),
+  );
+  const runtime = loadTs(path.join(process.cwd(), "src/lib/runtime-v2/index.ts"), new Map());
+
+  const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "e1", clientSubmissionId: "sub1", turnId: "t2" };
+  const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run2", parentRunId: null, attemptId: "a1" };
+  let aggregate = null;
+  const add = (draft) => {
+    const sequence = aggregate?.nextSequence ?? 0;
+    aggregate = runtime.transition(aggregate, {
+      ...draft,
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence,
+      at: sequence + 1,
+      eventId: `ev-${sequence}`,
+    });
+  };
+  add({ type: "turn.admitted", turn, strategy: "execute", objective: "Fix render and llm", constraints: [], acceptanceCriteria: [] });
+  add({ type: "run.started", run, phase: "acting" });
+
+  const makeFile = (target, marker, padLen) => {
+    const body = `export const ${marker} = "${"x".repeat(padLen)}";`;
+    const version = sha256Version(body);
+    return { target, version, envelope: readWindowResult(target, version, body) };
+  };
+  const renderFile = makeFile("src/render.mjs", "renderMjs", 1_600);
+  const llmFile = makeFile("src/llm.rs", "llmRs", 900);
+  const others = [1, 2, 3, 4, 5, 6].map((idx) => makeFile(`src/other${idx}.ts`, `other${idx}`, 1_700));
+  const latestFile = makeFile("src/latest.ts", "latestTs", 800);
+
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2] stable" },
+    { role: "user", content: "Previous turn question" },
+    { role: "assistant", content: "PRIOR_TURN_ANCHOR_FINDINGS" },
+    { role: "user", runtimeTurnId: "t2", content: "Fix render and llm" },
+  ];
+  const recordReadPair = (id, files, replayed = false) => {
+    const cmdKey = `cmd-${id}`;
+    const calls = files.map((file, i) => ({
+      id: files.length === 1 ? id : `${id}-${i}`,
+      type: "function",
+      function: { name: "read_file", arguments: JSON.stringify({ path: file.target }) },
+    }));
+    messages.push({ role: "assistant", content: "", tool_calls: calls });
+    files.forEach((file, i) => {
+      const callId = calls[i].id;
+      const key = files.length === 1 ? cmdKey : `${cmdKey}-${i}`;
+      add({
+        type: "command.scheduled",
+        run,
+        command: {
+          kind: "execute_tool", phase: "acting", run, idempotencyKey: key,
+          payload: { toolName: "read_file", toolCallId: callId, arguments: { path: file.target } },
+        },
+      });
+      add({
+        type: "tool.completed", run, idempotencyKey: key, status: "succeeded",
+        receiptOrigin: replayed ? "replayed" : "executed",
+        modelContent: file.envelope,
+        evidence: replayed ? [] : [{ id: `src-${callId}`, kind: "source", target: file.target, version: file.version }],
+      });
+      messages.push({ role: "tool", tool_call_id: callId, content: file.envelope });
+    });
+  };
+
+  // Oldest post-mutation read batch: render.mjs + llm.rs
+  recordReadPair("orig-target", [renderFile, llmFile], false);
+  // 6 newer files fill the budget and are later replayed
+  for (let i = 0; i < others.length; i += 1) {
+    recordReadPair(`orig-other-${i}`, [others[i]], false);
+  }
+  for (let i = 0; i < others.length; i += 1) {
+    recordReadPair(`replay-other-${i}`, [others[i]], true);
+  }
+  recordReadPair("orig-latest", [latestFile], false);
+  // Frontier replays the oldest batch (render.mjs + llm.rs)
+  recordReadPair("frontier-replay", [renderFile, llmFile], true);
+
+  const effects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  const stickyState = createExecuteHistoryCompactionState();
+  const inputBudget = 11_000;
+  const bounded = boundRuntimeV2ProviderConversation(messages, {
+    contextLimit: 20_000,
+    reservedOutputTokens: 4_000,
+    inputBudget,
+    workspace: "/fixture",
+    stickyState,
+    measureMessages: charMeasure,
+  }, effects);
+
+  assert.ok(charMeasure(bounded) <= inputBudget);
+  const coverage = materializedRuntimeV2SourceCoverage(bounded, "/fixture", effects);
+  const coveredTargets = new Set(coverage.map((entry) => entry.target));
+  assert.ok(coveredTargets.has("src/render.mjs"), "frontier-replayed oldest file src/render.mjs must survive compaction");
+  assert.ok(coveredTargets.has("src/llm.rs"), "frontier-replayed oldest file src/llm.rs must survive compaction");
+  assert.ok(
+    bounded.some((m) => m.role === "assistant" && String(m.content).includes("PRIOR_TURN_ANCHOR_FINDINGS")),
+    "prior-turn assistant anchor must not be evicted by older post-mutation replays",
+  );
+  // Older non-frontier replays are capped under the reclaim watermark rather than filling the full budget.
+  const keptOtherCount = others.filter((file) => coveredTargets.has(file.target)).length;
+  assert.ok(keptOtherCount < others.length, "reclaim watermark must evict some older non-frontier replays to keep headroom");
+});
+
+test("oversized original read batch falls back to standalone frontier replayed pair instead of vanishing", () => {
+  const { boundRuntimeV2ProviderConversation, createExecuteHistoryCompactionState } = loadTs(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderDecisionView.ts"),
+    new Map(),
+  );
+  const { materializedRuntimeV2SourceCoverage } = loadTs(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderSourceCoverage.ts"),
+    new Map(),
+  );
+  const { deriveRuntimeV2ProviderEffectFacts } = loadTs(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderEffectFacts.ts"),
+    new Map(),
+  );
+  const runtime = loadTs(path.join(process.cwd(), "src/lib/runtime-v2/index.ts"), new Map());
+
+  const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "e1", clientSubmissionId: "sub1", turnId: "t3" };
+  const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run3", parentRunId: null, attemptId: "a1" };
+  let aggregate = null;
+  const add = (draft) => {
+    const sequence = aggregate?.nextSequence ?? 0;
+    aggregate = runtime.transition(aggregate, {
+      ...draft,
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence,
+      at: sequence + 1,
+      eventId: `ev-${sequence}`,
+    });
+  };
+  add({ type: "turn.admitted", turn, strategy: "execute", objective: "Inspect small.ts", constraints: [], acceptanceCriteria: [] });
+  add({ type: "run.started", run, phase: "acting" });
+
+  const smallBody = `export const SHARED_BRIDGE_SYMBOL = 1;\nexport const small = "${"s".repeat(600)}";`;
+  const smallVersion = sha256Version(smallBody);
+  const smallEnv = readWindowResult("src/small.ts", smallVersion, smallBody);
+  const hugeBody = `export const SHARED_BRIDGE_SYMBOL = 1;\nexport const huge = "${"h".repeat(7_000)}";`;
+  const hugeVersion = sha256Version(hugeBody);
+  const hugeEnv = readWindowResult("src/huge.ts", hugeVersion, hugeBody);
+
+  const tinyBody = "export const tiny = 1;";
+  const tinyVersion = sha256Version(tinyBody);
+  const tinyEnv = readWindowResult("src/tiny.ts", tinyVersion, tinyBody);
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "cmd-small", payload: { toolName: "read_file", toolCallId: "orig-small", arguments: { path: "src/small.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "cmd-small", status: "succeeded", receiptOrigin: "executed", modelContent: smallEnv, evidence: [{ id: "e-s", kind: "source", target: "src/small.ts", version: smallVersion }] });
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "cmd-huge", payload: { toolName: "read_file", toolCallId: "orig-huge", arguments: { path: "src/huge.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "cmd-huge", status: "succeeded", receiptOrigin: "executed", modelContent: hugeEnv, evidence: [{ id: "e-h", kind: "source", target: "src/huge.ts", version: hugeVersion }] });
+  // Earlier replay puts src/huge.ts into replayRecoveryVersionsByPath so (orig-small, orig-huge)
+  // stays bundled together in one group exceeding inputBudget.
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "cmd-replay-huge", payload: { toolName: "read_file", toolCallId: "replay-huge", arguments: { path: "src/huge.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "cmd-replay-huge", status: "succeeded", receiptOrigin: "replayed", modelContent: hugeEnv, evidence: [] });
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "cmd-tiny", payload: { toolName: "read_file", toolCallId: "orig-tiny", arguments: { path: "src/tiny.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "cmd-tiny", status: "succeeded", receiptOrigin: "executed", modelContent: tinyEnv, evidence: [{ id: "e-t", kind: "source", target: "src/tiny.ts", version: tinyVersion }] });
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "cmd-replay-small", payload: { toolName: "read_file", toolCallId: "replay-small", arguments: { path: "src/small.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "cmd-replay-small", status: "succeeded", receiptOrigin: "replayed", modelContent: smallEnv, evidence: [] });
+
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2] stable" },
+    { role: "user", runtimeTurnId: "t3", content: "Inspect small.ts" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "orig-small", type: "function", function: { name: "read_file", arguments: '{"path":"src/small.ts"}' } },
+        { id: "orig-huge", type: "function", function: { name: "read_file", arguments: '{"path":"src/huge.ts"}' } },
+      ],
+    },
+    { role: "tool", tool_call_id: "orig-small", content: smallEnv },
+    { role: "tool", tool_call_id: "orig-huge", content: hugeEnv },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "replay-huge", type: "function", function: { name: "read_file", arguments: '{"path":"src/huge.ts"}' } },
+      ],
+    },
+    { role: "tool", tool_call_id: "replay-huge", content: hugeEnv },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "orig-tiny", type: "function", function: { name: "read_file", arguments: '{"path":"src/tiny.ts"}' } },
+      ],
+    },
+    { role: "tool", tool_call_id: "orig-tiny", content: tinyEnv },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "replay-small", type: "function", function: { name: "read_file", arguments: '{"path":"src/small.ts"}' } },
+      ],
+    },
+    { role: "tool", tool_call_id: "replay-small", content: smallEnv },
+  ];
+
+  const effects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  const inputBudget = 4_000; // Fits small.ts + tiny.ts, cannot fit orig-small + orig-huge bundle.
+  const bounded = boundRuntimeV2ProviderConversation(messages, {
+    contextLimit: 8_192,
+    reservedOutputTokens: 1_024,
+    inputBudget,
+    workspace: "/fixture",
+    stickyState: createExecuteHistoryCompactionState(),
+    measureMessages: charMeasure,
+  }, effects);
+
+  assert.ok(charMeasure(bounded) <= inputBudget);
+  const coverage = materializedRuntimeV2SourceCoverage(bounded, "/fixture", effects);
+  assert.ok(coverage.some((entry) => entry.target === "src/small.ts"));
+  assert.equal(bounded.some((m) => m.tool_call_id === "orig-huge"), false);
+  assert.equal(bounded.some((m) => m.tool_call_id === "replay-small"), true);
+
+  // Non-throwing appendFrontierReplayedFallbacks path: a primary update_tasks tool group sits
+  // between the oversized (orig-small, orig-huge) bundle and frontier replay-small.
+  const tasksPayload = '{"status":"tasks_updated","tasks":[]}';
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "cmd-tasks", payload: { toolName: "update_tasks", toolCallId: "tasks-1", arguments: { tasks: [] } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "cmd-tasks", status: "succeeded", receiptOrigin: "executed", modelContent: tasksPayload, evidence: [] });
+  const messagesWithPrimaryTask = [
+    ...messages.slice(0, -2),
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "tasks-1", type: "function", function: { name: "update_tasks", arguments: '{"tasks":[]}' } }],
+    },
+    { role: "tool", tool_call_id: "tasks-1", content: tasksPayload },
+    ...messages.slice(-2),
+  ];
+  const taskEffects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  const boundedWithTask = boundRuntimeV2ProviderConversation(messagesWithPrimaryTask, {
+    contextLimit: 8_192,
+    reservedOutputTokens: 1_024,
+    inputBudget,
+    workspace: "/fixture",
+    stickyState: createExecuteHistoryCompactionState(),
+    measureMessages: charMeasure,
+  }, taskEffects);
+  assert.ok(charMeasure(boundedWithTask) <= inputBudget);
+  assert.ok(materializedRuntimeV2SourceCoverage(boundedWithTask, "/fixture", taskEffects).some((entry) => entry.target === "src/small.ts"));
+  assert.equal(boundedWithTask.some((m) => m.tool_call_id === "orig-huge"), false);
+  assert.equal(boundedWithTask.some((m) => m.tool_call_id === "tasks-1"), true);
+  assert.equal(boundedWithTask.some((m) => m.tool_call_id === "replay-small"), true);
+});
+
+test("read-only run_command with verifiedUnchangedWorkspaceVersions preserves replayed read and sticky prefix", () => {
+  const { boundRuntimeV2ProviderConversation, createExecuteHistoryCompactionState } = loadTs(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderDecisionView.ts"),
+    new Map(),
+  );
+  const { deriveRuntimeV2ProviderEffectFacts } = loadTs(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderEffectFacts.ts"),
+    new Map(),
+  );
+  const runtime = loadTs(path.join(process.cwd(), "src/lib/runtime-v2/index.ts"), new Map());
+
+  const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "e1", clientSubmissionId: "sub1", turnId: "t4" };
+  const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run4", parentRunId: null, attemptId: "a1" };
+  let aggregate = null;
+  const add = (draft) => {
+    const sequence = aggregate?.nextSequence ?? 0;
+    aggregate = runtime.transition(aggregate, {
+      ...draft,
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence,
+      at: sequence + 1,
+      eventId: `ev-${sequence}`,
+    });
+  };
+  add({ type: "turn.admitted", turn, strategy: "execute", objective: "Inspect replay.ts", constraints: [], acceptanceCriteria: [] });
+  add({ type: "run.started", run, phase: "acting" });
+
+  const body = `export const replay = "${"r".repeat(1_000)}";`;
+  const version = sha256Version(body);
+  const envelope = readWindowResult("src/replay.ts", version, body);
+  const otherBody = `export const other = "${"o".repeat(6_500)}";`;
+  const otherVersion = sha256Version(otherBody);
+
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-orig", payload: { toolName: "read_file", toolCallId: "r-orig", arguments: { path: "src/replay.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "c-orig", status: "succeeded", receiptOrigin: "executed", modelContent: envelope, evidence: [{ id: "e-1", kind: "source", target: "src/replay.ts", version }] });
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-other", payload: { toolName: "read_file", toolCallId: "r-other", arguments: { path: "src/other.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "c-other", status: "succeeded", receiptOrigin: "executed", evidence: [{ id: "e-2", kind: "source", target: "src/other.ts", version: otherVersion }] });
+
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2] stable" },
+    { role: "user", runtimeTurnId: "t4", content: "Check replay.ts" },
+    { role: "assistant", content: "", tool_calls: [{ id: "r-orig", type: "function", function: { name: "read_file", arguments: '{"path":"src/replay.ts"}' } }] },
+    { role: "tool", tool_call_id: "r-orig", content: envelope },
+    { role: "assistant", content: "", tool_calls: [{ id: "noise", type: "function", function: { name: "run_command", arguments: '{"command":"echo noise"}' } }] },
+    { role: "tool", tool_call_id: "noise", content: "exitCode: 0\n" + "q".repeat(10_500) },
+    { role: "assistant", content: "", tool_calls: [{ id: "r-other", type: "function", function: { name: "read_file", arguments: '{"path":"src/other.ts"}' } }] },
+    { role: "tool", tool_call_id: "r-other", content: readWindowResult("src/other.ts", otherVersion, otherBody) },
+  ];
+
+  const stickyState = createExecuteHistoryCompactionState();
+  const opts = { contextLimit: 20_000, reservedOutputTokens: 4_000, inputBudget: 10_000, workspace: "/fixture", stickyState, measureMessages: charMeasure };
+  boundRuntimeV2ProviderConversation(messages, opts, deriveRuntimeV2ProviderEffectFacts(aggregate));
+  assert.equal(stickyState.lastDisposition, "compacted_budget");
+
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-replay", payload: { toolName: "read_file", toolCallId: "r-replay", arguments: { path: "src/replay.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "c-replay", status: "succeeded", receiptOrigin: "replayed", modelContent: envelope, evidence: [] });
+  messages.push(
+    { role: "assistant", content: "", tool_calls: [{ id: "r-replay", type: "function", function: { name: "read_file", arguments: '{"path":"src/replay.ts"}' } }] },
+    { role: "tool", tool_call_id: "r-replay", content: envelope },
+  );
+  boundRuntimeV2ProviderConversation(messages, opts, deriveRuntimeV2ProviderEffectFacts(aggregate));
+  assert.equal(stickyState.lastDisposition, "reused");
+
+  // Verified read-only run_command confirms src/replay.ts remained unchanged -> sticky prefix stays reused.
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-status", payload: { toolName: "run_command", toolCallId: "cmd-status", arguments: { command: "git status --short" } } } });
+  add({
+    type: "tool.completed", run, idempotencyKey: "c-status", status: "succeeded", receiptOrigin: "executed",
+    evidence: [],
+    verifiedUnchangedWorkspaceVersions: [{ target: "src/replay.ts", version }, { target: "src/other.ts", version: otherVersion }],
+  });
+  messages.push(
+    { role: "assistant", content: "", tool_calls: [{ id: "cmd-status", type: "function", function: { name: "run_command", arguments: '{"command":"git status --short"}' } }] },
+    { role: "tool", tool_call_id: "cmd-status", content: "exitCode: 0\n" },
+  );
+  const unchangedEffects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  assert.equal(unchangedEffects.invalidatedSourceReadToolCallIds.has("r-replay"), false);
+  boundRuntimeV2ProviderConversation(messages, opts, unchangedEffects);
+  assert.equal(stickyState.lastDisposition, "reused");
+
+  // Uncovered run_command must invalidate both original and replayed reads.
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-touch", payload: { toolName: "run_command", toolCallId: "cmd-touch", arguments: { command: "node script.mjs" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "c-touch", status: "succeeded", receiptOrigin: "executed", evidence: [] });
+  messages.push(
+    { role: "assistant", content: "", tool_calls: [{ id: "cmd-touch", type: "function", function: { name: "run_command", arguments: '{"command":"node script.mjs"}' } }] },
+    { role: "tool", tool_call_id: "cmd-touch", content: "exitCode: 0\n" },
+  );
+  const touchedEffects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  assert.equal(touchedEffects.invalidatedSourceReadToolCallIds.has("r-orig"), true);
+  assert.equal(touchedEffects.invalidatedSourceReadToolCallIds.has("r-replay"), true);
+  boundRuntimeV2ProviderConversation(messages, opts, touchedEffects);
+  assert.equal(stickyState.lastDisposition, "compacted_invalidated:unmaterialized_replay");
 });

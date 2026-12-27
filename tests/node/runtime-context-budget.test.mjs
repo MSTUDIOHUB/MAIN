@@ -1014,3 +1014,44 @@ test("reclaimTargetBudget caps lower-priority groups at watermark while preservi
   assert.equal(measure(bounded), 82);
   assert.ok(measure(bounded) > 72 && measure(bounded) <= 100);
 });
+
+test("boundRuntimeMessageGroupsToInputBudget ranks priorityMessages above reclaimPriorityToolCallIds and orders replays by recency", () => {
+  const pair = (id, content) => [
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: "{}" } }],
+    },
+    { role: "tool", tool_call_id: id, content },
+  ];
+  const measure = (items) => items.reduce((sum, item) => sum + (typeof item.content === "string" ? item.content.length : 0), 0);
+  const priorAnchor = { role: "assistant", content: "A".repeat(20) };
+  const messages = [
+    { role: "system", content: "S" }, // 1
+    { role: "user", content: "Old" }, // 3
+    priorAnchor, // 20 (priorityMessages -> tier 3, softBudget)
+    { role: "user", runtimeTurnId: "t1", content: "Current" }, // 7
+    ...pair("oldestReadReplayedMostRecently", "R".repeat(25)), // 25 (reclaim tier 2, order 100)
+    ...pair("newerReadReplayedEarlier", "E".repeat(25)), // 25 (reclaim tier 2, order 20)
+    ...pair("latest", "L".repeat(10)), // 10 (protected)
+  ];
+  // Protected = 1 + 3 + 7 + 10 = 21. softBudget = 68.
+  // tier 3 anchor fits (21 + 20 = 41 <= 68).
+  // tier 2 oldestReadReplayedMostRecently (order 100) wins over newerReadReplayedEarlier (order 20): 41 + 25 = 66 <= 68.
+  const bounded = budget.boundRuntimeMessageGroupsToInputBudget(messages, 100, {
+    reclaimTargetBudget: 68,
+    priorityMessages: new Set([priorAnchor]),
+    reclaimPriorityToolCallIds: new Set(["oldestReadReplayedMostRecently", "newerReadReplayedEarlier"]),
+    priorityOrderByToolCallId: new Map([
+      ["oldestReadReplayedMostRecently", 100],
+      ["newerReadReplayedEarlier", 20],
+    ]),
+    measureMessages: measure,
+  });
+  assert.ok(bounded.includes(priorAnchor), "prior-turn assistant anchor must beat older reclaim replays");
+  assert.deepEqual(
+    bounded.filter((m) => m.role === "tool").map((m) => m.tool_call_id),
+    ["oldestReadReplayedMostRecently", "latest"],
+  );
+  assert.equal(measure(bounded), 66);
+});

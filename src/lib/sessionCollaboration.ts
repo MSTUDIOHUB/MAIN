@@ -102,9 +102,12 @@ export function pendingSessionWork(batch?: SessionCollaboration) {
   return batch?.assignments.filter(a => a.phase === "queued" || a.phase === "running") ?? [];
 }
 
+const unfinishedChanges = new Set<RuntimeV2TurnTaskItem["status"]>([
+  "pending", "in_progress", "partial", "failed", "needs_attention", "blocked",
+]);
+
 export function remainingChangeTask(task: RuntimeV2TurnTaskItem) {
-  return task.kind === "change" && (task.interrupted ||
-    ["pending", "in_progress", "partial", "failed", "needs_attention", "blocked"].includes(task.status));
+  return task.kind === "change" && (task.interrupted || unfinishedChanges.has(task.status));
 }
 
 export function unreviewedSessionDrafts(batch?: SessionCollaboration) {
@@ -127,6 +130,37 @@ export function cleanCollaborationTarget(input: unknown): string | null {
   return target.split("/").every(part => part && part !== "." && part !== ".." && part === part.trim()) ? target : null;
 }
 
+/** Re-evaluate this scope for both the current model request and dispatch.
+ * An interrupted item is resumable, but needs an active task status before assignment. */
+export function sessionAssignmentScope(
+  task: RuntimeV2TurnTaskItem,
+  current: readonly SessionAssignment[],
+  delivered: readonly string[],
+): { ok: true; targets: string[]; specifyTargets: boolean; attempt: number } | { ok: false; message: string } {
+  if (task.kind !== "change" || task.command || !unfinishedChanges.has(task.status)) {
+    return { ok: false, message: "Only unfinished changes without commands can be assigned." };
+  }
+  const previous = current.find(a => a.taskId === task.id);
+  if (previous && (previous.stoppedByUser || !["failed", "blocked", "returned"].includes(previous.phase))) {
+    return { ok: false, message: "Task already assigned or stopped." };
+  }
+  if (previous?.drafts?.length) return { ok: false, message: "Review outstanding drafts first." };
+  if (!task.targets?.length) return { ok: false, message: "Add concrete file targets via update_tasks to delegate." };
+  const paths = new Set<string>();
+  for (const raw of task.targets) {
+    const path = cleanCollaborationTarget(raw);
+    if (!path) return { ok: false, message: "Use workspace-relative file targets." };
+    paths.add(path);
+  }
+  const written = [...delivered, ...(previous?.applied ?? [])];
+  const remaining = [...paths].filter(path => !written.some(done => scopeOverlaps(path, done)));
+  if (!remaining.length) return { ok: false, message: "All targets already have write receipts." };
+  const held = current.flatMap(a => a.phase === "running" || a.phase === "queued" || a.drafts?.length ? a.targets : []);
+  const targets = remaining.filter(path => !held.some(active => scopeOverlaps(path, active)));
+  if (!targets.length) return { ok: false, message: "An existing member owns the remaining files." };
+  return { ok: true, targets, specifyTargets: targets.length !== remaining.length, attempt: (previous?.attempt ?? 0) + 1 };
+}
+
 /** The model chooses which changes to delegate. An inspection, a command,
  * a completed task or an arbitrary model-supplied path cannot mint a job.
  * Keep shared files with the coordinator unless one owner was selected. */
@@ -137,42 +171,32 @@ export function planSessionAssignments(
   delivered: readonly string[] = [],
 ): { ok: true; assignments: SessionAssignment[]; shared: string[] } | { ok: false; message: string } {
   if (!Array.isArray(requests) || !requests.length || requests.length > tasks.length) {
-    return { ok: false, message: "Select pending change task IDs from the current checklist." };
+    return { ok: false, message: "Select assignable change task IDs from the current checklist." };
   }
   const additions: SessionAssignment[] = [];
   for (const item of requests) {
     const id = typeof item === "string" ? item : item?.task_id;
     const task = tasks.find(t => t.id === id);
-    if (!task || task.kind !== "change" || task.command || !task.targets?.length ||
-        !["pending", "in_progress", "partial", "blocked", "failed", "needs_attention"].includes(task.status) ||
-        additions.some(a => a.taskId === task.id)) {
-      return { ok: false, message: "Use a distinct unfinished change task with concrete file targets. Inspect, test and simple work stay with the coordinator." };
+    if (!task || additions.some(a => a.taskId === task.id)) {
+      return { ok: false, message: "Use distinct task IDs from the current checklist." };
     }
-    const previous = current.find(a => a.taskId === task.id);
-    if (previous && (previous.stoppedByUser || !["failed", "blocked", "returned"].includes(previous.phase))) {
-      return { ok: false, message: "Task already assigned or stopped. Review its existing result first: " + task.id };
+    const scope = sessionAssignmentScope(task, current, delivered);
+    if (!scope.ok) return { ok: false, message: task.id + " — " + scope.message };
+    const specified = typeof item === "object" && item?.targets !== undefined;
+    if (scope.specifyTargets && !specified) {
+      return { ok: false, message: "Another member holds part of the scope. Specify only the available files for " + task.id };
     }
-    const targets = [...new Set(task.targets.map(cleanCollaborationTarget))];
-    if (targets.some(path => !path) || previous?.drafts?.length) {
-      return { ok: false, message: "Check relative paths and resolve outstanding drafts first: " + task.id };
-    }
-    const allowed = (targets as string[]).filter(path =>
-      ![...delivered, ...(previous?.applied ?? [])].some(done => scopeOverlaps(path, done)));
-    const selected = typeof item === "object" && item?.targets !== undefined ? item.targets : allowed;
-    if (!Array.isArray(selected) || !selected.length || !selected.every(t => allowed.includes(t))) {
+    const selected = specified ? item.targets : scope.targets;
+    if (!Array.isArray(selected) || !selected.length || !selected.every(t => scope.targets.includes(t))) {
       return { ok: false, message: "Choose only remaining files in the accepted task: " + task.id };
     }
     additions.push({ taskId: task.id, title: task.title, instruction: typeof item?.instruction === "string"
       ? item.instruction.trim().slice(0, 4000) : "", targets: [...new Set<string>(selected)],
-      phase: "queued", attempt: (previous?.attempt ?? 0) + 1 });
+      phase: "queued", attempt: scope.attempt });
   }
-  const held = current.filter(a => a.phase === "running" || a.phase === "queued" || !!a.drafts?.length);
   const shared = new Set<string>();
   for (const item of additions) {
     for (const path of item.targets) {
-      if (held.some(a => a.targets.some(t => scopeOverlaps(t, path)))) {
-        return { ok: false, message: "An existing member owns this file. Wait or assign other targets: " + path };
-      }
       if (additions.some(a => a !== item && a.targets.some(t => scopeOverlaps(t, path)))) shared.add(path);
     }
   }
