@@ -176,7 +176,9 @@ test("plan workspace opens the latest owned revision instead of a legacy workspa
   });
   await page.getByTestId("top-plan-panel-button").click();
   const plan = page.getByTestId("versioned-plan-panel");
-  await expect(plan).toContainText("当前会话的实施方案 · v2");
+  await expect(plan.getByTestId("plan-panel-heading")).toHaveText("当前会话的实施方案");
+  await expect(plan.getByTestId("plan-stage-badge")).toHaveText("v2");
+  await expect(plan.getByTestId("plan-document-card")).toHaveCount(0);
   await expect(plan).not.toContainText("旧会话");
   await expect(plan.getByRole("button", { name: "复制计划" })).toBeVisible();
   await plan.getByRole("button", { name: "计划目录" }).click();
@@ -247,6 +249,7 @@ test("clearing a versioned plan removes its entry after cleanup and cold restore
   await toolbar.click();
   await expect(page.getByTestId("versioned-plan-panel")).toContainText("可清理版本计划");
   await page.getByRole("button", { name: "文件", exact: true }).click();
+  await page.getByTestId("workspace-tree-more-button").click();
   await page.getByTestId("workspace-clear-plan-files-button").click();
   await expect(toolbar).toHaveCount(0);
   await expect(page.getByTestId("versioned-plan-panel")).toHaveCount(0);

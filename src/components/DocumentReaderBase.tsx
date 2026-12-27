@@ -138,6 +138,7 @@ export default function DocumentReaderBase({ kind, title, subtitle, text, zh, to
         aria-label={tocLabel} aria-expanded={outline} title={tocLabel}
         onClick={() => setOutline(!outline)}><Outline className="size-4" /></button>}
       <CopyButton text={text} label={copyLabel} zh={zh} />
+      {expanded && <span className="workbench-panel-divider" role="separator" aria-orientation="vertical" />}
       <button type="button" ref={expandButton} data-testid={kind + "-expand"} aria-label={zoomLabel} title={zoomLabel}
         onClick={() => resize(!expanded)}>{expanded ? <IconClose className="size-4" /> : <IconExpand className="size-4" />}</button>
     </div>

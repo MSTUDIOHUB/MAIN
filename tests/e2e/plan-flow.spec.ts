@@ -365,6 +365,7 @@ test("clearing plan files from file panel removes the global plan toolbar button
   await expect(page.getByTestId("plan-panel-heading")).toBeVisible();
 
   await page.getByLabel("文件").click();
+  await page.getByTestId("workspace-tree-more-button").click();
   await expect(page.getByTestId("workspace-clear-plan-files-button")).toBeVisible();
   await page.getByTestId("workspace-clear-plan-files-button").click();
 

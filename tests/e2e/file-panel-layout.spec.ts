@@ -396,12 +396,12 @@ test("large file viewer renders a bounded window and loads the next window on de
   ));
   await page.getByRole("button", { name: /huge\.log/ }).click();
 
-  await expect(page.getByText(/当前窗口：第 1-240 行 \/ 共 520 行/)).toBeVisible();
+  await expect(page.getByText(/第 1-240 行 \/ 共 520 行/)).toBeVisible();
   await expect(page.getByText("line 240")).toBeVisible();
   await expect(page.getByText("line 241")).toHaveCount(0);
 
   await page.getByRole("button", { name: "加载下一段" }).click();
-  await expect(page.getByText(/当前窗口：第 1-480 行 \/ 共 520 行/)).toBeVisible();
+  await expect(page.getByText(/第 1-480 行 \/ 共 520 行/)).toBeVisible();
   await expect(page.getByText("line 241")).toBeVisible();
 });
 
@@ -431,7 +431,7 @@ test("large text files recommend external open while keeping segmented preview",
   await page.getByRole("button", { name: /large-output\.log/ }).click();
 
   await expect(page.getByText(/文件较大.*建议使用系统默认应用打开/)).toBeVisible();
-  await expect(page.getByText(/当前窗口：第 1-\d+ 行 \/ 共 400 行/)).toBeVisible();
+  await expect(page.getByText(/第 1-\d+ 行 \/ 共 400 行/)).toBeVisible();
 });
 
 test("external open failures are shown in the file viewer", async ({ page }) => {
@@ -570,6 +570,7 @@ test("file panel can retry plan cleanup and refreshes the expanded plan director
   await plan.click();
   await expect(panel.getByRole("button", { name: "rev-1.md", exact: true })).toBeVisible();
 
+  await panel.getByTestId("workspace-tree-more-button").click();
   const cleanup = panel.getByTestId("workspace-clear-plan-files-button");
   await cleanup.click();
   await expect(cleanup).toBeDisabled();
@@ -591,7 +592,7 @@ test("file panel can retry plan cleanup and refreshes the expanded plan director
   await cleanup.click();
   await expect(cleanup).toBeDisabled();
   await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.finishPlanCleanup(true));
-  await expect(cleanup).toBeEnabled();
+  await expect(panel.getByTestId("workspace-tree-more-button")).toHaveAttribute("aria-expanded", "false");
   await expect(alert).toHaveCount(0);
   await expect(plan).toHaveCount(0);
   await expect(panel.getByRole("button", { name: "notes.md", exact: true })).toBeVisible();
@@ -612,30 +613,29 @@ test("selected deleted file shows an error and can return to tree", async ({ pag
   await expect(page.getByTestId("file-panel").getByRole("button", { name: "src" })).toBeVisible();
 });
 
-test("file viewer wrap switch supports Space and Enter while changing long-line layout", async ({ page }) => {
+test("file viewer wrap toggle supports Space and Enter while changing long-line layout", async ({ page }) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
   await page.locator('button[aria-label="文件"]').click();
   await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.addRootFile("wrap-check.txt", "long line text ".repeat(180)));
   await page.getByRole("button", { name: /wrap-check\.txt/ }).click();
   const panel = page.getByTestId("file-panel");
-  const toggle = panel.getByRole("switch", { name: "自动换行", exact: true });
+  const toggle = panel.getByRole("button", { name: "自动换行", exact: true });
   // FileViewer uses SyntaxHighlighter's PreTag="div". Its code element
   // identifies the source block without assuming a native <pre> wrapper.
   const code = panel.locator("code").filter({ hasText: "long line text" }).first();
   const content = code.locator("..");
-  await expect(toggle).toHaveAttribute("aria-checked", "false");
-  await expect(toggle).toHaveClass(/main-toggle-switch/);
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
   await expect(content).toHaveCSS("white-space", "pre");
   await expect(code).toHaveCSS("white-space", "pre");
   const unwrappedHeight = (await content.boundingBox())!.height;
   await toggle.focus();
   await toggle.press("Space");
-  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
   await expect(content).toHaveCSS("white-space", "pre-wrap");
   await expect(code).toHaveCSS("white-space", "pre-wrap");
   await expect.poll(async () => (await content.boundingBox())!.height).toBeGreaterThan(unwrappedHeight + 20);
   await toggle.press("Enter");
-  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
   await expect(content).toHaveCSS("white-space", "pre");
   await expect(code).toHaveCSS("white-space", "pre");
   await expect.poll(async () => (await content.boundingBox())!.height).toBeLessThanOrEqual(unwrappedHeight + 1);
@@ -678,6 +678,7 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
   const plan = panel.getByRole("button", { name: "plan-248825707b4d324172618f22", exact: true });
   await expect(plan).toBeVisible();
 
+  await panel.getByTestId("workspace-tree-more-button").click();
   const cleanup = panel.getByTestId("workspace-clear-plan-files-button");
   await cleanup.click();
   await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.finishPlanCleanup(true));
@@ -702,7 +703,8 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
   }, storeUrl);
   await panel.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(plan).toBeVisible();
-  await cleanup.click();
+  await panel.getByTestId("workspace-tree-more-button").click();
+  await panel.getByTestId("workspace-clear-plan-files-button").click();
   await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.finishPlanCleanup(true));
   await expect(panel.getByTestId("workspace-clear-plan-files-notice")).toHaveText("当前有正在执行的计划任务，对应计划文件已跳过清理。");
 });
@@ -789,4 +791,58 @@ test("diff, terminal, and file panel headers align with the main header divider 
     await filePanel.getByRole("button", { name: "返回", exact: true }).click();
     await filePanel.getByRole("button", { name: "关闭文件面板" }).click();
   }
+});
+
+test("file viewer opens large modal preview for code, markdown, and images across themes", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  await page.locator('button[aria-label="文件"]').click();
+  const png = "data:image/png;base64," + readFileSync("src-tauri/icons/128x128.png").toString("base64");
+  await page.evaluate((imgData) => {
+    (window as any).__FILE_PANEL_TEST__.addRootFile("guide.md", "# Overview\n\nIntro text.\n\n## Details\n\nMore details.");
+    (window as any).__FILE_PANEL_TEST__.addRootFile("preview.ts", Array.from({ length: 300 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n"));
+    (window as any).__FILE_PANEL_TEST__.addRootFile("logo.png", imgData);
+  }, png);
+
+  const panel = page.getByTestId("file-panel");
+
+  // Markdown preview hides wrap button and opens modal with outline navigation
+  await panel.getByRole("button", { name: "guide.md", exact: true }).click();
+  await expect(panel.getByTestId("file-viewer-wrap-toggle")).toHaveCount(0);
+  const expandBtn = panel.getByTestId("file-viewer-expand");
+  await expandBtn.click();
+  const dialog = page.getByTestId("file-reader-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("navigation", { name: "文档目录" }).getByRole("button")).toHaveText(["Overview", "Details"]);
+  await dialog.getByTestId("file-reader-close").click();
+  await expect(dialog).toHaveCount(0);
+  await expect(expandBtn).toBeFocused();
+
+  // Code file syncs wrap state and supports pagination inside modal
+  await panel.getByRole("button", { name: "返回", exact: true }).click();
+  await panel.getByRole("button", { name: "preview.ts", exact: true }).click();
+  const wrapToggle = panel.getByTestId("file-viewer-wrap-toggle");
+  await wrapToggle.click();
+  await expect(wrapToggle).toHaveAttribute("aria-pressed", "true");
+  await expandBtn.click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "自动换行" })).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.locator("footer")).toContainText("第 1-240 行 / 共 300 行");
+  await dialog.getByRole("button", { name: "加载下一段" }).click();
+  await expect(dialog.locator("footer")).toContainText("第 1-300 行 / 共 300 行");
+  for (const mode of ["light", "dark", "black"] as const) {
+    await page.evaluate(theme => (window as any).__CODELY_E2E__.setThemeMode(theme), mode);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
+    await dialog.screenshot({ path: testInfo.outputPath(`file-modal-code-${mode}.png`), animations: "disabled" });
+  }
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+
+  // Image opens modal when clicking the preview image directly
+  await panel.getByRole("button", { name: "返回", exact: true }).click();
+  await panel.getByRole("button", { name: "logo.png", exact: true }).click();
+  await panel.getByRole("button", { name: "点击大窗口查看图片" }).click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("img", { name: "logo.png" })).toBeVisible();
+  await dialog.getByTestId("file-reader-close").click();
+  await expect(dialog).toHaveCount(0);
 });

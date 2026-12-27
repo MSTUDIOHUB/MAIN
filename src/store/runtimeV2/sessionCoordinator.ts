@@ -6,6 +6,7 @@ import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
 import { deriveRuntimeV2PlanExecutionCoverage } from "../../lib/runtime-v2/planExecution";
 import { runtimeV2DeliveredWorkspacePaths } from "../../lib/runtime-v2/validationReceipt";
 import { normalizeRuntimeV2Checkpoint } from "../../lib/runtime-v2/checkpoint";
+import { runtimeV2TerminalProjection } from "../../lib/runtime-v2/terminal";
 import type { RuntimeV2Command, RuntimeV2RunIdentity } from "../../lib/runtime-v2/contracts";
 import { resolveSessionRuntimeKey } from "../../lib/sessionTypes";
 import type { AppState } from "../useAppStore";
@@ -93,8 +94,15 @@ export function observeAssignment(state: AppState, workspace: string, batch: Ses
   }
   const drafts = matching?.drafts.filter(d => order.targets.includes(d.path)) ?? [];
   const result = aggregate.terminalOutcome?.resultKind ?? outcome?.resultKind;
-  const message = matching?.message || turn.durableContext?.finalAssistantAnswer || turn.summary || result || "Interrupted";
-  return { ...order, notice: undefined, reportRevision: matching?.revision, message: message.slice(0, 2000), drafts,
+  // run.completed commits the final answer before the Turn view is updated.
+  // A terminal assignment is immutable, so never seal it with a progress
+  // summary or a bare success code while the matching answer is pending.
+  const message = matching?.message ||
+    (outcome && (turn.durableContext?.finalAssistantAnswer || turn.summary)) ||
+    (aggregate.terminalOutcome?.finalProjectionId && runtimeV2TerminalProjection(aggregate)?.markdown);
+  if (!message && !outcome && result === "success") return order;
+  return { ...order, notice: undefined, reportRevision: matching?.revision,
+    message: (message || (result === "success" ? "No change draft was submitted." : result) || "Interrupted").slice(0, 2000), drafts,
     phase: drafts.length ? "review" : result === "canceled" ? "canceled" :
       matching?.blocked || result === "blocked" || result === "success" ? "blocked" : "failed" };
 }

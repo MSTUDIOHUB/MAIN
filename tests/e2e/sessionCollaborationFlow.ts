@@ -7,6 +7,7 @@ import { invokeRuntimeToolBridge } from "./runtimeToolBridge";
 // file edits, SQLite CAS, model lanes and UI. No live model is needed.
 export async function exerciseSessionCollaboration(page: Page, testInfo: TestInfo, root: string, model: string, scenario: string) {
   const blocked = scenario === "blocked member";
+  const handoff = scenario === "text-only handoff" ? "音量保存函数总是返回空值，请主会话接回并保留传入值。" : "";
   const plan = scenario === "plan approval";
   const mid = scenario === "mid-run";
   const preview = scenario === "member preview";
@@ -35,12 +36,23 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
   await page.exposeFunction("userEditsVolume", async () => {
     await fs.writeFile(path.join(root, files[1]!), "// keep user edit\nmodule.exports = value => null;\n");
   });
-  const install = (restore?: any[]) => page.evaluate(async ({ files, check, prompt, capacity, stop, replace, stale, preview, cold, plan, mid, restore, temporary, historical, blocked }) => {
+  const install = (restore?: any[]) => page.evaluate(async ({ files, check, prompt, capacity, stop, replace, stale, preview, cold, plan, mid, restore, temporary, historical, blocked, handoff }) => {
     const host = window as any;
     const logs: string[] = [];
     const draftsOnExit: number[] = [];
     const invoke = host.__TAURI_INTERNALS__.invoke;
+    // Keep run.completed visible while the coordinator collects the answer.
+    // Release the next checkpoint only once the parent receives the tool result.
+    let releaseFinal: (() => void) | undefined;
+    const holdFinal = handoff && new Promise<void>(resolve => { releaseFinal = resolve; });
     host.__TAURI_INTERNALS__.invoke = (cmd: string, args: any) => {
+      if (holdFinal && cmd === "save_project_session" && args.session.collaborationMember?.taskId === "edit1") {
+        const snapshot = args.session.runtimeSnapshot;
+        const last = snapshot?.runtimeV2Checkpoints?.[args.session.managedDispatch.turnId]?.events.at(-1);
+        if (last?.type === "projection.published" && last.audience === "final") {
+          return holdFinal.then(() => invoke(cmd, args));
+        }
+      }
       if (cmd === "set_temporary_collaboration_drafts") {
         draftsOnExit.push(args.count);
         return Promise.resolve();
@@ -73,6 +85,7 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
     let revised = false;
     let staleAttempted = false;
     let takeOver = false;
+    let receivedHandoff = "";
     const tasks = [
       { id: "inspect", title: "检查现有实现", kind: "inspect", targets: files, status: "in_progress" },
       ...files.map((file,i) => ({ id: "edit" + i, title: (i ? "修复音量保存" : "修复背包保存"),
@@ -121,6 +134,10 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
           const packet = JSON.parse(raw);
           for (const a of packet.assignments || []) {
             if (a.task_id === "edit1" && a.notice === "blocked") needsGuidance = true;
+            if (handoff && a.task_id === "edit1" && a.phase === "blocked") {
+              receivedHandoff = a.message;
+              releaseFinal?.();
+            }
             if (a.task_id === "edit1" && ["failed","blocked"].includes(a.phase)) needsReplacement = true;
             for (const d of a.drafts || []) drafts.set(d.path, d.draft_id);
           }
@@ -149,6 +166,7 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
           return { status: 401, errorText: "Fixture member lost its test transport." };
         }
         if (!count) call = { name: "read_file", arguments: { path: who } };
+        else if (handoff && who === files[1]) content = handoff;
         else if (blocked && who === files[1] && count === 1) call = { name: "prepare_session_change",
           arguments: { message:"需要确认音量取整规则", blocked:true } };
         else if (count === (blocked && who === files[1] ? 2 : 1)) call = { name: "prepare_session_change",
@@ -172,12 +190,16 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
         guidanceSent = true;
         call = {name:"coordinate_sessions",arguments:{ action:"guide",task_id:"edit1",message:correction }};
       }
+      else if (handoff && receivedHandoff && !takeOver) {
+        takeOver = true;
+        call = { name: "coordinate_sessions", arguments: { action: "take_over", task_id: "edit1", reason: receivedHandoff } };
+      }
       else if (replace && needsReplacement && !replacing) {
         replacing = true;
         call = { name: "coordinate_sessions", arguments: { action: "assign",
           tasks: [{ task_id: "edit1", instruction: "接手未完成的音量保存修改" }] } };
       } else if (uploaded.size < files.length) {
-        const ready = files.find(name => drafts.has(name) && !uploaded.has(name) &&
+        const ready = files.find(name => (drafts.has(name) || handoff && takeOver && name === files[1]) && !uploaded.has(name) &&
           (!cold || name === files[0] || uploaded.has(files[0]!)));
         if (cold && !restore && ready === files[1]) {
           host.__coldReady = true;
@@ -194,7 +216,7 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
         } else if (stale && ready === files[1] && !takeOver) {
           takeOver = true;
           call = { name: "coordinate_sessions", arguments: { action: "take_over", task_id: "edit1", reason: "保留用户修改" } };
-        } else if (stale && ready === files[1]) {
+        } else if ((stale || handoff) && ready === files[1]) {
           uploaded.add(ready);
           call = { name: "replace_in_file", arguments: { path: ready, search_text: "value => null", replace_text: "value => value" } };
         }
@@ -225,7 +247,7 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
       return { chunk, done: !chunk };
     };
     return owner;
-  }, { files, check, prompt, capacity, stop, replace, stale, preview, cold, plan, mid, restore, temporary, historical, blocked });
+  }, { files, check, prompt, capacity, stop, replace, stale, preview, cold, plan, mid, restore, temporary, historical, blocked, handoff });
   const parentId = await install();
   const snapshot = () => page.evaluate(() => (window as any).__collaborationStatus());
   try {
@@ -396,7 +418,12 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
     expect(final.active).toBe(parentId);
     const children = final.sessions.filter((s:any) => s.member);
     expect(children).toHaveLength(replace ? 3 : 2);
-    expect(new Set(children.filter((s:any) => s.report).map((s:any) => s.report.run.runId)).size).toBe(2);
+    expect(new Set(children.filter((s:any) => s.report).map((s:any) => s.report.run.runId)).size).toBe(handoff ? 1 : 2);
+    if (handoff) {
+      expect(children.find((s:any) => s.member.taskId === "edit1").report).toBeUndefined();
+      expect(final.requests.filter((r:any) => r.action === "take_over")).toHaveLength(1);
+      expect(final.sessions.find((s:any) => s.id === parentId).batch.assignments[1].message).toBe(handoff);
+    }
     if (blocked) {
       expect(final.requests.filter((r:any) => r.action === "guide")).toHaveLength(1);
       expect(final.requests.filter((r:any) => r.lane === files[1]).map((r:any) => r.guided)).toEqual([false,false,true,true]);

@@ -9,6 +9,10 @@ export const createIcon = (svgContent) => ({ className, ...props }) => (
 export const IconAppearance = createIcon(<><circle cx="12" cy="12" r="9" /><path d="M12 3v18a9 9 0 0 0 0-18Z" fill="currentColor" stroke="none" /></>);
 export const IconCanvas = createIcon(<><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="5" width="7" height="6" rx="1.6"/><rect x="5" y="14" width="8" height="7" rx="1.6"/><rect x="17" y="15" width="4" height="4" rx="1.1"/></>);
 export const IconArrowRight = createIcon(<path d="M4 12h16m-7-7 7 7-7 7" />);
+export const IconArrowLeft = createIcon(<path d="M20 12H4m7-7-7 7 7 7" />);
+export const IconWrapText = createIcon(<path d="M3 6h18M3 12h15a3 3 0 1 1 0 6h-4m0 0 2-2m-2 2 2 2M3 18h7" />);
+export const IconFoldVertical = createIcon(<path d="M12 22v-6m0-8V2M4 12h2m4 0h4m4 0h2m-5 7-3-3-3 3m6-14-3 3-3-3" />);
+export const IconUnfoldVertical = createIcon(<path d="M12 22v-6m0-8V2M4 12h2m4 0h4m4 0h2m-5 4-3 3-3-3m6-8-3-3-3 3" />);
 export const IconConversation = createIcon(<><path d="M7 4h10a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4H9l-5 3v-4a4 4 0 0 1-1-3V8a4 4 0 0 1 4-4Z"/><path d="M8 9h8m-8 4h5"/></>);
 export const IconFocusView = createIcon(<><path d="M3 9V5a2 2 0 0 1 2-2h4m6 0h4a2 2 0 0 1 2 2v4m0 6v4a2 2 0 0 1-2 2h-4m-6 0H5a2 2 0 0 1-2-2v-4"/><rect x="8" y="8" width="8" height="8" rx="2"/></>);
 export const IconCalculate = createIcon(<><rect x="3" y="2.5" width="18" height="19" rx="4" /><path d="M7 7h10M7 12h4m-2-2v4m4-2h4m-10 4 3 3m0-3-3 3m6-3h4m-4 3h4" /></>);

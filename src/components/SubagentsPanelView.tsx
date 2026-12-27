@@ -175,15 +175,27 @@ export default function SubagentsPanelView({
           </button>
         )}
         <div className="sa-actions">
-          {active.length > 1 && <button type="button" className="sa-icon sa-danger" data-testid="stop-all-subagents-button"
-            title={stopAll} aria-label={stopAll} onClick={onStopAll}>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-              <rect x="4" y="4" width="12" height="12" rx="2" /><path d="M8 20h10a2 2 0 0 0 2-2V8" />
-            </svg></button>}
-          {!!ended.length && <button type="button" className="sa-icon" data-testid="clear-ended-subagents-button"
-            title={clear} aria-label={clear} onClick={onClearEnded}><IconTrash className="size-4" /></button>}
-          {showCloseButton && <button type="button" className="sa-icon" data-testid="right-panel-close"
-            title={close} aria-label={close} onClick={onClose}><IconClose className="size-4" /></button>}
+          {active.length > 1 && (
+            <button type="button" className="workbench-stop-button" data-testid="stop-all-subagents-button"
+              title={stopAll} aria-label={stopAll} onClick={onStopAll}>
+              <IconStop className="h-3.5 w-3.5" fill="currentColor" stroke="none" aria-hidden="true" />
+            </button>
+          )}
+          {!!ended.length && (
+            <button type="button" className="sa-icon" data-testid="clear-ended-subagents-button"
+              title={clear} aria-label={clear} onClick={onClearEnded}>
+              <IconTrash className="size-4" />
+            </button>
+          )}
+          {showCloseButton && (active.length > 1 || !!ended.length) && (
+            <span className="workbench-panel-divider" role="separator" aria-orientation="vertical" />
+          )}
+          {showCloseButton && (
+            <button type="button" className="sa-icon" data-testid="right-panel-close"
+              title={close} aria-label={close} onClick={onClose}>
+              <IconClose className="size-4" />
+            </button>
+          )}
         </div>
       </header>
       {!selected ? (
@@ -253,8 +265,12 @@ function TaskDetail({ job, onStop, renderMarkdown }: {
       ) : <>
         <div className="sa-toolbar">
           {tabs}
-          {active && <button type="button" className="sa-icon sa-danger" aria-label={stop} title={stop}
-            data-testid="stop-subagent-button" onClick={onStop}><IconStop className="size-4" /></button>}
+          {active && (
+            <button type="button" className="workbench-stop-button" aria-label={stop} title={stop}
+              data-testid="stop-subagent-button" onClick={onStop}>
+              <IconStop className="h-3.5 w-3.5" fill="currentColor" stroke="none" aria-hidden="true" />
+            </button>
+          )}
         </div>
         <div key={tab} className="sa-scroll sa-body">
           {tab === "overview" && (active ? <LiveTask job={job} /> : notice || <p>{statusLabel(run.status, lang)}</p>)}

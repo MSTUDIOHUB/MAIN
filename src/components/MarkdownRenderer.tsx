@@ -512,13 +512,13 @@ function Heading({
       className={`group first:mt-0 ${
         compact
           ? "mt-3.5 mb-1.5 font-medium text-[var(--surface-text-strong)]"
-          : "mt-5 mb-2.5 font-semibold text-[#f5f5f5]"
+          : "mt-5 mb-2.5 font-semibold text-[var(--surface-text-strong)]"
       }`}
       style={{ fontSize: `${Math.round((sizes[level] || sizes[3]) * 10) / 10}px` }}
     >
       {children}
       {id && (
-        <a href={`#${id}`} className="ml-2 opacity-0 text-[0.72em] text-[#71717a] no-underline transition-opacity group-hover:opacity-100">
+        <a href={`#${id}`} className="ml-2 opacity-0 text-[0.72em] text-[var(--surface-text-subtle)] no-underline transition-opacity group-hover:opacity-100">
           #
         </a>
       )}
@@ -654,7 +654,7 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
     p: ({ children }: any) => (
       <p
         className={`whitespace-pre-wrap last:mb-0 ${
-          compact ? "mb-2 text-[var(--surface-text-muted)]" : "mb-3 text-[#d4d4d8]"
+          compact ? "mb-2 text-[var(--surface-text-muted)]" : "mb-3 text-[var(--surface-text)]"
         }`}
       >
         {children}
@@ -676,12 +676,12 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
     ul: ({ children }: any) => <ul className={`ml-5 list-disc ${compact ? "mb-2 space-y-1" : "mb-3 space-y-1.5"}`}>{children}</ul>,
     ol: ({ children }: any) => <ol className={`ml-5 list-decimal ${compact ? "mb-2 space-y-1" : "mb-3 space-y-1.5"}`}>{children}</ol>,
     li: ({ children }: any) => (
-      <li className={`${compact ? "text-[var(--surface-text-muted)]" : "text-[#d4d4d8]"} marker:text-[#71717a]`}>
+      <li className={`${compact ? "text-[var(--surface-text-muted)]" : "text-[var(--surface-text)]"} marker:text-[var(--surface-text-subtle)]`}>
         {children}
       </li>
     ),
     blockquote: ({ children }: any) => <Blockquote>{children}</Blockquote>,
-    hr: () => <hr className="my-5 border-t border-[#27272a]" />,
+    hr: () => <hr className="my-5 border-t border-[var(--surface-border-soft)]" />,
     table: ({ children, node }: any) => (
       <TableBlock node={node} source={normalized} baseFontSize={baseFontSize}
         canvasTables={canvasTables} onOpenTable={onOpenTable}>{children}</TableBlock>
@@ -696,14 +696,14 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
       <td className="border-b px-4 py-3 align-top" style={{ borderColor: "var(--surface-border-soft)", color: "var(--surface-text)" }}>{children}</td>
     ),
     strong: ({ children }: any) => (
-      <strong className={compact ? "font-medium text-[var(--surface-text-strong)]" : "font-semibold text-white"}>
+      <strong className={compact ? "font-medium text-[var(--surface-text-strong)]" : "font-semibold text-[var(--surface-text-strong)]"}>
         {children}
       </strong>
     ),
     em: ({ children }: any) => <em className="theme-plan-text italic">{children}</em>,
     sup: ({ children }: any) => <sup className="rounded-full bg-[var(--accent-subtle)] px-1 text-[0.75em] theme-text">{children}</sup>,
     section: ({ children, className }: any) => (
-      <section className={`${className || ""} mt-4 rounded-xl border border-[#27272a] bg-[#050507] px-4 py-3 text-[#d4d4d8]`}>
+      <section className={`${className || ""} mt-4 rounded-xl border border-[var(--surface-border-soft)] bg-[var(--surface-1)] px-4 py-3 text-[var(--surface-text)]`}>
         {children}
       </section>
     ),
@@ -722,7 +722,7 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
   return (
     <div
       data-markdown-presentation={presentation}
-      className="markdown-body break-words text-[#e4e4e7] [overflow-wrap:anywhere]"
+      className="markdown-body break-words text-[var(--surface-text)] [overflow-wrap:anywhere]"
       style={{
         fontSize: `${baseFontSize}px`,
         lineHeight: `${Math.max(22, Math.round(baseFontSize * 1.7))}px`,

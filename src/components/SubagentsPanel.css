@@ -9,7 +9,7 @@
   flex-direction: column;
   height: 100%;
   color: var(--surface-text);
-  background: var(--surface-1);
+  background: transparent;
   font-size: 13px;
   line-height: 1.55;
   min-height: 0;
@@ -19,7 +19,7 @@
   --sa-amber: #98510a;
   --sa-red: #bb2929;
   --sa-accent: var(--accent-hover);
-  background: var(--surface-2);
+  background: transparent;
 }
 .sa-panel :is(button, summary) { cursor: pointer; }
 .sa-panel :is(button, summary):focus-visible { outline: 2px solid var(--accent-light); outline-offset: -2px; }
@@ -27,14 +27,14 @@
 .sa-header, .sa-actions, .sa-line, .sa-row, .sa-fold, .sa-toolbar, .sa-tabs, .sa-state, .sa-metrics,
 .sa-alert h3, .sa-files li, .sa-switch, .sa-related { display: flex; align-items: center; }
 .sa-header {
-  padding: 0 12px 0 16px;
+  padding: 0 10px 0 14px;
   height: var(--workbench-header-height);
   flex-shrink: 0;
   gap: 8px;
-  border-bottom: 1px solid var(--surface-border);
+  border-bottom: 1px solid var(--surface-border-soft);
 }
 .sa-logo { color: var(--panel-icon-color, var(--surface-text-muted)); }
-.sa-header h2 { font-size: 14px; }
+.sa-header h2 { font-size: 13.5px; }
 .sa-tabs button span {
   padding: 1px 6px;
   font-size: 11px;
@@ -43,17 +43,18 @@
   background: var(--surface-3);
   color: var(--surface-text-muted);
 }
-.sa-actions { margin-left: auto; gap: 2px; }
+.sa-actions { margin-left: auto; gap: 4px; }
 .sa-icon {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 7px;
+  min-inline-size: 32px;
+  min-block-size: 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
   color: var(--surface-text-muted);
   transition: color .15s, background-color .15s;
 }
-.sa-header .sa-actions button + button:last-child { margin-left: 6px; }
 .sa-icon:hover, .sa-icon[aria-expanded="true"] { background: var(--surface-3); color: var(--surface-text-strong); }
 .sa-icon.sa-danger:hover { color: var(--sa-red); background: color-mix(in srgb, var(--sa-red) 13%, transparent); }
 .sa-fold {
@@ -148,10 +149,10 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  border-top: 1px solid var(--surface-border);
-  background: var(--surface-0);
+  border-top: 1px solid var(--surface-border-soft);
+  background: color-mix(in srgb, var(--surface-2) 32%, transparent);
 }
-[data-theme="light"] .sa-detail { background: var(--surface-2); }
+[data-theme="light"] .sa-detail { background: transparent; }
 .sa-toolbar {
   flex: none;
   height: 45px;
@@ -245,23 +246,20 @@
 @container (width < 390px) {
   .sa-row .sa-line { gap: 6px; }
   .sa-fold { font-size: 11px; }
-  .sa-header { gap: 5px; padding: 0 8px; }
-  .sa-header .sa-icon { width: 25px; }
+  .sa-header { gap: 6px; padding: 0 8px 0 10px; }
   .sa-toolbar { padding: 0 8px 0 12px; }
   .sa-tabs { gap: 12px; }
   .sa-body, .sa-detail > .reader-body .reader-document { padding: 16px 14px 26px; }
   .sa-list { padding-inline: 6px; }
   .sa-row { padding: 7px 8px; gap: 8px; }
-  .sa-toolbar .sa-icon, .sa-toolbar .reader-actions button { width: 25px; }
   .sa-tabs button { font-size: 12px; }
 }
 @container (width < 300px) {
   .sa-tabs { gap: 8px; }
   .sa-tabs button span { display: none; }
-  .sa-tabs button { font-size: 11px; }
-  .sa-header { gap: 4px; padding: 0 6px; }
+  .sa-tabs button { font-size: 11.5px; }
+  .sa-header { gap: 4px; padding: 0 6px 0 8px; }
   .sa-header .sa-logo { display: none; }
-  .sa-fold { gap: 2px; padding-inline: 0; }
-  .sa-header .sa-actions { gap: 0; }
-  .sa-toolbar .sa-icon, .sa-toolbar .reader-actions button { width: 23px; }
+  .sa-fold { gap: 2px; padding-inline: 2px; }
+  .sa-header .sa-actions { gap: 2px; }
 }

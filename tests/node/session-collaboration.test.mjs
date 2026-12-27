@@ -167,6 +167,46 @@ test("only exact terminal reports enter review and a parent cannot apply a stale
   assert.equal(bindSessionDraft(main, apply, new Map()), apply);
 });
 
+test("wait hands off the committed member answer before the Turn view settles, without treating prose as a draft", async () => {
+  for (const published of [false, true]) {
+    const {main, parent, worker, batch, assignment} = fixture();
+    const answer = "The requested change needs the missing schema. " + "x".repeat(2100);
+    const outcome = {resultKind:"success", finalProjectionId:"member-final"};
+    const projection = {id:outcome.finalProjectionId, audience:"final", kind:"final", markdown:answer};
+    const turn = worker.conversationTurns[0] = {id:member.turnId, status:"executing", summary:"Earlier progress"};
+    const aggregate = worker.runtimeV2Checkpoints.sub.aggregate;
+    aggregate.run.status = "completed";
+    aggregate.terminalOutcome = outcome;
+    aggregate.events = [{type:"run.completed", run:member, outcome, finalProjection:projection}];
+    if (published) aggregate.events.push({type:"projection.published", run:member, audience:"final",
+      projectionId:projection.id, projection});
+    const send = action => coordinateSessions(main, {run:owner}, {action, task_id:assignment.taskId}, new AbortController().signal);
+    const first = (await send("wait")).assignments[0];
+    assert.equal(first.phase, "blocked");
+    assert.equal(first.message, answer.slice(0, 2000));
+    assert.equal(first.drafts, undefined);
+    Object.assign(turn, {status:"done", runtimeOutcome:{...outcome, runId:member.runId},
+      durableContext:{finalAssistantAnswer:answer}});
+    assert.deepEqual((await send("status")).assignments[0], first);
+    assert.equal(observeAssignment(parent, workspace, batch, assignment).message, first.message);
+    assert.equal(lib.hasOutstandingSessionWork(parent.conversationTurns[0].collaboration), true);
+    assert.equal((await send("take_over")).assignments[0].phase, "returned");
+    assert.equal(lib.hasOutstandingSessionWork(parent.conversationTurns[0].collaboration), false);
+  }
+});
+
+test("an outcome code alone cannot seal a successful handoff or reuse a different run's answer", () => {
+  const {parent, worker, batch, assignment} = fixture();
+  const turn = worker.conversationTurns[0] = {id:member.turnId, status:"executing",
+    runtimeOutcome:{runId:"other", resultKind:"success"}, durableContext:{finalAssistantAnswer:"wrong run"}};
+  worker.runtimeV2Checkpoints.sub.aggregate.terminalOutcome = {resultKind:"success"};
+  const pending = observeAssignment(parent, workspace, batch, assignment);
+  assert.equal(pending.phase, "running");
+  Object.assign(turn, {status:"done", runtimeOutcome:{runId:member.runId, resultKind:"success"},
+    durableContext:{finalAssistantAnswer:"confirmed answer"}});
+  assert.equal(observeAssignment(parent, workspace, batch, pending).message, "confirmed answer");
+});
+
 test("capacity waits without duplicating or losing the seventh task, a canceled attempt is never redispatched", async () => {
   const {main, parent, batch} = fixture();
   const tasks = Array.from({length:7}, (_,i) => task("t" + i, i + ".cs"));
