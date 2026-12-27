@@ -56,7 +56,7 @@
 }
 .capsule-toolbar button {
   background: var(--accent-subtle);
-  color: var(--accent-light);
+  color: var(--accent-fg, var(--accent-light));
   border: 1px solid var(--accent-subtle-border);
 }
 .capsule-toolbar button:first-child { border-radius: 50%; }
@@ -64,7 +64,7 @@
 .remote-capsule .collapsed-ring button {
   width: 100%;
   height: 100%;
-  color: var(--accent-light);
+  color: var(--accent-fg, var(--accent-light));
   border-radius: 50%;
 }
 .capsule-toolbar button:is(:hover, [aria-expanded=true]):not(:disabled) {
@@ -173,7 +173,7 @@
 }
 .remote-capsule [data-streaming] > div:first-child > span {
   background: var(--accent-subtle);
-  color: var(--accent-light);
+  color: var(--accent-fg, var(--accent-light));
   padding: 0 6px;
   border-radius: 20px;
 }

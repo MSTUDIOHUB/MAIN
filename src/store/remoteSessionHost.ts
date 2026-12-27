@@ -30,7 +30,6 @@ import { resolveMemberSelection } from "./sessionCollaborationView";
 import { logCollaboration } from "../lib/sessionCollaborationLog";
 import { isSameCanonicalRunIdentity } from "../lib/turnRuntimeContract";
 import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
-import { deriveThemePalette, resolveEffectiveThemeMode } from "../lib/themePresets";
 import { estimateAgentMessagesTokens } from "../lib/tokenEstimation";
 import { getLiveTurnProviderUsage, selectUsageTurnId, summarizeTurnProviderUsage } from "../lib/providerTokenUsage";
 import { buildForkedSessionSnapshot, normalizeManualSessionTitle } from "../lib/sessionFork";
@@ -163,19 +162,6 @@ export async function readRemoteHistoryState(state: AppState): Promise<AppState>
     conversationTurns: full.conversationTurns ?? state.conversationTurns,
     runtimeV2Checkpoints: full.runtimeV2Checkpoints ?? state.runtimeV2Checkpoints,
   };
-}
-
-// Resolve "system" on the host, just like useActiveThemePalette. Send only
-// the normalized colors used by the web UI, never the desktop preferences.
-export const REMOTE_LIGHT_MODE_QUERY = "(prefers-color-scheme: light)";
-function projectAppearance(config: AppState["config"]) {
-  const light = typeof window !== "undefined" && window.matchMedia?.(REMOTE_LIGHT_MODE_QUERY).matches;
-  const effectiveMode = resolveEffectiveThemeMode(config.themeMode, light);
-  const { surfaces, accentTokens } = deriveThemePalette({
-    effectiveMode, lightTheme: config.lightTheme, darkTheme: config.darkTheme,
-    blackTheme: config.blackTheme, legacyThemeKey: config.theme,
-  });
-  return { effectiveMode, surfaces, accentTokens };
 }
 
 // Reuse estimates across peers while the same immutable transcript is live.
@@ -478,7 +464,6 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
   return {
     currentWorkspace,
     capabilities,
-    appearance: projectAppearance(store.config),
     usage: s && sessionTarget ? projectUsage(s, sessionTarget) : null,
     engineManual: sessionTarget && capabilities.includes("library") ? readRemoteEngineManual(currentWorkspace) : null,
     workspaces: allowedRemoteWorkspaces().map(path => {

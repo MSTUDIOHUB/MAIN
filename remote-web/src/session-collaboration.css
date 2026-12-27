@@ -25,7 +25,7 @@
 .collab-member span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .collab-member em { grid-column: 2 / -1; font-size: 11px; font-style: normal; }
 .collab-member small, .collab-members > div > small { color: var(--muted); font-size: 11px; }
-.collab-member:is([data-state=waiting],[data-state=running],[data-state=review]) i { color: var(--accent-light); }
+.collab-member:is([data-state=waiting],[data-state=running],[data-state=review]) i { color: var(--accent-fg, var(--accent-light)); }
 .collab-member[data-state=applied] i { color: #24af7e; }
 .collab-member:is([data-state=failed],[data-state=blocked],[data-state=approval]) i,
 .collab-toggle small, .collab-member em { color: color-mix(in srgb, #e79d35 72%, var(--text)); }
@@ -109,4 +109,4 @@
 }
 .collab-notices button { min-height: 32px; color: var(--text); }
 .collab-recovery { padding: 0; overflow-wrap: anywhere; }
-.collab-notices > [role=status], .collab-recovery button { color: var(--accent-light); }
+.collab-notices > [role=status], .collab-recovery button { color: var(--accent-fg, var(--accent-light)); }

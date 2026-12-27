@@ -12,7 +12,7 @@ import { iconLabel } from "./iconLabel";
 export const sidebarTools = [
   ["canvas", "Canvas", "Canvas", IconCanvas], ["git", "Git", "Git", IconGitBranch],
   ["skills", "技能", "Skills", IconBook], ["knowledge", "知识库", "Knowledge", IconSearch],
-  ["settings", "主机设置", "Host settings", IconSettings],
+  ["settings", "设置", "Settings", IconSettings],
 ] as const;
 type SidebarTool = typeof sidebarTools[number][0];
 

@@ -3,6 +3,9 @@ import { createRoot } from "react-dom/client";
 import "./styles.css";
 import App from "./App";
 import { isDirectLan } from "./transport";
+import { applyInitialMobileTheme } from "./useTheme";
+
+applyInitialMobileTheme();
 
 if (!isDirectLan && "serviceWorker" in navigator) {
   window.addEventListener("load", () => {

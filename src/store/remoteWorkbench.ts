@@ -40,7 +40,7 @@ export function checkWorkbenchAccess(workspace: string, action: RemoteWorkbenchA
       if (!readRemoteEngineManual(workspace)) throw new Error("当前工作区不支持引擎 API");
       return requireGrant("library");
     case "skills": case "knowledge": return requireGrant("library");
-    case "settings": if (action.language || action.themeMode) requireGrant("library"); return;
+    case "settings": if (action.language) requireGrant("library"); return;
     case "history": case "message": case "agents": return;
     default: throw new Error("不支持的工作台操作");
   }
@@ -55,7 +55,7 @@ export function isWorkbenchMutation(action: RemoteWorkbenchAction) {
     case "skills": return !!action.toggleId;
     case "engineManual": return "presetId" in action;
     case "knowledge": return !!(action.create || action.toggleId || action.rebuildId);
-    case "settings": return !!(action.language || action.themeMode);
+    case "settings": return !!action.language;
     case "revert": return true;
     default: return false;
   }
@@ -334,15 +334,12 @@ export async function runRemoteWorkbench(
       })) };
     }
     case "settings": {
-      if (action.language || action.themeMode) {
+      if (action.language) {
         guard("library");
         if (action.language === "en" || action.language === "zh") state.setConfig({ language: action.language });
-        if (action.themeMode && ["system", "dark", "light", "black"].includes(action.themeMode)) {
-          state.setConfig({ themeMode: action.themeMode });
-        }
       }
       const c = useAppStore.getState().config;
-      const fields = { Language: c.language, Theme: c.themeMode, Model: c.activeProfile,
+      const fields = { Language: c.language, Model: c.activeProfile,
         Unity: c.unityOfficialMcpEnabled ? "On" : "Off", Tools: c.toolPermissionPolicy, Reasoning: c.reasoningDisplay };
       return { kind: "settings", entries: Object.entries(fields).map(([name, value]) => ({ name, value: String(value) })) };
     }

@@ -61,7 +61,7 @@
 .turn-tasks [data-task-status=pending] > div { color: var(--surface-text-muted); }
 .turn-tasks [data-task-status=in_progress] > div > div:first-child { font-weight: 600; color: var(--surface-text-strong); }
 .turn-tasks [data-task-status] > div > div + div { margin-top: 2px; font-size: 10.5px; color: var(--amber); line-height: 16px; }
-.turn-tasks [data-hex-status] { flex: none; color: var(--accent-light); width: 15px; height: 18px; margin-top: 2px; }
+.turn-tasks [data-hex-status] { flex: none; color: var(--accent-fg, var(--accent-light)); width: 15px; height: 18px; margin-top: 2px; }
 .turn-tasks button [data-hex-status] { width: 16px; height: 19px; margin-top: 0; }
 .turn-tasks [data-hex-status=pending] { opacity: .65; }
 .turn-tasks [data-hex-status=in_progress] { filter: drop-shadow(0 0 6px var(--accent-subtle)); }

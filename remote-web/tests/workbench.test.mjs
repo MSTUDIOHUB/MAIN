@@ -114,6 +114,15 @@ async function open(t, options = {}) {
               { id: "private", enabled: false, indexRevision: "rev5", name: "未启用" }],
           } });
         }
+        if (payload.type === "workbench" && payload.action.kind === "settings") {
+          await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true, result: {
+            kind: "settings", entries: [
+              { name: "Language", value: session.language || "zh" },
+              { name: "Theme", value: "black" },
+              { name: "Model", value: "local" },
+            ],
+          } });
+        }
         if (payload.type === "workbench" && payload.action.kind === "read") {
           await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true,
             result: { kind: "read", path: payload.action.path, line: 1, total: 1, version: "r1", text: "export const total = 1;",
@@ -1903,4 +1912,153 @@ test("mobile collaboration groups preview in place and require a matching deleti
   const cmd = await page.evaluate(() => window.fixture.frames.find(m => m.type === "delete_session"));
   assert.equal(cmd.reviewId,"review-A");
   assert.equal(cmd.discardDrafts,true);
+});
+
+test("mobile theme is decoupled from host, migrates legacy host mode, and supports desktop preset palettes", async t => {
+  const { createTsModuleLoader } = await import("../../tests/node/tsModuleLoader.mjs");
+  const load = createTsModuleLoader();
+  const {
+    CLASSIC_ACCENT_KEYS,
+    CLASSIC_ACCENT_SWATCHES,
+    DARK_THEME_PRESETS,
+    LIGHT_THEME_PRESETS,
+    deriveThemePalette,
+  } = load("src/lib/themePresets.ts");
+
+  const page = await open(t, { legacy: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.evaluate(() => {
+    localStorage.removeItem("main.remote.theme.v3");
+    localStorage.setItem("main.remote.theme.v2", "host");
+  });
+  await page.reload();
+  await page.waitForFunction(() => !!window.fixture.socket);
+  const hostAppearance = deriveThemePalette({
+    effectiveMode: "light",
+    lightTheme: { preset: "github-light", background: "#F6F8FA", foreground: "#1F2328", accent: "#0969DA" },
+  });
+  await page.evaluate(async appearance => {
+    const { socket, session } = window.fixture;
+    socket.open();
+    socket.receive({ type: "hello_ok", protocolVersion: 1, roomEpoch: 1, desktopOnline: true });
+    await socket.payload({
+      ...session,
+      seq: 2,
+      language: "zh",
+      appearance: {
+        effectiveMode: appearance.effectiveMode,
+        surfaces: appearance.surfaces,
+        accentTokens: appearance.accentTokens,
+      },
+    });
+  }, hostAppearance);
+  await expect(page.locator(".chat")).toBeVisible();
+
+  // Legacy "host" migrates to "system" and ignores host appearance (OS is dark here).
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(page.locator("html")).toHaveAttribute("data-theme-preset", "default");
+  await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light dark");
+
+  // ConnectionDialog no longer offers "跟随 MAIN".
+  await page.getByRole("button", { name: "项目", exact: true }).click();
+  await page.getByRole("button", { name: "连接与通知" }).click();
+  await expect(page.getByRole("dialog")).not.toContainText("跟随 MAIN");
+  await expect(page.getByRole("dialog").getByLabel("网页主题")).toHaveValue("system");
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+
+  // Open mobile Settings panel and verify all desktop presets and absence of host Theme row.
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  const panel = page.getByTestId("mobile-theme-panel");
+  await expect(panel).toBeVisible();
+  await expect(page.locator(".rw-host-settings")).toBeVisible();
+  await expect(page.locator(".rw-host-settings")).not.toContainText("Theme");
+  for (const preset of LIGHT_THEME_PRESETS) {
+    await expect(page.getByTestId(`mobile-theme-preset-light-${preset.id}`)).toBeVisible();
+  }
+  for (const preset of DARK_THEME_PRESETS) {
+    await expect(page.getByTestId(`mobile-theme-preset-dark-${preset.id}`)).toBeVisible();
+  }
+
+  const assertTokens = async (expected) => {
+    await expect.poll(async () => {
+      return page.evaluate(() => {
+        const style = document.documentElement.style;
+        return {
+          theme: document.documentElement.dataset.theme,
+          preset: document.documentElement.dataset.themePreset,
+          surface0: style.getPropertyValue("--surface-0").toUpperCase(),
+          text: style.getPropertyValue("--surface-text").toUpperCase(),
+          accent: style.getPropertyValue("--accent").toUpperCase(),
+          contrast: style.getPropertyValue("--accent-contrast").toUpperCase(),
+          themeColor: document.querySelector('meta[name="theme-color"]')?.getAttribute("content")?.toUpperCase(),
+        };
+      });
+    }).toEqual({
+      theme: expected.effectiveMode,
+      preset: expected.preset,
+      surface0: expected.surfaces.surface0.toUpperCase(),
+      text: expected.surfaces.text.toUpperCase(),
+      accent: expected.accentTokens.accent.toUpperCase(),
+      contrast: expected.accentTokens.contrast.toUpperCase(),
+      themeColor: expected.surfaces.surface0.toUpperCase(),
+    });
+  };
+
+  // Select Light + Warm Paper.
+  await page.getByTestId("mobile-theme-mode-light").click();
+  await page.getByTestId("mobile-theme-preset-light-warm-paper").click();
+  const warmPaper = LIGHT_THEME_PRESETS.find(p => p.id === "warm-paper");
+  await assertTokens(deriveThemePalette({ effectiveMode: "light", lightTheme: { preset: warmPaper.id, ...warmPaper } }));
+  await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
+
+  // Select Dark + Catppuccin Mocha.
+  await page.getByTestId("mobile-theme-mode-dark").click();
+  await page.getByTestId("mobile-theme-preset-dark-catppuccin").click();
+  const mocha = DARK_THEME_PRESETS.find(p => p.id === "catppuccin");
+  await assertTokens(deriveThemePalette({ effectiveMode: "dark", darkTheme: { preset: mocha.id, ...mocha } }));
+  await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "dark");
+
+  // Select Black + Tiffany Blue and verify all 7 swatches exist.
+  await page.getByTestId("mobile-theme-mode-black").click();
+  for (const key of CLASSIC_ACCENT_KEYS) {
+    await expect(page.getByTestId(`mobile-theme-black-accent-${key}`)).toBeVisible();
+  }
+  await page.getByTestId("mobile-theme-black-accent-tiffanyBlue").click();
+  await assertTokens(deriveThemePalette({
+    effectiveMode: "black",
+    blackTheme: { accent: CLASSIC_ACCENT_SWATCHES.tiffanyBlue.accent },
+  }));
+
+  // No horizontal overflow at 320px, 390px, 768px.
+  for (const width of [320, 390, 768]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true, `overflow at ${width}px`);
+  }
+
+  // Verify no themeMode mutation was sent to the host.
+  const sentThemeMutation = await page.evaluate(() =>
+    window.fixture.frames.some(m => m.action?.kind === "settings" && "themeMode" in m.action),
+  );
+  assert.equal(sentThemeMutation, false);
+
+  // Switch to system mode and verify OS color scheme toggles between saved Warm Paper and Catppuccin Mocha.
+  await page.getByTestId("mobile-theme-mode-system").click();
+  await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light dark");
+  await page.emulateMedia({ colorScheme: "light" });
+  await assertTokens(deriveThemePalette({ effectiveMode: "light", lightTheme: { preset: warmPaper.id, ...warmPaper } }));
+  await page.emulateMedia({ colorScheme: "dark" });
+  await assertTokens(deriveThemePalette({ effectiveMode: "dark", darkTheme: { preset: mocha.id, ...mocha } }));
+
+  // Reload and verify v3 persistence survives.
+  await page.reload();
+  await page.waitForFunction(() => !!window.fixture.socket);
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("main.remote.theme.v3") || "null"));
+  assert.deepEqual(stored, {
+    mode: "system",
+    lightPreset: "warm-paper",
+    darkPreset: "catppuccin",
+    blackAccent: CLASSIC_ACCENT_SWATCHES.tiffanyBlue.accent.toUpperCase(),
+  });
+  await assertTokens(deriveThemePalette({ effectiveMode: "dark", darkTheme: { preset: mocha.id, ...mocha } }));
 });

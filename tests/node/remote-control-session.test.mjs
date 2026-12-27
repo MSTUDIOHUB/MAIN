@@ -800,10 +800,9 @@ test("desktop preflight decisions keep input private, reject stale or unrelated 
   assert.deepEqual(resolved, ["approve_thread"]);
 });
 
-test("appearance follows the desktop palette and OS, projects only normalized colors and sends theme-only deltas", () => {
+test("desktop theme and OS color scheme are never projected into remote snapshots or deltas", () => {
   const f = setup();
   const { diffSnapshots } = load("src/lib/remoteControl/projector.ts");
-  const { deriveThemePalette } = load("src/lib/themePresets.ts");
   const config = {
     ...useAppStore.getState().config, themeMode: "system",
     lightTheme: { background: "#FAFAFF", foreground: "#213243", accent: "#1a5678", privateKey: "secret" },
@@ -811,27 +810,26 @@ test("appearance follows the desktop palette and OS, projects only normalized co
     blackTheme: { accent: "#FFABCD" }, privateConfig: "secret",
   };
   const snapshot = seq => buildRemoteSnapshot(f.state(), seq);
-  const expected = effectiveMode => {
-    const { surfaces, accentTokens } = deriveThemePalette({ ...config, effectiveMode, legacyThemeKey: config.theme });
-    return { effectiveMode, surfaces, accentTokens };
-  };
   const previous = window.matchMedia;
   try {
     let light = true;
     window.matchMedia = query => ({ matches: query === "(prefers-color-scheme: light)" && light });
     useAppStore.setState({ config });
     const a = snapshot(1);
-    assert.deepEqual(a.appearance, expected("light"));
-    assert.doesNotMatch(JSON.stringify(a), /secret|privateKey|privateConfig/);
+    assert.equal(a.appearance, undefined);
+    assert.doesNotMatch(JSON.stringify(a), /secret|privateKey|privateConfig|url\(private\)/);
     light = false;
     const b = snapshot(2);
-    assert.deepEqual(diffSnapshots(a, b), { type: "delta", baseSeq: 1, seq: 2, appearance: expected("dark") });
-    assert.doesNotMatch(JSON.stringify(b.appearance), /url\(private\)/);
+    assert.equal(b.appearance, undefined);
+    assert.equal(diffSnapshots(a, b), null);
     useAppStore.setState({ config: { ...config, themeMode: "black" } });
     const c = snapshot(3);
-    assert.deepEqual(diffSnapshots(b, c).appearance, expected("black"));
-    light = true;
-    assert.equal(diffSnapshots(c, snapshot(4)), null);
+    assert.equal(c.appearance, undefined);
+    assert.equal(diffSnapshots(b, c), null);
+    useAppStore.setState({ config: { ...config, themeMode: "light" } });
+    const d = snapshot(4);
+    assert.equal(d.appearance, undefined);
+    assert.equal(diffSnapshots(c, d), null);
   } finally {
     if (previous) window.matchMedia = previous;
     else delete window.matchMedia;

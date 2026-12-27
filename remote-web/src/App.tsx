@@ -5,7 +5,8 @@ import {
   IconPhone, IconPlus, IconSearch, IconShield, IconSubagent,
 } from "../../src/components/Icons";
 import { Sidebar, sidebarTools } from "./Sidebar";
-import { useTheme } from "./useTheme";
+import { useTheme, type MobileThemeController } from "./useTheme";
+import { MobileThemeSettings, ThemeModeSelect } from "./MobileThemeSettings";
 import { iconLabel } from "./iconLabel";
 import { ApprovalDock } from "./ApprovalDock";
 import { ExecutionCapsule } from "./ExecutionCapsule";
@@ -43,17 +44,7 @@ const tools = [
   ["diff", "Diff", "Diff", IconDiff],
 ] as const;
 const sidebarAndTopTabs: WorkbenchTab[] = sidebarTools.map(([id]) => id);
-type Theme = ReturnType<typeof useTheme>;
-
-function ThemeSelector({ preference, zh }: { preference: Theme; zh: boolean }) {
-  return <select value={preference.theme} aria-label={zh ? "网页主题" : "Web theme"} onChange={e => preference.setTheme(e.target.value)}>
-    <option value="host">{zh ? "跟随 MAIN" : "Match MAIN"}</option>
-    <option value="system">{zh ? "系统" : "System"}</option>
-    <option value="light">{zh ? "浅色" : "Light"}</option>
-    <option value="dark">{zh ? "深色" : "Dark"}</option>
-    <option value="black">{zh ? "纯黑" : "Black"}</option>
-  </select>;
-}
+type Theme = MobileThemeController;
 
 function ConnectionDialog({ remote, panels, preference, close }: { preference: Theme; remote: Remote; panels: Panels; close: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -85,7 +76,7 @@ function ConnectionDialog({ remote, panels, preference, close }: { preference: T
       </div>
       <div className="muted">{creds?.relayOrigin} · {states[remote.state][zh ? 0 : 1]}</div>
       {remote.lastSync && <div className="muted">{zh ? "最后同步" : "Last synced"} {remote.lastSync.toLocaleString()}</div>}
-      <label>{zh ? "网页主题" : "Web theme"}<ThemeSelector preference={preference} zh={zh} /></label>
+      <MobileThemeSettings preference={preference} zh={zh} variant="dialog" />
       <label>{zh ? "本页布局" : "Web layout"}
         <select value={panels.layout} onChange={e => panels.setLayout(e.target.value as Layout)}>
           <option value="auto">{zh ? "自动" : "Auto"}</option>
@@ -116,7 +107,7 @@ function ConnectionDialog({ remote, panels, preference, close }: { preference: T
   </dialog>;
 }
 
-function Workspace({ remote, snapshot, panels, showConnections }: { showConnections: () => void; remote: Remote; snapshot: RemoteSnapshotPayload; panels: Panels }) {
+function Workspace({ remote, snapshot, panels, preference, showConnections }: { showConnections: () => void; remote: Remote; snapshot: RemoteSnapshotPayload; panels: Panels; preference: Theme }) {
   const { send, connected, sending, request, notify } = remote;
   const { sessionTarget: target, workspace } = snapshot;
   const req = snapshot.activeActionRequest?.status === "pending" ? snapshot.activeActionRequest : snapshot.pendingRunDecision;
@@ -141,7 +132,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
     }
     return <WorkbenchTools key={key} tab={id} fileLink={id === "files" && fileLink?.key === key ? fileLink : undefined}
       agentLink={id === "agents" && agentLink?.key === key ? agentLink : undefined}
-      {...{ snapshot, request, connected, onReference }} onKnowledge={globalChat ? undefined : onKnowledge} />;
+      {...{ snapshot, request, connected, preference, onReference }} onKnowledge={globalChat ? undefined : onKnowledge} />;
   }
   const active = (id: Tab) => panels.tools && tab === id;
   function open(id: Tab | "files", turnId?: string) {
@@ -350,7 +341,7 @@ export default function App() {
   useEffect(() => {
     if (state === "revoked" || state === "unpaired") { clearWorkbenchViews(); setSettings(false); }
   }, [state]);
-  const preference = useTheme(snapshot?.appearance);
+  const preference = useTheme();
   const zh = snapshot?.language !== "en";
   const status = states[state][zh ? 0 : 1];
   useEffect(() => {
@@ -372,7 +363,7 @@ export default function App() {
       {!snapshot && <header className="topbar">
         <div className="brand"><IconLogoM className="icon" style={{}} />MAIN</div>
         <div className="status-line"><span className={`status-dot ${state}`} />{status}</div>
-        <ThemeSelector preference={preference} zh={zh} />
+        <ThemeModeSelect preference={preference} zh={zh} compactLabel />
         {remote.creds && <button {...iconLabel(zh ? "连接与通知" : "Connections")} onClick={() => setSettings(true)}><IconPhone className="icon" /></button>}
       </header>}
       {(toast || message || snapshot?.pendingWarning || (snapshot && !remote.connected)) && <div className="banner" role="status">
@@ -382,7 +373,7 @@ export default function App() {
         </button>}
       </div>}
       {snapshot
-        ? <Workspace showConnections={() => setSettings(true)} remote={remote} snapshot={snapshot} panels={panels} />
+        ? <Workspace showConnections={() => setSettings(true)} remote={remote} snapshot={snapshot} panels={panels} preference={preference} />
         : state === "unpaired" || state === "revoked" || state === "rescan" ? <PairingGuide />
         : <main className="empty-state">
             <IconLogoM className="hero-logo" style={{}} />

@@ -7,8 +7,10 @@ import {
   IconStop, IconTrash, IconZap,
 } from "../../src/components/Icons";
 import { FilePreview } from "./FilePreview";
+import { MobileThemeSettings } from "./MobileThemeSettings";
 import { ToolButton } from "./ToolButton";
 import { useBoardNavigation } from "./useBoardNavigation";
+import type { MobileThemeController } from "./useTheme";
 import "./workbench-tools.css";
 
 export type WorkbenchTab = "files" | "git" | "agents" | "canvas" | "skills" | "knowledge" | "settings";
@@ -19,6 +21,7 @@ interface Props {
   agentLink?: { turnId?: string };
   snapshot: RemoteSnapshotPayload;
   connected: boolean;
+  preference: MobileThemeController;
   request: (action: RemoteWorkbenchAction) => Promise<RemoteWorkbenchResult>;
   onReference?: (path: string) => void;
   onKnowledge?: (kbId: string, indexRevision: string, name: string) => void;
@@ -45,12 +48,17 @@ function start(tab: WorkbenchTab): RemoteWorkbenchAction {
 export function WorkbenchTools(props: Props) {
   const { snapshot, tab } = props;
   const target = snapshot.sessionTarget;
-  if (!target) return <div className="rw-panel">{snapshot.language === "en" ? "Choose a session" : "请先选择会话"}</div>;
+  if (!target) {
+    if (tab === "settings") {
+      return <div className="rw-panel"><MobileThemeSettings preference={props.preference} zh={snapshot.language !== "en"} variant="panel" /></div>;
+    }
+    return <div className="rw-panel">{snapshot.language === "en" ? "Choose a session" : "请先选择会话"}</div>;
+  }
   const key = JSON.stringify([target.workspaceKey, target.sessionKey, target.sessionEpoch, tab]);
   return <Panel key={key} {...props} id={key} />;
 }
 
-function Panel({ id, tab, fileLink, agentLink, snapshot, request, connected, onReference, onKnowledge }: Props & { id: string }) {
+function Panel({ id, tab, fileLink, agentLink, snapshot, preference, request, connected, onReference, onKnowledge }: Props & { id: string }) {
   const zh = snapshot.language !== "en";
   const [view] = useState<View>(() => {
     const entry = views.get(id) ?? { scroll: 0 };
@@ -249,19 +257,17 @@ function Panel({ id, tab, fileLink, agentLink, snapshot, request, connected, onR
           onClick={() => void run({ kind: "knowledge", rebuildId: item.id })} />}
       </div>)}
     </>}
-    {data?.kind === "settings" && <>
-      <p>{zh ? "电脑端设置 · 更改会同步到电脑" : "Host settings · Changes apply on the computer"}</p>
-      {data.entries.map(({ name, value }) => <div className="rw-bar" key={name}>
+    {tab === "settings" && <MobileThemeSettings preference={preference} zh={zh} variant="panel" />}
+    {data?.kind === "settings" && <section className="rw-host-settings">
+      <p>{zh ? "电脑端设置（不含主题）· 更改会同步到电脑" : "Host settings (excluding theme) · Changes apply on the computer"}</p>
+      {data.entries.filter(({ name }) => name !== "Theme").map(({ name, value }) => <div className="rw-bar" key={name}>
         <span>{name}</span>
         {name === "Language" ? <select disabled={locked} aria-label={name} value={value}
           onChange={e => void run({ kind: "settings", language: e.target.value === "zh" ? "zh" : "en" })}>
           <option value="zh">中文</option><option value="en">English</option>
-        </select> : name === "Theme" ? <select disabled={locked} aria-label={name} value={value}
-          onChange={e => void run({ kind: "settings", themeMode: e.target.value as "light" | "dark" | "system" | "black" })}>
-          {["system", "light", "dark", "black"].map(key => <option key={key}>{key}</option>)}
         </select> : <strong>{value}</strong>}
       </div>)}
-    </>}
+    </section>}
     {tab === "canvas" && (data?.kind === "canvas" || board) && <>
       <div className="btn-row">
         {data?.kind === "canvas" && data.boards.map(b => <button key={b.id} className="btn" disabled={locked || !!board}

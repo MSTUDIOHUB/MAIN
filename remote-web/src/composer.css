@@ -127,7 +127,7 @@ footer.composer {
   transition: background-color .15s, border-color .15s;
 }
 .composer-toolbar .compose-controls button:is([aria-pressed=true], [aria-expanded=true], .is-active)[title]:not(.permission-full-trigger) {
-  color: var(--accent-light);
+  color: var(--accent-fg, var(--accent-light));
 }
 .composer-toolbar .compose-controls button:is([aria-pressed=true], [aria-expanded=true], .is-active):not(.permission-full-trigger)::before {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
@@ -160,7 +160,7 @@ footer.composer {
   padding: 3px 8px;
   white-space: nowrap;
   border-radius: 20px;
-  color: var(--accent-light);
+  color: var(--accent-fg, var(--accent-light));
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent-light) 35%, transparent);
   font-size: 10px;
@@ -168,7 +168,7 @@ footer.composer {
 }
 .composer-actions .composer-mode .icon { width: 11px; height: 11px; }
 @media (hover: hover) {
-  .composer-toolbar .compose-controls button[title][aria-label]:not(.permission-full-trigger):enabled:hover { color: var(--accent-light); }
+  .composer-toolbar .compose-controls button[title][aria-label]:not(.permission-full-trigger):enabled:hover { color: var(--accent-fg, var(--accent-light)); }
   .composer-toolbar .compose-controls button[title]:not(.permission-full-trigger):enabled:hover::before {
     background: color-mix(in srgb, var(--accent) 16%, transparent);
     border-color: color-mix(in srgb, var(--accent-light) 32%, transparent);
@@ -197,7 +197,7 @@ footer.composer {
   background: var(--surface-0);
 }
 .composer-chips .icon { width: 14px; height: 14px; color: var(--surface-text-muted); }
-.composer-chips .icon:first-child { color: var(--accent-light); }
+.composer-chips .icon:first-child { color: var(--accent-fg, var(--accent-light)); }
 .composer-chips span, .composer-popup span, .composer-popup small {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -258,7 +258,7 @@ footer.composer {
   gap: 8px;
   text-align: left;
 }
-.composer-popup .icon { width: 16px; height: 16px; color: var(--accent-light); }
+.composer-popup .icon { width: 16px; height: 16px; color: var(--accent-fg, var(--accent-light)); }
 .composer-popup button[aria-pressed=true] { justify-content: space-between; }
 .composer-popup button[aria-selected=true] { background: var(--accent-soft); }
 .composer-popup small { display: block; color: var(--surface-text-muted); }
