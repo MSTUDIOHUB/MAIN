@@ -1,3 +1,4 @@
+import { MAIN_CONTROL_TOOLS, mainOperationTool, type MainOperationGoal } from "../mainOperations";
 /** Intake can only propose scoped reads. The ordinary provider surface and
  * runtime authorization still decide whether each proposal can run. */
 export const PREPARED_WORKSPACE_READ_TOOLS: ReadonlySet<string> = new Set([
@@ -28,12 +29,14 @@ export const UNITY_GAME_VIEW_TOOL = "capture_unity_game_view";
 export const ENABLE_UNITY_OFFICIAL_MCP_TOOL = "enable_unity_official_mcp";
 export const CREATE_SKILL_TOOL_NAME = "create_skill";
 export const WORKSPACE_SESSION_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "inspect_main",
   "list_workspace_sessions",
   "read_workspace_session",
   "search_workspace_sessions",
   "monitor_workspace_sessions",
 ]);
 export const WORKSPACE_SESSION_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  ...MAIN_CONTROL_TOOLS.keys(),
   "create_workspace_session",
   "send_workspace_session_message",
   "cancel_workspace_session",
@@ -42,6 +45,20 @@ export const MAIN_SELF_CONTROL_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
   CREATE_SKILL_TOOL_NAME,
   ...WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 ]);
+/** A caller that delegates a task has no reason to run its own write,
+ * command or connector as a substitute. Projection and dispatch share this
+ * policy, even for a stale tool menu or a fabricated provider action. */
+export function supportsMainOperation(goals: readonly MainOperationGoal[], name: string, launched: boolean) {
+  // A newly requested conversation has no id or history until admission.
+  // Expose dependent observations only after the first launch receipt.
+  if (!launched && WORKSPACE_SESSION_READ_TOOL_NAMES.has(name) &&
+      goals.every(goal => goal.operation === "new_session" || goal.operation === "create_workspace_session")) return false;
+  return goals.some(goal => mainOperationTool(goal.operation) === name) ||
+    WORKSPACE_SESSION_READ_TOOL_NAMES.has(name) || RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
+    name === "ask_user_questions" || name === "update_tasks" ||
+    (goals.some(goal => goal.operation === CREATE_SKILL_TOOL_NAME) && RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name));
+}
+
 export function isMainSelfControlToolName(toolName: string): boolean {
   return WORKSPACE_SESSION_READ_TOOL_NAMES.has(toolName) || MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(toolName);
 }
@@ -76,6 +93,7 @@ export function isRuntimeV2WorkspaceReadToolName(toolName: string): boolean {
 }
 
 export function isRuntimeV2ReadOnlyToolName(toolName: string): boolean {
+  if (toolName === "prepare_session_change") return true;
   return toolName === "read_command_output" || toolName === "wait_command_job" || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(toolName) ||

@@ -179,3 +179,11 @@ test("operation approval prompt falls back to assistant summary", () => {
   assert.match(prompt, /User approval message: yes/);
   assert.match(prompt, /Task-level consent is not approval of a specific tool invocation/);
 });
+
+test("ordinary prompts keep one exact request and enriched input keeps its context", () => {
+  const text = "Examine this change without editing it.";
+  const render = userContent => buildSubmitPromptContext(baseInput({ text, userContent })).userContent;
+  assert.equal(render(text).split(text).length, 2);
+  assert.ok(render(text).includes("[user_request]\n" + text + "\n[/user_request]"));
+  assert.ok(render(text + "\nAttached information").endsWith("Attached information"));
+});

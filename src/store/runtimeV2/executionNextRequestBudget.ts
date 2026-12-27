@@ -1,3 +1,8 @@
+import { executionRecoveryContext } from "./executionRecoveryContext";
+import { projectProviderToolPrefix } from "./providerToolPrefix";
+import { runtimeV2CommandTaskReadyForConclusion } from "../../lib/runtime-v2/completion";
+import { mainOperationProgress } from "../../lib/runtime-v2/mainOperationProgress";
+import { mainOperationTool } from "../../lib/mainOperations";
 import { FILE_EDIT_TOOL_NAMES } from "../../lib/workspaceMutationTools";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { estimateTokens } from "../../lib/contextTrim";
@@ -169,6 +174,18 @@ export function prepareRuntimeV2DecisionInstruction(
   const commandOperation = direct && !lastChange &&
     aggregate.objective.completionRequirement?.kind === "requested_operation" &&
     aggregate.objective.completionRequirement.channel === "command";
+  // A confirmed command is a source for synthesis, not a request for
+  // another invocation. Keep tools available for independent obligations.
+  const commandReceiptReady = commandOperation && !uncertain.length && !input.canReportPartial &&
+    runtimeV2CommandTaskReadyForConclusion(aggregate);
+  const controls = direct && !uncertain.length && aggregate ? mainOperationProgress(aggregate) : [];
+  const controlStatus = controls.map(({ goal, receipt, result, index, rejection }) => ({
+    request_index: index, tool: mainOperationTool(goal.operation),
+    ...(!receipt && goal.mode ? { mode: goal.mode, assignment: "bound to the user's request" } : {}),
+    ...(!receipt && goal.activate !== undefined ? { activate: goal.activate } : {}),
+    ...(receipt?.sessionId ? { session_id: receipt.sessionId } : {}),
+    state: rejection ?? (!receipt ? "pending" : goal.waitForResult ? result?.resultKind ?? "awaiting_result" : "confirmed"),
+  }));
   const documentReadback = direct && !checked ? runtimeV2DocumentReadback(aggregate) : null;
   const pending = checked && !canReportValidation ? runtimeV2PostValidationActions(aggregate).unsettled : undefined;
   const tool = pending?.presentation?.toolName;
@@ -192,6 +209,10 @@ export function prepareRuntimeV2DecisionInstruction(
     ? input.phaseLanguage === "zh"
       ? "编译前提缺失。完成剩余需求和可行的检查后，可以直接交付部分结果。说明实际改动、验证范围、未验证项和人工验证方法。局部测试不能解决项目编译阻塞。"
       : "Compilation prerequisites are missing. Finish outstanding work and feasible checks, then report partial results, actual coverage, gaps and manual checks. Local probes cannot resolve the project compilation gap."
+    : commandReceiptReady
+    ? input.phaseLanguage === "zh"
+      ? "已收到符合要求的命令回执。依据标准输出和诊断信息直接回答，保留用户要求的原始结果。展示已有输出无需再次执行命令。若还有独立要求未满足，继续处理。"
+      : "A matching command receipt is available. Report requested values directly from stdout and distinguish diagnostics. Displaying existing results requires no further command. Continue if a separate requirement remains."
     : canReportValidation && !commandOperation && (requestMode === "validate" || checked)
     ? input.phaseLanguage === "zh"
       ? "现在可以直接答复，说明结果和实际验证范围。如有影响交付的风险，请一并说明。若仍有具体需求未满足或发现回归，继续处理。"
@@ -220,11 +241,14 @@ export function prepareRuntimeV2DecisionInstruction(
     event.type === "tool.completed" || event.type === "validation.completed" || event.type === "provider.responded");
   const hasMutationTool = [...toolNames].some(name => FILE_EDIT_TOOL_NAMES.has(name));
   const turnTasksAnchor = formatRuntimeV2TurnTasksAnchor(aggregate);
-  const suggestChecklist = (requestMode === "analyze" || requestMode === "execute") &&
+  const suggestChecklist = !controls.length && !commandReceiptReady && (requestMode === "analyze" || requestMode === "execute") &&
     toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) && !turnTasksAnchor && !executionContract && !lastChange;
   const contractCoverage = aggregate?.strategy === "execute" && executionContract
     ? runtimeV2DirectExecuteContractCoverage(aggregate) : null;
   const playMode = requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "";
+  const recovery = direct && !checked && !canReportValidation && !validationCorrection.active &&
+    aggregate.objective.completionRequirement?.kind === "workspace_change"
+    ? executionRecoveryContext(aggregate, input.command) : "";
   const citations = childCitationInstruction(input);
   const localCheck = aggregate && toolNames.has("run_isolated_test") ? isolatedTestReminder(aggregate) : "";
   return coverage => ({
@@ -241,6 +265,7 @@ export function prepareRuntimeV2DecisionInstruction(
       ].filter(Boolean).join(" ") : "",
       localCheck,
       playMode,
+      recovery,
       suggestChecklist
         ? input.phaseLanguage === "zh"
           ? "对于多步骤工作，首次行动时一并调用 update_tasks，向用户展示简短清单并随进展更新。"
@@ -279,7 +304,15 @@ export function prepareRuntimeV2DecisionInstruction(
           ? "用户要求的修改还未落地。已有信息足以确定下一步改动时，就动手实施并验证。"
           : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."
         : "",
-      providerModeInstruction(input.command, input.preferredValidation, {
+      controls.length ? [
+        "MAIN control receipts: " + JSON.stringify(controlStatus),
+        controls.some(item => !item.receipt && !item.rejection) ? "Use the requested tool for each pending goal. Do not repeat an accepted call." : "",
+        controls.some(item => item.receipt && item.goal.waitForResult && !item.result)
+          ? "Call monitor_workspace_sessions with session_ids and a positive wait_ms to collect outstanding results. Surface any approval or blocker."
+          : controls.every(item => !!item.receipt)
+            ? "Report verified outcomes directly. Distinguish accepted work from completed results. For requested command output, use the matching lastCommand receipt to check the worker summary." : "",
+        turnTasksAnchor,
+      ].filter(Boolean).join("\n") : providerModeInstruction(input.command, input.preferredValidation, {
         phaseLanguage: input.phaseLanguage,
         workspaceChange,
         commandOperation,
@@ -318,7 +351,7 @@ export function prepareRuntimeV2DecisionInstruction(
           compilation?.receipt?.result.status === "project_fragment" &&
           input.projectValidationCommands.length === 0,
       }),
-      !canReportValidation && !checked && input.projectValidationCommands.length
+      !controls.length && !commandReceiptReady && !canReportValidation && !checked && input.projectValidationCommands.length
         ? `Project validation commands from ${manifests.join(", ")}: ${input.projectValidationCommands.map((option) => JSON.stringify(option.command)).join(", ")}. Call run_command with a command that covers the outstanding check, then continue from its result.`
         : "",
       retry.length ? `Outstanding failed checks: ${JSON.stringify(retry.map(({ command, cwd }) => ({ command, cwd })))}. Recheck after addressing the cause. An unrelated pass cannot clear a failure.` : "",
@@ -403,7 +436,8 @@ function resolveWorstCaseNextToolDefinitions(input: {
     actionWindow: "validation_handoff",
     correctiveValidationCommand: input.preferredValidation,
   });
-  const candidates = [input.currentTools, executeTools, validateTools];
+  const candidates = [input.currentTools, executeTools, validateTools].map(tools =>
+    projectProviderToolPrefix(input.ports.live, input.command.run, tools));
   return candidates.reduce<ToolDefinition[]>(
     (widest, candidate) =>
       JSON.stringify(candidate).length > JSON.stringify(widest).length

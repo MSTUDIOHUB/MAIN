@@ -10,6 +10,7 @@ import {
 } from "../Icons";
 import CanvasStructurePanel from "./CanvasStructurePanel";
 import type { CanvasBoard } from "../../lib/canvasBoard";
+import type { StructureSnapshot } from "../../lib/canvasStructure";
 import CanvasImpactPanel, { type ImportRoute } from "./CanvasImpactPanel";
 import "./CanvasComputation.css";
 
@@ -24,6 +25,9 @@ interface Props {
   onExpand?: (route: ImportRoute) => void;
   onExpandStructure?: (diagram: CanvasBoard) => void;
   onAddZeroCheck?: (nodeId: string) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
+  onPinStructureSlice?: (req: { nodeId: string; path: string; title: string; focus: number; method?: string; snapshot: StructureSnapshot }) => void;
+  onOpenMarkdownAsNote?: (req: { nodeId: string; path: string; title: string }) => void;
   startScan?: boolean;
   onBusy?: (busy: boolean) => void;
 }

@@ -1,6 +1,10 @@
 //! Bounded, read-only C# structure for Canvas. Store declarations and line
 //! references, never file bodies, expressions, project settings or provider data.
 mod csharp;
+pub(crate) mod gdscript;
+mod markdown;
+pub(crate) mod ts_paths;
+mod typescript;
 
 use crate::{canvas_store::validate_file_path, run_file_read_io};
 use ignore::WalkBuilder;
@@ -20,12 +24,49 @@ const MAX_BYTES: usize = 32 * MAX_FILE_BYTES;
 const MAX_TYPES: usize = 5_000;
 const MAX_MEMBERS: usize = 18_000;
 const MAX_LINKS: usize = 18_000;
+const MAX_BROKEN_LINKS: usize = 1_000;
+const MAX_TAGS: usize = 16;
 const MAX_SNAPSHOT_BYTES: usize = 3 * 1024 * 1024;
 pub(crate) const MAX_TEST_VARIANTS: usize = 32;
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StructureDomain {
+    #[default]
+    Csharp,
+    Gdscript,
+    Markdown,
+    Typescript,
+}
+
+impl StructureDomain {
+    pub(crate) fn is_csharp(&self) -> bool {
+        matches!(self, Self::Csharp)
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokenLinkReason {
+    MissingFile,
+    MissingAnchor,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StructureBrokenLink {
+    pub source: usize,
+    pub line: usize,
+    pub target: String,
+    pub reason: BrokenLinkReason,
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StructureSnapshot {
+    #[serde(default, skip_serializing_if = "StructureDomain::is_csharp")]
+    pub domain: StructureDomain,
     pub scope: String,
     pub captured_at: u64,
     // Absent on snapshots created before change review was added.
@@ -39,12 +80,14 @@ pub struct StructureSnapshot {
     /// Declaring type, referenced type, relationship, 1-based source line,
     /// enclosing member, target method. Last two names can be absent.
     pub links: Vec<(usize, usize, Relation, usize, String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken_links: Vec<StructureBrokenLink>,
     pub skipped: usize,
     pub ambiguous: usize,
     pub truncated: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructureFile {
     pub path: String,
@@ -85,6 +128,8 @@ pub struct StructureType {
     /// None for a declaration outside the supported EditMode subset).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<(usize, Option<usize>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Deserialize, Serialize)]
@@ -95,9 +140,36 @@ pub enum Relation {
     Creates,
     Calls,
     Uses,
+    Links,
+    Embeds,
+    References,
 }
 
-fn include_component(name: &str) -> bool {
+pub(crate) fn is_typescript_file(path: &str) -> bool {
+    ts_paths::is_js_ts_file(path)
+}
+
+pub(crate) fn is_valid_label(name: &str) -> bool {
+    label(name)
+}
+
+pub(super) fn is_markdown_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub(super) fn include_component(name: &str) -> bool {
     !name.starts_with('.')
         && !name.ends_with('~')
         && !crate::should_skip_source_search_dir(name)
@@ -138,133 +210,479 @@ impl StructureSnapshot {
         let mut at = focus;
         let mut name = method;
         for &i in trail.iter().rev() {
-            let Some((a, b, Relation::Calls, _, caller, callee)) = self.links.get(i) else {
+            let Some((a, b, kind, _, caller, callee)) = self.links.get(i) else {
                 return Err(invalid.into());
             };
-            if Some(*b) != at
-                || caller.is_empty()
-                || callee.is_empty()
-                || name.is_some_and(|m| m != callee)
-            {
-                return Err(invalid.into());
+            match self.domain {
+                StructureDomain::Csharp | StructureDomain::Gdscript | StructureDomain::Typescript => {
+                    if *kind != Relation::Calls
+                        || Some(*b) != at
+                        || caller.is_empty()
+                        || callee.is_empty()
+                        || name.is_some_and(|m| m != callee)
+                    {
+                        return Err(invalid.into());
+                    }
+                    at = Some(*a);
+                    name = Some(caller);
+                }
+                StructureDomain::Markdown => {
+                    if !matches!(
+                        kind,
+                        Relation::Links | Relation::Embeds | Relation::References
+                    ) || Some(*b) != at
+                        || name.is_some_and(|m| !callee.is_empty() && m != callee)
+                    {
+                        return Err(invalid.into());
+                    }
+                    at = Some(*a);
+                    name = (!caller.is_empty()).then_some(caller.as_str());
+                }
             }
-            at = Some(*a);
-            name = Some(caller);
         }
         Ok(())
     }
 
     pub fn validate(&self, entry: &str) -> Result<(), String> {
-        let invalid = "CANVAS_INVALID_BOARD: Invalid code structure.";
+        let invalid = match self.domain {
+            StructureDomain::Csharp => "CANVAS_INVALID_BOARD: Invalid code structure.",
+            StructureDomain::Gdscript => "CANVAS_INVALID_BOARD: Invalid GDScript structure.",
+            StructureDomain::Markdown => "CANVAS_INVALID_BOARD: Invalid document map.",
+            StructureDomain::Typescript => "CANVAS_INVALID_BOARD: Invalid TS/JS code structure.",
+        };
         if !valid_entry(entry)
             || !valid_entry(&self.scope)
             || self.captured_at > 8_640_000_000_000_000
             || (!self.revision.is_empty() && !digest_ok(&self.revision))
-            || self.editor.as_ref().is_some_and(|s| !label(s))
             || self.files.is_empty()
             || self.files.len() > MAX_FILES
-            || self.assemblies.len() > 1024
             || self.types.is_empty()
             || self.types.len() > MAX_TYPES
             || self.links.len() > MAX_LINKS
         {
             return Err(invalid.into());
         }
-        let in_scope = |p: &str| {
-            valid_entry(p) && (self.scope.is_empty() || Path::new(p).starts_with(&self.scope))
-        };
         let mut paths = HashSet::new();
-        for f in &self.files {
-            if !in_scope(&f.path)
-                || !f.path.ends_with(".cs")
-                || !(self.revision.is_empty() && f.digest.is_empty() || digest_ok(&f.digest))
-                || !paths.insert(f.path.as_str())
-                || f.assembly
-                    .is_some_and(|index| index >= self.assemblies.len())
-            {
-                return Err(invalid.into());
-            }
-        }
-        for asm in &self.assemblies {
-            if !in_scope(&asm.path)
-                || !asm.path.ends_with(".asmdef")
-                || !paths.insert(asm.path.as_str())
-                || !label(&asm.name)
-                || !(self.revision.is_empty() && asm.digest.is_empty() || digest_ok(&asm.digest))
-                || asm.references.iter().any(|&i| i >= self.assemblies.len())
-            {
-                return Err(invalid.into());
-            }
-        }
-        if !entry.is_empty() && entry != self.scope && !paths.contains(entry) {
-            return Err(invalid.into());
-        }
         let mut methods = 0;
-        for t in &self.types {
-            methods += t.methods.len();
-            if !line_ok(t.line)
-                || t.file >= self.files.len()
-                || !label(&t.name)
-                || t.arity > 128
-                || (!t.namespace.is_empty() && !label(&t.namespace))
-                || !matches!(
-                    t.kind.as_str(),
-                    "class" | "interface" | "struct" | "enum" | "record" | "delegate"
-                )
-                || methods > MAX_MEMBERS
-                || (!(self.revision.is_empty() && t.method_hashes.is_empty())
-                    && (t.method_hashes.len() != t.methods.len()
-                        || t.method_hashes.iter().any(|h| !digest_ok(h))))
-                || t.tests
-                    .iter()
-                    .any(|(i, n)| *i >= t.methods.len() || n.is_some_and(|n| n > MAX_TEST_VARIANTS))
-                || t.tests.windows(2).any(|p| p[0].0 >= p[1].0)
-                || t.methods
-                    .iter()
-                    .any(|(name, line)| !label(name) || !line_ok(*line))
-            {
-                return Err(invalid.into());
+        match self.domain {
+            StructureDomain::Csharp => {
+                if self.editor.as_ref().is_some_and(|s| !label(s))
+                    || self.assemblies.len() > 1024
+                    || !self.broken_links.is_empty()
+                {
+                    return Err(invalid.into());
+                }
+                let in_scope = |p: &str| {
+                    valid_entry(p) && (self.scope.is_empty() || Path::new(p).starts_with(&self.scope))
+                };
+                for f in &self.files {
+                    if !in_scope(&f.path)
+                        || !f.path.ends_with(".cs")
+                        || !(self.revision.is_empty() && f.digest.is_empty() || digest_ok(&f.digest))
+                        || !paths.insert(f.path.as_str())
+                        || f.assembly
+                            .is_some_and(|index| index >= self.assemblies.len())
+                    {
+                        return Err(invalid.into());
+                    }
+                }
+                for asm in &self.assemblies {
+                    if !in_scope(&asm.path)
+                        || !asm.path.ends_with(".asmdef")
+                        || !paths.insert(asm.path.as_str())
+                        || !label(&asm.name)
+                        || !(self.revision.is_empty() && asm.digest.is_empty()
+                            || digest_ok(&asm.digest))
+                        || asm.references.iter().any(|&i| i >= self.assemblies.len())
+                    {
+                        return Err(invalid.into());
+                    }
+                }
+                if !entry.is_empty() && entry != self.scope && !paths.contains(entry) {
+                    return Err(invalid.into());
+                }
+                for t in &self.types {
+                    methods += t.methods.len();
+                    if !line_ok(t.line)
+                        || t.file >= self.files.len()
+                        || !label(&t.name)
+                        || t.arity > 128
+                        || !t.tags.is_empty()
+                        || (!t.namespace.is_empty() && !label(&t.namespace))
+                        || !matches!(
+                            t.kind.as_str(),
+                            "class" | "interface" | "struct" | "enum" | "record" | "delegate"
+                        )
+                        || methods > MAX_MEMBERS
+                        || (!(self.revision.is_empty() && t.method_hashes.is_empty())
+                            && (t.method_hashes.len() != t.methods.len()
+                                || t.method_hashes.iter().any(|h| !digest_ok(h))))
+                        || t.tests.iter().any(|(i, n)| {
+                            *i >= t.methods.len() || n.is_some_and(|n| n > MAX_TEST_VARIANTS)
+                        })
+                        || t.tests.windows(2).any(|p| p[0].0 >= p[1].0)
+                        || t.methods
+                            .iter()
+                            .any(|(name, line)| !label(name) || !line_ok(*line))
+                    {
+                        return Err(invalid.into());
+                    }
+                }
+                if self.links.iter().any(|(a, b, kind, line, source, target)| {
+                    a == b
+                        || *a >= self.types.len()
+                        || *b >= self.types.len()
+                        || !matches!(
+                            kind,
+                            Relation::Inherits
+                                | Relation::Implements
+                                | Relation::Creates
+                                | Relation::Calls
+                                | Relation::Uses
+                        )
+                        || !line_ok(*line)
+                        || (!source.is_empty() && !label(source))
+                        || (!target.is_empty() && !label(target))
+                }) {
+                    return Err(invalid.into());
+                }
             }
-        }
-        if self.links.iter().any(|(a, b, _, line, source, target)| {
-            a == b
-                || *a >= self.types.len()
-                || *b >= self.types.len()
-                || !line_ok(*line)
-                || (!source.is_empty() && !label(source))
-                || (!target.is_empty() && !label(target))
-        }) {
-            return Err(invalid.into());
+            StructureDomain::Gdscript => {
+                if self.editor.as_ref().is_some_and(|s| !label(s))
+                    || !self.assemblies.is_empty()
+                    || !self.broken_links.is_empty()
+                {
+                    return Err(invalid.into());
+                }
+                let in_scope = |p: &str| {
+                    valid_entry(p) && (self.scope.is_empty() || Path::new(p).starts_with(&self.scope))
+                };
+                for f in &self.files {
+                    if !in_scope(&f.path)
+                        || !(gdscript::is_gdscript_file(&f.path) || gdscript::is_tscn_file(&f.path))
+                        || !(self.revision.is_empty() && f.digest.is_empty() || digest_ok(&f.digest))
+                        || !paths.insert(f.path.as_str())
+                        || f.assembly.is_some()
+                    {
+                        return Err(invalid.into());
+                    }
+                }
+                if !entry.is_empty()
+                    && entry != self.scope
+                    && !gdscript::is_project_godot(entry)
+                    && !paths.contains(entry)
+                {
+                    return Err(invalid.into());
+                }
+                for t in &self.types {
+                    methods += t.methods.len();
+                    if !line_ok(t.line)
+                        || t.file >= self.files.len()
+                        || !label(&t.name)
+                        || t.arity != 0
+                        || !t.tags.is_empty()
+                        || (!t.namespace.is_empty() && !label(&t.namespace))
+                        || !matches!(t.kind.as_str(), "class" | "script" | "autoload" | "scene")
+                        || methods > MAX_MEMBERS
+                        || (!(self.revision.is_empty() && t.method_hashes.is_empty())
+                            && (t.method_hashes.len() != t.methods.len()
+                                || t.method_hashes.iter().any(|h| !digest_ok(h))))
+                        || t.tests.iter().any(|(i, n)| {
+                            *i >= t.methods.len() || n.is_some_and(|n| n > MAX_TEST_VARIANTS)
+                        })
+                        || t.tests.windows(2).any(|p| p[0].0 >= p[1].0)
+                        || t.methods
+                            .iter()
+                            .any(|(name, line)| !label(name) || !line_ok(*line))
+                    {
+                        return Err(invalid.into());
+                    }
+                }
+                if self.links.iter().any(|(a, b, kind, line, source, target)| {
+                    a == b
+                        || *a >= self.types.len()
+                        || *b >= self.types.len()
+                        || !matches!(
+                            kind,
+                            Relation::Inherits | Relation::Creates | Relation::Calls | Relation::Uses
+                        )
+                        || !line_ok(*line)
+                        || (!source.is_empty() && !label(source))
+                        || (!target.is_empty() && !label(target))
+                }) {
+                    return Err(invalid.into());
+                }
+            }
+            StructureDomain::Typescript => {
+                if self
+                    .editor
+                    .as_deref()
+                    .is_some_and(|r| !matches!(r, "vitest" | "jest" | "node:test"))
+                    || !self.assemblies.is_empty()
+                    || !self.broken_links.is_empty()
+                {
+                    return Err(invalid.into());
+                }
+                let in_scope = |p: &str| {
+                    valid_entry(p) && (self.scope.is_empty() || Path::new(p).starts_with(&self.scope))
+                };
+                for f in &self.files {
+                    if !in_scope(&f.path)
+                        || !is_typescript_file(&f.path)
+                        || !(self.revision.is_empty() && f.digest.is_empty() || digest_ok(&f.digest))
+                        || !paths.insert(f.path.as_str())
+                        || f.assembly.is_some()
+                    {
+                        return Err(invalid.into());
+                    }
+                }
+                if !entry.is_empty() && entry != self.scope && !paths.contains(entry) {
+                    return Err(invalid.into());
+                }
+                for t in &self.types {
+                    methods += t.methods.len();
+                    if !line_ok(t.line)
+                        || t.file >= self.files.len()
+                        || !label(&t.name)
+                        || t.arity > 128
+                        || !t.tags.is_empty()
+                        || (!t.namespace.is_empty() && !label(&t.namespace))
+                        || !matches!(t.kind.as_str(), "module" | "class" | "interface")
+                        || methods > MAX_MEMBERS
+                        || (!(self.revision.is_empty() && t.method_hashes.is_empty())
+                            && (t.method_hashes.len() != t.methods.len()
+                                || t.method_hashes.iter().any(|h| !digest_ok(h))))
+                        || t.tests.iter().any(|(i, n)| {
+                            *i >= t.methods.len() || n.is_some_and(|n| n > MAX_TEST_VARIANTS)
+                        })
+                        || t.tests.windows(2).any(|p| p[0].0 >= p[1].0)
+                        || t.methods
+                            .iter()
+                            .any(|(name, line)| !label(name) || !line_ok(*line))
+                    {
+                        return Err(invalid.into());
+                    }
+                }
+                if self.links.iter().any(|(a, b, kind, line, source, target)| {
+                    a == b
+                        || *a >= self.types.len()
+                        || *b >= self.types.len()
+                        || !matches!(
+                            kind,
+                            Relation::Inherits
+                                | Relation::Implements
+                                | Relation::Creates
+                                | Relation::Calls
+                                | Relation::Uses
+                        )
+                        || !line_ok(*line)
+                        || (!source.is_empty() && !label(source))
+                        || (!target.is_empty() && !label(target))
+                }) {
+                    return Err(invalid.into());
+                }
+            }
+            StructureDomain::Markdown => {
+                if self.editor.is_some()
+                    || !self.assemblies.is_empty()
+                    || self.broken_links.len() > MAX_BROKEN_LINKS
+                {
+                    return Err(invalid.into());
+                }
+                for f in &self.files {
+                    if !valid_entry(&f.path)
+                        || !(self.revision.is_empty() && f.digest.is_empty() || digest_ok(&f.digest))
+                        || !paths.insert(f.path.as_str())
+                        || f.assembly.is_some()
+                    {
+                        return Err(invalid.into());
+                    }
+                }
+                if !entry.is_empty() && entry != self.scope && !paths.contains(entry) {
+                    return Err(invalid.into());
+                }
+                for t in &self.types {
+                    methods += t.methods.len();
+                    if !line_ok(t.line)
+                        || t.file >= self.files.len()
+                        || !label(&t.name)
+                        || t.arity != 0
+                        || !t.namespace.is_empty()
+                        || !matches!(t.kind.as_str(), "doc" | "code")
+                        || !t.tests.is_empty()
+                        || t.tags.len() > MAX_TAGS
+                        || t.tags.iter().any(|tag| !label(tag))
+                        || methods > MAX_MEMBERS
+                        || (!(self.revision.is_empty() && t.method_hashes.is_empty())
+                            && (t.method_hashes.len() != t.methods.len()
+                                || t.method_hashes.iter().any(|h| !digest_ok(h))))
+                        || t.methods
+                            .iter()
+                            .any(|(name, line)| !label(name) || !line_ok(*line))
+                    {
+                        return Err(invalid.into());
+                    }
+                }
+                if self.links.iter().any(|(a, b, kind, line, source, target)| {
+                    a == b
+                        || *a >= self.types.len()
+                        || *b >= self.types.len()
+                        || !matches!(
+                            kind,
+                            Relation::Links | Relation::Embeds | Relation::References
+                        )
+                        || !line_ok(*line)
+                        || (!source.is_empty() && !label(source))
+                        || (!target.is_empty() && !label(target))
+                }) {
+                    return Err(invalid.into());
+                }
+                if self.broken_links.iter().any(|broken| {
+                    broken.source >= self.types.len()
+                        || !line_ok(broken.line)
+                        || !label(&broken.target)
+                }) {
+                    return Err(invalid.into());
+                }
+            }
         }
         Ok(())
     }
 }
 
-fn scan_scope(root: &Path, entry: &str) -> Result<String, String> {
-    if !valid_entry(entry) {
-        return Err("CANVAS_STRUCTURE_INVALID_PATH".into());
-    }
-    if entry.is_empty() {
-        return Ok(String::new());
-    }
-    let target = root.join(entry);
-    if target.canonicalize().ok().as_deref() != Some(&target) {
-        return Err("CANVAS_STRUCTURE_NOT_FOUND".into());
-    }
-    if target.is_dir() {
-        return Ok(entry.into());
-    }
-    if !target.is_file() || !(entry.ends_with(".cs") || entry.ends_with(".asmdef")) {
-        return Err("CANVAS_STRUCTURE_INVALID_PATH".into());
-    }
+fn csharp_file_scope(entry: &str) -> String {
     // A file chooses the initial focus, not a one-file graph.
     let mut parts = entry.split('/');
     if parts.next() == Some("Packages") {
         if let Some(id) = parts.next().filter(|_| entry.matches('/').count() >= 2) {
-            return Ok(format!("Packages/{id}"));
+            return format!("Packages/{id}");
         }
     }
-    Ok(String::new())
+    String::new()
+}
+
+fn has_file_matching(roots: &[PathBuf], predicate: impl Fn(&str) -> bool) -> bool {
+    let mut remaining = 10_000usize;
+    for dir in roots {
+        let walk = WalkBuilder::new(dir)
+            .standard_filters(false)
+            .parents(false)
+            .require_git(false)
+            .git_ignore(true)
+            .follow_links(false)
+            .max_depth(Some(40))
+            .filter_entry(|e| {
+                e.depth() == 0
+                    || e.file_type().is_some_and(|ty| {
+                        !ty.is_symlink() && e.file_name().to_str().is_some_and(include_component)
+                    })
+            })
+            .build();
+        for item in walk {
+            if remaining == 0 {
+                return false;
+            }
+            remaining -= 1;
+            let Ok(item) = item else { continue };
+            if item.file_type().is_some_and(|ty| ty.is_file())
+                && item.file_name().to_str().is_some_and(&predicate)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_domain_and_scope(
+    root: &Path,
+    entry: &str,
+    requested: Option<StructureDomain>,
+) -> Result<(StructureDomain, String), String> {
+    if !valid_entry(entry) {
+        return Err("CANVAS_STRUCTURE_INVALID_PATH".into());
+    }
+    let scope = if entry.is_empty() {
+        String::new()
+    } else {
+        let target = root.join(entry);
+        if target.canonicalize().ok().as_deref() != Some(&target) {
+            return Err("CANVAS_STRUCTURE_NOT_FOUND".into());
+        }
+        if target.is_file() {
+            if gdscript::is_godot_entry_file(entry) {
+                if requested.is_some_and(|d| d != StructureDomain::Gdscript) {
+                    return Err("CANVAS_STRUCTURE_INVALID_PATH".into());
+                }
+                let gd_scope = if gdscript::is_project_godot(entry) {
+                    entry.rsplit_once('/').map_or_else(String::new, |(d, _)| d.to_owned())
+                } else {
+                    String::new()
+                };
+                return Ok((StructureDomain::Gdscript, gd_scope));
+            }
+            if is_typescript_file(entry) {
+                if requested.is_some_and(|d| d != StructureDomain::Typescript) {
+                    return Err("CANVAS_STRUCTURE_INVALID_PATH".into());
+                }
+                return Ok((StructureDomain::Typescript, String::new()));
+            }
+            if is_markdown_file(entry) {
+                if requested.is_some_and(|d| d != StructureDomain::Markdown) {
+                    return Err("CANVAS_STRUCTURE_INVALID_PATH".into());
+                }
+                return Ok((StructureDomain::Markdown, String::new()));
+            }
+            if entry.ends_with(".cs") || entry.ends_with(".asmdef") {
+                if requested.is_some_and(|d| d != StructureDomain::Csharp) {
+                    return Err("CANVAS_STRUCTURE_INVALID_PATH".into());
+                }
+                return Ok((StructureDomain::Csharp, csharp_file_scope(entry)));
+            }
+            return Err("CANVAS_STRUCTURE_INVALID_PATH".into());
+        }
+        if !target.is_dir() {
+            return Err("CANVAS_STRUCTURE_NOT_FOUND".into());
+        }
+        entry.into()
+    };
+    if let Some(domain) = requested {
+        return Ok((domain, scope));
+    }
+    let has_gd = has_file_matching(&gdscript::scan_roots(root, &scope), gdscript::is_gdscript_file);
+    let has_cs = has_file_matching(&scan_roots(root, &scope), |name| name.ends_with(".cs"));
+    let has_ts = has_file_matching(&typescript::scan_roots(root, &scope), is_typescript_file);
+    let scope_dir = if scope.is_empty() {
+        root.to_owned()
+    } else {
+        root.join(&scope)
+    };
+    let is_godot_project = has_gd && (scope_dir.join("project.godot").is_file() || (!has_cs && !has_ts));
+    if is_godot_project {
+        return Ok((StructureDomain::Gdscript, scope));
+    }
+    let is_csharp_project = has_cs
+        && (!has_ts
+            || root.join("Assets").is_dir()
+            || has_file_matching(&scan_roots(root, &scope), |name| {
+                name.ends_with(".asmdef") || name.ends_with(".csproj") || name.ends_with(".sln")
+            }));
+    if is_csharp_project {
+        return Ok((StructureDomain::Csharp, scope));
+    }
+    if has_gd {
+        return Ok((StructureDomain::Gdscript, scope));
+    }
+    if has_ts {
+        return Ok((StructureDomain::Typescript, scope));
+    }
+    if has_cs {
+        return Ok((StructureDomain::Csharp, scope));
+    }
+    if has_file_matching(&markdown::scan_roots(root, &scope), is_markdown_file) {
+        return Ok((StructureDomain::Markdown, scope));
+    }
+    Err("CANVAS_STRUCTURE_EMPTY".into())
 }
 
 fn scan_roots(root: &Path, scope: &str) -> Vec<PathBuf> {
@@ -367,7 +785,7 @@ fn inventory(root: &Path, data: &mut StructureSnapshot, entry: &str) -> Result<(
     Ok(())
 }
 
-fn read_source(root: &Path, path: &str) -> Option<Vec<u8>> {
+pub(super) fn read_source(root: &Path, path: &str) -> Option<Vec<u8>> {
     if root.join(path).canonicalize().ok()? != root.join(path) {
         return None;
     }
@@ -384,10 +802,24 @@ fn read_source(root: &Path, path: &str) -> Option<Vec<u8>> {
 }
 
 pub fn scan_canvas_structure(root: &Path, entry: &str) -> Result<StructureSnapshot, String> {
+    scan_canvas_structure_with_domain(root, entry, None)
+}
+
+pub fn scan_canvas_structure_with_domain(
+    root: &Path,
+    entry: &str,
+    requested: Option<StructureDomain>,
+) -> Result<StructureSnapshot, String> {
+    let (domain, scope) = resolve_domain_and_scope(root, entry, requested)?;
     let mut data = StructureSnapshot {
-        scope: scan_scope(root, entry)?,
+        domain,
+        scope,
         revision: String::new(),
-        editor: crate::unity_editor::canvas_editmode::editor_label(root),
+        editor: if domain == StructureDomain::Csharp {
+            crate::unity_editor::canvas_editmode::editor_label(root)
+        } else {
+            None
+        },
         captured_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -396,28 +828,75 @@ pub fn scan_canvas_structure(root: &Path, entry: &str) -> Result<StructureSnapsh
         files: vec![],
         types: vec![],
         links: vec![],
+        broken_links: vec![],
         skipped: 0,
         ambiguous: 0,
         truncated: false,
     };
-    inventory(root, &mut data, entry)?;
-    csharp::extract(root, entry, &mut data)?;
-    if data.types.is_empty() {
-        return Err("CANVAS_STRUCTURE_EMPTY".into());
-    }
-    // Timestamp and live UI selection are not part of the scanned code identity.
-    // Include assemblies and the Unity dependency manifests, never their contents in the board.
     let mut hash = Sha256::new();
-    hash.update(
-        serde_json::to_vec(&(&data.scope, &data.editor, &data.files, &data.assemblies))
-            .map_err(|_| "CANVAS_STRUCTURE_LIMIT")?,
-    );
-    if data.editor.is_some() {
-        for path in ["Packages/manifest.json", "Packages/packages-lock.json"] {
-            hash.update(path);
-            if let Some(bytes) = read_source(root, path) {
-                hash.update(Sha256::digest(bytes));
+    match domain {
+        StructureDomain::Csharp => {
+            inventory(root, &mut data, entry)?;
+            csharp::extract(root, entry, &mut data)?;
+            if data.types.is_empty() {
+                return Err("CANVAS_STRUCTURE_EMPTY".into());
             }
+            // Timestamp and live UI selection are not part of the scanned code identity.
+            // Include assemblies and the Unity dependency manifests, never their contents in the board.
+            hash.update(
+                serde_json::to_vec(&(&data.scope, &data.editor, &data.files, &data.assemblies))
+                    .map_err(|_| "CANVAS_STRUCTURE_LIMIT")?,
+            );
+            if data.editor.is_some() {
+                for path in ["Packages/manifest.json", "Packages/packages-lock.json"] {
+                    hash.update(path);
+                    if let Some(bytes) = read_source(root, path) {
+                        hash.update(Sha256::digest(bytes));
+                    }
+                }
+            }
+        }
+        StructureDomain::Gdscript => {
+            let config_digests = gdscript::extract(root, entry, &mut data)?;
+            if data.types.is_empty() {
+                return Err("CANVAS_STRUCTURE_EMPTY".into());
+            }
+            hash.update(
+                serde_json::to_vec(&(
+                    &data.domain,
+                    &data.scope,
+                    &data.editor,
+                    &data.files,
+                    &config_digests,
+                ))
+                .map_err(|_| "CANVAS_STRUCTURE_LIMIT")?,
+            );
+        }
+        StructureDomain::Typescript => {
+            let config_digests = typescript::extract(root, entry, &mut data)?;
+            if data.types.is_empty() {
+                return Err("CANVAS_STRUCTURE_EMPTY".into());
+            }
+            hash.update(
+                serde_json::to_vec(&(
+                    &data.domain,
+                    &data.scope,
+                    &data.editor,
+                    &data.files,
+                    &config_digests,
+                ))
+                .map_err(|_| "CANVAS_STRUCTURE_LIMIT")?,
+            );
+        }
+        StructureDomain::Markdown => {
+            markdown::extract(root, entry, &mut data)?;
+            if data.types.is_empty() {
+                return Err("CANVAS_STRUCTURE_EMPTY".into());
+            }
+            hash.update(
+                serde_json::to_vec(&(&data.domain, &data.scope, &data.files))
+                    .map_err(|_| "CANVAS_STRUCTURE_LIMIT")?,
+            );
         }
     }
     data.revision = format!("{:x}", hash.finalize());
@@ -436,11 +915,16 @@ pub fn scan_canvas_structure(root: &Path, entry: &str) -> Result<StructureSnapsh
 pub(crate) async fn canvas_code_structure(
     workspace: String,
     path: String,
+    domain: Option<StructureDomain>,
 ) -> Result<StructureSnapshot, String> {
     static ACTIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     run_file_read_io(move || {
         let _guard = ACTIVE.try_lock().map_err(|_| "CANVAS_STRUCTURE_BUSY")?;
-        scan_canvas_structure(&crate::canonicalize_workspace_dir(&workspace)?, &path)
+        scan_canvas_structure_with_domain(
+            &crate::canonicalize_workspace_dir(&workspace)?,
+            &path,
+            domain,
+        )
     })
     .await
 }
@@ -598,5 +1082,386 @@ mod tests {
         assert!(data.validate("Runtime/Missing.cs").is_err());
         data.files[0].path = "../Sibling/Script.cs".into();
         assert!(data.validate("").is_err());
+    }
+
+    #[test]
+    fn markdown_map_indexes_frontmatter_wikilinks_code_refs_and_broken_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        put(
+            &root,
+            "docs/guide.md",
+            concat!(
+                "---\n",
+                "title: \"Architecture Guide\"\n",
+                "tags: [core, #design]\n",
+                "aliases:\n",
+                "  - ArchGuide\n",
+                "---\n",
+                "# Overview\n",
+                "See [[spec#Details|Spec details]] and ![[snippet]].\n",
+                "Also check [code](../src/app.ts#L2-L5), [dir](../src), [missing](./nope.md), and [bad anchor](./spec.md#nonexistent).\n",
+                "Ambiguous: [[dup]].\n",
+                "```md\n",
+                "[[ignored-in-code]] [ignored](./ignored.md)\n",
+                "```\n",
+                "Inline `[[ignored-inline]]`.\n",
+                "## Details\n",
+                "Updated content.\n",
+            ),
+        );
+        put(
+            &root,
+            "docs/spec.md",
+            "# Spec\n## Details\nSee [[ArchGuide#Overview]] and [self](#details).\n",
+        );
+        put(&root, "docs/snippet.md", "# Snippet\nReusable note.\n");
+        put(&root, "docs/a/dup.md", "# Dup A\n");
+        put(&root, "docs/b/dup.md", "# Dup B\n");
+        put(&root, "docs/orphan.md", "# Orphan\nUnlinked note.\n");
+        put(&root, "src/app.ts", "export const x = 1;\nexport const y = 2;\n");
+
+        // Auto-detect picks Markdown when scanning pure docs; mixed root with src/app.ts picks Typescript.
+        assert_eq!(
+            scan_canvas_structure(&root, "").unwrap().domain,
+            StructureDomain::Typescript
+        );
+        let data = scan_canvas_structure_with_domain(&root, "", Some(StructureDomain::Markdown))
+            .unwrap();
+        assert_eq!(data.domain, StructureDomain::Markdown);
+        assert!(data.assemblies.is_empty());
+        assert!(data.editor.is_none());
+
+        let guide_idx = data
+            .types
+            .iter()
+            .position(|t| t.name == "Architecture Guide")
+            .unwrap();
+        let guide = &data.types[guide_idx];
+        assert_eq!(guide.kind, "doc");
+        assert_eq!(guide.tags, vec!["core", "design"]);
+        assert_eq!(guide.line, 7);
+        assert_eq!(guide.methods.len(), 2);
+        assert_eq!(guide.methods[0], ("Overview".into(), 7));
+        assert_eq!(guide.methods[1], ("Details".into(), 15));
+        assert_eq!(guide.method_hashes.len(), 2);
+
+        let has_link = |src_name, dst_name, rel, line| {
+            data.links.iter().any(|(a, b, k, l, _, _)| {
+                data.types[*a].name == src_name
+                    && data.types[*b].name == dst_name
+                    && *k == rel
+                    && *l == line
+            })
+        };
+        assert!(has_link("Architecture Guide", "Spec", Relation::Links, 8));
+        assert!(has_link("Architecture Guide", "Snippet", Relation::Embeds, 8));
+        assert!(has_link("Architecture Guide", "app.ts", Relation::References, 9));
+        assert!(has_link("Spec", "Architecture Guide", Relation::Links, 3));
+
+        // Verify broken links exclude code blocks, inline code, directories, and valid self-anchors.
+        let broken: Vec<_> = data
+            .broken_links
+            .iter()
+            .map(|b| (b.target.as_str(), b.reason))
+            .collect();
+        assert!(broken.contains(&("./nope.md", BrokenLinkReason::MissingFile)));
+        assert!(broken.contains(&("./spec.md#nonexistent", BrokenLinkReason::MissingAnchor)));
+        assert!(broken.contains(&("dup", BrokenLinkReason::Ambiguous)));
+        assert!(!broken.iter().any(|(t, _)| t.contains("ignored")));
+        assert!(!broken.iter().any(|(t, _)| t.contains("../src")));
+        assert!(data.ambiguous >= 1);
+
+        // Cross-scope doc scan resolves ../src/app.ts and passes validation.
+        let scoped = scan_canvas_structure(&root, "docs").unwrap();
+        assert_eq!(scoped.domain, StructureDomain::Markdown);
+        assert_eq!(scoped.scope, "docs");
+        assert!(scoped.files.iter().any(|f| f.path == "src/app.ts"));
+        assert!(scoped.validate("docs").is_ok());
+
+        // Single .md entry scans workspace root so backlinks remain discoverable.
+        let focused = scan_canvas_structure(&root, "docs/spec.md").unwrap();
+        assert_eq!(focused.domain, StructureDomain::Markdown);
+        assert_eq!(focused.scope, "");
+        assert_eq!(focused.files[0].path, "docs/spec.md");
+
+        // Explicit C# request on a .md file is rejected.
+        assert!(scan_canvas_structure_with_domain(
+            &root,
+            "docs/spec.md",
+            Some(StructureDomain::Csharp)
+        )
+        .is_err());
+
+        // Mixed project defaults to C# and honors explicit Markdown domain override.
+        put(&root, "Assets/Game.cs", "class Game {}");
+        assert_eq!(
+            scan_canvas_structure(&root, "").unwrap().domain,
+            StructureDomain::Csharp
+        );
+        assert_eq!(
+            scan_canvas_structure_with_domain(&root, "", Some(StructureDomain::Markdown))
+                .unwrap()
+                .domain,
+            StructureDomain::Markdown
+        );
+
+        // Trail validation accepts Markdown links and optional headings.
+        let link_idx = data
+            .links
+            .iter()
+            .position(|(a, _, k, ..)| *a == guide_idx && *k == Relation::Links)
+            .unwrap();
+        let target = data.links[link_idx].1;
+        assert!(data
+            .validate_trail(&[link_idx], Some(target), Some("Details"))
+            .is_ok());
+        assert!(data
+            .validate_trail(&[link_idx], Some(target), None)
+            .is_ok());
+        assert!(data
+            .validate_trail(&[link_idx], Some(target), Some("Wrong"))
+            .is_err());
+    }
+
+    #[test]
+    fn markdown_map_rejects_symlinks_and_parent_traversal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        put(&root, "docs/index.md", "# Index\n[escape](../outside.md)\n");
+        let data = scan_canvas_structure(&root, "").unwrap();
+        assert_eq!(data.domain, StructureDomain::Markdown);
+        assert!(data.links.is_empty());
+        assert!(data
+            .broken_links
+            .iter()
+            .any(|b| b.target == "../outside.md" && b.reason == BrokenLinkReason::MissingFile));
+        #[cfg(unix)]
+        {
+            put(&root, "LocalOnly~/secret.md", "# Secret\n");
+            std::os::unix::fs::symlink(
+                root.join("LocalOnly~/secret.md"),
+                root.join("docs/link.md"),
+            )
+            .unwrap();
+            assert!(scan_canvas_structure(&root, "docs/link.md").is_err());
+        }
+    }
+
+    #[test]
+    fn gdscript_map_indexes_godot_autoloads_typed_calls_scenes_and_tests() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        put(
+            &root,
+            "project.godot",
+            concat!(
+                "; Engine configuration file.\n",
+                "[application]\n",
+                "config/features=PackedStringArray(\"4.3\", \"Forward Plus\")\n",
+                "[autoload]\n",
+                "GameBus=\"*res://scripts/game_bus.gd\"\n",
+            ),
+        );
+        put(
+            &root,
+            "scripts/game_bus.gd",
+            "extends Node\n\nfunc emit_hit(amount: int) -> void:\n\tpass\n",
+        );
+        put(
+            &root,
+            "scripts/actor.gd",
+            "class_name Actor\nextends CharacterBody2D\n\nfunc take_damage(amount: int) -> void:\n\tpass\n",
+        );
+        put(
+            &root,
+            "scripts/enemy.gd",
+            "class_name Enemy\nextends Actor\n",
+        );
+        put(
+            &root,
+            "scripts/player.gd",
+            concat!(
+                "class_name Player\n",
+                "extends Actor\n",
+                "\n",
+                "const EnemyScene = preload(\"res://scenes/enemy.tscn\")\n",
+                "@export var target: Enemy\n",
+                "\n",
+                "func attack(other: Enemy) -> void:\n",
+                "\tother.take_damage(10)\n",
+                "\tGameBus.emit_hit(10)\n",
+                "\tvar spawned := EnemyScene.instantiate()\n",
+                "\tvar fresh := Enemy.new()\n",
+                "\tpass\n",
+            ),
+        );
+        put(
+            &root,
+            "scenes/enemy.tscn",
+            "[gd_scene format=3]\n[ext_resource type=\"Script\" path=\"res://scripts/enemy.gd\" id=\"1\"]\n",
+        );
+        put(
+            &root,
+            "tests/test_player.gd",
+            concat!(
+                "extends GutTest\n",
+                "\n",
+                "func test_attack_hits_enemy() -> void:\n",
+                "\tvar p := Player.new()\n",
+                "\tvar e := Enemy.new()\n",
+                "\tp.attack(e)\n",
+            ),
+        );
+        // Mixed repo with stray .ts file still auto-detects Godot because of project.godot.
+        put(&root, "tools/helper.ts", "export const h = 1;\n");
+
+        let data = scan_canvas_structure(&root, "").unwrap();
+        assert_eq!(data.domain, StructureDomain::Gdscript);
+        assert_eq!(data.editor.as_deref(), Some("Godot 4.3"));
+        assert!(data.assemblies.is_empty());
+
+        let has_type = |name, kind| {
+            data.types
+                .iter()
+                .any(|t| t.name == name && t.kind == kind)
+        };
+        assert!(has_type("GameBus", "autoload"));
+        assert!(has_type("Actor", "class"));
+        assert!(has_type("Enemy", "class"));
+        assert!(has_type("Player", "class"));
+        assert!(has_type("enemy", "scene"));
+
+        let has_link = |src, dst, rel, caller, callee| {
+            data.links.iter().any(|(a, b, k, _, c_from, c_to)| {
+                data.types[*a].name == src
+                    && data.types[*b].name == dst
+                    && *k == rel
+                    && c_from == caller
+                    && c_to == callee
+            })
+        };
+        assert!(has_link("Player", "Actor", Relation::Inherits, "", ""));
+        assert!(has_link("Player", "Enemy", Relation::Calls, "attack", "take_damage"));
+        assert!(has_link("Player", "GameBus", Relation::Calls, "attack", "emit_hit"));
+        assert!(has_link("Player", "enemy", Relation::Creates, "attack", ""));
+        assert!(has_link("Player", "Enemy", Relation::Creates, "attack", ""));
+        assert!(has_link("enemy", "Enemy", Relation::Uses, "", ""));
+        assert!(has_link("test_player", "Player", Relation::Calls, "test_attack_hits_enemy", "attack"));
+
+        let test_type = data.types.iter().find(|t| t.name == "test_player").unwrap();
+        assert_eq!(test_type.tests, vec![(0, None)]);
+
+        // Line shift leaves method_hash unchanged.
+        let player_hash_before = data
+            .types
+            .iter()
+            .find(|t| t.name == "Player")
+            .unwrap()
+            .method_hashes[0]
+            .clone();
+        put(
+            &root,
+            "scripts/player.gd",
+            concat!(
+                "\n\n# shifted down\n",
+                "class_name Player\n",
+                "extends Actor\n",
+                "\n",
+                "const EnemyScene = preload(\"res://scenes/enemy.tscn\")\n",
+                "@export var target: Enemy\n",
+                "\n",
+                "func attack(other: Enemy) -> void:\n",
+                "\tother.take_damage(10)\n",
+                "\tGameBus.emit_hit(10)\n",
+                "\tvar spawned := EnemyScene.instantiate()\n",
+                "\tvar fresh := Enemy.new()\n",
+                "\tpass\n",
+            ),
+        );
+        let shifted = scan_canvas_structure(&root, "").unwrap();
+        let player_hash_after = shifted
+            .types
+            .iter()
+            .find(|t| t.name == "Player")
+            .unwrap()
+            .method_hashes[0]
+            .clone();
+        assert_eq!(player_hash_before, player_hash_after);
+        assert!(shifted.validate("").is_ok());
+
+        // Nested project.godot scoping works.
+        put(
+            &root,
+            "Games/Demo/project.godot",
+            "[application]\nconfig/features=PackedStringArray(\"4.4\")\n",
+        );
+        put(&root, "Games/Demo/main.gd", "extends Node\nfunc _ready() -> void:\n\tpass\n");
+        let nested = scan_canvas_structure(&root, "Games/Demo/project.godot").unwrap();
+        assert_eq!(nested.domain, StructureDomain::Gdscript);
+        assert_eq!(nested.scope, "Games/Demo");
+        assert_eq!(nested.editor.as_deref(), Some("Godot 4.4"));
+    }
+
+    #[test]
+    fn typescript_map_indexes_aliases_classes_jsx_and_node_tests() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        put(
+            &root,
+            "tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+        );
+        put(
+            &root,
+            "src/base.ts",
+            "export interface IWorker { run(): void; }\nexport class BaseWorker implements IWorker { run() {} }\n",
+        );
+        put(
+            &root,
+            "src/math.ts",
+            "export function add(a: number, b: number) { return a + b; }\n",
+        );
+        put(
+            &root,
+            "src/Badge.tsx",
+            "export const Badge = () => <span>ok</span>;\n",
+        );
+        put(
+            &root,
+            "src/App.tsx",
+            "import { add } from '@/math';\nimport { Badge } from '@/Badge';\nimport { BaseWorker } from '@/base';\nexport function App() { const w = new BaseWorker(); return <div>{add(1, 2)}<Badge />{w ? '' : ''}</div>; }\n",
+        );
+        put(
+            &root,
+            "tests/math.test.mjs",
+            "import test from 'node:test';\nimport { add } from '../src/math.ts';\ntest('adds numbers', () => { add(1, 2); });\n",
+        );
+        let data = scan_canvas_structure(&root, "").unwrap();
+        assert_eq!(data.domain, StructureDomain::Typescript);
+        assert_eq!(data.editor.as_deref(), Some("node:test"));
+        assert!(data
+            .links
+            .iter()
+            .any(|(a, b, k, _, cf, ct)| data.types[*a].name == "App"
+                && data.types[*b].name == "math"
+                && *k == Relation::Calls
+                && cf == "App"
+                && ct == "add"));
+        assert!(data
+            .links
+            .iter()
+            .any(|(a, b, k, _, _, ct)| data.types[*a].name == "App"
+                && data.types[*b].name == "Badge"
+                && *k == Relation::Calls
+                && ct == "Badge"));
+        assert!(data
+            .links
+            .iter()
+            .any(|(a, b, k, ..)| data.types[*a].name == "App"
+                && data.types[*b].name == "BaseWorker"
+                && *k == Relation::Creates));
+        let test_mod = data.types.iter().find(|t| t.name == "math.test").unwrap();
+        assert_eq!(test_mod.tests, vec![(0, Some(0))]);
     }
 }

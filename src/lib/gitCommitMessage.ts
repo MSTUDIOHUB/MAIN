@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import {
   buildAnthropicRequestBody,
   buildCloudHeaders,
@@ -863,7 +864,6 @@ async function defaultRequestJson(request: {
   const useRustProxy = hasTauri && (request.isCloud || shouldUseRustProxyForLocalProvider(request.provider, request.url));
 
   if (useRustProxy) {
-    const { invoke } = await import("@tauri-apps/api/core");
     const result = await invoke<string>("proxy_request", {
       url: request.url,
       method: request.method,

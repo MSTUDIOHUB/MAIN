@@ -1,6 +1,9 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
-import { boundRuntimeV2ProviderConversation } from "./executionProviderDecisionView";
+import {
+  boundRuntimeV2ProviderConversation,
+  type ExecuteHistoryCompactionState,
+} from "./executionProviderDecisionView";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import { pruneAlternativeRecoveryStaleExamplesAndFeedback } from "./executionProviderFeedback";
 import { materializedRuntimeV2SourceCoverage } from "./executionProviderSourceCoverage";
@@ -15,6 +18,8 @@ interface ExecuteRequestContext {
   readonly providerEffectFacts: RuntimeV2ProviderEffectFacts;
   readonly preferWorkset: boolean;
   readonly pruneStaleExamplesForAlternativeRecovery: boolean;
+  readonly stickyState?: ExecuteHistoryCompactionState;
+  readonly pendingTargetPaths?: readonly string[];
   readonly decisionInstructionFor: (coverage: RuntimeV2MaterializedSourceCoverage[]) => AgentMessage;
   readonly protocolInstructions: AgentMessage[];
   readonly visualMessages: AgentMessage[];
@@ -42,6 +47,9 @@ export function createRuntimeV2ExecuteRequestAssembler(input: ExecuteRequestCont
           inputBudget: inputBudget - input.toolSchemaTokens,
           preferWorkset: input.preferWorkset,
           pruneStaleExamplesForAlternativeRecovery: input.pruneStaleExamplesForAlternativeRecovery,
+          stickyState: input.stickyState,
+          pendingTargetPaths: input.pendingTargetPaths,
+          workspace: input.workspace,
           measureMessages: messages => measureMessages([...withInstructions(messages), ...input.visualMessages]),
         }, providerEffectFacts)
       : input.pruneStaleExamplesForAlternativeRecovery

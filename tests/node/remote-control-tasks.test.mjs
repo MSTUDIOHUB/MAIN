@@ -212,3 +212,18 @@ test("long turns retain the latest visible legacy job list across page boundarie
   assert.equal(projectHistoryPage(noList.taskFlow, false, undefined, createRemoteTurnTaskResolver(noList, "en"))
     .blocks.some(b => b.taskProgress), false);
 });
+
+test("remote checklist keeps the public status reason without forwarding raw tool fields or credentials", () => {
+  const tasks = [
+    { id: "partial", text: "checking", status: "partial", statusReason: "missing target; token=hidden",
+      evidence: "private", command: "private", validationStatus: "none" },
+    { id: "done", text: "finished", status: "completed", statusReason: "stale" },
+  ];
+  const page = projectHistoryPage([reply], false, undefined, () => new Map([
+    [reply.id, { tasks, turnId: turn.id, turnStatus: "partial", isLive: false }],
+  ]));
+  const card = page.blocks[0].taskProgress;
+  assert.equal(card.tasks[0].statusReason, "missing target; token=[redacted]");
+  assert.equal(card.tasks[0].status, "partial");
+  assert.doesNotMatch(JSON.stringify(card), /private|hidden|stale/);
+});

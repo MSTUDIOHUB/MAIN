@@ -1160,3 +1160,39 @@ test("local analyze with tools enables reasoningOnlyTimeoutMs=60000 while no-too
     assert.equal(calls[0].options.reasoningOnlyTimeoutMs, undefined);
   });
 });
+
+test("repeated reasoning stalls can carry an admitted tool recovery only within the matching action scope", async () => {
+  const tool = { type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: {} } } };
+  await withStreamFixture("omlx", attempt => attempt === 1 || attempt === 3
+    ? { content: "", clientStopReason: "reasoning_only_timeout", toolCalls: [] }
+    : { content: "", finishReason: "tool_calls", toolCalls: [{ id: "r" + attempt, name: "read_file", arguments: { path: "x.ts" } }] },
+  async (fixture, calls) => {
+    fixture.context.runtimeRunIntent = "execute";
+    const input = { live: fixture.live, ports: fixture, tools: [tool], textEnvelope: false, signal: new AbortController().signal };
+    const execute = phase => request.requestRuntimeV2ProviderOnce({ ...input, command: { ...command("execute"), phase } });
+    const single = await execute("observing");
+    assert.equal(single.reasoningActionScope, undefined);
+    const repeated = await execute("observing");
+    assert.ok(repeated.reasoningActionScope);
+    fixture.live.actionReasoningScope = repeated.reasoningActionScope; // only after actual admission
+    const continued = await execute("observing");
+    assert.equal(continued.reasoningActionScope, repeated.reasoningActionScope);
+    fixture.live.actionReasoningScope = continued.reasoningActionScope;
+    await execute("acting");
+    assert.deepEqual(calls.map(c => c.settings.reasoningRequest), ["auto", "off", "auto", "off", "off", "auto"]);
+  });
+  assert.equal(requestPolicy.runtimeV2ExecutionReasoningRequest({ configured: "explicit", providerSupportsReasoningToggle: true,
+    consecutiveReasoningTruncations: 2 }), "explicit");
+  const live = { consecutiveReasoningTruncations: 0 };
+  const original = { live, run: command("execute").run, mode: "execute", directPhase: "acting", eligible: true,
+    textEnvelope: false, settings: { model: "current", reasoningRequest: "auto" } };
+  for (const patch of [{ guidanceSequence: 14 }, { run: { ...original.run, attemptId: "another" } },
+    { settings: { ...original.settings, model: "another" } }, { mode: "validate" }, { textEnvelope: true },
+    { settings: { ...original.settings, reasoningRequest: "explicit" } }, { directPhase: undefined }]) {
+    requestPolicy.beginRuntimeV2ActionReasoningScope(original);
+    live.consecutiveReasoningTruncations = 2;
+    live.actionReasoningScope = live.reasoningObservationScope;
+    assert.equal(requestPolicy.beginRuntimeV2ActionReasoningScope({ ...original, ...patch }).reuseReasoningFallback, false);
+    assert.equal(live.consecutiveReasoningTruncations, 0);
+  }
+});

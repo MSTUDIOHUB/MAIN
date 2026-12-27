@@ -10,11 +10,11 @@ test("reply options pause the turn and continue within the same turn after selec
   await expect(page.getByTestId("reply-option-0")).toHaveCount(0);
   await expect(page.getByTestId("execution-capsule-awaiting-choice")).toBeVisible();
   await expect(page.getByTestId("execution-capsule-reply-option-0")).toBeVisible();
-  await expect(page.getByTestId("execution-capsule-collapse-options")).toContainText("收起选项");
+  await expect(page.getByTestId("execution-capsule-collapse-options")).toHaveAccessibleName("收起选项");
 
   await page.getByTestId("execution-capsule-collapse-options").click();
   await expect(page.getByTestId("execution-capsule-awaiting-choice")).toHaveCount(0);
-  await expect(page.getByTestId("execution-capsule-show-options")).toContainText("展开选项");
+  await expect(page.getByTestId("execution-capsule-show-options")).toHaveAccessibleName("展开选项");
 
   await page.getByTestId("execution-capsule-shell").hover();
   await expect(page.getByTestId("execution-capsule-awaiting-choice")).toHaveCount(0);

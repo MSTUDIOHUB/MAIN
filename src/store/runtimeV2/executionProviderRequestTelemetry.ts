@@ -85,69 +85,116 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
     executionContract, executionContractAdvance, validationCorrection,
     requestSettings, settings, reasoningRequest, recoveryPressure, readOnly,
   } = input;
+  const guidanceIds = messages.flatMap(message => "runtimeGuidanceId" in message && message.runtimeGuidanceId ? [message.runtimeGuidanceId] : []);
+  const sourceEvidenceCount = (aggregate?.evidence || []).filter((entry) => entry.kind === "source" && Boolean(entry.version)).length;
+  const editorObservationTools = [...toolNames].filter(name => RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name));
+  const projectBaselineFingerprint = ports.context.projectBaselineContext?.fingerprints.overall || null;
+  const collaborationAllowed = command.payload.collaborationAllowed === true;
+  const collaborationPreferred = command.payload.collaborationPreferred === true;
+  const spawnSubagentAvailable = toolNames.has("spawn_subagent");
+  const proactiveCollaborationSkipReason = latestRuntimeV2ProactiveSkipReason(aggregate) ?? null;
+  const subagentCapacityReason = command.payload.subagentCapacityReason ?? null;
+  const subagentImplementationAvailable = providerTools.some(tool => tool.function.name === "spawn_subagent" &&
+    !!tool.function.parameters.properties.implementation_plan);
+  const proactiveCollaborationCandidateCount = Array.isArray(command.payload.delegationHints) ? command.payload.delegationHints.length : 0;
+  const proactiveCollaborationSourceTargetCount = Array.isArray(command.payload.delegationSourceTargets) ? command.payload.delegationSourceTargets.length : 0;
+  const hasCollaborationSignal =
+    collaborationAllowed ||
+    collaborationPreferred ||
+    spawnSubagentAvailable ||
+    proactiveCollaborationSkipReason !== null ||
+    subagentCapacityReason !== null ||
+    subagentImplementationAvailable ||
+    proactiveCollaborationCandidateCount > 0 ||
+    proactiveCollaborationSourceTargetCount > 0;
+  const hasExecutionContractSignal =
+    Boolean(executionContract?.revision) ||
+    executionContractAdvance.required ||
+    executionContractAdvance.committedTargets.length > 0 ||
+    executionContractAdvance.pendingTargets.length > 0 ||
+    executionContractAdvance.sourceReviewAvailable ||
+    executionContractAdvance.sourceReviewTargets.length > 0 ||
+    executionContractAdvance.sourceReviewReceiptCount > 0;
+  const hasValidationCorrectionSignal =
+    validationCorrection.active ||
+    validationCorrection.repeatedFailedValidations > 0 ||
+    validationCorrection.validationCommandUnavailable ||
+    validationCorrection.failedValidationCommand != null;
+  const visibleSkillGuidanceDocuments = new Set(live.latestProviderRequestSkillGuidanceWindows.map(window => window.documentKey)).size;
+  const recoveryOccurrence = Number(recoveryPressure?.occurrence) || 0;
+
   return {
-    turnId: command.run.turnId, runId: command.run.runId, commandKey: command.idempotencyKey, sessionKey: command.run.sessionKey,
-    guidanceIds: messages.flatMap(message => "runtimeGuidanceId" in message && message.runtimeGuidanceId ? [message.runtimeGuidanceId] : []),
-    phase: command.phase, mode: String(command.payload.mode || ""),
-    sourceReadAvailable: toolNames.has("read_file"),
-    sourceEvidenceCount: (aggregate?.evidence || []).filter((entry) => entry.kind === "source" && Boolean(entry.version)).length,
-    mutationToolAvailable: input.hasMutationTool,
+    turnId: command.run.turnId,
+    runId: command.run.runId,
+    commandKey: command.idempotencyKey,
+    sessionKey: command.run.sessionKey,
+    ...(guidanceIds.length > 0 ? { guidanceIds } : {}),
+    phase: command.phase,
+    mode: String(command.payload.mode || ""),
+    ...(toolNames.has("read_file") ? { sourceReadAvailable: true } : {}),
+    ...(sourceEvidenceCount > 0 ? { sourceEvidenceCount } : {}),
+    ...(input.hasMutationTool ? { mutationToolAvailable: true } : {}),
     conversationHistoryMessages: standardConversation.length,
-    unboundedConversationHistoryMessages: input.historyTotalMessages,
-    priorConversationTurns: input.priorConversationTurns,
+    ...(input.historyTotalMessages !== standardConversation.length ? { unboundedConversationHistoryMessages: input.historyTotalMessages } : {}),
+    ...(input.priorConversationTurns > 0 ? { priorConversationTurns: input.priorConversationTurns } : {}),
     approximateMessageChars: input.approximateMessageChars,
     approximateToolSchemaChars: JSON.stringify(wireTools).length,
-    preferredValidationAvailable: !!input.preferredValidation,
+    ...(input.preferredValidation ? { preferredValidationAvailable: true } : {}),
     allowedToolCount: providerTools.length,
-    nativeToolCount: wireTools.length,
+    ...(wireTools.length !== providerTools.length ? { nativeToolCount: wireTools.length } : {}),
     allowedToolNames: providerTools.map((tool) => tool.function.name),
-    editorObservationTools: [...toolNames].filter(name => RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name)),
-    projectBaselineFingerprint: ports.context.projectBaselineContext?.fingerprints.overall || null,
-    toolChoice: input.effectiveToolChoice || null,
-    collaborationAllowed: command.payload.collaborationAllowed === true,
-    collaborationPreferred: command.payload.collaborationPreferred === true,
-    spawnSubagentAvailable: toolNames.has("spawn_subagent"),
-    proactiveCollaborationSkipReason: latestRuntimeV2ProactiveSkipReason(aggregate) ?? null,
-    subagentCapacityReason: command.payload.subagentCapacityReason ?? null,
-    subagentImplementationAvailable: providerTools.some(tool => tool.function.name === "spawn_subagent" &&
-      !!tool.function.parameters.properties.implementation_plan),
-    proactiveCollaborationCandidateCount: Array.isArray(command.payload.delegationHints) ? command.payload.delegationHints.length : 0,
-    proactiveCollaborationSourceTargetCount: Array.isArray(command.payload.delegationSourceTargets) ? command.payload.delegationSourceTargets.length : 0,
-    collaborationRequestMode: String(command.payload.collaborationRequestMode || "serialized"),
-    remainingSubagentCapacity: Math.max(0, Math.floor(Number(command.payload.remainingSubagentCapacity) || 0)),
-    sourceOnlyFrontier: input.sourceOnlyFrontier,
-    providerActionWindow: input.actionWindow,
-    executionContractRevision: executionContract?.revision || null,
-    executionContractAdvanceRequired: executionContractAdvance.required,
-    executionContractCommittedTargets: executionContractAdvance.committedTargets,
-    executionContractPendingTargets: executionContractAdvance.pendingTargets,
-    executionContractSourceReviewAvailable: executionContractAdvance.sourceReviewAvailable,
-    executionContractSourceReviewTargets: executionContractAdvance.sourceReviewTargets,
-    executionContractSourceReviewReceiptCount: executionContractAdvance.sourceReviewReceiptCount,
-    validationCorrectionActive: validationCorrection.active,
-    validationCorrectionRepeatedFailures: validationCorrection.repeatedFailedValidations,
-    validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
-    failedValidationCommand: validationCorrection.failedValidationCommand,
+    ...(editorObservationTools.length > 0 ? { editorObservationTools } : {}),
+    ...(projectBaselineFingerprint ? { projectBaselineFingerprint } : {}),
+    ...(input.effectiveToolChoice ? { toolChoice: input.effectiveToolChoice } : {}),
+    ...(collaborationAllowed ? { collaborationAllowed: true } : {}),
+    ...(collaborationPreferred ? { collaborationPreferred: true } : {}),
+    ...(spawnSubagentAvailable ? { spawnSubagentAvailable: true } : {}),
+    ...(proactiveCollaborationSkipReason !== null ? { proactiveCollaborationSkipReason } : {}),
+    ...(subagentCapacityReason !== null ? { subagentCapacityReason } : {}),
+    ...(subagentImplementationAvailable ? { subagentImplementationAvailable: true } : {}),
+    ...(proactiveCollaborationCandidateCount > 0 ? { proactiveCollaborationCandidateCount } : {}),
+    ...(proactiveCollaborationSourceTargetCount > 0 ? { proactiveCollaborationSourceTargetCount } : {}),
+    ...(hasCollaborationSignal ? {
+      collaborationRequestMode: String(command.payload.collaborationRequestMode || "serialized"),
+      remainingSubagentCapacity: Math.max(0, Math.floor(Number(command.payload.remainingSubagentCapacity) || 0)),
+    } : {}),
+    ...(input.sourceOnlyFrontier ? { sourceOnlyFrontier: true } : {}),
+    ...(input.actionWindow !== null ? { providerActionWindow: input.actionWindow } : {}),
+    ...(hasExecutionContractSignal ? {
+      ...(executionContract?.revision ? { executionContractRevision: executionContract.revision } : {}),
+      ...(executionContractAdvance.required ? { executionContractAdvanceRequired: true } : {}),
+      ...(executionContractAdvance.committedTargets.length > 0 ? { executionContractCommittedTargets: executionContractAdvance.committedTargets } : {}),
+      ...(executionContractAdvance.pendingTargets.length > 0 ? { executionContractPendingTargets: executionContractAdvance.pendingTargets } : {}),
+      ...(executionContractAdvance.sourceReviewAvailable ? { executionContractSourceReviewAvailable: true } : {}),
+      ...(executionContractAdvance.sourceReviewTargets.length > 0 ? { executionContractSourceReviewTargets: executionContractAdvance.sourceReviewTargets } : {}),
+      ...(executionContractAdvance.sourceReviewReceiptCount > 0 ? { executionContractSourceReviewReceiptCount: executionContractAdvance.sourceReviewReceiptCount } : {}),
+    } : {}),
+    ...(hasValidationCorrectionSignal ? {
+      ...(validationCorrection.active ? { validationCorrectionActive: true } : {}),
+      ...(validationCorrection.repeatedFailedValidations > 0 ? { validationCorrectionRepeatedFailures: validationCorrection.repeatedFailedValidations } : {}),
+      ...(validationCorrection.validationCommandUnavailable ? { validationCommandUnavailable: true } : {}),
+      ...(validationCorrection.failedValidationCommand != null ? { failedValidationCommand: validationCorrection.failedValidationCommand } : {}),
+    } : {}),
     structuredActionRequired: input.structuredActionRequired,
-    forceStructuredAction: input.forceStructuredAction,
-    actionOnlyCharLimit: input.actionOnlyCharLimit || null,
+    ...(input.forceStructuredAction ? { forceStructuredAction: true } : {}),
+    ...(input.actionOnlyCharLimit ? { actionOnlyCharLimit: input.actionOnlyCharLimit } : {}),
     maxOutputTokens: input.maxOutputTokens,
-    inputBudget: input.inputBudget,
+    ...(input.inputBudget !== null ? { inputBudget: input.inputBudget } : {}),
     estimatedInputTokens: input.estimatedInputTokens,
-    reasoningRequest: requestSettings.reasoningRequest || null,
-    reasoningOnlyTimeoutMs: input.preAcquireReasoningOnlyTimeoutMs ?? null,
-    reuseReasoningFallback: input.reuseReasoningFallback,
-    compilerDiagnosticsRepeated: input.compilerDiagnosticsRepeated,
+    ...(requestSettings.reasoningRequest ? { reasoningRequest: requestSettings.reasoningRequest } : {}),
+    ...(input.preAcquireReasoningOnlyTimeoutMs != null ? { reasoningOnlyTimeoutMs: input.preAcquireReasoningOnlyTimeoutMs } : {}),
+    ...(input.reuseReasoningFallback ? { reuseReasoningFallback: true } : {}),
+    ...(input.compilerDiagnosticsRepeated !== null ? { compilerDiagnosticsRepeated: input.compilerDiagnosticsRepeated } : {}),
     effectPressureActionDecoding: reasoningRequest === "off" && settings.reasoningRequest !== "off",
-    recoveryStage: recoveryPressure?.stage || null,
-    recoveryOccurrence: Number(recoveryPressure?.occurrence) || 0,
-    recoveryReasoningEscalated: reasoningRequest === "explicit" && settings.reasoningRequest !== "explicit",
+    ...(recoveryPressure?.stage ? { recoveryStage: recoveryPressure.stage } : {}),
+    ...(recoveryOccurrence > 0 ? { recoveryOccurrence } : {}),
+    ...(reasoningRequest === "explicit" && settings.reasoningRequest !== "explicit" ? { recoveryReasoningEscalated: true } : {}),
     decisionViewApplied: !readOnly && (standardConversation.length !== canonicalDecisionConversation.length ||
       standardConversation.some((message, index) => message !== canonicalDecisionConversation[index])),
     contextPolicy: readOnly ? "read_only_budget" : "execute_decision",
     canonicalConversationMessages: input.historyMessagesCount,
     visibleSkillGuidanceWindows: live.latestProviderRequestSkillGuidanceWindows.length,
-    visibleSkillGuidanceDocuments: new Set(live.latestProviderRequestSkillGuidanceWindows.map(window => window.documentKey)).size,
+    ...(visibleSkillGuidanceDocuments > 0 ? { visibleSkillGuidanceDocuments } : {}),
     removedDecisionMessages: input.removedDecisionMessages,
   };
 }

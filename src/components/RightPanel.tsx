@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   IconChevronDown,
   IconChevronRight,
@@ -6,12 +6,11 @@ import {
   IconClose,
   IconColumns,
   IconFileText,
+  IconFoldVertical,
   IconUndo,
+  IconUnfoldVertical,
   IconTerminal,
 } from "./Icons";
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import "@xterm/xterm/css/xterm.css";
 import { save } from "@tauri-apps/plugin-dialog";
 import PlanPanel, { PlanPanelToolbar, VersionedPlanPanel } from "./PlanPanel";
 import { continuePlanDraft } from "../store/planDraftContinuation";
@@ -22,12 +21,11 @@ import { createTerminalCredentialProjection } from "../lib/terminalCredentialHis
 import { buildLineDiff, getDiffStats } from "../lib/diff";
 import { getE2EResumeExecutionHandler, getE2ESavePlanDocumentHandler } from "../lib/e2eHooks";
 import { resolveGlobalChatSessionKey, resolveSessionRuntimeKey, resolveSessionWorkspaceKey, type DiffRevertRequest, type TaskBlock, useAppStore } from "../store/useAppStore";
-import { deleteChatTempPath, exportTextFile, getPtyStatus, onPtyData, readPtyBuffer, resizePty, spawnPty, writePty, type GitDiffEntry } from "../lib/ipc";
+import { deleteChatTempPath, exportTextFile, type GitDiffEntry } from "../lib/ipc";
 import { buildPlanTaskEvidenceAudit, isPlanConversationTurn, type PlanArtifact, type PlanExecutionEvidenceEntry, type PlanTask } from "../lib/workflowModels";
 import { safeConfirmAsync } from "../lib/safeConfirm";
 import SubagentsPanel from "./SubagentsPanel";
 import { useActiveThemePalette, useEffectiveThemeMode } from "./useThemePalette";
-import type { DerivedTerminalTheme } from "../lib/themePresets";
 import { projectSubagentRuns } from "../lib/subagents";
 import { buildTypedPlanApprovalIdentity } from "../lib/planApprovalIdentity";
 import {
@@ -44,23 +42,8 @@ import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
 import { useSubagentDisposition } from "./useSubagentDisposition";
 import { projectRuntimeV2PlanProgress } from "../lib/runtime-v2/planProgressPresentation";
 
+const IntegratedTerminal = React.lazy(() => import("./IntegratedTerminal"));
 const CODE_FONT_FAMILY = "'JetBrains Mono', 'Fira Code', Menlo, Monaco, 'Courier New', monospace";
-const TERMINAL_FONT_FAMILY = [
-  "'JetBrains Mono'",
-  "'Fira Code'",
-  "'SF Mono'",
-  "Menlo",
-  "Monaco",
-  "Consolas",
-  "'Liberation Mono'",
-  "'Noto Sans Mono CJK SC'",
-  "'Noto Sans CJK SC'",
-  "'PingFang SC'",
-  "'Microsoft YaHei UI'",
-  "'Microsoft YaHei'",
-  "'WenQuanYi Micro Hei'",
-  "monospace",
-].join(", ");
 
 function buildTrustedResumePrompt(input: {
   language: "zh" | "en";
@@ -173,228 +156,6 @@ function looksBinary(content: string): boolean {
 
 function turnHasPlanPreview(blocks: any[]) {
   return blocks.some((block) => isPlanCandidateBlock(block) || isReviewablePlanBlock(block));
-}
-
-/** Integrated Terminal sub-component with xterm.js */
-function IntegratedTerminal({
-  terminalTheme,
-  workspace,
-  sessionKey,
-}: {
-  terminalTheme: DerivedTerminalTheme;
-  workspace: string;
-  sessionKey?: string;
-}) {
-  const termRef = useRef<HTMLDivElement>(null);
-  const xtermRef = useRef<Terminal | null>(null);
-  const fitAddonRef = useRef<FitAddon | null>(null);
-  const ptyReadyRef = useRef<Promise<void> | null>(null);
-  const terminalThemeRef = useRef(terminalTheme);
-  terminalThemeRef.current = terminalTheme;
-
-  useEffect(() => {
-    if (xtermRef.current) {
-      xtermRef.current.options.theme = terminalTheme;
-    }
-  }, [terminalTheme]);
-
-  useEffect(() => {
-    if (!termRef.current) return;
-
-    const term = new Terminal({
-      cursorBlink: true,
-      cursorStyle: "block",
-      fontSize: 13,
-      fontFamily: TERMINAL_FONT_FAMILY,
-      lineHeight: 1.25,
-      letterSpacing: 0,
-      scrollback: 5000,
-      theme: terminalThemeRef.current,
-      allowProposedApi: true,
-    });
-
-    const fitAddon = new FitAddon();
-    term.loadAddon(fitAddon);
-    term.open(termRef.current);
-    fitAddon.fit();
-
-    xtermRef.current = term;
-    fitAddonRef.current = fitAddon;
-
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    let ptyKnownRunning = false;
-    let statusCheckedAt = 0;
-    let hasRenderedInitialBuffer = false;
-
-    const writeSystemLine = (message: string, color = "90") => {
-      term.writeln(`\x1b[${color}m# ${message}\x1b[0m`);
-    };
-
-    const terminalHasFocus = () => {
-      const container = termRef.current;
-      const active = document.activeElement;
-      return !!container && !!active && container.contains(active);
-    };
-
-    const focusTerminalSoon = (force = false) => {
-      if (disposed) return;
-      if (!force && !terminalHasFocus()) return;
-      requestAnimationFrame(() => {
-        if (!disposed) term.focus();
-      });
-    };
-
-    const subscribePtyData = async () => {
-      if (unlisten) return;
-      unlisten = await onPtyData((chunk) => {
-        if (disposed) return;
-        const shouldRefocus = terminalHasFocus();
-        term.write(chunk);
-        if (shouldRefocus) focusTerminalSoon();
-      }, sessionKey);
-    };
-
-    const ensurePtyReady = (forceStatusCheck = false): Promise<void> => {
-      if (ptyReadyRef.current) return ptyReadyRef.current;
-
-      const checkedRecently = Date.now() - statusCheckedAt < 1_000;
-      if (ptyKnownRunning && checkedRecently && !forceStatusCheck) {
-        return Promise.resolve();
-      }
-
-      ptyReadyRef.current = (async () => {
-        let shouldSpawn = false;
-        let shouldReplayBuffer = !hasRenderedInitialBuffer;
-
-        try {
-          const status = await getPtyStatus(sessionKey);
-          statusCheckedAt = Date.now();
-          shouldSpawn = !status.active || !status.running;
-        } catch {
-          shouldSpawn = true;
-        }
-
-        if (shouldSpawn) {
-          await spawnPty(Math.max(term.cols, 120), Math.max(term.rows, 32), sessionKey, workspace);
-          ptyKnownRunning = true;
-          statusCheckedAt = Date.now();
-          shouldReplayBuffer = true;
-        } else {
-          ptyKnownRunning = true;
-        }
-
-        if (disposed) return;
-
-        await subscribePtyData();
-
-        if (disposed) {
-          unlisten?.();
-          unlisten = null;
-          return;
-        }
-
-        if (shouldReplayBuffer) {
-          const existingBuffer = await readPtyBuffer(undefined, sessionKey).catch(() => "");
-          if (existingBuffer) {
-            term.write(existingBuffer);
-          } else {
-            writeSystemLine("PTY connected");
-          }
-          hasRenderedInitialBuffer = true;
-        }
-
-        await resizePty(Math.max(term.cols, 20), Math.max(term.rows, 5), sessionKey).catch(() => {});
-      })().catch((error) => {
-        ptyKnownRunning = false;
-        statusCheckedAt = 0;
-        if (!disposed) {
-          const message = error instanceof Error ? error.message : String(error);
-          writeSystemLine(`PTY error: ${message}`, "31");
-        }
-        throw error;
-      }).finally(() => {
-        ptyReadyRef.current = null;
-      });
-
-      return ptyReadyRef.current;
-    };
-
-    const writeInputToPty = async (data: string) => {
-      await ensurePtyReady();
-      try {
-        await writePty(data, sessionKey, undefined, undefined, true);
-      } catch {
-        ptyKnownRunning = false;
-        statusCheckedAt = 0;
-        await ensurePtyReady(true);
-        await writePty(data, sessionKey, undefined, undefined, true);
-      }
-    };
-
-    const syncTerminalSize = () => {
-      try {
-        fitAddon.fit();
-      } catch {
-        // ignore transient fit errors while the panel is resizing/unmounting
-      }
-
-      void ensurePtyReady()
-        .then(() => resizePty(Math.max(term.cols, 20), Math.max(term.rows, 5), sessionKey))
-        .catch(() => {});
-    };
-
-    void ensurePtyReady();
-    focusTerminalSoon(true);
-
-    const disposable = term.onData((data) => {
-      void writeInputToPty(data).catch((error) => {
-          if (disposed) return;
-          const message = error instanceof Error ? error.message : String(error);
-          writeSystemLine(`write failed: ${message}`, "31");
-        });
-    });
-
-    const resizeObserver = new ResizeObserver(() => {
-      syncTerminalSize();
-    });
-    resizeObserver.observe(termRef.current);
-
-    return () => {
-      disposed = true;
-      disposable.dispose();
-      resizeObserver.disconnect();
-      unlisten?.();
-      term.dispose();
-      xtermRef.current = null;
-      fitAddonRef.current = null;
-      ptyReadyRef.current = null;
-    };
-  }, [sessionKey, workspace]);
-
-  const focusTerminal = () => {
-    xtermRef.current?.focus();
-  };
-
-  const focusTerminalWhenSafe = () => {
-    const container = termRef.current;
-    const active = document.activeElement;
-    if (!active || active === document.body || (container && container.contains(active))) {
-      xtermRef.current?.focus();
-    }
-  };
-
-  return (
-    <div
-      ref={termRef}
-      data-testid="integrated-terminal"
-      tabIndex={0}
-      className="h-full w-full outline-none"
-      onFocus={focusTerminal}
-      onPointerDown={focusTerminal}
-      onPointerEnter={focusTerminalWhenSafe}
-    />
-  );
 }
 
 type ToolDiffBlock = Extract<TaskBlock, { type: "tool" }>;
@@ -661,46 +422,54 @@ function DiffReviewPanel({
     );
   }
 
+  const isSingleFile = files.length === 1;
+
   return (
     <div data-testid="diff-panel" className="flex h-full flex-col bg-transparent text-[var(--surface-text)]">
-      <div data-testid="diff-panel-title" className="flex min-h-[42px] shrink-0 items-center justify-between gap-2 border-b border-[var(--surface-border-soft)] px-4 py-2">
-        <div className="min-w-0 flex items-center gap-2">
-          <span className="shrink-0 text-[12.5px] font-semibold text-[var(--surface-text-strong)]">
-            {gitDiffEntries.length > 0 ? "Git" : language === "zh" ? "未暂存" : "Changes"}
-          </span>
-          <span className="shrink-0 rounded-md bg-[var(--surface-3)] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-[var(--surface-text-muted)]">
-            {files.length}
-          </span>
-          <span className={`shrink-0 font-mono text-[11.5px] font-medium tabular-nums ${isLightTheme ? "text-[#15803d]" : "text-[#4ade80]"}`}>+{totals.added}</span>
-          <span className={`shrink-0 font-mono text-[11.5px] font-medium tabular-nums ${isLightTheme ? "text-[#dc2626]" : "text-[#f87171]"}`}>-{totals.removed}</span>
-          {activeDiffTarget && (
-            <span className="truncate font-mono text-[11.5px] text-[var(--surface-text-muted)]" title={activeDiffTarget}>
-              {activeDiffTarget}
+      {!isSingleFile && (
+        <div data-testid="diff-panel-title" className="workbench-panel-subbar">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="shrink-0 font-medium text-[var(--surface-text-strong)]">
+              {gitDiffEntries.length > 0 ? "Git" : language === "zh" ? "未暂存" : "Changes"}
             </span>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {revertableFiles.length > 0 && (
+            <span className="shrink-0 rounded-md bg-[var(--surface-3)] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-[var(--surface-text-muted)]">
+              {files.length}
+            </span>
+            <span className={`shrink-0 font-mono text-[11.5px] font-medium tabular-nums ${isLightTheme ? "text-[#15803d]" : "text-[#4ade80]"}`}>+{totals.added}</span>
+            <span className={`shrink-0 font-mono text-[11.5px] font-medium tabular-nums ${isLightTheme ? "text-[#dc2626]" : "text-[#f87171]"}`}>-{totals.removed}</span>
+            {activeDiffTarget && (
+              <span className="min-w-0 truncate font-mono text-[11.5px] text-[var(--surface-text-subtle)]" title={activeDiffTarget}>
+                {activeDiffTarget}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {revertableFiles.length > 0 && (
+              <button
+                type="button"
+                data-testid="diff-revert-all"
+                disabled={hasRevertingFile}
+                onClick={() => void handleRevertFiles(revertableFiles)}
+                className="workbench-panel-chip-button is-danger"
+              >
+                <IconUndo data-icon="undo" aria-hidden="true" className="h-3.5 w-3.5" />
+                {language === "zh" ? "撤销全部" : "Revert all"}
+              </button>
+            )}
             <button
               type="button"
-              data-testid="diff-revert-all"
-              disabled={hasRevertingFile}
-              onClick={() => void handleRevertFiles(revertableFiles)}
-              className="workbench-panel-chip-button is-danger"
+              onClick={toggleAll}
+              title={allCollapsed ? (language === "zh" ? "展开全部" : "Expand all") : (language === "zh" ? "折叠全部" : "Collapse all")}
+              aria-label={allCollapsed ? (language === "zh" ? "展开全部" : "Expand all") : (language === "zh" ? "折叠全部" : "Collapse all")}
+              className="workbench-panel-icon-button"
             >
-              <IconUndo data-icon="undo" aria-hidden="true" className="h-3.5 w-3.5" />
-              {language === "zh" ? "撤销全部" : "Revert all"}
+              {allCollapsed
+                ? <IconUnfoldVertical aria-hidden="true" className="h-4 w-4" />
+                : <IconFoldVertical aria-hidden="true" className="h-4 w-4" />}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={toggleAll}
-            className="workbench-panel-chip-button"
-          >
-            {allCollapsed ? (language === "zh" ? "展开全部" : "Expand all") : (language === "zh" ? "折叠全部" : "Collapse all")}
-          </button>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto pb-6">
         {files.map((file) => {
@@ -718,7 +487,10 @@ function DiffReviewPanel({
               : "";
           return (
             <section key={file.key} className="border-b border-[var(--surface-border-soft)]">
-              <div className="flex items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-[var(--surface-3)]/45">
+              <div
+                data-testid={isSingleFile ? "diff-panel-title" : undefined}
+                className="flex min-h-[42px] items-center justify-between gap-3 px-3.5 py-2 transition-colors hover:bg-[var(--surface-3)]/40"
+              >
                 <button
                   type="button"
                   onClick={() => setCollapsedFiles((prev) => {
@@ -734,11 +506,11 @@ function DiffReviewPanel({
                   ) : (
                     <IconChevronUp className="h-3.5 w-3.5 shrink-0 text-[var(--surface-text-subtle)]" />
                   )}
-                  <span className="truncate font-mono text-[12.5px] font-semibold text-[var(--surface-text-strong)]">
+                  <span className="truncate font-mono text-[12px] font-medium text-[var(--surface-text-strong)]" title={file.displayPath}>
                     {file.displayPath}
                   </span>
                   {file.isGitPreview && (
-                    <span className="shrink-0 rounded-full border border-[var(--surface-border)] bg-[var(--surface-3)]/60 px-1.5 py-0.5 text-[10px] font-medium text-[var(--surface-text-muted)]">
+                    <span className="shrink-0 text-[11px] text-[var(--surface-text-subtle)]">
                       Git
                     </span>
                   )}
@@ -747,20 +519,16 @@ function DiffReviewPanel({
                   {statusLabel && (
                     <span
                       data-testid="diff-revert-status"
-                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                      className={`text-[11px] font-medium ${
                         file.revertStatus === "failed"
-                          ? isLightTheme
-                            ? "border-[#fca5a5] bg-[#fef2f2] text-[#991b1b]"
-                            : "border-[#7f1d1d]/60 bg-[#2a1013] text-[#fca5a5]"
-                          : isLightTheme
-                          ? "border-[#86efac] bg-[#f0fdf4] text-[#166534]"
-                          : "border-[#14532d]/60 bg-[#0d1f16] text-[#86efac]"
+                          ? isLightTheme ? "text-[#b91c1c]" : "text-[#fca5a5]"
+                          : isLightTheme ? "text-[#15803d]" : "text-[#86efac]"
                       }`}
                     >
                       {statusLabel}
                     </span>
                   )}
-                  <span className="font-mono text-[12px] font-medium tabular-nums">
+                  <span className="font-mono text-[11.5px] font-medium tabular-nums">
                     <span className={isLightTheme ? "text-[#15803d]" : "text-[#4ade80]"}>+{file.added}</span>
                     <span className="mx-1 text-[var(--surface-text-subtle)]"> </span>
                     <span className={isLightTheme ? "text-[#dc2626]" : "text-[#f87171]"}>-{file.removed}</span>
@@ -1339,11 +1107,7 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
         data-panel-tab={rightPanelTab}
         data-turn-lifecycle={rightPanelTab === "plan" ? planPresentation.lifecycle : undefined}
         data-action-kind={rightPanelTab === "plan" ? planPresentation.actionKind : undefined}
-        className={`right-panel-shell workbench-panel-shell flex min-w-0 flex-col shrink-0 border-l z-10 ${
-          rightPanelTab === "plan"
-            ? "border-[var(--surface-border-soft)] bg-[var(--surface-2)] text-[var(--surface-text)]"
-            : ""
-        }`}
+        className="right-panel-shell workbench-panel-shell flex min-w-0 flex-col shrink-0 border-l z-10"
         style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
       >
         {rightPanelTab !== "plan" && rightPanelTab !== "subagents" && (
@@ -1427,11 +1191,17 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
               className="flex h-full min-h-0 flex-col px-2.5 py-2"
               style={{ backgroundColor: themePalette.terminalTheme.background }}
             >
-              <IntegratedTerminal
-                terminalTheme={themePalette.terminalTheme}
-                workspace={currentWorkspace}
-                sessionKey={terminalSessionKey}
-              />
+              <React.Suspense fallback={
+                <span role="status" className="text-xs" style={{ color: themePalette.terminalTheme.foreground }}>
+                  {language === "zh" ? "正在加载终端…" : "Loading terminal…"}
+                </span>
+              }>
+                <IntegratedTerminal
+                  terminalTheme={themePalette.terminalTheme}
+                  workspace={currentWorkspace}
+                  sessionKey={terminalSessionKey}
+                />
+              </React.Suspense>
             </div>
           )}
 

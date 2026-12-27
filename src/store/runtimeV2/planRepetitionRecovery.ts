@@ -4,9 +4,12 @@ import type { PlanProviderTransport } from "./planModelProtocol";
 export const PLAN_STREAM_REPETITION_CODE = "STREAM_VISIBLE_TEXT_REPETITION";
 export const PLAN_REPETITION_FALLBACK_FAILED = "runtime_v2_plan_repetition_fallback_failed";
 
+function repeatedStream(code?: string) {
+  return code === PLAN_STREAM_REPETITION_CODE || code === "STREAM_TOOL_CALL_REPETITION";
+}
+
 export function isPlanStreamRepetition(error: unknown): boolean {
-  return error instanceof Error &&
-    (error as Error & { code?: string }).code === PLAN_STREAM_REPETITION_CODE;
+  return error instanceof Error && repeatedStream((error as Error & { code?: string }).code);
 }
 
 export function restorePlanSynthesisTransport(
@@ -60,7 +63,7 @@ export function planRepetitionRecovery(
       // Bootstrap retires an interrupted request without a provider failure
       // code. It has not consumed this recovery option.
       if (event.type === "command.completed" && event.status === "failed" &&
-        (event.failureReasonCode === PLAN_STREAM_REPETITION_CODE ||
+        (repeatedStream(event.failureReasonCode) ||
           event.failureReasonCode === PLAN_REPETITION_FALLBACK_FAILED)) return { kind: "exhausted" };
       if (event.type === "provider.responded") {
         if (!event.result.toolCalls.length) return { kind: "exhausted" };
@@ -68,7 +71,7 @@ export function planRepetitionRecovery(
       }
     }
     if (event.type === "command.completed" && event.status === "failed" &&
-      event.failureReasonCode === PLAN_STREAM_REPETITION_CODE &&
+      repeatedStream(event.failureReasonCode) &&
       (request.transport === "native_tool" || request.transport === "text_envelope" || request.transport === "structured_response")) {
       failedTransport = request.transport;
     }

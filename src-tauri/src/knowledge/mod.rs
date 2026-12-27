@@ -1,4 +1,5 @@
 pub mod embeddings;
+pub mod vector_index;
 pub mod epub;
 pub mod extractor;
 pub mod migration;
@@ -1665,38 +1666,13 @@ pub(crate) fn has_relevant_official_hit(result: &KnowledgeSearchResult, kb_id: &
     })
 }
 
-fn filter_query_stopwords(terms: Vec<String>) -> Vec<String> {
-    const EN_STOP: &[&str] = &[
-        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
-        "had", "not", "but", "you", "your", "can", "will", "about", "what", "how", "why", "when",
-        "where", "which", "who", "into", "onto", "over", "under", "does", "did", "done", "is", "in",
-        "on", "at", "to", "of", "by", "as", "an", "or", "be", "it", "if",
-    ];
-    const ZH_STOP: &[&str] = &[
-        "的", "了", "是", "在", "和", "与", "或", "就", "都", "也", "很", "吗", "呢", "吧", "啊",
-        "什么", "怎么", "如何", "哪些", "哪个", "请问", "可以", "能否", "关于", "一下", "我们",
-        "这个", "那个", "这些", "那些", "因为", "所以", "但是", "如果", "虽然",
-    ];
-    let filtered: Vec<String> = terms
-        .iter()
-        .filter(|t| !EN_STOP.contains(&t.as_str()) && !ZH_STOP.contains(&t.as_str()))
-        .cloned()
-        .collect();
-    if filtered.is_empty() {
-        terms
-    } else {
-        filtered
-    }
-}
-
+// Keep identifiers and natural-language terms equally searchable. FTS5's
+// corpus-based BM25 weighting and the all-terms tier decide relevance.
 fn normalize_fts_query_terms(query: &str) -> Vec<String> {
     let mut seen = HashSet::new();
-    let deduped: Vec<String> = lexical_terms(query, false)
+    lexical_terms(query, false)
         .into_iter()
         .filter(|term| seen.insert(term.clone()))
-        .collect();
-    filter_query_stopwords(deduped)
-        .into_iter()
         .take(64)
         .collect()
 }
@@ -2239,20 +2215,24 @@ pub fn inspect_source(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "知识库资料不存在".to_string())?;
     let source = hydrate_source(&conn, raw_source)?;
+    let saved: String = conn.query_row("SELECT embedding_profile FROM knowledge_base LIMIT 1",
+        [],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let compatible = vector_index::profile(&embeddings::load_embedding_config(app_data_dir))
+        .ok().and_then(|profile| vector_index::dimension(&saved, &profile)).is_some();
     let (total_chunks, total_chars, embedded_chunks): (i64, i64, i64) = conn
         .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(text)), 0), COALESCE(SUM(CASE WHEN embedding_status='ready' THEN 1 ELSE 0 END), 0) FROM chunks WHERE source_id = ?1",
-            params![source_id],
+            "SELECT COUNT(*), COALESCE(SUM(length(text)), 0), COALESCE(SUM(CASE WHEN ?2 AND embedding_status='ready' THEN 1 ELSE 0 END), 0) FROM chunks WHERE source_id = ?1",
+            params![source_id, compatible],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|e| e.to_string())?;
     let outline = source_outline(&conn, source_id, 200)?;
     let page_limit = limit.clamp(1, 50) as i64;
     let mut stmt = conn
-        .prepare("SELECT id, chunk_index, page, block, heading, text, embedding_status FROM chunks WHERE source_id = ?1 ORDER BY chunk_index LIMIT ?2 OFFSET ?3")
+        .prepare("SELECT id, chunk_index, page, block, heading, text, CASE WHEN ?4 THEN embedding_status ELSE 'not_required' END FROM chunks WHERE source_id = ?1 ORDER BY chunk_index LIMIT ?2 OFFSET ?3")
         .map_err(|e| e.to_string())?;
     let chunks = stmt
-        .query_map(params![source_id, page_limit, offset as i64], |row| {
+        .query_map(params![source_id, page_limit, offset as i64, compatible], |row| {
             Ok(KnowledgeSourceChunkPreview {
                 chunk_id: row.get(0)?,
                 chunk_index: row.get::<_, i64>(1)?.max(0) as usize,
@@ -2277,73 +2257,10 @@ pub fn inspect_source(
     })
 }
 
-pub fn list_chunks_for_embedding(
-    app_data_dir: &Path,
-    kb_id: &str,
-    force: bool,
-) -> Result<Vec<(String, String)>, String> {
-    validate_id(kb_id)?;
-    let conn = open_db(app_data_dir, kb_id)?;
-    let sql = if force {
-        "SELECT c.id, c.text, s.title, c.heading FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' ORDER BY c.id"
-    } else {
-        "SELECT c.id, c.text, s.title, c.heading FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' AND c.embedding_status!='ready' ORDER BY c.id"
-    };
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |row| {
-            let id: String = row.get(0)?;
-            let text: String = row.get(1)?;
-            let title: String = row.get(2)?;
-            let heading: Option<String> = row.get(3)?;
-            let prefix = match heading.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(h) => format!("{title} | {h}\n"),
-                None => format!("{title}\n"),
-            };
-            let input: String = format!("{prefix}{text}").chars().take(2400).collect();
-            Ok((id, input))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows)
-}
-
-pub fn store_chunk_embeddings(
-    app_data_dir: &Path,
-    kb_id: &str,
-    model: &str,
-    updates: &[(String, Vec<f32>)],
-) -> Result<KnowledgeBase, String> {
-    validate_id(kb_id)?;
-    let mut conn = open_db(app_data_dir, kb_id)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
-    {
-        let mut stmt = tx
-            .prepare_cached("UPDATE chunks SET embedding=?1, embedding_status='ready' WHERE id=?2")
-            .map_err(|e| e.to_string())?;
-        for (chunk_id, vec) in updates {
-            let json = serde_json::to_string(vec).map_err(|e| e.to_string())?;
-            stmt.execute(params![json, chunk_id]).map_err(|e| e.to_string())?;
-        }
-    }
-    let profile = format!("hybrid:{}", model.trim());
-    tx.execute(
-        "UPDATE knowledge_base SET embedding_profile=?1, updated_at_ms=?2 WHERE id=?3",
-        params![profile, now_millis() as i64, kb_id],
-    )
-    .map_err(|e| e.to_string())?;
-    refresh_index_revision(&tx)?;
-    let base = base_from_row(&tx)?;
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(base)
-}
-
 fn collect_vector_candidates(
     app_data_dir: &Path,
-    references: &[KnowledgeReference],
+    bases: &[SelectedBase],
+    profile: &str,
     query_embedding: &[f32],
     limit: usize,
 ) -> Result<Vec<CandidateHit>, String> {
@@ -2351,10 +2268,16 @@ fn collect_vector_candidates(
         return Ok(Vec::new());
     }
     let mut scored = Vec::new();
-    for selected in resolve_selected_bases(app_data_dir, references)? {
+    for selected in bases {
+        if !vector_index::matches(&selected.base, profile, query_embedding.len()) {
+            continue;
+        }
         let conn = open_db(app_data_dir, &selected.base.id)?;
         conn.execute_batch("BEGIN DEFERRED").map_err(|e| e.to_string())?;
-        let base = verify_selected_snapshot(&conn, &selected)?;
+        let base = verify_selected_snapshot(&conn, selected)?;
+        if !vector_index::matches(&base, profile, query_embedding.len()) {
+            continue;
+        }
         let filter = serde_json::to_string(&selected.source_ids).map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
@@ -2397,7 +2320,7 @@ fn collect_vector_candidates(
                 continue;
             };
             let sim = embeddings::cosine_dot(query_embedding, &vec);
-            if sim < 0.25 {
+            if !sim.is_finite() || sim < 0.25 {
                 continue;
             }
             let manual_scope = manual_source_scope(base.preset_id.as_deref(), source_kind.as_deref());
@@ -2594,7 +2517,7 @@ pub fn search_hybrid(
     query: &str,
     references: &[KnowledgeReference],
     limit: usize,
-    query_embedding: Option<&[f32]>,
+    query_embedding: Option<(&str, &[f32])>,
 ) -> Result<KnowledgeSearchResult, String> {
     let query = query.trim();
     if query.is_empty() {
@@ -2621,7 +2544,7 @@ pub fn search_hybrid(
                     candidates.push(hit);
                 }
             }
-            if candidates.len() < 60 {
+            if seen_chunks.len() < 60 {
                 for hit in collect_bm25_hits(app_data_dir, selected, &fts_query, 60, false)? {
                     if seen_chunks.insert((hit.kb_id.clone(), hit.chunk_id.clone())) {
                         candidates.push(hit);
@@ -2657,8 +2580,8 @@ pub fn search_hybrid(
 
     let mut attempted_tiers = vec!["local".into()];
     let mut used_hybrid = false;
-    if let Some(vec) = query_embedding {
-        let vec_hits = collect_vector_candidates(app_data_dir, references, vec, 60)?;
+    if let Some((profile, vec)) = query_embedding {
+        let vec_hits = collect_vector_candidates(app_data_dir, &bases, profile, vec, 60)?;
         if !vec_hits.is_empty() {
             attempted_tiers.push("hybrid_vector".into());
             used_hybrid = true;
@@ -3210,6 +3133,8 @@ mod tests {
         )
         .is_err());
     }
+    mod vector_regression;
+
     #[test]
     fn lexical_results_keep_bm25_direction_and_never_fall_back_to_hash_similarity() {
         let root = tempfile::tempdir().unwrap();
@@ -3681,13 +3606,18 @@ mod tests {
         assert_eq!(inspected.outline.len(), 2);
 
         // Hybrid RRF fusion promotes vector match even with zero lexical overlap.
-        let updates = vec![
-            (format!("{}:0", added.source.id), vec![1.0_f32, 0.0]),
-            (format!("{}:1", added.source.id), vec![0.0_f32, 1.0]),
-        ];
-        store_chunk_embeddings(root.path(), &base.id, "test-embed", &updates).unwrap();
+        embeddings::save_embedding_config(root.path(), true, "http://localhost/v1".into(),
+            "test-embed".into(), None, false).unwrap();
+        let config = embeddings::load_embedding_config(root.path());
+        let profile = vector_index::profile(&config).unwrap();
+        let mut job = vector_index::Job::start(root.path(), &base.id, &config, false).unwrap();
+        let batch = job.next_batch().unwrap();
+        job.publish(&batch, &[vec![1.0,0.0], vec![0.0,1.0]]).unwrap();
+        drop(job);
         let updated_refs = [base_ref(root.path(), &base.id)];
-        let hybrid = search_hybrid(root.path(), "完全不同的同义表达", &updated_refs, 5, Some(&[0.0, 1.0])).unwrap();
+        assert!(vector_index::has_vectors(root.path(), &updated_refs, &profile).unwrap());
+        let hybrid = search_hybrid(root.path(), "完全不同的同义表达", &updated_refs, 5,
+            Some((&profile, &[0.0, 1.0]))).unwrap();
         assert_eq!(hybrid.hits.len(), 1);
         assert_eq!(hybrid.hits[0].retrieval_kind, "semantic_match");
         assert_eq!(hybrid.hits[0].citation.heading.as_deref(), Some("第2章 对象池"));

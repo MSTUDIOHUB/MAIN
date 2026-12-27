@@ -40,17 +40,15 @@
   position: relative;
   overflow: hidden;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0.65em 1.5em;
-  border-radius: 9999px;
+  flex-direction: column;
+  container: capsule / inline-size;
+  padding: 0;
+  border-radius: 16px;
   border: 1px solid var(--surface-border);
-  background: rgba(10, 10, 12, 0.62);
-  backdrop-filter: blur(16px);
-  color: #ffffff;
-  font-weight: 500;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5),
-              inset 0 1px 1px rgba(255, 255, 255, 0.1);
+  background: var(--surface-2);
+  color: var(--surface-text);
+  font-weight: 400;
+  box-shadow: 0 8px 24px #0002;
   transition: opacity 0.3s cubic-bezier(0.4, 0, 0.2, 1), transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), width 0.35s cubic-bezier(0.4, 0, 0.2, 1), max-width 0.35s cubic-bezier(0.4, 0, 0.2, 1), padding 0.35s cubic-bezier(0.4, 0, 0.2, 1), border-radius 0.35s cubic-bezier(0.4, 0, 0.2, 1);
   letter-spacing: 0;
   text-align: center;
@@ -59,7 +57,7 @@
 .agent-explanation-capsule::before {
   content: "";
   position: absolute;
-  inset: -6px;
+  inset: 0;
   z-index: 1;
   border-radius: inherit;
   pointer-events: none;
@@ -190,30 +188,48 @@
 html[data-theme="light"] .agent-explanation-capsule {
   --capsule-beam-strength: 0.56;
   --capsule-beam-glow-strength: 0.22;
-  border-color: var(--surface-border);
-  background: rgba(255, 255, 255, 0.68);
-  color: var(--accent-hover, #7e22ce);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.06),
-              inset 0 1px 1px rgba(255, 255, 255, 0.6);
 }
 
 html[data-theme="black"] .agent-explanation-capsule {
   --capsule-beam-strength: 0.78;
   --capsule-beam-glow-strength: 0.42;
-  background: rgba(0, 0, 0, 0.7);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.58),
-              inset 0 1px 1px rgba(255, 255, 255, 0.08);
 }
 
-.agent-explanation-capsule[data-action-kind="plan_review"] {
-  border-color: var(--surface-border);
-  background: var(--surface-2);
+.agent-explanation-capsule:is([data-action-kind], [data-system-permission])::before,
+.agent-explanation-capsule:is([data-action-kind], [data-system-permission]) .capsule-rotate-beam {
+  display: none;
+}
+.capsule-history svg { width: 19px; height: 19px; }
+.agent-explanation-capsule :is(.capsule-history, .capsule-collapse, .capsule-expand):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.agent-explanation-scroll-container > .capsule-stack {
+  padding: 16px;
+}
+@container capsule (width < 480px) {
+  .agent-explanation-scroll-container > .capsule-stack { padding: 12px; }
+}
+.agent-explanation-capsule :is(.capsule-history, .capsule-collapse), #run-status-popover button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--capsule-hit);
+  min-height: var(--capsule-hit);
+}
+.capsule-expand { border-radius: 50%; display: grid; place-items: center; width: 100%; height: 100%; cursor: pointer; }
+#run-status-popover {
+  max-width: min(100%, var(--chat-content-width, 100%), 576px);
+  border-radius: 16px;
   color: var(--surface-text);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
 }
-
-.agent-explanation-capsule[data-action-kind="plan_review"]::before {
-  content: none;
+@media (pointer: coarse) {
+  .agent-explanation-capsule.collapsed-ring:has(button) {
+    width: 46px; height: 46px; max-width: 46px; max-height: 46px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -265,13 +281,4 @@ html[data-theme="black"] .agent-explanation-capsule {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28),
               inset 0 1px 1px rgba(255, 255, 255, 0.08);
   transition: all 0.35s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.agent-explanation-capsule.collapsed-ring::before {
-  inset: -3px;
-  filter: blur(5px) saturate(1.1);
-}
-
-.agent-explanation-capsule.collapsed-ring .animate-pulse {
-  animation: none;
 }

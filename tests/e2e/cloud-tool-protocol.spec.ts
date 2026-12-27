@@ -414,8 +414,11 @@ test("Composer shows the latest owned Turn's reported usage separately from its 
 
   await trigger.hover();
   await expect(tooltip).toBeVisible();
-  await expect(context).toHaveText(/预估上下文消耗\s*~[\d,]+ tokens/);
-  await expect(api).toHaveText(/本轮 API 已回报\s*—/);
+  await expect(context).toHaveText(/预估上下文\s*≈[\d,]+ tokens/);
+  await expect(api).toHaveText(/本轮 API\s*—/);
+  await expect(tooltip.locator(".composer-usage-column")).toHaveCount(2);
+  await expect(tooltip.locator(".composer-usage-bar")).toHaveCount(0);
+  await expect(tooltip).not.toContainText("上限");
 
   await page.keyboard.press("Escape");
   await expect(tooltip).toHaveCount(0);
@@ -454,10 +457,10 @@ test("Composer shows the latest owned Turn's reported usage separately from its 
   await trigger.hover();
   await expect(tooltip).toBeVisible();
   const { completed } = await page.evaluate(() => (window as any).__USAGE_RECEIPTS__);
-  await expect(api).toHaveText(new RegExp(`本轮 API 已回报.*${(completed * 1025).toLocaleString("zh-CN")} tokens（部分）`));
+  await expect(api).toHaveText(new RegExp(`本轮 API.*部分.*${(completed * 1025).toLocaleString("zh-CN")} tokens`));
   await expect(apiDetails).toContainText(`缓存命中输入 ${(completed * 800).toLocaleString("zh-CN")}`);
   await expect(apiDetails).toContainText(/次请求未回报用量/);
-  await expect(context).toHaveText(/预估上下文消耗\s*~[\d,]+ tokens/);
+  await expect(context).toHaveText(/预估上下文\s*≈[\d,]+ tokens/);
   await tooltip.hover();
   await expect(tooltip).toBeVisible();
 
@@ -466,7 +469,7 @@ test("Composer shows the latest owned Turn's reported usage separately from its 
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await trigger.hover();
     await expect(tooltip).toBeVisible();
-    await trigger.locator("xpath=../../..").screenshot({ path: testInfo.outputPath(`composer-usage-${theme}.png`) });
+    await tooltip.locator(".composer-usage-card").screenshot({ path: testInfo.outputPath(`composer-usage-${theme}.png`) });
   }
 
   await page.mouse.move(0, 0);
@@ -480,15 +483,15 @@ test("Composer shows the latest owned Turn's reported usage separately from its 
   await page.getByTestId("workspace-new-session").first().click();
   await trigger.hover();
   await expect(tooltip).toBeVisible();
-  await expect(api).toHaveText(/本轮 API 已回报\s*—/);
+  await expect(api).toHaveText(/本轮 API\s*—/);
 });
 
 test("Composer shows local context figures only when the ring is hovered or focused", async ({ page }, testInfo) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
   const cloudUsage = page.getByTestId("composer-cloud-usage-trigger");
   await cloudUsage.hover();
-  await expect(page.getByTestId("composer-context-estimate")).toHaveText(/预估上下文消耗\s*~[\d,]+ tokens/);
-  await expect(page.getByTestId("composer-turn-api-usage")).toHaveText(/本轮 API 已回报\s*—/);
+  await expect(page.getByTestId("composer-context-estimate")).toHaveText(/预估上下文\s*≈[\d,]+ tokens/);
+  await expect(page.getByTestId("composer-turn-api-usage")).toHaveText(/本轮 API\s*—/);
   await page.mouse.move(0, 0);
   await page.evaluate(() => (window as any).__CODELY_E2E__?.setActiveProfile?.("local"));
   const localUsage = page.getByTestId("composer-local-context-usage");
@@ -503,8 +506,8 @@ test("Composer shows local context figures only when the ring is hovered or focu
     await page.evaluate((mode) => (window as any).__CODELY_E2E__?.setThemeMode?.(mode), theme);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await localUsage.hover();
-    await expect(localTooltip).toContainText(/预估上下文消耗\s*\d+\.\d+%/);
-    await expect(localTooltip).toContainText(/~[\d,]+ \/ [\d,]+ tokens/);
+    await expect(localTooltip.getByTestId("composer-local-context-percent")).toHaveText(/^\d+(?:\.\d)?%$/);
+    await expect(localTooltip.getByTestId("composer-context-estimate")).toHaveText(/^上限 [\d,]+$/);
     await expect(page.getByTestId("composer-turn-api-usage")).toHaveCount(0);
     await localTooltip.locator(":scope > div").screenshot({ path: testInfo.outputPath(`composer-local-context-${theme}.png`) });
     await page.mouse.move(0, 0);

@@ -25,6 +25,22 @@ export const RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS = 16_384;
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT = 96_000;
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS = 60_000;
 
+/** Only a stalled local auto request can stop a private-only draft early.
+ * Trigger on repeated non-novel or repeated-rejection stalls (reframe /
+ * alternative), keeping first-time reasoning, single reconsider turns, and
+ * active debugging (tool_execution_failed) unguarded. Visible output and tool
+ * calls are exempt. */
+export function stalledReasoningCharLimit(pressure: RuntimeV2ProviderRecoveryPressure | null,
+    outputTokens: number, localAuto: boolean) {
+  if (!localAuto || !pressure ||
+      (pressure.reason !== "non_novel_evidence" && pressure.reason !== "repeated_action_rejected") ||
+      (pressure.stage !== "reframe" && pressure.stage !== "alternative") ||
+      !Number.isFinite(outputTokens) || outputTokens <= 0) return null;
+  // Conservative estimate for mixed code and prose. Keep the provider's
+  // full token budget for the action, including large file writes.
+  return Math.min(RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT, Math.ceil(outputTokens * 2));
+}
+
 export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
   readonly baseTimeoutMs?: number;
   readonly isLocal: boolean;
@@ -108,22 +124,33 @@ export function beginRuntimeV2ActionReasoningScope(input: {
   mode: string;
   approvalKey?: string;
   compilerKey?: string;
+  directPhase?: RuntimeV2Command["phase"];
+  guidanceSequence?: number;
   settings: StreamSettings;
   textEnvelope: boolean;
   eligible: boolean;
 }) {
   const { live, run, mode, approvalKey, compilerKey, settings, eligible, textEnvelope } = input;
-  const boundary = approvalKey ? ["approved-plan", approvalKey, mode] : compilerKey ? ["compiler", compilerKey] : undefined;
-  // A stalled local action can retry without thinking. Only a stable plan or
-  // compiler decision can carry that preference into another request.
   const guardReasoningOnly = eligible && settings.reasoningRequest === "auto" &&
     (mode === "execute" || mode === "validate" || mode === "analyze");
-  const reasoningActionScope = boundary && guardReasoningOnly ? JSON.stringify([
-      run.runId, run.attemptId, boundary, settings.provider, settings.baseUrl, settings.model, settings.toolProtocol, textEnvelope,
-    ]) : undefined;
-  const reuseReasoningFallback = !!reasoningActionScope && live.actionReasoningScope === reasoningActionScope;
-  // Only the compiler's observed verdict can retain a direct Execute's
-  // decoding preference across equivalent results or rejected actions.
+  const direct = !approvalKey && !compilerKey && !!input.directPhase;
+  const boundary = approvalKey ? ["approved-plan", approvalKey, mode] : compilerKey ? ["compiler", compilerKey]
+    : direct ? ["active-tools", input.directPhase, mode] : undefined;
+  const scope = boundary && guardReasoningOnly ? JSON.stringify([
+    run.sessionKey, run.sessionEpoch, run.turnId, run.runId, run.attemptId, boundary,
+    input.guidanceSequence, settings.provider, settings.baseUrl, settings.model, settings.reasoningEffort,
+    settings.toolProtocol, textEnvelope,
+  ]) : undefined;
+  if (!scope || live.reasoningObservationScope !== scope) {
+    live.consecutiveReasoningTruncations = 0;
+    live.reasoningObservationScope = scope;
+  }
+  const reuseReasoningFallback = !!scope && live.actionReasoningScope === scope;
+  // A single timeout on an ordinary tool request is only a local retry.
+  // Repeated stalls may carry the successful retry *after* tool admission.
+  // Each next result must earn continuation again (including recovery).
+  const reasoningActionScope = !direct || reuseReasoningFallback || live.consecutiveReasoningTruncations > 0
+    ? scope : undefined;
   if (!compilerKey || !reuseReasoningFallback) delete live.actionReasoningScope;
   return { guardReasoningOnly, reasoningActionScope, reuseReasoningFallback };
 }
@@ -293,12 +320,12 @@ export function runtimeV2ExecutionReasoningRequest(input: {
   readonly actionWindow?: RuntimeV2ProviderActionWindow | null;
   readonly consecutiveReasoningTruncations?: number;
 }): StreamSettings["reasoningRequest"] {
-  // Semantic rejection is not evidence of a reasoning/decoder failure. Only
-  // the request-local, output-limited retry below may disable reasoning.
+  // Semantic rejection is not evidence of a reasoning/decoder failure.
+  // A configured, explicit preference always wins over adaptive decoding.
   if (
     (input.consecutiveReasoningTruncations ?? 0) >= 2 &&
     input.providerSupportsReasoningToggle &&
-    input.configured !== "off"
+    input.configured === "auto"
   ) {
     return "off";
   }

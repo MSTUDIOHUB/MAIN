@@ -1,0 +1,275 @@
+/* Both renderers use this sheet. The paired web app has no Tailwind utilities. */
+:root {
+  --capsule-hit: 32px;
+  --capsule-action: 36px;
+  --capsule-stop: #c32e43;
+  --capsule-danger: #ff9ba5;
+  --capsule-danger-border: #ce6273;
+}
+:root[data-theme="light"] {
+  --capsule-stop: #c3263c;
+  --capsule-danger: #b01f32;
+  --capsule-danger-border: #d45b69;
+}
+
+.capsule-panel, .capsule-dialog {
+  border-radius: 16px;
+  border: 1px solid var(--surface-border);
+  background: var(--surface-2);
+  color: var(--surface-text);
+  box-shadow: 0 8px 24px #0002;
+  container: capsule / inline-size;
+  overflow-wrap: anywhere;
+}
+.capsule-panel > .execution-capsule-controls { padding: 16px; }
+.capsule-dialog {
+  margin: auto;
+  padding: 16px;
+  width: min(400px, calc(100% - 24px));
+  max-height: calc(100dvh - 32px);
+  font: inherit;
+  font-size: max(13px, var(--chat-font-size, 13px));
+  line-height: 1.55;
+  overscroll-behavior: contain;
+}
+.capsule-dialog::backdrop { background: #0007; }
+.capsule-tooltip {
+  position: fixed;
+  z-index: 10000;
+  max-width: min(310px, calc(100vw - 16px));
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--surface-3);
+  color: var(--surface-text-strong);
+  border: 1px solid var(--surface-border);
+  border-radius: 8px;
+  box-shadow: 0 3px 14px #0003;
+  pointer-events: none;
+  overflow-wrap: anywhere;
+}
+.capsule-stack, .execution-capsule-controls {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+  color: var(--surface-text);
+  font-weight: 400;
+  line-height: 1.55;
+  pointer-events: auto;
+}
+.capsule-stack[hidden] { display: none; }
+.capsule-stack > * { min-width: 0; }
+.capsule-heading, .capsule-actions, .capsule-pair, .capsule-tabs, .capsule-write, .capsule-consent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.capsule-heading { justify-content: space-between; }
+.capsule-heading .capsule-title { flex: 1; }
+.capsule-title, .capsule-stack .capsule-title {
+  font-size: max(1.08em, 14px);
+  line-height: 1.5;
+  font-weight: 600;
+  color: var(--surface-text-strong);
+  margin: 0;
+  min-width: 0;
+}
+.capsule-muted, .capsule-error {
+  color: var(--surface-text-muted);
+  font-size: max(.93em, 12px);
+  margin: 0;
+  white-space: pre-wrap;
+}
+.capsule-error { color: var(--capsule-danger); }
+.capsule-tabs, .capsule-actions, .capsule-pair { flex-wrap: wrap; max-width: 100%; }
+.capsule-actions {
+  padding-top: 12px;
+  border-top: 1px solid var(--surface-border-soft);
+  justify-content: space-between;
+}
+.capsule-actions:empty { display: none; }
+.capsule-pair, .capsule-actions > .theme-plan-primary:last-child {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+.capsule-actions button, .capsule-tabs button, .capsule-stack .capsule-option, .approval-dock .capsule-option,
+.capsule-stack .capsule-fold, .capsule-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--capsule-action);
+  padding: 6px 14px;
+  gap: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--surface-border);
+  color: var(--surface-text-strong);
+  border-radius: 9px;
+  font-size: inherit;
+  line-height: 1.4;
+  font-weight: 500;
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.capsule-actions button:hover:not(:disabled), .capsule-tabs button:hover:not(:disabled),
+.capsule-stack .capsule-fold:hover:not(:disabled) { background: var(--surface-3); }
+.capsule-actions .theme-plan-primary, .capsule-actions .theme-plan-primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, var(--accent), var(--accent-hover));
+  color: var(--accent-contrast);
+  border-color: transparent;
+  font-weight: 600;
+}
+.capsule-actions .theme-plan-primary:hover:not(:disabled) { filter: brightness(.94); }
+.capsule-actions button[data-action="stop"], .capsule-actions button[data-action="delete"] {
+  background: var(--capsule-stop);
+  color: white;
+  border-color: transparent;
+}
+.capsule-actions button[data-action="stop"] {
+  width: var(--capsule-action);
+  height: var(--capsule-action);
+  border-radius: 50%;
+  flex: none;
+  padding: 0;
+}
+button[data-action="stop"] svg { width: 18px; height: 18px; fill: currentColor; flex: none; }
+.capsule-actions button:is([data-action="stop"], [data-action="delete"]):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--capsule-stop) 86%, black);
+  color: white;
+}
+.capsule-stack .capsule-option, .approval-dock .capsule-option {
+  width: 100%;
+  min-height: 44px;
+  gap: 10px;
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--surface-1);
+  border-color: var(--surface-border-soft);
+  text-align: start;
+  justify-content: flex-start;
+  line-height: 1.55;
+}
+.capsule-option > span { min-width: 0; }
+.capsule-option > svg, .capsule-link svg { flex: none; width: 16px; height: 16px; }
+.capsule-stack .capsule-option:hover:not(:disabled), .approval-dock .capsule-option:hover:not(:disabled),
+.capsule-stack .capsule-option:has(:checked), .capsule-tabs button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+  border-color: var(--accent-subtle-border);
+  color: var(--surface-text-strong);
+}
+.capsule-number { color: var(--surface-text-muted); font-variant-numeric: tabular-nums; flex: none; }
+.capsule-tabs button { padding: 4px 9px; }
+.capsule-stack .capsule-fold {
+  min-height: var(--capsule-hit);
+  width: var(--capsule-hit);
+  height: var(--capsule-hit);
+  padding: 0;
+  flex: none;
+  background: transparent;
+  color: var(--surface-text-muted);
+  border-color: transparent;
+}
+.capsule-fold[aria-expanded="true"] > svg { transform: rotate(180deg); }
+.capsule-consent { min-height: var(--capsule-hit); cursor: pointer; width: fit-content; max-width: 100%; }
+:root:is([data-theme="dark"], [data-theme="black"]) :is(.capsule-consent, .capsule-option) input { color-scheme: dark; }
+.capsule-consent + p { margin: 4px 0 0 24px; }
+:is(.capsule-consent,.capsule-option) input { flex: none; width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+.capsule-write { padding-inline-start: 12px; gap: 10px; }
+.capsule-field {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--capsule-action);
+  padding: 8px 11px;
+  border: 1px solid var(--surface-border);
+  background: var(--surface-1);
+  color: var(--surface-text-strong);
+  border-radius: 9px;
+  font: inherit;
+  resize: vertical;
+}
+.capsule-field::placeholder { color: var(--surface-text-muted); }
+.capsule-facts { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 14px; }
+.capsule-facts dd { margin: 0; }
+.capsule-facts dt { color: var(--surface-text-muted); }
+.capsule-link {
+  padding-inline: 4px;
+  min-height: var(--capsule-hit);
+  font-size: max(12px, .93em);
+  color: var(--accent-light);
+  background: transparent;
+  border-color: transparent;
+}
+.capsule-link:hover { background: var(--accent-subtle); }
+:is(.capsule-actions, .capsule-stack, .approval-dock) button[data-action="reject"] {
+  color: var(--capsule-danger);
+  border: 1px solid var(--capsule-danger-border);
+  background: color-mix(in srgb, var(--capsule-stop) 8%, var(--surface-2));
+  font-weight: 600;
+}
+:is(.capsule-actions, .capsule-stack, .approval-dock) button[data-action="reject"]:hover:not(:disabled) {
+  color: var(--capsule-danger);
+  border-color: currentColor;
+  background: color-mix(in srgb, var(--capsule-stop) 16%, var(--surface-2));
+}
+:is(.capsule-stack, .capsule-actions, .approval-dock) button:disabled { cursor: not-allowed; opacity: .46; }
+:is(.capsule-stack,.capsule-actions,.approval-dock,.capsule-panel) :focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: 1px;
+}
+@container capsule (width < 480px) {
+  .capsule-panel > .execution-capsule-controls { padding: 12px; }
+  .capsule-actions, .capsule-pair { gap: 6px; }
+  .capsule-actions button:not([data-action="stop"]) { padding-inline: 11px; }
+  .capsule-stack .capsule-option, .approval-dock .capsule-option { padding: 8px 10px; gap: 8px; }
+  .capsule-facts { grid-template-columns: minmax(0,1fr); gap: 3px; }
+  .capsule-facts dt:not(:first-child) { margin-top: 6px; }
+  .capsule-decorative { display: none; }
+  .capsule-write { padding-inline-start: 10px; gap: 8px; }
+}
+@container capsule (width < 360px) {
+  .capsule-actions button:not([data-action="stop"]) { padding-inline: 9px; }
+}
+@media (pointer: coarse) {
+  :root { --capsule-hit: 44px; --capsule-action: 44px; }
+  .capsule-stack .capsule-field, .approval-dock .capsule-field { font-size: max(16px, 1em); }
+  .capsule-actions button { min-width: 44px; }
+}
+
+.capsule-actions[hidden] { display: none; }
+.capsule-plan-options { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.capsule-plan-label { flex: 1; }
+.capsule-plan-options svg:first-child { color: var(--accent); }
+.capsule-plan-options svg:last-child { color: var(--surface-text-muted); }
+.capsule-fold svg { width: 16px; height: 16px; }
+.capsule-approval-dialog {
+  margin: auto;
+  width: min(896px, calc(100% - 24px));
+  max-height: 85dvh;
+  padding: 0;
+  overflow-y: auto;
+  font-size: max(13px, var(--chat-font-size, 13px));
+}
+.capsule-approval-dialog::backdrop { background: #0008; }
+.capsule-approval-body header { gap: 6px; border-bottom: 1px solid var(--surface-border-soft); }
+.capsule-approval-body footer .capsule-error { width: 100%; }
+.capsule-notice { padding: 8px 12px; border: 1px solid; border-radius: 10px; font-size: max(12px, .93em); }
+.capsule-approval-body { display: flex; flex-direction: column; max-height: 84dvh; }
+.capsule-approval-body > * { padding: 16px; }
+.capsule-approval-text { min-height: 120px; overflow-y: auto; }
+.capsule-approval-body > :is(header,footer) { flex: none; }
+@container capsule (width < 480px) {
+  .capsule-approval-body > * { padding: 12px; }
+}
+@media (max-height: 600px) {
+  .capsule-approval-body { max-height: none; }
+  .capsule-approval-text { overflow: visible; }
+}

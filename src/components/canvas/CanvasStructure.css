@@ -203,3 +203,56 @@ p.structure-warning { margin-block: 4px 8px; }
 .structure-trail > span { font-size: 11px; margin-right: 4px; }
 .structure-trail > strong { margin: 0 auto 0 4px; }
 .canvas-workspace .structure-trail button { padding: 4px; color: var(--compute-accent); }
+
+.structure-domain-switch {
+  display: flex; align-items: center; gap: 2px; padding: 2px;
+  background: var(--structure-panel); border: 1px solid var(--surface-border); border-radius: 8px;
+}
+.canvas-workspace .structure-domain-switch button { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
+.canvas-workspace .structure-domain-switch button[aria-pressed=true] {
+  color: var(--compute-accent); background: var(--compute-tint); border-color: var(--structure-wire);
+}
+.structure-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.structure-tags span {
+  font-size: 10px; padding: 2px 6px; border-radius: 999px;
+  color: var(--compute-accent); background: var(--compute-tint);
+}
+.structure-health { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.structure-broken-list { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow: auto; }
+.canvas-workspace .structure-broken-item {
+  width: 100%; justify-content: flex-start; gap: 8px; padding: 5px 8px;
+  background: var(--surface-1); border: 1px solid color-mix(in srgb, #ea9537 32%, var(--surface-border));
+}
+.structure-broken-item b {
+  flex: none; font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
+  color: color-mix(in srgb, #ea9537 78%, var(--surface-text));
+  background: color-mix(in srgb, #ea9537 14%, transparent);
+}
+.structure-broken-item span { flex: none; font-size: 11px; color: var(--surface-text-strong); }
+.structure-broken-item small { font-size: 11px; color: var(--surface-text-muted); }
+.structure-letter[data-kind=doc] {
+  font-size: 9px; letter-spacing: -.02em;
+  color: var(--structure-teal); background: color-mix(in srgb, var(--structure-teal) 14%, transparent);
+}
+.structure-letter[data-kind=code] {
+  font-size: 9px;
+  color: color-mix(in srgb, #5799f8 82%, var(--surface-text));
+  background: color-mix(in srgb, #5799f8 14%, transparent);
+}
+.structure-letter[data-kind=autoload] {
+  color: color-mix(in srgb, #ea9537 82%, var(--surface-text));
+  background: color-mix(in srgb, #ea9537 14%, transparent);
+}
+.structure-letter[data-kind=script] {
+  font-size: 10px;
+  color: color-mix(in srgb, #478cbf 88%, var(--surface-text));
+  background: color-mix(in srgb, #478cbf 15%, transparent);
+}
+.structure-letter[data-kind=scene] {
+  color: var(--structure-teal);
+  background: color-mix(in srgb, var(--structure-teal) 14%, transparent);
+}
+.structure-letter[data-kind=module] {
+  color: color-mix(in srgb, #5799f8 82%, var(--surface-text));
+  background: color-mix(in srgb, #5799f8 14%, transparent);
+}

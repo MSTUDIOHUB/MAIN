@@ -122,7 +122,7 @@ test("validateRuntimeV2TurnTasksSubmission validates bounds, normalizes aliases,
   assert.equal(valid.tasks[1].status, "in_progress");
 });
 
-test("deriveRuntimeV2TurnTasks replays update_tasks receipts and settles active tasks on terminal success", () => {
+test("deriveRuntimeV2TurnTasks replays update_tasks receipts and does not manufacture evidence on terminal success", () => {
   let ordinal = 0;
   let aggregate = null;
   const turn = {
@@ -228,7 +228,7 @@ test("deriveRuntimeV2TurnTasks replays update_tasks receipts and settles active 
   });
 
   const finishedTasks = deriveRuntimeV2TurnTasks(aggregate, "zh");
-  assert.deepEqual(finishedTasks.map((t) => t.status), ["completed", "completed", "completed"]);
+  assert.deepEqual(finishedTasks.map((t) => t.status), ["completed", "needs_attention", "needs_attention"]);
 });
 
 test("a model's assigned tasks are visible without a second checklist and cannot authorize or complete parent work", () => {
@@ -443,7 +443,7 @@ test("hasPendingRuntimeV2ImplementationTasks holds phase in acting until explici
 });
 
 test("deriveRuntimeV2TurnTasks and buildTurnTaskProgressModel settle lingering in_progress tasks on partial, canceled, and error turns", () => {
-  for (const [resultKind, expectedActiveStatus] of [["partial", "pending"], ["canceled", "pending"], ["error", "failed"]]) {
+  for (const [resultKind, expectedActiveStatus] of [["partial", "needs_attention"], ["canceled", "canceled"], ["error", "failed"]]) {
     let ordinal = 0;
     let aggregate = null;
     const turn = {
@@ -524,7 +524,7 @@ test("deriveRuntimeV2TurnTasks and buildTurnTaskProgressModel settle lingering i
   });
   assert.notEqual(cardModel.overallStatus, "in_progress");
   assert.equal(cardModel.items[0].statusReason, undefined);
-  assert.equal(cardModel.items[1].status, "pending");
+  assert.equal(cardModel.items[1].status, "needs_attention");
   assert.equal(cardModel.items[1].statusReason, "Turn stopped before this task ran");
   assert.equal(cardModel.items[2].statusReason, "Command failed: npm test");
   assert.equal(cardModel.items[3].statusReason, "Verification check is blocked or unavailable");
@@ -532,7 +532,7 @@ test("deriveRuntimeV2TurnTasks and buildTurnTaskProgressModel settle lingering i
 
   // Also check localized terminal reasons for canceled / partial / error turns in deriveRuntimeV2TurnTasks.
   for (const [resultKind, expectedZh, expectedEn] of [
-    ["canceled", "本轮已停止，未继续执行", "Turn stopped before this task ran"],
+    ["canceled", "本轮已停止，未继续执行", "Turn stopped before this task finished"],
     ["partial", "本轮部分交付结束，此项尚未完成", "Turn ended with partial delivery"],
     ["error", "本轮执行出错中断", "Turn stopped due to an execution error"],
   ]) {
@@ -752,4 +752,21 @@ test("stale pre-edit advisory update_tasks releases once provider submits post-m
     },
   });
   assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), true);
+});
+
+test("a focused task cannot erase a blocker or inflate the completion bar", () => {
+  const statuses = ["completed", "applied", "blocked", "partial", "failed", "needs_attention", "skipped", "canceled", "no_change"];
+  const tasks = statuses.map(status => ({ id: status, text: status, status }));
+  for (const currentPlanTaskId of statuses) {
+    const model = buildTurnTaskProgressModel({ tasks, currentPlanTaskId, isLive: true });
+    assert.deepEqual(model.items.map(item => item.status), statuses);
+    assert.equal(model.completedCount, 1);
+    assert.equal(model.progressPercent, 11);
+    assert.equal(model.skippedCount, 1);
+    assert.equal(model.attentionCount, 1);
+    assert.equal(normalizeStudioHexStatus(currentPlanTaskId), currentPlanTaskId);
+  }
+  const allApplied = buildTurnTaskProgressModel({ tasks: [tasks[1]], turnStatus: "partial" });
+  assert.equal(allApplied.progressPercent, 0);
+  assert.equal(allApplied.overallStatus, "applied");
 });

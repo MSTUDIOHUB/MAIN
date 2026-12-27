@@ -1,0 +1,52 @@
+.session-collaboration {
+  --collab-done: #5bcda4;
+  --collab-active: #b4a5ff;
+  --collab-attention: #ecb569;
+  color: var(--surface-text);
+}
+html[data-theme=light] .session-collaboration {
+  --collab-done: #097552;
+  --collab-active: #6550be;
+  --collab-attention: #9d5807;
+}
+.collaboration-member[aria-pressed=true] {
+  color: var(--collab-active);
+  background: color-mix(in srgb, var(--collab-active) 12%, transparent);
+}
+.member-view {
+  background: var(--surface-1);
+  color: var(--surface-text);
+  border-left: 1px solid var(--surface-border);
+  z-index: 35;
+  width: clamp(320px, 28vw, 438px);
+  height: 100%;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+}
+.member-view dialog {
+  position: fixed;
+  margin: 0 0 0 auto;
+  inset: 0;
+  height: 100dvh;
+  max-height: 100dvh;
+  width: calc(100vw - var(--member-sidebar, 0px));
+  max-width: 100vw;
+  background: var(--surface-1);
+  color: var(--surface-text);
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--surface-border);
+}
+.member-view dialog::backdrop { background: rgb(0 0 0 / 0.24); }
+.member-view button:focus-visible, .session-collaboration summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (max-width: 960px) {
+  .member-view { position: fixed; right: 0; top: 0; max-width: 100vw; box-shadow: -16px 0 32px #0002; }
+  .member-view dialog {width: 100vw;}
+}
+@media (pointer: coarse) {
+  .collaboration-member { min-height: 42px; }
+}

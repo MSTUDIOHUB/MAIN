@@ -1859,23 +1859,41 @@ export function loadProjectSessionPage(
   });
 }
 
-export function deleteProjectSession(workspace: string, sessionId: number | string): Promise<any[]> {
+export function setTemporaryCollaborationDrafts(count: number, english: boolean): Promise<void> {
+  return invoke<void>("set_temporary_collaboration_drafts", { count, english });
+}
+
+export interface SessionDeleteMember { sessionId: string; revision: number; epoch: string }
+
+export function deleteProjectSession(workspace: string, sessionId: number | string, guard?: {
+  expectedRevision: number; expectedEpoch: string; isCurrent: () => boolean;
+  expectedMembers?: SessionDeleteMember[];
+}): Promise<any[]> {
   const ownerKey = projectSessionOwnerKey(workspace, sessionId);
-  return projectSessionMutations.delete(ownerKey, async () => {
-    const sessions = await invoke<any[]>("delete_project_session", { workspace, sessionId });
-    clearProjectSessionRevision(ownerKey);
+  const keys = [ownerKey, ...(guard?.expectedMembers ?? []).map(row => projectSessionOwnerKey(workspace, row.sessionId))];
+  const remove = async () => {
+    if (guard && !guard.isCurrent()) throw new Error("Session changed before deletion.");
+    const sessions = await invoke<any[]>("delete_project_session", { workspace, sessionId,
+      ...(guard && { expectedRevision: guard.expectedRevision, expectedEpoch: guard.expectedEpoch }),
+      ...(guard?.expectedMembers && { expectedMembers: guard.expectedMembers }),
+    });
+    keys.forEach(key => clearProjectSessionRevision(key));
     rememberProjectSessionList(workspace, sessions);
     return sessions;
-  });
+  };
+  return guard?.expectedMembers
+    ? projectSessionMutations.deleteGroup(keys, remove)
+    : projectSessionMutations.delete(ownerKey, remove);
 }
 
 export function clearProjectSessions(
   workspace: string,
   sessionIds: readonly (number | string)[] = [],
+  expectedSessions?: SessionDeleteMember[],
 ): Promise<void> {
   const ownerKeys = sessionIds.map((sessionId) => projectSessionOwnerKey(workspace, sessionId));
   return projectSessionMutations.clear(workspace, ownerKeys, async () => {
-    await invoke<void>("clear_project_sessions", { workspace });
+    await invoke<void>("clear_project_sessions", { workspace, ...(expectedSessions && { expectedSessions }) });
     clearWorkspaceProjectSessionRevisions(workspace);
   });
 }
@@ -2090,8 +2108,8 @@ export function knowledgeSetEmbeddingConfig(input: {
   return invoke<KnowledgeEmbeddingConfigView>("knowledge_set_embedding_config", input);
 }
 
-export function knowledgeGenerateEmbeddings(kbId: string, force = false): Promise<KnowledgeBase> {
-  return invoke<KnowledgeBase>("knowledge_generate_embeddings", { kbId, force });
+export function knowledgeGenerateEmbeddings(kbId: string, force: boolean, expectedConfig: KnowledgeEmbeddingConfigView): Promise<KnowledgeBase> {
+  return invoke<KnowledgeBase>("knowledge_generate_embeddings", { kbId, force, expectedConfig });
 }
 
 export function knowledgeRebuildBase(kbId: string): Promise<KnowledgeBase> {
@@ -2156,7 +2174,7 @@ export function deletePlanFiles(scope: {
 }
 
 export async function runUnityEditorOperation(
-  command: "canvas_run_editmode" | "unity_create_scene" | "unity_compile_project" | "unity_probe_editor" | "unity_cli_catalog" | "unity_cli_console" | "unity_official_mcp" | "unity_test_project" | "capture_unity_game_view",
+  command: "canvas_run_editmode" | "canvas_run_js_tests" | "canvas_run_godot_tests" | "unity_create_scene" | "unity_compile_project" | "unity_probe_editor" | "unity_cli_catalog" | "unity_cli_console" | "unity_official_mcp" | "unity_test_project" | "capture_unity_game_view",
   args: Record<string, unknown>,
   signal: AbortSignal,
   deadlineAt: number,

@@ -10,7 +10,10 @@
 
 | 看到的现象 | 先查什么 | 相关回归 |
 | --- | --- | --- |
+| `/协作` 没有分派、成员等待、停止后恢复或手机端预览异常 | [多会话协作与日志](SESSION_COLLABORATION.md) | [分工和权限](../tests/node/session-collaboration.test.mjs)和[模拟交接](../tests/e2e/sessionCollaborationFlow.ts) |
 | 手机网页配对、局域网直连、跨屏会话、远程授权或通知异常 | [网页工作台与排查清单](REMOTE_CONTROL.md)和[中继部署](../cloud-gateway/remote-relay/CLOUDFLARE_SETUP_ZH.md) | [局域网联调](../src-tauri/src/remote_lan_test.rs)和[云中继联调](../remote-web/tests/relay-workspace.test.mjs) |
+| 远程或后台会话调用 `create_workspace_session` 返回成功但新会话消失或列表不可见 | [单会话动作绑定](../src/store/sessionActionPort.ts)是否将跨会话操作委托给根 Store，以及[启动核验](../src/store/useAppStore.ts)是否确认会话与运行所有权已注册 | [自控与跨会话](../tests/node/main-self-control.test.mjs) |
+| 回合中途 KV 前缀缓存突然失效、输入 token 飙升或工具被中途增删 | 检查[思维历史重放](../src/lib/openAiChatReplay.ts)、[上下文锚点追加](../src/store/runtimeV2/executionProviderAnchors.ts)、[尾部动态工具](../src/store/runtimeV2/executionProviderTools.ts)与[请求 `tool_choice`](../src/store/runtimeV2/executionProviderRequest.ts) | [原生工具历史](../tests/node/streaming-native-tool-history.test.mjs) |
 | 讨论变成写入，或要求实施却被要求先做计划 | [意图接纳](../src/store/workspaceComposerIntentAdmission.ts)和[预检](../src/lib/intentPreflight.ts)是否保留本轮目标和限制 | [预检权限](../tests/node/intent-preflight-authority.test.mjs) |
 | 只读分析反复查找，全局聊天有答案却不结束 | [只读推进](../src/lib/runtime-v2/readOnlyProgress.ts)是否识别新证据，[回答选择](../src/lib/runtime-v2/providerAnswer.ts)是否接受了完整回答 | [只读流程](../tests/node/runtime-v2-read-only.test.mjs) |
 | 模型找不到工具，或工具可见却执行不了 | 分开检查[本次请求的工具目录](../src/store/runtimeV2/executionProviderTools.ts)、[按需发现](../src/lib/toolSearch.ts)和[实际授权](../src/store/runtimeV2/executionAuthorization.ts) | [工具可用性](../tests/node/runtime-v2-workspace-tool-availability.test.mjs) |
@@ -30,6 +33,7 @@
 
 ## 按需深入
 
+- **界面设计**　[面板设计与开发指南](PANEL_DESIGN_GUIDE.md)涵盖 Capsule、弹窗、按钮语义和手机窄屏适配。
 - **对话与执行**　[语义路由](SEMANTIC_INTENT_ROUTING.md) · [回合生命周期](RUNTIME_LIFECYCLE.md) · [会话持久化](SESSION_PERSISTENCE.md) · [受信任执行](TRUSTED_EXECUTION.md)
 - **项目与工具**　[项目基线和规则](PROJECT_INIT_BASELINE_DESIGN_ZH.md) · [全局技能包](GLOBAL_SKILL_PACKAGES.md) · [Unity 工作流](UNITY_CLI_SKILL_WORKFLOW.md) · [AIMAX 网关](../cloud-gateway/aimax/README.md)
 - **运行时评估**　[Runtime v3 改动、实测与回退](RUNTIME_V3.md) · [本地对照方法](../tests/fixtures/runtime-comparison/README.md)

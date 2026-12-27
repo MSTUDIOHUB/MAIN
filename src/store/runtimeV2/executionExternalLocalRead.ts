@@ -1,3 +1,4 @@
+import { captureMainReviewTarget, type MainReviewTarget } from "./executionMainReview";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import type {
   RuntimeV2Command,
@@ -14,11 +15,17 @@ import {
 import { requestRuntimeV2ToolPermission } from "./executionToolPermission";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { getShellPermissionCommandForTool } from "../../lib/shellAutoApproval";
+import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { dismissRuntimeV2UnityOfficialMcpOffer } from "./executionUnityOfficialMcp";
 import { isTrustedValidationPreflightRejection, TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE, TRUSTED_VALIDATION_PREFLIGHT_REASON } from "./executionValidationCommand";
 
 const shellDenialRecovery = new Map([
+  ["trusted_execution::CommandSubstitution", {
+    code: "trusted_execution_rejected",
+    en: "Run the inner command separately and use its returned value as a literal argument.",
+    zh: "先单独执行内部命令，再将返回值作为字面量参数传入。",
+  }],
   ["trusted_execution::PathnameExpansion", {
     code: "shell_pathname_expansion",
     en: 'Reuse exact paths from earlier results. For filename patterns use glob_search or pass a quoted pattern to find -name, such as "*.hlsl". Use grep_search for text.',
@@ -31,13 +38,13 @@ const shellDenialRecovery = new Map([
   }],
   ["trusted_execution::WorkspacePathEscape", {
     code: "shell_workspace_path_escape",
-    en: "Search the exact workspace-relative directory already identified. For project dependencies, reuse the resolved package path inside the workspace. Use run_isolated_test for disposable probes when available.",
-    zh: "在已确定的工作区相对目录内查询。调查项目依赖时复用工作区内实际解析的包路径。如需一次性测试，可选用工具列表中的 run_isolated_test。",
+    en: "Paths resolve relative to the effective cwd (the workspace root '.' when cwd is omitted). Use workspace-relative paths that remain inside the workspace from the effective cwd (or run from the workspace root '.'). For project dependencies, reuse the resolved package path inside the workspace. Use run_isolated_test for disposable probes when available.",
+    zh: "命令中的路径相对于当前生效的 cwd 解析（未指定 cwd 时默认为工作区根目录 '.'）。请使用在当前生效 cwd 下仍留在工作区内的工作区相对路径（或改从工作区根目录 '.' 运行）。调查项目依赖时复用工作区内实际解析的包路径。如需一次性测试，可选用工具列表中的 run_isolated_test。",
   }],
   ["trusted_execution::VariableExpansion", {
     code: "shell_variable_expansion",
-    en: "Avoid shell variables or exit-code expansion (such as $VAR or $?). Use literal arguments and check tool exitCode directly.",
-    zh: "不要使用 Shell 变量或退出码展开（如 $VAR 或 $?），请传入字面量参数并直接读取工具返回的 exitCode。",
+    en: "run_command already captures and returns the exit code automatically, so appending $? (or using shell variables like $VAR) is unnecessary and disallowed. Re-run with literal arguments without $? or variable expansion.",
+    zh: "run_command 会自动捕获并返回退出码，无需也不允许追加 $? 或使用 Shell 变量（如 $VAR）。请去掉 $? 与变量展开，改用字面量参数直接执行。",
   }],
   ["trusted_execution::Newline", {
     code: "shell_multiline_command",
@@ -68,6 +75,7 @@ export type RuntimeV2ToolAuthorizationResolution =
   | {
       readonly allowed: true;
       readonly authorization: RuntimeV2ToolAuthorizationResult;
+      readonly mainReview?: MainReviewTarget;
     }
   | {
       readonly allowed: false;
@@ -89,6 +97,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   readonly signal?: AbortSignal;
 }): Promise<RuntimeV2ToolAuthorizationResolution> {
   input.signal?.throwIfAborted();
+  let mainReview: MainReviewTarget | undefined;
   let authorization = await authorizeToolForCurrentTurn(
     input.ports,
     input.toolName,
@@ -117,6 +126,8 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
         ),
       };
     }
+    mainReview = await captureMainReviewTarget(input.toolName, input.args, input.ports.context.runWorkspace ?? "", input.ports.get);
+    input.signal?.throwIfAborted();
     const review = await requestRuntimeV2ToolPermission({
       ports: input.ports,
       command: input.command,
@@ -226,7 +237,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
     }
   }
   if (authorization.allowed) {
-    return { allowed: true, authorization };
+    return { allowed: true, authorization, ...(mainReview ? { mainReview } : {}) };
   }
 
   const matchedRule = authorization.shellPermissionDecision?.matchedRule || "";
@@ -252,15 +263,33 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
         (trustedShellPreflight ? TRUSTED_VALIDATION_PREFLIGHT_REASON : undefined) ||
         (deniedBeforeValidation ? "shell_validation_policy_denied" : undefined)
   );
+  const zh = input.ports.context.phaseLanguage === "zh";
+  const hasExplicitCwd = [input.args.cwd, input.args.workdir, input.args.Cwd]
+    .some((value) => typeof value === "string" && value.trim().length > 0);
+  const effectiveCwd = getShellToolCwd(input.args);
+  const effectiveCwdNote = input.toolName === "run_command" && correction?.code === "shell_workspace_path_escape"
+    ? effectiveCwd === "."
+      ? zh
+        ? hasExplicitCwd
+          ? '当前生效 cwd："."（工作区根目录）。'
+          : '当前生效 cwd："."（未指定 cwd，默认为工作区根目录）。'
+        : hasExplicitCwd
+          ? 'Effective cwd: "." (workspace root).'
+          : 'Effective cwd: "." (workspace root; cwd was omitted).'
+      : zh
+        ? `当前生效 cwd：${JSON.stringify(effectiveCwd.slice(0, 160))}。`
+        : `Effective cwd: ${JSON.stringify(effectiveCwd.slice(0, 160))}.`
+    : undefined;
   const content = [
     authorization.invalidInputReason ? `TOOL_NOT_EXECUTED: ${authorization.reason}`
       : rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`
       : `TOOL_BLOCKED: ${authorization.reason || `${input.toolName} is not authorized for this Turn.`}`,
     rejectedBeforeValidation ? undefined : explicitPath
-      ? input.ports.context.phaseLanguage === "zh"
+      ? zh
         ? "请使用本机绝对路径，工作目录填入 cwd，避免在命令中切换目录、使用 ~、变量或 ..。"
         : "Use literal absolute local paths and set cwd directly. Avoid cd, ~, variables and .. in the command."
       : correction?.[input.ports.context.phaseLanguage],
+    rejectedBeforeValidation ? undefined : effectiveCwdNote,
   ].filter(Boolean).join("\n");
   recordToolResultHistory({
     ports: input.ports,

@@ -9,6 +9,12 @@ import type { SubagentRunRecord } from "../subagents";
 import type { LocalReasoningEffort, LocalReasoningMode, OpenAiReasoningEffort } from "../cloudProtocol";
 export type { RemoteEngineManualBinding, RemoteEngineManualPreset, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./workbench";
 
+import type {
+  ValidationVisualFactTone,
+  ValidationVisualSourceKind,
+  ValidationVisualStatus,
+} from "../validationVisual";
+
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_MAX_FRAME_BYTES = 128 * 1024;
 export const REMOTE_MAX_ONLINE_PHONES = 5;
@@ -212,6 +218,19 @@ export interface RemoteTurnDisplay {
   };
 }
 
+export interface RemoteValidationVisual {
+  id: string;
+  source: ValidationVisualSourceKind;
+  status: ValidationVisualStatus;
+  title: string;
+  summary?: string;
+  screenshotPath?: string;
+  dimensions?: { width: number; height: number };
+  facts?: Array<{ id: string; label: string; value: string; tone?: ValidationVisualFactTone }>;
+  diagnostics?: string[];
+  thumbnailDataUrl?: string;
+}
+
 export interface RemoteTaskBlock {
   id: number;
   type: "user" | "agent" | "tool" | "thought" | "progress" | "system" | "jobList";
@@ -232,6 +251,7 @@ export interface RemoteTaskBlock {
   diff?: RemoteDiffPreview;
   jobs?: RemoteJobItem[];
   variant?: string;
+  validationVisual?: RemoteValidationVisual;
   duration?: number;
   isGuidance?: boolean;
   contextItems?: Array<{
@@ -434,7 +454,37 @@ export type RemoteActionRequest =
       identity: RemoteUserChoiceIdentity;
     };
 
+export interface RemoteCollaborationMember {
+  id: number;
+  epoch: string;
+  batchId: string;
+  startedAt: number;
+  title: string;
+  state: keyof typeof import("../sessionCollaborationUI").memberLabels;
+  revision?: number;
+}
+
+export interface RemoteCollaboration {
+  active?: boolean;
+  temporary?: boolean;
+  members: RemoteCollaborationMember[];
+  resume?: { turnId: string; checklist: boolean; remaining: number; drafts: number; applied: number;
+    state?: "stopping" | "stopped" | "paused"; uncertain?: number };
+  approvals?: { memberId: number; requestId: string; tool: string; target: string }[];
+}
+
+export interface RemoteMemberPreview {
+  title: string;
+  targets: string[];
+  report?: string;
+  previousReports?: { message: string; blocked: boolean }[];
+  activity: { kind: "agent" | "tool" | "user"; text: string }[];
+  drafts: { path: string; before?: string; after: string }[];
+  truncated: boolean;
+}
+
 export interface RemoteSessionSummary {
+  collaboration?: RemoteCollaboration;
   id: number;
   title: string;
   forkedFromId?: number;
@@ -590,6 +640,8 @@ export interface RemoteCommandAckPayload {
   code?: string;
   message?: string;
   disposition?: string;
+  preview?: RemoteMemberPreview;
+  deletion?: { reviewId: string; members: number; drafts: string[]; draftCount: number; batches: number; uncertain: number };
 }
 
 export interface RemoteEpochKeyUpdatePayload {
@@ -628,6 +680,7 @@ export type RemoteAppPhoneToDesktop =
       explicitIntent?: "chat" | "plan" | "execute";
       webSearchEnabled?: boolean;
       preferSubagents?: boolean;
+      sessionCollaboration?: boolean;
       knowledgeReferences?: { kbId: string; indexRevision: string }[];
       images?: string[];
       contextMentions?: string[];
@@ -663,7 +716,15 @@ export type RemoteAppPhoneToDesktop =
   | { type: "pin_workspace"; commandId: string; workspaceKey: string; pinned: boolean }
   | { type: "rename_session"; commandId: string; target: RemoteSessionTarget; title: string }
   | { type: "fork_session"; commandId: string; target: RemoteSessionTarget; turnId?: string }
-  | { type: "delete_session"; commandId: string; target: RemoteSessionTarget; confirmed: true }
+  | { type: "delete_session"; commandId: string; target: RemoteSessionTarget; confirmed: true;
+      reviewId?: string; discardDrafts?: boolean }
+  | ({ type: "session_collaboration"; commandId: string; target: RemoteSessionTarget } & (
+    | { action: "preview"; memberId: number; memberEpoch: string; batchId: string; full: boolean }
+    | { action: "enable"; run: RemoteCanonicalRunIdentity }
+    | { action: "resume" | "recheck_stop"; turnId: string }
+    | { action: "review_delete" }
+    | { action: "member_permission"; memberId: number; requestId: string; allow: boolean }
+  ))
   | {
       type: "tool_permission_decision";
       commandId: string;
@@ -675,6 +736,7 @@ export type RemoteAppPhoneToDesktop =
       commandId: string;
       decision: "approve" | "revise" | "reject";
       approvalChoice?: string;
+      sessionCollaboration?: boolean;
       feedback?: string;
       identity: RemotePlanReviewIdentity;
     }

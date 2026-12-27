@@ -1,7 +1,6 @@
 import type { TaskBlock } from "../taskTypes";
 import type { IntentPreflightDiagnostic } from "../intentPreflight";
 import type { AttachedFile } from "../attachments";
-import type { FeishuRemoteContext } from "../remoteContextTypes";
 import {
   GLOBAL_CHAT_KEY,
   resolveSessionRuntimeKey,
@@ -149,11 +148,6 @@ export function buildSubmitInputEnvelope(params: {
   const mentionSnapshot = options.contextMentionsSnapshot ?? state.contextMentions;
   const attachedFilesSnapshot = options.attachedFilesSnapshot ?? state.attachedFiles;
   const knowledgeReferencesSnapshot = options.knowledgeReferencesSnapshot || [];
-  const remoteFeishu = options.remoteFeishu || (
-    state.feishuLinkedSessionId === state.currentSessionId && state.feishuLinkedContext
-      ? state.feishuLinkedContext
-      : undefined
-  );
   const currentMainModeKey = state.selectedMainModeKey;
   const languageResolutionInput = text;
   const systemLanguage = state.config.language === "en" ? "en" : "zh";
@@ -175,7 +169,6 @@ export function buildSubmitInputEnvelope(params: {
     mentionSnapshot,
     attachedFilesSnapshot,
     knowledgeReferencesSnapshot,
-    remoteFeishu,
     hasSupplementalInput: mentionSnapshot.length > 0 || attachedFilesSnapshot.length > 0 || knowledgeReferencesSnapshot.length > 0,
     currentMainModeKey,
     languageResolutionInput,
@@ -350,7 +343,6 @@ export interface SubmitInputEnvelopeOptions {
   contextMentionsSnapshot?: string[];
   attachedFilesSnapshot?: Array<AttachedFile | string>;
   knowledgeReferencesSnapshot?: readonly import("../knowledgeReferences").KnowledgeReference[];
-  remoteFeishu?: FeishuRemoteContext;
 }
 
 export interface SubmitInputEnvelopeState {
@@ -360,8 +352,6 @@ export interface SubmitInputEnvelopeState {
   attachedFiles: Array<AttachedFile | string>;
   currentWorkspace?: string | null;
   currentSessionId?: number | null;
-  feishuLinkedSessionId?: number | null;
-  feishuLinkedContext?: FeishuRemoteContext | null;
   preferredResponseLanguage: "zh" | "en";
   workspaceContentVersion: number;
   config: {
@@ -381,7 +371,6 @@ export interface SubmitInputEnvelope {
   mentionSnapshot: string[];
   attachedFilesSnapshot: Array<AttachedFile | string>;
   knowledgeReferencesSnapshot: readonly import("../knowledgeReferences").KnowledgeReference[];
-  remoteFeishu?: FeishuRemoteContext;
   hasSupplementalInput: boolean;
   currentMainModeKey: MainModeKey;
   languageResolutionInput: string;
@@ -1832,21 +1821,11 @@ export function resolveSubmitPreflightEffectAction<
       }
     }
   }
-  const openWorkspaceFlexiblePromote =
-    params.effect.request.hasWorkspace === true &&
-    params.effect.originalMainModeKey === "main_mode" &&
-    !params.effect.request.explicitIntent &&
-    !!params.preflight &&
-    !params.preflight.planContinuation &&
-    !params.preflight.preparedChatAnswer &&
-    !params.preflight.needsUserChoice &&
-    params.preflight.intent === "analyze" &&
-    !params.preflight.semantic?.forbiddenCapabilities?.includes("workspace_write") &&
-    params.preflight.semantic?.answerFormat !== "canvas";
+  // Keep the admitted intent. The presence of a workspace and the absence
+  // of an explicit ban do not turn an investigation into implementation.
   const effectivePreflight = params.preflight
     ? {
         ...params.preflight,
-        ...(openWorkspaceFlexiblePromote ? { intent: "execute" as const } : {}),
         planContinuation,
         ...(params.effect.request.hasWorkspace ? { needsUserChoice: false } : {}),
       }

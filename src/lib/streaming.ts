@@ -59,6 +59,7 @@ import {
   readOpenAiChatAssistantReplay,
   resolveKimiReasoningEffort,
   resolveOpenAiChatConnectionIdentity,
+  resolveOpenAiCloudCapabilities,
   shouldProjectOpenAiThinkingHistory,
   supportsOpenAiThinkingToggle,
   type OpenAiChatAssistantReplay,
@@ -68,6 +69,7 @@ import { classifyProviderRequestFailure, createProviderHttpError } from "./provi
 import { beginProviderUsageAttempt, tokenCount, type ProviderTokenUsage, type ProviderUsageOwner } from "./providerTokenUsage";
 import { isNativeToolCompatibilityErrorMessage, isProviderCompatibilityErrorMessage, isRequiredToolChoiceCompatibilityErrorMessage, normalizeOpenAiNativeToolPreambles, PROVIDER_COMPATIBILITY_TAG } from "./providerCompatibility";
 import { sanitizeAssistantDisplayContent } from "./sanitize";
+import { createNativeToolRepetitionGuard } from "./nativeToolRepetition";
 import {
   detectVisibleTextRepetition,
   type VisibleTextRepetitionMatch,
@@ -207,6 +209,10 @@ export interface StreamRequestOptions {
   /** Limit decoded reasoning before the first semantic body or tool action.
    * The clock begins on reasoning, not on dispatch or connection traffic. */
   reasoningOnlyTimeoutMs?: number;
+  /** Optional live resolver for the reasoning-only budget. Callers re-derive it
+   * from current lane concurrency and the remaining deadline, so a request
+   * admitted alone is not judged by a solo budget after siblings join. */
+  resolveReasoningOnlyTimeoutMs?: () => number | undefined;
   /** Cancel a decision that emits excessive visible/hidden prose before any
    * structured action. Tool arguments are unaffected once a call begins. */
   actionOnlyCharLimit?: number;
@@ -488,11 +494,63 @@ export function isStreamOutputLimited(input: {
     input.clientStopReason === "action_char_limit";
 }
 
-function createReasoningOnlyTimer(timeoutMs: number | undefined, onTimeout: () => void) {
+/** Time-limits reasoning that has produced neither text nor a tool call.
+ * The elapsed share of the budget is accumulated, so a budget that grows or
+ * shrinks mid-stream (lane contention, deadline) rescales the remaining wait
+ * instead of restarting or firing at a stale value. */
+export function createReasoningOnlyTimer(
+  timeoutMs: number | undefined,
+  onTimeout: () => void,
+  options: {
+    readonly resolveTimeoutMs?: () => number | undefined;
+    readonly now?: () => number;
+  } = {},
+) {
+  const nowFn = options.now ?? Date.now;
+  const validBudget = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+  const currentBudgetMs = () =>
+    validBudget(options.resolveTimeoutMs?.()) ?? validBudget(timeoutMs);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let started = false;
+  let lastUpdatedAt = 0;
+  let consumedFraction = 0;
+  let scheduledBudgetMs: number | undefined;
+  let fired = false;
   const clear = () => {
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
+    started = false;
+    lastUpdatedAt = 0;
+    consumedFraction = 0;
+    scheduledBudgetMs = undefined;
+  };
+  const fire = () => {
+    fired = true;
+    clear();
+    onTimeout();
+  };
+  const charge = (now: number, budgetMs: number) => {
+    const elapsed = Math.max(0, now - lastUpdatedAt);
+    consumedFraction += elapsed / Math.max(scheduledBudgetMs ?? budgetMs, budgetMs);
+    lastUpdatedAt = Math.max(lastUpdatedAt, now);
+  };
+  const arm = (budgetMs: number, armedAt: number) => {
+    if (timer !== undefined) clearTimeout(timer);
+    scheduledBudgetMs = budgetMs;
+    const delayMs = Math.max(1, Math.ceil(Math.max(0, 1 - consumedFraction) * budgetMs));
+    const dueAt = armedAt + delayMs;
+    timer = setTimeout(() => {
+      if (fired || !started) {
+        timer = undefined;
+        return;
+      }
+      const latest = currentBudgetMs() ?? budgetMs;
+      const now = Math.max(nowFn(), dueAt);
+      charge(now, latest);
+      if (consumedFraction >= 1 - 1e-9) fire();
+      else arm(latest, now);
+    }, delayMs);
   };
   return {
     observe(input: {
@@ -501,14 +559,37 @@ function createReasoningOnlyTimer(timeoutMs: number | undefined, onTimeout: () =
       readonly toolCalls: Iterable<StreamedToolCall>;
       readonly finished: boolean;
     }) {
-      if (!timeoutMs || !Number.isFinite(timeoutMs) || timeoutMs < 0) return;
+      if (!options.resolveTimeoutMs && (!timeoutMs || !Number.isFinite(timeoutMs) || timeoutMs < 0)) return;
       const hasToolProgress = Array.from(input.toolCalls).some(call =>
         call.name.trim() || call.arguments.trim()
       );
       if (input.finished || input.visibleChars > 0 || hasToolProgress) {
         clear();
-      } else if (input.reasoningChars > 0 && timer === undefined) {
-        timer = setTimeout(onTimeout, timeoutMs);
+        return;
+      }
+      if (input.reasoningChars <= 0 || fired) return;
+      const now = nowFn();
+      if (!started) {
+        const budgetMs = currentBudgetMs();
+        if (budgetMs === undefined) return;
+        started = true;
+        lastUpdatedAt = now;
+        consumedFraction = 0;
+        arm(budgetMs, now);
+        return;
+      }
+      const budgetMs = currentBudgetMs();
+      if (budgetMs === undefined) return;
+      charge(now, budgetMs);
+      if (consumedFraction >= 1 - 1e-9) {
+        fire();
+        return;
+      }
+      if (scheduledBudgetMs === undefined ||
+          Math.abs(budgetMs - scheduledBudgetMs) >= Math.max(1, scheduledBudgetMs * 0.05)) {
+        arm(budgetMs, lastUpdatedAt);
+      } else {
+        scheduledBudgetMs = Math.max(scheduledBudgetMs, budgetMs);
       }
     },
     clear,
@@ -953,8 +1034,10 @@ function mapOpenAiChatMessages(
     return projectOpenAiChatHistory(messages, {
       connectionIdentity: resolveOpenAiChatConnectionIdentity(settings),
       model: settings.model,
-      nativeTools,
+      nativeTools: nativeTools && !convertToolRole,
       includeReasoning: settings.reasoningRequest !== "off" && includeAssistantReasoningReplay !== false,
+      strictThinkingHistory: resolveOpenAiCloudCapabilities(settings).projectsThinkingHistory,
+      normalizeNativeMessages: normalizeOpenAiNativeToolPreambles,
       mapMessage: (message) => mapMessageForApi(message, false),
     });
   }
@@ -2093,8 +2176,8 @@ type UnifiedStreamGuardAction =
   | {
       kind: "error";
       error: Error;
-      tag: "_garbledAbort" | "_visibleTextRepetitionAbort" | "_semanticProgressAbort";
-      lifecycleStatus?: "visible_text_repetition" | "no_visible_progress_timeout";
+      tag: "_garbledAbort" | "_visibleTextRepetitionAbort" | "_toolCallRepetitionAbort" | "_semanticProgressAbort";
+      lifecycleStatus?: "visible_text_repetition" | "tool_call_repetition" | "no_visible_progress_timeout";
       resetToken?: boolean;
     };
 
@@ -2142,6 +2225,7 @@ function createUnifiedStreamSession(params: {
   let providerTerminalSeen = false;
   let clientStopReason: StreamResult["clientStopReason"];
   const toolCallsMap = new Map<number, StreamedToolCall>();
+  const observeTool = createNativeToolRepetitionGuard();
 
   let sseBuffer = "";
   let reasoningActive = false;
@@ -2184,7 +2268,9 @@ function createUnifiedStreamSession(params: {
       )
     : null;
 
-  const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, onReasoningTimeout);
+  const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, onReasoningTimeout, {
+    resolveTimeoutMs: options.resolveReasoningOnlyTimeoutMs,
+  });
 
   const buildSemanticDiagnostics = (): StreamSemanticDiagnostics => ({
     rawContentChars: semanticProgress.rawContentChars,
@@ -2393,6 +2479,18 @@ function createUnifiedStreamSession(params: {
           });
         }
         if (firstToolAt === null) firstToolAt = Date.now();
+        const cycle = checkGuards && observeTool(toolCallsMap.get(idx)!, !existing);
+        if (cycle) {
+          // No prefix of this canceled batch is executable. Do not include
+          // model arguments (possibly sensitive) in diagnostics or feedback.
+          toolCallsMap.clear();
+          closeReasoningBlock();
+          const code = "STREAM_TOOL_CALL_REPETITION";
+          const error = Object.assign(new Error(
+            `${code}: a ${cycle.unitCount}-call cycle repeated ${cycle.repetitions} times without feedback.`,
+          ), { code });
+          return { kind: "error", error, tag: "_toolCallRepetitionAbort", lifecycleStatus: "tool_call_repetition", resetToken: true };
+        }
       }
     }
 
@@ -2492,7 +2590,7 @@ function createUnifiedStreamSession(params: {
   const processChunk = (rawChunk: string): UnifiedStreamGuardAction => {
     if (anthropicProcessor) {
       anthropicProcessor.processChunk(rawChunk);
-      if (options.reasoningOnlyTimeoutMs) reasoningOnlyTimer.observe(anthropicProcessor.getProgress());
+      if (options.reasoningOnlyTimeoutMs || options.resolveReasoningOnlyTimeoutMs) reasoningOnlyTimer.observe(anthropicProcessor.getProgress());
       return { kind: "continue" };
     }
     sseBuffer += rawChunk;
@@ -2550,6 +2648,74 @@ function createUnifiedStreamSession(params: {
 
 // When useRustProxy is true, the POST request is made from Rust.
 // Chunks arrive as Tauri events and are parsed using the same SSE logic.
+type RustStreamChunkPayload = { stream_id: string; chunk: string };
+type RustStreamDonePayload = {
+  stream_id: string;
+  status: string;
+  error?: string;
+  http_status?: number;
+  retry_after?: string;
+};
+
+// Share one listener per global Tauri event name and dispatch by stream_id so
+// finishing one concurrent stream never unregisters callbacks while sibling
+// streams are still receiving chunks from Rust. Unlisten only when the last
+// active stream completes so idle sessions keep zero dangling listeners.
+const rustStreamChunkHandlers = new Map<string, (payload: RustStreamChunkPayload) => void>();
+const rustStreamDoneHandlers = new Map<string, (payload: RustStreamDonePayload) => void>();
+let rustStreamListenersReady: Promise<void> | null = null;
+let rustStreamUnlisteners: { chunk: UnlistenFn; done: UnlistenFn } | null = null;
+
+async function detachStreamListener(unlisten: UnlistenFn) {
+  try { await unlisten(); } catch {
+    // A closed Tauri window can reject cleanup. Release its sibling anyway.
+  }
+}
+
+function ensureRustStreamListeners(): Promise<void> {
+  if (!rustStreamListenersReady) {
+    // Two registrations may settle in either order. A failed setup owns and
+    // releases every successful registration, including one that resolved late.
+    const ready = Promise.allSettled([
+      Promise.resolve().then(() => listen<RustStreamChunkPayload>("chat-stream-chunk", (event) => {
+        if (rustStreamListenersReady === ready) rustStreamChunkHandlers.get(event.payload.stream_id)?.(event.payload);
+      })),
+      Promise.resolve().then(() => listen<RustStreamDonePayload>("chat-stream-done", (event) => {
+        if (rustStreamListenersReady === ready) rustStreamDoneHandlers.get(event.payload.stream_id)?.(event.payload);
+      })),
+    ]).then(async ([chunk, done]) => {
+      if (chunk.status === "fulfilled" && done.status === "fulfilled" &&
+          rustStreamListenersReady === ready && (rustStreamChunkHandlers.size || rustStreamDoneHandlers.size)) {
+        rustStreamUnlisteners = { chunk: chunk.value, done: done.value };
+        return;
+      }
+      if (rustStreamListenersReady === ready) {
+        rustStreamListenersReady = null;
+        rustStreamUnlisteners = null;
+      }
+      await Promise.all([chunk, done].map(result =>
+        result.status === "fulfilled" && detachStreamListener(result.value)));
+      if (chunk.status === "rejected") throw chunk.reason;
+      if (done.status === "rejected") throw done.reason;
+    });
+    rustStreamListenersReady = ready;
+  }
+  return rustStreamListenersReady;
+}
+
+function releaseRustStreamHandlers(streamId: string): void {
+  rustStreamChunkHandlers.delete(streamId);
+  rustStreamDoneHandlers.delete(streamId);
+  if (rustStreamChunkHandlers.size === 0 && rustStreamDoneHandlers.size === 0) {
+    const unlisteners = rustStreamUnlisteners;
+    rustStreamUnlisteners = null;
+    rustStreamListenersReady = null;
+    if (unlisteners) {
+      void detachStreamListener(unlisteners.chunk);
+      void detachStreamListener(unlisteners.done);
+    }
+  }
+}
 
 async function streamViaRustProxy(
   messages: ChatMessage[],
@@ -2592,8 +2758,6 @@ async function streamViaRustProxy(
   });
 
   let onModelOutput: (() => void) | undefined;
-  let unlistenChunk: UnlistenFn | null = null;
-  let unlistenDone: UnlistenFn | null = null;
   let noProgressInterval: ReturnType<typeof setInterval> | null = null;
   let abortSignalHandler: (() => void) | null = null;
   let startStreamInvoked = false;
@@ -2601,8 +2765,7 @@ async function streamViaRustProxy(
 
   const cleanup = () => {
     session.clearTimer();
-    unlistenChunk?.();
-    unlistenDone?.();
+    releaseRustStreamHandlers(streamId);
     if (signal && abortSignalHandler) {
       signal.removeEventListener("abort", abortSignalHandler);
       abortSignalHandler = null;
@@ -2665,138 +2828,133 @@ async function streamViaRustProxy(
     },
   });
 
-  // ── Await listeners BEFORE starting stream ──────────────────────
-  const [chunkUnlisten, doneUnlisten] = await Promise.all([
-    listen<{ stream_id: string; chunk: string }>("chat-stream-chunk", (event) => {
-      if (resolved || event.payload.stream_id !== streamId) return;
-      try {
-        const now = Date.now();
-        rustProxyChunkCount++;
-        rustProxyByteCount += event.payload.chunk.length;
-        lastChunkAt = now;
-        if (rustProxyChunkCount === 1) {
-          callbacks.onLifecycle?.({
-            phase: "first_chunk",
-            streamId,
-            elapsedMs: now - streamStartedAt,
-            chunkCount: rustProxyChunkCount,
-            byteCount: rustProxyByteCount,
-            status: "streaming",
-          });
-        } else if (now - lastProgressLifecycleAt >= STREAM_PROGRESS_LIFECYCLE_INTERVAL_MS) {
-          lastProgressLifecycleAt = now;
-          callbacks.onLifecycle?.({
-            phase: "chunk_progress",
-            streamId,
-            elapsedMs: now - streamStartedAt,
-            chunkCount: rustProxyChunkCount,
-            byteCount: rustProxyByteCount,
-            status: "streaming",
-          });
-        }
-        applyGuardAction(session.processChunk(event.payload.chunk));
-      } catch (err) {
-        if (resolved) return;
-        resolved = true;
-        const error = toError(err, "Failed to parse streaming response.");
+  // ── Await shared listeners BEFORE starting stream ───────────────
+  rustStreamChunkHandlers.set(streamId, (payload) => {
+    if (resolved) return;
+    try {
+      const now = Date.now();
+      rustProxyChunkCount++;
+      rustProxyByteCount += payload.chunk.length;
+      lastChunkAt = now;
+      if (rustProxyChunkCount === 1) {
         callbacks.onLifecycle?.({
-          phase: "stream_error",
+          phase: "first_chunk",
           streamId,
-          elapsedMs: Date.now() - streamStartedAt,
+          elapsedMs: now - streamStartedAt,
           chunkCount: rustProxyChunkCount,
           byteCount: rustProxyByteCount,
-          status: "error",
-          error: error.message,
+          status: "streaming",
         });
-        onError(error);
-        rejectResult?.(error);
-        cleanup();
+      } else if (now - lastProgressLifecycleAt >= STREAM_PROGRESS_LIFECYCLE_INTERVAL_MS) {
+        lastProgressLifecycleAt = now;
+        callbacks.onLifecycle?.({
+          phase: "chunk_progress",
+          streamId,
+          elapsedMs: now - streamStartedAt,
+          chunkCount: rustProxyChunkCount,
+          byteCount: rustProxyByteCount,
+          status: "streaming",
+        });
       }
-    }),
-    listen<{
-      stream_id: string;
-      status: string;
-      error?: string;
-      http_status?: number;
-      retry_after?: string;
-    }>("chat-stream-done", (event) => {
-      if (event.payload.stream_id !== streamId || resolved) return;
+      applyGuardAction(session.processChunk(payload.chunk));
+    } catch (err) {
+      if (resolved) return;
       resolved = true;
+      const error = toError(err, "Failed to parse streaming response.");
       callbacks.onLifecycle?.({
-        phase: event.payload.status === "cancelled"
-          ? "stream_cancelled"
-          : event.payload.status === "error"
-            ? "stream_error"
-            : "stream_done",
+        phase: "stream_error",
         streamId,
         elapsedMs: Date.now() - streamStartedAt,
         chunkCount: rustProxyChunkCount,
         byteCount: rustProxyByteCount,
-        status: event.payload.status,
-        error: event.payload.error,
+        status: "error",
+        error: error.message,
       });
+      onError(error);
+      rejectResult?.(error);
+      cleanup();
+    }
+  });
+  rustStreamDoneHandlers.set(streamId, (payload) => {
+    if (resolved) return;
+    resolved = true;
+    callbacks.onLifecycle?.({
+      phase: payload.status === "cancelled"
+        ? "stream_cancelled"
+        : payload.status === "error"
+          ? "stream_error"
+          : "stream_done",
+      streamId,
+      elapsedMs: Date.now() - streamStartedAt,
+      chunkCount: rustProxyChunkCount,
+      byteCount: rustProxyByteCount,
+      status: payload.status,
+      error: payload.error,
+    });
 
-      try {
-        session.flush(true);
-      } catch (err) {
-        const error = toError(err, "Failed to finalize streaming response.");
-        onError(error);
-        rejectResult?.(error);
+    try {
+      session.flush(true);
+    } catch (err) {
+      const error = toError(err, "Failed to finalize streaming response.");
+      onError(error);
+      rejectResult?.(error);
+      cleanup();
+      return;
+    }
+
+    if (payload.status === "error") {
+      const errorMessage = payload.error?.trim() || "The cloud stream ended with an error but did not include details.";
+      if (shouldRetryRustStreamAsNonStreaming(settings, errorMessage)) {
+        emitStreamingConsole("streaming", "warn", "Rust stream read failed; retrying once with non-streaming local request", errorMessage);
         cleanup();
+        onToken("__ESCALATION_RESET__:");
+        void (async () => {
+          try {
+            const fallbackResult = await requestOpenAiNonStreaming(
+              messages,
+              settings,
+              callbacks,
+              signal,
+              prepared.maxTokens,
+              tools,
+              options,
+            );
+            resolveResult?.(fallbackResult);
+          } catch (fallbackErr) {
+            rejectResult?.(toError(fallbackErr, "Local non-streaming fallback failed."));
+          }
+        })();
         return;
       }
-
-      if (event.payload.status === "error") {
-        const errorMessage = event.payload.error?.trim() || "The cloud stream ended with an error but did not include details.";
-        if (shouldRetryRustStreamAsNonStreaming(settings, errorMessage)) {
-          emitStreamingConsole("streaming", "warn", "Rust stream read failed; retrying once with non-streaming local request", errorMessage);
-          cleanup();
-          onToken("__ESCALATION_RESET__:");
-          void (async () => {
-            try {
-              const fallbackResult = await requestOpenAiNonStreaming(
-                messages,
-                settings,
-                callbacks,
-                signal,
-                prepared.maxTokens,
-                tools,
-                options,
-              );
-              resolveResult?.(fallbackResult);
-            } catch (fallbackErr) {
-              rejectResult?.(toError(fallbackErr, "Local non-streaming fallback failed."));
-            }
-          })();
-          return;
-        }
-        const err = event.payload.http_status
-          ? createProviderHttpError(event.payload.http_status, "", errorMessage, event.payload.retry_after)
-          : new Error(errorMessage);
-        onError(err);
-        rejectResult?.(err);
-      } else if (event.payload.status === "cancelled") {
-        const err = new Error("Stream cancelled");
-        err.name = "AbortError";
-        onError(err);
-        rejectResult?.(err);
+      const err = payload.http_status
+        ? createProviderHttpError(payload.http_status, "", errorMessage, payload.retry_after)
+        : new Error(errorMessage);
+      onError(err);
+      rejectResult?.(err);
+    } else if (payload.status === "cancelled") {
+      const err = new Error("Stream cancelled");
+      err.name = "AbortError";
+      onError(err);
+      rejectResult?.(err);
+    } else {
+      const finalized = session.finalize();
+      if (!finalized.ok) {
+        onError(finalized.error);
+        rejectResult?.(finalized.error);
       } else {
-        const finalized = session.finalize();
-        if (!finalized.ok) {
-          onError(finalized.error);
-          rejectResult?.(finalized.error);
-        } else {
-          onDone(finalized.result);
-          resolveResult?.(finalized.result);
-        }
+        onDone(finalized.result);
+        resolveResult?.(finalized.result);
       }
+    }
 
-      cleanup();
-    }),
-  ]);
-
-  unlistenChunk = chunkUnlisten;
-  unlistenDone = doneUnlisten;
+    cleanup();
+  });
+  try {
+    await ensureRustStreamListeners();
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 
   if (signal) {
     abortSignalHandler = () => {

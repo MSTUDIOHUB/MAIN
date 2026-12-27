@@ -282,3 +282,292 @@ test("validation visual registry projects multiple browser/desktop screenshots w
   assert.equal(pinnedBoard.visualEdges?.length, 1);
   assert.equal(pinnedAnswerIds(pinnedBoard, source, answer.id).length, 3);
 });
+
+test("run_command captures fresh workspace screenshots (including paths with spaces), rejects stale files, deduplicates follow-ups, and keeps model context to one frame", async () => {
+  const workspace = "/tmp/Vibe Coding Projects/podcraft-demo";
+  const baseTime = 1_700_000_010_000;
+  const metaByPath = {
+    "artifacts/glossary-panel.png": { path: "artifacts/glossary-panel.png", sizeBytes: 156030, modifiedMs: baseTime + 500 },
+    "artifacts/glossary-panel-add.png": { path: "artifacts/glossary-panel-add.png", sizeBytes: 125680, modifiedMs: baseTime + 600 },
+    "artifacts/old-logo.png": { path: "artifacts/old-logo.png", sizeBytes: 8000, modifiedMs: baseTime - 60_000 },
+  };
+  const imagesByPath = {
+    "artifacts/glossary-panel.png": PNG_A,
+    "artifacts/glossary-panel-add.png": PNG_B,
+  };
+  let thumbIdx = 0;
+  const load = createTsModuleLoader({
+    "../../utils/imageUtils": {
+      createPersistedImageThumbnail: async () => (++thumbIdx === 1 ? THUMB_A : THUMB_B),
+      MAX_PERSISTED_IMAGE_THUMBNAIL_CHARS: 24_000,
+      getRegisteredPersistedImageThumbnail: () => undefined,
+    },
+    "@tauri-apps/api/core": {
+      invoke: async (name, args) => {
+        if (name === "get_file_metadata") {
+          assert.equal(args.workspace, workspace);
+          const entry = metaByPath[args.path];
+          if (!entry) throw new Error("FILE_METADATA_NOT_FOUND");
+          return entry;
+        }
+        if (name === "read_workspace_image") {
+          assert.equal(args.workspace, workspace);
+          return imagesByPath[args.path];
+        }
+        return {};
+      },
+    },
+  });
+
+  const runtime = load("src/lib/runtime-v2/index.ts");
+  const live = load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const {
+    captureRuntimeV2CommandVisuals,
+    captureRuntimeV2ValidationVisual,
+    runtimeV2TurnVisualAttachments,
+    runtimeV2ValidationVisualMessage,
+  } = load("src/store/runtimeV2/executionValidationVisual.ts");
+  const { createRuntimeV2ProjectionPort } = load("src/store/runtimeV2/projectionPort.ts");
+  const { extractCandidateWorkspaceImagePaths, sanitizeValidationVisualForPersist } = load("src/lib/validationVisual.ts");
+
+  const extracted = extractCandidateWorkspaceImagePaths(
+    [
+      "OK: /tmp/Vibe Coding Projects/podcraft-demo/artifacts/glossary-panel.png (156030 bytes)",
+      "Saved ./artifacts/glossary-panel-add.png",
+      "Stale artifacts/old-logo.png",
+      "Outside /etc/secret.png",
+    ].join("\n"),
+    workspace,
+  );
+  assert.deepEqual(extracted, [
+    "artifacts/glossary-panel.png",
+    "artifacts/glossary-panel-add.png",
+    "artifacts/old-logo.png",
+  ]);
+
+  const run = { sessionKey: "s2", sessionEpoch: "e2", turnId: "t2", runId: "r2", parentRunId: null, attemptId: "a2" };
+  let presentation = {
+    harnessRunMarker: { ...run, status: "running" },
+    taskFlow: [{ id: 1, type: "user", content: "实现后截图给我看", turnId: run.turnId }],
+    conversationTurns: [{ id: run.turnId, blockIds: [1] }],
+  };
+  let taskId = 1;
+  const projection = createRuntimeV2ProjectionPort({
+    get: () => presentation,
+    set: (update) => { presentation = { ...presentation, ...update(presentation) }; },
+    nextTaskId: () => ++taskId,
+    language: "zh",
+    logStoreEvent: () => {},
+    getValidationVisualAttachments: (aggregate) => runtimeV2TurnVisualAttachments(aggregate, run, live, "zh"),
+  });
+  const ports = {
+    context: { turnId: run.turnId, runWorkspace: workspace, runSessionKey: run.sessionKey, phaseLanguage: "zh", runtimeRunIntent: "execute" },
+    get: () => ({}),
+    live,
+    now: () => baseTime + 1_000,
+    nextId: (scope) => `${scope}-1`,
+    logStoreEvent: () => {},
+  };
+
+  let aggregate = runtime.transition(null, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: "turn.admitted", sequence: 0, eventId: "a0", at: 1,
+    turn: { workspaceKey: workspace, sessionKey: "s2", sessionEpoch: "e2", clientSubmissionId: "sub2", turnId: "t2" },
+    strategy: "execute", objective: "Screenshot panel", acceptanceCriteria: [], constraints: [],
+  });
+  aggregate = runtime.transition(aggregate, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: "run.started", sequence: 1, eventId: "a1", at: 2, run, phase: "validating",
+  });
+
+  // Strict allowed-dir policy still rejects arbitrary paths for browser_evaluate.
+  const evalCmd = { run, kind: "execute_validation", phase: "validating", idempotencyKey: "eval-strict", payload: { toolName: "browser_evaluate", arguments: {} } };
+  assert.equal(await captureRuntimeV2ValidationVisual(ports, evalCmd, "browser_evaluate", { screenshotPath: "src/secret.png" }, new AbortController().signal), false);
+
+  const cmd = { run, kind: "execute_tool", phase: "validating", idempotencyKey: "cmd-shot-1", payload: { toolName: "run_command", arguments: { command: "node scripts/screenshot-glossary.mjs" } } };
+  aggregate = runtime.transition(aggregate, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: "command.scheduled", sequence: 2, eventId: "a2", at: 3, run, command: cmd,
+  });
+  await projection.publish({ aggregate, audience: "timeline", projection: { markdown: "run screenshot script", dedupeKey: "tl-cmd-1" } });
+
+  const capturedCount = await captureRuntimeV2CommandVisuals(
+    ports,
+    cmd,
+    {
+      exitCode: 0,
+      success: true,
+      timedOut: false,
+      durationMs: 1200,
+      stdout: "OK: /tmp/Vibe Coding Projects/podcraft-demo/artifacts/glossary-panel.png (156030 bytes)\nOK: artifacts/glossary-panel-add.png\nOld: artifacts/old-logo.png",
+      stderr: "",
+    },
+    { command: "node scripts/screenshot-glossary.mjs" },
+    baseTime,
+    new AbortController().signal,
+  );
+  assert.equal(capturedCount, 2);
+
+  aggregate = runtime.transition(aggregate, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: "tool.completed", sequence: 3, eventId: "a3", at: 4, run, idempotencyKey: "cmd-shot-1",
+    status: "succeeded", effectKind: "external_operation", evidence: [],
+  });
+  await projection.publish({ aggregate, audience: "capsule_live", projection: { markdown: "captured 2", dedupeKey: "cap-cmd-1" } });
+
+  // Model sees at most ONE latest screenshot.
+  const modelMsg = runtimeV2ValidationVisualMessage(aggregate, run, live.validationVisualCapture);
+  assert.ok(modelMsg);
+  const modelImages = modelMsg.content.filter((part) => part.type === "image_url");
+  assert.equal(modelImages.length, 1);
+  assert.equal(modelImages[0].image_url.url, PNG_B);
+  assert.match(modelMsg.content[0].text, /command execution/);
+
+  // UI projects BOTH screenshots after the tool block with workspace-relative paths.
+  const visualBlocks = presentation.taskFlow.filter((block) => block.variant === "validation_visual_capture");
+  assert.equal(visualBlocks.length, 2);
+  assert.equal(visualBlocks[0].validationVisual.screenshotPath, "artifacts/glossary-panel.png");
+  assert.equal(visualBlocks[1].validationVisual.screenshotPath, "artifacts/glossary-panel-add.png");
+  assert.equal(sanitizeValidationVisualForPersist(visualBlocks[0].validationVisual)?.screenshotPath, "artifacts/glossary-panel.png");
+  assert.equal(sanitizeValidationVisualForPersist(visualBlocks[1].validationVisual)?.screenshotPath, "artifacts/glossary-panel-add.png");
+
+  // Follow-up command listing the same unchanged files must NOT re-capture duplicates.
+  const cmdFollowUp = { run, kind: "execute_tool", phase: "validating", idempotencyKey: "cmd-ls-2", payload: { toolName: "run_command", arguments: { command: "ls artifacts" } } };
+  const duplicateCount = await captureRuntimeV2CommandVisuals(
+    ports,
+    cmdFollowUp,
+    { exitCode: 0, success: true, timedOut: false, durationMs: 20, stdout: "artifacts/glossary-panel.png\nartifacts/glossary-panel-add.png", stderr: "" },
+    { command: "ls artifacts" },
+    baseTime,
+    new AbortController().signal,
+  );
+  assert.equal(duplicateCount, 0);
+});
+
+test("requiredCapabilities external_interaction exposes browser_evaluate after core tools without adding it to CORE_DEFAULT_TOOL_NAMES", () => {
+  const load = createTsModuleLoader();
+  const runtime = load("src/lib/runtime-v2/index.ts");
+  const auth = load("src/store/runtimeV2/executionAuthorizationContext.ts");
+  const discovery = load("src/lib/toolSearch.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
+
+  assert.equal(discovery.CORE_DEFAULT_TOOL_NAMES.has("browser_evaluate"), false);
+  assert.equal(discovery.CORE_DEFAULT_TOOL_NAMES.has("computer_use"), false);
+
+  const sessionKey = "cap-browser-eval-session";
+  const turn = { workspaceKey: "/repo", sessionKey, sessionEpoch: "e", clientSubmissionId: "sub", turnId: "t" };
+  const run = { sessionKey, sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  let aggregate = runtime.transition(null, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: "turn.admitted", sequence: 0, eventId: "admit", at: 1,
+    turn, strategy: "execute", objective: "Build panel and screenshot result", acceptanceCriteria: [], constraints: [],
+  });
+  aggregate = runtime.transition(aggregate, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: "run.started", sequence: 1, eventId: "start", at: 2, run, phase: "observing",
+  });
+  const command = { run, kind: "request_model", idempotencyKey: "m", phase: "observing", payload: { mode: "execute" } };
+  const ports = {
+    get: () => ({ currentWorkspace: "/repo", config: {}, runtimeV2Checkpoints: { t: runtime.createRuntimeV2Checkpoint({ aggregate, revision: 2, updatedAt: 2 }) } }),
+    live: createRuntimeV2LiveExecutionState(),
+    context: {
+      turnId: "t", runWorkspace: "/repo", runSessionKey: sessionKey, runtimeRunIntent: "execute", phaseLanguage: "zh",
+      requiredCapabilities: ["workspace_read", "workspace_write", "command", "external_interaction"],
+    },
+  };
+  const defs = auth.providerToolDefinitionsForCommand(ports, command);
+  const names = defs.map((tool) => tool.function.name);
+  assert.ok(names.includes("browser_evaluate"), "expected browser_evaluate to be exposed for external_interaction");
+  assert.equal(names.includes("computer_use"), false, "computer_use must remain opt-in via tool_search");
+  assert.ok(names.indexOf("browser_evaluate") > names.indexOf("read_file"), "browser_evaluate should be appended after core tools");
+});
+
+test("remote control projector sends bounded JPEG thumbnails and metadata without full PNG or host paths", () => {
+  const load = createTsModuleLoader();
+  const { projectTaskBlocks, projectHistoryPage } = load("src/lib/remoteControl/projector.ts");
+
+  const blocks = Array.from({ length: 10 }, (_, idx) => ({
+    id: idx + 1,
+    turnId: "turn-1",
+    type: "system",
+    variant: "validation_visual_capture",
+    content: "",
+    image: {
+      id: `command_screenshot:c${idx}:artifacts/shot-${idx}.png`,
+      kind: "image",
+      label: `shot-${idx}.png`,
+      path: `artifacts/shot-${idx}.png`,
+      status: "ready",
+      previewDataUrl: PNG_A,
+      thumbnailDataUrl: THUMB_A,
+    },
+    validationVisual: {
+      id: `command_screenshot:c${idx}:artifacts/shot-${idx}.png`,
+      source: "command_screenshot",
+      toolName: "run_command",
+      toolCallId: `c${idx}`,
+      status: "captured",
+      title: `shot-${idx}.png`,
+      screenshotPath: `artifacts/shot-${idx}.png`,
+      summary: `shot-${idx}.png · 12 KB`,
+      facts: [{ id: "screenshot_path", label: "截图路径", value: `artifacts/shot-${idx}.png` }],
+    },
+  }));
+
+  const projected = projectTaskBlocks(blocks, false, "zh");
+  assert.equal(projected.length, 10);
+  const withThumbs = projected.filter((block) => block.validationVisual?.thumbnailDataUrl);
+  assert.equal(withThumbs.length, 8, "thumbnails must be capped to the newest 8 frames");
+  assert.equal(projected[0].validationVisual?.thumbnailDataUrl, undefined);
+  assert.equal(projected[0].validationVisual?.screenshotPath, "artifacts/shot-0.png");
+  assert.equal(projected[9].validationVisual?.thumbnailDataUrl, THUMB_A);
+  assert.doesNotMatch(JSON.stringify(projected), new RegExp(PNG_A.slice(-24)));
+
+  const page = projectHistoryPage(blocks, false, undefined, undefined, "zh");
+  assert.equal(page.blocks.length, 10);
+});
+
+test("command screenshots require new stable output, never an unrelated file listing or a changed read", async () => {
+  const workspace = "/demo";
+  const path = "report/preview.png";
+  let meta = { path, sizeBytes: 154, modifiedMs: 9999 };
+  let replaceOnRead = false;
+  let reads = 0;
+  const load = createTsModuleLoader({
+    "@tauri-apps/api/core": { invoke: async (method) => {
+      if (method === "get_file_metadata") return { ...meta };
+      if (method === "read_workspace_image") {
+        reads++;
+        if (replaceOnRead) meta.modifiedMs++;
+        return PNG_A;
+      }
+      throw Error(method);
+    } },
+    "../../utils/imageUtils": { createPersistedImageThumbnail: async () => THUMB_A },
+  });
+  const { observeCommandImages } = load("src/store/runtimeV2/executionCommandVisuals.ts");
+  const { captureRuntimeV2CommandVisuals } = load("src/store/runtimeV2/executionValidationVisual.ts");
+  const live = load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const ports = { live, now: () => 11000, context: { runWorkspace: workspace, phaseLanguage: "en" } };
+  const signal = new AbortController().signal;
+  const output = { stdout: "   " + path, exitCode: 0, success: true };
+  const capture = (phase, args, baseline, record = output) =>
+    captureRuntimeV2CommandVisuals(ports, { kind: "execute_tool", phase, run: {}, idempotencyKey: "job" },
+      record, args, 10000, signal, baseline);
+  assert.equal(await capture("validating", { command: "list" }), 0, "prior files inside the old tolerance are not new");
+  meta.modifiedMs = 10001;
+  assert.equal(await capture("observing", { command: "list" }), 0);
+  const args = { command: "render --token private-value", screenshot_paths: ["../outside.png", path] };
+  const before = await observeCommandImages(workspace, args, signal);
+  assert.deepEqual([...before.keys()], [path]);
+  assert.equal(await capture("acting", args, before), 0);
+  assert.equal(reads, 0, "no image IO until a change is observed");
+  meta.modifiedMs++;
+  replaceOnRead = true;
+  assert.equal(await capture("acting", args, before), 0);
+  replaceOnRead = false;
+  assert.equal(await capture("acting", args, before, { ...output, stdout: "" }), 1);
+  const evidence = live.validationVisualCapture.evidence;
+  assert.equal(evidence.screenshotPath, path);
+  assert.ok(!JSON.stringify(evidence).includes("private-value"));
+});

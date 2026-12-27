@@ -176,7 +176,7 @@ test("Capsule beam follows theme intensity and keeps the same motion when collap
   expect(collapsed.animationPlayState).toBe("running");
   const collapsedAnimations = await capsule.evaluate((element) => ({
     capsule: getComputedStyle(element).animationName,
-    icon: getComputedStyle(element.querySelector<HTMLElement>(".animate-pulse")!).animationName,
+    icon: getComputedStyle(element.querySelector<SVGElement>(".capsule-expand svg")!).animationName,
   }));
   expect(collapsedAnimations.capsule).toBe("none");
   expect(collapsedAnimations.icon).toBe("none");
@@ -203,7 +203,7 @@ test("ExecutionCapsule does not invent execution step progress from plain tool a
 });
 
 for (const mode of ["light", "dark", "black"] as const) {
-  test(`Capsule and task card distinguish saved edits from completed and blocked work in ${mode}`, async ({ page }) => {
+  test(`Only the chat task card distinguishes saved edits from completed and blocked work in ${mode}`, async ({ page }) => {
     await openCapsuleScenario(page, "panel-stability");
     await page.evaluate(async themeMode => {
       (window as any).__CODELY_E2E__.setThemeMode(themeMode);
@@ -222,19 +222,16 @@ for (const mode of ["light", "dark", "black"] as const) {
       ];
       createRoot(host).render(React.createElement(React.Fragment, {},
         React.createElement(Capsule, {
-          title: "更新配置", status: "partial", language: "zh", themeMode,
-          planTasks: [], executionSteps: tasks, progressMode: "execution", canApprovePlan: false,
+          title: "更新配置", language: "zh", isAwaitingChoice: true, replyOptions: [{ label: "保留", value: "keep" }],
         }),
         React.createElement(Card, { tasks, turnStatus: "partial", language: "zh", processFontStyle: {} }),
       ));
     }, mode);
     const panel = page.locator("#progress-comparison");
     const badge = panel.getByTestId("execution-capsule-execution-badge");
-    await expect(badge).toContainText("步骤 2/3");
-    await expect(badge).toContainText("已写入 1");
-    await expect(badge).toHaveAttribute("title", /完成 1.*已写入 1.*受阻 1/);
-    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("任务进度 · 2/3");
-    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("完成 1 · 已写入 1 · 受阻 1");
+    await expect(badge).toHaveCount(0);
+    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("任务清单 · 已完成 1/3");
+    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("已写入 1 · 受阻 1");
     await expect(panel.locator('[data-task-status="applied"]')).toContainText("已写入");
     await expect(panel.locator('[data-task-status="blocked"]')).toContainText("受阻");
     const toggle = panel.getByTestId("turn-task-list-toggle");
@@ -391,12 +388,12 @@ test("ExecutionCapsule keeps approval buttons visible for a long command with pl
 
   await expect(page.getByTestId("execution-capsule-tool-review")).toBeVisible();
   await expect(page.getByTestId("execution-capsule-tool-review")).toContainText("拒绝");
-  await expect(page.getByTestId("execution-capsule-tool-review")).toContainText("开启自动审查并批准");
-  await expect(page.getByTestId("execution-capsule-tool-review")).toContainText("批准此工具请求");
+  await expect(page.getByTestId("execution-capsule-tool-review")).toContainText("同时开启本会话自动审查");
+  await expect(page.getByTestId("execution-capsule-tool-review")).toContainText("仅批准本次");
   await expect(page.getByTestId("execution-capsule-tool-review-risk")).toContainText("Shell 命令");
   await expect(page.getByTestId("execution-capsule-tool-review-target")).toContainText("printf");
   await expect(page.getByTestId("execution-capsule-tool-review-argument")).toContainText("Created valid icon.png");
-  await expect(page.getByTestId("execution-capsule-plan-badge")).toContainText("任务 8/12");
+  await expect(page.getByTestId("execution-capsule-plan-badge")).toHaveCount(0);
   await expect(page.getByTestId("execution-capsule-plan-progress")).toHaveCount(0);
   await expect(page.getByTestId("execution-capsule-current-plan-task")).toHaveCount(0);
 });
@@ -549,7 +546,8 @@ for (const width of [1440, 640]) {
         const target = element.querySelector("[data-testid='execution-capsule-tool-review-target']")!.getBoundingClientRect();
         return {
           fillsPane: Math.abs(card.left - shell.left) <= 1 && Math.abs(card.right - shell.right) <= 1,
-          readableTarget: target.width >= card.width * (card.width >= 880 ? 0.6 : 0.85),
+          // The breakpoint is measured on the Capsule before its content padding.
+          readableTarget: target.width >= card.width * (element.closest(".agent-explanation-capsule")!.clientWidth >= 880 ? 0.6 : 0.85),
           withinViewport: card.left >= 0 && card.right <= window.innerWidth,
           noHorizontalOverflow: element.scrollWidth <= element.clientWidth,
         };
@@ -576,7 +574,7 @@ for (const width of [1440, 640]) {
       for (const button of [
         page.getByTestId("execution-capsule-tool-cancel-turn"),
         review.getByRole("button", { name: "拒绝", exact: true }),
-        page.getByTestId("execution-capsule-tool-approve-session"),
+        page.getByTestId("capsule-auto-review"),
         page.getByTestId("execution-capsule-tool-approve-once"),
       ]) {
         // The existing Capsule owns a vertical scroll area on small windows.
@@ -927,44 +925,79 @@ for (const action of ["approve_once", "approve_session", "reject"] as const) {
   });
 }
 
-test("task tracking popover preserves authored checklist order with runtime-only current highlight", async ({ page }) => {
+test("Capsule keeps review and end controls separate from chat task progress", async ({ page }) => {
   await openCapsuleScenario(page, "pending-tool-review");
   await page.evaluate(() => (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt?.());
 
   await expect(page.getByTestId("execution-capsule-tool-review")).toBeVisible();
-  await page.getByTitle("任务跟踪").click();
-  await expect(page.getByTestId("tasks-progress-popover")).toBeVisible();
-
-  const taskIds = await page.locator("[data-testid='tasks-progress-popover'] [data-task-id]").evaluateAll((rows) =>
-    rows.map((row) => row.getAttribute("data-task-id"))
-  );
-  expect(taskIds.slice(0, 4)).toEqual([
-    "review-plan-task-1",
-    "review-plan-task-2",
-    "review-plan-task-3",
-    "review-plan-task-4",
-  ]);
-
-  const currentTask = page.getByTestId("execution-capsule-current-plan-task");
-  await expect(currentTask).toHaveAttribute("data-task-id", "review-plan-task-9");
-  const styles = await currentTask.evaluate((element) => {
-    const computed = getComputedStyle(element);
-    return {
-      className: element.className,
-      backgroundColor: computed.backgroundColor,
-      borderLeftColor: computed.borderLeftColor,
-    };
-  });
-
-  expect(styles.className).toContain("ring-2");
-  expect(styles.className).toContain("ring-[color-mix(in_srgb,var(--accent)_72%,transparent)]");
-  expect(styles.className).not.toContain("shadow-[inset_3px_0_0");
-  expect(styles.borderLeftColor).not.toBe("rgb(5, 150, 105)");
+  await expect(page.getByTitle("任务跟踪")).toHaveCount(0);
+  await expect(page.getByTestId("tasks-progress-popover")).toHaveCount(0);
+  await expect(page.getByTestId("execution-capsule-current-plan-task")).toHaveCount(0);
+  await expect(page.getByTestId("execution-capsule-plan-badge")).toHaveCount(0);
+  const stop = page.getByTestId("execution-capsule-tool-cancel-turn");
+  await expect(stop).toHaveText("");
+  await expect(stop).toHaveAccessibleName("结束本轮");
+  await stop.hover();
+  const tooltip = page.getByRole("tooltip");
+  await expect(tooltip).toHaveText("结束本轮，当前工具请求不会获批。");
+  const hint = (await tooltip.boundingBox())!;
+  const decision = (await page.getByTestId("execution-capsule-tool-review").locator(".capsule-pair").boundingBox())!;
+  expect(hint.x + hint.width).toBeLessThan(decision.x);
+  expect(hint.y).toBeGreaterThanOrEqual((await stop.boundingBox())!.y);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  const scope = page.getByTestId("capsule-auto-review");
+  await scope.focus();
+  await page.keyboard.press("Tab");
+  await expect(stop).toBeFocused();
+  await expect(stop).toHaveAccessibleDescription("结束本轮，当前工具请求不会获批。");
+  await expect(scope).not.toBeChecked();
+  await scope.check();
+  await expect(page.getByTestId("execution-capsule-tool-approve-session")).toHaveText("开启自动审查并批准");
+  await expect(page.getByTestId("execution-capsule-tool-approve-once")).toHaveCount(0);
 
   await expect(page.getByTestId("capsule-status-label")).toHaveText("等待权限");
   await expect(page.getByTestId("execution-capsule-tool-review-name")).toContainText("run_command");
   await expect(page.getByTestId("agent-explanation-capsule")).not.toContainText("阶段：waiting_review");
   await expect(page.getByTestId("plan-execution-runtime-progress")).toHaveCount(0);
+});
+
+test("review actions wrap in the reading pane without clipping long English consent or shrinking Stop", async ({ page }) => {
+  await openCapsuleScenario(page, "pending-tool-review");
+  await page.evaluate(async () => {
+    (window as any).__CODELY_E2E__.showPendingToolReviewPrompt();
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.setState(state => ({ config: { ...state.config, language: "en" } }));
+  });
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const stop = page.getByTestId("execution-capsule-tool-cancel-turn");
+  await expect(stop).toHaveAccessibleName("End Turn");
+  await expect(stop).toHaveCSS("border-radius", "50%");
+  await page.getByTestId("capsule-auto-review").check();
+  await page.addStyleTag({ content: `
+    .agent-explanation-capsule { width: var(--test-pane) !important; max-width: none !important; transition: none; }
+    .agent-explanation-capsule .execution-capsule-controls { font-size: 18px !important; }
+  ` });
+  for (const width of [280, 320, 344, 480, 535, 880, 960]) {
+    const metrics = await capsule.evaluate((el, size) => {
+      el.style.setProperty("--test-pane", size + "px");
+      const scroll = el.querySelector(".agent-explanation-scroll-container")!;
+      const buttons = Array.from(el.querySelectorAll<HTMLButtonElement>(".capsule-actions button"));
+      const bounds = buttons.map(item => item.getBoundingClientRect());
+      const box = el.getBoundingClientRect();
+      return {
+        width: box.width,
+        size: [bounds[0].width, bounds[0].height],
+        overflow: [scroll, ...buttons].some(node => node.scrollWidth > node.clientWidth + 1),
+        fits: bounds.every(r => r.left >= box.left && r.right <= box.right),
+        distinct: bounds.every((a, i) => bounds.slice(i + 1).every(b =>
+          a.right <= b.left || a.bottom <= b.top || b.right <= a.left || b.bottom <= a.top)),
+      };
+    }, width);
+    expect(metrics).toEqual({ width, size: [36, 36], overflow: false, fits: true, distinct: true });
+    await expect(stop).toHaveText("");
+    await expect(page.getByTestId("execution-capsule-tool-approve-session")).toHaveText("Enable Auto Review and approve");
+  }
 });
 
 test("ExecutionCapsule renders approval controls from pendingToolCall when the pending tool card is missing", async ({ page }) => {
@@ -975,7 +1008,7 @@ test("ExecutionCapsule renders approval controls from pendingToolCall when the p
 
   await page.evaluate(() => (window as any).__CODELY_E2E__?.showOrphanPendingReviewPrompt?.());
   await expect(page.getByTestId("execution-capsule-tool-review")).toBeVisible();
-  await expect(page.getByTestId("execution-capsule-tool-review")).toContainText("批准此工具请求");
+  await expect(page.getByTestId("execution-capsule-tool-review")).toContainText("仅批准本次");
   await expect(page.getByTestId("execution-capsule-tool-review-target")).toContainText("SnakeController.cs");
 
   await page.getByTestId("execution-capsule-tool-approve-once").click();
@@ -1063,7 +1096,7 @@ test("typed Plan review Capsule preserves the exact request and artifact identit
   await expect(capsule).toHaveAttribute("data-request-id", "request-e2e-plan-review");
   await expect(capsule).toHaveAttribute("data-plan-revision", "1");
   await expect(capsule).toHaveAttribute("data-artifact-hash", /.+/);
-  await expect(capsule.getByTestId("plan-review-capsule-approve")).toHaveText("审阅并批准");
+  await expect(capsule.getByTestId("plan-review-capsule-approve")).toHaveText("审阅计划");
   await expect(page.getByTestId("plan-review-panel").getByTestId("plan-approve-button")).toHaveCount(0);
   const milestone = page.locator(
     '[data-testid="assistant-update"][data-turn-id="e2e-execution-capsule-panel-stability-turn"]',

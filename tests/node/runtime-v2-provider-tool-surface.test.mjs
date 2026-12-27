@@ -1397,3 +1397,52 @@ test("execute and validate keep enable_unity_official_mcp exposed to prevent too
   assert.ok(namesFor("validate").includes("enable_unity_official_mcp"));
   assert.deepEqual(namesFor("execute"), namesFor("validate"));
 });
+
+test("mixed spawn_subagent + reads + run_command retains collaboration_batch while isolating write children and file edits", () => {
+  const spawnRead1 = { id: "s1", name: "spawn_subagent", arguments: { task_kind: "investigate", access_mode: "read", objective: "Check a" } };
+  const spawnRead2 = { id: "s2", name: "spawn_subagent", arguments: { task_kind: "investigate", access_mode: "read", objective: "Check b" } };
+  const spawnWrite = { id: "sw", name: "spawn_subagent", arguments: { task_kind: "implement", access_mode: "write", allowed_paths: ["src/a.ts"], objective: "Edit a" } };
+  const read1 = { id: "r1", name: "read_file", arguments: { path: "src/a.ts" } };
+  const grep1 = { id: "g1", name: "grep_search", arguments: { query: "foo" } };
+  const shell = { id: "sh", name: "run_command", arguments: { command: "ls -la" } };
+  const readAfter = { id: "r2", name: "read_file", arguments: { path: "src/b.ts" } };
+  const edit = { id: "e1", name: "replace_in_file", arguments: { path: "src/c.ts", search: "a", replace: "b" } };
+
+  const req4 = surface.boundRuntimeV2ProviderToolCalls(
+    [spawnRead1, spawnRead2, grep1, read1, shell, readAfter],
+    new Set(),
+    new Set(),
+    { maxSpawnSubagents: 7, allowSequentialEffects: true },
+  );
+  assert.equal(req4.selection, "collaboration_batch");
+  assert.equal(req4.accepted.length, 6);
+  assert.deepEqual(req4.discarded, []);
+  assert.deepEqual(req4.freshReadCalls, [readAfter]);
+
+  const capped = surface.boundRuntimeV2ProviderToolCalls(
+    [spawnRead1, spawnRead2, read1, shell],
+    new Set(),
+    new Set(),
+    { maxSpawnSubagents: 1, allowSequentialEffects: true },
+  );
+  assert.equal(capped.selection, "collaboration_batch");
+  assert.deepEqual(capped.accepted.map((c) => c.id), ["s1", "r1", "sh"]);
+  assert.deepEqual(capped.discarded.map((c) => c.id), ["s2"]);
+
+  const writeWithShell = surface.boundRuntimeV2ProviderToolCalls(
+    [spawnWrite, read1, shell],
+    new Set(),
+    new Set(),
+    { maxSpawnSubagents: 4, allowSequentialEffects: true },
+  );
+  assert.equal(writeWithShell.accepted.some((c) => c.id === "sw"), false, "write subagent must not run alongside run_command");
+  assert.equal(writeWithShell.discarded.some((c) => c.id === "sw"), true);
+
+  const editAndShell = surface.boundRuntimeV2ProviderToolCalls(
+    [spawnRead1, edit, shell],
+    new Set(),
+    new Set(),
+    { maxSpawnSubagents: 4, allowSequentialEffects: true },
+  );
+  assert.equal(editAndShell.selection, "first", "must not mix file edits and run_command in one batch");
+});

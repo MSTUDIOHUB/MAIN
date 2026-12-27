@@ -22,6 +22,7 @@ import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TO
 import { UNITY_GAME_VIEW_DEFINITION } from "./executionUnityGameView";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import { PLAN_QUESTION_TOOL } from "./planQuestionTool";
+import { sessionCollaborationTools } from "./sessionCollaborationTools";
 
 const COMMAND_OUTPUT_TOOL: ToolDefinition = {
   type: "function",
@@ -143,14 +144,20 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
               id: { type: "string", description: "Stable task ID such as task-1." },
               title: { type: "string", description: "Short imperative task title (2-8 words) in the user's language." },
               kind: { type: "string", enum: ["inspect", "change", "compile", "verify"], description: "For automatic progress, distinguish file reads, edits, compilation and validation." },
-              targets: { type: "array", minItems: 1, maxItems: 24, items: { type: "string", maxLength: 520 },
-                description: "For file reads/edits, list workspace-relative file paths. Remove a file from change targets via update_tasks if inspection shows no edit is needed. For shell-generated outputs link the command instead. Never grants permission." },
+              targets: { type: "array", maxItems: 24, items: { type: "string", maxLength: 520 },
+                description: "Workspace-relative files for a read/edit, not directories. Link generated outputs to a command. Never grants permission." },
+              directories: { type: "array", maxItems: 24, items: { type: "string", maxLength: 520 },
+                description: "Optional inspection scopes. Add the specific files in targets once known. Reading a sample proves partial coverage only." },
+              reason: { type: "string", maxLength: 360,
+                description: "Brief explanation of blocked, failed or skipped work. For no_change explain why inspected targets need no edit." },
+              evidence_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 12,
+                description: "Link one or more actual run_command receipt IDs from the current checklist context. For display only. Omit command and cwd." },
               command: { type: "string", maxLength: 4096,
-                description: "For a command step, give the exact run_command text when known so progress follows its receipt. This field never executes or authorizes it." },
+                description: "Exact single command with its cwd. Never abbreviate or combine separate invocations. Prefer evidence_ids for executed steps." },
               cwd: { type: "string", maxLength: 400, description: "Workspace-relative directory for command, default workspace root." },
               status: {
                 type: "string",
-                enum: ["pending", "in_progress", "completed", "skipped", "failed"],
+                enum: ["pending", "in_progress", "completed", "blocked", "no_change", "skipped", "failed"],
               },
             },
             required: ["title", "status"],
@@ -163,6 +170,7 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
 };
 
 const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
+  ...sessionCollaborationTools.map(tool => tool.function.name),
   "list_directory",
   "glob_search",
   "grep_search",
@@ -244,6 +252,7 @@ export function runtimeV2ToolDefinitions(
     EXECUTION_QUESTION_TOOL,
     COMMAND_OUTPUT_TOOL,
     WAIT_COMMAND_JOB_TOOL,
+    ...sessionCollaborationTools,
     ...(loadSkillDefinition ? [loadSkillDefinition] : []),
   ].filter((definition) => {
     const name = definition.function.name;

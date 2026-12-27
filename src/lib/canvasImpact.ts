@@ -1,6 +1,6 @@
 /** A local, dated projection of source relationships. Never contains file contents. */
 export interface ImpactSnapshot {
-  kind: "modules" | "assemblies";
+  kind: "modules" | "assemblies" | "gdscript" | "markdown";
   root: number;
   paths: string[];
   links: Array<[importer: number, dependency: number, line: number, typeOnly: boolean]>;
@@ -24,7 +24,8 @@ export function isImpactPath(path: unknown): path is string {
   return typeof path === "string" && !!path.trim() && !/[\\:\u0000-\u001f\u007f]/.test(path)
     && !path.split("/").some(segment => !segment || segment.startsWith("."))
     && new TextEncoder().encode(path).length <= 512
-    && (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(path) || /^(?:Assets|Packages)\/.+\.(?:cs|asmdef|asmref)$/.test(path));
+    && (/\.(?:[cm]?[jt]s|[jt]sx|gd|tscn|md|markdown)$/i.test(path)
+      || /^(?:Assets|Packages)\/.+\.(?:cs|asmdef|asmref)$/.test(path));
 }
 
 export interface ImpactRow {
@@ -86,8 +87,12 @@ export function impactScope(snapshot: ImpactSnapshot, language: "en" | "zh") {
   const { kind, paths, skipped, unresolved, truncated } = snapshot;
   return [
     kind === "modules"
-      ? (zh ? `${paths.length} 个 JS/TS 文件 · 相对导入` : `${paths.length} JS/TS files · relative imports`)
-      : (zh ? `${paths.length} 个程序集 · 显式引用` : `${paths.length} assemblies · explicit references`),
+      ? (zh ? `${paths.length} 个 JS/TS 文件 · 导入关系` : `${paths.length} JS/TS files · imports`)
+      : kind === "gdscript"
+        ? (zh ? `${paths.length} 个 Godot 文件 · 脚本与场景引用` : `${paths.length} Godot files · script & scene refs`)
+        : kind === "markdown"
+          ? (zh ? `${paths.length} 个文档/引用文件 · 互链与代码引用` : `${paths.length} doc/code files · links & code refs`)
+          : (zh ? `${paths.length} 个程序集 · 显式引用` : `${paths.length} assemblies · explicit references`),
     truncated && (zh ? "部分扫描" : "Partial scan"),
     skipped && (zh ? `${skipped} 项不完整` : `${skipped} incomplete`),
     unresolved && (zh ? `${unresolved} 项未解析` : `${unresolved} unresolved`),

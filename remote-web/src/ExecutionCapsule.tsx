@@ -1,11 +1,9 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import CapsuleActivityPopover, { CapsuleActivityText } from "../../src/components/CapsuleActivityPopover";
-import { IconClose, IconLogoM } from "../../src/components/Icons";
-import StudioHexCheckbox from "../../src/components/StudioHexCheckbox";
+import { IconLogoM } from "../../src/components/Icons";
 import { SystemPermissionNotice } from "../../src/components/SystemPermissionNotice";
-import { buildTurnTaskProgressModel, turnTaskStateLabel } from "../../src/lib/chat/turnTaskProgressModel";
 import { iconLabel } from "./iconLabel";
-import type { RemoteActionRequest, RemoteRunDecision, RemoteSnapshotPayload, RemoteTurnTaskProgress } from "./protocol";
+import type { RemoteActionRequest, RemoteRunDecision, RemoteSnapshotPayload } from "./protocol";
 import "./capsule.css";
 
 interface CapsuleProps {
@@ -14,32 +12,6 @@ interface CapsuleProps {
   request?: RemoteActionRequest | RemoteRunDecision | null;
   children?: ReactNode;
 }
-
-function TaskList({ progress, language }: { progress: RemoteTurnTaskProgress; language: "zh" | "en" }) {
-  const zh = language === "zh";
-  const { items } = buildTurnTaskProgressModel(progress);
-  return <ol className="capsule-task-list">
-    {items.map((item, index) => {
-      const current = item.id === progress.currentPlanTaskId && item.status === "in_progress";
-      const label = turnTaskStateLabel(item.status, language);
-      return <li key={item.id} data-task-id={item.id} data-task-status={item.status}
-        data-testid={current ? "execution-capsule-current-plan-task" : undefined}>
-        <StudioHexCheckbox status={item.status} size="sm" />
-        <span>{index + 1}.</span>
-        <div>
-          {item.title}
-          {label && <small>{label}</small>}
-          {item.status !== "completed" && item.validationStatus === "user" &&
-            <small className="user-validation">{zh ? "待用户验证" : "User validation"}</small>}
-          {item.status !== "completed" && item.validationStatus === "browser" &&
-            <small>{zh ? "自动验证" : "Auto validation"}</small>}
-        </div>
-      </li>;
-    })}
-  </ol>;
-}
-
-type Popover = "history" | "tasks";
 
 export function ExecutionCapsule({ snapshot, active, request, children }: CapsuleProps) {
   const { sessionTarget, language } = snapshot;
@@ -57,39 +29,27 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
     identity ? [request?.kind, identity.requestId] : capsule?.turnId,
   ]);
   const [hidden, setHidden] = useState(false);
-  const [popover, setPopover] = useState<Popover | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const root = useRef<HTMLElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const historyButton = useRef<HTMLButtonElement>(null);
-  const tasksButton = useRef<HTMLButtonElement>(null);
   const expandButton = useRef<HTMLButtonElement>(null);
   const systemPermission = showActivity && !request ? capsule.systemPermission : undefined;
   const collapsed = hidden && !request && !systemPermission;
   useLayoutEffect(() => {
     if (systemPermission) {
-      setPopover(null);
+      setHistoryOpen(false);
       if (scroll.current) scroll.current.scrollTop = 0;
     }
   }, [systemPermission]);
 
-  let progress: RemoteTurnTaskProgress | undefined;
-  if (showActivity && !snapshot.workspace.global) {
-    for (let i = snapshot.blocks.length - 1; i >= 0; i--) {
-      const candidate = snapshot.blocks[i].taskProgress;
-      if (candidate?.turnId === capsule.turnId) {
-        progress = candidate;
-        break;
-      }
-    }
-  }
-  const hasTasks = !!progress?.tasks.length;
-  const opened = active && showActivity && !collapsed && (popover !== "tasks" || hasTasks) ? popover : null;
+  const opened = active && !!showActivity && !collapsed && historyOpen;
 
   useLayoutEffect(() => {
     setHidden(false);
-    setPopover(null);
+    setHistoryOpen(false);
     if (scroll.current) scroll.current.scrollTop = 0;
   }, [owner]);
 
@@ -113,13 +73,13 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
   }, [active, identity?.requestId, showActivity]);
 
   function dismiss() {
-    setPopover(null);
-    (opened === "history" ? historyButton : tasksButton).current?.focus({ preventScroll: true });
+    setHistoryOpen(false);
+    historyButton.current?.focus({ preventScroll: true });
   }
 
   useLayoutEffect(() => {
     if (!opened) {
-      setPopover(null);
+      setHistoryOpen(false);
       return;
     }
     const host = root.current!;
@@ -143,8 +103,7 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
     close.current?.focus({ preventScroll: true });
     function outside(event: Event) {
       const target = event.target as Node;
-      if (!dialog.current?.contains(target) && !historyButton.current?.contains(target) &&
-          !tasksButton.current?.contains(target)) setPopover(null);
+      if (!dialog.current?.contains(target) && !historyButton.current?.contains(target)) setHistoryOpen(false);
     }
     function escape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
@@ -164,25 +123,14 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
   }, [opened]);
 
   if (!capsule && !request) return null;
-  const tasksLabel = zh ? "任务跟踪" : "Task Tracking";
   const details = capsule?.compact && (capsule.line.detail || capsule.line.waitingSince !== undefined)
     ? capsule.line : undefined;
   return <section className="remote-capsule" ref={root}>
-    {opened === "history" && capsule && <CapsuleActivityPopover
+    {opened && capsule && <CapsuleActivityPopover
       dialogRef={dialog} closeRef={close} onClose={dismiss}
       history={capsule.history} language={language} activity={details} />}
-    {opened === "tasks" && progress && <div ref={dialog} id="tasks-progress-popover"
-      data-testid="tasks-progress-popover" role="dialog" aria-modal="false" aria-labelledby="capsule-tasks-title">
-      <div>
-        <h2 id="capsule-tasks-title">{tasksLabel}</h2>
-        <button type="button" ref={close} onClick={dismiss} {...iconLabel(zh ? "关闭任务跟踪" : "Close task tracking")}>
-          <IconClose className="capsule-icon" />
-        </button>
-      </div>
-      <TaskList progress={progress} language={language} />
-    </div>}
     <div data-testid="agent-explanation-capsule" data-capsule-status={capsule?.status}
-      data-session-key={sessionTarget?.sessionKey} data-action-kind={request?.kind}
+      data-session-key={sessionTarget?.sessionKey} data-system-permission={systemPermission || undefined} data-action-kind={request?.kind}
       data-turn-id={identity?.turnId ?? capsule?.turnId} data-run-id={identity?.runId ?? capsule?.runId}
       data-request-id={identity?.requestId}
       className={"agent-explanation-capsule" + (collapsed ? " collapsed-ring" : "")}>
@@ -196,9 +144,9 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
       </button> : <div ref={scroll} className="agent-explanation-scroll-container">
         {showActivity && <div className="capsule-toolbar">
           <button type="button" ref={historyButton} data-testid="capsule-history-toggle"
-            aria-expanded={opened === "history"} aria-haspopup="dialog" aria-controls="run-status-popover"
+            aria-expanded={opened} aria-haspopup="dialog" aria-controls="run-status-popover"
             {...iconLabel(zh ? "查看模型反馈历史" : "View model feedback history")}
-            onClick={() => setPopover(opened === "history" ? null : "history")}>
+            onClick={() => setHistoryOpen(!opened)}>
             <IconLogoM className="capsule-icon" style={{}} />
           </button>
           <div className="capsule-copy" data-testid={capsule.feedback ? "capsule-guidance-label" : "capsule-status-label"}>
@@ -210,13 +158,6 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
                 : "Unity compilation is unavailable because this workspace lacks a complete Unity project."}
             </p>}
           </div>
-          {hasTasks && <button type="button" ref={tasksButton} data-testid="capsule-tasks-toggle"
-            aria-expanded={opened === "tasks"} aria-haspopup="dialog" aria-controls="tasks-progress-popover"
-            {...iconLabel(tasksLabel)} onClick={() => setPopover(opened === "tasks" ? null : "tasks")}>
-            <svg className="capsule-icon" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
-            </svg>
-          </button>}
           {!request && !systemPermission && <button type="button" data-testid="capsule-collapse" {...iconLabel(zh ? "隐藏" : "Hide")}
             onClick={event => {
               setHidden(true);

@@ -1261,7 +1261,6 @@ test("submit session runtime controller decorates active scoped callbacks", asyn
   assert.deepEqual(stateRef.current.currentTurnState, {
     interceptorHandled: false,
     turnId: "4242",
-    remoteFeishu: { chatId: "remote-1" },
   });
   assert.equal(await controller.sessionGet().openPlanWorkspacePanel(), false);
   assert.equal(stateRef.current.rightPanelTab, "plan");
@@ -1626,4 +1625,37 @@ test("borrowing a runtime owner publishes a Guide without replacing the active R
   assert.equal(runner.sessionGet().elapsedTime, 5);
   stateRef.current.sessionsByWorkspace = { "/tmp/run": [{ id: 42, planLifecycleEpoch: "replacement-epoch" }] };
   assert.equal(guide.hasSessionRuntimeOwnership(), false);
+});
+
+test("MAIN provider changes apply to future submissions and cannot reroute a pending or background run", () => {
+  const local = { model: "started", endpoint: "local", reasoningMode: "auto" };
+  const cloud = { model: "second", endpoint: "server", reasoningEffort: "medium" };
+  const stateRef = { current: createControllerState({ config: {
+    workflowMode: "edit", activeProfile: "local", local, cloud, activeCloudServerId: "", sessionRecordingEnabled: true,
+  } }) };
+  const submit = () => createSubmitSessionRuntimeController({
+    get: () => stateRef.current,
+    set: patch => applySet(stateRef, patch),
+    runSessionKey: "/tmp/app:42",
+    createRuntimeFromState: createControllerRuntimeFromState,
+    pickRuntimePatch: pickControllerRuntimePatch,
+    derivePlanStageFromArtifacts: () => "planning",
+    createDefaultCurrentTurnState: () => ({}),
+    logStoreEvent: () => {},
+  });
+  const earlier = submit();
+  const config = { ...stateRef.current.config, local: { ...local, reasoningMode: "off" },
+    activeProfile: "cloud", activeCloudServerId: "other", sessionRecordingEnabled: false };
+  stateRef.current = { ...stateRef.current, config };
+  assert.equal(earlier.sessionGet().config.activeProfile, "local");
+  assert.equal(earlier.sessionGet().config.local.reasoningMode, "auto");
+  assert.equal(earlier.sessionGet().config.sessionRecordingEnabled, false);
+  const next = submit();
+  assert.equal(next.sessionGet().config.activeProfile, "cloud");
+  stateRef.current = { ...stateRef.current, currentSessionId: 44, config: { ...config,
+    activeCloudServerId: "third", cloud: { ...cloud, model: "third", reasoningEffort: "high" } } };
+  assert.equal(next.sessionGet().config.activeCloudServerId, "other");
+  assert.deepEqual(next.sessionGet().config.cloud, cloud);
+  assert.equal(earlier.sessionGet().config.local.model, "started");
+  assert.equal(stateRef.current.config.cloud.model, "third");
 });

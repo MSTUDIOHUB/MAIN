@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
-const tabs = ["general", "appearance", "local", "cloud", "context", "unity", "mcp", "im", "remote", "data", "debug", "about"];
+const tabs = ["general", "appearance", "local", "cloud", "unity", "mcp", "remote", "data", "debug", "about"];
 type Theme = "light" | "dark" | "black";
 
 async function openSettings(page: Page, themeMode: Theme, language: "zh" | "en" = "zh") {
@@ -84,16 +84,8 @@ for (const [theme, language] of [["light", "zh"], ["dark", "zh"], ["black", "zh"
   });
 }
 
-test("guide and destructive action confirmations stay within the selected page", async ({ page }, testInfo) => {
+test("destructive action confirmations stay within the selected page", async ({ page }, testInfo) => {
   await openSettings(page, "light");
-  await page.getByTestId("settings-tab-im").click();
-  await page.getByRole("button", { name: "使用说明", exact: true }).click();
-  const guide = page.getByRole("dialog", { name: "飞书远程控制使用说明" });
-  await expect(guide).toBeInViewport({ ratio: 1 });
-  await guide.screenshot({ path: testInfo.outputPath("light-zh-guide.png"), animations: "disabled" });
-  await page.keyboard.press("Escape");
-  await expect(guide).toHaveCount(0);
-  await expect(page.getByTestId("settings-tab-im")).toHaveAttribute("aria-current", "page");
   await page.getByTestId("settings-tab-data").click();
   const content = page.getByTestId("settings-content");
   for (const action of ["清空聊天记录", "重置所有设置"]) {

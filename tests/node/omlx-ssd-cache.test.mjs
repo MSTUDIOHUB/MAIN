@@ -311,3 +311,12 @@ test("hasTauriRuntime routes through proxy_request_detailed when window.__TAURI_
     }
   }
 });
+
+test("an HTML proxy reply, malformed response or negative server acknowledgement cannot attest deletion", async () => {
+  for (const body of ["", "<html>Sign in</html>", "null", "{}", '{"success":false}', '{"status":"ok","error":"failed"}']) {
+    const result = await api.clearOmlxSsdCache({ endpoint: "http://localhost:9000/v1" }, {
+      useTauri: true, invokeImpl: async () => ({ status: 200, ok: true, body }),
+    });
+    assert.equal(result.ok, false, body);
+  }
+});

@@ -1,7 +1,7 @@
 ---
 title: "设置参考"
 sidebarTitle: "设置参考"
-description: "快速找到设置页中的模型、主题、MCP、飞书和数据入口。"
+description: "快速找到设置页中的模型、主题、MCP和数据入口。"
 category: "reference"
 order: 10
 status: "draft"
@@ -10,7 +10,7 @@ sourceFeature: "SettingsModal tabs"
 
 # 设置参考
 
-系统设置集中管理语言、主题、模型、MCP、飞书适配器、数据和日志。
+系统设置集中管理语言、主题、模型、MCP、数据和日志。
 
 ![外观页可调整主题配色和显示样式。](assets/screenshots/settings-home.png)
 
@@ -22,7 +22,6 @@ sourceFeature: "SettingsModal tabs"
 - `云端接口配置` 用于添加 OpenAI Compatible、Anthropic、Gemini 或 Responses API 服务。
 - `背景压缩` 用于调整本地模型的上下文压缩阈值。
 - `MCP 服务器` 可添加外部工具服务并扫描可用工具。
-- `即时通讯适配器` 可配置飞书远程控制。
 - `手机远程控制` 可通过局域网或云中继配对手机，也可从「Cloudflare 自建指南」了解一键部署。
 - `数据管理` 可管理缓存、会话和本地数据。
 - `调试日志` 可查看并导出连接与执行记录，必要时开启「记录详细调度日志」。
@@ -39,7 +38,7 @@ sourceFeature: "SettingsModal tabs"
 ## 结果确认
 
 - 顶部模型状态或主题样式已更新。
-- MCP、飞书等服务显示对应状态。
+- MCP等服务显示对应状态。
 - 调试日志能看到最近连接或执行记录。
 
 ## 常见问题

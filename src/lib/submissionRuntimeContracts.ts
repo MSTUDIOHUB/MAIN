@@ -2,7 +2,6 @@ import type { AttachedFile } from "./attachments";
 import type { SkillCatalogSnapshot } from "./agentSkills";
 import type { PlanExecutionRunProvenance } from "./planExecutionProvenance";
 import type { ProjectBaselineContext } from "./projectBaseline";
-import type { FeishuRemoteContext } from "./remoteContextTypes";
 import type { CommandDirective, ResolvedRunIntent } from "./runIntent";
 import type { PlanApprovalHandoff, ProviderCompatibilityRuntimeLaneState } from "./sessionTypes";
 import type { TaskBlock } from "./taskTypes";
@@ -99,7 +98,6 @@ export interface SubmissionRuntimeContext {
   options: any; // sendMessage options
   attachedFilesSnapshot: Array<AttachedFile | string>;
   mentionSnapshot: string[];
-  remoteFeishu: FeishuRemoteContext | undefined;
   workspaceTree: string | null;
   /** Exact live workspace instructions captured before Run admission.
    * Conversation summaries and legacy session memory never populate it. */

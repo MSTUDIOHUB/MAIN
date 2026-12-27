@@ -1,0 +1,112 @@
+.collab-members {
+  margin: 0 0 5px 24px;
+  padding: 0 0 0 8px;
+  border-left: 1px solid var(--border);
+}
+.collab-members :is(.collab-member, .collab-toggle) {
+  display: flex;
+  min-height: 36px;
+  padding: 5px 7px;
+  text-align: left;
+  font-size: 12px;
+  justify-content: flex-start;
+  gap: 6px;
+  width: 100%;
+}
+.collab-toggle { color: var(--muted); }
+.collab-toggle .icon, .collab-notices .icon { width: 13px; height: 13px; }
+.collab-members .collab-member {
+  display: grid;
+  grid-template-columns: 6px minmax(0,1fr) auto;
+  align-items: center;
+  color: var(--text);
+}
+.collab-member i { width: 5px; height: 5px; background: currentColor; border-radius: 50%; }
+.collab-member span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-member em { grid-column: 2 / -1; font-size: 11px; font-style: normal; }
+.collab-member small, .collab-members > div > small { color: var(--muted); font-size: 11px; }
+.collab-member:is([data-state=waiting],[data-state=running],[data-state=review]) i { color: var(--accent-fg, var(--accent-light)); }
+.collab-member[data-state=applied] i { color: #24af7e; }
+.collab-member:is([data-state=failed],[data-state=blocked],[data-state=approval]) i,
+.collab-toggle small, .collab-member em { color: color-mix(in srgb, #e79d35 72%, var(--text)); }
+.member-sheet {
+  position: fixed;
+  margin: auto auto 0;
+  padding: 0;
+  width: min(100%,620px);
+  max-width: 100vw;
+  max-height: 76dvh;
+  border: 1px solid var(--border);
+  border-radius: 20px 20px 0 0;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 -8px 35px #0002;
+  font-size: 14px;
+}
+.member-sheet[open] { display: flex; flex-direction: column; }
+.member-sheet::backdrop { background: #0007; }
+.member-sheet[data-full=true] {
+  max-height: 100dvh;
+  height: 100dvh;
+  border-radius: 0;
+  padding-top: env(safe-area-inset-top);
+}
+.member-sheet header, .member-sheet footer {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 16px;
+  color: var(--muted);
+}
+.member-sheet header { font-size: 12px; border-bottom: 1px solid var(--border); }
+.member-sheet footer { border-top: 1px solid var(--border); padding-bottom: max(12px,env(safe-area-inset-bottom)); }
+.member-sheet article {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  user-select: text;
+}
+.member-sheet h3 { margin: 0; font-size: 16px; }
+.member-sheet p { margin: 8px 0; white-space: pre-wrap; }
+.member-sheet article section { padding: 12px 0; border-top: 1px solid var(--border); }
+.member-sheet small { color: var(--muted); }
+.member-sheet .member-files, .member-sheet p[data-kind=tool] {
+  color: var(--muted);
+  font: 12px/1.5 ui-monospace, Menlo, monospace;
+}
+.member-sheet button { min-height: 40px; }
+.member-sheet footer button { flex: 0 0 auto; white-space: nowrap; }
+.member-sheet footer .btn { padding-inline: 14px; color: var(--text); }
+.member-sheet details { padding: 10px 12px; background: var(--surface-2); border-radius: 10px; margin-block: 8px; }
+.member-sheet summary { cursor: pointer; }
+.member-sheet pre { overflow: auto; font-size: 12px; white-space: pre; }
+.collab-plan { display: flex; align-items: center; gap: 6px; min-height: 36px; font-size: 13px; }
+.collab-plan input { width: 16px; height: 16px; accent-color: var(--accent-light); }
+.collab-notices, .collab-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 6px 10px 0;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.collab-notices > span, .collab-notices button {
+  display: inline-flex;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  align-items: center;
+  background: var(--surface-3);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.collab-notices button { min-height: 32px; color: var(--text); }
+.collab-recovery { padding: 0; overflow-wrap: anywhere; }
+.collab-notices > [role=status], .collab-recovery button { color: var(--accent-fg, var(--accent-light)); }

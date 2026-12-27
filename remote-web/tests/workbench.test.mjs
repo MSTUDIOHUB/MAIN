@@ -90,6 +90,14 @@ async function open(t, options = {}) {
           expectedDir: "c2d", minSeqExclusive: 0, pairing: false, frame,
         });
         app.frames.push(payload);
+        if (app.handleCollaboration && payload.commandId) {
+          const preview = payload.action === "preview" ? { title: "修复音量保存", targets: ["volume.cjs"],
+            report: "已提交修改，等待核对。", activity: [{kind:"tool",text:"read_file volume.cjs"}],
+            drafts: [{path:"volume.cjs",before:"null",after:"value"}] } : undefined;
+          const deletion = payload.action === "review_delete" ? { reviewId: "review-A", members: 3, batches: 2,
+            drafts: ["volume.cjs"], draftCount: 1, uncertain: 0 } : undefined;
+          await this.payload({type:"command_ack",commandId:payload.commandId,ok:true,preview,deletion});
+        }
         if (payload.type === "request_snapshot") await this.payload(session);
         if (payload.type === "workbench" && payload.action.kind === "history") {
           await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true,
@@ -104,6 +112,15 @@ async function open(t, options = {}) {
           await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true, result: {
             kind: "knowledge", entries: [{ id: "guides", enabled: true, indexRevision: "rev4", name: "项目规范" },
               { id: "private", enabled: false, indexRevision: "rev5", name: "未启用" }],
+          } });
+        }
+        if (payload.type === "workbench" && payload.action.kind === "settings") {
+          await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true, result: {
+            kind: "settings", entries: [
+              { name: "Language", value: session.language || "zh" },
+              { name: "Theme", value: "black" },
+              { name: "Model", value: "local" },
+            ],
           } });
         }
         if (payload.type === "workbench" && payload.action.kind === "read") {
@@ -424,7 +441,8 @@ test("approval requires matching plan text and structured questions retain selec
       artifactPaths: [], markdownPreview: "", markdownTruncated: false, identity: { requestId: "p" },
     } });
   });
-  await expect(page.getByText("批准并执行")).toBeDisabled();
+  await expect(page.getByTestId("plan-review-capsule-approve")).toBeDisabled();
+  await expect(page.getByTestId("plan-approve-button")).toHaveCount(0);
   await page.evaluate(async () => {
     const { socket } = window.fixture;
     const questionnaire = {
@@ -460,16 +478,17 @@ test("feedback revises only the displayed plan, with a separate explicit approva
   }), { rev, seq });
   await show(2, 2);
   const dock = page.getByTestId("approval-dock-plan");
-  const approve = dock.getByText("批准并执行");
-  const revise = dock.getByText("补充或修改");
-  await expect(approve).toBeEnabled();
+  const review = dock.getByTestId("plan-review-capsule-approve");
+  const revise = dock.getByTestId("plan-adjust-submit");
+  await expect(review).toBeEnabled();
+  await dock.getByTestId("plan-adjust-open").click();
   await expect(revise).toBeDisabled();
   await dock.getByLabel("计划修改意见").fill("  先补充验收标准  ");
-  await expect(approve).toBeDisabled();
+  await expect(review).toBeDisabled();
   await dock.getByText("查看计划").click();
   await expect(page.getByRole("heading", { name: "版本 2" })).toBeVisible();
   await page.getByRole("button", { name: "关闭右侧面板" }).click();
-  await expect(approve).toBeDisabled();
+  await expect(review).toBeDisabled();
   await revise.click();
   const decision = async n => {
     await page.waitForFunction(n => window.fixture.frames.filter(m => m.type === "plan_review_decision").length === n, n);
@@ -481,11 +500,21 @@ test("feedback revises only the displayed plan, with a separate explicit approva
   assert.equal(first.identity.artifactHash, "version-2");
   await page.evaluate(commandId => window.fixture.socket.payload({ type: "command_ack", commandId, ok: true }), first.commandId);
   await show(3, 3);
-  await expect(dock.getByLabel("计划修改意见")).toHaveValue("");
-  await approve.click();
+  await expect(dock.getByLabel("计划修改意见")).toHaveCount(0);
+  await review.click();
+  const dialog = page.getByTestId("plan-approval-dialog");
+  await expect(dialog.getByRole("heading", { name: "版本 3" })).toBeVisible();
+  await show(4, 4);
+  await expect(dialog).toHaveCount(0);
+  await review.click();
+  await expect(dialog.getByRole("heading", { name: "版本 4" })).toBeVisible();
+  await dialog.getByText("稍后审阅").click();
+  await expect(review).toBeFocused();
+  await review.click();
+  await dialog.getByTestId("plan-approve-button").click();
   const second = await decision(2);
   assert.equal(second.decision, "approve");
-  assert.equal(second.identity.artifactHash, "version-3");
+  assert.equal(second.identity.artifactHash, "version-4");
   assert.equal(second.feedback, undefined);
 });
 
@@ -644,7 +673,7 @@ test("search and collaboration stay selected when queued references clear, witho
   const page = await connect(t);
   const composer = page.locator(".compose-box textarea");
   await page.getByRole("button", { name: "联网搜索" }).click();
-  await page.getByRole("button", { name: "优先协作" }).click();
+  await page.getByRole("button", { name: "子智能体偏好" }).click();
   await page.getByRole("button", { name: "附加文件" }).click();
   await page.getByRole("button", { name: "引用知识库" }).click();
   await expect(page.locator(".tools-pane").getByRole("button", { name: "引用", exact: true })).toHaveCount(1);
@@ -676,7 +705,7 @@ test("search and collaboration stay selected when queued references clear, witho
   await page.evaluate(() => window.fixture.socket.payload({
     type: "delta", baseSeq: 2, seq: 3, isGenerating: false, canGuide: false, guidanceTarget: null,
   }));
-  for (const name of ["联网搜索", "优先协作"]) {
+  for (const name of ["联网搜索", "子智能体偏好"]) {
     const option = page.getByRole("button", { name, exact: true });
     await expect(option).toHaveAttribute("aria-pressed", "true");
     await option.click();
@@ -870,7 +899,7 @@ test("turn headers, subagent activity and saved plans follow desktop deltas on n
   await expect(notice).toContainText("正在分析范围内证据");
   await expect(page.getByLabel("本轮已开启联网搜索")).toBeVisible();
   await button("联网搜索").click();
-  await button("优先协作").click();
+  await button("子智能体偏好").click();
   for (const [theme, width] of [["light", 390], ["dark", 360], ["black", 320]]) {
     await page.setViewportSize({ width, height: 740 });
     await button("项目").click();
@@ -1222,7 +1251,13 @@ test("the shield uses the selected session and confirmed host state, pending act
   const once = page.getByTestId("execution-capsule-tool-approve-once");
   const accept = page.getByTestId("execution-capsule-tool-approve-session");
   await expect(once).toBeVisible();
+  const scope = page.getByTestId("capsule-auto-review");
+  await expect(scope).not.toBeChecked();
+  await expect(accept).toHaveCount(0);
+  await scope.check();
+  await expect(once).toHaveCount(0);
   await expect(accept).toBeVisible();
+  assert.equal(await page.evaluate(() => window.fixture.frames.some(f => f.type === "tool_permission_decision")), false);
   await expect(accept).toBeInViewport();
   if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "approval.png" });
   await page.getByText("查看变更", { exact: true }).click();
@@ -1257,6 +1292,9 @@ test("execution consent on a paused run reaches the phone and resumes by identit
     } });
     return identity;
   });
+  await expect(page.getByRole("button", { name: "直接执行本轮" })).toBeVisible();
+  await page.getByTestId("capsule-auto-review").check();
+  assert.equal(await page.evaluate(() => window.fixture.frames.some(f => f.type === "resolve_run_decision")), false);
   await page.getByRole("button", { name: "开启自动审查并执行" }).click();
   await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "resolve_run_decision"));
   const cmd = await page.evaluate(() => window.fixture.frames.find(f => f.type === "resolve_run_decision"));
@@ -1328,7 +1366,7 @@ test("phone Tasks update live outside activity, stay above the final reply and f
     ],
   });
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
-  await expect(toggle).toContainText("任务进度 · 1/3");
+  await expect(toggle).toContainText("任务清单 · 已完成 1/3");
   await expect(items).toHaveCount(3);
   await expect(items.nth(1)).toHaveAttribute("data-task-status", "in_progress");
   await expect(items.nth(2)).toHaveAttribute("data-task-status", "pending");
@@ -1358,8 +1396,9 @@ test("phone Tasks update live outside activity, stay above the final reply and f
     } },
   ] });
   await expect(card).toHaveCount(1);
-  await expect(toggle).toContainText("任务进度 · 2/3");
-  await expect(toggle).toContainText("完成 1 · 已写入 1");
+  await expect(toggle).toContainText("任务清单 · 已完成 1/3");
+  await expect(toggle).toContainText("已写入 1");
+  await expect(toggle.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1");
   await expect(card).not.toContainText("待用户验证");
   await expect(items.nth(1)).toContainText("自动验证");
   await expect(items.nth(2)).toHaveAttribute("data-task-status", "in_progress");
@@ -1384,8 +1423,23 @@ test("phone Tasks update live outside activity, stay above the final reply and f
   await expect(items).toHaveCount(3);
   await expect(activity).toHaveAttribute("aria-expanded", "false");
 
+  await payload({ type: "delta", baseSeq: 4, seq: 5, upsertBlocks: [
+    { ...verify, toolStatus: "running", taskProgress: {
+      ...live, currentPlanTaskId: null,
+      tasks: [tasks[0], { ...tasks[1], status: "partial", statusReason: "还有一个商品入口未处理" },
+        { ...tasks[2], status: "needs_attention", statusReason: "等待复核" }],
+    } },
+  ] });
+  await expect(toggle).toContainText("已完成 1/3");
+  await expect(toggle).toContainText("部分完成 1 · 待处理 1");
+  await expect(items.nth(1)).toHaveAttribute("data-task-status", "partial");
+  await expect(items.nth(1)).toContainText("还有一个商品入口未处理");
+  await expect(items.nth(2)).toHaveAttribute("data-task-status", "needs_attention");
+  await expect(items.nth(2)).toContainText("等待复核");
+  await capture("attention-320");
+
   const conclusion = "最小购买数量已限制为 1 件，购物车的 8 项测试全部通过。";
-  await payload({ type: "delta", baseSeq: 4, seq: 5, isGenerating: false, canGuide: false,
+  await payload({ type: "delta", baseSeq: 5, seq: 6, isGenerating: false, canGuide: false,
     stopTarget: null, guidanceTarget: null, upsertBlocks: [
       { ...verify, toolStatus: "executed" },
       { id: 14, type: "agent", turnId, visibility: "assistant_final", content: conclusion, taskProgress: {
@@ -1413,7 +1467,7 @@ test("phone Tasks update live outside activity, stay above the final reply and f
   await toggle.click();
   await expect(items).toHaveCount(0);
   await expect(final).toBeVisible();
-  await payload({ type: "delta", baseSeq: 5, seq: 6, upsertBlocks: [
+  await payload({ type: "delta", baseSeq: 6, seq: 7, upsertBlocks: [
     { id: 15, type: "user", turnId: "follow-up", content: "改了哪个文件？" },
     { id: 16, type: "agent", turnId: "follow-up", visibility: "assistant_final", content: "修改了 src/cart.ts。" },
   ] });
@@ -1555,10 +1609,11 @@ test("phone Capsule shows live feedback history, latest tool and task changes ac
   await page.getByRole("button", { name: "Diff", exact: true }).click();
   await expect(page.locator(".pane:visible")).toHaveCount(3);
   await expect(page.locator(".diff-lines")).toBeVisible();
-  await get("capsule-tasks-toggle").click();
-  const tracking = get("tasks-progress-popover");
-  const task = id => tracking.locator('[data-task-id="' + id + '"]');
-  await expect(tracking.locator("[data-task-id]")).toHaveCount(3);
+  await expect(get("capsule-tasks-toggle")).toHaveCount(0);
+  await expect(get("tasks-progress-popover")).toHaveCount(0);
+  const tracking = get("turn-task-progress-card").last();
+  const task = id => tracking.getByTestId("turn-task-item").filter({ hasText: taskProgress.tasks.find(t => t.id === id).text });
+  await expect(tracking.getByTestId("turn-task-item")).toHaveCount(3);
   await expect(task("fix")).toHaveAttribute("data-task-status", "in_progress");
   const [inspect, fix, check] = taskProgress.tasks;
   await publish({ upsertBlocks: [{ ...verify, taskProgress: { ...taskProgress, currentPlanTaskId: check.id,
@@ -1566,11 +1621,9 @@ test("phone Capsule shows live feedback history, latest tool and task changes ac
   } }] });
   await expect(task("fix")).toHaveAttribute("data-task-status", "applied");
   await expect(task("verify")).toHaveAttribute("data-task-status", "in_progress");
-  await expect(get("execution-capsule-current-plan-task")).toHaveAttribute("data-task-id", check.id);
+  await expect(get("execution-capsule-current-plan-task")).toHaveCount(0);
   await expect(task("verify")).toContainText(check.text);
-  await capture("tracking-768", tracking);
-  await page.getByRole("button", { name: "关闭任务跟踪" }).click();
-  await expect(tracking).toBeHidden();
+  await capture("timeline-tasks-768", tracking);
   await page.getByRole("button", { name: "关闭右侧面板" }).click();
   await get("capsule-collapse").click();
   await expect(capsule).toHaveClass(/collapsed-ring/);
@@ -1583,6 +1636,109 @@ test("phone Capsule shows live feedback history, latest tool and task changes ac
   await expect(primary).toHaveText(feedback.content);
   await capture("restored-320");
   assert.equal(await page.evaluate(() => window.fixture.connections), 1);
+});
+
+test("phone verification offers one Stop and submits the chosen outcome for that request", async t => {
+  const { page, get, current, publish, target, resize } = await openCapsule(t);
+  await resize(320);
+  const identity = {
+    sessionKey: target.sessionKey, turnId: current.turnId, runId: current.runId,
+    requestId: "verify", status: "pending", optionValues: ["recheck", "continue", "stop"],
+    executionBlocker: { sessionEpoch: target.sessionEpoch }, allowCustomReply: false,
+  };
+  await publish({ activeActionRequest: {
+    ...identity, identity, kind: "user_choice", title: "自动验收尚未完成",
+    verification: { verified: "已写入文件。", pending: "等待验收。", next: "选择保留修改并结束" },
+  } });
+  const dock = get("approval-dock-choice");
+  const stop = dock.getByRole("button", { name: "选择结束方式" });
+  await expect(dock.locator("[data-action=stop]")).toHaveCount(1);
+  await expect(dock).not.toContainText("保留修改并结束");
+  await stop.tap();
+  const dialog = page.getByRole("dialog", { name: "选择结束方式" });
+  await expect(get("capsule-confirm-stop")).toBeDisabled();
+  await expect(dialog.getByRole("radio", { name: "保留修改并结束" })).not.toBeChecked();
+  await dialog.getByRole("radio", { name: "取消本轮" }).check();
+  await expect(get("capsule-confirm-stop")).toHaveAccessibleName("取消本轮");
+  await get("capsule-confirm-stop").tap();
+  await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "user_choice_decision"));
+  const commands = await page.evaluate(() => window.fixture.frames.filter(f =>
+    f.type === "user_choice_decision" || f.type === "stop_generation"));
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].optionValue, "stop");
+  assert.deepEqual(commands[0].identity, identity);
+});
+
+test("touch approval scopes never carry over and the stop icon confirms the current turn only", async t => {
+  const { page, get, capsule, publish, current, target, tool, resize } = await openCapsule(t);
+  const ask = (requestId, epoch = target.sessionEpoch) => publish({
+    capsule: { ...current, feedback: null, status: "awaiting_permission", line: { title: "等待审批" } },
+    activeActionRequest: {
+      kind: "tool_permission", status: "pending", toolName: "edit_file", requestId,
+      risk: "workspace_write", target: "src/components/ChatArea.tsx", requiresPerCallOnly: false,
+      identity: { sessionKey: target.sessionKey, sessionEpoch: epoch, turnId: current.turnId,
+        runId: current.runId, taskId: tool.id, requestId },
+    },
+  });
+  const actions = () => page.evaluate(() => window.fixture.frames.filter(f =>
+    f.type === "tool_permission_decision" || f.type === "stop_generation"));
+  const stop = get("execution-capsule-tool-cancel-turn");
+  const confirm = get("capsule-confirm-stop");
+  const dialog = page.getByRole("dialog", { name: "结束本轮" });
+  const scope = get("capsule-auto-review");
+  await resize(320);
+  await ask("stale", "another-epoch");
+  await expect(capsule).toHaveAttribute("data-request-id", "stale");
+  await expect(stop).toHaveCount(0);
+  await ask("one");
+  await expect(stop).toHaveText("");
+  await expect(stop).toHaveAccessibleName("结束本轮");
+  await expect(stop).toHaveAttribute("aria-haspopup", "dialog");
+  await expect(stop).toHaveCSS("color", "rgb(255, 255, 255)");
+  await expect(stop).toHaveCSS("border-radius", "50%");
+  for (const width of [280, 320, 344, 390, 480, 535, 320]) {
+    await resize(width);
+    await expect(stop).toBeEnabled();
+    assert.deepEqual(await capsule.evaluate(el => {
+      const scroll = el.querySelector(".agent-explanation-scroll-container");
+      const bar = el.querySelector(".capsule-actions");
+      const items = Array.from(bar.querySelectorAll("button"), b => b.getBoundingClientRect());
+      return {
+        fits: [scroll, bar].every(n => n.scrollWidth <= n.clientWidth + 1),
+        hit: items.length === 3 && items.every(r => r.width >= 44 && r.height >= 44),
+        separated: items.every((a, i) => items.slice(i + 1).every(b =>
+          a.right <= b.left || a.bottom <= b.top || b.right <= a.left || b.bottom <= a.top)),
+      };
+    }), { fits: true, hit: true, separated: true });
+  }
+  await scope.check();
+  await expect(get("execution-capsule-tool-approve-session")).toBeEnabled();
+  await stop.tap();
+  await expect(dialog).toContainText("当前工具请求不会获批");
+  await expect(confirm).toHaveText("");
+  await expect(confirm).toHaveCSS("border-radius", "50%");
+  await dialog.getByText("返回").tap();
+  await expect(stop).toBeFocused();
+  await expect(scope).toBeChecked();
+  await stop.tap();
+  await page.touchscreen.tap(4, 4);
+  await expect(dialog).toHaveCount(0);
+  await stop.tap();
+  await ask("two");
+  await expect(capsule).toHaveAttribute("data-request-id", "two");
+  await expect(dialog).toHaveCount(0);
+  await expect(scope).not.toBeChecked();
+  await stop.scrollIntoViewIfNeeded();
+  if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "phone-320.png" });
+  await stop.tap();
+  await expect(confirm).toBeEnabled();
+  if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "phone-stop.png" });
+  assert.deepEqual(await actions(), []);
+  await confirm.tap();
+  await expect.poll(async () => (await actions()).length).toBe(1);
+  const [sent] = await actions();
+  assert.equal(sent.type, "stop_generation");
+  assert.deepEqual(sent.target, target);
 });
 
 test("phone Capsule reopens on a new approval and clears prior feedback, tasks and dialogs between turns", async t => {
@@ -1631,9 +1787,9 @@ test("phone Capsule reopens on a new approval and clears prior feedback, tasks a
   await expect(get("effective-progress-popover")).toBeHidden();
   await expect(get("capsule-primary-feedback")).toHaveCount(0);
   await expect(get("capsule-primary-status")).toContainText(run.line.target);
-  await get("capsule-tasks-toggle").click();
-  const tracking = get("tasks-progress-popover");
-  await expect(tracking.locator("[data-task-id]")).toHaveCount(1);
+  await expect(get("capsule-tasks-toggle")).toHaveCount(0);
+  const tracking = get("turn-task-progress-card").last();
+  await expect(tracking.getByTestId("turn-task-item")).toHaveCount(1);
   await expect(tracking).toContainText(check.text);
   await expect(tracking).not.toContainText(taskProgress.tasks[0].text);
   await publish({ isGenerating: false, canGuide: false, stopTarget: null, guidanceTarget: null, capsule: null, upsertBlocks: [
@@ -1642,7 +1798,7 @@ test("phone Capsule reopens on a new approval and clears prior feedback, tasks a
       taskProgress: { turnId: next.turnId, tasks: [{ ...check, status: "completed" }], isLive: false, turnStatus: "completed" } },
   ] });
   await expect(page.getByText("订单回归测试通过。", { exact: true })).toBeVisible();
-  await expect(tracking).toBeHidden();
+  await expect(get("tasks-progress-popover")).toHaveCount(0);
   await expect(capsule).toHaveCount(0);
   await expect(get("turn-task-progress-card").last()).toContainText(check.text);
   await expect(get("composer-send-button")).toBeInViewport();
@@ -1710,4 +1866,199 @@ test("switching the mobile top model sends set_active_model and follows confirme
     await socket.payload({ type: "command_ack", commandId, ok: true });
   }, cmd.commandId);
   await expect(select).toHaveValue("local");
+});
+
+test("mobile collaboration groups preview in place and require a matching deletion review", async t => {
+  const page = await connect(t);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(async () => {
+    const {socket,session} = window.fixture;
+    window.fixture.handleCollaboration = true;
+    session.sessions[0].title = "修复游戏存档";
+    session.sessions[0].collaboration = { members: [
+      {id:3,epoch:"m1",batchId:"b",startedAt:1700000000000,title:"修复背包保存",state:"applied"},
+      {id:4,epoch:"m2",batchId:"b",startedAt:1700000000000,title:"修复音量保存",state:"review"},
+      {id:5,epoch:"m3",batchId:"a",startedAt:1699000000000,title:"兼容旧存档",state:"applied"},
+    ],resume:{turnId:"t2",checklist:false,applied:1,drafts:1,remaining:1} };
+    await socket.payload({...session,seq:2});
+  });
+  const input = page.getByTestId("composer-textarea");
+  await input.fill("我的补充指令");
+  await expect(page.getByTestId("continue-collaboration")).toBeVisible();
+  await page.getByRole("button",{name:"项目",exact:true}).click();
+  await page.getByRole("button",{name:/3 个二级会话/}).click();
+  await expect(page.getByText("兼容旧存档")).toHaveCount(0);
+  await page.getByRole("button",{name:/更早的协作/}).click();
+  await expect(page.getByText("兼容旧存档")).toBeVisible();
+  if (process.env.MAIN_MOBILE_SHOTS) await page.screenshot({path:process.env.MAIN_MOBILE_SHOTS+"/mobile-sidebar.png"});
+  await page.getByRole("button",{name:/修复音量保存/}).click();
+  await expect(page.getByTestId("member-preview")).toContainText("等待核对");
+  if (process.env.MAIN_MOBILE_SHOTS) await page.screenshot({path:process.env.MAIN_MOBILE_SHOTS+"/mobile-preview.png"});
+  const box = await page.getByTestId("member-open").boundingBox();
+  assert.ok(box.width > 75 && box.height < 55 && box.x + box.width < 390);
+  await page.getByTestId("member-open").click();
+  await expect(page.getByTestId("member-transcript")).toContainText("只读");
+  await expect(page.getByTestId("member-transcript").locator("textarea,input")).toHaveCount(0);
+  await page.getByRole("button",{name:"返回主会话"}).click();
+  assert.equal(await page.evaluate(() => window.fixture.frames.some(m => m.type==="switch_session")),false);
+  await expect(input).toHaveValue("我的补充指令");
+  await page.getByRole("button",{name:"会话操作"}).click();
+  await page.getByRole("button",{name:"查看删除范围"}).click();
+  const confirm = page.getByRole("button",{name:"确认整组删除"});
+  await expect(confirm).toBeDisabled();
+  await page.getByRole("checkbox",{name:/永久删除/}).check();
+  await confirm.click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.type === "delete_session"));
+  const cmd = await page.evaluate(() => window.fixture.frames.find(m => m.type === "delete_session"));
+  assert.equal(cmd.reviewId,"review-A");
+  assert.equal(cmd.discardDrafts,true);
+});
+
+test("mobile theme is decoupled from host, migrates legacy host mode, and supports desktop preset palettes", async t => {
+  const { createTsModuleLoader } = await import("../../tests/node/tsModuleLoader.mjs");
+  const load = createTsModuleLoader();
+  const {
+    CLASSIC_ACCENT_KEYS,
+    CLASSIC_ACCENT_SWATCHES,
+    DARK_THEME_PRESETS,
+    LIGHT_THEME_PRESETS,
+    deriveThemePalette,
+  } = load("src/lib/themePresets.ts");
+
+  const page = await open(t, { legacy: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.evaluate(() => {
+    localStorage.removeItem("main.remote.theme.v3");
+    localStorage.setItem("main.remote.theme.v2", "host");
+  });
+  await page.reload();
+  await page.waitForFunction(() => !!window.fixture.socket);
+  const hostAppearance = deriveThemePalette({
+    effectiveMode: "light",
+    lightTheme: { preset: "github-light", background: "#F6F8FA", foreground: "#1F2328", accent: "#0969DA" },
+  });
+  await page.evaluate(async appearance => {
+    const { socket, session } = window.fixture;
+    socket.open();
+    socket.receive({ type: "hello_ok", protocolVersion: 1, roomEpoch: 1, desktopOnline: true });
+    await socket.payload({
+      ...session,
+      seq: 2,
+      language: "zh",
+      appearance: {
+        effectiveMode: appearance.effectiveMode,
+        surfaces: appearance.surfaces,
+        accentTokens: appearance.accentTokens,
+      },
+    });
+  }, hostAppearance);
+  await expect(page.locator(".chat")).toBeVisible();
+
+  // Legacy "host" migrates to "system" and ignores host appearance (OS is dark here).
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(page.locator("html")).toHaveAttribute("data-theme-preset", "default");
+  await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light dark");
+
+  // ConnectionDialog no longer offers "跟随 MAIN".
+  await page.getByRole("button", { name: "项目", exact: true }).click();
+  await page.getByRole("button", { name: "连接与通知" }).click();
+  await expect(page.getByRole("dialog")).not.toContainText("跟随 MAIN");
+  await expect(page.getByRole("dialog").getByLabel("网页主题")).toHaveValue("system");
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+
+  // Open mobile Settings panel and verify all desktop presets and absence of host Theme row.
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  const panel = page.getByTestId("mobile-theme-panel");
+  await expect(panel).toBeVisible();
+  await expect(page.locator(".rw-host-settings")).toBeVisible();
+  await expect(page.locator(".rw-host-settings")).not.toContainText("Theme");
+  for (const preset of LIGHT_THEME_PRESETS) {
+    await expect(page.getByTestId(`mobile-theme-preset-light-${preset.id}`)).toBeVisible();
+  }
+  for (const preset of DARK_THEME_PRESETS) {
+    await expect(page.getByTestId(`mobile-theme-preset-dark-${preset.id}`)).toBeVisible();
+  }
+
+  const assertTokens = async (expected) => {
+    await expect.poll(async () => {
+      return page.evaluate(() => {
+        const style = document.documentElement.style;
+        return {
+          theme: document.documentElement.dataset.theme,
+          preset: document.documentElement.dataset.themePreset,
+          surface0: style.getPropertyValue("--surface-0").toUpperCase(),
+          text: style.getPropertyValue("--surface-text").toUpperCase(),
+          accent: style.getPropertyValue("--accent").toUpperCase(),
+          contrast: style.getPropertyValue("--accent-contrast").toUpperCase(),
+          themeColor: document.querySelector('meta[name="theme-color"]')?.getAttribute("content")?.toUpperCase(),
+        };
+      });
+    }).toEqual({
+      theme: expected.effectiveMode,
+      preset: expected.preset,
+      surface0: expected.surfaces.surface0.toUpperCase(),
+      text: expected.surfaces.text.toUpperCase(),
+      accent: expected.accentTokens.accent.toUpperCase(),
+      contrast: expected.accentTokens.contrast.toUpperCase(),
+      themeColor: expected.surfaces.surface0.toUpperCase(),
+    });
+  };
+
+  // Select Light + Warm Paper.
+  await page.getByTestId("mobile-theme-mode-light").click();
+  await page.getByTestId("mobile-theme-preset-light-warm-paper").click();
+  const warmPaper = LIGHT_THEME_PRESETS.find(p => p.id === "warm-paper");
+  await assertTokens(deriveThemePalette({ effectiveMode: "light", lightTheme: { preset: warmPaper.id, ...warmPaper } }));
+  await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light");
+
+  // Select Dark + Catppuccin Mocha.
+  await page.getByTestId("mobile-theme-mode-dark").click();
+  await page.getByTestId("mobile-theme-preset-dark-catppuccin").click();
+  const mocha = DARK_THEME_PRESETS.find(p => p.id === "catppuccin");
+  await assertTokens(deriveThemePalette({ effectiveMode: "dark", darkTheme: { preset: mocha.id, ...mocha } }));
+  await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "dark");
+
+  // Select Black + Tiffany Blue and verify all 7 swatches exist.
+  await page.getByTestId("mobile-theme-mode-black").click();
+  for (const key of CLASSIC_ACCENT_KEYS) {
+    await expect(page.getByTestId(`mobile-theme-black-accent-${key}`)).toBeVisible();
+  }
+  await page.getByTestId("mobile-theme-black-accent-tiffanyBlue").click();
+  await assertTokens(deriveThemePalette({
+    effectiveMode: "black",
+    blackTheme: { accent: CLASSIC_ACCENT_SWATCHES.tiffanyBlue.accent },
+  }));
+
+  // No horizontal overflow at 320px, 390px, 768px.
+  for (const width of [320, 390, 768]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true, `overflow at ${width}px`);
+  }
+
+  // Verify no themeMode mutation was sent to the host.
+  const sentThemeMutation = await page.evaluate(() =>
+    window.fixture.frames.some(m => m.action?.kind === "settings" && "themeMode" in m.action),
+  );
+  assert.equal(sentThemeMutation, false);
+
+  // Switch to system mode and verify OS color scheme toggles between saved Warm Paper and Catppuccin Mocha.
+  await page.getByTestId("mobile-theme-mode-system").click();
+  await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute("content", "light dark");
+  await page.emulateMedia({ colorScheme: "light" });
+  await assertTokens(deriveThemePalette({ effectiveMode: "light", lightTheme: { preset: warmPaper.id, ...warmPaper } }));
+  await page.emulateMedia({ colorScheme: "dark" });
+  await assertTokens(deriveThemePalette({ effectiveMode: "dark", darkTheme: { preset: mocha.id, ...mocha } }));
+
+  // Reload and verify v3 persistence survives.
+  await page.reload();
+  await page.waitForFunction(() => !!window.fixture.socket);
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("main.remote.theme.v3") || "null"));
+  assert.deepEqual(stored, {
+    mode: "system",
+    lightPreset: "warm-paper",
+    darkPreset: "catppuccin",
+    blackAccent: CLASSIC_ACCENT_SWATCHES.tiffanyBlue.accent.toUpperCase(),
+  });
+  await assertTokens(deriveThemePalette({ effectiveMode: "dark", darkTheme: { preset: mocha.id, ...mocha } }));
 });

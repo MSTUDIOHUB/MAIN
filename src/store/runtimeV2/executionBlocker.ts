@@ -271,7 +271,8 @@ export function createRuntimeV2ExecutionBlockerView(aggregate: TurnAggregateV1, 
     sessionKey: aggregate.turn.sessionKey, turnId: aggregate.turn.turnId, runId: aggregate.run.identity.runId,
     parentRunId: aggregate.run.identity.parentRunId, title, status: "pending", createdAt: aggregate.updatedAt,
     optionValues: options.map(option => option.value), allowCustomReply: !!blocker.clarification,
-    ...(blocker.clarification ? { question: blocker.clarification.question } : {}),
+    ...(blocker.clarification ? { question: blocker.clarification.question }
+      : blocker.reasonCode === "external_state_required" ? { question: blocker.message } : {}),
     ...(verification ? { verification } : {}),
     ...(blocker.questionnaire ? { questionnaire: blocker.questionnaire } : {}), executionBlocker: { sessionEpoch: aggregate.turn.sessionEpoch } };
   const messageText = String(blocker.message || "").trim();

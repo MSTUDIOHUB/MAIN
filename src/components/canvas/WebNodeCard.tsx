@@ -94,7 +94,7 @@ const WebNodeCard = memo(function WebNodeCard({
         data-selected={selected}
         onDoubleClick={() => onPreview(node)}
       >
-        <Handle type="target" position={Position.Left} aria-hidden="true" />
+        <Handle type="target" position={Position.Left} isConnectable={false} className="canvas-handle-visual-only" aria-hidden="true" />
         <Handle type="source" position={Position.Right} aria-hidden="true" />
 
         <div className="canvas-card-heading">

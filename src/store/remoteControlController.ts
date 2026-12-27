@@ -24,7 +24,6 @@ import {
 import { isRemoteWorkspaceAllowed, remoteAccessRevision, subscribeRemoteAccess } from "./remoteAccess";
 import {
   createRemoteSessionHost, readProjectableState, readRemoteSessionState, readRemoteTranscript, remoteSessionActions,
-  REMOTE_LIGHT_MODE_QUERY,
   type RemoteSessionSelection, type RemoteSessionCallbacks,
 } from "./remoteSessionHost";
 import { checkWorkbenchAccess, isWorkbenchMutation, runRemoteWorkbench } from "./remoteWorkbench";
@@ -267,8 +266,6 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
   const unsubscribeCapsule = subscribeCapsuleLiveActivity(update);
   const unsubscribeSubagentLive = subscribeSubagentLiveProgress(update);
   const unsubscribeOmlxCapabilities = subscribeOmlxReasoningCapabilities(update);
-  const colorScheme = window.matchMedia?.(REMOTE_LIGHT_MODE_QUERY);
-  colorScheme?.addEventListener?.("change", update);
   const unwatch = subscribeRemoteAccess(update);
   void (async () => {
     const setEnabled = (value: boolean) => {
@@ -321,7 +318,6 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
     unsubscribeCapsule();
     unsubscribeSubagentLive();
     unsubscribeOmlxCapabilities();
-    colorScheme?.removeEventListener?.("change", update);
     unwatch();
     peers.forEach(peer => peer.presence(false));
     unlisteners.forEach(unlisten => unlisten());

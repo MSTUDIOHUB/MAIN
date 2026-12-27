@@ -4,10 +4,12 @@
 // ────────────────────────────────────────────────────────────────────
 
 import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime-v2/contracts";
+import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS, MAIN_PANELS, MAIN_PREFERENCES } from "./mainOperations";
 import type { Skill } from "./appTypes";
 import type { MCPTool } from "./mcpClient";
 import { TOOL_SEARCH_DEFINITION } from "./toolSearch";
 import {
+  MAX_COMMAND_SCREENSHOT_CANDIDATES,
   SUPPORTED_BROWSER_INTERACTION_ACTION_KINDS,
   SUPPORTED_DESKTOP_INTERACTION_ACTION_KINDS,
   SUPPORTED_INTERACTION_ASSERTION_KINDS,
@@ -500,6 +502,44 @@ export const RUNTIME_V2_SUBAGENT_IMPLEMENTATION_OPERATIONS = [
   "modify",
   "delete",
 ] as const;
+
+const MAIN_CONTROL_PARAMETERS: Record<string, ToolParameterSchema> = {
+  request_index: { type: "integer", description: "Zero-based requested operation index for multiple targets." },
+  session_id: { type: "integer" },
+  session_epoch: { type: "string" },
+  storage_revision: { type: "integer", description: "Exact storageRevision returned with the target. Use zero only for a temporary conversation." },
+  turn_id: { type: "string" },
+  run_id: { type: "string" },
+  attempt_id: { type: "string" },
+  title: { type: "string" },
+  activate: { type: "boolean" },
+  message: { type: "string" },
+  model_id: { type: "string" },
+  reasoning_mode: { type: "string" },
+  reasoning_effort: { type: "string" },
+  preference: { type: "string", enum: Object.keys(MAIN_PREFERENCES) },
+  value: { description: "An advertised preference value.", anyOf: [{ type: "string" }, { type: "boolean" }] },
+  enabled: { type: "boolean" },
+  skill_id: { type: "string" },
+  server: { type: "string", description: "Exact configured server name" },
+  panel: { type: "string", enum: [...MAIN_PANELS] },
+  path: { type: "string", description: "Workspace-relative path" },
+  line: { type: "integer" },
+};
+const MAIN_WORKBENCH_TOOLS: ToolDefinition[] = [...MAIN_CONTROL_TOOLS].map(([name, operation]) => {
+  const { description, zh, fields, required } = MAIN_CONTROL_CATALOG[operation];
+  const hint = fields.includes("session_id")
+    ? " Use session_id and session_epoch together from list_workspace_sessions."
+    : " See inspect_main for available values.";
+  return {
+    type: "function",
+    function: {
+      name, description: zh + ". " + description + hint,
+      parameters: { type: "object", additionalProperties: false, required,
+        properties: Object.fromEntries([...fields, "request_index"].map(key => [key, MAIN_CONTROL_PARAMETERS[key]])) },
+    },
+  };
+});
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
   SUBMIT_PLAN_CANDIDATE_TOOL_DEFINITION,
@@ -1049,6 +1089,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           background: { type: "boolean", description: "可选，默认 false。仅用于耗时较长但会自行结束的任务（如下载大模型、长编译），交给运行时在后台托管执行并返回 job_id，之后用 wait_command_job 阻塞等待结果；不要用 nohup、& 或手写 sleep 轮询脚本。" },
           initial_wait_ms: { type: "number", description: "可选，仅配合 background=true 使用，启动后先等待的毫秒数（默认 5000，范围 500-30000）；若在此期间已结束则直接返回最终结果。" },
           input: { type: "string", description: "可选 stdin 输入" },
+          screenshot_paths: { type: "array", items: { type: "string" }, maxItems: MAX_COMMAND_SCREENSHOT_CANDIDATES,
+            description: "仅当本条前台命令生成截图时指定预期输出的工作区相对路径。运行时核实文件变化后才会展示。" },
         },
         required: ["command", "description"],
       },
@@ -1223,6 +1265,15 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "inspect_main",
+      description: "Inspect MAIN's live session identity, workbench, available models, skills, knowledge bases, MCP status and editable preferences. Returns identifiers, never secrets.",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  ...MAIN_WORKBENCH_TOOLS,
+  {
+    type: "function",
+    function: {
       name: "list_workspace_sessions",
       description: "列出当前工作区内的全部对话会话（合并内存实时状态与 SQLite 持久化记录），返回会话 ID、标题、实时运行状态、轮次数及最近提问/回答摘要。不会泄露其他工作区或全局聊天。",
       parameters: {
@@ -1291,6 +1342,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             type: "string",
             description: "搜索关键词（多个词用空格分隔），或传 '*' / 'all' 获取全工作区对话摘要",
           },
+          offset: { type: "integer", description: "继续搜索上一页 nextOffset 后的会话" },
           limit_sessions: {
             type: "number",
             description: "最多扫描的最近会话数（默认 10，最大 25）",
@@ -1314,7 +1366,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         properties: {
           session_ids: {
             type: "string",
-            description: "可选，逗号分隔的数字会话 ID 列表；省略则监控工作区内最近的相关会话",
+            description: "可选，逗号分隔的数字会话 ID 列表。省略时，单独新建会话的请求只监控本轮已启动的任务，常规查询监控工作区内最近的相关会话。",
           },
           wait_ms: {
             type: "number",
@@ -1334,10 +1386,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "create_skill",
-      description: "在 MAIN 中创建并立即激活一个可复用的 Skill（始终需用户单次批准）。默认写入当前工作区 `.agents/skills/<slug>/SKILL.md` 并注册启用；也可设 scope='global' 注册为全局面板 Skill。",
+      description: "在 MAIN 中创建可复用的 Skill（每次需用户批准）。默认写入工作区 `.agents/skills/<slug>/SKILL.md` 并注册，来源关闭时保持未激活。scope='global' 可注册为全局面板 Skill。",
       parameters: {
         type: "object",
         properties: {
+          request_index: MAIN_CONTROL_PARAMETERS.request_index,
           name: {
             type: "string",
             description: "Skill 名称（如 code-review-checklist，不允许包含路径分隔符或 .system）",
@@ -1382,13 +1435,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
+          request_index: { type: "integer", description: "Zero-based requested operation index for multiple targets." },
           title: {
             type: "string",
             description: "新建对话的简短标题（用于在会话列表与监控中识别）",
           },
           prompt: {
             type: "string",
-            description: "投递给该新对话的首条任务指令",
+            description: "仅复制用户原文中交给新会话执行的任务，保留原语言，去掉新建、命名、切换和等待指令。",
           },
           mode: {
             type: "string",
@@ -1408,13 +1462,15 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
+          request_index: { type: "integer", description: "Zero-based requested operation index for multiple targets." },
           session_id: {
             type: "number",
             description: "目标已有对话的数字 ID",
           },
+          session_epoch: { type: "string", description: "Exact sessionEpoch returned by list_workspace_sessions." },
           prompt: {
             type: "string",
-            description: "要发送给该对话的新指令内容",
+            description: "发给目标会话的实际任务，保留用户原文中的范围和限制。",
           },
           mode: {
             type: "string",
@@ -1422,7 +1478,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             description: "本轮执行模式：analyze（默认，只读分析）或 execute（可执行修改）",
           },
         },
-        required: ["session_id", "prompt"],
+        required: ["session_id", "session_epoch", "prompt"],
       },
     },
   },
@@ -1434,16 +1490,21 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
+          request_index: { type: "integer", description: "Zero-based requested operation index for multiple targets." },
           session_id: {
             type: "number",
             description: "要停止的并行对话数字 ID",
           },
+          session_epoch: { type: "string", description: "目标会话的 sessionEpoch" },
+          turn_id: { type: "string", description: "当前目标 turnId" },
+          run_id: { type: "string", description: "当前目标 runId" },
+          attempt_id: { type: "string", description: "当前目标 attemptId" },
           reason: {
             type: "string",
             description: "可选，停止原因说明",
           },
         },
-        required: ["session_id"],
+        required: ["session_id", "session_epoch", "turn_id", "run_id", "attempt_id"],
       },
     },
   },

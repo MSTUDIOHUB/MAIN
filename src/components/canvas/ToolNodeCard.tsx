@@ -61,6 +61,9 @@ export interface ToolNodeCardProps {
   discoveredTools: MCPTool[];
   upstreamNodes: UpstreamNodeRef[];
   hasDownstream: boolean;
+  stale?: boolean;
+  staleDownstreamCount?: number;
+  budget?: import("../../lib/canvasGraph").CanvasUpstreamBudgetSummary;
   running: boolean;
   streamPreview?: string;
   canUndo: boolean;
@@ -72,6 +75,7 @@ export interface ToolNodeCardProps {
   onRun: (nodeId: string) => void;
   onAbort: (nodeId: string) => void;
   onCascade: (nodeId: string) => void;
+  onCascadeStale?: (nodeId: string) => void;
   onUndo: (nodeId: string) => void;
   onExpandPrompt: (nodeId: string) => void;
   onDraft?: (nodeId: string) => void;
@@ -192,6 +196,9 @@ const ToolNodeCard = memo(function ToolNodeCard({
   discoveredTools,
   upstreamNodes,
   hasDownstream,
+  stale = false,
+  staleDownstreamCount = 0,
+  budget,
   running,
   streamPreview,
   canUndo,
@@ -203,6 +210,7 @@ const ToolNodeCard = memo(function ToolNodeCard({
   onRun,
   onAbort,
   onCascade,
+  onCascadeStale,
   onUndo,
   onExpandPrompt,
   onDraft,
@@ -413,6 +421,11 @@ const ToolNodeCard = memo(function ToolNodeCard({
             >
               {node.title}
             </h3>
+          )}
+          {stale && !running && (
+            <span className="canvas-stale-badge" data-testid="canvas-stale-badge">
+              {language === "zh" ? "上游已更新" : "Upstream changed"}
+            </span>
           )}
           <span
             className="canvas-tool-status-badge"
@@ -659,6 +672,8 @@ const ToolNodeCard = memo(function ToolNodeCard({
         config={config}
         language={language}
         hasDownstream={hasDownstream}
+        staleDownstreamCount={staleDownstreamCount}
+        budget={budget}
         running={running}
         canUndo={canUndo}
         onPromptChange={onPromptChange}
@@ -666,6 +681,7 @@ const ToolNodeCard = memo(function ToolNodeCard({
         onRun={onRun}
         onAbort={onAbort}
         onCascade={onCascade}
+        onCascadeStale={onCascadeStale}
         onUndo={onUndo}
         onExpandPrompt={onExpandPrompt}
       />

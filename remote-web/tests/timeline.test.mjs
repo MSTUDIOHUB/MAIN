@@ -244,3 +244,55 @@ test("phone transcript folds reads, reveals search results and retains Markdown,
   }
   assert.deepEqual(errors, []);
 });
+
+test("validation visual blocks group into one filmstrip card, match search, and open workspace originals", async t => {
+  const thumb1 = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+  const thumb2 = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+  const blocks = [
+    { type: "user", id: 1, turnId: "t-vis", content: "实现术语面板并截图" },
+    { type: "tool", id: 2, turnId: "t-vis", toolName: "run_command", target: "node scripts/screenshot.mjs", toolStatus: "executed" },
+    {
+      type: "system", id: 3, turnId: "t-vis", variant: "validation_visual_capture", content: "",
+      validationVisual: {
+        id: "command_screenshot:c1:artifacts/glossary-panel.png",
+        source: "command_screenshot", status: "captured", title: "glossary-panel.png",
+        summary: "node scripts/screenshot.mjs · 152.4 KB",
+        screenshotPath: "artifacts/glossary-panel.png",
+        thumbnailDataUrl: thumb1,
+        facts: [{ id: "exit_code", label: "退出码", value: "0", tone: "success" }],
+      },
+    },
+    {
+      type: "system", id: 4, turnId: "t-vis", variant: "validation_visual_capture", content: "",
+      validationVisual: {
+        id: "command_screenshot:c1:artifacts/glossary-panel-add.png",
+        source: "command_screenshot", status: "captured", title: "glossary-panel-add.png",
+        summary: "node scripts/screenshot.mjs · 122.7 KB",
+        screenshotPath: "artifacts/glossary-panel-add.png",
+        thumbnailDataUrl: thumb2,
+        facts: [{ id: "exit_code", label: "退出码", value: "0", tone: "success" }],
+      },
+    },
+    { type: "agent", id: 5, turnId: "t-vis", visibility: "assistant_final", content: "已生成两张截图。" },
+  ];
+
+  const rows = transcriptRows(blocks);
+  const visualRows = rows.filter(r => r.kind === "visuals");
+  assert.equal(visualRows.length, 1);
+  assert.equal(visualRows[0].blocks.length, 2);
+
+  const searched = transcriptRows(blocks, "glossary-panel-add");
+  assert.equal(searched.filter(r => r.kind === "visuals")[0]?.blocks.length, 1);
+
+  const { page, errors } = await mountTimeline(t);
+  await page.evaluate(args => window.renderChat(...args), [blocks, "", true]);
+  const card = page.getByTestId("remote-validation-visual");
+  await expect(card).toHaveCount(1);
+  await expect(card.getByTestId("remote-visual-filmstrip-item")).toHaveCount(2);
+  await expect(card.locator(".visual-title")).toHaveText("glossary-panel-add.png");
+  await card.getByTestId("remote-visual-filmstrip-item").first().click();
+  await expect(card.locator(".visual-title")).toHaveText("glossary-panel.png");
+  await card.getByTestId("remote-visual-open-original").click();
+  assert.equal(await page.evaluate(() => window.opened), "artifacts/glossary-panel.png");
+  assert.deepEqual(errors, []);
+});

@@ -1,9 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const EMBEDDING_BATCH_SIZE: usize = 16;
+
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeEmbeddingConfig {
     #[serde(default)]
@@ -57,50 +61,89 @@ pub fn save_embedding_config(
     clear_api_key: bool,
 ) -> Result<KnowledgeEmbeddingConfigView, String> {
     let existing = load_embedding_config(app_data_dir);
+    let endpoint = endpoint.trim().to_owned();
+    if enabled {
+        normalize_embedding_url(&endpoint)?;
+        if model.trim().is_empty() {
+            return Err("向量模型名称不能为空".into());
+        }
+    }
     let next_api_key = if clear_api_key {
         String::new()
-    } else if let Some(key) = api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+    } else if let Some(key) = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+    {
         key
-    } else {
+    } else if normalize_embedding_url(&endpoint)
+        .ok()
+        .is_some_and(|url| normalize_embedding_url(&existing.endpoint).as_ref() == Ok(&url))
+    {
         existing.api_key
+    } else {
+        String::new()
     };
     let next = KnowledgeEmbeddingConfig {
         enabled,
-        endpoint: endpoint.trim().to_string(),
+        endpoint,
         model: model.trim().to_string(),
         api_key: next_api_key,
     };
     let path = config_path(app_data_dir);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建向量配置目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("创建向量配置目录失败: {e}"))?;
     }
-    let data = serde_json::to_vec_pretty(&next)
-        .map_err(|e| format!("序列化向量配置失败: {e}"))?;
-    fs::write(&path, data).map_err(|e| format!("保存向量配置失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    let data = serde_json::to_vec_pretty(&next).map_err(|e| format!("序列化向量配置失败: {e}"))?;
+    // A concurrent query must see either the old or the complete new config.
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+        .map_err(|e| format!("创建临时向量配置失败: {e}"))?;
+    temp.write_all(&data)
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|e| format!("保存向量配置失败: {e}"))?;
+    temp.persist(&path)
+        .map_err(|e| format!("保存向量配置失败: {e}"))?;
     Ok(KnowledgeEmbeddingConfigView::from(&next))
 }
 
 pub fn normalize_embedding_url(endpoint: &str) -> Result<String, String> {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err("向量模型 Endpoint 不能为空".into());
+    let mut url = url::Url::parse(endpoint.trim())
+        .map_err(|e| format!("无效的向量模型 Endpoint URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("向量模型 Endpoint 仅支持无内嵌凭证的 http/https 地址".into());
     }
-    let parsed = url::Url::parse(trimmed).map_err(|e| format!("无效的向量模型 Endpoint URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("向量模型 Endpoint 仅支持 http/https".into());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with("/embeddings") || lower.ends_with("/api/embed") {
-        Ok(trimmed.to_string())
+    let path = url.path().trim_end_matches('/');
+    let lower = path.to_ascii_lowercase();
+    let path = if lower.ends_with("/embeddings") || lower.ends_with("/api/embed") {
+        path.to_owned()
     } else {
-        Ok(format!("{trimmed}/embeddings"))
+        format!("{path}/embeddings")
+    };
+    url.set_path(&path);
+    Ok(url.to_string())
+}
+
+pub(crate) fn vector_dimension(vectors: &[Vec<f32>], expected: usize) -> Result<usize, String> {
+    if vectors.len() != expected || vectors.is_empty() {
+        return Err(format!(
+            "向量响应数量不匹配: 预期 {expected}，实际 {}",
+            vectors.len()
+        ));
     }
+    let dim = vectors[0].len();
+    if dim == 0
+        || vectors.iter().any(|v| {
+            let norm = v.iter().map(|n| n * n).sum::<f32>();
+            v.len() != dim || !norm.is_finite() || norm <= 0.0
+        })
+    {
+        return Err("向量维度不一致或包含无效向量".into());
+    }
+    Ok(dim)
 }
 
 pub fn l2_normalize(vec: &mut [f32]) {
@@ -128,9 +171,18 @@ pub fn parse_embedding_json(raw: &str) -> Option<Vec<f32>> {
     (!vec.is_empty()).then_some(vec)
 }
 
-pub async fn embed_texts(
+pub fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+pub async fn embed_with_client(
+    client: &reqwest::Client,
     config: &KnowledgeEmbeddingConfig,
-    texts: &[String],
+    texts: &[&str],
 ) -> Result<Vec<Vec<f32>>, String> {
     if texts.is_empty() {
         return Ok(Vec::new());
@@ -140,13 +192,8 @@ pub async fn embed_texts(
         return Err("向量模型名称不能为空".into());
     }
     let url = normalize_embedding_url(&config.endpoint)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
-
     let mut out = Vec::with_capacity(texts.len());
-    for batch in texts.chunks(16) {
+    for batch in texts.chunks(EMBEDDING_BATCH_SIZE) {
         let body = serde_json::to_vec(&serde_json::json!({
             "model": model,
             "input": batch,
@@ -163,22 +210,26 @@ pub async fn embed_texts(
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("请求向量服务失败 ({url}): {e}"))?;
+            .map_err(|e| format!("请求向量服务失败: {}", e.without_url()))?;
         let status = resp.status();
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| format!("读取向量服务响应失败: {e}"))?;
+            .map_err(|e| format!("读取向量服务响应失败: {}", e.without_url()))?;
         if !status.is_success() {
-            let preview = String::from_utf8_lossy(&bytes);
-            let short: String = preview.chars().take(240).collect();
-            return Err(format!("向量服务返回错误 ({status}): {short}"));
+            return Err(format!("向量服务返回错误 ({status})"));
         }
-        let json: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("向量服务返回了无效 JSON: {e}"))?;
+        let json: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("向量服务返回了无效 JSON: {e}"))?;
 
         let parsed = parse_embedding_response(&json, batch.len())?;
         for mut vec in parsed {
+            if out
+                .first()
+                .is_some_and(|first: &Vec<f32>| first.len() != vec.len())
+            {
+                return Err("向量服务批次维度不一致".into());
+            }
             l2_normalize(&mut vec);
             out.push(vec);
         }
@@ -186,33 +237,45 @@ pub async fn embed_texts(
     Ok(out)
 }
 
-fn parse_embedding_response(json: &serde_json::Value, expected: usize) -> Result<Vec<Vec<f32>>, String> {
+fn parse_embedding_response(
+    json: &serde_json::Value,
+    expected: usize,
+) -> Result<Vec<Vec<f32>>, String> {
     if let Some(data) = json.get("data").and_then(|v| v.as_array()) {
         let mut items: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
         for (fallback_idx, entry) in data.iter().enumerate() {
-            let idx = entry
-                .get("index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize)
-                .unwrap_or(fallback_idx);
+            let idx = match entry.get("index") {
+                None => fallback_idx,
+                Some(index) => index
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "向量响应索引无效".to_string())?,
+            };
             let arr = entry
                 .get("embedding")
                 .and_then(|v| v.as_array())
                 .ok_or_else(|| "向量响应缺少 data[].embedding".to_string())?;
             let vec: Vec<f32> = arr
                 .iter()
-                .map(|v| v.as_f64().map(|f| f as f32).ok_or_else(|| "向量元素非数字".to_string()))
+                .map(|v| {
+                    v.as_f64()
+                        .map(|f| f as f32)
+                        .ok_or_else(|| "向量元素非数字".to_string())
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             items.push((idx, vec));
         }
         items.sort_by_key(|(idx, _)| *idx);
-        if items.len() != expected {
-            return Err(format!(
-                "向量响应数量不匹配: 预期 {expected}，实际 {}",
-                items.len()
-            ));
+        if items
+            .iter()
+            .enumerate()
+            .any(|(position, (idx, _))| *idx != position)
+        {
+            return Err("向量响应索引缺失、重复或越界".into());
         }
-        return Ok(items.into_iter().map(|(_, v)| v).collect());
+        let vectors: Vec<_> = items.into_iter().map(|(_, v)| v).collect();
+        vector_dimension(&vectors, expected)?;
+        return Ok(vectors);
     }
     if let Some(embeddings) = json.get("embeddings").and_then(|v| v.as_array()) {
         let mut result = Vec::with_capacity(embeddings.len());
@@ -222,16 +285,15 @@ fn parse_embedding_response(json: &serde_json::Value, expected: usize) -> Result
                 .ok_or_else(|| "向量响应 embeddings 元素非数组".to_string())?;
             let vec: Vec<f32> = arr
                 .iter()
-                .map(|v| v.as_f64().map(|f| f as f32).ok_or_else(|| "向量元素非数字".to_string()))
+                .map(|v| {
+                    v.as_f64()
+                        .map(|f| f as f32)
+                        .ok_or_else(|| "向量元素非数字".to_string())
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             result.push(vec);
         }
-        if result.len() != expected {
-            return Err(format!(
-                "向量响应数量不匹配: 预期 {expected}，实际 {}",
-                result.len()
-            ));
-        }
+        vector_dimension(&result, expected)?;
         return Ok(result);
     }
     Err("无法识别向量服务响应格式（需要 OpenAI data[].embedding 或 Ollama embeddings[][]）".into())
@@ -266,7 +328,10 @@ mod tests {
         assert_eq!(parse_embedding_json("[]"), None);
 
         let ollama = serde_json::json!({ "embeddings": [[1.0, 0.0]] });
-        assert_eq!(parse_embedding_response(&ollama, 1).unwrap(), vec![vec![1.0, 0.0]]);
+        assert_eq!(
+            parse_embedding_response(&ollama, 1).unwrap(),
+            vec![vec![1.0, 0.0]]
+        );
     }
 
     #[test]
@@ -303,5 +368,60 @@ mod tests {
         )
         .unwrap();
         assert!(!cleared.has_api_key);
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_embedding_responses_are_never_attached_to_inputs() {
+        for json in [
+            serde_json::json!({"data":[{"index":0,"embedding":[1]},{"index":0,"embedding":[2]}]}),
+            serde_json::json!({"data":[{"index":0,"embedding":[1]},{"index":2,"embedding":[2]}]}),
+            serde_json::json!({"data":[{"index":-1,"embedding":[1]},{"embedding":[2]}]}),
+            serde_json::json!({"embeddings":[[1,2],[1]]}),
+            serde_json::json!({"embeddings":[[],[]]}),
+            serde_json::json!({"embeddings":[[0,0],[0,2]]}),
+            serde_json::json!({"embeddings":[[1e100],[1]]}),
+        ] {
+            assert!(parse_embedding_response(&json, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn changing_the_endpoint_does_not_reuse_secrets_or_expose_them_in_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = "https://example.test/v1";
+        save_embedding_config(
+            dir.path(),
+            true,
+            provider.into(),
+            "m".into(),
+            Some("key".into()),
+            false,
+        )
+        .unwrap();
+        let equivalent = save_embedding_config(
+            dir.path(),
+            true,
+            format!("{provider}/embeddings/"),
+            "m".into(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(equivalent.has_api_key);
+        let changed = save_embedding_config(
+            dir.path(),
+            true,
+            "https://other.test/v1".into(),
+            "m".into(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!changed.has_api_key);
+        assert!(normalize_embedding_url("https://example:pw@example.test/v1").is_err());
+        assert_eq!(
+            normalize_embedding_url("https://example.test/v1?version=22").unwrap(),
+            "https://example.test/v1/embeddings?version=22"
+        );
     }
 }

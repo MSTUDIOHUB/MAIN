@@ -59,9 +59,15 @@ impl ImpactSnapshot {
     pub fn validate(&self, path: &str) -> Result<(), String> {
         let invalid = "CANVAS_INVALID_BOARD: Invalid dependency snapshot.";
         let root = self.paths.get(self.root).ok_or(invalid)?;
-        let modules = self.kind == "modules";
-        if (modules && (root != path || !is_module(path)))
-            || (!modules && (self.kind != "assemblies" || is_module(path)))
+        let kind = self.kind.as_str();
+        let valid_kind = match kind {
+            "modules" => root == path && is_module(path),
+            "gdscript" => root == path && is_gdscript_impact(path),
+            "markdown" => root == path && is_markdown_impact(path),
+            "assemblies" => !is_module(path) && !is_gdscript_impact(path) && !is_markdown_impact(path),
+            _ => false,
+        };
+        if !valid_kind
             || (path.ends_with(".asmdef") && path != root)
             || self.paths.len() > MAX_FILES
             || self.links.len() > MAX_LINKS
@@ -71,11 +77,17 @@ impl ImpactSnapshot {
         }
         let mut seen = HashSet::new();
         for file in &self.paths {
+            let valid_file = match kind {
+                "modules" => is_module(file),
+                "gdscript" => is_gdscript_impact(file),
+                "markdown" => true,
+                "assemblies" => file.ends_with(".asmdef"),
+                _ => false,
+            };
             if file.len() > 512
                 || !seen.insert(file)
                 || file.contains('\\')
-                || (modules && !is_module(file))
-                || (!modules && !file.ends_with(".asmdef"))
+                || !valid_file
             {
                 return Err(invalid.into());
             }
@@ -86,10 +98,10 @@ impl ImpactSnapshot {
             a >= self.paths.len()
                 || b >= self.paths.len()
                 || !pairs.insert((a, b))
-                || if modules {
-                    line == 0 || line > MAX_FILE_BYTES + 1
-                } else {
-                    line != 0 || types
+                || match kind {
+                    "modules" => line == 0 || line > MAX_FILE_BYTES + 1,
+                    "gdscript" | "markdown" => line == 0 || line > MAX_FILE_BYTES + 1 || types,
+                    _ => line != 0 || types,
                 }
         }) {
             return Err(invalid.into());
@@ -103,54 +115,27 @@ fn is_module(path: &str) -> bool {
         .is_some_and(|(_, ext)| EXTENSIONS.contains(&ext))
 }
 
+fn is_gdscript_impact(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".gd") || lower.ends_with(".tscn")
+}
+
+fn is_markdown_impact(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
 pub(crate) fn supported(path: &str) -> bool {
     path.len() <= 512
         && !path.contains(['\\', ':'])
         && !path.split('/').any(|segment| segment.starts_with('.'))
         && (is_module(path)
+            || is_gdscript_impact(path)
+            || is_markdown_impact(path)
             || (path.starts_with("Assets/") || path.starts_with("Packages/"))
                 && (path.ends_with(".cs")
                     || path.ends_with(".asmdef")
                     || path.ends_with(".asmref")))
-}
-
-fn resolve_module(source: &str, specifier: &str, files: &HashMap<&str, usize>) -> Option<usize> {
-    let mut parts: Vec<&str> = source.split('/').collect();
-    parts.pop();
-    for part in specifier.split('/') {
-        match part {
-            "." | "" => {}
-            ".." => {
-                parts.pop()?;
-            }
-            _ => parts.push(part),
-        }
-    }
-    let path = parts.join("/");
-    if let Some(id) = files.get(path.as_str()) {
-        return Some(*id);
-    }
-    if let Some((stem, ext)) = path.rsplit_once('.') {
-        let replacements: &[&str] = match ext {
-            "js" | "jsx" => &["ts", "tsx"],
-            "mjs" => &["mts"],
-            "cjs" => &["cts"],
-            _ => &[],
-        };
-        for extension in replacements {
-            if let Some(id) = files.get(format!("{stem}.{extension}").as_str()) {
-                return Some(*id);
-            }
-        }
-    }
-    for suffix in ["", "/index"] {
-        for extension in EXTENSIONS {
-            if let Some(id) = files.get(format!("{path}{suffix}.{extension}").as_str()) {
-                return Some(*id);
-            }
-        }
-    }
-    None
 }
 
 fn type_only(statement: Node<'_>) -> bool {
@@ -232,6 +217,7 @@ fn module_literal<'tree>(node: Node<'tree>, text: &[u8]) -> Option<(Node<'tree>,
 
 fn module_graph(workspace: &Path, entry: &str) -> Result<ImpactSnapshot, String> {
     let mut result = ImpactSnapshot::new("modules");
+    let ts_config = crate::canvas_structure::ts_paths::TsPathConfig::load(workspace);
     let mut paths = Vec::new();
     // Use only ignore rules in this workspace, independent of the user's global Git config.
     let walk = WalkBuilder::new(workspace)
@@ -345,9 +331,10 @@ fn module_graph(workspace: &Path, entry: &str) -> Result<ImpactSnapshot, String>
         let mut handles = Vec::new();
         let files = &files;
         let paths = &paths;
+        let ts_config = &ts_config;
         for start in 0..workers {
             let group = modules.iter().skip(start).step_by(workers);
-            handles.push(scope.spawn(move || parse_modules(group, paths, files)));
+            handles.push(scope.spawn(move || parse_modules(group, paths, files, ts_config)));
         }
         handles
             .into_iter()
@@ -373,6 +360,7 @@ fn parse_modules<'a>(
     group: impl Iterator<Item = &'a (usize, Vec<u8>)>,
     paths: &[String],
     files: &HashMap<&str, usize>,
+    ts_config: &crate::canvas_structure::ts_paths::TsPathConfig,
 ) -> Result<ImpactSnapshot, String> {
     let mut result = ImpactSnapshot::new("modules");
     let mut parser = Parser::new();
@@ -423,17 +411,27 @@ fn parse_modules<'a>(
                     result.unresolved += 1;
                 } else {
                     let spec = &raw[1..raw.len() - 1];
-                    if spec.starts_with("./") || spec.starts_with("../") {
-                        if let Some(to) = resolve_module(&paths[from], spec, files) {
+                    let is_relative = spec.starts_with("./") || spec.starts_with("../");
+                    let is_alias =
+                        crate::canvas_structure::ts_paths::matches_configured_alias(spec, ts_config);
+                    if is_relative || is_alias || ts_config.base_url.is_some() {
+                        if let Some(to) = crate::canvas_structure::ts_paths::resolve_ts_specifier(
+                            &paths[from],
+                            spec,
+                            files,
+                            ts_config,
+                        ) {
                             let link = (from, to, node.start_position().row + 1, types);
                             let previous = edges.entry(to).or_insert(link);
                             if previous.3 && !types {
                                 *previous = link;
                             }
-                        } else if !matches!(
-                            spec.rsplit('.').next(),
-                            Some("css" | "scss" | "less" | "json" | "svg" | "png" | "jpg")
-                        ) {
+                        } else if (is_relative || is_alias)
+                            && !matches!(
+                                spec.rsplit('.').next(),
+                                Some("css" | "scss" | "less" | "json" | "svg" | "png" | "jpg")
+                            )
+                        {
                             result.unresolved += 1;
                         }
                     }
@@ -458,6 +456,82 @@ fn parse_modules<'a>(
     Ok(result)
 }
 
+fn structure_impact_graph(
+    root: &Path,
+    entry: &str,
+    kind: &'static str,
+    domain: crate::canvas_structure::StructureDomain,
+) -> Result<ImpactSnapshot, String> {
+    let snapshot =
+        crate::canvas_structure::scan_canvas_structure_with_domain(root, "", Some(domain))?;
+    let mut result = ImpactSnapshot::new(kind);
+    let mut path_index: HashMap<String, usize> = HashMap::new();
+    for file in &snapshot.files {
+        if result.paths.len() >= MAX_FILES {
+            result.truncated = true;
+            break;
+        }
+        if !path_index.contains_key(&file.path) {
+            let idx = result.paths.len();
+            path_index.insert(file.path.clone(), idx);
+            result.paths.push(file.path.clone());
+        }
+    }
+    let root_idx = if let Some(&idx) = path_index.get(entry) {
+        idx
+    } else if result.paths.len() < MAX_FILES {
+        let idx = result.paths.len();
+        path_index.insert(entry.to_owned(), idx);
+        result.paths.push(entry.to_owned());
+        idx
+    } else {
+        return Err("CANVAS_IMPACT_LIMIT".into());
+    };
+    result.root = root_idx;
+    let mut edges: std::collections::BTreeMap<(usize, usize), usize> =
+        std::collections::BTreeMap::new();
+    for &(a, b, _, line, _, _) in &snapshot.links {
+        let Some(fa_path) = snapshot
+            .types
+            .get(a)
+            .and_then(|t| snapshot.files.get(t.file))
+            .map(|f| f.path.as_str())
+        else {
+            continue;
+        };
+        let Some(fb_path) = snapshot
+            .types
+            .get(b)
+            .and_then(|t| snapshot.files.get(t.file))
+            .map(|f| f.path.as_str())
+        else {
+            continue;
+        };
+        let (Some(&fa), Some(&fb)) = (path_index.get(fa_path), path_index.get(fb_path)) else {
+            continue;
+        };
+        if fa == fb {
+            continue;
+        }
+        let clamped_line = line.max(1).min(MAX_FILE_BYTES + 1);
+        edges
+            .entry((fa, fb))
+            .and_modify(|prev| {
+                if clamped_line < *prev {
+                    *prev = clamped_line;
+                }
+            })
+            .or_insert(clamped_line);
+    }
+    for ((fa, fb), line) in edges {
+        result.add_link((fa, fb, line, false));
+    }
+    result.skipped = snapshot.skipped;
+    result.truncated |= snapshot.truncated;
+    result.unresolved = snapshot.broken_links.len() + snapshot.ambiguous;
+    Ok(result)
+}
+
 pub fn scan_canvas_dependencies(root: &Path, path: &str) -> Result<ImpactSnapshot, String> {
     validate_file_path(path)?;
     if !supported(path) {
@@ -469,6 +543,20 @@ pub fn scan_canvas_dependencies(root: &Path, path: &str) -> Result<ImpactSnapsho
     }
     let data = if is_module(path) {
         module_graph(root, path)?
+    } else if is_gdscript_impact(path) {
+        structure_impact_graph(
+            root,
+            path,
+            "gdscript",
+            crate::canvas_structure::StructureDomain::Gdscript,
+        )?
+    } else if is_markdown_impact(path) {
+        structure_impact_graph(
+            root,
+            path,
+            "markdown",
+            crate::canvas_structure::StructureDomain::Markdown,
+        )?
     } else {
         crate::unity_assembly_dependencies::canvas_assembly_graph(root, path)?
     };
@@ -746,5 +834,105 @@ import './app.css';"#,
             scan_canvas_dependencies(&root, "Assets/Extra/Other.cs").unwrap_err(),
             "CANVAS_IMPACT_AMBIGUOUS"
         );
+    }
+
+    #[test]
+    fn resolves_tsconfig_jsonc_paths_aliases_and_counts_broken_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write(
+            &root,
+            "tsconfig.json",
+            r#"{
+              // JSONC line comment with url "https://example.com"
+              "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                  "@/*": ["src/*"], /* trailing comma next */
+                },
+              },
+            }"#,
+        );
+        write(&root, "src/util.ts", "export const sum = (a: number, b: number) => a + b;\n");
+        write(
+            &root,
+            "src/app.ts",
+            "import { sum } from '@/util';\nimport { nope } from '@/missing';\nimport React from 'react';\nexport const run = () => sum(1, 2) + (nope ? 0 : 0) + (React ? 0 : 0);\n",
+        );
+        let snapshot = scan_canvas_dependencies(&root, "src/util.ts").unwrap();
+        assert_eq!(snapshot.kind, "modules");
+        assert!(snapshot.links.iter().any(|&(from, to, line, types)| {
+            snapshot.paths[from] == "src/app.ts"
+                && snapshot.paths[to] == "src/util.ts"
+                && line == 1
+                && !types
+        }));
+        assert_eq!(snapshot.unresolved, 1, "broken @/missing counts; npm react does not");
+    }
+
+    #[test]
+    fn gdscript_impact_traces_preload_extends_and_tscn_packed_scenes_including_cycles() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write(
+            &root,
+            "project.godot",
+            "[application]\nconfig/features=PackedStringArray(\"4.4\")\n",
+        );
+        write(
+            &root,
+            "scripts/base.gd",
+            "class_name BaseActor\nextends Node\nfunc tick() -> void:\n\tpass\n",
+        );
+        write(
+            &root,
+            "scripts/player.gd",
+            "class_name Player\nextends BaseActor\nconst HUD := preload(\"res://scenes/hud.tscn\")\n",
+        );
+        write(
+            &root,
+            "scenes/hud.tscn",
+            "[gd_scene format=3]\n[ext_resource type=\"PackedScene\" path=\"res://scenes/main.tscn\" id=\"1\"]\n",
+        );
+        write(
+            &root,
+            "scenes/main.tscn",
+            "[gd_scene format=3]\n[ext_resource type=\"Script\" path=\"res://scripts/player.gd\" id=\"1\"]\n",
+        );
+        let snap = scan_canvas_dependencies(&root, "scripts/player.gd").unwrap();
+        assert_eq!(snap.kind, "gdscript");
+        assert!(snap.links.iter().any(|&(a, b, _, types)| {
+            snap.paths[a] == "scenes/main.tscn"
+                && snap.paths[b] == "scripts/player.gd"
+                && !types
+        }));
+        assert!(snap.links.iter().any(|&(a, b, _, _)| {
+            snap.paths[a] == "scenes/hud.tscn" && snap.paths[b] == "scenes/main.tscn"
+        }));
+        assert!(snap.links.iter().any(|&(a, b, _, _)| {
+            snap.paths[a] == "scripts/player.gd" && snap.paths[b] == "scripts/base.gd"
+        }));
+    }
+
+    #[test]
+    fn markdown_impact_traces_relative_and_wikilinks_across_docs_and_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write(&root, "src/core.ts", "export const core = 1;\n");
+        write(
+            &root,
+            "docs/spec.md",
+            "# Spec\nUses [core](../src/core.ts) and [broken](./nope.md).\n",
+        );
+        write(&root, "docs/index.md", "# Index\nSee [[spec]].\n");
+        let snap = scan_canvas_dependencies(&root, "docs/spec.md").unwrap();
+        assert_eq!(snap.kind, "markdown");
+        assert!(snap.links.iter().any(|&(a, b, _, _)| {
+            snap.paths[a] == "docs/index.md" && snap.paths[b] == "docs/spec.md"
+        }));
+        assert!(snap.links.iter().any(|&(a, b, _, _)| {
+            snap.paths[a] == "docs/spec.md" && snap.paths[b] == "src/core.ts"
+        }));
+        assert!(snap.unresolved >= 1);
     }
 }

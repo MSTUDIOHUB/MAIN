@@ -2850,3 +2850,38 @@ test("parseProviderMaxTokensExceededLimit and streamChatCompletion auto-clamp HT
   assert.equal(lifecycle.some(event => event.phase === "optional_field_downgraded" && event.status === "max_tokens_clamped"), true);
 });
 // #endregion
+
+test("a repeating native stream cancels before EOF and never exposes an executable prefix", { timeout: 10000 }, async () => {
+  const listeners = new Map();
+  const operations = [];
+  let completed = 0;
+  let aborted;
+  let emitted = 0;
+  const { streamChatCompletion } = await loadStreamingModule(async (command, args) => {
+    operations.push(command);
+    if (command !== "start_chat_stream") return;
+    queueMicrotask(() => {
+      for (let index = 0; index < 100 && !operations.includes("cancel_chat_stream"); index++) {
+        const fn = index === 0
+          ? { name: "apply", arguments: '{"input":"must not run"}' }
+          : { name: "lookup", arguments: index % 2 ? '{"query":"private","count":2}' : '{ "count":2, "query":"private" }' };
+        const delta = { tool_calls: [{ index, id: "different-" + index, type: "function", function: fn }] };
+        const chunk = "data: " + JSON.stringify({ choices: [{ delta }] }) + "\n\n";
+        emitted++;
+        listeners.get("chat-stream-chunk")?.({ payload: { stream_id: args.streamId, chunk } });
+      }
+    });
+  }, async (name, cb) => {
+    listeners.set(name, cb);
+    return () => listeners.delete(name);
+  });
+  await assert.rejects(streamChatCompletion(
+    [{ role: "user", content: "Take an action" }],
+    { baseUrl: "http://127.0.0.1:8000/v1", apiKey: "", model: "test", provider: "OMLX", useRustProxy: true },
+    { onToken() {}, onDone() { completed++; }, onError(error) { aborted = error; } },
+  ), e => e.code === "STREAM_TOOL_CALL_REPETITION" && !e.message.includes("private"));
+  assert.ok(aborted);
+  assert.equal(completed, 0);
+  assert.deepEqual(operations, ["start_chat_stream", "cancel_chat_stream"]);
+  assert.ok(emitted < 100);
+});

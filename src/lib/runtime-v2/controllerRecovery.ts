@@ -23,6 +23,8 @@ import {
   runtimeV2RecoveryScopeForCommandFailure,
 } from "./recovery";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { extractReadFileWindowMetadata } from "../readFileWindow";
+import { sourceWindowProgress } from "./executionObservationProgress";
 import {
   classifyProviderRequestFailure,
   PROVIDER_REQUEST_REJECTED,
@@ -418,18 +420,18 @@ export function repeatsCommittedRuntimeV2SourceEvidence(input: {
   ) {
     return false;
   }
-  return aggregate.events.some((candidate) =>
-    candidate.type === "tool.completed" &&
-    candidate.status === "succeeded" &&
-    event.evidence.every((incoming) =>
-      candidate.evidence.some((existing) =>
-        existing.kind === incoming.kind &&
-        workspacePathsReferToSameFile(
-          existing.target,
-          incoming.target,
-        ) &&
-        (existing.version || null) === (incoming.version || null)
-      )
-    )
-  );
+  if (extractReadFileWindowMetadata(event.modelContent ?? "")) {
+    const observeWindow = sourceWindowProgress(aggregate);
+    for (const prior of aggregate.events) {
+      if (prior.sequence < event.sequence) observeWindow(prior);
+    }
+    const observed = observeWindow(event, input.command);
+    if (observed !== undefined) return !observed;
+  }
+  return aggregate.events.some(candidate => candidate.type === "tool.completed" &&
+    candidate.run.runId === event.run.runId && candidate.status === "succeeded" &&
+    candidate.sequence < event.sequence && event.evidence.every(incoming =>
+      candidate.evidence.some(existing => existing.kind === incoming.kind &&
+        workspacePathsReferToSameFile(existing.target, incoming.target) &&
+        (existing.version || null) === (incoming.version || null))));
 }

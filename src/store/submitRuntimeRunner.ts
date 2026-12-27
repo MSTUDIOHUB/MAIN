@@ -4,7 +4,7 @@ import type {
   SubmissionRuntimeStorePorts,
 } from "../lib/submissionRuntimeContracts";
 import type { RuntimeRunSettlement } from "../lib/runtimeRunSettlement";
-import { saveProjectSession } from "../lib/ipc";
+import { knowledgeListBases, knowledgeSearch, saveProjectSession } from "../lib/ipc";
 import {
   resolveRuntimeV2VisibleRunnerKind,
   resolveRuntimeEngineVersion,
@@ -105,7 +105,7 @@ export async function runSubmitRuntime(
           boundPresetId,
           knowledgeBases: Array.isArray(input.get().knowledgeBases) ? input.get().knowledgeBases : [],
           explicitReferences,
-        })
+        }, { listBases: knowledgeListBases })
       : null,
   ]);
   const budgetedContext = withRuntimeV2ContextBudget(input.context, runtimeContextBudget);
@@ -116,7 +116,7 @@ export async function runSubmitRuntime(
     budget: runtimeContextBudget,
     reservedInputTokens: estimateMessagesTokens(input.get().agentMessages || []),
     signal: input.context.abortCtrl.signal,
-  }) : undefined;
+  }, { search: knowledgeSearch }) : undefined;
   const activePresetIds = resolvedEngineManuals?.activePresetIds || [];
   const hasWorkspaceManual = activePresetIds.length > 0;
   const skillCatalog = hasWorkspaceManual

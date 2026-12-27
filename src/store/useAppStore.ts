@@ -1,3 +1,11 @@
+import { normalizeTurnCapabilityRestrictions, normalizeTurnApprovalCapabilities } from "../lib/turnCapabilities";
+import { admittedSessionRun, captureSessionCaller, managedCaller, isCompleteSessionBase, sameSessionRun, sessionControlFailure,
+  sessionRequiresHydration, staleCaller, staleTarget, type ManagedSessionCaller, type MainControlRequest, type SessionRunTarget } from "./managedSessionControl";
+import { isStoredSessionRecord } from "../lib/sessionTypes";
+import { logCollaboration } from "../lib/sessionCollaborationLog";
+import { activeCollaboration, newSessionCollaboration } from "../lib/sessionCollaboration";
+import { stopCollaborationForTurn } from "./sessionCollaborationStop";
+import { continueSessionCollaboration, restoredCollaboration, type CollaborationResume } from "./sessionCollaborationRecovery";
 import { archiveEditedCancellation } from "./interruptedMessage";
 import { resolvePlanDocumentFromAggregate, resolvePlanDraftFromAggregate, resolveSessionPlanDocument } from "../lib/planDocumentRecords";
 import { normalizePlanDocumentRef, samePlanDocumentRef, type PlanDocumentRef } from "../lib/planDocuments";
@@ -106,7 +114,7 @@ import {
   setMcpToolServerMap,
   stdioServerUrl,
   type MCPServer,
-  type MCPTool,
+  type MCPTool, orderedMcpDiscovery,
 } from "../lib/mcpClient";
 import { inspectGlobalSkillPackage, promoteLegacySkillPackage } from "../lib/ipc";
 import { globalSkillPackageId, migrateLegacySkillRegistrations, upsertGlobalSkillRegistration } from "../lib/globalSkillPackages";
@@ -476,19 +484,6 @@ import {
   reconcileOrphanedSubagentEvents,
 } from "../lib/subagents";
 import {
-  buildFeishuApprovalCard,
-  createDefaultFeishuAdapterRuntimeStatus,
-  normalizeImAdaptersConfig,
-  resolveFeishuApprovalAction,
-  upsertFeishuPairingRequest,
-  type FeishuApprovalAction,
-  type FeishuApprovalRecord,
-  type FeishuApprovalStatus,
-  type FeishuAdapterRuntimeStatus,
-  type FeishuInteractiveCard,
-  type FeishuPendingPairing,
-} from "../lib/imAdapters";
-import {
   isLocalFileReadApproved,
   normalizeLocalFileReadPath,
   normalizeMcpRoutingConfig,
@@ -539,7 +534,6 @@ import type {
   TaskBlock,
 } from "../lib/taskTypes";
 import { stripAssistantPublicProgress } from "../lib/assistantPublicProgress";
-import type { FeishuRemoteContext } from "../lib/remoteContextTypes";
 import { compactThoughtContent } from "../lib/thoughtCompaction";
 import {
   buildWorkspaceTurnQueueEntryIdentity,
@@ -605,7 +599,6 @@ export type {
   TaskBlockBase,
   ToolDiffSnapshot,
 } from "../lib/taskTypes";
-export type { FeishuRemoteContext } from "../lib/remoteContextTypes";
 
 export function logStoreEvent(event: string, data: Record<string, unknown> = {}) {
   try {
@@ -806,41 +799,7 @@ export const translations = {
     resetSettingsDesc: "Restore all settings, skills, and configurations to their default values.",
     clearHistoryConfirm: "Are you sure? This will delete all conversation history for the current workspace.",
     resetSettingsConfirm: "Are you sure? This will reset ALL settings, skills, and sessions to their defaults.",
-    imAdapters: "IM Adapters",
     remoteControl: "Mobile Remote",
-    feishuAdapter: "Feishu Remote Control",
-    feishuAdapterDesc: "Use a Feishu bot long connection to send tasks to MAIN from private chat.",
-    feishuEnable: "Enable Feishu Adapter",
-    feishuAppId: "App ID",
-    feishuAppSecret: "App Secret",
-    feishuDomain: "Open Platform Domain",
-    feishuPairingCode: "Pairing Code",
-    feishuPairingCodeDesc: "Send this code to the bot in a private chat with /pair.",
-    feishuPairedUsers: "Paired Users",
-    feishuPendingPairings: "Pairing Requests",
-    feishuNoPairedUsers: "No paired Feishu users yet.",
-    feishuNoPendingPairings: "No pending pairing requests.",
-    feishuApprovePairing: "Approve",
-    feishuRejectPairing: "Reject",
-    feishuRemovePairing: "Remove",
-    feishuRegenerateCode: "Regenerate Code",
-    feishuTestConnection: "Test Connection",
-    feishuTestingConnection: "Testing...",
-    feishuStart: "Start",
-    feishuStop: "Stop",
-    feishuStatus: "Status",
-    feishuNodeRuntime: "Node.js Runtime",
-    feishuNodeRuntimeChecking: "Checking Node.js runtime...",
-    feishuNodeRuntimeDesc: "The Feishu adapter sidecar needs Node.js. MAIN also searches common install paths when launched from Finder.",
-    feishuSetupNodeRuntime: "Quick Configure Node.js",
-    feishuRefreshNodeRuntime: "Refresh",
-    feishuRoutingCurrentWorkspace: "Messages are routed to the current workspace, one session per paired user.",
-    feishuOpenGuide: "How to Use",
-    feishuGuideTitle: "Feishu Remote Control Guide",
-    feishuGuideFeishuSteps: "Feishu Setup",
-    feishuGuideMainSteps: "MAIN Setup",
-    feishuGuideCommands: "Remote Commands",
-    feishuGuideClose: "Close",
   },
   zh: {
     workspace: "工作区", conversations: "历史会话", new: "新建会话",
@@ -925,41 +884,7 @@ export const translations = {
     resetSettingsDesc: "将所有设置、技能和配置恢复为默认值。",
     clearHistoryConfirm: "确定要清空吗？此操作将删除当前工作区的所有对话记录。",
     resetSettingsConfirm: "确定要重置吗？此操作将恢复所有设置、技能和会话为默认值。",
-    imAdapters: "即时通讯适配器",
     remoteControl: "手机远程控制",
-    feishuAdapter: "飞书远程控制",
-    feishuAdapterDesc: "通过飞书机器人长连接，在私聊里远程向 MAIN 发送任务。",
-    feishuEnable: "启用飞书适配器",
-    feishuAppId: "App ID",
-    feishuAppSecret: "App Secret",
-    feishuDomain: "开放平台域名",
-    feishuPairingCode: "配对码",
-    feishuPairingCodeDesc: "在飞书私聊机器人发送 /pair 加配对码完成绑定。",
-    feishuPairedUsers: "已配对用户",
-    feishuPendingPairings: "配对请求",
-    feishuNoPairedUsers: "还没有已配对的飞书用户。",
-    feishuNoPendingPairings: "暂无待处理配对请求。",
-    feishuApprovePairing: "通过",
-    feishuRejectPairing: "拒绝",
-    feishuRemovePairing: "移除",
-    feishuRegenerateCode: "重新生成配对码",
-    feishuTestConnection: "测试连接",
-    feishuTestingConnection: "测试中...",
-    feishuStart: "启动",
-    feishuStop: "停止",
-    feishuStatus: "状态",
-    feishuNodeRuntime: "Node.js 运行环境",
-    feishuNodeRuntimeChecking: "正在检查 Node.js 运行环境...",
-    feishuNodeRuntimeDesc: "飞书适配器 sidecar 需要 Node.js。打包版从访达启动时，MAIN 也会自动搜索常见安装路径。",
-    feishuSetupNodeRuntime: "快速配置 Node.js",
-    feishuRefreshNodeRuntime: "刷新",
-    feishuRoutingCurrentWorkspace: "消息会进入当前工作区，并按飞书用户分别维护独立会话。",
-    feishuOpenGuide: "使用说明",
-    feishuGuideTitle: "飞书远程控制使用说明",
-    feishuGuideFeishuSteps: "飞书中要做什么",
-    feishuGuideMainSteps: "MAIN 中要做什么",
-    feishuGuideCommands: "远程命令",
-    feishuGuideClose: "关闭",
   },
 } as const;
 
@@ -1155,6 +1080,9 @@ export interface Session {
   date: string;
   active: boolean;
   managedByParentSessionKey?: string | null;
+  collaborationMember?: import("../lib/sessionCollaboration").SessionMember;
+  creationOperationId?: string;
+  managedDispatch?: { operationId: string; turnId: string; created: boolean; mode: "analyze" | "execute" };
   sessionModeAffinity?: SessionModeAffinity;
   titleSource?: "default" | "local_seed" | "semantic" | "manual";
   semanticTitleUpdatedAt?: number;
@@ -1190,34 +1118,9 @@ export interface WorkspaceEntry {
 
 export type AgentStatus = "idle" | "running" | "pending_review" | "error";
 
-export interface FeishuPendingApproval extends FeishuApprovalRecord {
-  code: string;
-  approvalId: string;
-  nonce: string;
-  taskId: number;
-  chatId: string;
-  userId: string;
-  messageId?: string;
-  cardMessageId?: string;
-  toolName: string;
-  target: string;
-  workspace?: string;
-  preview?: string;
-  createdAt: number;
-  expiresAt: number;
-  status: FeishuApprovalStatus;
-}
-
-export type FeishuApprovalProcessResult =
-  | { ok: true; approval: FeishuPendingApproval }
-  | {
-      ok: false;
-      reason: "not_found" | "wrong_user" | "wrong_chat" | "nonce_mismatch" | "expired" | "already_resolved";
-      approval?: FeishuPendingApproval;
-    };
-
 export interface AcceptWorkspaceInstructionInput {
   text: string;
+  collaborationResume?: CollaborationResume;
   images?: string[];
   contextMentions?: string[];
   attachedFiles?: Array<AttachedFile | string>;
@@ -1230,7 +1133,6 @@ export interface AcceptWorkspaceInstructionInput {
   /** Transient broker envelope consumed during admission; never persisted. */
 
   /** Remote reply target copied into JSON-safe dispatch hints. */
-  remoteFeishu?: FeishuRemoteContext;
   /** Internal fail-closed path after a clear replay exhausts safe retries. */
   forceVisibleErrorConclusion?: "workspace_clear_replay_exhausted";
 }
@@ -1279,6 +1181,9 @@ export interface AppState {
   abortController: AbortController | null;
   closeTurnAsCanceled: (turnId: string, options?: { reason?: string; message?: string; returnQueuedMessages?: boolean }) => boolean;
   stopGeneration: (options?: { returnQueuedMessages?: boolean }) => void;
+  enableSessionCollaboration: (sessionKey: string, turnId: string) => boolean;
+  continueSessionCollaboration: (turnId: string) => Promise<boolean>;
+  recheckCollaborationStop: (turnId: string) => Promise<boolean>;
 
   // Layout panels
   showDiff: boolean;
@@ -1374,37 +1279,13 @@ export interface AppState {
   mcpServers: MCPServer[];
   mcpDiscoveredTools: MCPTool[];
   mcpToolServerMap: Record<string, string>;
-  setMcpServers: (servers: MCPServer[]) => void;
+  setMcpServers: (servers: MCPServer[], options?: { deferDiscovery?: boolean }) => void;
   setMcpDiscoveredTools: (tools: MCPTool[], toolServerMap: Record<string, string>) => void;
   refreshMcpDiscovery: () => Promise<void>;
   managedProjectRulesByWorkspace: Record<string, ManagedProjectRulesPreference>;
   managedProjectRulesReviewNeeded: Record<string, boolean>;
   setManagedProjectRulesPreference: (workspace: string, preference: ManagedProjectRulesPreference | null) => void;
   refreshManagedProjectRules: (workspace: string) => Promise<void>;
-
-  // IM Adapters
-  feishuAdapterStatus: FeishuAdapterRuntimeStatus;
-  feishuPairingRequests: FeishuPendingPairing[];
-  pendingFeishuApprovals: FeishuPendingApproval[];
-  setFeishuAdapterStatus: (status: Partial<FeishuAdapterRuntimeStatus>) => void;
-  upsertFeishuPairingRequest: (request: FeishuPendingPairing) => void;
-  removeFeishuPairingRequest: (openId: string) => void;
-  resolvePendingFeishuApproval: (
-    userId: string,
-    code: string,
-    action?: FeishuApprovalAction,
-  ) => FeishuPendingApproval | null;
-  resolvePendingFeishuApprovalAction: (request: {
-    userId: string;
-    chatId: string;
-    approvalId: string;
-    nonce: string;
-    action: FeishuApprovalAction;
-  }) => FeishuApprovalProcessResult;
-  setFeishuApprovalCardMessageId: (approvalId: string, messageId: string) => void;
-  feishuLinkedSessionId: number | null;
-  feishuLinkedContext: FeishuRemoteContext | null;
-  setFeishuLinkedSession: (sessionId: number | null, context: FeishuRemoteContext | null) => void;
 
   // Skills CRUD
   skills: Skill[];
@@ -1485,7 +1366,8 @@ export interface AppState {
   revertDiffGroups: (groups: DiffRevertRequest[]) => Promise<DiffRevertResult[]>;
 
   // Data management
-  clearChatHistory: (workspacePath?: string) => Promise<void>;
+  clearChatHistory: (workspacePath?: string, review?: import("./sessionCollaborationDeletion").DeletionReview,
+    discardDrafts?: boolean) => Promise<void>;
   resetAllSettings: () => void;
 
   // Workflow mode
@@ -1523,7 +1405,7 @@ export interface AppState {
   deleteBrowserValidationArtifacts: () => Promise<void>;
   setPlanTasks: (tasks: PlanTask[]) => void;
   setNormalizedStreamState: (state: NormalizedStreamState) => void;
-  approvePlan: (approvalChoice?: string, expected?: PlanReviewResolutionIdentity) => Promise<boolean>;
+  approvePlan: (approvalChoice?: string, expected?: PlanReviewResolutionIdentity, collaborate?: boolean) => Promise<boolean>;
   requestPlanRevision: (request: PlanReviewActionRequest, text: string) => Promise<boolean>;
   isPlanReviewDecisionPending: (sessionKey: string) => boolean;
   resumePlanExecution: (instruction: string) => boolean;
@@ -1614,7 +1496,11 @@ export interface AppState {
     reason?: string;
   }) => boolean;
   setActiveGuidance: (text: string, target: CanonicalRunIdentity) => boolean;
-  guideWorkspaceRun: (input: { text?: string; receiptId?: string; queuedMessageId?: string; target: CanonicalRunIdentity }) => Promise<boolean>;
+  guideWorkspaceRun: (input: { text?: string; receiptId?: string; queuedMessageId?: string; target: CanonicalRunIdentity;
+    coordinator?: typeof memberGuidanceAuthority }) => Promise<boolean>;
+  guideCollaborationMember: (input: ManagedSessionCaller & {
+    workspace: string; target: CanonicalRunIdentity; text: string;
+  }) => Promise<boolean>;
   clearActiveGuidance: () => void;
   acceptWorkspaceInstruction: (
     input: AcceptWorkspaceInstructionInput,
@@ -1675,11 +1561,11 @@ export interface AppState {
       networkReadOverride?: NetworkReadPolicy;
       remoteWebSubmission?: boolean;
       suppressFullAccess?: true;
+      managedLimits?: Pick<ManagedSessionCaller, "restrictions" | "approvalRequired">;
       fromHistory?: true;
       editedTurnId?: string;
       onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
       submissionOriginSessionKey?: string;
-      remoteFeishu?: FeishuRemoteContext;
       skipAutoPlanHydration?: boolean;
       parentRunIdOverride?: string;
       /** @deprecated Ignored without a valid goalContinuationEnvelope. */
@@ -1716,15 +1602,18 @@ export interface AppState {
     lastReportedAssistantText: string;
     capsuleExplanation: CapsuleExplanationState;
     turnId: string;
-    remoteFeishu?: FeishuRemoteContext | null;
   };
-  startNewTurn: (remoteFeishu?: FeishuRemoteContext | null) => void;
+  startNewTurn: () => void;
   getCurrentRunIntent: () => ResolvedUserIntent;
-  launchWorkspaceSessionTask: (input: {
+  performMainControl: (input: MainControlRequest) => Promise<Record<string, unknown>>;
+  launchWorkspaceSessionTask: (input: ManagedSessionCaller & {
     workspace: string;
+    collaborationMember?: import("../lib/sessionCollaboration").SessionMember;
     sessionId?: number;
+    targetEpoch?: string;
     title?: string;
     prompt: string;
+    useRequestContext?: boolean;
     mode?: "analyze" | "execute";
     callerSessionKey: string;
   }) => Promise<
@@ -1736,10 +1625,17 @@ export interface AppState {
         title: string;
         mode: "analyze" | "execute";
         created: boolean;
+        sessionEpoch: string;
+        runId: string;
+        attemptId: string;
+        durable: boolean;
+        phase: "accepted";
       }
-    | { ok: false; errorCode: string; message: string }
+    | { ok: false; errorCode: string; message: string; sessionId?: number; sessionKey?: string; turnId?: string }
   >;
-  cancelWorkspaceSessionTask: (input: {
+  cancelWorkspaceSessionTask: (input: ManagedSessionCaller & {
+    expectedTarget?: SessionRunTarget;
+    stoppingBatch?: string;
     workspace: string;
     sessionId: number;
     callerSessionKey: string;
@@ -1751,6 +1647,9 @@ export interface AppState {
         sessionKey: string;
         turnId: string | null;
         alreadyIdle: boolean;
+        sessionEpoch?: string;
+        runId?: string;
+        attemptId?: string;
       }
     | { ok: false; errorCode: string; message: string }
   >;
@@ -1965,15 +1864,17 @@ function filterMcpDiscoveryForServers(
   toolServerMap: Record<string, string>,
   servers: MCPServer[],
 ): { tools: MCPTool[]; toolServerMap: Record<string, string> } {
-  const enabledUrls = new Set(servers.filter((server) => server.enabled !== false).map((server) => server.url));
-  const nextMap: Record<string, string> = {};
-  const nextTools = tools.filter((tool) => {
-    const serverUrl = toolServerMap[tool.name];
-    if (!serverUrl || !enabledUrls.has(serverUrl)) return false;
-    nextMap[tool.name] = serverUrl;
-    return true;
-  });
-  return { tools: nextTools, toolServerMap: nextMap };
+  const enabled = new Map<string, Set<string>>();
+  for (const server of servers) {
+    if (server.enabled === false) continue;
+    if (!enabled.has(server.url)) enabled.set(server.url, new Set());
+    enabled.get(server.url)!.add(server.name);
+  }
+  return orderedMcpDiscovery(tools.filter(tool => {
+    const origin = tool._mainMcpOrigin;
+    if (origin) return enabled.get(origin.serverUrl)?.has(origin.serverName);
+    return enabled.has(toolServerMap[tool.name]);
+  }), toolServerMap);
 }
 
 const defaultSessionsByWorkspace: Record<string, Session[]> = {};
@@ -2046,7 +1947,6 @@ function createDefaultCurrentTurnState() {
     lastReportedAssistantText: "",
     capsuleExplanation: null,
     turnId: "",
-    remoteFeishu: null as FeishuRemoteContext | null,
   };
 }
 
@@ -2323,7 +2223,7 @@ function projectWorkspaceQueueReturn(
   for (const { receipt, instruction } of transition.returnedEntries) {
     const { clientSubmissionId } = receipt;
     const { text, images, contextMentions, attachedFiles, knowledgeReferences } = instruction.payload;
-    const { remoteFeishu, ...dispatchHints } = instruction.payload.dispatchHints || {};
+    const dispatchHints = instruction.payload.dispatchHints || {};
     const payloadIdentity = ledgerBySubmission.get(clientSubmissionId)?.payloadIdentity ??
       buildWorkspaceInstructionPayloadIdentity({
         text,
@@ -2333,7 +2233,6 @@ function projectWorkspaceQueueReturn(
         knowledgeReferences,
         source: instruction.source,
         dispatchHints: Object.keys(dispatchHints).length ? dispatchHints : undefined,
-        remoteContext: remoteFeishu,
       });
     ledgerBySubmission.set(clientSubmissionId, { clientSubmissionId, payloadIdentity, receipt, returnedToComposer: true });
   }
@@ -5209,6 +5108,13 @@ export function normalizeSessionRuntimeSnapshot(
       exactMarkerStarts.length === 1 &&
       inspection.terminals.length === 0 &&
       !markerHasTerminalBoundary;
+    if (options?.coldRestore && inspection.owner?.turn.collaboration && !projectionConflict &&
+        inspection.owner.turn.workspaceInstructionReceiptId === entry.receipt.receiptId) {
+      // A restored batch is resumed explicitly after reviewing prior receipts.
+      // Do not let a never-started queued /协作 race that manual decision.
+      restoredAdoptedOwners.push(ownerIdentity);
+      continue;
+    }
     if (markerOwnsExactPausedRun) {
       restoredAdoptedOwners.push(ownerIdentity);
       continue;
@@ -5411,8 +5317,11 @@ export function normalizeSessionRuntimeSnapshot(
       const source = normalizePlanDraftRecord(turn.sourcePlanDraft);
       const canonicalSource = source ? resolvePlanDraftFromAggregate(restoredRuntimeV2Checkpoints[source.documentRef.owner.turnId]?.aggregate) : null;
       const elapsedTime = runtimeV2CompletedTurnElapsedSeconds(aggregate);
+      const recovered = options?.coldRestore && turn.collaboration && checkpointBackedActionRequest?.turnId !== turn.id
+        ? restoredCollaboration(turn.collaboration, aggregate) : turn.collaboration;
       return {
         ...turn,
+        ...(recovered ? { collaboration: recovered, ...(recovered.state === "paused" && { status: "paused" as const }) } : {}),
         ...(elapsedTime === undefined ? {} : { elapsedTime }),
         ...(document ? { planDocument: document.documentRef } : {}),
         planDraft: draft || undefined,
@@ -5789,6 +5698,11 @@ function pickSessionRuntimePatch(source: Partial<SessionRuntimeState> | Record<s
     }
   }
   return patch;
+}
+
+function currentSessionIsMember(state: AppState) {
+  return !!state.sessionsByWorkspace[resolveSessionWorkspaceKey(state.currentWorkspace)]?.some(
+    session => session.id === state.currentSessionId && session.collaborationMember);
 }
 
 function isSessionRuntimeActive(state: Pick<AppState, "currentWorkspace" | "currentSessionId">, sessionKey: string | null) {
@@ -7484,6 +7398,41 @@ export function buildEmptySessionRuntimeSnapshot(
   return snapshot;
 }
 
+/** A foreground snapshot belongs to one workspace, id and generation.
+ * Checking only the numeric id allows cross-workspace or recycled ids. */
+export function foregroundSessionOwned(state: AppState, key: string | null, epoch?: string | null) {
+  if (!key || !isSessionRuntimeActive(state, key) || state.planLifecycle.sessionKey !== key) return false;
+  const owner = resolveActiveSessionPlanLifecycleEpoch(state, key);
+  return !!owner && state.planLifecycle.sessionEpoch === owner && (!epoch || epoch === owner);
+}
+
+/** Publish the new owner and its empty view in the same Store update.
+ * Hydration will publish the matching live or durable snapshot. Until then
+ * no old transcript, checkpoint, queue or write authority can enter it. */
+function foregroundTransition(state: AppState, workspaceKey: string, sessionId: number | null): Partial<AppState> {
+  const next = resolveSessionRuntimeKey(workspaceKey, sessionId);
+  const record = state.sessionsByWorkspace[workspaceKey]?.find(item => item.id === sessionId);
+  if (resolveSessionWorkspaceKey(state.currentWorkspace) === workspaceKey && state.currentSessionId === sessionId &&
+      (!record?.planLifecycleEpoch || foregroundSessionOwned(state, next))) return {};
+  const previous = resolveSessionRuntimeKey(resolveSessionWorkspaceKey(state.currentWorkspace), state.currentSessionId);
+  const keepPrevious = previous && foregroundSessionOwned(state, previous) && !state.runtimeBySessionKey[previous];
+  const empty = buildEmptySessionRuntimeSnapshot(state, resolveSessionModeAffinity(record, "main_mode"), {
+    sessionKey: next, sessionEpoch: record?.planLifecycleEpoch || null, createdAt: Date.now(),
+  });
+  return {
+    ...empty, ...getClosedSessionPanelPatch(), currentSessionId: sessionId,
+    ...(keepPrevious ? { runtimeBySessionKey: {
+      ...state.runtimeBySessionKey, [previous]: createSessionRuntimeFromState(state),
+    } } : {}),
+    currentTurnState: createDefaultCurrentTurnState(),
+    lockedComposerCommand: null, currentTurnExecutionConsent: { turnId: null, granted: false },
+    pendingReviewResolve: null, pendingReviewTaskId: null, pendingToolCall: null, pendingRunDecision: null,
+    agentStatus: "idle", isGenerating: false, abortController: null, elapsedTime: 0,
+    fullAccess: false, autoApproveTools: false, autoApproveToolScopes: [], approvedShellPermissionRules: [],
+    approvedLocalFileReadPaths: [], readOnlyAutoApproveForSession: false,
+  };
+}
+
 export function buildNewSessionRecord(params: {
   state: any;
   scopeKey: string;
@@ -7491,7 +7440,9 @@ export function buildNewSessionRecord(params: {
   language: "zh" | "en";
   title?: string;
 }): Session {
-  const createdAt = Date.now();
+  const used = new Set(params.state.sessionsByWorkspace?.[params.scopeKey]?.map((s: Session) => s.id));
+  let createdAt = Date.now();
+  while (used.has(createdAt)) createdAt += 1;
   const createdAtIso = new Date(createdAt).toISOString();
   const planLifecycleEpoch = createPlanLifecycleSessionEpoch(createdAt);
   const sessionKey = resolveSessionRuntimeKey(params.scopeKey, createdAt)!;
@@ -8359,17 +8310,29 @@ const sessionSyncMiddleware =
         // Destination runtime state must be restored or written explicitly via
         // runtimeBySessionKey/updateRuntimeForSession; inferring ownership from
         // the post-transition key can overwrite a live background Session.
-        const changesSessionOwner = currentSessionKey !== sessionKey;
+        const changesSessionOwner = currentSessionKey !== sessionKey ||
+          (!!patch.planLifecycle && s.planLifecycle.sessionKey !== UNBOUND_PLAN_SESSION_KEY &&
+            (patch.planLifecycle.sessionKey !== s.planLifecycle.sessionKey ||
+             patch.planLifecycle.sessionEpoch !== s.planLifecycle.sessionEpoch));
         if ((changesSessionOwner || nextWorkspace !== s.currentWorkspace) &&
             s.fullAccess && patch.fullAccess === undefined) {
           return { ...patch, fullAccess: false };
         }
         if (sessionKey && !changesSessionOwner && Object.keys(runtimePatch).length > 0) {
-          const existing = s.runtimeBySessionKey[sessionKey] || createSessionRuntimeFromState(s);
+          const byKey = patch.runtimeBySessionKey ?? s.runtimeBySessionKey;
+          const cached = byKey[sessionKey];
+          // An admitted FIFO submission can have an owner token before a
+          // lifecycle is hydrated. Only invalidate a *known* foreign owner.
+          const bound = cached?.planLifecycle;
+          const owner = patch.planLifecycle ?? s.planLifecycle;
+          const foreign = bound && bound.sessionKey !== UNBOUND_PLAN_SESSION_KEY &&
+            (bound.sessionKey !== sessionKey || (owner.sessionKey === sessionKey &&
+              bound.sessionEpoch !== owner.sessionEpoch));
+          const existing = cached && !foreign ? cached : createSessionRuntimeFromState(s);
           return {
             ...patch,
             runtimeBySessionKey: {
-              ...s.runtimeBySessionKey,
+              ...byKey,
               [sessionKey]: {
                 ...existing,
                 ...runtimePatch,
@@ -8458,6 +8421,7 @@ function enqueueWorkspaceInstructionAdmission<T>(
 const pendingApprovedPlanFollowups = new Map<string, { sessionKey: string; turnId: string }>();
 const pendingPlanReviewDecisions = new Set<string>();
 const pendingWorkspaceGuidance = new Set<string>();
+const memberGuidanceAuthority = Symbol("member-guidance");
 
 function isCurrentPlanReview(state: AppState, expected: PlanReviewResolutionIdentity): boolean {
   const request = state.activeActionRequest;
@@ -8710,7 +8674,9 @@ const createAppState = (
       logStoreEvent,
     });
 
+    let memberStops: Promise<void> | undefined;
     const cancellationStart = beginSessionCancellation(sessionKey, turnId, async () => {
+      if (memberStops) await memberStops;
       if (pendingAdmissions) await pendingAdmissions;
       const result = await commitCanceledTurn({
         sessionKey,
@@ -8804,6 +8770,7 @@ const createAppState = (
       },
     });
     if (!cancellationStart.started) return true;
+    memberStops = stopCollaborationForTurn(sessionGet, sessionSet, scopeKey, sessionKey, turnId);
 
     // The fence above must exist before revoking any transient control-plane
     // capability. Keep the Turn visibly running/paused until commitCanceledTurn
@@ -8834,6 +8801,32 @@ const createAppState = (
     });
     return true;
   },
+  continueSessionCollaboration: turnId => continueSessionCollaboration(get, turnId),
+  recheckCollaborationStop: async turnId => {
+    const state = get();
+    const key = state.getCurrentSessionKey();
+    if (!key || !state.currentWorkspace) return false;
+    const check = stopCollaborationForTurn(get, set, state.currentWorkspace, key, turnId, true);
+    if (!check) return false;
+    await check;
+    return get().conversationTurns.some(t => t.id === turnId && t.collaboration?.state === "stopped");
+  },
+  enableSessionCollaboration: (sessionKey, turnId) => {
+    const state = get();
+    if (!state.currentWorkspace || state.currentTurnId !== turnId || state.getCurrentSessionKey() !== sessionKey ||
+        state.planLifecycle.sessionKey !== sessionKey || managedCaller(state, sessionKey, turnId) ||
+        !state.conversationTurns.some(t => t.id === turnId && !t.runtimeOutcome?.resultKind) ||
+        (!state.isGenerating && state.agentStatus !== "running" && !state.activeActionRequest)) return false;
+    const existing = state.conversationTurns.find(turn => turn.id === turnId)?.collaboration;
+    if (existing && existing.state !== "active") return false;
+    if (!existing) {
+      const batch = newSessionCollaboration(turnId, Date.now());
+      state.updateConversationTurn(turnId, { collaboration: batch });
+      logCollaboration("enabled", { batch, origin: "running" });
+    }
+    return !!activeCollaboration(get(), turnId);
+  },
+
   stopGeneration: (options) => {
     const { currentTurnId, agentStatus, abortController } = get();
     const clearCurrentTurnOptions = () => {
@@ -9522,12 +9515,11 @@ const createAppState = (
           : turn
       ),
     })),
-  startNewTurn: (remoteFeishu) => {
+  startNewTurn: () => {
     set(() => ({
       currentTurnState: {
         ...createDefaultCurrentTurnState(),
         turnId: Date.now().toString(),
-        ...(remoteFeishu ? { remoteFeishu } : {}),
       }
     }));
   },
@@ -9545,7 +9537,7 @@ const createAppState = (
   mcpServers: DEFAULT_MCP_SERVERS,
   mcpDiscoveredTools: [],
   mcpToolServerMap: {},
-  setMcpServers: (servers) => {
+  setMcpServers: (servers, options) => {
     set((s) => {
       const normalizedServers = normalizeMcpServers(servers);
       registerStdioMcpServers(normalizedServers);
@@ -9557,7 +9549,7 @@ const createAppState = (
         mcpToolServerMap: filtered.toolServerMap,
       };
     });
-    void get().refreshMcpDiscovery();
+    if (!options?.deferDiscovery) void get().refreshMcpDiscovery();
   },
   setMcpDiscoveredTools: (tools, toolServerMap) => {
     const filtered = filterMcpDiscoveryForServers(tools, toolServerMap, get().mcpServers);
@@ -9628,87 +9620,6 @@ const createAppState = (
     managedProjectRulesRefreshes.set(workspace, refresh);
     return refresh;
   },
-  // IM adapters
-  feishuAdapterStatus: createDefaultFeishuAdapterRuntimeStatus(),
-  feishuPairingRequests: [],
-  pendingFeishuApprovals: [],
-  setFeishuAdapterStatus: (status) =>
-    set((s) => ({
-      feishuAdapterStatus: {
-        ...s.feishuAdapterStatus,
-        ...status,
-        updatedAt: status.updatedAt ?? Date.now(),
-      },
-    })),
-  upsertFeishuPairingRequest: (request) =>
-    set((s) => ({
-      feishuPairingRequests: upsertFeishuPairingRequest(s.feishuPairingRequests, request),
-    })),
-  removeFeishuPairingRequest: (openId) =>
-    set((s) => ({
-      feishuPairingRequests: s.feishuPairingRequests.filter((request) => request.openId !== openId),
-    })),
-  resolvePendingFeishuApproval: (userId, code, action = "approve") => {
-    const normalizedCode = code.trim().toLowerCase();
-    const state = get();
-    const approval = state.pendingFeishuApprovals.find((item) =>
-      item.userId === userId &&
-      item.code.toLowerCase() === normalizedCode &&
-      item.status === "pending",
-    ) || null;
-    if (!approval) return null;
-    const now = Date.now();
-    if (approval.expiresAt <= now) {
-      set((s) => ({
-        pendingFeishuApprovals: s.pendingFeishuApprovals.map((item) =>
-          item.approvalId === approval.approvalId ? { ...item, status: "expired" } : item
-        ),
-      }));
-      return null;
-    }
-    const status: FeishuApprovalStatus = action === "reject" ? "rejected" : "approved";
-    set((s) => ({
-      pendingFeishuApprovals: s.pendingFeishuApprovals.map((item) =>
-        item.approvalId === approval.approvalId ? { ...item, status } : item
-      ),
-    }));
-    return { ...approval, status };
-  },
-  resolvePendingFeishuApprovalAction: (request) => {
-    const state = get();
-    const result = resolveFeishuApprovalAction(state.pendingFeishuApprovals, request);
-    if (!result.ok) {
-      if (result.reason === "expired" && result.approval) {
-        set((s) => ({
-          pendingFeishuApprovals: s.pendingFeishuApprovals.map((item) =>
-            item.approvalId === result.approval!.approvalId ? { ...item, status: "expired" } : item
-          ),
-        }));
-      }
-      return result;
-    }
-    const status: FeishuApprovalStatus = request.action === "approve" ? "approved" : "rejected";
-    const resolvedApproval = { ...result.approval, status };
-    set((s) => ({
-      pendingFeishuApprovals: s.pendingFeishuApprovals.map((item) =>
-        item.approvalId === result.approval.approvalId ? resolvedApproval : item
-      ),
-    }));
-    return { ok: true, approval: resolvedApproval };
-  },
-  setFeishuApprovalCardMessageId: (approvalId, messageId) => {
-    const cleanMessageId = String(messageId || "").trim();
-    if (!approvalId || !cleanMessageId) return;
-    set((s) => ({
-      pendingFeishuApprovals: s.pendingFeishuApprovals.map((item) =>
-        item.approvalId === approvalId ? { ...item, cardMessageId: cleanMessageId } : item
-      ),
-    }));
-  },
-  feishuLinkedSessionId: null,
-  feishuLinkedContext: null,
-  setFeishuLinkedSession: (sessionId, context) => set({ feishuLinkedSessionId: sessionId, feishuLinkedContext: context }),
-
   skills: defaultSkills,
   externalSkillSelections: [],
   externalSkillSources: normalizeExternalSkillSources(undefined),
@@ -9983,9 +9894,13 @@ const createAppState = (
         s.currentSessionId,
       );
       if (!sessionKey) return {};
-      const previous = s.runtimeBySessionKey[sessionKey];
-      const replacement = createSessionRuntimeFromState(s);
       const currentSessionGeneration = resolveActiveSessionPlanLifecycleEpoch(s, sessionKey);
+      const unbound = s.planLifecycle.sessionKey === UNBOUND_PLAN_SESSION_KEY;
+      if (!unbound && !foregroundSessionOwned(s, sessionKey)) return {};
+      const previous = s.runtimeBySessionKey[sessionKey];
+      const replacement = createSessionRuntimeFromState(unbound && currentSessionGeneration ? {
+        ...s, planLifecycle: createEmptyPlanLifecycleForSession(sessionKey, { sessionEpoch: currentSessionGeneration }),
+      } : s);
       return {
         runtimeBySessionKey: {
           ...s.runtimeBySessionKey,
@@ -10008,6 +9923,9 @@ const createAppState = (
     // switch; restart normalization would incorrectly retire both here.
     const runtime = storedRuntime;
     if (!runtime) return false;
+    const expectedEpoch = resolveActiveSessionPlanLifecycleEpoch(state, sessionKey);
+    if (expectedEpoch && (runtime.planLifecycle?.sessionKey !== sessionKey ||
+        runtime.planLifecycle.sessionEpoch !== expectedEpoch)) return false;
     if (options.requireTranscript && !hasSessionRuntimeTranscript(runtime)) return false;
     set({
       ...getSessionRuntimeUiPatch(runtime, options),
@@ -10064,6 +9982,7 @@ const createAppState = (
           ...s.activeSessionByWorkspace,
           [resolveSessionWorkspaceKey(s.currentWorkspace)]: s.currentSessionId,
         },
+        ...foregroundTransition(s, GLOBAL_CHAT_KEY, s.currentWorkspace ? null : s.currentSessionId),
         currentWorkspace: "",
         config: {
           ...s.config,
@@ -10116,6 +10035,7 @@ const createAppState = (
         lastActiveAt: now,
       };
       return {
+        ...foregroundTransition(s, normalizedPath, normalizedPath === s.currentWorkspace ? s.currentSessionId : null),
         currentWorkspace: normalizedPath,
         selectedWorkspace: normalizedPath,
         sessionsByWorkspace: updated,
@@ -10156,6 +10076,7 @@ const createAppState = (
       .then((canonicalPath) => {
         const stablePath = canonicalPath || normalizedPath;
         set((s) => s.currentWorkspace !== normalizedPath ? s : ({
+          ...(stablePath === normalizedPath ? {} : foregroundTransition(s, stablePath, null)),
           currentWorkspace: stablePath,
           selectedWorkspace: stablePath,
           sessionsByWorkspace: {
@@ -10293,6 +10214,7 @@ const createAppState = (
               [scopeKey]: nextSessionId,
             }
           : s.activeSessionByWorkspace,
+        ...(isCurrentSession ? foregroundTransition(s, scopeKey, nextSessionId) : {}),
         currentSessionId: isCurrentSession ? nextSessionId : s.currentSessionId,
         runtimeBySessionKey,
         ...(isCurrentSession
@@ -10355,10 +10277,12 @@ const createAppState = (
 
   setCurrentSessionId: (id: number | null) => {
     const workspaceKey = resolveSessionWorkspaceKey(get().currentWorkspace);
+    if (id && get().sessionsByWorkspace[workspaceKey]?.some(s => s.id === id && s.collaborationMember)) return;
     if (get().currentSessionId !== id) {
       workspaceClearSubmissionReplayReadySessionKeys.delete(workspaceKey);
     }
     set((s) => ({
+      ...foregroundTransition(s, workspaceKey, id),
       currentSessionId: id,
       activeSessionByWorkspace: {
         ...s.activeSessionByWorkspace,
@@ -10948,13 +10872,18 @@ const createAppState = (
 
   // ── Data Management ──────────────────────────────────────────────────
 
-  clearChatHistory: (workspacePath) => {
+  clearChatHistory: (workspacePath, review, discardDrafts) => {
     const current = get();
     const visibleWorkspaceKey = resolveSessionWorkspaceKey(current.currentWorkspace);
     const workspaceKey = workspacePath === undefined
       ? visibleWorkspaceKey
       : resolveSessionWorkspaceKey(workspacePath);
     const activeSessionId = workspaceKey === visibleWorkspaceKey ? current.currentSessionId : null;
+    if ((review && (review.workspace !== workspaceKey || review.parentId !== undefined || review.scope.running ||
+         !review.current() || (review.scope.drafts.length && !discardDrafts))) ||
+        (!review && current.sessionsByWorkspace[workspaceKey]?.some(s => s.collaborationMember))) {
+      return Promise.reject(new Error("Review all collaboration records before clearing history."));
+    }
     const existingTransaction = workspaceClearTransactions.get(workspaceKey);
     if (existingTransaction) return existingTransaction;
     let resolveTransaction!: () => void;
@@ -11054,7 +10983,7 @@ const createAppState = (
     });
 
     try {
-      await clearProjectSessions(workspaceKey, Array.from(sessionIds));
+      await clearProjectSessions(workspaceKey, Array.from(sessionIds), review?.persisted);
     } catch (error) {
       if (invalidatedWorkspaceClearTransactions.has(transaction)) {
         logStoreEvent("workspace_history_clear_recovery_skipped_invalidated", {
@@ -11440,9 +11369,6 @@ const createAppState = (
       contextMemoryStateByRuntimeKey: {},
       providerCompatibilityByRuntimeKey: {},
       messages: [],
-      feishuAdapterStatus: createDefaultFeishuAdapterRuntimeStatus(),
-      feishuPairingRequests: [],
-      pendingFeishuApprovals: [],
       selectedDiffTaskId: null,
       input: "",
       contextMentions: [],
@@ -12138,9 +12064,16 @@ const createAppState = (
       pendingPlanReviewDecisions.delete(request.sessionKey);
     }
   },
-  approvePlan: async (approvalChoice, expectedIdentity) => {
+  approvePlan: async (approvalChoice, expectedIdentity, collaborate) => {
     const initial = get();
     const request = initial.activeActionRequest?.kind === "plan_review" ? initial.activeActionRequest : null;
+    if (collaborate !== undefined && (!expectedIdentity || !request || typeof collaborate !== "boolean")) return false;
+    const collaborationChoice = (turn: ConversationTurn) => {
+      if (collaborate === undefined || turn.id !== request?.turnId || turn.collaboration?.assignments.length) return {};
+      const collaboration = collaborate ? turn.collaboration ?? newSessionCollaboration(turn.id, Date.now()) : undefined;
+      if (collaboration) logCollaboration("enabled", { batch: collaboration, origin: "approval" });
+      return { collaboration };
+    };
     if (expectedIdentity && (!request || !isCurrentPlanReview(initial, expectedIdentity))) return false;
     if (request && (pendingPlanReviewDecisions.has(request.sessionKey) || hasQueuedPlanReviewRevision(initial, request) ||
         isPlanCleanupPending(initial.planFileAvailability, request.sessionKey))) return false;
@@ -12257,6 +12190,7 @@ const createAppState = (
                 turn.id === runtimeV2PlanTurnId
                   ? {
                       ...turn,
+                      ...collaborationChoice(turn),
                       status: "executing" as const,
                       summary: current.config.language === "en"
                         ? "The Runtime v2 WorkPlan is approved and sealed as the execution input."
@@ -12672,6 +12606,7 @@ const createAppState = (
               turn.id === approvedTurnId
                 ? {
                     ...turn,
+                    ...collaborationChoice(turn),
                     status: "paused" as const,
                     summary: language === "zh"
                       ? "计划已批准，正在接纳新的执行 Run。"
@@ -13286,12 +13221,32 @@ const createAppState = (
     });
     return true;
   },
-  guideWorkspaceRun: async ({ text, receiptId, queuedMessageId, target }) => {
+  guideCollaborationMember: async (input) => {
+    const { target, text, callerRun, workspace, callerSessionKey } = input;
+    const current = captureSessionCaller(get, workspace, input);
+    const state = get();
+    if (!callerRun || !current() || managedCaller(state, callerSessionKey, callerRun.turnId)) return false;
+    const parent = isSessionRuntimeActive(state, callerSessionKey) ? state : state.runtimeBySessionKey[callerSessionKey];
+    const batch = parent && activeCollaboration(parent, callerRun.turnId);
+    const order = batch?.assignments.find(a => a.phase === "running" && a.member?.sessionKey === target.sessionKey);
+    if (!order?.member || !sameSessionRun(order.member, target)) return false;
+    const child = state.sessionsByWorkspace[workspace]?.find(s => s.id === order.member?.sessionId);
+    const link = child?.collaborationMember;
+    if (!link || link.taskId !== order.taskId || link.attempt !== order.attempt || link.batchId !== batch?.id ||
+        child?.planLifecycleEpoch !== target.sessionEpoch || child.managedDispatch?.turnId !== target.turnId ||
+        link.parent.sessionKey !== callerSessionKey || !sameSessionRun(link.parent, callerRun)) return false;
+    const bound = bindSessionActions({ sessionKey: target.sessionKey, sessionEpoch: target.sessionEpoch,
+      get, set, pick: pickSessionRuntimePatch, createActions: createAppState });
+    return !!bound && current() && bound.guideWorkspaceRun({ text, target, coordinator: memberGuidanceAuthority });
+  },
+  guideWorkspaceRun: async ({ text, receiptId, queuedMessageId, target, coordinator }) => {
     const initial = get();
     const scopeKey = resolveSessionWorkspaceKey(initial.currentWorkspace);
     const sessionId = initial.currentSessionId;
     const sessionKey = resolveSessionRuntimeKey(scopeKey, sessionId);
     if (!sessionKey || sessionKey !== target.sessionKey || pendingWorkspaceGuidance.has(sessionKey)) return false;
+    if (initial.sessionsByWorkspace[scopeKey]?.some(s => s.id === sessionId && s.collaborationMember) &&
+        coordinator !== memberGuidanceAuthority) return false;
     const ingress = selectCurrentTurnIngress(initial);
     if (!ingress.runtimeV2Guidance || ingress.guidancePending || !ingress.guidanceTarget ||
       !isSameCanonicalRunIdentity(ingress.guidanceTarget, target)) return false;
@@ -13434,6 +13389,7 @@ const createAppState = (
   },
   acceptWorkspaceInstruction: async (input) => {
     let initial = get();
+    if (currentSessionIsMember(initial)) return { accepted: false, reason: "admission_conflict", retryable: false };
     const text = String(input.text || "");
     const images = Array.isArray(input.images)
       ? input.images.filter((value): value is string => typeof value === "string" && value.length > 0)
@@ -13512,7 +13468,6 @@ const createAppState = (
               clientSubmissionId,
               ...(input.dispatchHints ? { dispatchHints: input.dispatchHints } : {}),
 
-              ...(input.remoteFeishu ? { remoteFeishu: input.remoteFeishu } : {}),
             });
             if (acceptance.accepted || !acceptance.retryable) {
               settleOnce(acceptance);
@@ -13530,7 +13485,6 @@ const createAppState = (
                 knowledgeReferences,
                 source: instructionSource,
                 clientSubmissionId,
-                ...(input.remoteFeishu ? { remoteFeishu: input.remoteFeishu } : {}),
                 forceVisibleErrorConclusion: "workspace_clear_replay_exhausted",
               }).then(settleOnce, () => {
                 settleOnce({ accepted: false, reason: "session_changed", retryable: true });
@@ -13841,7 +13795,6 @@ const createAppState = (
         knowledgeReferences,
       source: instructionSource,
       dispatchHints: input.dispatchHints,
-      remoteContext: input.remoteFeishu,
     });
     const admissionIdentityKey = JSON.stringify([sessionKey, clientSubmissionId]);
     const existingLedgerEntry = initial.workspaceInstructionLedger.find(
@@ -13905,7 +13858,6 @@ const createAppState = (
       dispatchHints = JSON.parse(JSON.stringify({
         ...(input.dispatchHints || {}),
 
-        ...(input.remoteFeishu ? { remoteFeishu: input.remoteFeishu } : {}),
       })) as WorkspaceJsonObject;
     } catch {
       return { accepted: false, reason: "admission_conflict", retryable: false };
@@ -13925,8 +13877,12 @@ const createAppState = (
         (candidate) => candidate.id === sessionId,
       );
       if (!activeSession) return {};
-      admissionEpoch = String(activeSession.planLifecycleEpoch || admissionEpoch).trim() ||
-        createPlanLifecycleSessionEpoch(submittedAt);
+      if (String(activeSession.planLifecycleEpoch || "").trim() !== initialSessionEpoch) return {};
+      const lifecycle = state.planLifecycle;
+      const unbound = lifecycle.sessionKey === UNBOUND_PLAN_SESSION_KEY;
+      if (!unbound && lifecycle.sessionKey !== sessionKey) return {};
+      admissionEpoch = initialSessionEpoch || (unbound ? createPlanLifecycleSessionEpoch(submittedAt) : lifecycle.sessionEpoch);
+      if (!unbound && lifecycle.sessionEpoch !== admissionEpoch) return {};
       const currentQueue = state.workspaceTurnQueue?.sessionKey === sessionKey &&
         state.workspaceTurnQueue.sessionEpoch === admissionEpoch
         ? state.workspaceTurnQueue
@@ -14002,6 +13958,16 @@ const createAppState = (
         language,
         blockIds: [userBlockId],
       });
+      const resume = input.collaborationResume;
+      if (resume) {
+        const prior = state.conversationTurns.find(t => t.id === resume.sourceTurn.id);
+        if (!turn.collaboration || !prior || prior.collaboration !== resume.sourceTurn.collaboration ||
+            prior.workspaceInstructionReceiptId !== resume.sourceTurn.workspaceInstructionReceiptId ||
+            state.conversationTurns.some(t => t.collaboration?.previousTurnId === prior.id) ||
+            state.isGenerating || state.abortController || state.activeActionRequest || currentQueue.entries.length ||
+            resume.sessionKey !== sessionKey || resume.sessionEpoch !== admissionEpoch) return {};
+        turn.collaboration = resume.build(turnId, submittedAt);
+      }
       const editedTurnId = instructionSource === "composer" && input.dispatchHints?.fromHistory === true
         ? input.dispatchHints.editedTurnId : undefined;
       const conversationTurns = [...archiveEditedCancellation(state.conversationTurns, editedTurnId), turn];
@@ -14023,6 +13989,11 @@ const createAppState = (
         receipt: nextReceipt,
       };
       return {
+        // Bind before the first asynchronous admission. The foreground may
+        // switch during preflight, before the first Run establishes an owner.
+        ...(unbound ? { planLifecycle: createEmptyPlanLifecycleForSession(sessionKey, {
+          sessionEpoch: admissionEpoch, now: submittedAt,
+        }) } : {}),
         workspaceTurnQueue: appended.state,
         workspaceInstructionLedger: [
           ...state.workspaceInstructionLedger,
@@ -14048,6 +14019,13 @@ const createAppState = (
       return { accepted: false, reason: "session_changed", retryable: true };
     }
     const admittedReceipt = receipt as WorkspaceInstructionReceipt;
+    if (input.dispatchHints?.sessionCollaboration === true) {
+      const latest = get();
+      const runtime = isSessionRuntimeActive(latest, sessionKey) ? latest : latest.runtimeBySessionKey[sessionKey];
+      const batch = runtime && activeCollaboration(runtime, admittedReceipt.turnId);
+      if (batch) logCollaboration("enabled", { batch, origin: input.collaborationResume ? "continuation" :
+        instructionSource === "remote_web" ? "mobile" : "composer" });
+    }
 
     const persistOwnerProjection = async (): Promise<"session" | "memory"> => {
       const latest = get();
@@ -14497,6 +14475,7 @@ const createAppState = (
   },
   dispatchNextWorkspaceInstruction: (expectedSessionKey) => {
     let state = get();
+    if (currentSessionIsMember(state)) return false;
     const sessionKey = resolveSessionRuntimeKey(
       resolveSessionWorkspaceKey(state.currentWorkspace),
       state.currentSessionId,
@@ -14959,9 +14938,6 @@ const createAppState = (
       admittedUserBlockId: head.receipt.userBlockId,
       instructionEnvelopeIdentity: workspaceInstructionEnvelopeIdentity(head),
     };
-    const remoteFeishu = hints.remoteFeishu && typeof hints.remoteFeishu === "object" && !Array.isArray(hints.remoteFeishu)
-      ? hints.remoteFeishu as unknown as FeishuRemoteContext
-      : undefined;
     const hintedIntent = normalizeWorkspaceInstructionIntentHint(
       hints.resolvedIntent,
     ) || undefined;
@@ -15114,6 +15090,14 @@ const createAppState = (
         admittedUserBlockId: admittedUserBlock!.id,
         workspaceInstructionClaim: exactClaim,
         ...(hints.remoteWeb === true ? { remoteWebSubmission: true } : {}),
+        ...(head.instruction.source === "managed_session" ||
+            activeCollaboration(state, head.receipt.turnId)?.previousTurnId ? {
+          suppressFullAccess: true as const,
+          managedLimits: {
+            restrictions: normalizeTurnCapabilityRestrictions(hints.inheritedRestrictions),
+            approvalRequired: normalizeTurnApprovalCapabilities(hints.inheritedApprovals),
+          },
+        } : {}),
         skipAutoPlanHydration: true,
         ...(hintedIntent ? { resolvedIntent: hintedIntent } : {}),
         ...(normalizeWorkspaceInstructionIntentHint(hints.explicitIntent)
@@ -15147,7 +15131,6 @@ const createAppState = (
           : {}),
         ...(hints.preservePlanState === true ? { preservePlanState: true } : {}),
 
-        ...(remoteFeishu ? { remoteFeishu } : {}),
       },
     );
 
@@ -15614,7 +15597,6 @@ const createAppState = (
     sourcePlanDraft?: import("../lib/planDrafts").PlanDraftRecord;
     approvedPlanContinuation?: ApprovedWorkPlanContinuationReference;
 
-    remoteFeishu?: FeishuRemoteContext;
     skipAutoPlanHydration?: boolean;
     replyOptionSourceTurnId?: string;
     selectedReplyOptionText?: string;
@@ -15632,6 +15614,7 @@ const createAppState = (
     networkReadOverride?: NetworkReadPolicy;
     remoteWebSubmission?: boolean;
     suppressFullAccess?: true;
+    managedLimits?: Pick<ManagedSessionCaller, "restrictions" | "approvalRequired">;
     fromHistory?: true;
     editedTurnId?: string;
     onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
@@ -15642,6 +15625,7 @@ const createAppState = (
     subagentPreferenceOverride?: SubagentDelegationPreference;
   }) => {
     let state = get();
+    if (currentSessionIsMember(state)) return false;
     // The visible Composer and the background Web host can drain the same
     // Global Chat slot. Its owner, not the UI that drains it, sets the origin.
     const queuedEntry = options?.queuedUserMessageId && options.queuedUserMessageId === state.queuedUserMessage?.id
@@ -15811,9 +15795,8 @@ const createAppState = (
             contextMentions: capturedUserContext.contextMentionsSnapshot,
             attachedFiles: capturedUserContext.attachedFilesSnapshot,
             knowledgeReferences: capturedUserContext.knowledgeReferencesSnapshot,
-            source: options?.remoteFeishu ? "im_adapter" : "replay",
+            source: "replay",
             clientSubmissionId: workspaceClearSubmissionId,
-            ...(options?.remoteFeishu ? { remoteFeishu: options.remoteFeishu } : {}),
 
           });
           return acceptance.accepted;
@@ -15831,9 +15814,8 @@ const createAppState = (
               contextMentions: capturedUserContext.contextMentionsSnapshot,
               attachedFiles: capturedUserContext.attachedFilesSnapshot,
             knowledgeReferences: capturedUserContext.knowledgeReferencesSnapshot,
-              source: options?.remoteFeishu ? "im_adapter" : "replay",
+              source: "replay",
               clientSubmissionId: workspaceClearSubmissionId,
-              ...(options?.remoteFeishu ? { remoteFeishu: options.remoteFeishu } : {}),
               forceVisibleErrorConclusion: "workspace_clear_replay_exhausted",
             });
           }
@@ -16117,7 +16099,6 @@ const createAppState = (
       uiParentTurnId,
       mentionSnapshot,
       attachedFilesSnapshot,
-      remoteFeishu,
       hasSupplementalInput,
       currentMainModeKey,
       preferredLanguage,
@@ -16482,7 +16463,7 @@ const createAppState = (
         });
       },
       startBlockingPreflight: (blockingPreflightEffect) => {
-        const hadFullAccess = state.fullAccess && !options?.suppressFullAccess && !remoteFeishu;
+        const hadFullAccess = state.fullAccess && !options?.suppressFullAccess;
         const chatOwner = hadFullAccess && !blockingPreflightEffect.request.hasWorkspace
           ? resolveSubmissionSessionKey(state) : null;
         // A global resend has no durable FIFO claim. Only the same idle
@@ -16523,7 +16504,7 @@ const createAppState = (
             const intake = previousInvestigation
               ? { ...intakeRequest, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
               : { ...intakeRequest, ...(options?.fromHistory ? { previousRequest: preceding?.userPrompt } : {}), usageOwner };
-            if (!request.explicitIntent && !remoteFeishu &&
+            if (!request.explicitIntent &&
                 !images?.length && !attachedFilesSnapshot.length &&
                 !options?.knowledgeReferencesSnapshot?.length &&
                 !getWorkspaceEngineManualBinding(state.currentWorkspace) &&
@@ -16876,7 +16857,9 @@ const createAppState = (
     const turnId = turnDraft.turnId;
     const uiDisplayTurnId = turnDraft.uiDisplayTurnId;
     const currentImages = turnDraft.currentImages;
-    const turnInputContextSignals = turnDraft.turnInputContextSignals;
+    const turnInputContextSignals = activeCollaboration(state, turnId)
+      ? { ...turnDraft.turnInputContextSignals, subagentPreference: "forbidden" as const, subagentRequirement: "optional" as const }
+      : turnDraft.turnInputContextSignals;
     const userContextItems = turnDraft.userContextItems;
     const existingTurn = turnDraft.existingTurn;
     const titleDecision = turnDraft.titleDecision;
@@ -17072,7 +17055,8 @@ const createAppState = (
       planExecutionInstructionHash: options?.planExecutionInstructionHash,
       requiresPlanExecutionAdmission,
       turnInputContextSignals,
-      remoteFeishu,
+      inheritedRestrictions: options?.managedLimits?.restrictions,
+      inheritedApprovals: options?.managedLimits?.approvalRequired,
       options,
       isHidden,
       createVisibleTurnForHiddenMessage,
@@ -17129,14 +17113,13 @@ const createAppState = (
     return true;
   },
 
-  launchWorkspaceSessionTask: async ({
-    workspace,
-    sessionId,
-    title,
-    prompt,
-    mode: rawMode,
-    callerSessionKey,
-  }) => {
+  performMainControl: async input => {
+    const { performMainControl } = await import("./mainControlHost");
+    return performMainControl(input);
+  },
+
+  launchWorkspaceSessionTask: async (input) => {
+    const { workspace, sessionId, title, prompt, mode: rawMode, callerSessionKey } = input;
     const cleanWorkspace = String(workspace || "").trim();
     if (!cleanWorkspace) {
       return { ok: false, errorCode: "WORKSPACE_REQUIRED", message: "An open workspace is required." };
@@ -17147,12 +17130,64 @@ const createAppState = (
     }
     const scopeKey = resolveSessionWorkspaceKey(cleanWorkspace);
     const cleanCallerKey = String(callerSessionKey || "").trim();
-    const callerSessionId = parseSessionRuntimeKey(cleanCallerKey)?.sessionId ?? null;
+    const callerCurrent = captureSessionCaller(get, scopeKey, input);
+    if (!callerCurrent()) return staleCaller();
     const mode: "analyze" | "execute" = rawMode === "execute" ? "execute" : "analyze";
+
+    const source = get();
+    if (managedCaller(source, cleanCallerKey, input.callerRun?.turnId)) {
+      return {
+        ok: false,
+        errorCode: "RECURSION_DEPTH_EXCEEDED",
+        message: "Managed workspace child sessions cannot spawn or message nested child sessions (max recursion depth is 1).",
+      };
+    }
+    const member = input.collaborationMember;
+    const caller = parseSessionRuntimeKey(cleanCallerKey);
+    const owner = source.sessionsByWorkspace[scopeKey]?.find(s => s.id === caller?.sessionId);
+    if (member) {
+      const runtime = isSessionRuntimeActive(source, cleanCallerKey) ? source : source.runtimeBySessionKey[cleanCallerKey];
+      const batch = runtime?.conversationTurns.find(turn => turn.id === member.parent.turnId)?.collaboration;
+      const order = batch?.assignments.find(item => item.taskId === member.taskId);
+      if (!input.callerRun || !sameSessionRun(input.callerRun, member.parent) || member.parent.sessionKey !== cleanCallerKey ||
+          !owner || owner.planLifecycleEpoch !== member.parent.sessionEpoch || !input.operationId ||
+          batch?.state !== "active" || batch.id !== member.batchId || order?.phase !== "queued" ||
+          order.attempt !== member.attempt || JSON.stringify(order.targets) !== JSON.stringify(member.targets) ||
+          mode !== "analyze" || sessionId != null) {
+        return sessionControlFailure("STALE_ASSIGNMENT", "This order is not active in the coordinating turn.");
+      }
+    }
+
+    // A delegated execution has its own objective. The parent only requested
+    // dispatch, so neither its acceptance channel nor its permission mode
+    // describes the work expected from the target. Interpret the task before
+    // allocating a session, then repeat ownership and admission checks.
+    const previousDispatch = input.operationId && source.sessionsByWorkspace[scopeKey]?.some(
+      s => s.managedDispatch?.operationId === input.operationId,
+    );
+    let semanticIntent: SemanticTaskIntent | undefined;
+    if (mode === "execute" && !previousDispatch) {
+      const intent = await runIntentPreflight({
+        input: cleanPrompt, explicitIntent: mode, hasWorkspace: true, delegatedRequest: input.useRequestContext,
+        language: source.config.language === "en" ? "en" : "zh",
+        mainModeKey: mapLegacyNexusModeToMainMode(source.selectedMainModeKey),
+        config: source.config, signal: input.signal, isCurrent: callerCurrent,
+        usageOwner: input.callerRun && { sessionKey: cleanCallerKey, turnId: input.callerRun.turnId },
+      });
+      if (!callerCurrent()) return staleCaller();
+      if (!intent) return sessionControlFailure("TASK_INTENT_UNAVAILABLE",
+        "The delegated task could not be interpreted. No session was created or started.");
+      semanticIntent = intent.semantic;
+      if (semanticIntent.mainOperations?.length) return sessionControlFailure("RECURSION_DEPTH_EXCEEDED",
+        "A managed session cannot control MAIN or delegate further.");
+    }
 
     let diskSession: Session | null = null;
     if (sessionId != null) {
       const numericId = Number(sessionId);
+      if (source.sessionsByWorkspace[scopeKey]?.some(s => s.id === numericId && s.collaborationMember)) {
+        return sessionControlFailure("MEMBER_READ_ONLY", "Only the coordinator can assign collaborative work.");
+      }
       if (!Number.isSafeInteger(numericId) || numericId <= 0) {
         return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${sessionId} was not found.` };
       }
@@ -17161,7 +17196,7 @@ const createAppState = (
       if (
         !targetSessionKey ||
         (cleanCallerKey && targetSessionKey === cleanCallerKey) ||
-        numericId === initialState.currentSessionId
+        isSessionRuntimeActive(initialState, targetSessionKey)
       ) {
         return {
           ok: false,
@@ -17170,28 +17205,25 @@ const createAppState = (
         };
       }
       const inMemory = (initialState.sessionsByWorkspace[scopeKey] || []).find((s) => s.id === numericId);
-      if (!inMemory) {
-        const loaded = await loadProjectSession(scopeKey, numericId).catch(() => null);
-        if (!loaded || typeof loaded !== "object") {
-          return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${numericId} was not found.` };
+      if (sessionRequiresHydration(inMemory) && !initialState.runtimeBySessionKey[targetSessionKey]?.isGenerating) {
+        let loaded: unknown;
+        try {
+          loaded = await loadProjectSession(scopeKey, numericId);
+        } catch {
+          return sessionControlFailure("SESSION_LOAD_FAILED", "Could not read the target session.");
         }
-        diskSession = loaded as Session;
+        if (!callerCurrent()) return staleCaller();
+        if (!isStoredSessionRecord(loaded, numericId, scopeKey)) {
+          return sessionControlFailure("SESSION_NOT_FOUND", "The target session does not exist.");
+        }
+        diskSession = { ...loaded, id: numericId } as unknown as Session;
+        const current = get().sessionsByWorkspace[scopeKey]?.find(s => s.id === numericId);
+        if (current !== inMemory || !isCompleteSessionBase(diskSession, targetSessionKey, current)) return staleTarget();
       }
     }
 
     const state = get();
     const existingSessions = state.sessionsByWorkspace[scopeKey] || [];
-    const callerSession = callerSessionId != null
-      ? existingSessions.find((s) => s.id === callerSessionId) || null
-      : null;
-    if (callerSession?.managedByParentSessionKey) {
-      return {
-        ok: false,
-        errorCode: "RECURSION_DEPTH_EXCEEDED",
-        message: "Managed workspace child sessions cannot spawn or message nested child sessions (max recursion depth is 1).",
-      };
-    }
-
     const isSessionLiveBusy = (candidate: Session): boolean => {
       const candidateKey = resolveSessionRuntimeKey(scopeKey, candidate.id);
       if (!candidateKey) return false;
@@ -17207,6 +17239,20 @@ const createAppState = (
       );
     };
 
+    const previous = input.operationId ? existingSessions.find(s => s.managedDispatch?.operationId === input.operationId) : undefined;
+    if (previous?.managedDispatch) {
+      const { turnId, created, mode: previousMode } = previous.managedDispatch;
+      const durable = state.config.sessionRecordingEnabled && !previous.recordingDisabled;
+      const run = admittedSessionRun(previous, scopeKey, turnId, durable);
+      if (!run) return sessionControlFailure("DISPATCH_OUTCOME_UNKNOWN", "Reconcile the earlier dispatch before retrying.");
+      return { ok: true, ...run, sessionId: previous.id, created, mode: previousMode,
+        title: previous.title, durable, phase: "accepted" };
+    }
+    if (previousDispatch) return staleTarget();
+    if (semanticIntent && (source.config.activeProfile !== state.config.activeProfile ||
+        source.config[source.config.activeProfile] !== state.config[state.config.activeProfile])) {
+      return sessionControlFailure("PROVIDER_CHANGED", "The selected model changed during task admission. Inspect the active profile and retry.");
+    }
     const activeManagedCount = existingSessions.filter(
       (candidate) => Boolean(candidate.managedByParentSessionKey) && isSessionLiveBusy(candidate),
     ).length;
@@ -17224,7 +17270,7 @@ const createAppState = (
       targetSessionKey = resolveSessionRuntimeKey(scopeKey, targetSessionId)!;
       if (
         (cleanCallerKey && targetSessionKey === cleanCallerKey) ||
-        targetSessionId === state.currentSessionId
+        isSessionRuntimeActive(state, targetSessionKey)
       ) {
         return {
           ok: false,
@@ -17232,10 +17278,12 @@ const createAppState = (
           message: "Cannot send a background task to the currently active or calling session.",
         };
       }
-      const existing = existingSessions.find((s) => s.id === targetSessionId) || diskSession;
+      const existing = diskSession || existingSessions.find((s) => s.id === targetSessionId);
       if (!existing) {
         return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${targetSessionId} was not found.` };
       }
+      if ((input.callerRun || input.targetEpoch !== undefined) &&
+          (!input.targetEpoch || existing.planLifecycleEpoch !== input.targetEpoch)) return staleTarget();
       if (isSessionLiveBusy(existing)) {
         return {
           ok: false,
@@ -17258,7 +17306,10 @@ const createAppState = (
         ? existing
         : { ...existing, planLifecycleEpoch: ensuredEpoch };
       const existingRuntime = state.runtimeBySessionKey[targetSessionKey];
-      if (existingRuntime) {
+      if (existingRuntime && existingRuntime.planLifecycle?.sessionEpoch !== ensuredEpoch) return staleTarget();
+      if (existingRuntime && !diskSession && !existingRuntime.transcriptPartial &&
+          existingRuntime.conversationTurns.length >= (existing.turnCount ?? 0) &&
+          existingRuntime.taskFlow.length >= (existing.messageCount ?? 0)) {
         baseRuntime = existingRuntime;
       } else {
         const affinity = resolveSessionModeAffinity(
@@ -17326,10 +17377,11 @@ const createAppState = (
         updatedAtMs: now,
         active: false,
         managedByParentSessionKey: cleanCallerKey || null,
+        ...(member ? { collaborationMember: member } : {}),
         sessionModeAffinity: affinity,
         titleSource: "manual",
         storageStatus: "temporary",
-        recordingDisabled: !state.config.sessionRecordingEnabled,
+        recordingDisabled: !state.config.sessionRecordingEnabled || (!!member && owner?.recordingDisabled === true),
         messages: [],
         runtimeSnapshot: emptySnapshot,
       };
@@ -17345,6 +17397,9 @@ const createAppState = (
     }
 
     const turnId = createWorkspaceRuntimeIdentity("turn", now);
+    if (input.operationId) {
+      targetSession = { ...targetSession, managedDispatch: { operationId: input.operationId, turnId, created: isCreated, mode } };
+    }
     const userBlockId = get()._nextTaskId();
     const userBlock: TaskBlock = {
       id: userBlockId,
@@ -17356,6 +17411,7 @@ const createAppState = (
     const effectiveWorkflowMode = mode === "execute" ? "edit" : "chat";
     const newTurn: ConversationTurn = {
       id: turnId,
+      workspaceInstructionSource: "managed_session",
       runtimeEngineVersion: "v2",
       userPrompt: cleanPrompt,
       title: turnTitle,
@@ -17407,7 +17463,8 @@ const createAppState = (
         ? currentList.map((candidate) =>
             candidate.id === targetSessionId
               ? {
-                  ...candidate,
+                  ...targetSession,
+                  active: candidate.active,
                   planLifecycleEpoch: targetSession.planLifecycleEpoch,
                   updatedAt: new Date(now).toISOString(),
                   updatedAtMs: now,
@@ -17451,10 +17508,40 @@ const createAppState = (
       sessionSet,
       initialElapsedSeconds: 0,
     });
+    const registered = get();
+    const sessionRegistered = (registered.sessionsByWorkspace[scopeKey] || []).some(
+      (candidate) => candidate.id === targetSessionId && candidate.planLifecycleEpoch === targetSession.planLifecycleEpoch,
+    );
+    if (!sessionRegistered || !hasSessionRuntimeOwnership()) {
+      elapsedTimer.dispose();
+      logStoreEvent("launch_workspace_session_registration_failed", {
+        scopeKey,
+        targetSessionId,
+        targetSessionKey,
+        callerSessionKey: cleanCallerKey || null,
+        sessionRegistered,
+        hasOwnership: hasSessionRuntimeOwnership(),
+      });
+      return {
+        ok: false,
+        errorCode: "SESSION_REGISTRATION_FAILED",
+        message: "Failed to register the target workspace session in the store.",
+      };
+    }
     const currentMainModeKey = mapLegacyNexusModeToMainMode(state.selectedMainModeKey);
     const sendStartedAt = nowMs();
 
-    void startSubmitAsyncWorkflowRun({
+    // The worker stays asynchronous. Only acknowledge its own published,
+    // durable run.started record. Bootstrap failure and owner loss also settle
+    // this waiter, without retrying an operation with an uncertain outcome.
+    const durable = state.config.sessionRecordingEnabled && !targetSession.recordingDisabled;
+    type Receipt = Awaited<ReturnType<AppState["launchWorkspaceSessionTask"]>>;
+    let settle!: (receipt: Receipt) => void;
+    const admission = new Promise<Receipt>(resolve => { settle = resolve; });
+    let admitted = false;
+    const ownsDispatch = (token?: object) => hasSessionRuntimeOwnership(token) &&
+      (admitted || callerCurrent());
+    const dispatch = startSubmitAsyncWorkflowRun({
       text: cleanPrompt,
       turnId,
       uiDisplayTurnId: turnId,
@@ -17467,6 +17554,9 @@ const createAppState = (
       runScopeKey: scopeKey,
       currentMainModeKey,
       preferredLanguage: language,
+      semanticIntent,
+      inheritedRestrictions: input.restrictions,
+      inheritedApprovals: input.approvalRequired,
       effectiveRunIntent: mode,
       runtimeRunIntent: mode,
       effectiveWorkflowMode,
@@ -17484,12 +17574,12 @@ const createAppState = (
         imageParts: 0,
         mentionedFilePaths: [],
         attachedFilePaths: [],
-        subagentPreference: "unspecified",
+        subagentPreference: member ? "forbidden" : "unspecified",
         subagentRequirement: "optional",
       },
-      remoteFeishu: undefined,
       options: {
         hidden: false,
+        suppressFullAccess: true,
         skipIntentResolution: true,
         resolvedIntent: mode,
         runtimeIntentOverride: mode,
@@ -17501,9 +17591,20 @@ const createAppState = (
       sessionGet,
       sessionSet,
       getSessionRuntimeOwnerToken,
-      hasSessionRuntimeOwnership,
+      hasSessionRuntimeOwnership: ownsDispatch,
       getSessionRevisionToken,
-      publishOwnerScopedRuntimeProjection,
+      publishOwnerScopedRuntimeProjection: (projection) => {
+        const result = publishOwnerScopedRuntimeProjection(projection);
+        if (admitted || !result.published || !projection.durableState) return result;
+        const record = get().sessionsByWorkspace[scopeKey]?.find(s => s.id === targetSessionId);
+        if (!record || record.planLifecycleEpoch !== targetSession.planLifecycleEpoch || !ownsDispatch()) return result;
+        const run = admittedSessionRun(record, scopeKey, turnId, durable);
+        if (!run || sessionGet().currentTurnId !== turnId) return result;
+        admitted = true;
+        settle({ ok: true, ...run, sessionId: targetSessionId, title: turnTitle, mode, created: isCreated,
+          phase: "accepted", durable });
+        return result;
+      },
       elapsedTimer,
       markUserContextItemFailed: () => {},
       ingestAttachmentFile,
@@ -17528,7 +17629,7 @@ const createAppState = (
         sanitizeTaskBlocksForPersist,
         buildRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState,
         persistSessionRecord: saveProjectSession,
-        isCurrent: hasSessionRuntimeOwnership,
+        isCurrent: ownsDispatch,
         nowMs: Date.now,
       }),
       PLAN_EXECUTION_PROGRESS_DEFAULT_MAX_ITERATIONS,
@@ -17544,18 +17645,24 @@ const createAppState = (
       logStoreEvent,
     });
 
-    return {
-      ok: true,
-      sessionId: targetSessionId,
-      sessionKey: targetSessionKey,
-      turnId,
-      title: turnTitle,
-      mode,
-      created: isCreated,
+    const finish = () => {
+      if (member) void import("./runtimeV2/sessionCoordinator").then(m => m.notifySessionCoordinators());
+      if (admitted) return;
+      elapsedTimer.dispose();
+      if (hasSessionRuntimeOwnership() && sessionGet().currentTurnId === turnId && sessionGet().isGenerating) {
+        sessionSet({ isGenerating: false, agentStatus: "error", abortController: null });
+      }
+      settle(callerCurrent()
+        ? { ...sessionControlFailure("DISPATCH_OUTCOME_UNKNOWN", "Run admission was not confirmed. Inspect the target before retrying."),
+            sessionId: targetSessionId, sessionKey: targetSessionKey, turnId }
+        : staleCaller());
     };
+    void dispatch.then(finish, finish);
+    return admission;
   },
 
-  cancelWorkspaceSessionTask: async ({ workspace, sessionId, callerSessionKey, reason: rawReason }) => {
+  cancelWorkspaceSessionTask: async (input) => {
+    const { workspace, sessionId, callerSessionKey, reason: rawReason } = input;
     const cleanWorkspace = String(workspace || "").trim();
     if (!cleanWorkspace) {
       return { ok: false, errorCode: "WORKSPACE_REQUIRED", message: "An open workspace is required." };
@@ -17565,13 +17672,18 @@ const createAppState = (
       return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${sessionId} was not found.` };
     }
     const scopeKey = resolveSessionWorkspaceKey(cleanWorkspace);
+    const callerCurrent = captureSessionCaller(get, scopeKey, input);
+    if (!callerCurrent()) return staleCaller();
+    if (managedCaller(get(), input.callerSessionKey, input.callerRun?.turnId)) {
+      return sessionControlFailure("MANAGED_CHILD", "A delegated turn cannot cancel another session.");
+    }
     const targetSessionKey = resolveSessionRuntimeKey(scopeKey, numericId);
     const cleanCallerKey = String(callerSessionKey || "").trim();
     const initialState = get();
     if (
       !targetSessionKey ||
       (cleanCallerKey && targetSessionKey === cleanCallerKey) ||
-      numericId === initialState.currentSessionId
+      isSessionRuntimeActive(initialState, targetSessionKey)
     ) {
       return {
         ok: false,
@@ -17583,8 +17695,13 @@ const createAppState = (
     const inMemorySession = (initialState.sessionsByWorkspace[scopeKey] || []).find((s) => s.id === numericId);
     const keyedRuntime = initialState.runtimeBySessionKey[targetSessionKey];
     if (!inMemorySession && !keyedRuntime) {
-      const diskSession = await loadProjectSession(scopeKey, numericId).catch(() => null);
-      if (!diskSession) {
+      let diskSession: unknown;
+      try { diskSession = await loadProjectSession(scopeKey, numericId); }
+      catch { return sessionControlFailure("SESSION_LOAD_FAILED", "Could not read the target session."); }
+      if (!callerCurrent()) return staleCaller();
+      if (get().sessionsByWorkspace[scopeKey]?.some(s => s.id === numericId) ||
+          isSessionRuntimeActive(get(), targetSessionKey) || input.expectedTarget) return staleTarget();
+      if (!isStoredSessionRecord(diskSession, numericId, scopeKey)) {
         return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${numericId} was not found.` };
       }
       return {
@@ -17596,7 +17713,20 @@ const createAppState = (
       };
     }
 
+    if (!inMemorySession) return staleTarget();
     const latest = get();
+    const link = inMemorySession.collaborationMember;
+    if (link) {
+      const owner = isSessionRuntimeActive(latest, cleanCallerKey) ? latest : latest.runtimeBySessionKey[cleanCallerKey];
+      const batch = owner?.conversationTurns?.find(t => t.id === link.parent.turnId)?.collaboration;
+      const order = batch?.assignments.find(o => o.taskId === link.taskId);
+      if (!order || order.attempt !== link.attempt || batch?.id !== link.batchId ||
+          link.parent.sessionKey !== cleanCallerKey || link.parent.sessionEpoch !== input.callerEpoch ||
+          !(input.callerRun && sameSessionRun(input.callerRun, link.parent) && batch.state === "active" ||
+            input.stoppingBatch === batch.id && batch.state === "stopping")) {
+        return sessionControlFailure("COORDINATOR_REQUIRED", "Only the owning collaboration can stop this member.");
+      }
+    }
     const targetActive = isSessionRuntimeActive(latest, targetSessionKey);
     const runtime = targetActive ? createSessionRuntimeFromState(latest) : latest.runtimeBySessionKey[targetSessionKey];
     const isBusy = Boolean(
@@ -17607,6 +17737,13 @@ const createAppState = (
         runtime.abortController != null
       ),
     );
+    const turnId = runtime?.currentTurnId;
+    const targetRun = turnId && runtime
+      ? normalizeRuntimeV2Checkpoint(runtime.runtimeV2Checkpoints?.[turnId])?.aggregate.run?.identity : undefined;
+    if (input.expectedTarget && (!sameSessionRun(targetRun, input.expectedTarget) ||
+        targetRun?.sessionKey !== targetSessionKey || inMemorySession.planLifecycleEpoch !== input.expectedTarget.sessionEpoch)) {
+      return staleTarget();
+    }
     if (!runtime || !isBusy) {
       return {
         ok: true,
@@ -17617,48 +17754,8 @@ const createAppState = (
       };
     }
 
-    try {
-      runtime.abortController?.abort();
-    } catch {
-      // Ignore abort errors on already aborted controllers.
-    }
-    if (runtime.pendingReviewResolve) {
-      try {
-        runtime.pendingReviewResolve({ action: "reject" });
-      } catch {
-        // Ignore resolver errors on already settled approvals.
-      }
-    }
-
-    const turnId = runtime.currentTurnId;
-    if (!turnId) {
-      set((s) => {
-        const cur = s.runtimeBySessionKey[targetSessionKey];
-        if (!cur) return {};
-        return {
-          runtimeBySessionKey: {
-            ...s.runtimeBySessionKey,
-            [targetSessionKey]: {
-              ...cur,
-              isGenerating: false,
-              agentStatus: "idle",
-              abortController: null,
-              activeActionRequest: null,
-              pendingReviewResolve: null,
-              pendingReviewTaskId: null,
-              pendingToolCall: null,
-            },
-          },
-        };
-      });
-      return {
-        ok: true,
-        sessionId: numericId,
-        sessionKey: targetSessionKey,
-        turnId: null,
-        alreadyIdle: false,
-      };
-    }
+    if (!turnId || (input.callerRun && !input.expectedTarget) ||
+        runtime.planLifecycle?.sessionEpoch !== inMemorySession.planLifecycleEpoch) return staleTarget();
 
     const language = latest.config.language === "en" ? "en" : "zh";
     const reason = String(rawReason || "canceled_by_workspace_orchestrator").trim() || "canceled_by_workspace_orchestrator";
@@ -17673,7 +17770,7 @@ const createAppState = (
       runtime.harnessRunMarker.turnId === turnId
       ? runtime.harnessRunMarker
       : null;
-    const ownerRunId = ownedActionRequest?.runId || getHarnessActionRunId(ownedMarker);
+    const ownerRunId = targetRun?.runId || ownedActionRequest?.runId || getHarnessActionRunId(ownedMarker);
     const ownerParentRunId = ownedActionRequest?.parentRunId || ownedMarker?.parentRunId || null;
     const scopedStateForFence = ({
       ...latest,
@@ -17705,7 +17802,9 @@ const createAppState = (
       createDefaultCurrentTurnState,
       logStoreEvent,
     });
+    let memberStops: Promise<void> | undefined;
     const cancellationStart = beginSessionCancellation(targetSessionKey, turnId, async () => {
+      if (memberStops) await memberStops;
       const result = await commitCanceledTurn({
         sessionKey: targetSessionKey,
         scopeKey,
@@ -17744,7 +17843,7 @@ const createAppState = (
             runtimeEvents: settledState.runtimeEvents,
             taskFlow: settledState.taskFlow,
           });
-      if (!terminalSettled) {
+      if (!terminalSettled && hasSessionRuntimeOwnership() && sessionGet().currentTurnId === turnId) {
         sessionSet({
           isGenerating: false,
           agentStatus: "idle",
@@ -17762,7 +17861,12 @@ const createAppState = (
         disposition: result.disposition,
       };
     });
+    if (cancellationStart.cancellation.turnId !== turnId) return staleTarget();
     if (cancellationStart.started) {
+      // Install the exact-turn fence before triggering any synchronous callbacks.
+      memberStops = stopCollaborationForTurn(sessionGet, sessionSet, scopeKey, targetSessionKey, turnId);
+      runtime.abortController?.abort();
+      runtime.pendingReviewResolve?.({ action: "reject" });
       sessionSet((s) => ({
         activeActionRequest: s.activeActionRequest?.turnId === turnId ? null : s.activeActionRequest,
         pendingReviewResolve: null,
@@ -17771,11 +17875,19 @@ const createAppState = (
       }));
     }
 
+    const settled = await cancellationStart.cancellation.promise.catch(() => null);
+    if (!callerCurrent()) return staleCaller();
+    if (!settled?.terminalSettled || settled.turnId !== turnId ||
+        !hasCanceledTurnTerminalProjection({ sessionKey: targetSessionKey, turnId,
+          runtimeEvents: sessionGet().runtimeEvents, taskFlow: sessionGet().taskFlow })) {
+      return sessionControlFailure("CANCELLATION_UNCONFIRMED", "The target run did not confirm cancellation.");
+    }
     return {
       ok: true,
       sessionId: numericId,
       sessionKey: targetSessionKey,
       turnId,
+      ...(targetRun && { sessionEpoch: targetRun.sessionEpoch, runId: targetRun.runId, attemptId: targetRun.attemptId }),
       alreadyIdle: false,
     };
   },
@@ -18013,7 +18125,8 @@ export const useAppStore = create<AppState>()(
         externalSkillSources: normalizeExternalSkillSources(persistedState.externalSkillSources),
         config: {
           ...current.config,
-          ...(persistedConfig as any),
+          // Rehydrate only supported fields. Retired integrations must not be re-persisted.
+          ...Object.fromEntries(Object.entries(persistedConfig).filter(([key]) => Object.prototype.hasOwnProperty.call(current.config, key))),
           responseLanguagePolicy: normalizeResponseLanguagePolicy((persistedConfig as any).responseLanguagePolicy),
           local: localConfig,
           cloud: cloudState.cloud,
@@ -18048,7 +18161,6 @@ export const useAppStore = create<AppState>()(
             (persistedConfig as any).reasoningDisplay,
             current.config.reasoningDisplay,
           ),
-          imAdapters: normalizeImAdaptersConfig((persistedConfig as any).imAdapters),
         },
         sessionsByWorkspace: normalizedSessionsByWorkspace,
         mcpServers: normalizeMcpServers(persistedState.mcpServers),
@@ -18368,29 +18480,6 @@ async function requestSemanticTurnMetadata(params: {
 }
 
 // ── Selector Helpers ──────────────────────────────────────────────────
-
-export function buildFeishuApprovalStatusCard(
-  language: "zh" | "en",
-  approval: FeishuPendingApproval,
-  status: "approved" | "rejected" | "expired",
-  resolvedBy?: string,
-): FeishuInteractiveCard {
-  return buildFeishuApprovalCard({
-    language,
-    approvalId: approval.approvalId,
-    nonce: approval.nonce,
-    code: approval.code,
-    toolName: approval.toolName,
-    target: approval.target,
-    workspace: approval.workspace,
-    preview: approval.preview,
-    requestedAt: approval.createdAt,
-    expiresAt: approval.expiresAt,
-    status,
-    resolvedBy,
-    resolvedAt: Date.now(),
-  });
-}
 
 export {
   resolveRuntimeLaneKey,

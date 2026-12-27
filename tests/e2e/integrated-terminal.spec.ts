@@ -41,6 +41,7 @@ test.beforeEach(async ({ page }) => {
       writes,
       spawns,
       terminalOutput,
+      sizes: [] as [number, number][],
       get enterCount() {
         return enterCount;
       },
@@ -79,7 +80,9 @@ test.beforeEach(async ({ page }) => {
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };
       if (cmd === "get_workspace_root") return "/tmp/e2e-session-auto-create";
       if (cmd === "set_workspace_root") return String(args?.path ?? "");
-      if (cmd === "list_project_sessions" || cmd === "rebuild_project_sessions_index") return [];
+      if (["list_project_sessions", "rebuild_project_sessions_index", "list_all_session_snapshots",
+        "list_legacy_session_files", "list_canvas_boards", "discover_personal_agent_skills"].includes(cmd)) return [];
+      if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "save_project_session") return args?.session ?? {};
       if (cmd === "load_project_session") return {};
 
@@ -102,7 +105,10 @@ test.beforeEach(async ({ page }) => {
         return null;
       }
       if (cmd === "read_pty_buffer") return "";
-      if (cmd === "resize_pty") return null;
+      if (cmd === "resize_pty") {
+        (window as any).__PTY_TEST__.sizes.push([args?.cols, args?.rows]);
+        return null;
+      }
       if (cmd === "write_pty") {
         if (!ptyActive || !ptyRunning) {
           throw new Error("PTY is not running");
@@ -126,6 +132,22 @@ test.beforeEach(async ({ page }) => {
       return null;
     };
   });
+});
+
+test("terminal only sends changed cell sizes during a dragging resize", async ({ page }) => {
+  await page.goto("/?e2eScenario=session-auto-create");
+  await page.getByRole("button", { name: "集成终端" }).click();
+  await expect(page.getByTestId("integrated-terminal")).toBeVisible();
+  const sizes = () => page.evaluate(() => (window as any).__PTY_TEST__.sizes as number[][]);
+  await expect.poll(async () => (await sizes()).length).toBeGreaterThan(0);
+  const initial = (await sizes()).at(-1)!;
+  for (const height of [740, 741, 742, 916, 810]) await page.setViewportSize({ width: 1440, height });
+  await expect.poll(async () => (await sizes()).at(-1)![1]).toBeLessThan(initial[1]);
+  const observed = await sizes();
+  for (const [i, pair] of observed.entries()) {
+    if (i > 0) expect(pair).not.toEqual(observed[i - 1]);
+  }
+  expect(await page.evaluate(() => (window as any).__PTY_TEST__.spawns)).toHaveLength(1);
 });
 
 test("terminal keeps accepting input after the first command and respawns a dead PTY", async ({ page }) => {

@@ -225,11 +225,12 @@ export function PlanPanelToolbar({ language, title, status, statusTone, children
   const closeLabel = language === "zh" ? "关闭右侧面板" : "Close right panel";
   return (
     <header className="plan-panel-toolbar">
-      <IconFileText aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--surface-text-muted)]" />
+      <IconFileText aria-hidden="true" className="h-[17px] w-[17px] shrink-0 text-[var(--surface-text-muted)]" />
       <h2 data-testid="plan-panel-heading" title={title}>{title || COPY[language].workspaceTitle}</h2>
       {status && <span data-testid="plan-stage-badge" data-tone={statusTone} className="plan-panel-status">{status}</span>}
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {children}
+        {children && <span className="workbench-panel-divider" role="separator" aria-orientation="vertical" />}
         <button type="button" data-testid="right-panel-close" aria-label={closeLabel} title={closeLabel} onClick={onClose} className="plan-panel-icon-button">
           <IconClose aria-hidden="true" className="h-4 w-4" />
         </button>
@@ -260,12 +261,17 @@ export function VersionedPlanPanel({ reference, draft, language, inlineMarkdown,
   }, [reference, inlineMarkdown]);
   const markdown = inlineMarkdown || loaded || "";
   const content = draft ? formatSavedPlanDraftForDisplay(markdown, draft) : markdown;
+  const showInlineCard = !!draft || reference.kind === "rules_draft";
   return (
     <div data-testid="versioned-plan-panel" className="plan-panel-versioned flex h-full min-h-0 flex-col">
       <DocumentReader kind="plan" title={reference.title} subtitle={`v${reference.revision}`} text={content} zh={zh}
         path={reference.path} sourceId={`plan-panel:${reference.documentId}:${reference.revision}`}
-        toolbar={actions => <PlanPanelToolbar language={language} onClose={onClose}>{actions}</PlanPanelToolbar>}>
-        <PlanDocumentCard reference={reference} draft={draft} language={language} inline {...controls} />
+        toolbar={actions => (
+          <PlanPanelToolbar language={language} title={reference.title} status={`v${reference.revision}`} onClose={onClose}>
+            {actions}
+          </PlanPanelToolbar>
+        )}>
+        {showInlineCard && <PlanDocumentCard reference={reference} draft={draft} language={language} inline {...controls} />}
         {!markdown && (loaded === null
           ? <p role="alert" className="plan-panel-note">{zh ? "无法读取此版本文档，请检查文件是否被移动或修改。" : "Could not read this document revision. Check whether its file was moved or changed."}</p>
           : <p role="status" className="plan-panel-note">{zh ? "读取中…" : "Loading…"}</p>)}
@@ -521,8 +527,19 @@ export default function PlanPanel({
 
   const resumeExecution = presentationBehavior.showResumeExecution && onResumeExecution;
   const continuePlanning = presentationBehavior.showContinuePlanning && onContinuePlanning;
-  const clearPlanFiles = presentationBehavior.mode !== "review" && !resumeExecution && !isApproved && artifacts.length > 0 && onDeletePlanFiles;
-  const clearValidationFiles = !resumeExecution && isApproved && onDeleteBrowserValidationFiles;
+  const hasFooterActions = !!(
+    resumeExecution ||
+    continuePlanning ||
+    onContinueApprovedWorkPlan ||
+    onReviseApprovedWorkPlan ||
+    currentPlanAction?.status === "error"
+  );
+  // Keep at most one primary button per footer action group.
+  const continueIsPrimary = !!onContinueApprovedWorkPlan;
+  const reviseIsPrimary = !!onReviseApprovedWorkPlan && !onContinueApprovedWorkPlan;
+  void isTemporaryWorkspace;
+  void onDeletePlanFiles;
+  void onDeleteBrowserValidationFiles;
 
   return (
     <div
@@ -559,31 +576,30 @@ export default function PlanPanel({
         )}
       >
         {isCandidateOnly && <p className="plan-panel-note">{copy.draftPreviewHint}</p>}
-        {isTemporaryWorkspace && currentDocument && onSaveDocument && <p className="plan-panel-note">{copy.temporaryWorkspaceHint}</p>}
         {showTaskProgress && (
-          <div data-testid="plan-task-progress" className="rounded-lg border border-[var(--surface-border-soft)] bg-[var(--surface-1)] p-3">
+          <div data-testid="plan-task-progress" className="plan-panel-progress">
             <button
               type="button"
               data-testid="plan-task-progress-toggle"
               aria-expanded={progressExpanded}
               aria-controls={progressDetailsId}
               onClick={() => setExpandedProgressKey(progressExpanded ? null : progressKey)}
-              className="flex w-full min-w-0 flex-wrap items-center gap-1.5 rounded text-left text-[11px] text-[var(--surface-text-muted)] hover:text-[var(--surface-text-strong)]"
+              className="flex w-full min-w-0 flex-wrap items-center gap-2 text-left text-[12px] text-[var(--surface-text-muted)] transition-colors hover:text-[var(--surface-text-strong)]"
             >
               {progressExpanded
                 ? <IconChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
                 : <IconChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />}
-              <span className="min-w-0 flex-1 truncate">{runtimeV2Progress ? copy.changeProgress : copy.taskProgress}</span>
+              <span className="min-w-0 flex-1 truncate font-medium text-[var(--surface-text)]">{runtimeV2Progress ? copy.changeProgress : copy.taskProgress}</span>
               {totalCount > 0 && <span className="shrink-0 tabular-nums">{doneCount}/{totalCount}</span>}
               {validationRows.length > 0 && (
-                <span className="shrink-0 tabular-nums">
+                <span className="shrink-0 text-[11px] tabular-nums">
                   {copy.requiredValidations} {passedValidationCount}/{validationRows.length}
                   {hasFailedValidation ? ` · ${copy.runtimeValidation.failed}` : ""}
                 </span>
               )}
             </button>
             {runtimeV2Progress?.compilation && (
-              <div data-testid="plan-compilation-status" className="mt-1 text-[11px] text-[var(--surface-text-muted)]">
+              <div data-testid="plan-compilation-status" className="mt-1 pl-[22px] text-[11px] text-[var(--surface-text-muted)]">
                 {language === "zh" ? "引擎编译" : "Editor compilation"} · {runtimeV2Progress.compilation === "not_applicable"
                   ? language === "zh" ? "当前目录不适用 Unity 编译检查" : "Not applicable to this directory"
                   : runtimeV2Progress.compilation === "unavailable"
@@ -592,7 +608,7 @@ export default function PlanPanel({
               </div>
             )}
             {(runtimeV2Progress?.unresolvedFindingsCount ?? 0) > 0 && (
-              <div data-testid="plan-unresolved-findings" className="plan-panel-warning mt-1 text-[11px]">
+              <div data-testid="plan-unresolved-findings" className="plan-panel-warning mt-1 pl-[22px] text-[11px]">
                 {language === "zh"
                   ? `未解决审查发现 · ${runtimeV2Progress?.unresolvedFindingsCount}`
                   : `Unresolved review findings · ${runtimeV2Progress?.unresolvedFindingsCount}`}
@@ -605,7 +621,7 @@ export default function PlanPanel({
                 aria-valuemin={0}
                 aria-valuemax={totalCount}
                 aria-valuenow={doneCount}
-                className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--surface-3)]"
+                className="mt-2.5 h-[3px] overflow-hidden rounded-full bg-[var(--surface-3)]"
               >
                 <div
                   className="theme-plan-progress h-full rounded-full transition-all duration-300"
@@ -614,12 +630,12 @@ export default function PlanPanel({
               </div>
             )}
             <div id={progressDetailsId} hidden={!progressExpanded} data-testid="plan-task-progress-details">
-              {progressExpanded && <div className="mt-3 space-y-2">
+              {progressExpanded && <div className="mt-2.5">
                 {progressRows.map((task) => (
                   <div
                     key={task.id}
                     data-testid="plan-task-row"
-                    className="flex items-start gap-2 rounded-lg border border-[var(--surface-border-soft)] bg-[var(--surface-2)] px-3 py-2"
+                    className="plan-panel-task-row"
                   >
                     <span
                       className={`mt-[2px] h-4 w-4 shrink-0 rounded-full border flex items-center justify-center ${
@@ -639,42 +655,37 @@ export default function PlanPanel({
                     <div className="min-w-0 flex-1">
                       <div className="break-words text-[12px] leading-relaxed text-[var(--surface-text)]">{task.text}</div>
                       {(task.requirementRef || task.retained || (task.dependsOnIds && task.dependsOnIds.length > 0)) && (
-                        <div className="mt-1 flex flex-wrap items-center gap-2">
-                          {task.requirementRef && (
-                            <span className="text-[10px] text-[var(--surface-text-muted)]">{task.requirementRef}</span>
-                          )}
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[var(--surface-text-muted)]">
+                          {task.requirementRef && <span>{task.requirementRef}</span>}
                           {task.dependsOnIds && task.dependsOnIds.length > 0 && (
-                            <span
-                              data-testid="plan-task-deps"
-                              className="rounded border border-[var(--surface-border-soft)] bg-[var(--surface-1)] px-1.5 py-0.5 text-[10px] text-[var(--surface-text-muted)]"
-                            >
+                            <span data-testid="plan-task-deps">
                               {language === "zh"
                                 ? `前置: ${task.dependsOnIds.join(", ")}`
                                 : `Depends on: ${task.dependsOnIds.join(", ")}`}
                             </span>
                           )}
                           {task.retained && (
-                            <span className="plan-panel-warning text-[10px]">
+                            <span className="plan-panel-warning">
                               {copy.retained}
                             </span>
                           )}
                         </div>
                       )}
                     </div>
-                    <div data-testid="plan-task-status" className="shrink-0 max-w-[40%] break-words text-right text-[10px] text-[var(--surface-text-muted)]">
+                    <div data-testid="plan-task-status" className="shrink-0 max-w-[40%] break-words text-right text-[11px] text-[var(--surface-text-muted)]">
                       {task.label}
                     </div>
                   </div>
                 ))}
               </div>}
               {progressExpanded && validationRows.length > 0 && (
-                <div data-testid="plan-required-validations" className="mt-3 space-y-2">
-                  <div className="text-[11px] text-[var(--surface-text-muted)]">{copy.requiredValidations}</div>
+                <div data-testid="plan-required-validations" className="mt-2 pt-2 border-t border-[var(--surface-border-soft)]">
+                  <div className="mb-1 text-[11px] font-medium text-[var(--surface-text-muted)]">{copy.requiredValidations}</div>
                   {validationRows.map((validation) => (
-                    <div key={validation.id} data-testid="plan-validation-row" className="flex items-start gap-2 rounded-lg border border-[var(--surface-border-soft)] bg-[var(--surface-2)] px-3 py-2">
-                      <span className="shrink-0 text-[10px] text-[var(--surface-text-muted)]">{validation.id}</span>
+                    <div key={validation.id} data-testid="plan-validation-row" className="plan-panel-task-row">
+                      <span className="shrink-0 text-[11px] text-[var(--surface-text-subtle)]">{validation.id}</span>
                       <span className="min-w-0 flex-1 break-words text-[12px] text-[var(--surface-text)]">{validation.description}</span>
-                      <span className="shrink-0 text-[10px] text-[var(--surface-text-muted)]">{copy.runtimeValidation[validation.status]}</span>
+                      <span className="shrink-0 text-[11px] text-[var(--surface-text-muted)]">{copy.runtimeValidation[validation.status]}</span>
                     </div>
                   ))}
                 </div>
@@ -683,8 +694,8 @@ export default function PlanPanel({
           </div>
         )}
         {continuationIssues.length > 0 && (
-          <div data-testid="approved-work-plan-issues" className="rounded-lg border border-[var(--surface-border)] px-3 py-2 text-[11px] text-[var(--surface-text)]">
-            <p>{copy.continuationIssueHeading}</p>
+          <div data-testid="approved-work-plan-issues" className="plan-panel-callout">
+            <p className="font-medium text-[var(--surface-text-strong)]">{copy.continuationIssueHeading}</p>
             <ul className="mt-1 list-disc space-y-0.5 pl-4">
               {continuationIssues.map((path) => (
                 <li key={path}><code className="[overflow-wrap:anywhere]">{path}</code></li>
@@ -693,58 +704,22 @@ export default function PlanPanel({
           </div>
         )}
         {executionRepair && (
-          <div data-testid="approved-work-plan-repair" className="rounded-lg border border-[var(--surface-border)] px-3 py-2 text-[11px] text-[var(--surface-text)]">
+          <div data-testid="approved-work-plan-repair" className="plan-panel-callout">
             <p>{executionRepair.kind === "compiler_scope"
               ? language === "zh" ? "编译修复需要复核文件操作。" : "Review the file operation needed to fix compilation."
               : language === "zh" ? "当前工程已打开，请复核在线 PlayMode 验收方式。" : "The project is open. Review the connected Editor PlayMode route."}</p>
-            <code className="mt-1 block [overflow-wrap:anywhere]">{executionRepair.target}</code>
-          </div>
-        )}
-        {(onContinueApprovedWorkPlan || onReviseApprovedWorkPlan || currentPlanAction?.status === "error") && (
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              {onContinueApprovedWorkPlan && (
-                <button
-                  type="button"
-                  data-testid="continue-approved-work-plan"
-                  disabled={currentPlanAction?.status === "pending"}
-                  onClick={() => void handleApprovedPlanAction("continue", onContinueApprovedWorkPlan)}
-                  className="plan-panel-button plan-panel-primary"
-                >
-                  {currentPlanAction?.status === "pending" && currentPlanAction.kind === "continue"
-                    ? copy.continuingApprovedPlan : copy.continueApprovedPlan}
-                </button>
-              )}
-              {onReviseApprovedWorkPlan && (
-                <button
-                  type="button"
-                  data-testid="revise-approved-work-plan"
-                  disabled={currentPlanAction?.status === "pending"}
-                  onClick={() => void handleApprovedPlanAction("revise", onReviseApprovedWorkPlan)}
-                  className="plan-panel-button plan-panel-primary"
-                >
-                  {currentPlanAction?.status === "pending" && currentPlanAction.kind === "revise"
-                    ? copy.revisingApprovedPlan : copy.reviseApprovedPlan}
-                </button>
-              )}
-            </div>
-            {currentPlanAction?.status === "error" && (
-              <div role="status" className="text-[11px] text-[var(--surface-text-muted)]">
-                {currentPlanAction.kind === "continue" ? copy.continueApprovedPlanFailed : copy.reviseApprovedPlanFailed}
-              </div>
-            )}
+            <code className="mt-1 block [overflow-wrap:anywhere] text-[var(--surface-text-muted)]">{executionRepair.target}</code>
           </div>
         )}
 
         {displayArtifacts.length > 1 && (
-          <div role="group" aria-label={copy.documentPicker} className="flex flex-wrap gap-1.5">
+          <div role="group" aria-label={copy.documentPicker} className="plan-panel-tabs">
             {displayArtifacts.map((artifact) => (
               <button
                 key={artifact.path}
                 type="button"
                 aria-pressed={artifact.path === activeArtifact?.path}
                 onClick={() => setActiveArtifactPath(artifact.path)}
-                className="plan-panel-button min-w-0 max-w-full"
               >
                 <span className="truncate" title={artifact.title}>{artifact.title}</span>
               </button>
@@ -756,11 +731,42 @@ export default function PlanPanel({
         )}
       </DocumentReader>
 
-      {(clearPlanFiles || clearValidationFiles || resumeExecution || continuePlanning) && (
+      {hasFooterActions && (
         <footer className="plan-panel-footer">
-          {clearPlanFiles && <button type="button" onClick={clearPlanFiles} className="plan-panel-button">{copy.deletePlanFiles}</button>}
-          {clearValidationFiles && <button type="button" onClick={clearValidationFiles} className="plan-panel-button">{copy.deleteBrowserValidationFiles}</button>}
-          {continuePlanning && <button type="button" onClick={continuePlanning} className="plan-panel-button plan-panel-primary">{copy.continuePlanning}</button>}
+          {currentPlanAction?.status === "error" && (
+            <div role="status" className="plan-panel-footer-error">
+              {currentPlanAction.kind === "continue" ? copy.continueApprovedPlanFailed : copy.reviseApprovedPlanFailed}
+            </div>
+          )}
+          {onReviseApprovedWorkPlan && (
+            <button
+              type="button"
+              data-testid="revise-approved-work-plan"
+              disabled={currentPlanAction?.status === "pending"}
+              onClick={() => void handleApprovedPlanAction("revise", onReviseApprovedWorkPlan)}
+              className={`plan-panel-button ${reviseIsPrimary ? "plan-panel-primary" : ""}`}
+            >
+              {currentPlanAction?.status === "pending" && currentPlanAction.kind === "revise"
+                ? copy.revisingApprovedPlan : copy.reviseApprovedPlan}
+            </button>
+          )}
+          {onContinueApprovedWorkPlan && (
+            <button
+              type="button"
+              data-testid="continue-approved-work-plan"
+              disabled={currentPlanAction?.status === "pending"}
+              onClick={() => void handleApprovedPlanAction("continue", onContinueApprovedWorkPlan)}
+              className={`plan-panel-button ${continueIsPrimary ? "plan-panel-primary" : ""}`}
+            >
+              {currentPlanAction?.status === "pending" && currentPlanAction.kind === "continue"
+                ? copy.continuingApprovedPlan : copy.continueApprovedPlan}
+            </button>
+          )}
+          {continuePlanning && (
+            <button type="button" onClick={continuePlanning} className="plan-panel-button plan-panel-primary">
+              {copy.continuePlanning}
+            </button>
+          )}
           {resumeExecution && (
             <button type="button" data-testid="plan-resume-button" onClick={resumeExecution} className="plan-panel-button plan-panel-primary">
               {copy.resumeExecution}

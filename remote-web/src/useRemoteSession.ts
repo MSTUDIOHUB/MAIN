@@ -19,6 +19,7 @@ const actionErrors: Record<string, [string, string]> = {
   desktop_active: ["电脑正在查看此会话，请先在电脑上切换会话再删除。", "Switch away from this session on the host before deleting it."],
   session_target_mismatch: ["会话已变化，请核对最新状态后重试。", "Session changed. Check its new state and retry."],
   session_unavailable: ["会话不可用，请重新选择项目或会话。", "Select an available project or session."],
+  collaboration_review_required: ["协作记录已变化，请重新检查删除范围。", "Review the updated session group before deleting."],
   session_busy: ["会话仍在运行或等待操作，请先处理当前任务。", "Finish the pending task before continuing."],
   model_unavailable: ["当前模型不可用，请重新选择。", "Select another available model."],
   knowledge_not_allowed: ["请在项目会话中引用知识库，并确认电脑端 MAIN 已更新。", "Attach knowledge in a project session with an updated MAIN host."],
@@ -228,11 +229,18 @@ export function useRemoteSession() {
   }, [connected]);
 
   const send = useCallback<SendAction>(async (build, id = randomCommandId()) => {
-    if (busy.current || !connected) return null;
+    if (!connected) return null;
+    const command = build(id);
+    // Opening a read-only preview cannot delay Stop or a pending decision.
+    if (command.type === "session_collaboration" && command.action === "preview") {
+      const result = await submit(command);
+      return result?.type === "command_ack" ? result : null;
+    }
+    if (busy.current) return null;
     busy.current = true;
     setSending(true);
     try {
-      const result = await submit(build(id));
+      const result = await submit(command);
       if (!result) notify("未收到回执，请核对最新状态后重试。");
       else if (!result.ok) {
         const code = "code" in result && result.code;

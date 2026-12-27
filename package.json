@@ -1,7 +1,7 @@
 {
   "name": "main-local-agent",
   "private": true,
-  "version": "3.0.2",
+  "version": "3.0.3",
   "description": "An open-source, local-first desktop agent workbench for building and operating model-agnostic AI agents.",
   "license": "Apache-2.0",
   "repository": {
@@ -46,7 +46,6 @@
     "test:aimax-gateway": "node --test tests/node/aimax-gateway.test.mjs"
   },
   "dependencies": {
-    "@larksuiteoapi/node-sdk": "^1.62.0",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.7.0",
@@ -76,7 +75,6 @@
     "@types/react-dom": "^19.1.6",
     "@types/react-syntax-highlighter": "^15.5.13",
     "@vitejs/plugin-react": "^4.7.0",
-    "esbuild": "^0.27.7",
     "hast-util-to-jsx-runtime": "^2.3.7",
     "react-refresh": "^0.18.0",
     "refractor": "^5.0.0",

@@ -1,14 +1,22 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { PlanReviewActionRequest } from "../lib/actionRequest";
-import MarkdownRenderer from "./MarkdownRenderer";
+import "./CapsuleControls.css";
 
-export default function PlanApprovalDialog({ request, markdown, language, onClose, onApprove }: {
-  request: PlanReviewActionRequest;
+type ReviewVersion = Pick<PlanReviewActionRequest, "requestId" | "planRevision" | "artifactHash">;
+
+export default function PlanApprovalDialog<T extends ReviewVersion>({
+  request, markdown, language, initiallyCollaborating, canCollaborate = true, disabled, onClose, onApprove, children,
+}: {
+  request: T;
+  children: ReactNode;
+  disabled?: boolean;
+  canCollaborate?: boolean;
   markdown: string;
   language: "zh" | "en";
   onClose: () => void;
-  onApprove: (request: PlanReviewActionRequest) => Promise<boolean> | boolean | void;
+  initiallyCollaborating?: boolean;
+  onApprove: (request: T, collaborate: boolean) => Promise<boolean> | boolean | void;
 }) {
   const zh = language === "zh";
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -18,6 +26,7 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
   const submitting = useRef(false);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [collaborate, setCollaborate] = useState(initiallyCollaborating === true);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -32,12 +41,12 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
   }, []);
 
   const confirm = async () => {
-    if (submitting.current) return;
+    if (submitting.current || disabled || !markdown.trim()) return;
     submitting.current = true;
     setPending(true);
     setFailed(false);
     try {
-      if (await onApprove(request) === false) setFailed(true);
+      if (await onApprove(request, collaborate) === false) setFailed(true);
       else onClose();
     } catch {
       setFailed(true);
@@ -47,23 +56,22 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
     }
   };
 
-  const button = "min-h-8 rounded-md border px-3 py-1.5 text-xs font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50";
   const isManualVerification = markdown.includes("人工 / 外部验证模式");
   const hasSameTurnRepairPreAuth = markdown.includes("本轮修复预授权");
   return createPortal(
     <dialog ref={dialogRef} aria-labelledby={titleId} aria-describedby={descriptionId} data-testid="plan-approval-dialog"
       data-request-id={request.requestId} data-artifact-hash={request.artifactHash}
-      className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-4xl overflow-hidden rounded-xl border p-0 shadow-2xl backdrop:bg-black/65"
-      style={{ borderColor: "var(--surface-border)", background: "var(--surface-1)", color: "var(--surface-text)" }}
+      className="capsule-panel capsule-approval-dialog"
+      onClick={event => { if (event.target === event.currentTarget && !submitting.current) onClose(); }}
       onCancel={event => { event.preventDefault(); if (!submitting.current) onClose(); }}>
-      <div className="flex max-h-[85vh] flex-col">
-        <header className="border-b px-5 py-4" style={{ borderColor: "var(--surface-border)" }}>
-          <h2 id={titleId} className="text-sm font-semibold">{zh ? "审阅计划" : "Review plan"}</h2>
-          <p id={descriptionId} className="mt-1 text-xs opacity-80">
+      <div className="capsule-approval-body">
+        <header className="capsule-stack">
+          <h2 id={titleId} className="capsule-title">{zh ? "审阅计划" : "Review plan"}</h2>
+          <p id={descriptionId} className="capsule-muted">
             {zh ? `批准修订 ${request.planRevision} 后，MAIN 将开始执行以下计划。` : `Approving revision ${request.planRevision} starts execution of the plan below.`}
           </p>
           {isManualVerification && (
-            <div data-testid="plan-manual-verification-notice" className="mt-2.5 rounded-lg border px-3 py-2 text-xs leading-relaxed"
+            <div data-testid="plan-manual-verification-notice" className="capsule-notice"
               style={{ borderColor: "color-mix(in srgb, #d97706 42%, var(--surface-border))", background: "color-mix(in srgb, #d97706 10%, var(--surface-2))", color: "var(--surface-text)" }}>
               {zh
                 ? "人工 / 外部验证模式：本计划未绑定必选自动测试。执行完成后将生成代码改动与待你人工确认的验收清单。"
@@ -71,7 +79,7 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
             </div>
           )}
           {hasSameTurnRepairPreAuth && (
-            <div data-testid="plan-same-turn-repair-notice" className="mt-2 rounded-lg border px-3 py-2 text-xs leading-relaxed"
+            <div data-testid="plan-same-turn-repair-notice" className="capsule-notice"
               style={{ borderColor: "color-mix(in srgb, var(--accent) 38%, var(--surface-border))", background: "color-mix(in srgb, var(--accent) 8%, var(--surface-2))", color: "var(--surface-text)" }}>
               {zh
                 ? "本轮修复预授权：允许修正本轮创建或修改的已批准文件以消除阻碍原验收条件的具体缺陷；超出已批准路径仍需修订计划。"
@@ -79,15 +87,25 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
             </div>
           )}
         </header>
-        <div className="min-h-0 overflow-y-auto px-5 py-4">
-          <MarkdownRenderer content={markdown} sourceId={`plan-review:${request.requestId}`} />
+        <div className="capsule-approval-text">
+          {children}
         </div>
-        <footer className="flex flex-wrap justify-end gap-2 border-t px-5 py-3" style={{ borderColor: "var(--surface-border)" }}>
-          {failed && <p role="alert" className="w-full text-xs text-[var(--surface-text-muted)]">{zh ? "未能确认此版计划，请重试。" : "Could not confirm this revision. Try again."}</p>}
-          <button ref={closeRef} type="button" disabled={pending} className={`${button} hover:bg-[var(--surface-3)]`} style={{ borderColor: "var(--surface-border)" }} onClick={onClose}>{zh ? "稍后审阅" : "Review later"}</button>
-          <button type="button" data-testid="plan-approve-button" disabled={pending} className={`${button} theme-plan-primary`} onClick={() => void confirm()}>
-            {pending ? zh ? "正在确认…" : "Confirming…" : zh ? "批准并执行" : "Approve and run"}
-          </button>
+        <footer className="capsule-actions">
+          {failed && <p role="alert" className="capsule-error">{zh ? "未能确认此版计划，请重试。" : "Could not confirm this revision. Try again."}</p>}
+          {canCollaborate && <label className="capsule-consent"
+            title={zh ? "批准后由当前会话分配独立任务，逐项核对并写入。本批暂停子智能体。" :
+              "After approval this session assigns independent work and checks each change. Subagents pause for this batch."}>
+            <input type="checkbox" data-testid="plan-collaboration-checkbox" checked={collaborate}
+              disabled={disabled || pending} onChange={event => setCollaborate(event.currentTarget.checked)}
+              className="h-3.5 w-3.5 accent-[var(--accent)]" />
+            {zh ? "多会话协作" : "Collaborate across sessions"}
+          </label>}
+          <div className="capsule-pair">
+            <button ref={closeRef} type="button" disabled={pending} onClick={onClose}>{zh ? "稍后审阅" : "Review later"}</button>
+            <button type="button" data-testid="plan-approve-button" disabled={disabled || pending || !markdown.trim()} className="theme-plan-primary" onClick={() => void confirm()}>
+              {pending ? zh ? "正在确认…" : "Confirming…" : zh ? "批准并执行" : "Approve and run"}
+            </button>
+          </div>
         </footer>
       </div>
     </dialog>, document.body,

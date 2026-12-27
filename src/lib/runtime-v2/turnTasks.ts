@@ -7,10 +7,11 @@ import { runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 
 import { projectExecutionTasks, taskVerificationStatus } from "./turnTaskEvidence";
-import { legacyTaskNamesCommand } from "./turnTaskCommands";
+import { taskSourceIndex } from "./turnTaskTargets";
+import { runtimeV2CommandResults } from "./turnTaskCommands";
 import { annotateTurnTaskReasons } from "./turnTaskReasons";
 import { latestTurnTaskReceipt, stripTaskMarkdown, taskChangeTargets, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
-import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
+import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 export * from "./turnTaskReceipt";
 
 function summarizeSentence(text: string, maxChars = 120): string {
@@ -29,33 +30,23 @@ function finalizeTaskStatusesOnTerminal(
     return [...tasks];
   }
   const kind = aggregate.terminalOutcome.resultKind;
-  if (kind === "success") {
-    return tasks.map((task) =>
-      !task.targets?.length && !task.kind && !task.command && (task.status === "in_progress" || task.status === "pending") &&
-      !(aggregate.strategy === "execute" && legacyTaskNamesCommand(task.title))
-        ? { ...task, status: "completed" }
-        : task.status === "in_progress" ? { ...task, status: "pending" } : task,
-    );
-  }
-  if (kind === "error") {
-    return tasks.map((task) =>
-      task.status === "in_progress" ? { ...task, status: "failed" } : task,
-    );
-  }
-  if (kind === "partial" || kind === "blocked" || kind === "canceled") {
-    return tasks.map((task) =>
-      task.status === "in_progress" ? { ...task, status: "pending" } : task,
-    );
-  }
-  return [...tasks];
+  return tasks.map(task => {
+    if (task.status !== "pending" && task.status !== "in_progress") return task;
+    if (kind === "canceled") return { ...task, status: "canceled", interrupted: true };
+    if (kind === "blocked" && task.status === "in_progress") return { ...task, status: "blocked" };
+    if (kind === "error" && task.status === "in_progress") return { ...task, status: "failed" };
+    return { ...task, status: "needs_attention" };
+  });
 }
 
 function projectSubmittedTasks(
   aggregate: TurnAggregateV1,
   submitted: NonNullable<ReturnType<typeof latestTurnTaskReceipt>>,
+  sources?: ReturnType<typeof taskSourceIndex>,
 ): RuntimeV2TurnTaskItem[] {
-  const tasks = aggregate.strategy === "execute" ? projectExecutionTasks(aggregate, submitted) : submitted.tasks;
-  return finalizeTaskStatusesOnTerminal(tasks, aggregate);
+  const tracked = aggregate.strategy === "execute" || submitted.tasks.some(task =>
+    task.kind || task.command || task.evidenceIds || task.targets?.length || task.directories?.length);
+  return finalizeTaskStatusesOnTerminal(tracked ? projectExecutionTasks(aggregate, submitted, sources) : submitted.tasks, aggregate);
 }
 
 export function formatRuntimeV2TurnTasksAnchor(
@@ -63,18 +54,17 @@ export function formatRuntimeV2TurnTasksAnchor(
 ): string {
   const submitted = latestTurnTaskReceipt(aggregate);
   if (!aggregate || !submitted) return "";
-  const completedCount = submitted.tasks.filter(
-    (task) => task.status === "completed" || task.status === "skipped",
-  ).length;
   const projected = projectSubmittedTasks(aggregate, submitted);
+  const completedCount = projected.filter(task => task.status === "completed").length;
+  const submittedDone = submitted.tasks.filter(task => task.status === "completed" || task.status === "skipped").length;
   if (aggregate.strategy === "analyze") {
     return `[turn_tasks_v1] Active task checklist (${completedCount}/${projected.length} done): ${JSON.stringify(projected)}.`;
   }
   // A submitted completion can still be awaiting verification. Resubmitting
   // the checklist cannot change the status derived from actual receipts.
-  const submission = completedCount === submitted.tasks.length
+  const submission = submittedDone === submitted.tasks.length
     ? "All checklist items are already marked done or skipped in your last submission."
-    : `Your last submission marked ${completedCount}/${submitted.tasks.length} items done or skipped.`;
+    : `Your last submission marked ${submittedDone}/${submitted.tasks.length} items done or skipped.`;
   const contract = deriveRuntimeV2ExecutionContract(aggregate);
   const contractMutationTargets = contract ? runtimeV2ExecutionContractMutationTargets(contract) : [];
   const settled = contract
@@ -86,6 +76,7 @@ export function formatRuntimeV2TurnTasksAnchor(
   const uneditedTargets = submitted.tasks.flatMap((task, index) => {
     if (task.status === "skipped") return [];
     const projectedStatus = projected[index]?.status;
+    if (projectedStatus === "no_change") return [];
     const paths = taskChangeTargets(task);
     if (!paths?.length) return [];
     const missing = paths.filter(
@@ -100,19 +91,25 @@ export function formatRuntimeV2TurnTasksAnchor(
     const partiallySettled = paths.some((path) =>
       settled.some((item) => sameRuntimeV2File(path, item, aggregate.turn.workspaceKey)),
     );
-    const shouldWarn =
+    const shouldWarn = projectedStatus === "partial" || projectedStatus === "needs_attention" ||
       (projectedStatus === "pending" && (task.status === "completed" || outsideContract || partiallySettled)) ||
       (projectedStatus === "in_progress" && (outsideContract || partiallySettled)) ||
       (projectedStatus === "applied" && outsideContract);
     return shouldWarn ? [`${task.id}: ${missing.join(", ")}`] : [];
   });
   const uneditedNotice = uneditedTargets.length
-    ? ` Unedited change targets kept pending (${uneditedTargets.join("; ")}): edit them, or call update_tasks to remove files confirmed unchanged after inspection instead of repeating reads.`
+    ? ` Unedited change targets kept pending (${uneditedTargets.join("; ")}): edit the requested files, or record no_change with the inspected paths and a reason if no edit is required.`
     : "";
   const updateRule = uneditedTargets.length
     ? "Do not call update_tasks again unless the work, targets, or a task status changes."
     : "Do not call update_tasks again unless the work or a task status changes.";
-  return `[turn_tasks_v1] ${submission} Current progress from linked receipts: ${JSON.stringify(projected)}${uneditedNotice} MAIN tracks file targets and exact commands. Keep other steps current with update_tasks as work advances. ${updateRule} Never repeat successful actions for the list.`;
+  const boundary = latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? -1;
+  const links = runtimeV2CommandResults(aggregate).filter(r => r.evidenceId && r.status === "completed" &&
+    r.sequence > boundary).sort((a, b) => a.sequence - b.sequence).slice(-5).map(r => [
+      r.evidenceId, r.cwd.slice(0, 90), r.command.split(/\s+/, 1)[0]!.slice(0, 36),
+    ]);
+  const linkHint = links.length ? " Recent command receipts [id, cwd, executable] for evidence_ids, in order: " + JSON.stringify(links) + "." : "";
+  return `[turn_tasks_v1] ${submission} Current progress from linked receipts: ${JSON.stringify(projected)}${uneditedNotice} MAIN tracks file targets and exact commands. Keep other steps current with update_tasks as work advances. ${updateRule} Never repeat successful actions for the list.${linkHint}`;
 }
 
 function collectActiveExecutionTargets(aggregate: TurnAggregateV1): string[] {
@@ -181,9 +178,10 @@ export function deriveRuntimeV2TurnTasks(
   // Source A: Latest succeeded `update_tasks` receipt in aggregate.events
   const explicit = latestTurnTaskReceipt(aggregate);
   if (explicit) {
+    const sources = explicit.tasks.some(t => t.targets?.length || t.directories?.length) ? taskSourceIndex(aggregate) : undefined;
     return annotateTurnTaskReasons({
-      aggregate,
-      tasks: projectSubmittedTasks(aggregate, explicit),
+      aggregate, sources,
+      tasks: projectSubmittedTasks(aggregate, explicit, sources),
       submitted: explicit,
       language,
     });
@@ -207,6 +205,8 @@ export function deriveRuntimeV2TurnTasks(
         let status: RuntimeV2TurnTaskStatus = "pending";
         if (allCommitted) {
           status = aggregate.terminalOutcome?.resultKind === "success" ? "completed" : "applied";
+        } else if (change.targets.some(target => settledTargets.some(settled => sameRuntimeV2File(settled, target, aggregate.turn.workspaceKey)))) {
+          status = "partial";
         } else if (isRunning && !markedActive) {
           status = "in_progress";
           markedActive = true;
@@ -265,7 +265,7 @@ export function deriveRuntimeV2TurnTasks(
     const planTasks: RuntimeV2TurnTaskItem[] = aggregate.sealedWorkPlan.draft.steps.flatMap((step, idx) => {
       if (step.operation === "preserve") return [];
       let status: RuntimeV2TurnTaskStatus = "pending";
-      if (planSucceeded) {
+      if (planSucceeded && coverage?.completedStepIndexes.includes(idx)) {
         status = "completed";
       } else if (coverage?.completedStepIndexes.includes(idx)) {
         status = "applied";
@@ -280,7 +280,7 @@ export function deriveRuntimeV2TurnTasks(
         ...(step.targets.length ? { targets: step.targets } : {}),
       }];
     });
-    return annotateTurnTaskReasons({ aggregate, tasks: planTasks, language });
+    return annotateTurnTaskReasons({ aggregate, tasks: finalizeTaskStatusesOnTerminal(planTasks, aggregate), language });
   }
 
   // Model-assigned work is already structured. Show it when no parent
@@ -292,6 +292,6 @@ export function deriveRuntimeV2TurnTasks(
       title: `${language === "zh" ? "委派" : "Delegated"} · ${summarizeSentence(job.objective)}`,
       status: job.status === "running" ? "in_progress"
         : job.status === "degraded" ? "blocked"
-        : job.status === "queued" || job.status === "canceled" ? "pending" : job.status,
+        : job.status === "queued" ? "pending" : job.status,
     }));
 }

@@ -126,6 +126,8 @@ enum NodeContent {
     Display {},
     Structure {
         path: String,
+        #[serde(default)]
+        domain: Option<crate::canvas_structure::StructureDomain>,
         symbol: Option<String>,
         #[serde(rename = "includeExtras")]
         _include_extras: bool,
@@ -160,11 +162,17 @@ enum NodeContent {
         _prompt: Option<String>,
         #[serde(default, rename = "modelRef")]
         _model_ref: Option<String>,
+        #[serde(default)]
+        binding: Option<NoteBinding>,
+        #[serde(default, rename = "lastInputHash")]
+        last_input_hash: Option<String>,
     },
     File {
         path: String,
         #[serde(default, rename = "referenceLine")]
         reference_line: Option<u32>,
+        #[serde(default)]
+        range: Option<FileRange>,
     },
     Table {
         columns: Vec<TableColumn>,
@@ -175,6 +183,10 @@ enum NodeContent {
         _model_ref: Option<String>,
         #[serde(default)]
         binding: Option<TableBinding>,
+        #[serde(default, rename = "editMode")]
+        edit_mode: Option<String>,
+        #[serde(default, rename = "lastInputHash")]
+        last_input_hash: Option<String>,
     },
     Asset {
         #[serde(rename = "assetId")]
@@ -211,7 +223,23 @@ enum NodeContent {
         output_dir: Option<String>,
         #[serde(default, rename = "lastOutput")]
         _last_output: Option<String>,
+        #[serde(default, rename = "lastInputHash")]
+        last_input_hash: Option<String>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileRange {
+    start_line: u32,
+    end_line: u32,
+    #[serde(default)]
+    symbol: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NoteBinding {
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -560,6 +588,7 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
         NodeContent::Display {} => {}
         NodeContent::Structure {
             path,
+            domain,
             symbol,
             relation,
             focus,
@@ -573,25 +602,47 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
             report,
             ..
         } => {
+            let effective_domain = snapshot
+                .as_ref()
+                .map(|s| s.domain)
+                .or(*domain)
+                .unwrap_or_default();
+            let is_markdown = effective_domain == crate::canvas_structure::StructureDomain::Markdown;
+            let no_batch_runner = is_markdown
+                || (effective_domain == crate::canvas_structure::StructureDomain::Gdscript
+                    && !snapshot.as_ref().is_some_and(|s| {
+                        crate::canvas_godot_tests::is_runnable_godot_editor(s.editor.as_deref())
+                    }));
+            let relation_ok_for_method = if is_markdown {
+                matches!(relation.as_str(), "all" | "calls" | "uses")
+            } else {
+                relation == "calls"
+            };
             if scope == GLOBAL_SCOPE
                 || metric.as_deref().is_some_and(|m| m != "failures")
+                || (no_batch_runner && (metric.is_some() || report.is_some()))
                 || !crate::canvas_structure::valid_entry(path)
                 || !matches!(relation.as_str(), "all" | "contracts" | "calls" | "uses")
+                || (is_markdown && relation == "contracts")
                 || symbol
                     .as_deref()
                     .is_some_and(|s| !valid_identity(s) || s.len() > 384)
                 || (focus.is_some() && folder.is_some())
-                || (method.is_some() && (focus.is_none() || relation != "calls"))
+                || (method.is_some() && (focus.is_none() || !relation_ok_for_method))
                 || (!trail.is_empty() && focus.is_none())
             {
                 return Err(invalid_board("Invalid project structure query."));
             }
             if let Some(data) = snapshot {
+                if domain.is_some_and(|expected| expected != data.domain) {
+                    return Err(invalid_board("Mismatched structure domain."));
+                }
                 data.validate(path)?;
                 data.validate_trail(trail, *focus, method.as_deref())?;
                 if let Some(base) = baseline {
                     base.validate(path)?;
-                    if base.scope != data.scope
+                    if base.domain != data.domain
+                        || base.scope != data.scope
                         || base.revision.is_empty()
                         || data.revision.is_empty()
                     {
@@ -664,22 +715,72 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
         NodeContent::File {
             path,
             reference_line,
+            range,
         } => {
             if reference_line.is_some_and(|line| !(1..=1_048_577).contains(&line)) {
                 return Err(invalid_board("Invalid import line."));
+            }
+            if let Some(r) = range {
+                if !(1..=1_048_577).contains(&r.start_line)
+                    || r.end_line < r.start_line
+                    || r.end_line > 1_048_577
+                    || r.symbol.as_deref().is_some_and(|s| {
+                        s.chars().count() > 160 || s.chars().any(|c| c.is_control())
+                    })
+                {
+                    return Err(invalid_board("Invalid file line range."));
+                }
             }
             if scope == GLOBAL_SCOPE {
                 return Err(invalid_board("A global board cannot contain project files."));
             }
             validate_file_path(path)?;
         }
-        NodeContent::Note { .. } => {}
+        NodeContent::Note {
+            binding,
+            last_input_hash,
+            ..
+        } => {
+            if let Some(b) = binding {
+                if scope == GLOBAL_SCOPE {
+                    return Err(invalid_board(
+                        "A global board cannot bind notes to project files.",
+                    ));
+                }
+                validate_file_path(&b.path)?;
+                let lower = b.path.to_ascii_lowercase();
+                if !lower.ends_with(".md") && !lower.ends_with(".markdown") {
+                    return Err(invalid_board(
+                        "Note bindings must target a .md or .markdown file.",
+                    ));
+                }
+            }
+            if last_input_hash
+                .as_deref()
+                .is_some_and(|h| h.len() > 64 || h.chars().any(|c| c.is_control()))
+            {
+                return Err(invalid_board("Invalid input hash."));
+            }
+        }
         NodeContent::Table {
             columns,
             rows,
             binding,
+            edit_mode,
+            last_input_hash,
             ..
         } => {
+            if edit_mode.as_deref().is_some_and(|m| {
+                !matches!(m, "replace" | "append-rows" | "fill-empty" | "add-column")
+            }) {
+                return Err(invalid_board("Invalid table edit mode."));
+            }
+            if last_input_hash
+                .as_deref()
+                .is_some_and(|h| h.len() > 64 || h.chars().any(|c| c.is_control()))
+            {
+                return Err(invalid_board("Invalid input hash."));
+            }
             if columns.is_empty() || columns.len() > MAX_TABLE_COLUMNS || rows.len() > MAX_TABLE_ROWS
             {
                 return Err(invalid_board("Invalid table dimensions."));
@@ -736,8 +837,15 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
         NodeContent::Tool {
             arguments,
             output_dir,
+            last_input_hash,
             ..
         } => {
+            if last_input_hash
+                .as_deref()
+                .is_some_and(|h| h.len() > 64 || h.chars().any(|c| c.is_control()))
+            {
+                return Err(invalid_board("Invalid input hash."));
+            }
             if let Some(dir) = output_dir.as_deref().filter(|dir| !dir.trim().is_empty()) {
                 if scope == GLOBAL_SCOPE {
                     return Err(invalid_board(
@@ -1385,6 +1493,171 @@ mod tests {
     }
 
     #[test]
+    fn markdown_structure_survives_sqlite_and_rejects_domain_mismatch_or_editmode_reports() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let scope = root.to_str().unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("docs/guide.md"),
+            "---\ntags: [arch]\n---\n# Guide\nSee [app](../src/app.ts) and [missing](./gone.md).\n",
+        )
+        .unwrap();
+        let app = root.join("src/app.ts");
+        fs::write(&app, "export const v = 1;\n").unwrap();
+        let before = crate::canvas_structure::scan_canvas_structure_with_domain(
+            &root,
+            "docs",
+            Some(crate::canvas_structure::StructureDomain::Markdown),
+        )
+        .unwrap();
+        fs::write(&app, "export const v = 2;\n").unwrap();
+        let after = crate::canvas_structure::scan_canvas_structure_with_domain(
+            &root,
+            "docs",
+            Some(crate::canvas_structure::StructureDomain::Markdown),
+        )
+        .unwrap();
+        let guide_idx = after.types.iter().position(|t| t.name == "Guide").unwrap();
+        let mut board = board_v2(
+            vec![json!({
+                "id":"docs", "kind":"structure", "x":0, "y":0, "title":"Document map",
+                "path":"docs", "domain":"markdown", "relation":"all", "includeExtras":false,
+                "focus":guide_idx, "method":"Guide", "review":true,
+                "snapshot":after, "baseline":before
+            })],
+            vec![],
+        );
+        board["schemaVersion"] = json!(4);
+        assert!(validate_board(GLOBAL_SCOPE, &board).is_err());
+        let database = root.join("canvas.sqlite3");
+        CanvasStore::open(&database)
+            .unwrap()
+            .save(scope, 0, board.clone())
+            .unwrap();
+        let loaded = CanvasStore::open(&database)
+            .unwrap()
+            .load(scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.board, board);
+
+        let mut wrong_domain = board.clone();
+        wrong_domain["nodes"][0]["domain"] = json!("csharp");
+        assert!(validate_board(scope, &wrong_domain).is_err());
+
+        let mut with_report = board.clone();
+        with_report["nodes"][0]["report"] = json!({
+            "revision": after.revision,
+            "finishedAt": after.captured_at,
+            "cases": {}
+        });
+        assert!(validate_board(scope, &with_report).is_err());
+
+        let mut with_metric = board.clone();
+        with_metric["nodes"][0]["metric"] = json!("failures");
+        assert!(validate_board(scope, &with_metric).is_err());
+
+        let mut with_contracts = board.clone();
+        with_contracts["nodes"][0]["relation"] = json!("contracts");
+        assert!(validate_board(scope, &with_contracts).is_err());
+    }
+
+    #[test]
+    fn gdscript_and_typescript_structures_and_summaries_survive_sqlite_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+
+        // GDScript round-trip (rejects report & metric).
+        let gd_root = root.join("godot_game");
+        fs::create_dir_all(gd_root.join("scripts")).unwrap();
+        fs::write(
+            gd_root.join("project.godot"),
+            "[application]\nconfig/features=PackedStringArray(\"4.3\")\n",
+        )
+        .unwrap();
+        fs::write(
+            gd_root.join("scripts/player.gd"),
+            "class_name Player\nextends Node\nfunc jump() -> void:\n\tpass\n",
+        )
+        .unwrap();
+        let gd_snap = crate::canvas_structure::scan_canvas_structure_with_domain(
+            &gd_root,
+            "",
+            Some(crate::canvas_structure::StructureDomain::Gdscript),
+        )
+        .unwrap();
+        let gd_scope = gd_root.to_str().unwrap();
+        let mut gd_board = board_v2(
+            vec![json!({
+                "id":"gd", "kind":"structure", "x":0, "y":0, "title":"GDScript",
+                "path":"", "domain":"gdscript", "relation":"calls", "includeExtras":false,
+                "focus":0, "method":"jump", "snapshot":gd_snap
+            })],
+            vec![],
+        );
+        gd_board["schemaVersion"] = json!(4);
+        assert!(validate_board(gd_scope, &gd_board).is_ok());
+        let mut gd_with_metric = gd_board.clone();
+        gd_with_metric["nodes"][0]["metric"] = json!("failures");
+        assert!(validate_board(gd_scope, &gd_with_metric).is_err());
+
+        // TypeScript round-trip with persisted failure summary.
+        let ts_root = root.join("ts_app");
+        fs::create_dir_all(&ts_root).unwrap();
+        fs::write(ts_root.join("math.mjs"), "export const add = (a, b) => a + b;\n").unwrap();
+        fs::write(
+            ts_root.join("math.test.mjs"),
+            "import test from 'node:test';\nimport { add } from './math.mjs';\ntest('bad', () => { add(1, 2); });\n",
+        )
+        .unwrap();
+        let ts_snap = crate::canvas_structure::scan_canvas_structure_with_domain(
+            &ts_root,
+            "",
+            Some(crate::canvas_structure::StructureDomain::Typescript),
+        )
+        .unwrap();
+        let ts_scope = ts_root.to_str().unwrap();
+        let mut ts_board = board_v2(
+            vec![json!({
+                "id":"ts", "kind":"structure", "x":0, "y":0, "title":"TS",
+                "path":"", "domain":"typescript", "relation":"calls", "includeExtras":false,
+                "review":true, "metric":"failures", "snapshot":ts_snap,
+                "report":{
+                    "revision": ts_snap.revision,
+                    "finishedAt": ts_snap.captured_at,
+                    "cases": { "math.test.mjs::bad": ["failed"] },
+                    "summaries": { "math.test.mjs::bad": "AssertionError: 1 !== 2" }
+                }
+            })],
+            vec![],
+        );
+        ts_board["schemaVersion"] = json!(4);
+        let db = root.join("ts_gd.sqlite3");
+        CanvasStore::open(&db)
+            .unwrap()
+            .save(ts_scope, 0, ts_board.clone())
+            .unwrap();
+        assert_eq!(
+            CanvasStore::open(&db).unwrap().load(ts_scope).unwrap().unwrap().board,
+            ts_board
+        );
+
+        let mut summary_on_pass = ts_board.clone();
+        summary_on_pass["nodes"][0]["report"]["cases"]["math.test.mjs::bad"] = json!(["passed"]);
+        assert!(validate_board(ts_scope, &summary_on_pass).is_err());
+
+        let mut summary_too_long = ts_board.clone();
+        summary_too_long["nodes"][0]["report"]["summaries"]["math.test.mjs::bad"] = json!("x".repeat(241));
+        assert!(validate_board(ts_scope, &summary_too_long).is_err());
+
+        let mut with_log = ts_board.clone();
+        with_log["nodes"][0]["report"]["log"] = json!("forbidden");
+        assert!(validate_board(ts_scope, &with_log).is_err());
+    }
+
+    #[test]
     fn typed_canvas_ports_and_dependency_snapshots_survive_a_real_sqlite_round_trip() {
         let temp = tempfile::tempdir().unwrap();
         let scope = temp.path().to_str().unwrap();
@@ -1766,5 +2039,122 @@ mod tests {
                 "expected rejection for arguments={bad_args}"
             );
         }
+    }
+
+    #[test]
+    fn file_range_note_binding_and_input_hash_survive_sqlite_and_reject_invalid_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().to_str().unwrap();
+        let mut store = CanvasStore::open(&temp.path().join("state.sqlite3")).unwrap();
+
+        let mut sliced_file = file("f1", "src/main.ts");
+        sliced_file["range"] = json!({"startLine": 10, "endLine": 42, "symbol": "runApp"});
+        let mut bound_note = note("n1");
+        bound_note["binding"] = json!({"path": "docs/design.md", "lastSyncedAt": 1234});
+        bound_note["lastInputHash"] = json!("0123456789abcdef");
+        let mut hashed_table = table("t1");
+        hashed_table["lastInputHash"] = json!("fedcba9876543210");
+        let mut hashed_tool = tool("tool1");
+        hashed_tool["lastInputHash"] = json!("aabbccddeeff0011");
+
+        let valid = board_v2(
+            vec![sliced_file, bound_note, hashed_table, hashed_tool],
+            vec![edge("e1", "f1", "n1")],
+        );
+        assert_eq!(store.save(scope, 0, valid.clone()).unwrap(), 1);
+        assert_eq!(store.load(scope).unwrap().unwrap().board, valid);
+
+        // Invalid file ranges.
+        for bad_range in [
+            json!({"startLine": 0, "endLine": 10}),
+            json!({"startLine": 20, "endLine": 10}),
+            json!({"startLine": 1, "endLine": 5, "symbol": "bad\nname"}),
+        ] {
+            let mut f = file("f2", "src/main.ts");
+            f["range"] = bad_range;
+            assert!(store.save(scope, 1, board_v2(vec![f], vec![])).is_err());
+        }
+
+        // Invalid note bindings (global scope, non-markdown, traversal).
+        let mut global_note = note("ng");
+        global_note["binding"] = json!({"path": "docs/design.md"});
+        assert!(store
+            .save(GLOBAL_SCOPE, 0, board_v2(vec![global_note], vec![]))
+            .is_err());
+        for bad_path in ["src/main.ts", "../secret.md", "/abs/note.md"] {
+            let mut n = note("nb");
+            n["binding"] = json!({"path": bad_path});
+            assert!(store.save(scope, 1, board_v2(vec![n], vec![])).is_err());
+        }
+
+        // Invalid input hash (control char / overlong).
+        for bad_hash in ["abc\ndef", &"0".repeat(65)] {
+            let mut n = note("nh");
+            n["lastInputHash"] = json!(bad_hash);
+            assert!(store.save(scope, 1, board_v2(vec![n], vec![])).is_err());
+        }
+    }
+
+    #[test]
+    fn gut_godot_report_and_table_edit_mode_round_trip_and_reject_invalid() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("addons/gut")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("project.godot"),
+            "[application]\nconfig/features=PackedStringArray(\"4.4\")\n",
+        )
+        .unwrap();
+        fs::write(root.join("addons/gut/gut_cmdln.gd"), "extends SceneTree\n").unwrap();
+        fs::write(
+            root.join("tests/test_item.gd"),
+            "extends GutTest\nfunc test_ok() -> void:\n\tpass\n",
+        )
+        .unwrap();
+        let gd_snap = crate::canvas_structure::scan_canvas_structure_with_domain(
+            &root,
+            "",
+            Some(crate::canvas_structure::StructureDomain::Gdscript),
+        )
+        .unwrap();
+        assert_eq!(gd_snap.editor.as_deref(), Some("GUT · Godot 4.4"));
+        let scope = root.to_str().unwrap();
+        let mut t_ok = table("t_mode");
+        t_ok["editMode"] = json!("fill-empty");
+        let mut b = board_v2(
+            vec![
+                json!({
+                    "id":"gd", "kind":"structure", "x":0, "y":0, "title":"Godot GUT",
+                    "path":"", "domain":"gdscript", "relation":"calls", "includeExtras":false,
+                    "review":true, "metric":"failures", "snapshot":gd_snap,
+                    "report":{
+                        "revision": gd_snap.revision,
+                        "finishedAt": gd_snap.captured_at,
+                        "cases": { "tests/test_item.gd::test_ok": ["failed"] },
+                        "summaries": { "tests/test_item.gd::test_ok": "Expected ok" }
+                    }
+                }),
+                t_ok,
+            ],
+            vec![],
+        );
+        b["schemaVersion"] = json!(4);
+        let db = root.join("gut.sqlite3");
+        CanvasStore::open(&db)
+            .unwrap()
+            .save(scope, 0, b.clone())
+            .unwrap();
+        assert_eq!(
+            CanvasStore::open(&db).unwrap().load(scope).unwrap().unwrap().board,
+            b
+        );
+
+        let mut bad_table = table("t_bad");
+        bad_table["editMode"] = json!("drop-table");
+        assert!(CanvasStore::open(&db)
+            .unwrap()
+            .save(scope, 1, board_v2(vec![bad_table], vec![]))
+            .is_err());
     }
 }

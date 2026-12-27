@@ -80,7 +80,7 @@ const CURL_BOOLEAN_LONG_FLAGS = new Set([
 const CURL_BOOLEAN_SHORT_FLAG_RE = /^-[sSfLiIvGk46]+$/;
 const CURL_READ_ONLY_METHOD_RE = /^(?:GET|HEAD)$/i;
 
-function tokenizeSimpleShellSegment(segment: string): string[] | null {
+export function tokenizeSimpleShellSegment(segment: string): string[] | null {
   const tokens: string[] = [];
   let current = "";
   let inToken = false;

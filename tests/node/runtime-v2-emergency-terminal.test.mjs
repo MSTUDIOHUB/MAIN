@@ -381,22 +381,19 @@ test("a normal persist failure can close as partial through one minimal independ
       "{\"backend\":\"recursive snapshot exceeded 64 MiB\"}",
     ),
   });
-  const projection = {
-    id: "progress-after-mutation",
-    audience: "timeline",
-    markdown: "Progress",
-    kind: "timeline",
-    dedupeKey: "progress-after-mutation",
-  };
   await assert.rejects(
     harness.port.append({
       owner,
       expectedRevision: checkpoint.revision,
-      event: nextEvent(aggregate, "projection.published", {
+      event: nextEvent(aggregate, "command.scheduled", {
         run,
-        audience: projection.audience,
-        projectionId: projection.id,
-        projection,
+        command: {
+          kind: "execute_tool",
+          idempotencyKey: "cmd-after-mutation",
+          phase: aggregate.phase,
+          run,
+          payload: { toolName: "read_file", toolCallId: "tc-after-mutation", arguments: { path: "src/main.js" } },
+        },
       }),
     }),
     (error) => error?.reasonCode === "checkpoint_persist_failed",

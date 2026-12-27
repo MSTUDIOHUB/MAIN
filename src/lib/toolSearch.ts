@@ -1,3 +1,5 @@
+/// <reference lib="es2022.intl" />
+import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS } from "./mainOperations";
 import { FILE_EDIT_TOOL_NAMES } from "./workspaceMutationTools";
 import type { UnityCliCatalog } from "./unityCli";
 import type { ToolCatalog } from "./toolCatalog";
@@ -109,9 +111,10 @@ const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   web_search: ["web", "search", "internet", "google", "bing", "联网", "搜索"],
   web_fetch: ["web", "fetch", "url", "http", "抓取", "网页"],
   create_skill: ["skill", "create_skill", "save_skill", "workflow", "技能", "创建技能", "保存技能"],
-  list_workspace_sessions: ["session", "conversation", "history", "workspace", "summarize", "对话", "会话", "历史", "列表", "总结"],
+  list_workspace_sessions: ["session", "conversation", "history", "summarize", "对话", "会话", "历史", "列表", "总结"],
+  inspect_main: ["MAIN", "workbench", "status", "preferences", "工作台", "状态", "设置"],
   read_workspace_session: ["session", "conversation", "history", "turn", "transcript", "summarize", "对话", "会话", "记录", "读取", "总结"],
-  search_workspace_sessions: ["session", "conversation", "history", "search", "summarize", "workspace", "对话", "会话", "检索", "搜索", "总结"],
+  search_workspace_sessions: ["session", "conversation", "history", "search", "summarize", "对话", "会话", "检索", "搜索", "总结"],
   monitor_workspace_sessions: ["session", "conversation", "parallel", "monitor", "watch", "poll", "status", "progress", "对话", "会话", "并行", "监控", "进度"],
   create_workspace_session: ["session", "conversation", "parallel", "create", "spawn", "thread", "对话", "会话", "并行", "新建"],
   send_workspace_session_message: ["session", "conversation", "message", "followup", "send", "dispatch", "对话", "会话", "发送", "派发"],
@@ -129,6 +132,7 @@ export function filterToCoreAndUnlockedTools(
     readonly sessionKey?: string | null;
     readonly prompt?: string;
     readonly alwaysInclude?: Iterable<string>;
+    readonly appendAfterCore?: Iterable<string>;
   } = {},
 ): ToolDefinition[] {
   if (
@@ -142,16 +146,18 @@ export function filterToCoreAndUnlockedTools(
   const named = namedToolIdentifiers(options.prompt);
   const unlocked = getUnlockedToolsForSession(options.sessionKey);
   const always = new Set(options.alwaysInclude || []);
+  const afterCore = new Set(options.appendAfterCore || []);
 
   // Keep core tools first in their exact canonical order, then append unlocked
-  // extended tools in stable order so the prefix remains cache-friendly.
+  // and dynamically admitted extended tools in stable order so the prefix
+  // remains cache-friendly.
   const core: ToolDefinition[] = [];
   const extended: ToolDefinition[] = [];
   for (const def of definitions) {
     const name = def.function.name;
     if (CORE_DEFAULT_TOOL_NAMES.has(name) || always.has(name)) {
       core.push(def);
-    } else if (unlocked.has(name) || named.has(name.toLowerCase())) {
+    } else if (afterCore.has(name) || unlocked.has(name) || named.has(name.toLowerCase())) {
       extended.push(def);
     }
   }
@@ -179,6 +185,18 @@ function searchUnityCliCatalog(catalog: UnityCliCatalog, query: string, limit: n
     total: matches.length,
     commands: matches.slice(0, limit).map(({ name, description }) => ({ name, description })),
   };
+}
+
+// Search vocabulary comes from the catalog. Split unspaced scripts using
+// the platform's word boundaries, keeping literal tool ids intact.
+const segmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
+function toolSearchWords(text: string): string[] {
+  if (!/\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}/u.test(text)) return [text];
+  const words = segmenter
+    ? Array.from(segmenter.segment(text), part => part.isWordLike ? part.segment : "").filter(word => word.length > 1)
+    : Array.from(text).slice(1).map((_, i) => text.slice(i, i + 2));
+  return words.length ? words : [text];
 }
 
 export function executeToolSearch(
@@ -224,37 +242,95 @@ export function executeToolSearch(
     );
   }
 
-  const tokens = rawQuery
-    .toLowerCase()
-    .split(/[\s,;+|/]+/)
-    .map((t) => t.trim())
-    .filter(Boolean);
-
+  const terms = rawQuery.toLowerCase().split(/[\s,;+|/]+/).filter(Boolean);
+  const tokens = [...new Set(terms.flatMap(toolSearchWords))];
+  const tokenizeText = (value: string): Set<string> =>
+    new Set(value.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean).flatMap(toolSearchWords));
   const searchable = advertised ? eligible.filter((def) => def.function.name !== TOOL_SEARCH_TOOL_NAME &&
     (!CORE_DEFAULT_TOOL_NAMES.has(def.function.name) || advertised.has(def.function.name))) : candidates;
-  const scored = searchable
+  const frequencies = new Map<string, number>();
+  const docCount = Math.max(1, eligible.length);
+  const docs = new Map(eligible.map(def => {
+    const name = def.function.name.toLowerCase();
+    const nameSegments = tokenizeText(name);
+    const desc = def.function.description.toLowerCase();
+    const descTokens = tokenizeText(desc);
+    const operation = MAIN_CONTROL_TOOLS.get(name);
+    const extraKeywordList = [
+      ...(EXTENDED_TOOL_KEYWORDS[name] || []),
+      ...(operation ? [MAIN_CONTROL_CATALOG[operation].zh, MAIN_CONTROL_CATALOG[operation].en] : []),
+    ].map(word => word.toLowerCase());
+    const extraKeywordTokens = new Set(extraKeywordList.flatMap(kw => [...tokenizeText(kw)]));
+    for (const word of new Set([...nameSegments, ...descTokens, ...extraKeywordTokens])) {
+      frequencies.set(word, (frequencies.get(word) || 0) + 1);
+    }
+    return [def, { name, nameSegments, desc, descTokens, extraKeywordList, extraKeywordTokens }] as const;
+  }));
+  const isSpecificToken = (token: string): boolean => {
+    const df = frequencies.get(token) ?? 0;
+    return df / docCount < 0.35 || (docCount <= 6 && df <= 2);
+  };
+  const idfWeight = (token: string): number => {
+    const df = frequencies.get(token) ?? 0;
+    const raw = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
+    const maxIdf = Math.log(1 + (docCount + 0.5) / 1.5);
+    return Math.max(0.15, maxIdf > 0 ? raw / maxIdf : 1);
+  };
+
+  let bestCoverage = 0;
+  const matches = searchable
     .map((def) => {
-      const name = def.function.name.toLowerCase();
-      const desc = def.function.description.toLowerCase();
-      const extraKeywords = (EXTENDED_TOOL_KEYWORDS[def.function.name] || [])
-        .join(" ")
-        .toLowerCase();
+      const { name, nameSegments, desc, descTokens, extraKeywordList, extraKeywordTokens } = docs.get(def)!;
       let score = 0;
+      let hasExactOrMcpMatch = false;
+      let specificMatchedCount = 0;
       for (const token of tokens) {
-        if (name === token) score += 100;
-        else if (name.includes(token)) score += 40;
-        if (extraKeywords.includes(token)) score += 30;
-        if (desc.includes(token)) score += 15;
+        const weight = idfWeight(token);
+        let matchedThisToken = false;
+        if (name === token) {
+          score += 100;
+          hasExactOrMcpMatch = true;
+          matchedThisToken = true;
+        } else if (nameSegments.has(token)) {
+          score += 40 * weight;
+          matchedThisToken = true;
+        } else if (token.length >= 3 && name.includes(token)) {
+          score += 20 * weight;
+          matchedThisToken = true;
+        }
+        if (extraKeywordTokens.has(token)) {
+          score += 30 * weight;
+          matchedThisToken = true;
+        } else if (token.length >= 2 && extraKeywordList.some((kw) => kw.includes(token))) {
+          score += 25 * weight;
+          matchedThisToken = true;
+        }
+        if (descTokens.has(token)) {
+          score += 12 * weight;
+          matchedThisToken = true;
+        } else if (token.length >= 3 && desc.includes(token)) {
+          score += 8 * weight;
+          matchedThisToken = true;
+        }
         if (token === "mcp" && options.toolCatalog?.lookup(def.function.name).status === "resolved") {
           const entry = options.toolCatalog.lookup(def.function.name);
           if (entry.status === "resolved" && entry.entry.source === "mcp") {
             score += 50;
+            hasExactOrMcpMatch = true;
+            matchedThisToken = true;
           }
         }
+        if (matchedThisToken && isSpecificToken(token)) specificMatchedCount += 1;
       }
-      return { def, score };
-    })
-    .filter((item) => item.score > 0)
+      if (tokens.length >= 2 && !hasExactOrMcpMatch && specificMatchedCount === 0) {
+        score = 0;
+      }
+      bestCoverage = Math.max(bestCoverage, specificMatchedCount);
+      return { def, score, specificMatchedCount, hasExactOrMcpMatch };
+    });
+  const scored = matches
+    .filter(item => item.score > 0 && (terms.length !== 1 || tokens.length === 1 ||
+      item.hasExactOrMcpMatch || item.specificMatchedCount === bestCoverage))
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 

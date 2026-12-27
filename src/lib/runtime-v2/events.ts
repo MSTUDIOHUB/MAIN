@@ -148,6 +148,9 @@ export type RuntimeV2Event =
   | (RuntimeV2EventBase & {
       readonly type: "tool.completed";
       readonly diagnostic?: import("../commandDiagnostics").CommandDiagnostic;
+      /** Native content versions before/after the authorized foreground command. */
+      readonly commandArtifact?: { readonly path: string; readonly previousVersion: string; readonly version: string };
+      readonly commandObservation?: import("./commandObservation").CommandObservation;
       readonly isolatedTest?: import("../isolatedTest").IsolatedTestReceipt;
       readonly executionContractReceipt?: import("./executionContract").RuntimeV2ExecutionContractReceipt;
       /** Exact bounded model-facing receipt; replay restores the paired transcript. */
@@ -158,6 +161,10 @@ export type RuntimeV2Event =
       readonly status: "succeeded" | "failed" | "blocked";
       readonly effectKind?: RuntimeV2ToolEffectKind;
       readonly operationName?: string;
+      readonly mainOperation?: import("../mainOperations").MainOperationReceipt;
+      readonly sessionResults?: readonly import("../mainOperations").MainResultReceipt[];
+      /** A live request for user input never settles the delegated run. */
+      readonly sessionWaits?: readonly import("../mainOperations").MainSessionRun[];
       /** Fingerprint of an attempted command's failure for recovery only. */
       readonly diagnosticVersion?: string;
       readonly editorConsole?: import("./editorConsoleEvidence").RuntimeV2EditorConsoleEvidence;
@@ -207,6 +214,7 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "validation.completed";
+      readonly commandScope?: import("../validationContract").CommandValidationScope;
       readonly diagnostic?: import("../commandDiagnostics").CommandDiagnostic;
       readonly modelContent?: string;
       readonly run: RuntimeV2RunIdentity;

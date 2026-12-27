@@ -4,8 +4,8 @@ import { normalizeValidationWorkspaceCwd } from "../validationContract";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets, scheduledCommandsByKey } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import { sameRuntimeV2File } from "./fileIdentity";
-import { legacyTaskNamesCommand } from "./turnTaskCommands";
-import { readSourcePaths } from "./turnTaskEvidence";
+import { abbreviatedTaskCommand, legacyTaskNamesCommand } from "./turnTaskCommands";
+import { taskSourceIndex, inspectionCoverage, type TaskSourceIndex } from "./turnTaskTargets";
 import { pendingTurnTaskTargets, taskChangeTargets, type latestTurnTaskReceipt, type RuntimeV2TurnTaskItem } from "./turnTaskReceipt";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 
@@ -77,6 +77,7 @@ function hasStaleCommandRun(
 export function annotateTurnTaskReasons(input: {
   readonly aggregate: TurnAggregateV1;
   readonly tasks: readonly RuntimeV2TurnTaskItem[];
+  readonly sources?: TaskSourceIndex;
   readonly submitted?: ReturnType<typeof latestTurnTaskReceipt>;
   readonly language: "zh" | "en";
 }): RuntimeV2TurnTaskItem[] {
@@ -86,10 +87,9 @@ export function annotateTurnTaskReasons(input: {
     aggregate.run?.status === "completed" ||
     Boolean(aggregate.terminalOutcome);
 
-  if (!tasks.some((task) => task.status !== "completed" && task.status !== "skipped" &&
-      (isTerminal || task.status === "failed" || task.status === "blocked"))) {
-    return [...tasks];
-  }
+  const showReason = (task: RuntimeV2TurnTaskItem) => task.status !== "completed" &&
+    (isTerminal || !["pending", "in_progress", "applied"].includes(task.status));
+  if (!tasks.some(showReason)) return [...tasks];
 
   const workspace = aggregate.turn.workspaceKey;
   const contract = deriveRuntimeV2ExecutionContract(aggregate);
@@ -103,12 +103,30 @@ export function annotateTurnTaskReasons(input: {
         latestMutationSequence: latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? null,
       };
   const settled = [...coverage.committedTargets, ...coverage.satisfiedAbsentTargets];
-  const sources = readSourcePaths(aggregate);
+  const sources = input.sources ?? taskSourceIndex(aggregate);
   const resultKind = aggregate.terminalOutcome?.resultKind;
 
   return tasks.map((task): RuntimeV2TurnTaskItem => {
-    if (task.status === "completed" || task.status === "skipped") return task;
-    if (!isTerminal && task.status !== "failed" && task.status !== "blocked") return task;
+    if (!showReason(task)) return task;
+    const explain = (reasonCode: RuntimeV2TurnTaskItem["reasonCode"], statusReason: string) => ({ ...task, reasonCode, statusReason });
+    if (task.status === "no_change") return explain("no_change", task.reason!);
+    if (task.status === "skipped") return task.reason ? explain("skipped", task.reason) : task;
+    if (task.status === "canceled") return explain("canceled", zh ? "本轮已停止，未继续执行" : "Turn stopped before this task finished");
+    if ((task.status === "blocked" || task.status === "failed") && task.reason) return explain(task.status, task.reason);
+    if (task.reasonCode === "unverified") return explain("unverified", zh
+      ? "仅有清单自述，尚未关联读取、修改或命令回执" : "Reported complete without linked read, edit or command receipts.");
+    if (task.evidenceIds || abbreviatedTaskCommand(task.command)) return explain("missing_receipt", zh
+      ? "尚未匹配当前版本的完整命令回执" : "No complete set of current command receipts matched.");
+    if (task.kind === "inspect" && (task.targets?.length || task.directories?.length)) {
+      const { unread, openScopes, inspected } = inspectionCoverage(task, sources);
+      const parts = [
+        inspected && (zh ? `已读取 ${inspected} 个文件` : `Read ${inspected} file${inspected === 1 ? "" : "s"}`),
+        !!unread.length && (zh ? `尚未读取 ${formatTargetLabels(unread, language)}` : `Still unread — ${formatTargetLabels(unread, language)}`),
+        !!openScopes.length && (zh ? `${formatTargetLabels(openScopes, language)}/ 的检查范围待确认`
+          : `Coverage unconfirmed for ${formatTargetLabels(openScopes, language)}/`),
+      ].filter(Boolean);
+      if (parts.length) return explain(inspected ? "inspection_partial" : "missing_reads", parts.join(zh ? "，" : " · "));
+    }
 
     // 1. Change task with unedited targets
     const changeTargets = taskChangeTargets(task);
@@ -126,16 +144,24 @@ export function annotateTurnTaskReasons(input: {
         if (removedFromContract) {
           return {
             ...task,
+            reasonCode: "scope_changed",
             statusReason: zh
               ? `目标文件未修改（已从执行契约移除）：${names}`
               : `Target not modified (removed from execution contract): ${names}`,
           };
         }
+        const stale = missing.filter(path => sources.sources.has(path) && !sources.currentReads.has(path));
+        if (stale.length && task.status !== "partial") {
+          const changed = formatTargetLabels(stale, language);
+          return explain("stale_read", zh ? "读取后内容已变化，需复核 " + changed
+            : "Changed since inspection, review again — " + changed);
+        }
         const allInspected = missing.every((path) =>
-          sources.some((source) => sameRuntimeV2File(source, path, workspace)),
+          sources.sources.has(path),
         );
         return {
           ...task,
+          reasonCode: allInspected ? "inspected_unchanged" : "missing_edits",
           statusReason: allInspected
             ? (zh ? `已检查但未修改目标文件：${names}` : `Inspected target was not modified: ${names}`)
             : (zh ? `未修改目标文件：${names}` : `Target file was not modified: ${names}`),
@@ -147,22 +173,9 @@ export function annotateTurnTaskReasons(input: {
     if (task.status === "applied") {
       return {
         ...task,
+        reasonCode: "unverified",
         statusReason: zh ? "代码已修改，但尚未完成最终验证" : "Changes applied, awaiting final verification",
       };
-    }
-
-    // 3. Inspect task with unread targets
-    if (task.kind === "inspect" && task.targets?.length) {
-      const unread = task.targets.filter(
-        (path) => !sources.some((source) => sameRuntimeV2File(source, path, workspace)),
-      );
-      if (unread.length > 0) {
-        const names = formatTargetLabels(unread, language);
-        return {
-          ...task,
-          statusReason: zh ? `未读取目标文件：${names}` : `Target file was not read: ${names}`,
-        };
-      }
     }
 
     // 4. Compile / verify / command task
@@ -171,6 +184,7 @@ export function annotateTurnTaskReasons(input: {
       if (task.status === "failed") {
         return {
           ...task,
+          reasonCode: task.status,
           statusReason: cmd
             ? (zh ? `命令执行失败：${cmd}` : `Command failed: ${cmd}`)
             : (zh ? "验证检查未通过" : "Verification check failed"),
@@ -179,23 +193,25 @@ export function annotateTurnTaskReasons(input: {
       if (task.status === "blocked") {
         return {
           ...task,
+          reasonCode: task.status,
           statusReason: cmd
             ? (zh ? `检查受阻：${cmd}` : `Check blocked: ${cmd}`)
             : (zh ? "验证环境不可用或检查受阻" : "Verification check is blocked or unavailable"),
         };
       }
-      if (coverage.pendingTargets.length > 0) {
+      if (!task.command && coverage.pendingTargets.length > 0) {
         return {
           ...task,
           statusReason: zh
-            ? "前置修改尚未全部完成，未执行验证"
-            : "Skipped verification because earlier edits remain pending",
+            ? "前置修改尚未全部完成，缺少相应验证回执"
+            : "Some edits are pending and their verification is unconfirmed",
         };
       }
       if (task.command) {
         const stale = hasStaleCommandRun(aggregate, task.command, task.cwd, coverage.latestMutationSequence);
         return {
           ...task,
+          reasonCode: stale ? "stale_validation" : "not_run",
           statusReason: stale
             ? (zh ? `最新修改后未重新执行：${cmd}` : `Not re-run after latest edit: ${cmd}`)
             : (zh ? `未执行命令：${cmd}` : `Command was not run: ${cmd}`),
@@ -233,6 +249,7 @@ export function annotateTurnTaskReasons(input: {
     if (resultKind === "success") {
       return {
         ...task,
+        reasonCode: "missing_receipt",
         statusReason: task.kind === "change"
           ? (zh ? "未检测到对应的文件修改或产物回执" : "No matching file change or artifact receipt recorded")
           : (zh ? "缺少对应的完成回执" : "No completion receipt recorded"),

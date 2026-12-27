@@ -1,6 +1,5 @@
 import type { AttachedFile } from "../lib/attachments";
 import type { SkillCatalogSnapshot } from "../lib/agentSkills";
-import type { FeishuRemoteContext } from "../lib/remoteContextTypes";
 import type { CommandDirective, ResolvedRunIntent } from "../lib/runIntent";
 import type { SubmissionRuntimeContext } from "../lib/submissionRuntimeContracts";
 import type { PlanExecutionRunProvenance } from "../lib/planExecutionProvenance";
@@ -37,7 +36,6 @@ export interface CreateSubmitRuntimeContextInput {
   options: unknown;
   attachedFilesSnapshot: Array<AttachedFile | string>;
   mentionSnapshot: string[];
-  remoteFeishu: FeishuRemoteContext | undefined;
   workspaceTree: string | null;
   workspaceInstructionContext?: string;
   planPurpose?: "plan" | "rules";
@@ -94,7 +92,6 @@ export function createSubmitRuntimeContext(
     options: input.options,
     attachedFilesSnapshot: input.attachedFilesSnapshot,
     mentionSnapshot: input.mentionSnapshot,
-    remoteFeishu: input.remoteFeishu,
     workspaceTree: input.workspaceTree,
     workspaceInstructionContext: String(
       input.workspaceInstructionContext || "",

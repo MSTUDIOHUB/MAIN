@@ -172,13 +172,6 @@
           "title": "技能与协议包",
           "sidebarTitle": "技能与协议",
           "description": "在 MAIN 添加和管理技能，在消息里按需选用。"
-        },
-        {
-          "slug": "feishu-remote-control",
-          "path": "feishu-remote-control.md",
-          "title": "飞书远程控制",
-          "sidebarTitle": "飞书远程控制",
-          "description": "通过飞书机器人发送任务并远程审批。"
         }
       ]
     },
@@ -193,7 +186,7 @@
           "path": "settings-reference.md",
           "title": "设置参考",
           "sidebarTitle": "设置参考",
-          "description": "快速找到设置页中的模型、主题、MCP、飞书和数据入口。"
+          "description": "快速找到设置页中的模型、主题、MCP和数据入口。"
         },
         {
           "slug": "tools-reference",

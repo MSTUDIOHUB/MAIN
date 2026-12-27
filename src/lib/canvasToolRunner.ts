@@ -6,6 +6,7 @@ import {
 } from "./canvasBoard";
 import { collectUpstreamContext, type CanvasUpstreamContext } from "./canvasGraph";
 import { resolveCanvasStreamSettings } from "./canvasRunner";
+import { getFileMetadata } from "./ipc";
 import {
   executeMcpTool,
   getMcpToolRemoteName,
@@ -251,8 +252,8 @@ async function resolveArtifact(
 
   // An MCP result is not permission to read a local file outside the project.
   try {
-    const getFileMetadata = deps?.getFileMetadata ?? (await import("./ipc")).getFileMetadata;
-    await getFileMetadata(relative, workspace);
+    const metadata = deps?.getFileMetadata ?? getFileMetadata;
+    await metadata(relative, workspace);
     return { kind: "file", path: relative, title: canvasFileTitle(relative) };
   } catch {
     return null;

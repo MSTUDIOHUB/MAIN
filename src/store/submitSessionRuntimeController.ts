@@ -1,3 +1,4 @@
+import type { AppConfig } from "../lib/appTypes";
 import {
   reconcilePlanTaskCompletion,
   type ConversationTurn,
@@ -77,7 +78,7 @@ export interface SubmitSessionRuntimeControllerState<TRuntime extends object>
   currentTurnState: unknown;
   config: {
     workflowMode: LegacyWorkflowMode;
-  };
+  } & Partial<Pick<AppConfig, "local" | "cloud" | "activeProfile" | "activeCloudServerId" | "cloudExperimentalLoginEnabled">>;
 }
 
 export interface SubmitSessionRuntimeControllerInput<
@@ -126,6 +127,16 @@ export function createSubmitSessionRuntimeController<
   let sessionSet!: (patchOrUpdater: SubmitSessionPatchInput<TState>) => void;
   let sessionGet!: () => TState;
   const nowMs = input.nowMs || Date.now;
+  // A tool may change the global defaults. Keep the admitted provider and
+  // its protocol stable for all subsequent requests in this run. This is a
+  // read-only view; never persist it or freeze permission and stop state.
+  const config = input.get().config;
+  const provider = config.activeProfile === "local" && config.local
+    ? { activeProfile: config.activeProfile, local: { ...config.local } }
+    : config.activeProfile === "cloud" && config.cloud
+      ? { activeProfile: config.activeProfile, activeCloudServerId: config.activeCloudServerId,
+          cloudExperimentalLoginEnabled: config.cloudExperimentalLoginEnabled, cloud: { ...config.cloud } }
+      : {};
 
   const sessionSetConversationTurnStatus = (targetTurnId: string, status: ConversationTurnStatus) =>
     sessionSet((s) => ({
@@ -447,6 +458,7 @@ export function createSubmitSessionRuntimeController<
     normalizePatch: input.normalizePatch,
     decorateScopedState: (scoped) => ({
       ...scoped,
+      config: { ...scoped.config, ...provider },
       setConversationTurnStatus: sessionSetConversationTurnStatus,
       updateConversationTurn: sessionUpdateConversationTurn,
       setConversationTurnSummary: sessionSetConversationTurnSummary,
@@ -461,12 +473,11 @@ export function createSubmitSessionRuntimeController<
       openPlanWorkspacePanel: sessionOpenPlanWorkspacePanel,
       closeRightPanel: () =>
         sessionSet({ showPlanPanel: false, showDiff: false, showTerminal: false } as Partial<TState>),
-      startNewTurn: (remoteFeishu: unknown) =>
+      startNewTurn: () =>
         sessionSet({
           currentTurnState: {
             ...input.createDefaultCurrentTurnState(),
             turnId: String(nowMs()),
-            ...(remoteFeishu ? { remoteFeishu } : {}),
           },
         } as Partial<TState>),
       getCurrentRunIntent: () => {

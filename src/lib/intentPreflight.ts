@@ -1,3 +1,5 @@
+import { ASSIGNED_TASK_FORMAT, ASSIGNED_TASK_INSTRUCTIONS, INTENT_DECISION_FORMAT, INTENT_DECISION_INSTRUCTIONS, projectRepairedDecision } from "./intentDecisionSchema";
+import { MAIN_OPERATION_INTENTS, parseMainOperations } from "./mainOperations";
 import { normalizeCloudProtocol, normalizeLocalToolProtocol, resolveEffectiveCloudApiFormat } from "./cloudProtocol";
 import { supportsOpenAiReasoningControl } from "./openAiChatReplay";
 import { resolveJsonObjectOutputOptions, streamChatCompletion, type StreamResult, type StreamSettings, type StreamedToolCall } from "./streaming";
@@ -5,6 +7,7 @@ import {
   excerptInvestigationFindings,
   getIntentPolicy,
   SEMANTIC_ANSWER_FORMATS,
+  SEMANTIC_WORK_TYPES,
   type IntentPreflightResult,
   type PlanContinuationCandidate,
   type PlanContinuationDecision,
@@ -25,7 +28,7 @@ import { classifyProviderRequestFailure } from "./providerRequestFailure";
 import type { ProviderUsageOwner } from "./providerTokenUsage";
 
 type PreflightConfig = Pick<AppConfig, "activeProfile" | "local" | "cloud" | "cloudExperimentalLoginEnabled">;
-type DiagnosticField = "result" | "semantic" | "semantic.objective" | "semantic.workType" | "semantic.answerFormat" |
+type DiagnosticField = "mainOperations" | "result" | "semantic" | "semantic.objective" | "semantic.workType" | "semantic.answerFormat" |
   "semantic.requiredCapabilities" | "semantic.forbiddenCapabilities" | "semantic.approvalRequiredCapabilities" | "planContinuation" | "confidence" | "needsUserChoice" | "question" |
   "settings.baseUrl" | "settings.model";
 const DIAGNOSTIC_FINISH_REASONS = ["stop", "length", "tool_calls", "function_call", "content_filter"] as const;
@@ -93,7 +96,7 @@ function normalizeSemanticIntent(raw: unknown, onInvalid?: (field: DiagnosticFie
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalid("semantic");
   const value = raw as Record<string, unknown>;
   if (typeof value.objective !== "string" || !value.objective.trim()) return invalid("semantic.objective");
-  if (!["answer", "investigate", "implement", "operate", "plan"].includes(value.workType as string)) return invalid("semantic.workType");
+  if (!SEMANTIC_WORK_TYPES.includes(value.workType as SemanticTaskIntent["workType"])) return invalid("semantic.workType");
   if (!SEMANTIC_ANSWER_FORMATS.includes(value.answerFormat as SemanticTaskIntent["answerFormat"])) return invalid("semantic.answerFormat");
   const requiredCapabilities = normalizeCapabilities(value.requiredCapabilities);
   const forbiddenCapabilities = normalizeCapabilities(value.forbiddenCapabilities);
@@ -147,10 +150,21 @@ export function normalizePreflightResult(
   if (!semantic) return null;
   // Ground excerpts, paths and clarification evidence in the same prose the model saw.
   const { text: currentInput } = decodeSkillDraft(rawInput);
+  const declared = candidate.mainOperations ?? (candidate.semantic as Record<string, unknown>).mainOperations;
+  if (declared != null) {
+    const goals = parseMainOperations(declared, currentInput);
+    if (!goals || (goals.length && semantic.workType !== "operate")) return invalid("mainOperations");
+    if (goals.length) {
+      semantic.mainOperations = goals;
+      if (!semantic.requiredCapabilities.includes("external_interaction")) {
+        semantic.requiredCapabilities = [...semantic.requiredCapabilities, "external_interaction"];
+      }
+    }
+  }
   const planExcerpt = typeof candidate.planRequestExcerpt === "string" && candidate.planRequestExcerpt.trim();
   const explicitPlanRequest = !!planExcerpt && currentInput.includes(planExcerpt);
   const required = semantic.requiredCapabilities;
-  const operation = semanticOperationKind(semantic.workType, required);
+  const operation = semantic.mainOperations?.length ? "mcp" : semanticOperationKind(semantic.workType, required);
   const operationRequired = operation !== "none";
   const inferredIntent = semantic.workType === "plan"
     ? explicitPlanRequest ? "plan" : required.includes("workspace_read") ? "analyze" : "respond"
@@ -267,6 +281,7 @@ interface FirstResponseContext {
 
 export async function runIntentPreflight(params: {
   firstResponse?: FirstResponseContext;
+  delegatedRequest?: boolean;
   fullAccess?: boolean;
   input: string;
   language: "zh" | "en";
@@ -317,12 +332,16 @@ export async function runIntentPreflight(params: {
       first && buildRuntimeLanguageDirective(first.replyLanguage),
     ].filter(Boolean).join("\n");
     let correction = "";
+    const boundWorker = params.delegatedRequest && params.config.activeProfile === "local" && !!options.responseFormat;
+    let repairDecision = false;
     let needsReasoningBudget = false;
     let dropResponseFormatOnRetry = false;
     // One shared recovery attempt. No failed output is replayed and neither
     // request carries tools. A transport or policy failure is never retried here.
     for (let attempt = 0; attempt < 2; attempt++) {
       const attemptOptions = (() => {
+        if (!attempt && boundWorker) return { ...options, responseFormat: ASSIGNED_TASK_FORMAT };
+        if (repairDecision) return { ...options, responseFormat: INTENT_DECISION_FORMAT };
         if (attempt > 0 && dropResponseFormatOnRetry && "responseFormat" in options) {
           const { responseFormat: _responseFormat, ...rest } = options;
           return rest;
@@ -330,7 +349,8 @@ export async function runIntentPreflight(params: {
         return options;
       })();
       const result = await streamChatCompletion([
-        { role: "system", content: [instructions, correction || firstResponseInstructions].filter(Boolean).join("\n") },
+        { role: "system", content: !attempt && boundWorker ? ASSIGNED_TASK_INSTRUCTIONS :
+          repairDecision ? INTENT_DECISION_INSTRUCTIONS : [instructions, correction || firstResponseInstructions].filter(Boolean).join("\n") },
         { role: "user", content: userPrompt },
       ], settings, callbacks, params.signal, [], needsReasoningBudget ? 4096 : 512,
       { ...attemptOptions, ...(needsReasoningBudget ? { reasoningOnlyCharLimit: 12_000 } : {}) });
@@ -340,7 +360,8 @@ export async function runIntentPreflight(params: {
       if (result.protocolViolation) return reject("protocol_violation", undefined, result);
       if (result.toolCalls?.length) return reject("unexpected_tool_calls", undefined, result);
       if (!attempt && result.finishReason === "length" &&
-          (first && result.content.trim() || !result.content.trim() && result.reasoningContent?.trim())) {
+          ((first || boundWorker) && result.content.trim() || !result.content.trim() && result.reasoningContent?.trim())) {
+        dropResponseFormatOnRetry = !!boundWorker;
         needsReasoningBudget = !result.content.trim();
         correction = "Return just the decision. Omit directAnswer and firstReads.";
         continue;
@@ -350,14 +371,23 @@ export async function runIntentPreflight(params: {
       let invalid: DiagnosticField | undefined;
       try { raw = JSON.parse(result.content.trim()); }
       catch { if (attempt) return reject("invalid_json", undefined, result); }
+      if (repairDecision) raw = projectRepairedDecision(raw);
       const intent = raw === undefined ? null : normalizePreflightResult(raw, params.language, params.explicitIntent,
         field => { invalid = field; }, params.input, planContinuationCandidates, params.previousInvestigation?.turnId);
       if (!intent) {
         if (attempt) return reject("invalid_result", invalid, result);
         if (params.config.activeProfile === "local" && options.responseFormat) {
-          dropResponseFormatOnRetry = true;
+          // A valid object with missing decision fields benefits from a
+          // grammar. Malformed JSON instead retries without native format.
+          // Never discard questions, plan linkage or explicit target evidence.
+          repairDecision = !!raw && typeof raw === "object" && !Array.isArray(raw) &&
+            (invalid === "mainOperations" || (invalid === "semantic" &&
+              ["mainOperations", "requiredCapabilities", "workType", "firstReads"].some(field => field in raw))) &&
+            !planContinuationCandidates.length && !params.previousInvestigation && !params.delegatedRequest &&
+            !["clarification", "planRequestExcerpt", "conditionalTargets", "documentTargets"].some(field => field in raw);
+          dropResponseFormatOnRetry = !repairDecision;
         }
-        correction = `Correct ${invalid || "JSON"}. Return {"semantic":{...}} with all six fields. Use a short title without quotations.`;
+        correction = `Correct ${invalid || "JSON"}. Return {"semantic":{...}} with all six fields. Use a short title without quotations.${invalid === "mainOperations" ? " Include mainOperations beside semantic, with source set to currentRequest, without paraphrasing or repeating it. Never make up ids or excerpts." : ""}`;
         continue;
       }
       if (!first || attempt || intent.semantic.clarification || intent.planContinuation) return intent;
@@ -398,6 +428,13 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     ...(params.fullAccess ? [
       "This session has Full Access. Local file tasks are available even without an open project. Use workspace_read for local inspection, workspace_write for requested file edits, and operate with command for tasks requiring shell commands. Keep explicit read-only constraints.",
     ] : []),
+    ...(params.delegatedRequest ? [
+      "This conversation is already the designated worker. The parent owns session creation, naming, controls, monitoring and final reporting. Classify only the assigned workspace work and its limitations. No MAIN operations are available to this worker.",
+    ] : [
+      `To control MAIN itself, use workType="operate", requiredCapabilities=["external_interaction"] and top-level mainOperations, one object per requested outcome. Each needs "operation" from [${MAIN_OPERATION_INTENTS.join(", ")}] and "source":"currentRequest" to reference the original instead of repeating it. Omit mainOperations for questions, negation, examples, or editing MAIN code.`,
+      'For new_session always include mode. Use "empty" for a blank conversation (activate=true to open, false to stay here). Use "analyze" if a new agent should investigate or answer, "execute" for changes or commands. Opening a new chat never requires switch_session. Include only existing sessionIds given explicitly.',
+      'For either worker mode and send_workspace_session_message include task (exact user words assigning work, excluding creation and title), mode and waitForResult (true to wait or report the result, false for launch only). Keep the original language. Do not assign the setup request itself.',
+    ]),
     "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt. Use canvas for requested interactive visuals.",

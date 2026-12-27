@@ -131,14 +131,21 @@ export function runtimeDecisionAnchorIndices(
       if (options.pruneStaleExamplesForAlternativeRecovery) break;
     }
   }
+  const latestContextAnchorByKey = new Map<string, number>();
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]!;
     if (
       message.role === "system" &&
       anchorMessageText(message).startsWith(RUNTIME_V2_CONTEXT_ANCHOR_PREFIX)
     ) {
-      selected.add(index);
+      const text = anchorMessageText(message);
+      const newline = text.indexOf("\n");
+      const header = newline >= 0 ? text.slice(0, newline) : text;
+      latestContextAnchorByKey.set(header, index);
     }
+  }
+  for (const index of latestContextAnchorByKey.values()) {
+    selected.add(index);
   }
   return selected;
 }
@@ -148,10 +155,21 @@ function contextAnchorPrefix(key: string): string {
   return `${RUNTIME_V2_CONTEXT_ANCHOR_PREFIX} ${normalized || "context"}]`;
 }
 
+// Only an unsent tail may be coalesced. A subsequent retry or tool reply
+// must not mutate a message the provider has already cached.
+const sentTails = new WeakSet<AgentMessage>();
+export function hasSentProviderBoundary(message: AgentMessage) {
+  return sentTails.has(message);
+}
+export function markRuntimeV2AnchorSent(live: RuntimeV2LiveExecutionState) {
+  const tail = live.messages[live.messages.length - 1];
+  if (tail) sentTails.add(tail);
+}
+
 /**
  * Durable run context belongs in the same transcript as tool exchanges.
- * Replacing an anchor with the same semantic key keeps one canonical copy
- * without a parallel context store or an extra synthesized digest.
+ * Keep updates append-only (or replace in place when already at the tail)
+ * so earlier message indices stay stable and KV prefix caches remain warm.
  */
 export function upsertRuntimeV2ContextAnchor(
   live: RuntimeV2LiveExecutionState,
@@ -162,12 +180,23 @@ export function upsertRuntimeV2ContextAnchor(
 ): void {
   const prefix = contextAnchorPrefix(input.key);
   const content = `${prefix}\n${String(input.content || "").trim()}`.trim();
-  const existing = live.messages.findIndex((message) =>
-    message.role === "system" &&
-    typeof message.content === "string" &&
-    message.content.startsWith(prefix)
-  );
+  let lastExisting = -1;
+  for (let index = live.messages.length - 1; index >= 0; index -= 1) {
+    const message = live.messages[index]!;
+    if (
+      message.role === "system" &&
+      typeof message.content === "string" &&
+      message.content.startsWith(prefix)
+    ) {
+      lastExisting = index;
+      break;
+    }
+  }
+  if (lastExisting >= 0 && live.messages[lastExisting]!.content === content) return;
   const message: AgentMessage = { role: "system", runtimeSystemOrigin: "main_runtime_v2", content };
-  if (existing >= 0) live.messages.splice(existing, 1);
+  if (lastExisting >= 0 && lastExisting === live.messages.length - 1 && !sentTails.has(live.messages[lastExisting]!)) {
+    live.messages[lastExisting] = message;
+    return;
+  }
   live.messages.push(message);
 }

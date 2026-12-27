@@ -67,29 +67,45 @@ export default function PlanDocumentCard({ reference, draft, language, inline, o
     } catch { if (continuationGeneration.current === current) setCompletionError(true); }
     finally { if (continuationGeneration.current === current) setCompleting(false); }
   };
-  const buttonClass = "rounded border px-2 py-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
-  const buttonStyle = { borderColor: "var(--surface-border)", outlineColor: "var(--surface-text)" };
+  const buttonClass = "inline-flex min-h-[30px] items-center justify-center rounded-[8px] border px-2.5 text-[12px] font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
+  const buttonStyle = { borderColor: "var(--surface-border)", outlineColor: "var(--accent-light)" };
   const displayMarkdown = (content: string) => draft ? formatSavedPlanDraftForDisplay(content, draft) : content;
+  const showCardHeader = !inline || (reference.kind === "rules_draft" && !!onReviewRules);
+  const inlineNoticeStyle = {
+    borderBottom: "1px solid var(--surface-border-soft)",
+    borderLeft: draft ? "2px solid color-mix(in srgb, #d97706 72%, var(--surface-border))" : undefined,
+    background: draft ? "color-mix(in srgb, #d97706 6%, transparent)" : "color-mix(in srgb, var(--surface-2) 45%, transparent)",
+    color: "var(--surface-text)",
+  };
   return <>
-    <div data-testid="plan-document-card" data-plan-readiness={draft ? "draft" : "document"} className="mt-3 rounded-lg border px-3 py-2 text-left text-xs" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text)", background: "var(--surface-1)" }}>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="min-w-0 flex-1 truncate">{reference.title} · v{reference.revision}</span>
-        {!inline && (
-          <button type="button" className={buttonClass} style={buttonStyle} onClick={() => void open()}>{zh ? "查看文档" : "View document"}</button>
-        )}
-        {reference.kind === "rules_draft" && onReviewRules && <button type="button" className={buttonClass} style={buttonStyle} onClick={onReviewRules}>{zh ? "审阅项目规则" : "Review project rules"}</button>}
-      </div>
-      {draft && <div data-testid="plan-draft-diagnostics" className="mt-2 border-t pt-2" style={{ borderColor: "var(--surface-border)" }}>
-        <strong>{zh ? "草稿 · 待补全验证" : "Draft · validation needed"}</strong>
-        <ul className="mt-1 list-disc space-y-1 pl-4">{formatPlanSubmissionDiagnostics(draft.diagnostics, language).map(copy => <li key={copy}>{copy}</li>)}</ul>
+    <div
+      data-testid="plan-document-card"
+      data-plan-readiness={draft ? "draft" : "document"}
+      className={inline
+        ? "px-4 py-3 text-left text-[12px]"
+        : "mt-3 rounded-lg border px-3 py-2.5 text-left text-xs"}
+      style={inline ? inlineNoticeStyle : { borderColor: "var(--surface-border)", color: "var(--surface-text)", background: "var(--surface-1)" }}
+    >
+      {showCardHeader && (
+        <div className="flex flex-wrap items-center gap-2">
+          {!inline && <span className="min-w-0 flex-1 truncate">{reference.title} · v{reference.revision}</span>}
+          {!inline && (
+            <button type="button" className={`${buttonClass} hover:bg-[var(--surface-3)]`} style={buttonStyle} onClick={() => void open()}>{zh ? "查看文档" : "View document"}</button>
+          )}
+          {reference.kind === "rules_draft" && onReviewRules && <button type="button" className={`${buttonClass} hover:bg-[var(--surface-3)]`} style={buttonStyle} onClick={onReviewRules}>{zh ? "审阅项目规则" : "Review project rules"}</button>}
+        </div>
+      )}
+      {draft && <div data-testid="plan-draft-diagnostics" className={showCardHeader ? "mt-2 border-t pt-2" : ""} style={{ borderColor: "var(--surface-border-soft)" }}>
+        <strong className="text-[var(--surface-text-strong)]">{zh ? "草稿 · 待补全验证" : "Draft · validation needed"}</strong>
+        <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[var(--surface-text)]">{formatPlanSubmissionDiagnostics(draft.diagnostics, language).map(copy => <li key={copy}>{copy}</li>)}</ul>
         {onCompleteValidation && <>
-          <p className="mt-2 opacity-80">{zh ? "MAIN 可根据原始要求和项目文件补全验证方式。你也可以补充验收要求，完善后再审阅计划。" : "MAIN can derive checks from your request and project files. You can also add criteria before reviewing the revised plan."}</p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <button type="button" className={`${buttonClass} theme-plan-primary`} style={buttonStyle}
+          <p className="mt-2 text-[var(--surface-text-muted)]">{zh ? "可由 MAIN 自动补全检查，或手动补充验收要求。" : "Ask MAIN to derive checks, or add your own acceptance criteria."}</p>
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            <button type="button" className={`${buttonClass} theme-plan-primary border-transparent`} style={buttonStyle}
               disabled={completing || continuationDisabled || !!supplement.trim()} onClick={() => void completeValidation()}>
               {zh ? "请 MAIN 继续核实" : "Ask MAIN to investigate"}
             </button>
-            <button type="button" className={buttonClass} style={buttonStyle} disabled={completing || continuationDisabled}
+            <button type="button" className={`${buttonClass} hover:bg-[var(--surface-3)]`} style={buttonStyle} disabled={completing || continuationDisabled}
               aria-expanded={showSupplement} aria-controls={supplementId} onClick={() => setShowSupplement(!showSupplement)}>
               {zh ? "补充验收要求" : "Add acceptance criteria"}
               {!showSupplement && supplement.trim() && (zh ? "（未提交）" : " (unsent)")}
@@ -97,19 +113,19 @@ export default function PlanDocumentCard({ reference, draft, language, inline, o
           </div>
         </>}
       </div>}
-      {draft && showSupplement && <form id={supplementId} className="mt-3 space-y-2" onSubmit={event => {
+      {draft && showSupplement && <form id={supplementId} className="mt-3 space-y-2 border-t pt-3" style={{ borderColor: "var(--surface-border-soft)" }} onSubmit={event => {
         event.preventDefault();
         const answer = supplement.trim();
         if (answer) void completeValidation(answer);
       }}>
-        <label htmlFor={`${supplementId}-answer`} className="block font-semibold">{zh ? "你希望如何确认结果达标？" : "How should we check the result?"}</label>
-        <p id={`${supplementId}-hint`} className="opacity-80">{zh ? "可以描述预期结果、人工检查步骤或已有测试，也可以说明是否同意新增自动检查。" : "Describe the expected result, a manual check, or an existing test. You can also say whether MAIN may add an automated check."}</p>
+        <label htmlFor={`${supplementId}-answer`} className="block font-medium text-[var(--surface-text-strong)]">{zh ? "你希望如何确认结果达标？" : "How should we check the result?"}</label>
+        <p id={`${supplementId}-hint`} className="text-[var(--surface-text-muted)]">{zh ? "描述预期结果、人工检查步骤或已有测试。" : "Describe the expected result, manual check, or existing test."}</p>
         <textarea id={`${supplementId}-answer`} aria-describedby={`${supplementId}-hint`} rows={3} value={supplement} autoFocus
           onChange={event => setSupplement(event.target.value)} disabled={completing || continuationDisabled}
-          className="w-full rounded border px-2 py-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
-          style={{ ...buttonStyle, background: "var(--surface-1)", color: "var(--surface-text)" }} />
+          className="w-full rounded-[8px] border px-2.5 py-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1"
+          style={{ ...buttonStyle, background: "var(--surface-0)", color: "var(--surface-text)" }} />
         <div className="flex flex-wrap gap-2">
-          <button type="submit" className={`${buttonClass} theme-plan-primary`} style={buttonStyle} disabled={!supplement.trim() || completing || continuationDisabled}>
+          <button type="submit" className={`${buttonClass} theme-plan-primary border-transparent`} style={buttonStyle} disabled={!supplement.trim() || completing || continuationDisabled}>
             {completing ? (zh ? "正在核对…" : "Checking…") : (zh ? "提交并继续" : "Submit & continue")}
           </button>
         </div>

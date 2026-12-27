@@ -7,6 +7,7 @@ import { decodeSkillDraft, displaySkillMentions } from "../../src/lib/skillMenti
 import { CopyButton, MarkdownView, UserText } from "./MarkdownView";
 import { transcriptRows } from "./timelineModel";
 import { TurnActivity } from "./TurnActivity";
+import { RemoteValidationVisualCard } from "./ValidationVisualCard";
 import { ownerKey, type useRemoteSession } from "./useRemoteSession";
 import "./timeline.css";
 import "./turn-tasks.css";
@@ -197,6 +198,14 @@ export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onAgents
           const live = snapshot.isGenerating && (activeTurnId && row.turnId ? row.turnId === activeTurnId : index === lastContent);
           return <TurnActivity key={"activity-" + row.blocks[0].id + "-" + query} blocks={row.blocks}
             {...{ zh, workspace, onOpenFile, more, onDiff, live }} searching={!!query} />;
+        }
+        if (row.kind === "visuals") {
+          return <RemoteValidationVisualCard
+            key={"visuals-" + row.blocks[0].id + "-" + row.blocks.length}
+            blocks={row.blocks}
+            language={snapshot.language}
+            onOpenFile={onOpenFile}
+          />;
         }
         const { block } = row;
         const text = block.content || "";

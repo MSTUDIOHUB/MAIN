@@ -1,10 +1,6 @@
-export type TurnTaskChecklistStatus =
-  | "completed"
-  | "applied"
-  | "in_progress"
-  | "pending"
-  | "failed"
-  | "blocked";
+import type { RuntimeV2TurnTaskStatus } from "../runtime-v2/turnTaskReceipt";
+
+export type TurnTaskChecklistStatus = RuntimeV2TurnTaskStatus;
 
 export type TurnTaskValidationStatus = "none" | "user" | "browser";
 
@@ -33,32 +29,46 @@ export interface TurnTaskProgressModel {
   inProgressCount: number;
   failedCount: number;
   blockedCount: number;
+  partialCount: number;
+  attentionCount: number;
+  skippedCount: number;
+  canceledCount: number;
+  noChangeCount: number;
   progressPercent: number;
   overallStatus: TurnTaskChecklistStatus;
 }
 
-export function formatTurnTaskDetail(model: TurnTaskProgressModel, language: "zh" | "en") {
+export function formatTurnTaskDetail(model: TurnTaskProgressModel, language: "zh" | "en", includeCompleted = true) {
   const zh = language === "zh";
-  const { completedCount, appliedCount, failedCount, blockedCount } = model;
+  const { completedCount, appliedCount, failedCount, blockedCount, partialCount, attentionCount, skippedCount,
+    canceledCount, noChangeCount } = model;
   return [
-    completedCount > 0 && (zh ? `完成 ${completedCount}` : `${completedCount} done`),
+    includeCompleted && completedCount > 0 && (zh ? `完成 ${completedCount}` : `${completedCount} done`),
+    partialCount > 0 && (zh ? `部分完成 ${partialCount}` : `${partialCount} partial`),
+    attentionCount > 0 && (zh ? `待处理 ${attentionCount}` : `${attentionCount} need attention`),
     appliedCount > 0 && (zh ? `已写入 ${appliedCount}` : `${appliedCount} applied`),
     failedCount > 0 && (zh ? `失败 ${failedCount}` : `${failedCount} failed`),
     blockedCount > 0 && (zh ? `受阻 ${blockedCount}` : `${blockedCount} blocked`),
+    canceledCount > 0 && (zh ? `已停止 ${canceledCount}` : `${canceledCount} stopped`),
+    skippedCount > 0 && (zh ? `跳过 ${skippedCount}` : `${skippedCount} skipped`),
+    noChangeCount > 0 && (zh ? `无需修改 ${noChangeCount}` : `${noChangeCount} unchanged`),
   ].filter(Boolean).join(" · ");
 }
 
+const stateLabels: Partial<Record<TurnTaskChecklistStatus, [string, string]>> = {
+  applied: ["已写入", "Applied"], failed: ["失败", "Failed"], blocked: ["受阻", "Blocked"],
+  partial: ["部分完成", "Partial"], needs_attention: ["待处理", "Needs attention"],
+  no_change: ["无需修改", "No change needed"], skipped: ["已跳过", "Skipped"], canceled: ["已停止", "Stopped"],
+};
+
 export function turnTaskStateLabel(status: string, language: "zh" | "en") {
-  const zh = language === "zh";
-  if (status === "applied") return zh ? "已写入" : "Applied";
-  if (status === "failed") return zh ? "失败" : "Failed";
-  if (status === "blocked") return zh ? "受阻" : "Blocked";
-  return "";
+  return stateLabels[status as TurnTaskChecklistStatus]?.[language === "zh" ? 0 : 1] || "";
 }
 
 function normalizeExplicitTaskStatus(status: string): TurnTaskChecklistStatus {
   const value = String(status || "").toLowerCase();
-  if (value === "completed" || value === "done" || value === "skipped") return "completed";
+  if (value === "completed" || value === "done") return "completed";
+  if (value === "partial" || value === "skipped" || value === "canceled" || value === "no_change" || value === "needs_attention") return value;
   if (value === "applied") return "applied";
   if (value === "in_progress" || value === "running") return "in_progress";
   if (value === "failed" || value === "error") return "failed";
@@ -104,13 +114,14 @@ export function buildTurnTaskProgressModel(input: {
   const items: TurnTaskChecklistItem[] = tasks
     .map((task, idx) => {
       let status = normalizeExplicitTaskStatus(task.status);
-      if (status !== "completed" && status !== "applied" && currentPlanTaskId && task.id === currentPlanTaskId) {
+      if (!isTerminalTurnStatus && status === "pending" && currentPlanTaskId && task.id === currentPlanTaskId) {
         status = "in_progress";
       }
-      if (isTerminalTurnStatus && status === "in_progress") {
-        status = normalizedTurnStatus === "error" || normalizedTurnStatus === "failed"
-          ? "failed"
-          : "pending";
+      if (isTerminalTurnStatus && (status === "in_progress" || status === "pending")) {
+        if (normalizedTurnStatus === "canceled") status = "canceled";
+        else if (status === "in_progress" && ["error", "failed"].includes(normalizedTurnStatus)) status = "failed";
+        else if (status === "in_progress" && normalizedTurnStatus === "blocked") status = "blocked";
+        else status = "needs_attention";
       }
       return {
         id: String(task.id || idx + 1),
@@ -130,7 +141,12 @@ export function buildTurnTaskProgressModel(input: {
   const inProgressCount = items.filter((item) => item.status === "in_progress").length;
   const failedCount = items.filter((item) => item.status === "failed").length;
   const blockedCount = items.filter((item) => item.status === "blocked").length;
-  const progressPercent = totalCount > 0 ? Math.round(((completedCount + appliedCount) / totalCount) * 100) : 0;
+  const partialCount = items.filter(item => item.status === "partial").length;
+  const attentionCount = items.filter(item => item.status === "needs_attention").length;
+  const skippedCount = items.filter(item => item.status === "skipped").length;
+  const canceledCount = items.filter(item => item.status === "canceled").length;
+  const noChangeCount = items.filter(item => item.status === "no_change").length;
+  const progressPercent = totalCount > 0 ? Math.round(completedCount / totalCount * 100) : 0;
 
   let overallStatus: TurnTaskChecklistStatus = "pending";
   if (
@@ -151,6 +167,9 @@ export function buildTurnTaskProgressModel(input: {
     normalizedTurnStatus === "stopped_no_action"
   ) {
     overallStatus = "blocked";
+  } else if (attentionCount || partialCount || appliedCount || canceledCount || skippedCount || noChangeCount) {
+    overallStatus = attentionCount ? "needs_attention" : partialCount ? "partial" : appliedCount ? "applied"
+      : canceledCount ? "canceled" : skippedCount ? "skipped" : "no_change";
   } else if (totalCount > 0 && completedCount === totalCount) {
     overallStatus = "completed";
   }
@@ -164,6 +183,7 @@ export function buildTurnTaskProgressModel(input: {
     inProgressCount,
     failedCount,
     blockedCount,
+    partialCount, attentionCount, skippedCount, canceledCount, noChangeCount,
     progressPercent,
     overallStatus,
   };

@@ -69,7 +69,6 @@ function baseInput(overrides = {}) {
     options: { executionConsentGranted: true },
     attachedFilesSnapshot: ["README.md"],
     mentionSnapshot: ["src/App.tsx"],
-    remoteFeishu: { chatId: "chat-1" },
     workspaceTree: "[F] src/App.tsx",
     workspaceInstructionContext:
       "## AGENTS.md\nSource: AGENTS.md\nRun focused tests.",

@@ -30,7 +30,7 @@ button.message-file {
   min-height: 0;
   max-width: 100%;
   text-align: start;
-  color: var(--accent-light);
+  color: var(--accent-fg, var(--accent-light));
 }
 button.message-file .icon { width: 1em; height: 1em; margin-right: .25em; vertical-align: -.15em; }
 .md-panel { margin: .85em 0; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }

@@ -5,7 +5,6 @@ import type {
   ReasoningDisplayMode,
 } from "./cloudProtocol";
 import type { CloudProfileConfig, CloudServerConfig } from "./cloudServers";
-import type { ImAdaptersConfig } from "./imAdapters";
 import type {
   McpRoutingConfig,
   PromptLanguageStrategy,
@@ -102,7 +101,6 @@ export interface AppConfig {
   cloudServers: CloudServerConfig[];
   activeCloudServerId: string;
   cloudExperimentalLoginEnabled: boolean;
-  imAdapters: ImAdaptersConfig;
   webSearch: WebSearchAppConfig;
   workspace: string;
 }

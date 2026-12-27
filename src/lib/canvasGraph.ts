@@ -1,9 +1,34 @@
 import { createAttachedFileDescriptor, classifyAttachment, type AttachedFile } from "./attachments";
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "./canvasFileReference";
-import type { CanvasBoard, CanvasNode } from "./canvasBoard";
+import type { CanvasBoard, CanvasFileRange, CanvasNode } from "./canvasBoard";
 import { evaluateCanvas, frameSnapshot, isLocalNode, type LocalFrame } from "./canvasCompute";
 import { tableToJson, tableToMarkdown } from "./canvasTable";
-import type { CanvasAssetContent } from "./canvasStorage";
+import { readCanvasAssetContent, readCanvasImage, type CanvasAssetContent } from "./canvasStorage";
+import { readFile } from "./ipc";
+
+export const DEFAULT_MAX_NODE_CHARS = 12000;
+export const DEFAULT_MAX_TOTAL_CHARS = 48000;
+
+export interface CanvasUpstreamBudgetItem {
+  nodeId: string;
+  title: string;
+  kind: CanvasNode["kind"];
+  distance: number;
+  estimatedChars: number;
+  truncated: boolean;
+  droppedByBudget: boolean;
+  rangeLabel?: string;
+  isFileUnsliced?: boolean;
+}
+
+export interface CanvasUpstreamBudgetSummary {
+  items: CanvasUpstreamBudgetItem[];
+  totalEstimatedChars: number;
+  maxNodeChars: number;
+  maxTotalChars: number;
+  anyTruncated: boolean;
+  overBudget: boolean;
+}
 
 export interface CanvasUpstreamSource {
   nodeId: string;
@@ -47,16 +72,6 @@ export interface CollectUpstreamContextOptions {
   maxTotalChars?: number;
   maxImages?: number;
   deps?: Partial<CanvasContextDeps>;
-}
-
-async function resolveDeps(partial?: Partial<CanvasContextDeps>): Promise<CanvasContextDeps> {
-  if (partial?.readFile && partial.readCanvasImage && partial.readCanvasAssetContent) return partial as CanvasContextDeps;
-  const [ipc, storage] = await Promise.all([import("./ipc"), import("./canvasStorage")]);
-  return {
-    readFile: partial?.readFile ?? ipc.readFile,
-    readCanvasImage: partial?.readCanvasImage ?? storage.readCanvasImage,
-    readCanvasAssetContent: partial?.readCanvasAssetContent ?? storage.readCanvasAssetContent,
-  };
 }
 
 function compareNodes(a: CanvasNode, b: CanvasNode): number {
@@ -112,6 +127,42 @@ interface RawSource {
   workspaceFile?: AttachedFile;
 }
 
+/** Slices text by a 1-based inclusive line range, clamping to file bounds. */
+export function sliceFileContentByRange(
+  content: string,
+  range?: CanvasFileRange,
+): { text: string; totalLines: number; clampedStart: number; clampedEnd: number } {
+  const lines = content.split(/\r?\n/);
+  const totalLines = lines.length;
+  if (!range || range.startLine < 1 || range.endLine < range.startLine) {
+    return { text: content, totalLines, clampedStart: 1, clampedEnd: totalLines };
+  }
+  if (totalLines === 0) {
+    return { text: "", totalLines: 0, clampedStart: 1, clampedEnd: 0 };
+  }
+  if (range.startLine > totalLines) {
+    return { text: "", totalLines, clampedStart: totalLines, clampedEnd: totalLines };
+  }
+  const clampedStart = Math.max(1, range.startLine);
+  const clampedEnd = Math.min(range.endLine, totalLines);
+  return {
+    text: lines.slice(clampedStart - 1, clampedEnd).join("\n"),
+    totalLines,
+    clampedStart,
+    clampedEnd,
+  };
+}
+
+function formatTableContext(node: Extract<CanvasNode, { kind: "table" }>): string {
+  const md = tableToMarkdown(node);
+  const useMarkdownOnly = node.rows.length > 10 || md.length > 2000;
+  const parts = useMarkdownOnly
+    ? [`Table: ${node.title}`, "", md]
+    : [`Table: ${node.title}`, "", "```json", tableToJson(node), "```", "", md];
+  if (node.binding) parts.push("", `Bound workspace file: ${node.binding.path} (${node.binding.format})`);
+  return parts.join("\n");
+}
+
 async function readNodeSource(
   node: CanvasNode,
   workspace: string,
@@ -128,9 +179,7 @@ async function readNodeSource(
       return markdown ? { text: markdown } : null;
     }
     case "table": {
-      const parts = [`Table: ${node.title}`, "", "```json", tableToJson(node), "```", "", tableToMarkdown(node)];
-      if (node.binding) parts.push("", `Bound workspace file: ${node.binding.path} (${node.binding.format})`);
-      return { text: parts.join("\n") };
+      return { text: formatTableContext(node) };
     }
     case "web": {
       const markdown = node.markdown.trim();
@@ -162,8 +211,15 @@ async function readNodeSource(
       const descriptor = createAttachedFileDescriptor(node.path);
       try {
         const content = await deps.readFile(node.path, workspace);
+        const text = node.range
+          ? (() => {
+              const sliced = sliceFileContentByRange(content, node.range);
+              const sym = node.range.symbol?.trim() ? ` · ${node.range.symbol.trim()}` : "";
+              return `File: ${node.path} (L${sliced.clampedStart}-L${sliced.clampedEnd}${sym}, total ${sliced.totalLines} lines)\n\n${sliced.text}`;
+            })()
+          : `File: ${node.path}\n\n${content}`;
         return {
-          text: `File: ${node.path}\n\n${content}`,
+          text,
           workspaceFile: descriptor
             ? { ...descriptor, id: CANVAS_FILE_REFERENCE_ID_PREFIX + node.path, readable: true, workspace }
             : undefined,
@@ -198,14 +254,18 @@ export async function collectUpstreamContext(
   options: CollectUpstreamContextOptions = {},
 ): Promise<CanvasUpstreamContext> {
   const workspace = options.workspace ?? "";
-  const maxNodeChars = options.maxNodeChars ?? 12000;
-  const maxTotalChars = options.maxTotalChars ?? 48000;
+  const maxNodeChars = options.maxNodeChars ?? DEFAULT_MAX_NODE_CHARS;
+  const maxTotalChars = options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS;
   const maxImages = options.maxImages ?? 4;
   const ordered = collectUpstreamNodesInOrder(board, targetNodeId);
   const unavailable: string[] = [];
   const empty: CanvasUpstreamContext = { sources: [], promptSection: "", images: [], workspaceFiles: [], unavailable };
   if (!ordered.length) return empty;
-  const deps = await resolveDeps(options.deps);
+  const deps: CanvasContextDeps = {
+    readFile: options.deps?.readFile ?? readFile,
+    readCanvasImage: options.deps?.readCanvasImage ?? readCanvasImage,
+    readCanvasAssetContent: options.deps?.readCanvasAssetContent ?? readCanvasAssetContent,
+  };
   const frames = ordered.some(({ node }) => isLocalNode(node)) ? evaluateCanvas(board) : null;
 
   // Budgets go to the closest nodes first; output keeps sources-first order.
@@ -310,4 +370,231 @@ export function planDownstreamExecution(board: CanvasBoard, startNodeId: string,
     if (id === startNodeId && !includeSelf) return false;
     return node.kind === "table" || node.kind === "note" || node.kind === "tool";
   });
+}
+
+function estimateNodeRawChars(
+  node: CanvasNode,
+  maxNodeChars: number,
+  frames: Map<string, LocalFrame> | null,
+): { chars: number; rangeLabel?: string; isFileUnsliced?: boolean } {
+  if (isLocalNode(node)) {
+    const frame = frames?.get(node.id);
+    return { chars: frame && !frame.error ? frameSnapshot(frame, "en").length : 0 };
+  }
+  switch (node.kind) {
+    case "note":
+      return { chars: node.markdown.trim().length };
+    case "table":
+      return { chars: formatTableContext(node).length };
+    case "web": {
+      const md = node.markdown.trim();
+      if (!md) return { chars: 0 };
+      return { chars: md.length + node.url.length + (node.fetchedTitle || node.title).length + 24 };
+    }
+    case "tool": {
+      const output = node.lastOutput?.trim() ?? "";
+      if (!output && !node.serverName && !node.toolName) return { chars: 0 };
+      return { chars: output.length + node.title.length + (node.serverName?.length ?? 0) + (node.toolName?.length ?? 0) + 40 };
+    }
+    case "asset":
+      if (node.assetKind === "image") return { chars: `Image asset: ${node.fileName}`.length };
+      if (node.previewText?.trim()) return { chars: Math.min(Math.max(node.previewText.length, Math.min(node.sizeBytes, maxNodeChars)), maxNodeChars) };
+      return { chars: Math.min(Math.max(0, node.sizeBytes), maxNodeChars) };
+    case "file": {
+      if (classifyAttachment(node.path) === "image") return { chars: `Image file: ${node.path}`.length };
+      if (node.range && node.range.startLine >= 1 && node.range.endLine >= node.range.startLine) {
+        const lineCount = node.range.endLine - node.range.startLine + 1;
+        const sym = node.range.symbol?.trim() ? ` · ${node.range.symbol.trim()}` : "";
+        return { chars: lineCount * 50 + 60, rangeLabel: `L${node.range.startLine}-L${node.range.endLine}${sym}` };
+      }
+      return { chars: 0, isFileUnsliced: true };
+    }
+  }
+}
+
+/** Synchronous upstream context budget estimate using closest-first allocation. */
+export function estimateUpstreamBudgets(
+  board: CanvasBoard,
+  targetNodeId: string,
+  options: { maxNodeChars?: number; maxTotalChars?: number; frames?: Map<string, LocalFrame> } = {},
+): CanvasUpstreamBudgetSummary {
+  const maxNodeChars = options.maxNodeChars ?? DEFAULT_MAX_NODE_CHARS;
+  const maxTotalChars = options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS;
+  const ordered = collectUpstreamNodesInOrder(board, targetNodeId);
+  if (!ordered.length) {
+    return { items: [], totalEstimatedChars: 0, maxNodeChars, maxTotalChars, anyTruncated: false, overBudget: false };
+  }
+  const frames = options.frames ?? (ordered.some(({ node }) => isLocalNode(node)) ? evaluateCanvas(board) : null);
+  const picked = new Map<string, CanvasUpstreamBudgetItem>();
+  let remaining = maxTotalChars;
+  let totalEstimatedChars = 0;
+  let anyTruncated = false;
+  let overBudget = false;
+  for (const { node, distance } of [...ordered].reverse()) {
+    const est = estimateNodeRawChars(node, maxNodeChars, frames);
+    const rawChars = est.chars;
+    let estimatedChars = 0;
+    let truncated = false;
+    let droppedByBudget = false;
+    if (rawChars > 0) {
+      if (remaining <= 0) {
+        droppedByBudget = true;
+        overBudget = true;
+        anyTruncated = true;
+      } else {
+        const limit = Math.min(maxNodeChars, remaining);
+        if (rawChars > limit) {
+          estimatedChars = limit;
+          truncated = true;
+          anyTruncated = true;
+          if (remaining < maxNodeChars && rawChars > remaining) overBudget = true;
+        } else {
+          estimatedChars = rawChars;
+        }
+        remaining -= estimatedChars;
+        totalEstimatedChars += estimatedChars;
+      }
+    }
+    picked.set(node.id, {
+      nodeId: node.id,
+      title: node.title,
+      kind: node.kind,
+      distance,
+      estimatedChars,
+      truncated,
+      droppedByBudget,
+      ...(est.rangeLabel ? { rangeLabel: est.rangeLabel } : {}),
+      ...(est.isFileUnsliced ? { isFileUnsliced: true } : {}),
+    });
+  }
+  const items = ordered.map(({ node }) => picked.get(node.id)!);
+  return { items, totalEstimatedChars, maxNodeChars, maxTotalChars, anyTruncated, overBudget };
+}
+
+function hashString64(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= code ^ ((i & 0xff) + 17);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+function serializeUpstreamFingerprint(
+  node: CanvasNode,
+  frames: Map<string, LocalFrame> | null,
+): unknown {
+  switch (node.kind) {
+    case "note":
+      return ["note", node.id, node.title, node.markdown];
+    case "table":
+      return ["table", node.id, node.title, node.columns, node.rows, node.binding?.lastSyncedAt ?? 0];
+    case "web":
+      return ["web", node.id, node.url, node.fetchedAt ?? 0, node.markdown];
+    case "asset":
+      return ["asset", node.id, node.assetId, node.sizeBytes, node.previewText ?? ""];
+    case "file":
+      return ["file", node.id, node.path, node.referenceLine ?? 0, node.range ?? null];
+    case "tool":
+      return ["tool", node.id, node.serverName, node.toolName ?? "", node.lastRunAt ?? 0, node.lastOutput ?? ""];
+    case "structure":
+      return [
+        "structure",
+        node.id,
+        node.path,
+        node.domain ?? "",
+        node.focus ?? -1,
+        node.method ?? "",
+        node.folder ?? "",
+        node.metric ?? "",
+        node.snapshot?.revision ?? "",
+        node.snapshot?.capturedAt ?? 0,
+        node.report?.finishedAt ?? 0,
+      ];
+    case "impact":
+      return [
+        "impact",
+        node.id,
+        node.path,
+        node.direction,
+        node.depth,
+        node.focusPath ?? "",
+        node.snapshot?.capturedAt ?? 0,
+      ];
+    default: {
+      const frame = frames?.get(node.id);
+      return [node.kind, node.id, frame ? frameSnapshot(frame, "en") : JSON.stringify(node)];
+    }
+  }
+}
+
+/** Deterministic fingerprint of a node's upstream inputs. Empty when there are no upstream nodes. */
+export function computeCanvasNodeInputHash(
+  board: CanvasBoard,
+  targetNodeId: string,
+  frames?: Map<string, LocalFrame>,
+): string {
+  const ordered = collectUpstreamNodesInOrder(board, targetNodeId);
+  if (!ordered.length) return "";
+  const resolvedFrames = frames ?? (ordered.some(({ node }) => isLocalNode(node)) ? evaluateCanvas(board) : null);
+  const payload = ordered.map(({ node, distance }) => [
+    distance,
+    serializeUpstreamFingerprint(node, resolvedFrames),
+  ]);
+  return hashString64(JSON.stringify(payload));
+}
+
+function isRunnableNode(node: CanvasNode): node is Extract<CanvasNode, { kind: "note" | "table" | "tool" }> {
+  return node.kind === "note" || node.kind === "table" || node.kind === "tool";
+}
+
+/** True when a previously run runnable node's current upstream fingerprint differs from lastInputHash. */
+export function isCanvasNodeStale(
+  board: CanvasBoard,
+  nodeId: string,
+  frames?: Map<string, LocalFrame>,
+): boolean {
+  const node = board.nodes.find(candidate => candidate.id === nodeId);
+  if (!node || !isRunnableNode(node)) return false;
+  if (typeof node.lastRunAt !== "number") return false;
+  if (typeof node.lastInputHash !== "string" || node.lastInputHash.length === 0) return false;
+  return computeCanvasNodeInputHash(board, nodeId, frames) !== node.lastInputHash;
+}
+
+/** Computes directly stale runnable nodes and propagates staleness transitively downstream. */
+export function getStaleCanvasNodeIds(
+  board: CanvasBoard,
+  frames?: Map<string, LocalFrame>,
+): Set<string> {
+  const resolvedFrames = frames ?? (board.nodes.some(isLocalNode) ? evaluateCanvas(board) : undefined);
+  const stale = new Set<string>();
+  const outgoing = new Map<string, string[]>();
+  const byId = new Map(board.nodes.map(node => [node.id, node]));
+  for (const edge of board.edges) {
+    const list = outgoing.get(edge.source);
+    if (list) list.push(edge.target); else outgoing.set(edge.source, [edge.target]);
+  }
+  const queue: string[] = [];
+  for (const node of board.nodes) {
+    if (isCanvasNodeStale(board, node.id, resolvedFrames)) {
+      stale.add(node.id);
+      queue.push(node.id);
+    }
+  }
+  for (let head = 0; head < queue.length; head += 1) {
+    const current = queue[head];
+    for (const nextId of outgoing.get(current) ?? []) {
+      if (stale.has(nextId)) continue;
+      const next = byId.get(nextId);
+      if (next && isRunnableNode(next) && typeof next.lastRunAt === "number") {
+        stale.add(nextId);
+        queue.push(nextId);
+      }
+    }
+  }
+  return stale;
 }

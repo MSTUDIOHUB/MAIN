@@ -246,8 +246,12 @@ test("OpenAI-compatible thinking clouds preserve complete assistant messages, re
       { role: "tool", tool_call_id: "ds-a", content: receiptOne },
       { role: "tool", tool_call_id: "ds-b", content: receiptTwo },
     ]);
-    assert.equal(fixture.bodies[1].messages[0].role, "user");
-    assert.match(fixture.bodies[1].messages[0].content, /^\[Historical assistant reply\./);
+    if (endpointOverrides.baseUrl.includes("siliconflow")) {
+      assert.equal(fixture.bodies[1].messages[0].role, "assistant");
+    } else {
+      assert.equal(fixture.bodies[1].messages[0].role, "user");
+      assert.match(fixture.bodies[1].messages[0].content, /^\[Historical assistant reply\./);
+    }
     assert.deepEqual(continued, original);
 
     await fixture.request([
@@ -622,4 +626,110 @@ test("Kimi endpoints select model-specific thinking, reasoning_effort, and tool_
   } finally {
     globalThis.fetch = fetchBefore;
   }
+});
+
+test("non-strict OpenAI-compatible endpoints preserve native tool history across occasional reasoning turns", async () => {
+  const fixture = cloudThinkingFixture(
+    true,
+    [
+      [{ delta: { content: "Checking.", tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: "read_file", arguments: '{"path":"a.ts"}' } }] }, finish_reason: "tool_calls" }],
+      [{ delta: { reasoning_content: "Brief thought.", content: "Checking b.", tool_calls: [{ index: 0, id: "call-2", type: "function", function: { name: "read_file", arguments: '{"path":"b.ts"}' } }] }, finish_reason: "tool_calls" }],
+      [{ delta: { content: "Checking c.", tool_calls: [{ index: 0, id: "call-3", type: "function", function: { name: "read_file", arguments: '{"path":"c.ts"}' } }] }, finish_reason: "tool_calls" }],
+      [{ delta: { content: "All checked." }, finish_reason: "stop" }],
+    ],
+    { baseUrl: "https://api.example-openai-compat.invalid/v1", model: "gpt-compat-test" },
+  );
+  const transcript = [{ role: "user", content: "Inspect a, b, c." }];
+  const r1 = await fixture.request(transcript);
+  assert.equal(r1.providerAssistantReplay, undefined);
+  transcript.push(
+    { role: "assistant", content: "Checking.", tool_calls: [{ id: "rt-1", type: "function", function: { name: "read_file", arguments: '{"path":"a.ts"}' } }] },
+    { role: "tool", tool_call_id: "rt-1", content: "content-a" },
+  );
+  const r2 = await fixture.request(transcript);
+  assert.equal(r2.providerAssistantReplay?.reasoningContent, "Brief thought.");
+  transcript.push(
+    { role: "assistant", content: "Checking b.", providerAssistantReplay: r2.providerAssistantReplay, tool_calls: [{ id: "rt-2", type: "function", function: { name: "read_file", arguments: '{"path":"b.ts"}' } }] },
+    { role: "tool", tool_call_id: "rt-2", providerToolCallId: "call-2", content: "content-b" },
+  );
+  const r3 = await fixture.request(transcript);
+  assert.equal(r3.providerAssistantReplay, undefined);
+  transcript.push(
+    { role: "assistant", content: "Checking c.", tool_calls: [{ id: "rt-3", type: "function", function: { name: "read_file", arguments: '{"path":"c.ts"}' } }] },
+    { role: "tool", tool_call_id: "rt-3", content: "content-c" },
+  );
+  await fixture.request(transcript);
+
+  const wire = fixture.bodies[3].messages;
+  assert.equal(wire.some((m) => typeof m.content === "string" && m.content.includes("[Historical")), false, "must not rewrite native tool frames into historical text");
+  assert.equal(wire.filter((m) => m.role === "tool").length, 3, "all three tool receipts must stay native");
+  const replayAssistant = wire.find((m) => m.reasoning_content === "Brief thought.");
+  assert.ok(replayAssistant, "reasoning turn keeps its exact replay field");
+});
+
+test("streamViaRustProxy multiplexes concurrent streams on a single listener per event name", async () => {
+  const listenCounts = new Map();
+  const unlistenCounts = new Map();
+  const listeners = new Map();
+  const started = [];
+  const api = loadModule(
+    "src/lib/streaming.ts",
+    async (cmd, args) => {
+      if (cmd === "start_chat_stream") started.push(args.streamId);
+      return null;
+    },
+    async (name, handler) => {
+      listenCounts.set(name, (listenCounts.get(name) || 0) + 1);
+      listeners.set(name, handler);
+      return () => {
+        unlistenCounts.set(name, (unlistenCounts.get(name) || 0) + 1);
+        listeners.delete(name);
+      };
+    },
+  );
+  const settings = {
+    baseUrl: "https://api.example-openai-compat.invalid/v1",
+    apiKey: "k",
+    model: "m",
+    provider: "OpenAI Compatible",
+    apiProtocol: "openai",
+    apiFormat: "chat_completions",
+    toolProtocol: "native",
+    useRustProxy: true,
+  };
+  let textA = "";
+  let textB = "";
+  const pA = api.streamChatCompletion(
+    [{ role: "user", content: "A" }],
+    settings,
+    { onToken(t) { textA += t; }, onDone() {}, onError(e) { throw e; } },
+    undefined, [], 64, { contextOwnership: "caller" },
+  );
+  const pB = api.streamChatCompletion(
+    [{ role: "user", content: "B" }],
+    settings,
+    { onToken(t) { textB += t; }, onDone() {}, onError(e) { throw e; } },
+    undefined, [], 64, { contextOwnership: "caller" },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(started.length, 2);
+  assert.equal(listenCounts.get("chat-stream-chunk"), 1);
+  assert.equal(listenCounts.get("chat-stream-done"), 1);
+
+  const [idA, idB] = started;
+  const emit = (ev, payload) => listeners.get(ev)?.({ payload });
+  emit("chat-stream-chunk", { stream_id: idA, chunk: 'data: {"choices":[{"delta":{"content":"alpha"},"finish_reason":"stop"}]}\n\n' });
+  emit("chat-stream-done", { stream_id: idA, status: "success" });
+  assert.equal(unlistenCounts.get("chat-stream-chunk") || 0, 0, "must not unlisten while sibling stream B is active");
+  assert.equal(unlistenCounts.get("chat-stream-done") || 0, 0, "must not unlisten while sibling stream B is active");
+  emit("chat-stream-chunk", { stream_id: idB, chunk: 'data: {"choices":[{"delta":{"content":"beta"},"finish_reason":"stop"}]}\n\n' });
+  emit("chat-stream-done", { stream_id: idB, status: "success" });
+
+  const [resA, resB] = await Promise.all([pA, pB]);
+  assert.equal(resA.content, "alpha");
+  assert.equal(resB.content, "beta");
+  assert.equal(textA, "alpha");
+  assert.equal(textB, "beta");
+  assert.equal(unlistenCounts.get("chat-stream-chunk"), 1, "should unlisten once after the last stream finishes");
+  assert.equal(unlistenCounts.get("chat-stream-done"), 1, "should unlisten once after the last stream finishes");
 });

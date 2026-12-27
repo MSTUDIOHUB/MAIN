@@ -338,16 +338,44 @@ test("executionSubagentProvider passes live-contention-scaled reasoningOnlyTimeo
   const config = localConfig();
   const gib = 1024 ** 3;
   const captured = [];
+  let streamCallIndex = 0;
   const load = createTsModuleLoader({
     "../../lib/streaming": {
       isLocalProfile: (settings) => settings.provider === "OMLX",
       isStreamOutputLimited: () => false,
-      streamChatCompletion: async (_messages, _settings, _callbacks, _signal, _tools, _maxOut, options) => {
-        captured.push({
+      streamChatCompletion: async (_messages, _settings, callbacks, _signal, _tools, _maxOut, options) => {
+        const callIndex = streamCallIndex++;
+        const entry = {
           reasoningOnlyTimeoutMs: options?.reasoningOnlyTimeoutMs,
+          hasResolver: typeof options?.resolveReasoningOnlyTimeoutMs === "function",
+          resolvedAtStart: options?.resolveReasoningOnlyTimeoutMs?.(),
           activeCountDuringStream: lanes.getModelLaneActiveRequestCount(config),
           timeoutMs: options?.timeoutMs,
-        });
+          activeCountWithLateSibling: null,
+          resolvedWithLateSibling: null,
+          resolvedAfterLateSiblingRelease: null,
+        };
+        if (callIndex === 0) {
+          // Simulate reasoning progress marking first token, then a sibling acquiring
+          // the same model lane AFTER streamChatCompletion has already started.
+          callbacks?.onLifecycle?.({ phase: "model_progress" });
+          const lateSibling = await lanes.acquireModelLane({
+            config,
+            contextLimit: 131_072,
+            requestTokenBudget: 10_000,
+            agentKind: "subagent",
+            subagentId: "late-sibling",
+            parentRunId: "parent-run",
+          });
+          try {
+            entry.activeCountWithLateSibling = lanes.getModelLaneActiveRequestCount(config);
+            entry.resolvedWithLateSibling = options?.resolveReasoningOnlyTimeoutMs?.();
+          } finally {
+            lateSibling.release();
+          }
+          entry.resolvedAfterLateSiblingRelease = options?.resolveReasoningOnlyTimeoutMs?.();
+        }
+        captured.push(entry);
         return {
           content: "Child finished.",
           toolCalls: [],
@@ -418,7 +446,7 @@ test("executionSubagentProvider passes live-contention-scaled reasoningOnlyTimeo
     logStoreEvent() {},
   };
 
-  // Case 1: solo child (activeLaneRequests === 1 after acquireModelLane).
+  // Case 1: solo child (activeLaneRequests === 1 after acquireModelLane), joined mid-stream by a sibling.
   await requestRuntimeV2ChildStep({
     job,
     ports,
@@ -455,8 +483,26 @@ test("executionSubagentProvider passes live-contention-scaled reasoningOnlyTimeo
   }
 
   assert.equal(captured.length, 2);
+  assert.equal(captured[0].hasResolver, true);
+  assert.equal(captured[1].hasResolver, true);
   assert.equal(captured[0].activeCountDuringStream, 1);
+  assert.equal(captured[0].resolvedAtStart, captured[0].reasoningOnlyTimeoutMs);
+  assert.equal(captured[0].activeCountWithLateSibling, 2);
   assert.equal(captured[1].activeCountDuringStream, 2);
+  assert.ok(
+    captured[0].resolvedWithLateSibling > captured[0].reasoningOnlyTimeoutMs,
+    `expected mid-stream sibling timeout (${captured[0].resolvedWithLateSibling}) to exceed solo start timeout (${captured[0].reasoningOnlyTimeoutMs})`,
+  );
+  assert.equal(
+    captured[0].resolvedWithLateSibling,
+    captured[1].reasoningOnlyTimeoutMs,
+    "mid-stream live resolver should match contention-scaled timeout once a second request joins the lane",
+  );
+  assert.equal(
+    captured[0].resolvedAfterLateSiblingRelease,
+    captured[0].resolvedAtStart,
+    "live resolver should return to solo timeout after the late sibling releases its lane",
+  );
   assert.ok(
     captured[1].reasoningOnlyTimeoutMs > captured[0].reasoningOnlyTimeoutMs,
     `expected concurrent child timeout (${captured[1].reasoningOnlyTimeoutMs}) to exceed solo child timeout (${captured[0].reasoningOnlyTimeoutMs})`,

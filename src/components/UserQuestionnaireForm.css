@@ -2,7 +2,7 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   text-align: left;
 }
 
@@ -24,7 +24,7 @@
 
 .user-questionnaire-title {
   color: var(--surface-text-strong);
-  font-size: var(--turn-process-font-13px, 13px);
+  font-size: 1em;
   font-weight: 600;
   line-height: 1.5;
 }
@@ -35,7 +35,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin-left: auto;
+  justify-content: space-between;
+  flex: 1;
 }
 
 .user-questionnaire-step-pill {
@@ -43,7 +44,7 @@
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 13%, transparent);
   color: var(--accent-light);
-  font-size: var(--turn-process-font-11px, 11px);
+  font-size: max(12px, .92em);
   font-weight: 600;
 }
 
@@ -60,8 +61,8 @@ html[data-theme="light"] .user-questionnaire-step-pill {
 
 .user-questionnaire-step {
   display: inline-flex;
-  min-width: 24px;
-  height: 22px;
+  min-width: var(--capsule-hit);
+  min-height: var(--capsule-hit);
   padding: 0 6px;
   align-items: center;
   justify-content: center;
@@ -69,7 +70,7 @@ html[data-theme="light"] .user-questionnaire-step-pill {
   border-radius: 6px;
   background: var(--surface-1);
   color: var(--surface-text-subtle);
-  font-size: var(--turn-process-font-11px, 11px);
+  font-size: max(12px, .92em);
   font-weight: 600;
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
@@ -99,7 +100,7 @@ html[data-theme="light"] .user-questionnaire-step.is-answered {
 .user-questionnaire-summary {
   margin: 0;
   color: var(--surface-text-muted);
-  font-size: var(--turn-process-font-12px, 12px);
+  font-size: max(12px, .92em);
   font-weight: 400;
   line-height: 1.65;
   text-align: left;
@@ -127,7 +128,7 @@ html[data-theme="light"] .user-questionnaire-step.is-answered {
   margin-bottom: 10px;
   padding: 0;
   color: var(--surface-text-strong);
-  font-size: calc(var(--turn-process-font-size, 13px) + 1px);
+  font-size: max(14px, 1.08em);
   font-weight: 650;
   line-height: 1.6;
   text-align: left;
@@ -162,7 +163,7 @@ html[data-theme="light"] .user-questionnaire-step.is-answered {
   border-radius: 6px;
   background: color-mix(in srgb, var(--accent) 13%, transparent);
   color: var(--accent-light);
-  font-size: var(--turn-process-font-11px, 11px);
+  font-size: max(12px, .92em);
   font-weight: 600;
 }
 
@@ -177,7 +178,7 @@ html[data-theme="light"] .user-questionnaire-number {
 .user-questionnaire-mode-hint {
   flex-shrink: 0;
   color: var(--surface-text-subtle);
-  font-size: var(--turn-process-font-11px, 11px);
+  font-size: max(12px, .92em);
   font-weight: 500;
 }
 
@@ -202,7 +203,7 @@ html[data-theme="light"] .user-questionnaire-number {
   border-radius: 9px;
   background: var(--surface-2);
   color: var(--surface-text);
-  font-size: var(--turn-process-font-13px, 13px);
+  font-size: 1em;
   font-weight: 400;
   line-height: 1.55;
   text-align: left;
@@ -236,7 +237,7 @@ html[data-theme="light"] .user-questionnaire-number {
   border-radius: 6px;
   background: var(--surface-1);
   color: var(--surface-text-muted);
-  font-size: var(--turn-process-font-11px, 11px);
+  font-size: max(12px, .92em);
   font-weight: 600;
 }
 
@@ -312,7 +313,7 @@ html[data-theme="light"] .user-questionnaire-number {
   display: block;
   margin-top: 2px;
   color: var(--surface-text-muted);
-  font-size: var(--turn-process-font-12px, 12px);
+  font-size: max(12px, .92em);
   line-height: 1.5;
 }
 
@@ -340,7 +341,7 @@ html[data-theme="light"] .user-questionnaire-number {
   border-radius: 8px;
   background: var(--surface-1);
   color: var(--surface-text);
-  font-size: var(--turn-process-font-13px, 13px);
+  font-size: 1em;
   font-weight: 400;
   line-height: 1.65;
   outline: none;
@@ -350,66 +351,6 @@ html[data-theme="light"] .user-questionnaire-number {
 .user-questionnaire-textarea:focus-visible {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
-}
-
-.user-questionnaire-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding-top: 2px;
-}
-
-.user-questionnaire-footer-left,
-.user-questionnaire-footer-right {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.user-questionnaire-progress {
-  font-size: var(--turn-process-font-11px, 11px);
-  color: var(--surface-text-subtle);
-}
-
-.user-questionnaire-btn-ghost,
-.user-questionnaire-btn-secondary {
-  padding: 6px 12px;
-  border: 1px solid var(--surface-border);
-  border-radius: 8px;
-  background: var(--surface-1);
-  color: var(--surface-text-muted);
-  font-size: var(--turn-process-font-12px, 12px);
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.user-questionnaire-btn-secondary {
-  color: var(--surface-text-strong);
-}
-
-.user-questionnaire-btn-ghost:hover:not(:disabled),
-.user-questionnaire-btn-secondary:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--surface-border));
-  color: var(--surface-text-strong);
-}
-
-.user-questionnaire-btn-primary {
-  padding: 6px 14px;
-  border: 0;
-  border-radius: 8px;
-  font-size: var(--turn-process-font-12px, 12px);
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.user-questionnaire-btn-ghost:disabled,
-.user-questionnaire-btn-secondary:disabled,
-.user-questionnaire-btn-primary:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
 }
 
 .user-questionnaire-question:disabled {
@@ -425,4 +366,15 @@ html[data-theme="light"] .user-questionnaire-number {
   .user-questionnaire-step {
     transition: none;
   }
+}
+
+.user-questionnaire .user-questionnaire-option { min-height: 44px; border-radius: 10px; }
+.user-questionnaire .user-questionnaire-option input, .user-questionnaire-other-indicator { order: -1; }
+.user-questionnaire-keycap { order: 1; }
+@container capsule (width < 360px) {
+  .user-questionnaire-keycap, .user-questionnaire-shortcut { display: none; }
+}
+@media (pointer: coarse) {
+  .user-questionnaire-keycap, .user-questionnaire-shortcut { display: none; }
+  .user-questionnaire .user-questionnaire-textarea { font-size: max(1em, 16px); }
 }

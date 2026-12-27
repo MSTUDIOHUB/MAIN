@@ -1,23 +1,5 @@
-export type StudioHexCheckboxStatus =
-  | "completed"
-  | "applied"
-  | "done"
-  | "skipped"
-  | "in_progress"
-  | "running"
-  | "pending"
-  | "not_executed"
-  | "failed"
-  | "rejected"
-  | "blocked";
-
-export type NormalizedStudioHexStatus =
-  | "completed"
-  | "applied"
-  | "in_progress"
-  | "pending"
-  | "failed"
-  | "blocked";
+export type NormalizedStudioHexStatus = import("../lib/chat/turnTaskProgressModel").TurnTaskChecklistStatus;
+export type StudioHexCheckboxStatus = NormalizedStudioHexStatus | "done" | "running" | "not_executed" | "rejected";
 
 // Exact pointy-top vertical hexagon geometry from https://mstudiohub.com top navbar (svg.nav-section-logo)
 export const STUDIO_HEX_OUTLINE_PATH =
@@ -39,9 +21,10 @@ export function normalizeStudioHexStatus(
   status: StudioHexCheckboxStatus | string | undefined,
 ): NormalizedStudioHexStatus {
   const value = String(status || "").toLowerCase();
-  if (value === "completed" || value === "done" || value === "skipped") {
+  if (value === "completed" || value === "done") {
     return "completed";
   }
+  if (value === "partial" || value === "needs_attention" || value === "no_change" || value === "skipped" || value === "canceled") return value;
   if (value === "applied") {
     return "applied";
   }
@@ -98,25 +81,17 @@ export default function StudioHexCheckbox({
     );
   }
 
-  if (normalizedStatus === "applied") {
+  if (normalizedStatus === "applied" || normalizedStatus === "no_change" || normalizedStatus === "partial" ||
+      normalizedStatus === "skipped" || normalizedStatus === "canceled") {
     return (
-      <svg
-        viewBox="104 74 310 370"
-        aria-hidden="true"
-        data-testid="studio-hex-checkbox"
-        data-hex-status="applied"
-        className={`shrink-0 theme-text ${sizeClass} ${className}`.trim()}
-      >
-        <path d={STUDIO_HEX_CAVITY_PATH} fill="currentColor" fillOpacity={0.1} />
+      <svg viewBox="104 74 310 370" aria-hidden="true" data-testid="studio-hex-checkbox"
+        data-hex-status={normalizedStatus} className={`shrink-0 ${sizeClass} ${className}`.trim()}>
         <path d={STUDIO_HEX_OUTLINE_PATH} fill="currentColor" />
-        <polyline
-          points="204 261 243 299 316 221"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="30"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
+        {normalizedStatus === "partial" ? <path d="M259 111 136 185V333L259 407Z" fill="currentColor" fillOpacity={0.72} />
+          : normalizedStatus === "canceled" ? <rect x="212" y="212" width="94" height="94" rx="12" fill="currentColor" />
+          : <path d={normalizedStatus === "applied" ? "M259 188V260L308 290" :
+              normalizedStatus === "no_change" ? "M213 237H305 M213 282H305" : "M206 259H312"}
+              stroke="currentColor" strokeWidth="28" strokeLinecap="round" fill="none" />}
       </svg>
     );
   }
@@ -148,7 +123,7 @@ export default function StudioHexCheckbox({
         aria-hidden="true"
         data-testid="studio-hex-checkbox"
         data-hex-status="failed"
-        className={`shrink-0 text-[#f87171] ${sizeClass} ${className}`.trim()}
+        className={`shrink-0 ${sizeClass} ${className}`.trim()}
       >
         <path d={STUDIO_HEX_CAVITY_PATH} fill="currentColor" fillOpacity={0.12} />
         <path d={STUDIO_HEX_OUTLINE_PATH} fill="currentColor" />
@@ -163,14 +138,14 @@ export default function StudioHexCheckbox({
     );
   }
 
-  if (normalizedStatus === "blocked") {
+  if (normalizedStatus === "blocked" || normalizedStatus === "needs_attention") {
     return (
       <svg
         viewBox="104 74 310 370"
         aria-hidden="true"
         data-testid="studio-hex-checkbox"
-        data-hex-status="blocked"
-        className={`shrink-0 text-[#fbbf24] ${sizeClass} ${className}`.trim()}
+        data-hex-status={normalizedStatus}
+        className={`shrink-0 ${sizeClass} ${className}`.trim()}
       >
         <path d={STUDIO_HEX_CAVITY_PATH} fill="currentColor" fillOpacity={0.12} />
         <path d={STUDIO_HEX_OUTLINE_PATH} fill="currentColor" />

@@ -73,6 +73,82 @@ test.describe("subagent activity and right panel", () => {
     });
   });
 
+  test("uses the composer robot for every activity state, the title bar and the panel", async ({ page }) => {
+    await page.goto("/?e2eScenario=subagents-panel");
+    const preference = page.getByTestId("composer-subagent-preference-toggle");
+    const composer = preference.locator("svg");
+    const globe = page.getByTestId("composer-web-search-toggle").locator("svg");
+    const toggle = page.getByTestId("top-subagents-panel-button");
+    const running = page.getByTestId("subagent-activity-subagent-mendel");
+    await expect(preference).toHaveAttribute("aria-pressed", "false");
+    const closed = await composer.innerHTML();
+    await preference.click();
+    await expect(preference).toHaveAttribute("aria-pressed", "true");
+    const open = await composer.innerHTML();
+    expect(open).not.toEqual(closed);
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(toggle.locator("svg + span")).toBeVisible();
+    await expect(running.locator("svg + span")).toBeVisible();
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect(toggle.locator("svg + span")).toHaveCount(0);
+
+    const size = (el: Element) => {
+      const { width, height } = el.getBoundingClientRect();
+      return { width, height, stroke: getComputedStyle(el).strokeWidth };
+    };
+    const standard = await globe.evaluate(size);
+    expect(await composer.evaluate(size)).toEqual(standard);
+    const head = await composer.locator("rect").evaluate(size);
+    expect(head.width).toBeGreaterThanOrEqual(standard.width * 0.75);
+    expect(head.height).toBeGreaterThanOrEqual(standard.height * 0.65);
+
+    const avatars = page.locator(".sa-list .sa-avatar");
+    await expect(avatars).toHaveCount(3);
+    for (const [shape, icons] of [
+      [open, [toggle.locator("svg"), page.locator(".sa-header .sa-logo"),
+        page.getByTestId("subagent-activity-created").locator("svg").first(), running.locator("svg").first(),
+        avatars.nth(0).locator(":scope > svg")]],
+      [closed, [page.getByTestId("subagent-activity-closed").locator("svg").first(),
+        avatars.nth(1).locator(":scope > svg"), avatars.nth(2).locator(":scope > svg")]],
+    ] as const) {
+      for (const icon of icons) {
+        expect(await icon.innerHTML()).toBe(shape);
+        expect(await icon.evaluate(size)).toEqual(standard);
+      }
+    }
+    await expect(page.locator(".sa-list .sa-role")).toHaveText(["审查", "调查", "调查"]);
+    await expect(avatars.locator(".sa-role-badge")).toHaveCount(3);
+    await expect(avatars.nth(1).locator(".sa-role-badge circle")).toBeVisible();
+    await expect(avatars.nth(0)).toHaveAttribute("title", "审查");
+  });
+
+  test("role badges prefer scheduled tasks to generic role names and preserve their access hints", async ({ page }) => {
+    await page.goto("/?e2eScenario=subagents-panel");
+    await page.getByTestId("top-subagents-panel-button").click();
+    await page.evaluate(async () => {
+      const storeUrl = performance.getEntriesByType("resource")
+        .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts")
+        .at(-1)?.name ?? "/src/store/useAppStore.ts";
+      const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+      useAppStore.setState(state => ({
+        runtimeEvents: state.runtimeEvents.map(event => {
+          if (event.type !== "subagent.created") return event;
+          const task = event.subagent.id === "subagent-mendel" ? { taskKind: "implement", accessMode: "write" } as const
+            : event.subagent.id === "subagent-herschel" ? { taskKind: "validate", accessMode: "read" } as const : {};
+          return { ...event, subagent: { ...event.subagent, role: "Helper", ...task } };
+        }),
+      }));
+    });
+    const avatars = page.locator(".sa-list .sa-avatar");
+    await expect(avatars.nth(0)).toHaveAttribute("title", "实现 · 范围内写入");
+    await expect(avatars.nth(0).locator(".sa-role-icon polyline")).toHaveCount(2);
+    await expect(avatars.nth(1)).toHaveAttribute("title", "验证 · 只读");
+    await expect(avatars.nth(1).locator(".sa-role-icon")).toBeVisible();
+    await expect(avatars.nth(2)).toHaveAttribute("title", "Helper");
+    await expect(avatars.nth(2).locator(".sa-role-badge")).toHaveCount(0);
+  });
+
   test("opens selected subagents and keeps degraded evidence readable", async ({ page }) => {
     await page.goto("/?e2eScenario=subagents-panel");
 

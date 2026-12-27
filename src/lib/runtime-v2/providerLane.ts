@@ -36,6 +36,7 @@ export interface ProviderTransportAttempt {
   readonly textEnvelope: boolean;
 }
 
+export const RUNTIME_V2_PROVIDER_TOOL_STREAM_REPETITION = "provider_tool_stream_repetition";
 export const RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION = "provider_visible_stream_repetition";
 
 export class RuntimeV2ProviderProtocolError extends Error {

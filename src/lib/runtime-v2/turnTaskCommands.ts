@@ -1,3 +1,8 @@
+import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
+import { tokenizeSimpleShellSegment } from "../repetitionGuard";
+import { commandObservation } from "./commandObservation";
+import { commandReproductions } from "./commandReproduction";
+import { sameRuntimeV2File } from "./fileIdentity";
 import { getShellToolCwd } from "../toolExecutionContract";
 import { analyzeValidationCommand, normalizeValidationWorkspaceCwd, splitShellSegments } from "../validationContract";
 import type { TurnAggregateV1 } from "./aggregate";
@@ -13,6 +18,8 @@ interface CommandResult {
   status: RuntimeV2TurnTaskStatus;
   validation: boolean;
   output?: string;
+  sequence: number;
+  evidenceId?: string;
 }
 
 function invocation(args: Record<string, unknown> | undefined, workspace: string) {
@@ -30,9 +37,9 @@ export function runtimeV2CommandResults(state: TurnAggregateV1) {
   const results = new Map<string, CommandResult>();
   for (const event of state.events) {
     if (event.type !== "tool.completed" && event.type !== "validation.completed") continue;
-    if (event.run.runId !== state.run?.identity.runId) continue;
+    if (!state.run || !isSameCanonicalRunIdentity(event.run, state.run.identity)) continue;
     const scheduled = commands.get(event.idempotencyKey);
-    if (scheduled?.payload.toolName !== "run_command" || scheduled.run.runId !== event.run.runId) continue;
+    if (scheduled?.payload.toolName !== "run_command" || !isSameCanonicalRunIdentity(scheduled.run, event.run)) continue;
     const call = invocation(scheduled.payload.arguments as Record<string, unknown> | undefined, state.turn.workspaceKey);
     if (!call) continue;
     let status: RuntimeV2TurnTaskStatus;
@@ -45,13 +52,16 @@ export function runtimeV2CommandResults(state: TurnAggregateV1) {
           validatedMutationVersions: event.validatedMutationVersions,
         }));
       status = !current ? "pending" : !event.passed ? "failed" :
+        event.commandScope && !event.commandScope.targets.length ? "needs_attention" :
         event.evidence.some(entry => entry.kind === "validation") ? "completed" : "pending";
     } else {
       if (event.receiptOrigin === "replayed" || isRuntimeV2UnexecutedToolReceipt(event)) continue;
       status = event.status !== "succeeded" ? event.status :
+        commandObservation(scheduled, event)?.kind === "inconclusive" ? "needs_attention" :
         event.evidence.some(entry => entry.kind === "tool") ? "completed" : "pending";
     }
     results.set(JSON.stringify(call), { ...call, status, validation: event.type === "validation.completed",
+      sequence: event.sequence, evidenceId: event.evidence.find(item => item.kind === "tool" || item.kind === "validation")?.id,
       output: event.type === "tool.completed" && status === "completed" ? event.modelContent : undefined });
   }
   return [...results.values()];
@@ -133,11 +143,45 @@ function legacyLiteralCommandMatch(task: RuntimeV2TurnTaskItem, result: CommandR
   return command.includes(" ") && (" " + title + " ").includes(" " + command + " ");
 }
 
+/** Old checklist entries sometimes contained a prose summary in command.
+ * Never treat an ellipsis as a wildcard. Only display an independently
+ * correlated, unique rerun and its output consumer for the same edited file. */
+export function abbreviatedTaskCommand(command?: string) {
+  return !!command && /(?:^|\s)(?:\.{3}|…)(?:\s|$)/.test(command);
+}
+
+function linkedCommands(state: TurnAggregateV1, task: RuntimeV2TurnTaskItem, results: CommandResult[]) {
+  if (task.evidenceIds) return task.evidenceIds;
+  if (!abbreviatedTaskCommand(task.command) || task.targets?.length !== 1 || task.status !== "completed") return;
+  const split = splitShellSegments(task.command!);
+  if (split.rejectionReason || split.segments.length !== 2 || split.segments[1]!.connector !== "and") return;
+  const [first, second] = split.segments;
+  const summary = tokenizeSimpleShellSegment(first!.command);
+  const [consumer, ...description] = tokenizeSimpleShellSegment(second!.command) ?? [];
+  const gap = summary?.findIndex(arg => arg === "..." || arg === "…") ?? -1;
+  if (!summary || gap < 2 || !consumer || description.some(arg => /^-|[./\\]/.test(arg))) return;
+  const suffix = summary.slice(gap + 1);
+  const matches = (r: CommandResult) => {
+    const argv = tokenizeSimpleShellSegment(r.command);
+    return argv && argv.length >= summary.length && summary.slice(0, gap).every((arg, i) => arg === argv[i]) &&
+      suffix.every((arg, i) => arg === argv[argv.length - suffix.length + i]) &&
+      (!task.cwd || normalizeValidationWorkspaceCwd(task.cwd, state.turn.workspaceKey) === r.cwd);
+  };
+  const pairs = commandReproductions(state).filter(pair => pair.probeId &&
+    sameRuntimeV2File(pair.target, task.targets![0]!, state.turn.workspaceKey) &&
+    results.some(r => r.sequence === pair.passedSequence && matches(r)) &&
+    results.some(r => r.sequence === pair.probeSequence && r.command.startsWith(consumer + " ")));
+  if (pairs.length === 1) return [pairs[0]!.evidenceId, pairs[0]!.probeId!];
+}
+
 export function commandTaskProgress(
   state: TurnAggregateV1,
   tasks: readonly RuntimeV2TurnTaskItem[],
+  submittedAt = Infinity,
 ) {
   const results = runtimeV2CommandResults(state);
+  const linked = tasks.map(task => linkedCommands(state, task, results));
+  const boundary = latestRuntimeV2WorkspaceChange(state)?.sequence ?? -1;
   const active = state.run?.status === "running" && state.scheduledCommands.find(call =>
     call.run.runId === state.run?.identity.runId && call.payload.toolName === "run_command");
   const running = active && invocation(active.payload.arguments as Record<string, unknown>, state.turn.workspaceKey);
@@ -158,6 +202,7 @@ export function commandTaskProgress(
   const named = tasks.map(task => !task.command && !task.targets?.length && task.kind !== "change" &&
     task.kind !== "inspect" && legacyTaskNamesCommand(task.title));
   const literalMatches = tasks.map((task, index) => {
+    if (linked[index]) return results.filter(r => r.evidenceId && linked[index]!.includes(r.evidenceId) && r.sequence > boundary && r.sequence < submittedAt);
     if (task.command) {
       const cwd = normalizeValidationWorkspaceCwd(task.cwd, state.turn.workspaceKey);
       return results.filter(result => result.command === task.command && result.cwd === cwd);
@@ -178,6 +223,11 @@ export function commandTaskProgress(
     if (task.command && running && running.command === task.command &&
         running.cwd === normalizeValidationWorkspaceCwd(task.cwd, state.turn.workspaceKey)) return "in_progress";
     const candidates = literalMatches[index]!;
+    if (linked[index]) {
+      if (candidates.length !== linked[index]!.length || !linked[index]!.every(id =>
+          candidates.filter(result => result.evidenceId === id).length === 1)) return "needs_attention";
+      return candidates.every(item => item.status === "completed") ? "completed" : "needs_attention";
+    }
     if (task.command || (named[index] && !candidates.length)) {
       return candidates[0]?.status ?? (task.status === "in_progress" ? "in_progress" : "pending");
     }

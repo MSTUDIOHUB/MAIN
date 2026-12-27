@@ -105,6 +105,7 @@ export interface ProjectSessionMutationCoordinator {
     options?: ProjectSessionSaveOptions,
   ): Promise<T>;
   delete<T>(ownerKey: string, task: () => Promise<T>): Promise<T>;
+  deleteGroup<T>(ownerKeys: readonly string[], task: () => Promise<T>): Promise<T>;
   clear<T>(workspaceKey: string, ownerKeys: readonly string[], task: () => Promise<T>): Promise<T>;
   isDeleteFenced(ownerKey: string): boolean;
   isWorkspaceClearFenced(workspaceKey: string): boolean;
@@ -340,6 +341,36 @@ export function createProjectSessionMutationCoordinator(
         }
       };
       void settled.then(clearActiveDelete, clearActiveDelete);
+      return trackWorkspaceMutation(workspaceKey, settled);
+    },
+
+    deleteGroup<T>(ownerKeys: readonly string[], task: () => Promise<T>): Promise<T> {
+      const owners = [...new Set(ownerKeys.map(normalizeOwnerKey))];
+      const workspaceKey = resolveOwnerWorkspaceKey(owners[0] ?? "");
+      if (!owners.length || owners.some(key => resolveOwnerWorkspaceKey(key) !== workspaceKey)) {
+        return Promise.reject(new Error("Expected a single workspace."));
+      }
+      if (activeWorkspaceClears.has(workspaceKey)) return Promise.reject(new ProjectSessionWorkspaceClearFencedError());
+      if (owners.some(key => activeDeletes.has(key) || hasOwnerFence(key))) {
+        return Promise.reject(new ProjectSessionDeleteFencedError());
+      }
+      // Claim every owner before yielding, then drain earlier saves. SQLite
+      // checks the reviewed revision set in one transaction.
+      const token = `group:${++fenceSequence}`;
+      for (const key of owners) {
+        rememberOwner(workspaceKey, key);
+        claimOwnerFence(key, token);
+      }
+      const settled = Promise.all(owners.map(key => queue.run(key, async () => undefined)))
+        .then(task).catch(error => {
+          for (const key of owners) releaseOwnerFence(key, token);
+          throw error;
+        });
+      for (const key of owners) activeDeletes.set(key, settled);
+      const release = () => {
+        for (const key of owners) if (activeDeletes.get(key) === settled) activeDeletes.delete(key);
+      };
+      void settled.then(release, release);
       return trackWorkspaceMutation(workspaceKey, settled);
     },
 

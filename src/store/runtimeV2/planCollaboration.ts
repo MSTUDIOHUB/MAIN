@@ -22,6 +22,7 @@ import { PlanLedger } from "./planLedger";
 import type { RuntimeV2PlanLog } from "./planEvidencePort";
 import type { RuntimeV2PlanRunnerInput } from "./planRunnerTypes";
 import { deriveProactiveCollaboration } from "./proactiveSubagents";
+import { collaborationRole } from "./sessionCollaborationTools";
 import { hasExecutablePlanChoice } from "./planQuestionTool";
 
 type PlanToolCall =
@@ -220,12 +221,10 @@ export function createRuntimeV2PlanCollaboration(input: {
         aggregate.subagentRequirement ??
         input.runner.context.turnInputContextSignals?.subagentRequirement ??
         "optional";
-      const effectivePreference = requirement === "required"
-        ? "allowed"
-        : preference;
-      const collaborationAllowed =
-        requirement === "required" ||
-        preference === "allowed" || preference === "preferred";
+      const sessions = !!collaborationRole(ports);
+      const effectivePreference = sessions ? "forbidden" : requirement === "required" ? "allowed" : preference;
+      const collaborationAllowed = !sessions && (requirement === "required" ||
+        preference === "allowed" || preference === "preferred");
       const subagentPolicy = collaborationAllowed
         ? await resolveFreshSubagentCapacityPolicy(input.runner.get().config)
         : {
@@ -264,7 +263,7 @@ export function createRuntimeV2PlanCollaboration(input: {
             ? payload.remainingSubagentCapacity
             : 0,
           collaborationAllowed,
-          collaborationRequired: requirement === "required",
+          collaborationRequired: !sessions && requirement === "required",
           collaborationRequirementMet: requirementMet,
         },
       };

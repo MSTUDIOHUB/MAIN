@@ -1,16 +1,19 @@
 import { useId, useRef, useState } from "react";
-import { IconCheck, IconChevronDown, IconChevronRight, IconEdit, IconEllipsis } from "./Icons";
+import { IconFileText, IconChevronDown, IconChevronRight, IconEdit, IconEllipsis } from "./Icons";
 import type { PlanReviewActionRequest } from "../lib/actionRequest";
 
-const buttonClass = "min-h-8 rounded-md border border-[var(--surface-border)] px-2.5 text-xs font-semibold text-[var(--surface-text-strong)] hover:bg-[var(--surface-3)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50";
-const optionClass = "flex min-h-9 w-full items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left text-[13px] font-medium text-[var(--surface-text-strong)] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50";
+import { CapsuleDialog, CapsuleStop } from "./CapsuleControls";
 
-export default function PlanReviewCapsule({ request, language, onOpenReview, onRequestRevision, onReject, onRejectAndDelete }: {
-  request: PlanReviewActionRequest;
+export default function PlanReviewCapsule({
+  request, language, disabled, onOpenReview, onViewPlan, onRequestRevision, onReject, onRejectAndDelete,
+}: {
+  request: Pick<PlanReviewActionRequest, "sessionKey" | "turnId" | "runId" | "requestId" | "planRevision" | "artifactHash">;
+  disabled?: boolean;
+  onViewPlan?: () => void;
   language: "zh" | "en";
-  onOpenReview: () => void;
+  onOpenReview?: () => void;
   onRequestRevision: (text: string) => Promise<boolean>;
-  onReject: () => boolean;
+  onReject: () => boolean | Promise<boolean>;
   onRejectAndDelete?: () => Promise<void>;
 }) {
   const zh = language === "zh";
@@ -18,15 +21,17 @@ export default function PlanReviewCapsule({ request, language, onOpenReview, onR
   const moreId = useId();
   const moreRef = useRef<HTMLButtonElement>(null);
   const [showMore, setShowMore] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const busy = useRef(false);
   const [editing, setEditing] = useState(false);
   const [feedback, setFeedback] = useState("");
-  const [pending, setPending] = useState(false);
+  const [submitting, setPending] = useState(false);
+  const pending = submitting || disabled;
   const [error, setError] = useState<string>();
 
   const submitFeedback = async () => {
     const text = feedback.trim();
-    if (!text || busy.current) return;
+    if (!text || busy.current || disabled) return;
     busy.current = true;
     setPending(true);
     setError(undefined);
@@ -52,69 +57,88 @@ export default function PlanReviewCapsule({ request, language, onOpenReview, onR
       data-request-id={request.requestId}
       data-plan-revision={request.planRevision}
       data-artifact-hash={request.artifactHash}
-      className="w-full text-left text-[var(--surface-text)]"
+      className="capsule-stack"
       onKeyDown={(event) => {
-        if (event.key !== "Escape" || !showMore) return;
+        if (deleting || event.key !== "Escape" || !showMore) return;
         setShowMore(false);
         moreRef.current?.focus();
       }}
     >
-      <div className="mb-1.5 flex items-center justify-between gap-2">
-        <span data-testid="capsule-status-label" className="px-1 text-sm font-semibold text-[var(--surface-text-strong)]">
+      <div className="capsule-heading">
+        <span data-testid="capsule-status-label" className="capsule-title">
           {zh ? "待审批" : "Awaiting approval"}
         </span>
-        <button ref={moreRef} type="button" data-testid="plan-review-more" disabled={pending} aria-expanded={showMore} aria-controls={moreId}
+        <span className="capsule-muted">{zh ? `修订 ${request.planRevision}` : `Revision ${request.planRevision}`}</span>
+        {onViewPlan && <button type="button" className="capsule-link" onClick={onViewPlan}>{zh ? "查看计划" : "Open plan"}</button>}
+        {onRejectAndDelete && <button ref={moreRef} type="button" data-testid="plan-review-more" disabled={pending} aria-expanded={showMore} aria-controls={moreId}
           aria-label={zh ? "更多计划操作" : "More plan actions"} title={zh ? "更多计划操作" : "More plan actions"}
-          className="grid size-7 shrink-0 place-items-center rounded-md text-[var(--surface-text-muted)] hover:bg-[var(--surface-3)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+          className="capsule-fold"
           onClick={() => setShowMore(value => !value)}>
           <IconEllipsis aria-hidden="true" className="size-4" />
-        </button>
+        </button>}
       </div>
-      <div className="grid gap-1">
-        <button type="button" data-testid="plan-review-capsule-approve" disabled={pending || !!feedback.trim()} onClick={onOpenReview}
-          className={`${optionClass} border-[var(--surface-border)] bg-[var(--surface-3)] hover:border-[var(--accent)] hover:bg-[var(--accent-subtle)]`}>
-          <IconCheck aria-hidden="true" className="size-4 shrink-0 text-[var(--accent)]" />
-          <span className="min-w-0 flex-1">{zh ? "审阅并批准" : "Review & approve"}</span>
+      {!onOpenReview && <p className="capsule-error">{zh ? "未取得该版本完整正文，不能批准。" : "The full revision is unavailable. Approval is disabled."}</p>}
+      <div className="capsule-plan-options">
+        <button type="button" data-testid="plan-review-capsule-approve" disabled={pending || !onOpenReview || !!feedback.trim()} onClick={event => { event.currentTarget.focus({ preventScroll: true }); onOpenReview?.(); }}
+          className="capsule-option">
+          <IconFileText aria-hidden="true" className="size-4 shrink-0 text-[var(--accent)]" />
+          <span className="capsule-plan-label">{zh ? "审阅计划" : "Review plan"}</span>
           <IconChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-[var(--surface-text-muted)]" />
         </button>
         <button type="button" data-testid="plan-adjust-open" aria-expanded={editing} aria-controls={formId} disabled={pending}
-          className={`${optionClass} ${editing ? "border-[var(--surface-border)] bg-[var(--surface-3)]" : "border-transparent hover:bg-[var(--surface-3)]"}`}
+          className="capsule-option"
           onClick={() => { setShowMore(false); setEditing(value => !value); }}>
           <IconEdit aria-hidden="true" className="size-4 shrink-0 text-[var(--surface-text-muted)]" />
-          <span className="min-w-0 flex-1">{zh ? "补充或修改" : "Request changes"}</span>
-          {!editing && feedback.trim() && <span className="text-xs text-[var(--surface-text-muted)]">
+          <span className="capsule-plan-label">{zh ? "补充或修改" : "Request changes"}</span>
+          {!editing && feedback.trim() && <span className="capsule-muted">
             {zh ? "有未提交的意见" : "Unsubmitted feedback"}
           </span>}
           {editing ? <IconChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-[var(--surface-text-muted)]" />
             : <IconChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-[var(--surface-text-muted)]" />}
         </button>
       </div>
-      <div id={moreId} className={showMore ? "mt-2 flex flex-wrap justify-end gap-1.5" : "hidden"}>
-        <button type="button" data-testid="plan-reject-button" disabled={pending} className={buttonClass} onClick={() => {
-          setShowMore(false);
-          if (!onReject()) {
-            setError(zh ? "无法处理此版计划，请重试。" : "Could not resolve this revision. Try again.");
-            moreRef.current?.focus();
-          }
-        }}>
-          {zh ? "仅保留计划，不执行" : "Keep plan without running"}
+      {onRejectAndDelete && <div id={moreId} className="capsule-actions" hidden={!showMore}>
+        <button type="button" data-testid="plan-reject-delete-button" disabled={pending}
+          data-action="reject" onClick={event => { event.currentTarget.focus({ preventScroll: true }); setDeleting(true); }}>
+          {zh ? "拒绝并删除计划…" : "Reject and delete plan…"}
         </button>
-        {onRejectAndDelete && <button type="button" data-testid="plan-reject-delete-button" disabled={pending} className={buttonClass}
-          onClick={() => void onRejectAndDelete().catch(() => setError(zh ? "清理计划文件失败，请在文件面板重试。" : "Could not clear plan files. Retry in the Files panel."))}>
-          {zh ? "拒绝并删除" : "Reject and delete"}
-        </button>}
-      </div>
-      {editing && <form id={formId} data-testid="plan-adjust-form" className="mt-2 grid justify-items-end gap-2 rounded-lg border border-[var(--surface-border)] bg-[var(--surface-1)] p-2 focus-within:border-[var(--accent)]"
+      </div>}
+      {deleting && onRejectAndDelete && <CapsuleDialog title={zh ? "拒绝并删除计划？" : "Reject and delete this plan?"}
+        onClose={() => { if (!pending) setDeleting(false); }}>
+        <p>{zh ? "将删除当前计划的文件，本轮不会开始执行。" : "This removes the plan files without starting execution."}</p>
+        <div className="capsule-actions">
+          <button type="button" data-back disabled={pending} onClick={() => setDeleting(false)}>{zh ? "返回" : "Back"}</button>
+          <button type="button" data-action="delete" disabled={pending} onClick={async () => {
+            if (busy.current) return;
+            busy.current = true;
+            setPending(true);
+            try {
+              await onRejectAndDelete();
+            } catch {
+              setError(zh ? "清理计划文件失败，请在文件面板重试。" : "Could not clear plan files. Retry in Files.");
+            } finally {
+              setPending(false);
+              busy.current = false;
+              setDeleting(false);
+            }
+          }}>{zh ? "拒绝并删除计划" : "Reject and delete plan"}</button>
+        </div>
+      </CapsuleDialog>}
+      {editing && <form id={formId} data-testid="plan-adjust-form" className="capsule-stack"
         onSubmit={(event) => { event.preventDefault(); void submitFeedback(); }}>
         <textarea data-testid="plan-adjust-input" rows={2} autoFocus disabled={pending} value={feedback} onChange={(event) => setFeedback(event.target.value)}
           aria-label={zh ? "计划修改意见" : "Requested plan changes"}
           placeholder={zh ? "补充要求或说明需要修改的内容，提交后重新审阅" : "Describe what to change in the plan"}
-          className="w-full min-w-0 resize-y rounded-md bg-[var(--surface-1)] px-2 py-1.5 text-[13px] leading-5 outline-none" />
-        <button type="submit" data-testid="plan-adjust-submit" disabled={pending || !feedback.trim()} className={`${buttonClass} theme-plan-primary border-transparent`}>
-          {pending ? zh ? "正在提交…" : "Submitting…" : zh ? "提交意见" : "Submit feedback"}
-        </button>
+          className="capsule-field" />
       </form>}
-      {error && <p role="alert" className="mt-2 text-xs text-[var(--surface-text-muted)]">{error}</p>}
+      <div className="capsule-actions">
+        <CapsuleStop language={language} testId="plan-reject-button" onStop={onReject} disabled={pending}
+          label={zh ? "保留计划并结束" : "End turn and keep plan"}
+          hint={zh ? "结束本轮，保留计划文件，不开始执行。" : "End this turn and keep the plan without running it."} />
+        {editing && <button type="submit" form={formId} data-testid="plan-adjust-submit" disabled={pending || !feedback.trim()}
+          className="theme-plan-primary">{submitting ? zh ? "正在提交…" : "Submitting…" : zh ? "提交意见" : "Submit feedback"}</button>}
+      </div>
+      {error && <p role="alert" className="capsule-error">{error}</p>}
     </div>
   );
 }

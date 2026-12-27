@@ -30,7 +30,7 @@ export interface RuntimeV2ExecutionAuthorization {
 }
 
 export interface RuntimeV2ChildResult {
-  readonly reasonCode?: "output_truncated";
+  readonly reasonCode?: "output_truncated" | "reasoning_timeout";
   readonly resourceInterruption?: "memory" | "provider_capacity";
   readonly resourceInterruptionReason?: RuntimeV2SubagentResourceReason;
   readonly job: RuntimeV2SubagentJob;
@@ -89,6 +89,8 @@ export type RuntimeV2ProviderActionWindow =
   | "closed_recovery";
 
 export interface RuntimeV2LiveExecutionState {
+  sessionDraftsByCall?: Map<string, import("../../lib/sessionCollaboration").SessionDraft>;
+  memberTransportFailure?: { reason: string; finalMarkdown: string };
   /** Keep dispatched actions on their parent decision's budget, even if a
    * concurrent child starts a new decision with a larger context. */
   parentDecisionBudget?: import("../../lib/runtimeContextBudget").RuntimeContextBudget | null;
@@ -96,6 +98,12 @@ export interface RuntimeV2LiveExecutionState {
   unityGameViewImageRejected?: true;
   validationVisualCapture?: import("./executionValidationVisual").RuntimeV2ValidationVisualCapture;
   validationVisualImageRejected?: true;
+  /** Process-local bounded projection queue so multi-frame runs display every
+   * captured screenshot in UI without stacking images into model context. */
+  pendingValidationVisualProjections?: import("./executionValidationVisual").RuntimeV2ValidationVisualCapture[];
+  /** Tracks last captured file mtime per workspace-relative path to avoid
+   * re-projecting the same screenshot from follow-up listing commands. */
+  capturedVisualFileMtimes?: Map<string, number>;
   latestProviderRequestRejectedIdentities?: ReadonlySet<string>;
   readonly messages: AgentMessage[];
   readonly childRuns: Map<string, Promise<RuntimeV2ChildResult>>;
@@ -110,6 +118,9 @@ export interface RuntimeV2LiveExecutionState {
   readonly coveredReadToolResults: Map<string, string | null>;
   readonly parallelReadCountByToolCallId: Map<string, number>;
   readonly activeCommandJobs?: Map<string, { readonly command: string; readonly startedAt: number }>;
+  /** Dynamic mid-turn tools already admitted into the wire schema for this run;
+   * kept monotonically appended at the tail so tool indices never shift mid-turn. */
+  readonly admittedDynamicToolNames?: Set<string>;
   /** Exact source that survived final request bounding for the most recent
    * provider attempt. It is process-local and is never checkpoint authority. */
   latestProviderRequestSourceCoverage:
@@ -146,7 +157,12 @@ export interface RuntimeV2LiveExecutionState {
   actionReasoningScope?: string;
   /** Sticky compaction decisions for read-only/analyze transcripts to preserve KV prefix cache. */
   readOnlyCompaction?: import("./readOnlyHistory").ReadOnlyHistoryCompactionState;
-  /** Consecutive reasoning-only output truncations observed in this run. */
+  /** Sticky compaction snapshot for execute/validate/conclude transcripts to preserve KV prefix cache. */
+  executeCompaction?: import("./executionProviderDecisionView").ExecuteHistoryCompactionState;
+  /** A different owner, action phase, model, guidance or protocol starts
+   * fresh. Never record endpoint identity in durable events. */
+  reasoningObservationScope?: string;
+  /** Consecutive reasoning-only output truncations in this scope. */
   consecutiveReasoningTruncations: number;
   /** Latest non-empty tool schema array sent during execute/validate so
    * execute `mode: "conclude"` can keep the wire tool prefix stable for KV
@@ -198,6 +214,7 @@ export function createRuntimeV2LiveExecutionState(): RuntimeV2LiveExecutionState
     coveredReadToolResults: new Map(),
     parallelReadCountByToolCallId: new Map(),
     activeCommandJobs: new Map(),
+    admittedDynamicToolNames: new Set(),
     latestProviderRequestSourceCoverage: [],
     latestProviderRequestSkillGuidanceWindows: [],
     latestProviderActionWindow: null,

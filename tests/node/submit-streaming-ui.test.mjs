@@ -71,7 +71,6 @@ function baseContext(overrides = {}) {
     options: {},
     attachedFilesSnapshot: [],
     mentionSnapshot: [],
-    remoteFeishu: undefined,
     workspaceTree: null,
     abortCtrl: { signal: { aborted: false } },
     timerInterval: null,

@@ -101,5 +101,52 @@ export function bindSessionActions(input: {
   for (const [name, value] of Object.entries(defaults)) {
     if (typeof value === "function") Object.assign(actions, { [name]: value });
   }
+  // Cross-session workspace management actions must mutate the root Store's
+  // sessionsByWorkspace / runtimeBySessionKey maps rather than this session's
+  // single-owner scopedSet (which drops other sessions' records and runtimes).
+  actions.performMainControl = async (params) => {
+    const latest = input.get();
+    if (!valid(latest) || params.callerSessionKey !== sessionKey || params.workspace !== workspaceKey ||
+        params.callerEpoch !== sessionEpoch) {
+      return { ok: false, errorCode: "SESSION_STALE", message: "This operation belongs to a different session." };
+    }
+    return latest.performMainControl({ ...params, callerSessionKey: sessionKey, callerEpoch: sessionEpoch });
+  };
+  actions.launchWorkspaceSessionTask = async (params) => {
+    const latest = input.get();
+    if (!valid(latest)) {
+      return {
+        ok: false,
+        errorCode: "SESSION_STALE",
+        message: "The calling session is no longer active.",
+      };
+    }
+    if (params.callerSessionKey !== sessionKey || params.workspace.trim() !== workspaceKey ||
+        (params.callerEpoch && params.callerEpoch !== sessionEpoch)) {
+      return { ok: false, errorCode: "SESSION_STALE", message: "This action belongs to a different session." };
+    }
+    return latest.launchWorkspaceSessionTask({ ...params, callerSessionKey: sessionKey, callerEpoch: sessionEpoch });
+  };
+  actions.guideCollaborationMember = async params => {
+    const latest = input.get();
+    if (!valid(latest) || params.callerSessionKey !== sessionKey || params.workspace !== workspaceKey ||
+        params.callerEpoch !== sessionEpoch) return false;
+    return latest.guideCollaborationMember({ ...params, callerSessionKey: sessionKey, callerEpoch: sessionEpoch });
+  };
+  actions.cancelWorkspaceSessionTask = async (params) => {
+    const latest = input.get();
+    if (!valid(latest)) {
+      return {
+        ok: false,
+        errorCode: "SESSION_STALE",
+        message: "The calling session is no longer active.",
+      };
+    }
+    if (params.callerSessionKey !== sessionKey || params.workspace.trim() !== workspaceKey ||
+        (params.callerEpoch && params.callerEpoch !== sessionEpoch)) {
+      return { ok: false, errorCode: "SESSION_STALE", message: "This action belongs to a different session." };
+    }
+    return latest.cancelWorkspaceSessionTask({ ...params, callerSessionKey: sessionKey, callerEpoch: sessionEpoch });
+  };
   return get();
 }

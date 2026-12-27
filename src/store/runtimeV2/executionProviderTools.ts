@@ -1,3 +1,8 @@
+import { mainOperationProgress } from "../../lib/runtime-v2/mainOperationProgress";
+import { COORDINATE_SESSIONS } from "../../lib/sessionCollaboration";
+import { canCoordinate, collaborationRole, memberToolAllowed } from "./sessionCollaborationTools";
+import { managedCaller } from "../managedSessionControl";
+import { MAIN_CONTROL_TOOLS, mainOperationTool } from "../../lib/mainOperations";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
 import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
@@ -18,6 +23,8 @@ import {
 } from "../../lib/runtime-v2";
 import {
   CREATE_SKILL_TOOL_NAME,
+  MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
+  supportsMainOperation,
   ENABLE_UNITY_OFFICIAL_MCP_TOOL,
   UNITY_GAME_VIEW_TOOL,
   RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES,
@@ -29,7 +36,7 @@ import {
   WORKSPACE_SESSION_READ_TOOL_NAMES,
   WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
-import { isInvestigationOnlyExecute, isRuntimeV2WorkspaceSessionControlRequest } from "../../lib/runtime-v2/completionRequirement";
+import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
 
 export { isInvestigationOnlyExecute };
 import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
@@ -142,6 +149,10 @@ function runtimeV2CollaborationProviderToolNames(input: {
     return names;
   }
   if (input.command.payload.collaborationAllowed !== true) return names;
+  if (collaborationRole(input.ports)) {
+    if (active.length) names.add("wait_subagents");
+    return names;
+  }
   const hasWorkspace = !!String(input.ports.context.runWorkspace || "").trim();
   if (mode === "chat" || !hasWorkspace || isChatContext(input.ports)) {
     return names;
@@ -276,10 +287,14 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     );
   }
   if (mode === "analyze") {
+    if (collaborationRole(input.ports) === "member") {
+      return available.filter(tool => memberToolAllowed(tool.function.name) &&
+        input.capabilityRegistry?.tools[tool.function.name]?.source === "built_in");
+    }
     const readCandidates = !hasWorkspace
       ? input.available.filter((definition) => {
           const name = definition.function.name;
-          return RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name) ||
+          return name === "inspect_main" || RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name) ||
             globalFileTool(name) ||
             knowledgeTool(name) ||
             RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
@@ -317,17 +332,37 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const unitySceneApproved = aggregate?.workPlan?.status === "approved" &&
     aggregate.sealedWorkPlan?.draft.steps.some(step => step.operation === "create" &&
       step.targets.some(target => target.endsWith(".unity")));
+  const hasActiveCommandJobs = (input.ports.live?.activeCommandJobs?.size ?? 0) > 0;
+  const hasCurrentCommandDiagnostics = hasCommandDiagnostics(input.ports, input.command, aggregate);
+  const hasRunCommand = available.some((definition) => definition.function.name === "run_command");
+  const canUseDynamicExecuteTools = (mode === "execute" || mode === "validate") && hasWorkspace;
+  const admittedDynamic = input.ports.live?.admittedDynamicToolNames;
+  if (canUseDynamicExecuteTools && hasRunCommand && hasActiveCommandJobs) {
+    admittedDynamic?.add(WAIT_COMMAND_JOB);
+  }
+  if (hasCompletedReviewSubagent) {
+    admittedDynamic?.add(RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME);
+  }
+  const hasWaitCommandJob = hasRunCommand && (hasActiveCommandJobs || Boolean(admittedDynamic?.has(WAIT_COMMAND_JOB)));
+  const hasReadCommandOutput = hasCurrentCommandDiagnostics;
+  const requirement = aggregate?.objective.completionRequirement;
+  const requestedControls = requirement?.kind === "requested_operation" && requirement.channel === "external"
+    ? requirement.mainOperations || [] : [];
+  const launched = !!(requestedControls.length && aggregate && mainOperationProgress(aggregate).some(item => item.receipt?.runId));
+  const managed = sessionKey && aggregate && managedCaller(input.ports.get(), sessionKey, aggregate.turn.turnId);
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
+    if (name === COORDINATE_SESSIONS) return !managed && canCoordinate(input.ports);
+    if (WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name) && collaborationRole(input.ports)) return false;
+    if (managed && MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(name)) return false;
+    if (requestedControls.length && !supportsMainOperation(requestedControls, name, launched)) return false;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
     if (name === ASK_USER_QUESTIONS) return (mode === "execute" || mode === "validate") &&
       (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved");
     if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return mode === "execute" || mode === "validate";
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
-    if (name === READ_COMMAND_OUTPUT) return (mode === "execute" || mode === "validate") && hasWorkspace &&
-      hasCommandDiagnostics(input.ports, input.command, aggregate);
-    if (name === WAIT_COMMAND_JOB) return (mode === "execute" || mode === "validate") && hasWorkspace &&
-      (input.ports.live?.activeCommandJobs?.size ?? 0) > 0;
+    if (name === READ_COMMAND_OUTPUT) return canUseDynamicExecuteTools && hasReadCommandOutput;
+    if (name === WAIT_COMMAND_JOB) return canUseDynamicExecuteTools && hasWaitCommandJob;
     if (name === "run_isolated_test") return hasWorkspace && aggregate?.strategy === "execute";
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
     if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
@@ -335,6 +370,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         (!investigationOnly || name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME);
     }
     return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name) ||
+      name === "inspect_main" || (!investigationOnly && MAIN_CONTROL_TOOLS.has(name)) ||
       (hasWorkspace && WORKSPACE_SESSION_READ_TOOL_NAMES.has(name)) ||
       (!investigationOnly && name === CREATE_SKILL_TOOL_NAME) ||
       (!investigationOnly && hasWorkspace && WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name)) ||
@@ -360,24 +396,53 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         const tool = check.required && workPlanValidationTool(check.kind);
         return tool ? [tool] : [];
       }) ?? [] : [];
-  const sessionSelfControlRequested =
+  const requiredCapabilities =
+    input.ports.context.requiredCapabilities ??
+    input.ports.context.semanticIntent?.requiredCapabilities ??
+    [];
+  const externalInteractionRequested =
     hasWorkspace &&
     !investigationOnly &&
-    isRuntimeV2WorkspaceSessionControlRequest(objectiveText);
+    requiredCapabilities.includes("external_interaction");
+  const capabilityBrowserTools = externalInteractionRequested
+    ? executeCandidates
+        .map((tool) => tool.function.name)
+        .filter((name) => {
+          const cap = input.capabilityRegistry?.tools[name];
+          return cap?.source === "built_in" && cap.enabled && cap.risk === "browser_control";
+        })
+    : [];
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, READ_COMMAND_OUTPUT,
-      ...(input.ports.live?.activeCommandJobs?.size ? [WAIT_COMMAND_JOB] : []), ...planTools,
+    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ...planTools,
       ...(contract || canDelegateDirectExecuteWrites ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
-      ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
-      ...(sessionSelfControlRequested ? [...WORKSPACE_SESSION_WRITE_TOOL_NAMES, "list_workspace_sessions"] : []),
+      ...(!investigationOnly && requestedControls.length
+        ? [...requestedControls.map(goal => mainOperationTool(goal.operation)), "list_workspace_sessions", "inspect_main",
+          ...(requestedControls.some(goal => goal.operation === "create_workspace_session" ||
+            goal.operation === "send_workspace_session_message" || goal.operation === "cancel_workspace_session")
+            ? ["monitor_workspace_sessions", "read_workspace_session"] : [])] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
       ...(!deferMcpActivation && executeCandidates.some(tool => tool.function.name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) ? [ENABLE_UNITY_OFFICIAL_MCP_TOOL] : []),
       ...(unitySceneApproved ? [UNITY_CREATE_SCENE_TOOL] : [])]),
+    appendAfterCore: new Set([
+      ...capabilityBrowserTools,
+      ...(hasReadCommandOutput ? [READ_COMMAND_OUTPUT] : []),
+      ...(hasWaitCommandJob ? [WAIT_COMMAND_JOB] : []),
+      ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
+      COORDINATE_SESSIONS,
+    ]),
   });
   return selected.map((definition) => {
+    if (requestedControls.some(goal => goal.mode && goal.operation === definition.function.name)) {
+      const { parameters } = definition.function;
+      const { prompt: _boundPrompt, ...properties } = parameters.properties;
+      return { ...definition, function: { ...definition.function,
+        description: definition.function.description + " 任务已绑定用户原文，只选择目标。多项请求用 request_index 区分。",
+        parameters: { ...parameters, properties, required: parameters.required.filter(key => key !== "prompt") },
+      } };
+    }
     if (definition.function.name === TOOL_SEARCH_TOOL_NAME && !input.discovery) {
       const deferred = (name: string) => executeCandidates.some(
         tool => tool.function.name === name && !selected.includes(tool),
@@ -385,6 +450,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       const hints = [
         deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && "record_execution_contract defines checks and changes for staged delegation",
         deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
+        deferred("main_new_session") && "inspect_main and main_* control MAIN conversations, preferences, models, panels and installed tools",
         deferred("create_workspace_session") && "create_workspace_session/send_workspace_session_message/cancel_workspace_session/list_workspace_sessions create and manage independent parallel workspace sessions in MAIN",
         deferred(CREATE_SKILL_TOOL_NAME) && "create_skill saves a reusable MAIN skill",
         directCli && "connected Unity CLI commands searchable by name or function without rescanning",

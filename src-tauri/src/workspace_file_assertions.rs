@@ -187,6 +187,12 @@ mod tests {
             legacy.decision,
             crate::harness::permissions::PermissionDecisionKind::Deny
         );
+        // Length alone is not a path violation. Exercise both outcomes on
+        // the same script, adding a real invalid workspace argument.
+        crate::inspect_workspace_shell_permission(temp.path(), &command, Some("."), true).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("external")).unwrap();
+        let command = format!("{command} external/input.txt");
         let error =
             crate::inspect_workspace_shell_permission(temp.path(), &command, Some("."), true)
                 .unwrap_err();

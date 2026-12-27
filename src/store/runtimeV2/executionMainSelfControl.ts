@@ -1,14 +1,14 @@
-import { isExternalSkillSourceEnabled } from "../../lib/externalSkillSources";
+import { aggregateForCurrentTurn } from "./executionAggregate";
+import { mainMonitorTargets, mainOperationProgress } from "../../lib/runtime-v2/mainOperationProgress";
+import { MAIN_CONTROL_TOOLS, type MainOperationReceipt } from "../../lib/mainOperations";
+import { handleCreateSkill } from "./executionManagedSkill";
+import type { MainReviewTarget } from "./executionMainReview";
 import {
-  discoverPersonalAgentSkills,
   listProjectSessions,
   loadProjectSession,
   loadProjectSessionPage,
-  readFile,
-  writeFile,
 } from "../../lib/ipc";
 import {
-  buildManagedSkillMarkdown,
   buildWorkspaceSessionMonitorSnapshot,
   DEFAULT_MONITOR_POLL_MS,
   extractWorkspaceSessionTurns,
@@ -20,8 +20,11 @@ import {
   type WorkspaceSessionLike,
   type WorkspaceSessionLiveStatus,
   type WorkspaceSessionRuntimeLike,
+  resolveWorkspaceSessionStatus,
 } from "../../lib/mainSelfControl";
-import { resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../../lib/sessionTypes";
+import type { RuntimeV2Command } from "../../lib/runtime-v2/contracts";
+import { runtimeV2CapabilityRestrictions, runtimeV2ApprovalRequiredCapabilities } from "./executionCapabilityRestrictions";
+import { isStoredSessionRecord, resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../../lib/sessionTypes";
 import type { TaskBlock } from "../../lib/taskTypes";
 import type { ConversationTurn } from "../../lib/workflowModels";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
@@ -41,7 +44,7 @@ function normalizeWorkspaceSessionRecord(
   fallbackIsCurrent = false,
 ): MergedWorkspaceSessionRecord | null {
   const sessionId = Number(raw.id);
-  if (!Number.isSafeInteger(sessionId) || sessionId <= 0) return null;
+  if (!Number.isSafeInteger(sessionId) || sessionId <= 0 || !isStoredSessionRecord(raw, sessionId, workspace)) return null;
   const runtimeSnapshot = (raw.runtimeSnapshot && typeof raw.runtimeSnapshot === "object"
     ? raw.runtimeSnapshot
     : {}) as WorkspaceSessionRuntimeLike;
@@ -68,13 +71,7 @@ function normalizeWorkspaceSessionRecord(
     updatedAtMs: Number.isFinite(updatedAtMs) && updatedAtMs > 0 ? updatedAtMs : sessionId,
     turnCount: Math.max(Number(raw.turnCount) || 0, turns.length),
     messageCount: Math.max(Number(raw.messageCount) || 0, messages.length),
-    status: runtime.activeActionRequest?.status === "pending" || runtime.agentStatus === "pending_review"
-      ? "awaiting_approval"
-      : runtime.isGenerating === true || runtime.agentStatus === "running"
-        ? "running"
-        : runtime.agentStatus === "error" || (turns.length > 0 && turns[turns.length - 1]?.status === "error")
-          ? "error"
-          : "idle",
+    status: resolveWorkspaceSessionStatus(raw as unknown as WorkspaceSessionLike, runtime),
     runtime,
     session: raw as unknown as WorkspaceSessionLike,
   };
@@ -82,8 +79,9 @@ function normalizeWorkspaceSessionRecord(
 
 async function loadMergedWorkspaceSessions(
   ports: RuntimeV2ExecutionPortsInput,
+  cached?: readonly WorkspaceSessionLike[],
 ): Promise<
-  | { readonly ok: true; readonly workspace: string; readonly records: MergedWorkspaceSessionRecord[] }
+  | { readonly ok: true; readonly workspace: string; readonly records: MergedWorkspaceSessionRecord[]; readonly persisted: readonly WorkspaceSessionLike[] }
   | { readonly ok: false; readonly errorResult: Record<string, unknown> }
 > {
   const workspace = String(ports.context.runWorkspace || "").trim();
@@ -97,12 +95,19 @@ async function loadMergedWorkspaceSessions(
       },
     };
   }
+  let persistedSessions: readonly WorkspaceSessionLike[];
+  try {
+    persistedSessions = cached ?? await listProjectSessions(workspace);
+  } catch {
+    return { ok: false, errorResult: { ok: false, errorCode: "SESSION_LIST_FAILED",
+      message: "Session storage was unavailable. The workspace list is unknown." } };
+  }
   const state = ports.get();
   const scopeKey = resolveSessionWorkspaceKey(workspace);
   const liveSessions = (
     Array.isArray(state?.sessionsByWorkspace?.[scopeKey]) ? state.sessionsByWorkspace[scopeKey] : []
   ) as WorkspaceSessionLike[];
-  const persistedSessions = (await listProjectSessions(workspace).catch(() => [])) as WorkspaceSessionLike[];
+
 
   const runtimeBySessionKey: Record<string, WorkspaceSessionRuntimeLike | undefined> = {
     ...(state?.runtimeBySessionKey || {}),
@@ -113,6 +118,8 @@ async function loadMergedWorkspaceSessions(
   );
   if (foregroundSessionKey) {
     runtimeBySessionKey[foregroundSessionKey] = {
+      runtimeV2Checkpoints: state.runtimeV2Checkpoints,
+      planLifecycle: state.planLifecycle,
       currentTurnId: state.currentTurnId,
       agentStatus: state.agentStatus,
       isGenerating: state.isGenerating,
@@ -132,7 +139,7 @@ async function loadMergedWorkspaceSessions(
     runtimeBySessionKey,
     activeRuntime: null,
   });
-  return { ok: true, workspace, records };
+  return { ok: true, workspace, records, persisted: persistedSessions };
 }
 
 function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
@@ -161,7 +168,7 @@ async function handleListWorkspaceSessions(
   if (!loaded.ok) return loaded.errorResult;
 
   const includeCurrent = args.include_current !== false;
-  const rawStatus = String(args.status || "all").trim().toLowerCase();
+  const rawStatus = String(args.status_filter ?? args.status ?? "all").trim().toLowerCase();
   const statusFilter = VALID_LIST_STATUS_FILTERS.has(rawStatus) ? rawStatus : "all";
   const limit = clampInteger(args.limit, 20, 1, 50);
 
@@ -176,7 +183,8 @@ async function handleListWorkspaceSessions(
   return {
     ok: true,
     workspace: loaded.workspace,
-    currentSessionId: ports.context.runSessionId ?? null,
+    callerSessionId: ports.context.runSessionId ?? null,
+    activeSessionId: ports.get().activeSessionByWorkspace?.[loaded.workspace] ?? null,
     totalSessions: filtered.length,
     sessions: filtered.slice(0, limit).map(summarizeWorkspaceSessionItem),
   };
@@ -202,8 +210,10 @@ async function handleReadWorkspaceSession(
   let record = loaded.records.find((item) => item.sessionId === sessionId) || null;
   if (!record) {
     signal.throwIfAborted();
-    const diskSession = await loadProjectSession(loaded.workspace, sessionId).catch(() => null);
-    if (diskSession && typeof diskSession === "object") {
+    let diskSession;
+    try { diskSession = await loadProjectSession(loaded.workspace, sessionId); }
+    catch { return { ok: false, errorCode: "SESSION_LOAD_FAILED", sessionId }; }
+    if (isStoredSessionRecord(diskSession, sessionId, loaded.workspace)) {
       record = normalizeWorkspaceSessionRecord(
         loaded.workspace,
         ports.context.runSessionId ?? null,
@@ -256,7 +266,7 @@ async function handleReadWorkspaceSession(
       pageOffsetStart = Math.max(0, Number(page.startTurnIndex) || 0);
     } else if (liveTurnCount === 0) {
       const fullDisk = await loadProjectSession(loaded.workspace, sessionId).catch(() => null);
-      if (fullDisk && typeof fullDisk === "object") {
+      if (isStoredSessionRecord(fullDisk, sessionId, loaded.workspace)) {
         const hydrated = normalizeWorkspaceSessionRecord(
           loaded.workspace,
           ports.context.runSessionId ?? null,
@@ -311,7 +321,8 @@ async function handleSearchWorkspaceSessions(
 
   const limitSessions = clampInteger(args.limit_sessions, 10, 1, 25);
   const limitMatches = clampInteger(args.limit_matches, 20, 1, 50);
-  const targets = loaded.records.slice(0, limitSessions);
+  const offset = clampInteger(args.offset, 0, 0, loaded.records.length);
+  const targets = loaded.records.slice(offset, offset + limitSessions);
 
   const hydratedSessions: {
     readonly sessionId: number;
@@ -336,7 +347,7 @@ async function handleSearchWorkspaceSessions(
 
     if ((turns.length === 0 && taskFlow.length === 0) || partial || record.turnCount > turns.length) {
       const fullDisk = await loadProjectSession(loaded.workspace, record.sessionId).catch(() => null);
-      if (fullDisk && typeof fullDisk === "object") {
+      if (isStoredSessionRecord(fullDisk, record.sessionId, loaded.workspace)) {
         const hydrated = normalizeWorkspaceSessionRecord(
           loaded.workspace,
           ports.context.runSessionId ?? null,
@@ -379,6 +390,7 @@ async function handleSearchWorkspaceSessions(
     workspace: loaded.workspace,
     query,
     scannedSessions: hydratedSessions.length,
+    nextOffset: offset + targets.length < loaded.records.length ? offset + targets.length : null,
     totalMatches: searched.totalMatches,
     matches: searched.matches,
   };
@@ -397,7 +409,7 @@ function parseMonitorSessionIds(
         .map((part) => Number(part.trim()))
         .filter((num) => Number.isSafeInteger(num) && num > 0),
     )];
-    if (parsed.length === 0) {
+    if (!parsed.length || raw.split(",").some(part => !parsed.includes(Number(part.trim())))) {
       return {
         ok: false,
         errorResult: {
@@ -422,6 +434,7 @@ async function handleMonitorWorkspaceSessions(
   ports: RuntimeV2ExecutionPortsInput,
   args: Record<string, unknown>,
   signal: AbortSignal,
+  expectedWorkers: readonly MainOperationReceipt[],
 ): Promise<Record<string, unknown>> {
   const loaded = await loadMergedWorkspaceSessions(ports);
   if (!loaded.ok) return loaded.errorResult;
@@ -437,12 +450,13 @@ async function handleMonitorWorkspaceSessions(
   let snapshot = buildWorkspaceSessionMonitorSnapshot({
     workspace: loaded.workspace,
     sessions: loaded.records,
-    filterSessionIds,
+    filterSessionIds, expectedWorkers,
     waitedMs: 0,
   });
 
   if (waitMs <= 0 || filterSessionIds.length === 0) {
-    return { ok: true, ...snapshot };
+    return { ok: true, ...snapshot, timedOut: waitMs > 0 && !snapshot.allSettled &&
+      snapshot.waitedMs >= waitMs };
   }
 
   const signatureFor = (snap: typeof snapshot) =>
@@ -452,7 +466,7 @@ async function handleMonitorWorkspaceSessions(
     snapshot.sessions.filter((entry) => entry.status === "running").map((entry) => entry.sessionId),
   );
   const isSatisfied = (snap: typeof snapshot): boolean => {
-    if (initialRunningIds.size === 0) return true;
+    if (initialRunningIds.size === 0 || snap.missingSessionIds.length || snap.awaitingApprovalCount) return true;
     if (waitFor === "all") return snap.allSettled;
     const settledAnyInitial = [...initialRunningIds].some((id) => {
       const entry = snap.sessions.find((candidate) => candidate.sessionId === id);
@@ -467,153 +481,21 @@ async function handleMonitorWorkspaceSessions(
     if (remaining <= 0) break;
     await sleepWithSignal(Math.min(DEFAULT_MONITOR_POLL_MS, remaining), signal);
     signal.throwIfAborted();
-    const refreshed = await loadMergedWorkspaceSessions(ports);
+    // Snapshot immutable storage summaries once. The root store owns live
+    // execution transitions and updates the caller view across each wakeup.
+    const refreshed = await loadMergedWorkspaceSessions(ports, loaded.persisted.filter(record =>
+      !loaded.records.some(item => item.sessionId === Number(record.id) && item.status === "running")));
     if (!refreshed.ok) return refreshed.errorResult;
     snapshot = buildWorkspaceSessionMonitorSnapshot({
       workspace: refreshed.workspace,
       sessions: refreshed.records,
-      filterSessionIds,
+      filterSessionIds, expectedWorkers,
       waitedMs: Math.max(0, ports.now() - startedAt),
     });
   }
 
-  return { ok: true, ...snapshot };
-}
-
-async function handleCreateSkill(
-  ports: RuntimeV2ExecutionPortsInput,
-  args: Record<string, unknown>,
-  signal: AbortSignal,
-): Promise<Record<string, unknown>> {
-  const name = String(args.name || "").trim();
-  const description = String(args.description || "").trim();
-  const content = String(args.content || "");
-  const scope = args.scope === "global" ? "global" : "workspace";
-  const mode = args.mode === "manual" ? "manual" : "auto";
-  const overwrite = args.overwrite === true;
-  const triggers = Array.isArray(args.triggers)
-    ? args.triggers.map((item) => (typeof item === "string" ? item.trim() : "")).filter(Boolean)
-    : undefined;
-
-  const built = buildManagedSkillMarkdown({
-    name,
-    description,
-    content,
-    triggers,
-    manualOnly: mode === "manual",
-  });
-  if (!built.ok) {
-    return { ok: false, errorCode: built.errorCode, message: built.message };
-  }
-
-  const state = ports.get();
-  const workspace = String(ports.context.runWorkspace || "").trim();
-
-  if (scope === "global") {
-    const existing = (Array.isArray(state?.skills) ? state.skills : []).find(
-      (skill: { id?: string; name?: string; type?: string; isBuiltIn?: boolean }) =>
-        skill?.type !== "package" &&
-        !skill?.isBuiltIn &&
-        String(skill?.name || "").trim().toLowerCase() === name.toLowerCase(),
-    );
-    if (existing && !overwrite) {
-      return {
-        ok: false,
-        errorCode: "SKILL_ALREADY_EXISTS",
-        message: `Global skill ${JSON.stringify(name)} already exists. Pass overwrite=true to replace it.`,
-      };
-    }
-    if (existing) {
-      state.updateSkill(existing.id, {
-        name,
-        desc: description,
-        content: built.markdown,
-        active: true,
-        allowImplicitInvocation: mode === "auto",
-      });
-    } else {
-      state.addSkill({
-        name,
-        desc: description,
-        content: built.markdown,
-        type: "instruction",
-        allowImplicitInvocation: mode === "auto",
-      });
-    }
-    await state.refreshInstructionAndHookState?.([], { workspace, projectToUi: true }).catch(() => null);
-    return {
-      ok: true,
-      scope: "global",
-      name,
-      slug: built.slug,
-      mode,
-      overwritten: Boolean(existing),
-      active: true,
-    };
-  }
-
-  if (!workspace) {
-    return {
-      ok: false,
-      errorCode: "WORKSPACE_REQUIRED",
-      message: "Creating a workspace skill requires an open workspace, or pass scope='global'.",
-    };
-  }
-
-  signal.throwIfAborted();
-  let existed = false;
-  try {
-    await readFile(built.relativePath, workspace);
-    existed = true;
-  } catch {
-    existed = false;
-  }
-  if (existed && !overwrite) {
-    return {
-      ok: false,
-      errorCode: "SKILL_ALREADY_EXISTS",
-      message: `Skill file ${built.relativePath} already exists. Pass overwrite=true to replace it.`,
-    };
-  }
-
-  signal.throwIfAborted();
-  await writeFile(built.relativePath, built.markdown, workspace);
-
-  const normalizedRel = built.relativePath.replace(/\\/g, "/").toLowerCase();
-  const normalizedWorkspace = workspace.replace(/\\/g, "/").replace(/\/+$/, "");
-  const discovered = await discoverPersonalAgentSkills(workspace, ["codex", "claude", "gemini", "custom"]).catch(
-    () => [],
-  );
-  const matched = discovered.find((entry) => {
-    const entryNorm = String(entry?.entryPath || "").replace(/\\/g, "/").toLowerCase();
-    return entryNorm === normalizedRel || entryNorm.endsWith(`/${normalizedRel}`);
-  });
-  const canonicalEntryPath = matched?.entryPath || `${normalizedWorkspace}/${built.relativePath}`;
-
-  state.setExternalSkillSelection({
-    entryPath: canonicalEntryPath,
-    workspaceScope: workspace,
-    mode,
-  });
-
-  const warning = isExternalSkillSourceEnabled(state?.externalSkillSources, "codex")
-    ? undefined
-    : "Skill file was written and registered under `.agents/skills`, but the Codex/Agents external skill source toggle is currently disabled; enable it in Skills settings for catalog auto-discovery.";
-
-  await state.refreshInstructionAndHookState?.([], { workspace, projectToUi: true }).catch(() => null);
-
-  return {
-    ok: true,
-    scope: "workspace",
-    name,
-    slug: built.slug,
-    relativePath: built.relativePath,
-    entryPath: canonicalEntryPath,
-    mode,
-    overwritten: existed,
-    active: true,
-    ...(warning ? { warning } : {}),
-  };
+  return { ok: true, ...snapshot, timedOut: waitMs > 0 && !snapshot.allSettled &&
+      snapshot.waitedMs >= waitMs };
 }
 
 export async function executeRuntimeV2MainSelfControlTool(
@@ -621,8 +503,40 @@ export async function executeRuntimeV2MainSelfControlTool(
   toolName: string,
   args: Record<string, unknown>,
   signal: AbortSignal,
+  command?: RuntimeV2Command,
+  review?: MainReviewTarget,
 ): Promise<Record<string, unknown>> {
   signal.throwIfAborted();
+  const aggregate = command && aggregateForCurrentTurn(ports);
+  const requirement = aggregate?.objective.completionRequirement;
+  const goals = requirement?.kind === "requested_operation" && requirement.channel === "external"
+    ? requirement.mainOperations : undefined;
+  // A model retry gets a new tool-call id. An admitted goal is still the
+  // same request and may create only one session or queued instruction.
+  const requestIndex = args.request_index ?? (goals?.length === 1 ? 0 : undefined);
+  const goal = typeof requestIndex === "number" ? goals?.[requestIndex] : undefined;
+  const goalKey = typeof requestIndex === "number" && goals?.[requestIndex]
+    ? [toolName, requestIndex] : command?.idempotencyKey;
+  const caller = command && {
+    callerRun: command.run,
+    callerEpoch: command.run.sessionEpoch,
+    signal,
+    operationId: JSON.stringify([command.run.sessionKey, command.run.sessionEpoch, command.run.turnId,
+      command.run.runId, command.run.attemptId, goalKey]),
+    restrictions: runtimeV2CapabilityRestrictions(ports),
+    approvalRequired: runtimeV2ApprovalRequiredCapabilities(ports),
+  };
+  const operation = MAIN_CONTROL_TOOLS.get(toolName);
+  if (operation || toolName === "inspect_main") {
+    if (!caller) return { ok: false, errorCode: "MISSING_CALLER" };
+    if (goal?.operation === operation && goal?.activate !== undefined && args.activate === undefined) {
+      args = { ...args, activate: goal.activate };
+    }
+    return ports.get().performMainControl({
+      ...caller, workspace: resolveSessionWorkspaceKey(ports.context.runWorkspace),
+      callerSessionKey: ports.context.runSessionKey, args: { ...args, operation }, inspect: !operation, reviewCurrent: review?.current,
+    });
+  }
   switch (toolName) {
     case "list_workspace_sessions":
       return handleListWorkspaceSessions(ports, args);
@@ -630,31 +544,46 @@ export async function executeRuntimeV2MainSelfControlTool(
       return handleReadWorkspaceSession(ports, args, signal);
     case "search_workspace_sessions":
       return handleSearchWorkspaceSessions(ports, args, signal);
-    case "monitor_workspace_sessions":
-      return handleMonitorWorkspaceSessions(ports, args, signal);
+    case "monitor_workspace_sessions": {
+      const progress = aggregate ? mainOperationProgress(aggregate) : [];
+      const scope = mainMonitorTargets(progress, args.session_ids);
+      const expected = progress.flatMap(item => item.goal.waitForResult && item.receipt ? [item.receipt] : []);
+      if (scope && !scope.ok) return scope;
+      return handleMonitorWorkspaceSessions(ports, scope ? { ...args, session_ids: scope.ids } : args, signal, expected);
+    }
     case "create_skill":
-      return handleCreateSkill(ports, args, signal);
+      return handleCreateSkill(ports, args, signal, command, review);
     case "create_workspace_session":
       return ports.get().launchWorkspaceSessionTask({
         workspace: String(ports.context.runWorkspace || "").trim(),
         title: String(args.title || ""),
-        prompt: String(args.prompt || ""),
+        prompt: goal?.operation === toolName ? goal.excerpt : String(args.prompt || ""),
+        useRequestContext: goal?.useRequestContext,
         mode: args.mode === "execute" ? "execute" : "analyze",
+        ...caller,
         callerSessionKey: ports.context.runSessionKey,
       });
     case "send_workspace_session_message":
       return ports.get().launchWorkspaceSessionTask({
         workspace: String(ports.context.runWorkspace || "").trim(),
         sessionId: Number(args.session_id),
-        prompt: String(args.prompt || ""),
+        targetEpoch: typeof args.session_epoch === "string" ? args.session_epoch : undefined,
+        prompt: goal?.operation === toolName ? goal.excerpt : String(args.prompt || ""),
+        useRequestContext: goal?.useRequestContext,
         mode: args.mode === "execute" ? "execute" : "analyze",
+        ...caller,
         callerSessionKey: ports.context.runSessionKey,
       });
     case "cancel_workspace_session":
       return ports.get().cancelWorkspaceSessionTask({
         workspace: String(ports.context.runWorkspace || "").trim(),
         sessionId: Number(args.session_id),
+        ...caller,
         callerSessionKey: ports.context.runSessionKey,
+        ...(args.turn_id ? { expectedTarget: {
+          sessionEpoch: String(args.session_epoch || ""), turnId: String(args.turn_id),
+          runId: String(args.run_id || ""), attemptId: String(args.attempt_id || ""),
+        } } : {}),
         reason: typeof args.reason === "string" ? args.reason : undefined,
       });
     default:

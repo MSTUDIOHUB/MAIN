@@ -579,7 +579,7 @@ test("Plan from the composer reuses a confirmed answer and sends feedback into a
     });
     io.finish(4);
   }, scenePath);
-  await expect(page.getByRole("button", { name: "审阅并批准", exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "审阅计划", exact: true }).first()).toBeVisible();
   await expect(form).toHaveCount(0);
   await expect(history).toHaveCount(1);
   const events = await page.evaluate(() => (window as any).__CODELY_E2E__.readOnlySnapshot().aggregate.events);
@@ -593,7 +593,7 @@ test("Plan from the composer reuses a confirmed answer and sends feedback into a
   const review = page.getByTestId("plan-review-capsule");
   const priorTurnId = await review.getAttribute("data-turn-id");
   const priorRequestId = await review.getAttribute("data-request-id");
-  await expect(page.getByRole("button", { name: "审阅并批准", exact: true })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "审阅计划", exact: true })).toHaveCount(1);
   await review.getByTestId("plan-review-capsule-approve").click();
   const dialog = page.getByTestId("plan-approval-dialog");
   await expect(dialog).toHaveAttribute("data-request-id", priorRequestId!);
@@ -1151,6 +1151,10 @@ test("Execute shows a verification hold after an edit and clears it on new publi
   await expect(capsule).not.toContainText(draft);
   await expect(page.getByTestId("assistant-final")).toHaveCount(0);
   await capsule.screenshot({ path: testInfo.outputPath("withheld-verification.png"), animations: "disabled" });
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(3, { content }), draft);
+  await expect(capsule).toHaveAttribute("data-activity-kind", "receiving");
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText("回复暂未发布，仍需完成必要验证");
+  await expect(capsule).not.toContainText(draft);
   const update = "我会再检查另一个场景。";
   await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(3, { content }), update);
   await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(update);

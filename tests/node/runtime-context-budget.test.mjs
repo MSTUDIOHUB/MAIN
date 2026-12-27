@@ -974,3 +974,43 @@ test("memory-constrained budget errors reclassify only when memory shrank the wi
   assert.equal(budget.isMemoryConstrainedRuntimeBudget(noMemorySample), false);
   assert.equal(budget.reclassifyMemoryConstrainedBudgetError(inputError, noMemorySample), inputError);
 });
+
+test("reclaimTargetBudget caps lower-priority groups at watermark while preserving priority-2 and hard-budget groups up to inputBudget", () => {
+  const pair = (id, content) => [
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: "{}" } }],
+    },
+    { role: "tool", tool_call_id: id, content },
+  ];
+  const measure = (items) => items.reduce((sum, item) => sum + (typeof item.content === "string" ? item.content.length : 0), 0);
+  const messages = [
+    { role: "system", content: "S" }, // 1
+    { role: "user", content: "U" }, // 1
+    ...pair("pending", "P".repeat(30)), // 30 (priority 1 via secondaryPriorityToolCallIds)
+    ...pair("ordinaryOld", "O".repeat(30)), // 30 (priority 0)
+    ...pair("ordinaryNew", "N".repeat(35)), // 35 (priority 0, newer than pending)
+    ...pair("hardFail", "F".repeat(20)), // 20 (hardBudgetToolCallIds, priority 0)
+    ...pair("active", "A".repeat(20)), // 20 (priority 2 via priorityToolCallIds)
+    ...pair("latest", "L".repeat(10)), // 10 (protected)
+  ];
+  // Protected = 1 + 1 + 10 = 12.
+  // softBudget = 72:
+  //   active (p2, hardBudget=100): 12 + 20 = 32 <= 100 -> kept
+  //   pending (p1, softBudget=72): 32 + 30 = 62 <= 72 -> kept (wins over newer ordinaryNew!)
+  //   ordinaryNew (p0, softBudget=72): 62 + 35 = 97 > 72 -> skipped
+  //   ordinaryOld (p0, softBudget=72): 62 + 30 = 92 > 72 -> skipped
+  //   hardFail (p0, hardBudget=100): 62 + 20 = 82 <= 100 -> kept (allowed past softBudget!)
+  const bounded = budget.boundRuntimeMessageGroupsToInputBudget(messages, 100, {
+    reclaimTargetBudget: 72,
+    priorityToolCallIds: new Set(["active"]),
+    secondaryPriorityToolCallIds: new Set(["pending"]),
+    hardBudgetToolCallIds: new Set(["hardFail"]),
+    measureMessages: measure,
+  });
+  const keptIds = bounded.filter((m) => m.role === "tool").map((m) => m.tool_call_id);
+  assert.deepEqual(keptIds, ["pending", "hardFail", "active", "latest"]);
+  assert.equal(measure(bounded), 82);
+  assert.ok(measure(bounded) > 72 && measure(bounded) <= 100);
+});

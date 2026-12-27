@@ -43,6 +43,37 @@ export function completedChildResult(input: {
   };
 }
 
+/** Feedback for the single fresh decision after an unfinished (truncated) child response. */
+export function buildRuntimeV2ChildOutputRecoveryPrompt(input: {
+  readonly taskKind?: RuntimeV2SubagentJob["taskKind"];
+  readonly evidenceCount: number;
+  readonly inheritedEvidenceCount: number;
+  readonly truncationReason?: "reasoning_only_timeout" | "reasoning_char_limit" | "output_limit";
+}): string {
+  const head = "CHILD_OUTPUT_LIMIT: The previous decision exhausted its output before returning an answer or action.";
+  if (input.evidenceCount === 0) {
+    return [
+      head,
+      "No observation has been retained yet. Do not deliberate at length: take the first allowed action now.",
+      input.taskKind === "implement"
+        ? "Read an assigned source if its current version is missing, or stage the assigned change directly."
+        : input.inheritedEvidenceCount > 0
+          ? "Use an allowed read/search tool for one named missing fact, or answer citing the exact inherited evidence ID and state any gaps."
+          : "Use an allowed read/search tool for one named missing fact.",
+    ].join(" ");
+  }
+  return [
+    head,
+    "Use the retained observations directly. Give a concise answer citing the exact source path or evidence ID for each finding. State any gaps.",
+    input.taskKind === "review"
+      ? "Return the highest-priority findings as plain lines only. Start each line with [ADVISORY] or [BLOCKING], then the exact citation (full prefixed ID for inherited evidence, workspace-relative path and line number for your own source reads), then the finding and impact. Repeat the citation on every line. Omit headings, tables, code samples and preambles."
+      : "",
+    input.taskKind === "implement"
+      ? "If a required target still needs staging, take the next authorized action first. Do not repeat staged changes."
+      : "Use an allowed tool only if a specific missing fact is essential. Do not repeat the analysis.",
+  ].join(" ");
+}
+
 /** Build the terminal degraded/canceled/failed child result and close child telemetry. */
 export function childFailureResult(input: {
   readonly job: RuntimeV2SubagentJob;

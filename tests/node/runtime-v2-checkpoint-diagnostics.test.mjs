@@ -67,12 +67,18 @@ test('durable checkpoint telemetry retains slow projections, tool fences, and te
     runId: 'run', parentRunId: null, attemptId: 'attempt' };
   let state = { runtimeV2Checkpoints: { turn: checkpoint() },
     sessionsByWorkspace: { '/fixture': [{ id: 1 }] }, config: { sessionRecordingEnabled: true } };
+  let persistCount = 0;
+  let lastPersistedSnapshot = null;
   let persistElapsedMs = 0;
   const port = createRuntimeV2CheckpointPort({
     get: () => state, set() {}, scopeKey: '/fixture', sessionId: 1,
     getSessionRevisionToken: () => state, sanitizeTaskBlocksForPersist: blocks => blocks,
-    buildSessionRuntimeSnapshot: () => ({}),
-    persistSessionRecord: async () => { now += persistElapsedMs; },
+    buildSessionRuntimeSnapshot: candidate => candidate.runtimeV2Checkpoints,
+    persistSessionRecord: async (_scope, session) => {
+      persistCount += 1;
+      lastPersistedSnapshot = session.runtimeSnapshot;
+      now += persistElapsedMs;
+    },
     publishOwnerScopedRuntimeProjection: ({ projectedState }) => {
       state = projectedState;
       return { published: true };
@@ -93,23 +99,52 @@ test('durable checkpoint telemetry retains slow projections, tool fences, and te
   }
 
   await append('run.started', { phase: 'planning' });
+  await append('subagents.scheduled', {
+    maxActiveSubagents: 1,
+    jobs: [{
+      id: 'child-1',
+      parentRunId: run.runId,
+      run: { ...run, runId: 'child-run-1', parentRunId: run.runId, attemptId: 'child-attempt-1' },
+      scopeKey: 'child-scope',
+      taskKind: 'investigate',
+      accessMode: 'read',
+      objective: 'Inspect fixture',
+      allowedPaths: ['src/index.ts'],
+      status: 'queued',
+      firstTokenAt: null,
+      closedAt: null,
+      summary: null,
+      createdAt: now,
+    }],
+  });
+  const persistsAfterStart = persistCount;
+  await append('subagent.telemetry', { telemetry: { jobId: 'child-1', phase: 'request_opened', at: now } });
+  assert.equal(persistCount, persistsAfterStart, 'subagent.telemetry must skip synchronous disk flush');
   await publish('capsule_live', 'capsule', 'live_action');
-  assert.equal(logs.length, 1);
+  assert.equal(logs.length, 3);
+  assert.equal(persistCount, persistsAfterStart, 'non-final capsule_live projection must skip synchronous disk flush');
   persistElapsedMs = RUNTIME_V2_SLOW_CHECKPOINT_MS;
-  await publish('timeline', 'slow-timeline', 'timeline');
-  assert.equal(logs.at(-1).data.eventType, 'projection.published');
-  assert.equal(logs.at(-1).level, 'warn');
+  await publish('timeline', 'timeline-1', 'timeline');
+  assert.equal(persistCount, persistsAfterStart, 'non-final timeline projection must skip synchronous disk flush');
+  assert.equal(logs.length, 3);
   persistElapsedMs = 0;
   await append('command.scheduled', { command: { kind: 'execute_tool', run, phase: 'planning',
     idempotencyKey: 'read', payload: { toolName: 'read_file', toolCallId: 'read-1' } } });
+  assert.equal(persistCount, persistsAfterStart + 1, 'side-effect fence must flush immediately including buffered projections');
+  assert.ok(lastPersistedSnapshot.turn.events.some(event => event.projectionId === 'timeline-1'));
+  assert.ok(lastPersistedSnapshot.turn.events.some(event => event.type === 'subagent.telemetry'));
   assert.equal(logs.at(-1).data.sideEffectFence, true);
   assert.equal(logs.at(-1).data.commandKind, 'execute_tool');
   await append('tool.completed', { status: 'succeeded', evidence: [], idempotencyKey: 'read' });
   const outcome = { resultKind: 'partial', reason: 'fixture', completedAt: now, finalProjectionId: 'final' };
   await append('run.completed', { outcome });
+  persistElapsedMs = RUNTIME_V2_SLOW_CHECKPOINT_MS;
   await publish('final', 'final', 'final');
+  assert.equal(logs.at(-1).data.eventType, 'projection.published');
+  assert.equal(logs.at(-1).level, 'warn');
+  persistElapsedMs = 0;
   await append('turn.completed', { turn, runId: run.runId, outcome });
-  assert.deepEqual(logs.map(entry => entry.data.eventType), ['run.started', 'projection.published',
+  assert.deepEqual(logs.map(entry => entry.data.eventType), ['run.started', 'subagents.scheduled', 'subagent.telemetry',
     'command.scheduled', 'tool.completed', 'run.completed', 'projection.published', 'turn.completed']);
   assert.equal(logs.at(-1).data.runId, run.runId);
   assert.equal(logs.at(-1).data.resultKind, 'partial');

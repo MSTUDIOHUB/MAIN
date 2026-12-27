@@ -1,3 +1,4 @@
+import { commandObservation } from "../../lib/runtime-v2/commandObservation";
 import type {
   RuntimeV2Command,
   TurnAggregateV1,
@@ -14,7 +15,7 @@ import { EFFECT_OUTCOME_UNKNOWN } from "../../lib/runtime-v2/effectDispatch";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { commandContainsFiniteValidator } from "../../lib/validationContract";
 import { isRuntimeV2UnexecutedToolReceipt, runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "../../lib/runtime-v2/toolReceipt";
-import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
+import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import { runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
 import { RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES, UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type { KnowledgeReference } from "../../lib/knowledgeReferences";
@@ -42,6 +43,7 @@ export interface RuntimeV2ProviderEffectFacts {
   };
   /** Latest succeeded check receipt per action identity at the current mutation boundary. */
   readonly postMutationCheckToolCallIds?: ReadonlySet<string>;
+  readonly inconclusiveInspectionIds?: ReadonlySet<string>;
   readonly failedToolCallIds?: ReadonlySet<string>;
   /** Standard tool pairs closed without executing a canceled dependency.
    * These are transport completions, never attempted semantic effects. */
@@ -213,6 +215,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     remainingTargets: readonly string[];
   }>();
   const sourceReadProtectedIdentities = new Set<string>();
+  const inconclusiveInspectionIds = new Set<string>();
   const failedToolCallIds = new Set<string>();
   const unexecutedToolCallIds = new Set<string>();
   const observationActionsByFingerprint =
@@ -279,7 +282,30 @@ export function deriveRuntimeV2ProviderEffectFacts(
     }
     if ((event.type === "subagent.completed" && writes.has(event)) ||
         (event.type === "command.completed" && event.failureReasonCode === EFFECT_OUTCOME_UNKNOWN)) {
-      invalidateWorkspaceReads();
+      const childMutationTargets = event.type === "subagent.completed" && event.status === "completed"
+        ? event.evidence.filter(item => item.kind === "mutation")
+          .map(item => normalizeRuntimeV2FileIdentity(item.target, aggregate?.turn?.workspaceKey)) : [];
+      // One unknown target makes this an unbounded write, even when some
+      // other targets were precisely identified in the same handoff.
+      if (childMutationTargets.length && childMutationTargets.every((target): target is string => !!target) &&
+          event.type === "subagent.completed") {
+        for (const [id, fact] of sourceReadVersionsByToolCallId) {
+          if (!childMutationTargets.some((target) => sameFile(target, fact.target))) continue;
+          const version = event.evidence.find((item) => item.kind === "mutation" && sameFile(item.target, fact.target))?.version;
+          if (event.run?.runId !== aggregate?.run?.identity.runId || !version || !/^sha256-[a-f0-9]{64}$/.test(version)) {
+            invalidatedSourceReadToolCallIds.add(id);
+          } else {
+            sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version });
+          }
+        }
+        for (const [id, target] of replayedSourceTargetsByToolCallId) {
+          if (childMutationTargets.some((mutationTarget) => sameFile(mutationTarget, target))) {
+            invalidatedSourceReadToolCallIds.add(id);
+          }
+        }
+      } else {
+        invalidateWorkspaceReads();
+      }
       latestCheckByIdentity.clear();
       observationActionsByFingerprint.clear();
       repeatedObservationToolNames.clear();
@@ -325,6 +351,11 @@ export function deriveRuntimeV2ProviderEffectFacts(
           sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version });
         }
       }
+      for (const [id, target] of replayedSourceTargetsByToolCallId) {
+        if (targets.some((mutationTarget) => sameFile(mutationTarget, target))) {
+          invalidatedSourceReadToolCallIds.add(id);
+        }
+      }
     }
     const toolCallId = toolCallIdsByCommand.get(event.idempotencyKey);
     const rawArguments = command?.payload.arguments;
@@ -337,6 +368,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     const toolName = String(
       command?.payload.toolName || "",
     ).trim();
+    if (toolCallId && commandObservation(command, event)?.kind === "inconclusive") inconclusiveInspectionIds.add(toolCallId);
     if (toolCallId && event.status !== "succeeded") failedToolCallIds.add(toolCallId);
     if (knowledge && toolCallId && RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES.has(toolName) &&
         command?.kind === "execute_tool" && aggregate?.run && isSameCanonicalRunIdentity(event.run, aggregate.run.identity) &&
@@ -550,7 +582,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     correctiveMutationFailureToolCallIds,
     correctiveMutationRequirementsByToolCallId,
     failedValidationToolCallIds,
-    rejectedActionIdentities, failedToolCallIds,
+    rejectedActionIdentities, failedToolCallIds, inconclusiveInspectionIds,
     repeatedObservationToolNames,
   };
 }

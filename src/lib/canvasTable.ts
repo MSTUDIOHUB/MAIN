@@ -1,4 +1,11 @@
-import { createCanvasNodeId, type CanvasTableColumn, type CanvasTableNode, type CanvasTableRow } from "./canvasBoard";
+import {
+  createCanvasNodeId,
+  type CanvasTableColumn,
+  type CanvasTableEditMode,
+  type CanvasTableNode,
+  type CanvasTableRow,
+} from "./canvasBoard";
+import { readFile, writeFile } from "./ipc";
 
 export interface CanvasTableData {
   columns: CanvasTableColumn[];
@@ -14,11 +21,6 @@ type TableShape = Pick<CanvasTableNode, "columns" | "rows">;
 export interface CanvasTableFileDeps {
   readFile: (path: string, workspace?: string) => Promise<string>;
   writeFile: (path: string, content: string, workspace?: string) => Promise<void>;
-}
-
-async function defaultFileDeps(): Promise<CanvasTableFileDeps> {
-  const ipc = await import("./ipc");
-  return { readFile: ipc.readFile, writeFile: ipc.writeFile };
 }
 
 // ── helpers ─────────────────────────────────────────────────────────
@@ -291,6 +293,122 @@ export function parseAiTableOutput(rawText: string, existing?: TableShape): Canv
   );
 }
 
+/** Appends only newly parsed rows, preserving existing columns and rows untouched. */
+export function mergeTableAppendRows(existing: TableShape, rawText: string): CanvasAiTableOutput {
+  const parsed = parseAiTableOutput(rawText, existing);
+  const existingCols = existing.columns.map(col => ({ ...col }));
+  const colIndexByName = new Map<string, number>();
+  parsed.columns.forEach((col, idx) => {
+    colIndexByName.set(col.name.trim().toLowerCase(), idx);
+  });
+  const positional = parsed.columns.length === existingCols.length;
+  const appended: CanvasTableRow[] = parsed.rows.map(row => {
+    const cells: Record<string, string> = {};
+    existingCols.forEach((col, idx) => {
+      const matchedIdx = colIndexByName.get(col.name.trim().toLowerCase());
+      const srcCol = matchedIdx !== undefined ? parsed.columns[matchedIdx] : (positional ? parsed.columns[idx] : undefined);
+      cells[col.id] = srcCol ? (row.cells[srcCol.id] ?? "") : "";
+    });
+    return { id: createCanvasNodeId(), cells };
+  });
+  return {
+    ...(parsed.title ? { title: parsed.title } : {}),
+    columns: existingCols,
+    rows: [...existing.rows.map(row => ({ id: row.id, cells: { ...row.cells } })), ...appended],
+  };
+}
+
+/** Fills ONLY blank/whitespace cells in existing rows; never overwrites non-empty values. */
+export function mergeTableFillEmpty(existing: TableShape, rawText: string): CanvasAiTableOutput {
+  const text = stripCodeFences(rawText ?? "");
+  const cols = existing.columns.map(col => ({ ...col }));
+  const colByLower = new Map<string, CanvasTableColumn>();
+  for (const col of cols) colByLower.set(col.name.trim().toLowerCase(), col);
+  const rows = existing.rows.map(row => ({ id: row.id, cells: { ...row.cells } }));
+
+  for (const candidate of jsonCandidates(text)) {
+    if (isPlainObject(candidate) && Array.isArray(candidate.updates)) {
+      for (const entry of candidate.updates) {
+        if (!isPlainObject(entry)) continue;
+        const rowIdx = Number(entry.row ?? entry.rowIndex ?? entry.index);
+        const values = isPlainObject(entry.values) ? entry.values : (isPlainObject(entry.cells) ? entry.cells : null);
+        if (!Number.isInteger(rowIdx) || rowIdx < 0 || rowIdx >= rows.length || !values) continue;
+        const row = rows[rowIdx];
+        for (const [k, v] of Object.entries(values)) {
+          const col = colByLower.get(k.trim().toLowerCase());
+          if (!col) continue;
+          if (!row.cells[col.id]?.trim()) {
+            const nextVal = cellText(v);
+            if (nextVal.trim()) row.cells[col.id] = nextVal;
+          }
+        }
+      }
+      return { columns: cols, rows };
+    }
+  }
+
+  const parsed = parseAiTableOutput(rawText, existing);
+  const parsedByLower = new Map<string, CanvasTableColumn>();
+  for (const col of parsed.columns) parsedByLower.set(col.name.trim().toLowerCase(), col);
+  for (let i = 0; i < Math.min(rows.length, parsed.rows.length); i += 1) {
+    const targetRow = rows[i];
+    const sourceRow = parsed.rows[i];
+    for (const col of cols) {
+      if (targetRow.cells[col.id]?.trim()) continue;
+      const srcCol = parsedByLower.get(col.name.trim().toLowerCase());
+      if (!srcCol) continue;
+      const nextVal = sourceRow.cells[srcCol.id] ?? "";
+      if (nextVal.trim()) targetRow.cells[col.id] = nextVal;
+    }
+  }
+  return { columns: cols, rows };
+}
+
+/** Appends one or more new columns while keeping all existing columns and cells untouched. */
+export function mergeTableAddColumn(existing: TableShape, rawText: string): CanvasAiTableOutput {
+  const text = stripCodeFences(rawText ?? "");
+  const cols = existing.columns.map(col => ({ ...col }));
+  const existingNames = new Set(cols.map(col => col.name.trim().toLowerCase()));
+  const rows = existing.rows.map(row => ({ id: row.id, cells: { ...row.cells } }));
+
+  for (const candidate of jsonCandidates(text)) {
+    if (isPlainObject(candidate) && typeof candidate.column === "string" && candidate.column.trim() && Array.isArray(candidate.values)) {
+      const colName = candidate.column.trim();
+      const newCol: CanvasTableColumn = { id: createCanvasNodeId(), name: colName, type: "text" };
+      cols.push(newCol);
+      for (let i = 0; i < rows.length; i += 1) {
+        rows[i].cells[newCol.id] = cellText(candidate.values[i]);
+      }
+      return { columns: cols, rows };
+    }
+  }
+
+  const parsed = parseAiTableOutput(rawText, existing);
+  const newCols = parsed.columns.filter(col => !existingNames.has(col.name.trim().toLowerCase()));
+  if (!newCols.length) {
+    throw new Error("Model output did not include a new column to append.");
+  }
+  for (const srcCol of newCols) {
+    const newCol: CanvasTableColumn = { id: createCanvasNodeId(), name: srcCol.name, type: "text" };
+    cols.push(newCol);
+    for (let i = 0; i < rows.length; i += 1) {
+      rows[i].cells[newCol.id] = parsed.rows[i]?.cells[srcCol.id] ?? "";
+    }
+  }
+  return { columns: cols, rows };
+}
+
+export function applyTableAiOutput(
+  existing: TableShape,
+  rawText: string,
+  mode: CanvasTableEditMode = "replace",
+): CanvasAiTableOutput {
+  if (mode === "append-rows") return mergeTableAppendRows(existing, rawText);
+  if (mode === "fill-empty") return mergeTableFillEmpty(existing, rawText);
+  if (mode === "add-column") return mergeTableAddColumn(existing, rawText);
+  return parseAiTableOutput(rawText, existing);
+}
+
 // ── workspace file binding ──────────────────────────────────────────
 
 export async function syncTableToWorkspaceFile(
@@ -301,7 +419,7 @@ export async function syncTableToWorkspaceFile(
   const binding = table.binding;
   if (!binding) throw new Error("This table is not bound to a workspace file.");
   if (!workspace) throw new Error("A workspace is required to sync a table file.");
-  const write = deps?.writeFile ?? (await defaultFileDeps()).writeFile;
+  const write = deps?.writeFile ?? writeFile;
   const content = binding.format === "csv" ? tableToCsv(table) : tableToJson(table);
   await write(binding.path, content, workspace);
   return Date.now();
@@ -315,7 +433,7 @@ export async function reloadTableFromWorkspaceFile(
   const binding = table.binding;
   if (!binding) throw new Error("This table is not bound to a workspace file.");
   if (!workspace) throw new Error("A workspace is required to reload a table file.");
-  const read = deps?.readFile ?? (await defaultFileDeps()).readFile;
+  const read = deps?.readFile ?? readFile;
   const content = await read(binding.path, workspace);
   return binding.format === "csv" ? parseCsvToTableData(content, table) : parseJsonToTableData(content, table);
 }

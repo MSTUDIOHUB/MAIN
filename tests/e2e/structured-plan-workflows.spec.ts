@@ -93,8 +93,8 @@ for (const surface of ["form", "capsule"] as const) {
     const form = page.getByTestId("structured-user-questionnaire");
     const steps = form.getByTestId("structured-question-step");
     const submit = form.getByRole("button", { name: "确认并继续", exact: true });
-    const next = form.getByRole("button", { name: "下一题 →", exact: true });
-    // Non-last steps promote "下一题 →" instead of showing "确认并继续".
+    const next = form.getByRole("button", { name: "下一题", exact: true });
+    // Non-last steps promote "下一题" instead of showing "确认并继续".
     await expect(submit).toHaveCount(0);
     await expect(next).toBeVisible();
     await next.click();
@@ -164,7 +164,7 @@ for (const surface of ["form", "capsule"] as const) {
       { id: "notes", prompt: "可选补充要求", selectionMode: "text", required: false, options: [] },
     ] }));
     const form = page.getByTestId("structured-user-questionnaire");
-    const next = form.getByRole("button", { name: "下一题 →", exact: true });
+    const next = form.getByRole("button", { name: "下一题", exact: true });
     const submit = form.getByRole("button", { name: "确认并继续", exact: true });
     await expect(form.getByRole("radio").first()).not.toBeChecked();
     await expect(submit).toHaveCount(0);
@@ -177,7 +177,7 @@ for (const surface of ["form", "capsule"] as const) {
     await notes.fill("   ");
     await submit.click();
     expect(await page.evaluate(() => (window as any).__STRUCTURED_PLAN_UI__.answers)).toEqual([]);
-    await form.getByRole("button", { name: "← 上一题", exact: true }).click();
+    await form.getByRole("button", { name: "上一题", exact: true }).click();
     await form.getByRole("radio", { name: "桌面应用", exact: true }).check();
     await next.click();
     await submit.click();

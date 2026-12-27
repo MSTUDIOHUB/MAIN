@@ -166,7 +166,6 @@ function createHarness(overrides = {}) {
       mentionedFilePaths: ["src/App.tsx"],
       attachedFilePaths: ["/tmp/a.txt"],
     },
-    remoteFeishu: undefined,
     options: { executionConsentGranted: true },
     isHidden: false,
     createVisibleTurnForHiddenMessage: false,
@@ -2270,17 +2269,16 @@ test("the user's explicit offline Editor restriction reaches discovery at worksp
   assert.equal(requests[0].avoidUnityEditor, true);
 });
 
-test("local and paired web submissions can carry an active workspace Full Access grant, while Feishu and suppressed runs cannot", async () => {
-  for (const [active, options, remoteFeishu, expected] of [
-    [true, {}, undefined, true],
-    [false, { fullAccess: true }, undefined, false],
-    [true, { remoteWebSubmission: true }, undefined, true],
-    [true, { suppressFullAccess: true }, undefined, false],
-    [true, {}, { chatId: "remote" }, false],
+test("local and paired web submissions can carry an active workspace Full Access grant, while suppressed runs cannot", async () => {
+  for (const [active, options, expected] of [
+    [true, {}, true],
+    [false, { fullAccess: true }, false],
+    [true, { remoteWebSubmission: true }, true],
+    [true, { suppressFullAccess: true }, false],
   ]) {
     let captured;
     const harness = createHarness({ state: { fullAccess: active }, input: {
-      options, remoteFeishu, mentionSnapshot: [], attachedFilesSnapshot: [],
+      options, mentionSnapshot: [], attachedFilesSnapshot: [],
       phaseRunners: { runRuntime: async ({ context }) => { captured = context; return true; } },
     } });
     await runSubmitAsyncWorkflowRun(harness.input);

@@ -1036,3 +1036,232 @@ test("visual loops are labels only, excluded from upstream references, execution
   const copy = duplicateCanvasNode(tab, tab.nodes[2].id);
   assert.equal(copy.board.nodes.at(-1).source, undefined);
 });
+
+// ── Phase 2: tightened edges, visual edges, slicing, budgets, stale, note sync ──
+
+const noteSync$ = lib("canvasNoteSync");
+
+test("tightened resolveConnection blocks non-consumer targets while keeping tool -> file", () => {
+  const b = boardOf([
+    note("n1"),
+    { id: "f1", kind: "file", x: 0, y: 0, title: "a.ts", path: "a.ts" },
+    { id: "f2", kind: "file", x: 0, y: 0, title: "b.ts", path: "b.ts" },
+    { id: "w1", kind: "web", x: 0, y: 0, title: "w", url: "https://example.com", markdown: "", status: "idle" },
+    { id: "a1", kind: "asset", x: 0, y: 0, title: "a", assetId: "A1", fileName: "a.txt", mime: "text/plain", assetKind: "text", sizeBytes: 1 },
+    createDefaultTableNode({ x: 0, y: 0 }, "T"),
+    { ...createDefaultToolNode({ x: 0, y: 0 }, "Tool"), id: "tool1" },
+  ]);
+  const tableId = b.nodes[5].id;
+  assert.equal(canConnectCanvasNodes(b, "n1", "w1"), false);
+  assert.equal(canConnectCanvasNodes(b, "n1", "a1"), false);
+  assert.equal(canConnectCanvasNodes(b, "f1", "f2"), false);
+  assert.equal(canConnectCanvasNodes(b, "n1", "f1"), false);
+  assert.equal(canConnectCanvasNodes(b, "tool1", "f1"), true);
+  assert.equal(canConnectCanvasNodes(b, "f1", "n1"), true);
+  assert.equal(canConnectCanvasNodes(b, "n1", tableId), true);
+  assert.equal(canConnectCanvasNodes(b, "n1", "tool1"), true);
+});
+
+test("addCanvasVisualEdge and updateCanvasVisualEdgeLabel support cycles, clip labels, and skip data flow", () => {
+  let b = boardOf([
+    note("a"),
+    { id: "f", kind: "file", x: 0, y: 0, title: "f.ts", path: "f.ts" },
+  ]);
+  const longLabel = "x".repeat(140);
+  b = board$.addCanvasVisualEdge(b, "a", "f", longLabel);
+  b = board$.addCanvasVisualEdge(b, "f", "a", "back");
+  b = board$.addCanvasVisualEdge(b, "a", "f", longLabel); // duplicate ignored
+  assert.equal(b.visualEdges.length, 2);
+  assert.equal(b.visualEdges[0].label.length, 100);
+  assert.equal(board$.updateCanvasVisualEdgeLabel(b, b.visualEdges[0].id, "  syncs to  ").visualEdges[0].label, "syncs to");
+  assert.equal(board$.updateCanvasVisualEdgeLabel(b, b.visualEdges[0].id, "   ").visualEdges[0].label, undefined);
+  assert.deepEqual(graph$.collectUpstreamNodesInOrder(b, "a"), []);
+  assert.deepEqual(graph$.planDownstreamExecution(b, "a", false), []);
+});
+
+test("sliceFileContentByRange and collectUpstreamContext slice ranged file nodes", async () => {
+  const sample = ["L1", "L2", "L3", "L4", "L5"].join("\n");
+  const sliced = graph$.sliceFileContentByRange(sample, { startLine: 2, endLine: 4, symbol: "mid" });
+  assert.equal(sliced.text, "L2\nL3\nL4");
+  assert.equal(sliced.totalLines, 5);
+  assert.equal(graph$.sliceFileContentByRange(sample, { startLine: 99, endLine: 120 }).text, "");
+
+  const fileNode = { id: "f1", kind: "file", x: 0, y: 0, title: "code.ts", path: "src/code.ts", range: { startLine: 2, endLine: 3, symbol: "fn" } };
+  const b = boardOf([fileNode, note("t", 200, 0)], [["f1", "t"]]);
+  const ctx = await graph$.collectUpstreamContext(b, "t", {
+    workspace: "/ws",
+    deps: fakeDeps({ readFile: async () => sample }).deps,
+  });
+  assert.match(ctx.promptSection, /L2-L3 · fn, total 5 lines/);
+  assert.match(ctx.promptSection, /L2\nL3/);
+  assert.doesNotMatch(ctx.promptSection, /L1\n/);
+  assert.doesNotMatch(ctx.promptSection, /L4/);
+});
+
+test("large tables emit Markdown-only upstream context to avoid duplicate JSON", async () => {
+  const bigTable = createDefaultTableNode({ x: 0, y: 0 }, "BigTable");
+  bigTable.rows = Array.from({ length: 12 }, (_, i) => ({
+    id: `r${i}`,
+    cells: { [bigTable.columns[0].id]: `item-${i}`, [bigTable.columns[1].id]: String(i), [bigTable.columns[2].id]: "" },
+  }));
+  const b = boardOf([bigTable, note("t", 200, 0)], [[bigTable.id, "t"]]);
+  const ctx = await graph$.collectUpstreamContext(b, "t", { deps: fakeDeps().deps });
+  assert.match(ctx.promptSection, /\| item-11 \| 11 \|/);
+  assert.doesNotMatch(ctx.promptSection, /```json/);
+});
+
+test("estimateUpstreamBudgets flags truncated and over-budget nodes closest-first", () => {
+  const b = boardOf(
+    [
+      note("far", 0, 0, { markdown: "a".repeat(200) }),
+      note("near", 0, 100, { markdown: "b".repeat(200) }),
+      { id: "file", kind: "file", x: 0, y: 200, title: "f.ts", path: "f.ts" },
+      note("t", 300, 0),
+    ],
+    [["far", "near"], ["near", "t"], ["file", "t"]],
+  );
+  const summary = graph$.estimateUpstreamBudgets(b, "t", { maxNodeChars: 120, maxTotalChars: 120 });
+  assert.equal(summary.anyTruncated, true);
+  assert.equal(summary.overBudget, true);
+  const byId = new Map(summary.items.map(item => [item.nodeId, item]));
+  assert.equal(byId.get("near").truncated, true);
+  assert.equal(byId.get("far").droppedByBudget, true);
+  assert.equal(byId.get("file").isFileUnsliced, true);
+});
+
+test("stale propagation detects upstream edits transitively and staleOnly cascade skips fresh nodes", async () => {
+  let b = boardOf(
+    [
+      note("src", 0, 0, { markdown: "v1" }),
+      note("fresh", 0, 200, { markdown: "same" }),
+      note("mid", 100, 0, { prompt: "summarize", markdown: "out1" }),
+      note("leaf", 200, 0, { prompt: "polish", markdown: "leaf1" }),
+      note("untouched", 200, 200, { prompt: "keep", markdown: "ok" }),
+    ],
+    [["src", "mid"], ["mid", "leaf"], ["fresh", "untouched"]],
+  );
+  const hMid = graph$.computeCanvasNodeInputHash(b, "mid");
+  const hLeaf = graph$.computeCanvasNodeInputHash(b, "leaf");
+  const hUntouched = graph$.computeCanvasNodeInputHash(b, "untouched");
+  assert.ok(hMid && hLeaf && hUntouched);
+  b = updateCanvasNode(b, "mid", { lastRunAt: 100, lastInputHash: hMid });
+  b = updateCanvasNode(b, "leaf", { lastRunAt: 100, lastInputHash: hLeaf });
+  b = updateCanvasNode(b, "untouched", { lastRunAt: 100, lastInputHash: hUntouched });
+  assert.deepEqual([...graph$.getStaleCanvasNodeIds(b)], []);
+
+  // Editing src makes mid directly stale and leaf transitively stale; untouched stays clean.
+  b = updateCanvasNode(b, "src", { markdown: "v2" });
+  const stale = graph$.getStaleCanvasNodeIds(b);
+  assert.equal(stale.has("mid"), true);
+  assert.equal(stale.has("leaf"), true);
+  assert.equal(stale.has("untouched"), false);
+
+  // staleOnly cascade starting at mid (not stale itself? wait: mid IS stale) reruns mid & leaf.
+  const ran = [];
+  await runner$.runCanvasCascade({
+    getBoard: () => b,
+    applyNodeUpdate: (id, patch) => { b = updateCanvasNode(b, id, patch); },
+    startNodeId: "src",
+    includeSelf: false,
+    staleOnly: true,
+    config: appConfig(),
+    language: "en",
+    deps: {
+      runNode: async ({ board: cur, nodeId }) => {
+        ran.push(nodeId);
+        return {
+          nodeId, kind: "note", text: `${nodeId}-v2`, markdown: `${nodeId}-v2`,
+          unavailable: [], imageCount: 0, inputHash: graph$.computeCanvasNodeInputHash(cur, nodeId),
+        };
+      },
+    },
+  });
+  assert.deepEqual(ran, ["mid", "leaf"]);
+  assert.deepEqual([...graph$.getStaleCanvasNodeIds(b)], []);
+
+  // Running staleOnly again skips already fresh nodes.
+  const ranAgain = [];
+  const res = await runner$.runCanvasCascade({
+    getBoard: () => b,
+    applyNodeUpdate: (id, patch) => { b = updateCanvasNode(b, id, patch); },
+    startNodeId: "src",
+    includeSelf: false,
+    staleOnly: true,
+    config: appConfig(),
+    language: "en",
+    deps: { runNode: async ({ nodeId }) => { ranAgain.push(nodeId); throw new Error("should skip"); } },
+  });
+  assert.deepEqual(ranAgain, []);
+  assert.deepEqual(res.skipped, ["mid", "leaf"]);
+});
+
+test("noteSync round-trips bound .md files and rejects invalid bindings", async () => {
+  const files = new Map();
+  const n = note("n1", 0, 0, { markdown: "# Spec\n\nhello", binding: { path: "docs/spec.md" } });
+  const stamp = await noteSync$.syncNoteToWorkspaceFile(n, "/ws", {
+    writeFile: async (file, content, workspace) => { files.set(`${workspace}:${file}`, content); },
+  });
+  assert.ok(stamp > 0);
+  assert.equal(files.get("/ws:docs/spec.md"), "# Spec\n\nhello");
+  const reloaded = await noteSync$.reloadNoteFromWorkspaceFile(n, "/ws", {
+    readFile: async (file, workspace) => files.get(`${workspace}:${file}`),
+  });
+  assert.equal(reloaded.markdown, "# Spec\n\nhello");
+  await assert.rejects(() => noteSync$.syncNoteToWorkspaceFile(note("n2"), "/ws", { writeFile: async () => {} }), /not bound/);
+  await assert.rejects(
+    () => noteSync$.syncNoteToWorkspaceFile(note("n3", 0, 0, { binding: { path: "src/app.ts" } }), "/ws", { writeFile: async () => {} }),
+    /\.md/,
+  );
+  assert.equal(board$.isMarkdownBindingPath("../escape.md"), false);
+  assert.equal(board$.isMarkdownBindingPath("docs/guide.markdown"), true);
+});
+
+// ── Phase 3: incremental table AI edit modes ────────────────────────
+
+test("incremental table mergers append rows, fill empty cells only, and add columns safely", async () => {
+  const base = createDefaultTableNode({ x: 0, y: 0 }, "Items");
+  const [cName, cVal, cNote] = base.columns;
+  base.rows = [
+    { id: "r1", cells: { [cName.id]: "HP", [cVal.id]: "100", [cNote.id]: "" } },
+    { id: "r2", cells: { [cName.id]: "MP", [cVal.id]: "", [cNote.id]: "kept" } },
+  ];
+
+  // append-rows preserves existing rows untouched.
+  const appended = table$.mergeTableAppendRows(base, '{"columns":["Name","Value","Notes"],"rows":[["SP","50","stamina"]]}');
+  assert.equal(appended.rows.length, 3);
+  assert.equal(appended.rows[0].id, "r1");
+  assert.equal(appended.rows[2].cells[cName.id], "SP");
+  assert.equal(appended.rows[2].cells[cNote.id], "stamina");
+
+  // fill-empty NEVER overwrites non-empty cells.
+  const filled = table$.mergeTableFillEmpty(base, '{"updates":[{"row":0,"values":{"Name":"WRONG","Notes":"max health"}},{"row":1,"values":{"Value":"40","Notes":"OVERWRITE"}}]}');
+  assert.equal(filled.rows[0].cells[cName.id], "HP");
+  assert.equal(filled.rows[0].cells[cNote.id], "max health");
+  assert.equal(filled.rows[1].cells[cVal.id], "40");
+  assert.equal(filled.rows[1].cells[cNote.id], "kept");
+
+  // add-column appends a new column without altering existing columns/cells.
+  const widened = table$.mergeTableAddColumn(base, '{"column":"Tag","values":["core","magic"]}');
+  assert.equal(widened.columns.length, 4);
+  assert.equal(widened.columns[3].name, "Tag");
+  assert.equal(widened.rows[0].cells[cName.id], "HP");
+  assert.equal(widened.rows[0].cells[widened.columns[3].id], "core");
+  assert.equal(widened.rows[1].cells[widened.columns[3].id], "magic");
+
+  // runCanvasNodeGeneration respects editMode: "fill-empty".
+  const seen = [];
+  const fillTable = { ...base, editMode: "fill-empty" };
+  const result = await runner$.runCanvasNodeGeneration({
+    board: boardOf([fillTable]),
+    nodeId: fillTable.id,
+    instruction: "Fill missing notes",
+    config: appConfig(),
+    language: "en",
+    deps: {
+      stream: fakeStream('{"updates":[{"row":0,"values":{"Value":"999","Notes":"base hp"}}]}', seen),
+    },
+  });
+  assert.match(seen[0].messages[0].content, /ONLY empty cells/);
+  assert.equal(result.rows[0].cells[cVal.id], "100");
+  assert.equal(result.rows[0].cells[cNote.id], "base hp");
+});

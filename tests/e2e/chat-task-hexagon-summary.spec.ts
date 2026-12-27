@@ -5,7 +5,7 @@ test.beforeEach(({ page }) => installCapsuleFixtureStartup(page));
 
 test("ChatArea folds process & updates, keeps hexagon tasks above full conclusion, and skips tasks on simple turns", async ({
   page,
-}) => {
+}, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 860 });
   await page.goto("/?e2eScenario=chat-task-hexagon-summary");
 
@@ -93,8 +93,32 @@ test("ChatArea folds process & updates, keeps hexagon tasks above full conclusio
   await turn3.evaluate((el) => {
     el.scrollIntoView({ block: "start", behavior: "instant" });
   });
-  await page.waitForTimeout(150);
   await page.locator('[data-testid="chat-scroll-container"]').screenshot({
-    path: "/Users/michael/.gemini/antigravity/brain/ce4b95d4-b6c0-4c90-a758-0720181fb447/chatarea_hexagon_task_summary.png",
+    path: testInfo.outputPath("chat-task-summary.png"), animations: "disabled",
   });
+});
+
+test("partial reads and unedited files remain visible beside confirmed work in each theme", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=chat-task-hexagon-summary&coverage=partial");
+  const card = page.getByTestId("turn-task-progress-card");
+  await expect(card).toHaveCount(1);
+  const items = card.getByTestId("turn-task-item");
+  await expect(card.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "2");
+  await expect(card.getByRole("progressbar")).toHaveAttribute("aria-valuemax", "4");
+  await expect(card).toContainText("已完成 2/4");
+  await expect(items.nth(1)).toContainText("已读取 5 个文件，尚未读取 计划.md");
+  await expect(items.nth(2)).toContainText("已检查但未修改");
+  await expect(items.nth(2)).toContainText("待处理");
+  for (const [index, status] of ["completed", "partial", "needs_attention", "completed"].entries()) {
+    await expect(items.nth(index)).toHaveAttribute("data-task-status", status);
+    await expect(items.nth(index).getByTestId("studio-hex-checkbox")).toHaveAttribute("data-hex-status", status);
+  }
+  for (const mode of ["light", "dark", "black"]) {
+    await page.evaluate(theme => (window as any).__CODELY_E2E__.setThemeMode(theme), mode);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
+    const colors = await items.getByTestId("studio-hex-checkbox").evaluateAll(nodes => nodes.map(n => getComputedStyle(n).color));
+    expect(new Set(colors).size).toBe(3);
+    await card.screenshot({ path: testInfo.outputPath("task-coverage-" + mode + ".png"), animations: "disabled" });
+    expect(await card.evaluate(n => n.scrollWidth <= n.clientWidth)).toBe(true);
+  }
 });

@@ -491,12 +491,19 @@ export function boundRuntimeMessageGroupsToInputBudget(
   inputBudget: number,
   options: {
     readonly priorityToolCallIds?: ReadonlySet<string>;
+    readonly secondaryPriorityToolCallIds?: ReadonlySet<string>;
+    readonly hardBudgetToolCallIds?: ReadonlySet<string>;
+    readonly reclaimTargetBudget?: number;
     readonly priorityMessages?: ReadonlySet<AgentMessage>;
     readonly secondaryMessages?: ReadonlySet<AgentMessage>;
     readonly measureMessages?: (messages: AgentMessage[]) => number;
   } = {},
 ): AgentMessage[] {
   const budget = Math.max(0, Math.floor(inputBudget));
+  const softBudget =
+    typeof options.reclaimTargetBudget === "number" && Number.isFinite(options.reclaimTargetBudget)
+      ? Math.max(0, Math.min(budget, Math.floor(options.reclaimTargetBudget)))
+      : budget;
   const measureMessages = options.measureMessages || estimateMessagesTokens;
   const receiptIndices = new Map<string, number[]>();
   messages.forEach((message, index) => {
@@ -531,14 +538,18 @@ export function boundRuntimeMessageGroupsToInputBudget(
   if (latestToolGroup) protectedGroups.add(latestToolGroup);
   const latestContentGroup = primary.find(group => group[0]?.role !== "system");
   if (latestContentGroup) protectedGroups.add(latestContentGroup);
-  if (measureMessages([...messages]) <= budget) return [...messages];
+  if (measureMessages([...messages]) <= softBudget) return [...messages];
   // The selected narrative is still evictable and cannot displace exact
   // source or Skill receipt pairs under the same hard token bound.
   const groupPriority = (group: AgentMessage[]): number => {
     const first = group[0]!;
     if (first.tool_calls?.some(call => options.priorityToolCallIds?.has(call.id))) return 2;
     if (options.secondaryMessages?.has(first)) return -1;
-    return options.priorityMessages?.has(first) ? 1 : 0;
+    if (
+      options.priorityMessages?.has(first) ||
+      first.tool_calls?.some(call => options.secondaryPriorityToolCallIds?.has(call.id))
+    ) return 1;
+    return 0;
   };
   // Fit whole pairs by relevance and recency. A large batch that cannot
   // fit should not evict smaller, older receipts that still can.
@@ -547,8 +558,14 @@ export function boundRuntimeMessageGroupsToInputBudget(
   const candidates = groups.filter(group => !protectedGroups.has(group)).reverse()
     .sort((left, right) => groupPriority(right) - groupPriority(left));
   for (const group of candidates) {
+    const first = group[0]!;
+    const priority = groupPriority(group);
+    const usesHardBudget = priority >= 2 || Boolean(
+      first.tool_calls?.some(call => options.hardBudgetToolCallIds?.has(call.id)),
+    );
+    const groupBudget = usesHardBudget ? budget : softBudget;
     const candidate = messages.filter(message => retained.has(message) || group.includes(message));
-    if (measureMessages(candidate) > budget) continue;
+    if (measureMessages(candidate) > groupBudget) continue;
     for (const message of group) retained.add(message);
     result = candidate;
   }

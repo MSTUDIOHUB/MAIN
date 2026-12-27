@@ -14,7 +14,7 @@ export type CanvasContextMenuTarget =
 
 export type CanvasContextMenuAction =
   | { type: "compute"; flowPosition: XYPosition }
-  | { type: "structure"; path: string }
+  | { type: "structure"; path: string; domain?: "csharp" | "gdscript" | "markdown" | "typescript" }
   | { type: "impact"; path: string }
   | { type: "new-table"; flowPosition: XYPosition }
   | { type: "new-note"; flowPosition: XYPosition }
@@ -24,7 +24,12 @@ export type CanvasContextMenuAction =
   | { type: "add-file"; flowPosition: XYPosition }
   | { type: "run-node"; nodeId: string }
   | { type: "run-cascade"; nodeId: string }
+  | { type: "run-cascade-stale"; nodeId: string }
+  | { type: "add-visual-edge"; nodeId: string }
   | { type: "send-to-chat"; nodeId: string }
+  | { type: "bind-note"; nodeId: string }
+  | { type: "sync-note"; nodeId: string }
+  | { type: "reload-note"; nodeId: string }
   | { type: "bind-table"; nodeId: string }
   | { type: "sync-table"; nodeId: string }
   | { type: "reload-table"; nodeId: string }
@@ -44,6 +49,7 @@ interface CanvasContextMenuProps {
   language: "zh" | "en";
   canImportFiles: boolean;
   hasDownstream: boolean;
+  staleDownstreamCount?: number;
   onClose: () => void;
   onAction: (action: CanvasContextMenuAction) => void;
 }
@@ -60,6 +66,11 @@ const MENU_COPY = {
     runNode: "运行此节点 AI",
     runTool: "运行工具",
     runCascade: "沿连线级联运行下游",
+    runCascadeStale: "仅重跑过期下游",
+    addVisualEdge: "添加说明连线…",
+    bindNote: "绑定项目 .md 文件",
+    syncNote: "同步到 .md 文件",
+    reloadNote: "从 .md 重新加载",
     openMcpSettings: "MCP 工具设置",
     sendToChat: "发送到主对话",
     bindTable: "绑定项目文件",
@@ -84,6 +95,11 @@ const MENU_COPY = {
     runNode: "Run AI on node",
     runTool: "Run tool",
     runCascade: "Run downstream cascade",
+    runCascadeStale: "Rerun stale downstream",
+    addVisualEdge: "Add illustrative link…",
+    bindNote: "Bind project .md file",
+    syncNote: "Sync to .md file",
+    reloadNote: "Reload from .md",
     openMcpSettings: "MCP settings",
     sendToChat: "Send to Chat",
     bindTable: "Bind workspace file",
@@ -106,6 +122,7 @@ export default function CanvasContextMenu({
   language,
   canImportFiles,
   hasDownstream,
+  staleDownstreamCount = 0,
   onClose,
   onAction,
 }: CanvasContextMenuProps) {
@@ -211,6 +228,27 @@ export default function CanvasContextMenu({
               <span>{language === "zh" ? "查看代码结构" : "Explore code structure"}</span>
             </button>
           )}
+          {target.node.kind === "file" && /\.(?:gd|tscn)$/i.test(target.node.path) && (
+            <button type="button" role="menuitem" className="canvas-context-item"
+              onClick={() => { if (target.node.kind === "file") fire({ type: "structure", path: target.node.path, domain: "gdscript" }); }}>
+              <IconStructure className="canvas-glyph" aria-hidden="true" />
+              <span>{language === "zh" ? "查看 GDScript 图谱" : "Explore GDScript map"}</span>
+            </button>
+          )}
+          {target.node.kind === "file" && /\.(?:[cm]?[jt]s|[jt]sx)$/i.test(target.node.path) && (
+            <button type="button" role="menuitem" className="canvas-context-item"
+              onClick={() => { if (target.node.kind === "file") fire({ type: "structure", path: target.node.path, domain: "typescript" }); }}>
+              <IconStructure className="canvas-glyph" aria-hidden="true" />
+              <span>{language === "zh" ? "查看 TS/JS 图谱" : "Explore TS/JS map"}</span>
+            </button>
+          )}
+          {target.node.kind === "file" && /\.(?:md|markdown)$/i.test(target.node.path) && (
+            <button type="button" role="menuitem" className="canvas-context-item"
+              onClick={() => { if (target.node.kind === "file") fire({ type: "structure", path: target.node.path, domain: "markdown" }); }}>
+              <IconStructure className="canvas-glyph" aria-hidden="true" />
+              <span>{language === "zh" ? "查看文档图谱" : "Explore doc map"}</span>
+            </button>
+          )}
           {target.node.kind === "file" && isImpactPath(target.node.path) && (
             <button type="button" role="menuitem" className="canvas-context-item"
               onClick={() => { if (target.node.kind === "file") fire({ type: "impact", path: target.node.path }); }}>
@@ -232,11 +270,48 @@ export default function CanvasContextMenu({
               <span>{copy.runCascade}</span>
             </button>
           )}
+          {staleDownstreamCount > 0 && (
+            <button type="button" role="menuitem" className="canvas-context-item"
+              onClick={() => fire({ type: "run-cascade-stale", nodeId: target.node.id })}>
+              <IconRefresh className="canvas-glyph" aria-hidden="true" />
+              <span>{copy.runCascadeStale} ({staleDownstreamCount})</span>
+            </button>
+          )}
+          <button type="button" role="menuitem" className="canvas-context-item"
+            onClick={() => fire({ type: "add-visual-edge", nodeId: target.node.id })}>
+            <IconRelations className="canvas-glyph" aria-hidden="true" />
+            <span>{copy.addVisualEdge}</span>
+          </button>
           <button type="button" role="menuitem" className="canvas-context-item"
             onClick={() => fire({ type: "send-to-chat", nodeId: target.node.id })}>
             <IconChat className="canvas-glyph" aria-hidden="true" />
             <span>{copy.sendToChat}</span>
           </button>
+
+          {target.node.kind === "note" && canImportFiles && (
+            <>
+              <div className="canvas-context-divider" role="separator" />
+              <button type="button" role="menuitem" className="canvas-context-item"
+                onClick={() => fire({ type: "bind-note", nodeId: target.node.id })}>
+                <IconFile className="canvas-glyph" aria-hidden="true" />
+                <span>{copy.bindNote}</span>
+              </button>
+              {target.node.binding && (
+                <>
+                  <button type="button" role="menuitem" className="canvas-context-item"
+                    onClick={() => fire({ type: "sync-note", nodeId: target.node.id })}>
+                    <IconSave className="canvas-glyph" aria-hidden="true" />
+                    <span>{copy.syncNote}</span>
+                  </button>
+                  <button type="button" role="menuitem" className="canvas-context-item"
+                    onClick={() => fire({ type: "reload-note", nodeId: target.node.id })}>
+                    <IconRefresh className="canvas-glyph" aria-hidden="true" />
+                    <span>{copy.reloadNote}</span>
+                  </button>
+                </>
+              )}
+            </>
+          )}
 
           {target.node.kind === "table" && (
             <>

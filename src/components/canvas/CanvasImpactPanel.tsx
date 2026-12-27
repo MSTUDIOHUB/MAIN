@@ -25,14 +25,21 @@ function errorText(reason: string, zh: boolean) {
     : "No explicit assembly found. Choose an .asmdef or one of its scripts.";
   if (reason.includes("AMBIGUOUS")) return zh ? "无法唯一确定所属程序集。" : "Ambiguous assembly boundary.";
   if (reason.includes("BUSY")) return zh ? "已有扫描在进行，请稍后重试。" : "Another scan is running. Try again soon.";
-  if (reason.includes("UNSUPPORTED")) return zh ? "请选择项目内的 JS、TS 或 Unity 程序集文件。" : "Choose a JS, TS or Unity assembly file in this project.";
+  if (reason.includes("UNSUPPORTED")) return zh ? "请选择项目内的 JS、TS、GDScript、场景、Markdown 或 Unity 程序集文件。" : "Choose a JS, TS, GDScript, scene, Markdown or Unity assembly file in this project.";
   return zh ? "未能读取入口，检查文件路径和大小后重试。" : "Cannot read this entry. Check the path and size, then retry.";
 }
 
 export default function CanvasImpactPanel({ node, result, workspace, language, startScan, onPreview, onUpdate, onExpand, onBusy }: Props) {
   const zh = language === "zh";
   const { snapshot, path, direction, depth, includeTypes } = node;
-  const modules = snapshot ? snapshot.kind === "modules" : !/\.(asmref|asmdef|cs)$/.test(path);
+  const kind = snapshot?.kind ?? (/\.(asmref|asmdef|cs)$/.test(path)
+    ? "assemblies"
+    : /\.(?:gd|tscn)$/i.test(path)
+      ? "gdscript"
+      : /\.(?:md|markdown)$/i.test(path)
+        ? "markdown"
+        : "modules");
+  const modules = kind === "modules";
   const list = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(80);
@@ -65,9 +72,13 @@ export default function CanvasImpactPanel({ node, result, workspace, language, s
   const chain = chosen && importChain(chosen, direction);
   const file = (name: string) => name.slice(name.lastIndexOf("/") + 1);
   const scanLabel = busy ? (zh ? "扫描中" : "Scanning") : snapshot ? (zh ? "重新扫描" : "Rescan") : (zh ? "扫描项目" : "Scan project");
-  const title = modules
-    ? (zh ? "仅检查项目内 JS / TS 相对导入，忽略包名、路径别名和非字面量。结果仅表示静态关系。" : "Relative JS / TS imports only. Excludes packages, aliases and computed paths. Static relationships only.")
-    : (zh ? "按所属 .asmdef 的显式引用分析，未推断脚本调用关系。" : "Explicit .asmdef references only. Script-level calls are not inferred.");
+  const title = kind === "modules"
+    ? (zh ? "检查项目内 JS / TS 导入与 tsconfig 别名。结果仅表示静态关系。" : "Static JS / TS imports and tsconfig aliases only.")
+    : kind === "gdscript"
+      ? (zh ? "检查 Godot 脚本的 extends / preload / class_name 与 .tscn 场景引用。结果仅表示静态关系。" : "Static Godot script extends/preload/class_name and .tscn scene references.")
+      : kind === "markdown"
+        ? (zh ? "检查 Markdown 文档互链、Wikilink 与代码引用。结果仅表示静态关系。" : "Static Markdown doc links, wikilinks and code references.")
+        : (zh ? "按所属 .asmdef 的显式引用分析，未推断脚本调用关系。" : "Explicit .asmdef references only. Script-level calls are not inferred.");
   return <section className="impact-panel nodrag nopan nowheel" data-testid="impact-panel" aria-busy={busy}>
     <div className="impact-entry">
       <IconCode className="size-4 shrink-0" />
@@ -78,7 +89,7 @@ export default function CanvasImpactPanel({ node, result, workspace, language, s
         <IconRefresh className={busy ? "size-3.5 animate-spin" : "size-3.5"} />{scanLabel}
       </button>
     </div>
-    {!modules && snapshot && <div className="impact-owner" title={snapshot.paths[snapshot.root]}>
+    {kind === "assemblies" && snapshot && <div className="impact-owner" title={snapshot.paths[snapshot.root]}>
       {zh ? "所属程序集" : "Assembly"} · {file(snapshot.paths[snapshot.root])}
     </div>}
     <div className="impact-controls">
@@ -106,7 +117,7 @@ export default function CanvasImpactPanel({ node, result, workspace, language, s
     {snapshot && result ? <>
       <div className="impact-stats">
         <strong data-testid="impact-count">{rows.length}</strong>
-        <span>{modules ? (zh ? "个关联文件" : "files") : (zh ? "个关联程序集" : "assemblies")}</span>
+        <span>{kind === "assemblies" ? (zh ? "个关联程序集" : "assemblies") : (zh ? "个关联文件" : "files")}</span>
         <span>{zh ? "直接" : "Direct"} <b>{result.direct}</b></span>
         <span>{zh ? "间接" : "Indirect"} <b>{rows.length - result.direct}</b></span>
         {result.cycle && <button type="button" className="impact-cycle" aria-pressed={isCycle} data-testid="impact-cycle"

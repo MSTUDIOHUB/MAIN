@@ -102,7 +102,6 @@ const AWAITING_CHOICE_SCENARIO = "awaiting-choice";
 const AWAITING_CHOICE_MIXED_OPTIONS_SCENARIO = "awaiting-choice-mixed-options";
 const AWAITING_CHOICE_DIAGNOSTIC_REJECTED_SCENARIO =
   "awaiting-choice-diagnostic-rejected";
-const FEISHU_REMOTE_ANALYSIS_SCENARIO = "feishu-remote-analysis";
 const READ_CONTEXT_COLLAPSE_SCENARIO = "read-context-collapse";
 const READ_CONTEXT_INTERLEAVED_SCENARIO = "read-context-interleaved";
 const READ_CONTEXT_AGENT_SEGMENT_SCENARIO = "read-context-agent-segment";
@@ -2926,108 +2925,6 @@ function seedAwaitingChoiceDiagnosticRejectedScenario() {
   return cleanup;
 }
 
-function seedFeishuRemoteAnalysisScenario() {
-  const bridge = getBridge();
-  if (!bridge) return undefined;
-
-  bridge.events = [{ type: "boot" }];
-  bridge.savedDocuments = [];
-  bridge.completed = true;
-
-  const turnId = "e2e-feishu-remote-analysis-turn";
-  const sessionId = 999016;
-  const now = Date.now();
-  const userBlockId = useAppStore.getState()._nextTaskId();
-  const agentBlockId = useAppStore.getState()._nextTaskId();
-
-  useAppStore.setState((state) => ({
-    ...state,
-    config: {
-      ...state.config,
-      language: "zh",
-      workflowMode: "chat",
-    },
-    currentWorkspace: "/tmp/e2e-feishu-remote-analysis",
-    sessionsByWorkspace: {
-      "/tmp/e2e-feishu-remote-analysis": [
-        {
-          id: sessionId,
-          title: "E2E Feishu Remote Analysis",
-          date: new Date(now).toISOString(),
-          active: true,
-          messages: [],
-        },
-      ],
-    },
-    currentSessionId: sessionId,
-    mcpServers: [],
-    selectedMainModeKey: "main_mode",
-    taskFlow: [
-      {
-        id: userBlockId,
-        turnId,
-        type: "user",
-        content: "检查html版本和pygame版本的界面差别",
-      },
-      {
-        id: agentBlockId,
-        turnId,
-        type: "agent",
-        content: [
-          "已完成 HTML 版本和 Pygame 版本的界面差别分析。",
-          "",
-          "差异选项如下：",
-          "",
-          "1. High score loaded from `highscore.json` file",
-          "2. Game over overlay drawn on canvas with text prompt",
-          "3. No restart button - uses keyboard input",
-          "4. Particle effects rendered on canvas",
-        ].join("\n"),
-        streaming: false,
-      },
-    ],
-    conversationTurns: [
-      {
-        id: turnId,
-        userPrompt: "检查html版本和pygame版本的界面差别",
-        title: "飞书远程分析",
-        intent: "analyze",
-        mode: "chat",
-        status: "done",
-        summary: "已完成飞书远程只读分析。",
-        blockIds: [userBlockId, agentBlockId],
-        collapsed: false,
-        createdAt: now,
-      },
-    ],
-    currentTurnId: turnId,
-    input: "",
-    attachedFiles: [],
-    contextMentions: [],
-    readOnlyAutoApproveForSession: false,
-    planArtifacts: [],
-    planTasks: [],
-    planExecutionEvidenceLedger: [],
-    planStage: "idle",
-    isPlanApproved: false,
-    showPlanPanel: false,
-    showDiff: false,
-    showTerminal: false,
-    showFilePanel: false,
-    agentStatus: "idle",
-    isGenerating: false,
-  }));
-
-  bindBridgeSnapshot(FEISHU_REMOTE_ANALYSIS_SCENARIO);
-
-  const cleanup = () => {
-    bridge.initialized = false;
-  };
-
-  bridge.cleanup = cleanup;
-  return cleanup;
-}
-
 function seedReadContextCollapseScenario() {
   const bridge = getBridge();
   if (!bridge) return undefined;
@@ -4895,12 +4792,19 @@ function seedChatTaskHexagonSummaryScenario() {
     } as RuntimeV2Event);
   };
 
+  const partial = new URLSearchParams(window.location.search).get("coverage") === "partial";
+  const sourceFiles = ["components/Inspector.tsx", "state/store.ts"].map(name => "src/" + name);
   const t3TaskPayload = {
-    tasks: [
+    tasks: partial ? [
+      { title: "读取预览与状态代码", kind: "inspect", targets: sourceFiles, status: "in_progress" },
+      { title: "排查变动对预览的影响", kind: "inspect", targets: ["src", "docs/计划.md"], status: "pending" },
+      { title: "定位根因并修复", kind: "change", targets: sourceFiles, status: "pending" },
+      { title: "类型检查", kind: "verify", command: "pnpm run typecheck", status: "pending" },
+    ] : [
       { id: "task-1", title: "提取 M STUDIO 官网顶部导航栏六边形图标与高亮色样式", status: "completed" },
       { id: "task-2", title: "折叠中间模型反馈与工具执行步骤至本轮活动栏", status: "completed" },
-      { id: "task-3", title: "通过 update_tasks 总结修复任务并保留在结论上方", status: "in_progress" },
-      { id: "task-4", title: "运行 TypeScript 类型检查与 Playwright 回归验证", status: "pending" },
+      { id: "task-3", title: "通过 update_tasks 总结修复任务并保留在结论上方", status: "completed" },
+      { id: "task-4", title: "运行 TypeScript 类型检查与 Playwright 回归验证", status: "completed" },
     ],
   };
 
@@ -4937,6 +4841,24 @@ function seedChatTaskHexagonSummaryScenario() {
     modelContent: executeUpdateTurnTasksReceiptJson(t3TaskPayload),
     evidence: [],
   });
+  if (partial) {
+    for (const path of [...sourceFiles, "src/main.ts", "src/app.tsx", "src/styles.css"]) {
+      const idempotencyKey = "read:" + path;
+      appendT3Event({ type: "command.scheduled", run: t3Run, command: {
+        kind: "execute_tool", run: t3Run, phase: "acting", idempotencyKey,
+        payload: { toolName: "read_file", toolCallId: idempotencyKey, arguments: { path } },
+      } });
+      appendT3Event({ type: "tool.completed", run: t3Run, idempotencyKey, status: "succeeded", effectKind: "observation",
+        evidence: [{ kind: "source", id: idempotencyKey, target: path, version: "sha256-" + "1".repeat(64) }] });
+    }
+    const check = "pnpm run typecheck";
+    appendT3Event({ type: "command.scheduled", run: t3Run, command: {
+      kind: "execute_validation", run: t3Run, phase: "acting", idempotencyKey: "typecheck",
+      payload: { toolName: "run_command", arguments: { command: check } },
+    } });
+    appendT3Event({ type: "validation.completed", run: t3Run, idempotencyKey: "typecheck", passed: true,
+      evidence: [{ kind: "validation", id: "check", target: check, version: "sha256-" + "2".repeat(64) }] });
+  }
   appendT3Event({
     type: "phase.changed",
     run: t3Run,
@@ -11564,9 +11486,6 @@ export function initializeE2EScenarios(): (() => void) | undefined {
     return seedAwaitingChoiceDiagnosticRejectedScenario();
   }
 
-  if (scenario === FEISHU_REMOTE_ANALYSIS_SCENARIO) {
-    return seedFeishuRemoteAnalysisScenario();
-  }
 
   if (scenario === READ_CONTEXT_COLLAPSE_SCENARIO) {
     return seedReadContextCollapseScenario();

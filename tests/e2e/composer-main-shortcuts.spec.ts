@@ -305,6 +305,31 @@ test("composer keeps a two-line minimum height and grows until it scrolls", asyn
   expect(emptyAgainBox?.height ?? 0).toBeGreaterThanOrEqual(initialBox?.height ?? 0);
 });
 
+test("composer follows viewport height and wrapping without a resize loop", async ({ page }) => {
+  const resizeErrors: string[] = [];
+  page.on("pageerror", e => { if (e.message.includes("ResizeObserver")) resizeErrors.push(e.message); });
+  await page.setViewportSize({ width: 1800, height: 480 });
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  const input = page.getByTestId("composer-textarea");
+  await input.fill("Long wrapped paragraph 多行检查 ".repeat(130));
+  const measurements = () => input.evaluate(node => ({
+    height: node.clientHeight, cap: Math.round(parseFloat(getComputedStyle(node).maxHeight)),
+  }));
+  const short = await measurements();
+  expect(short.height).toBe(short.cap);
+  await page.setViewportSize({ width: 1800, height: 900 });
+  await expect.poll(async () => (await measurements()).height).toBeGreaterThan(short.height);
+  const tall = await measurements();
+  expect(tall.height).toBe(tall.cap);
+  await input.fill("Reflow with width 宽度 ".repeat(42));
+  const wide = await measurements();
+  await page.setViewportSize({ width: 1180, height: 900 });
+  await expect.poll(async () => (await measurements()).height).toBeGreaterThan(wide.height);
+  await page.setViewportSize({ width: 1800, height: 900 });
+  await expect.poll(measurements).toEqual(wide);
+  expect(resizeErrors).toEqual([]);
+});
+
 test("first workspace Composer admission renders one titled Turn that owns its user block", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-main-shortcuts");
 
@@ -389,7 +414,8 @@ test("MAIN shortcut order, keyboard selection, and labels stay aligned", async (
   const shortcutIds = await page
     .locator("[data-testid^='main-shortcut-item-']")
     .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-testid")));
-  expect(shortcutIds).toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules"]);
+  expect(shortcutIds).toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules",
+    "main-shortcut-item-collaborate"]);
 
   await page.keyboard.press("Enter");
 

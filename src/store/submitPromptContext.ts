@@ -190,7 +190,10 @@ function applyTurnIntakePrompt(input: BuildSubmitPromptContextInput, userContent
     language: input.preferredLanguage,
     workflowMode: input.effectiveWorkflowMode,
   });
-  return turnIntakeBlock ? `${turnIntakeBlock}\n\n${userContent}` : userContent;
+  if (!turnIntakeBlock) return userContent;
+  // Plain requests are already present in full inside [user_request]. Keep
+  // enriched messages (attachments, plan and approval context) intact.
+  return userContent.trim() === input.text.trim() ? turnIntakeBlock : `${turnIntakeBlock}\n\n${userContent}`;
 }
 
 export function buildSubmitPromptContext(

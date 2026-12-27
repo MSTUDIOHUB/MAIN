@@ -42,7 +42,7 @@ export type RemoteWorkbenchAction =
   | { kind: "canvas"; id?: string; edit?: { revision: number; name: string; nodes: RemoteNote[] } }
   | { kind: "skills"; toggleId?: string; enabled?: boolean }
   | { kind: "knowledge"; toggleId?: string; enabled?: boolean; create?: string; rebuildId?: string }
-  | { kind: "settings"; themeMode?: "system" | "light" | "dark" | "black"; language?: "zh" | "en" };
+  | { kind: "settings"; language?: "zh" | "en" };
 
 export type RemoteWorkbenchResult =
   | ({ kind: "engineManual"; presets: RemoteEngineManualPreset[] } & RemoteEngineManualBinding)

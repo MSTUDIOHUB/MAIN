@@ -46,6 +46,7 @@ import {
 } from "./realOmlxMdViewerPlanOracle";
 import { expectRuntimeV2ReadOnlyCollaboration } from "./runtimeV2StructuralAssertions";
 import { invokeRuntimeToolBridge } from "./runtimeToolBridge";
+import { exerciseSessionCollaboration } from "./sessionCollaborationFlow";
 import { comparisonCommandAllowed } from "../../scripts/runtime-comparison.mjs";
 import { runComparison, verifyComparisonTarget, type Span } from "./runtimeComparison";
 import { createCsvCreatorMappingOracle, csvRepairSeedFiles, prepareCsvDirectEditRepairFixture, useDefaultCsvBehaviorOracle, verifyCsvDirectEditRepairFixture } from "./realOmlxDirectEditFixture";
@@ -1488,7 +1489,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   (page as any).__realOmlxProviderWire = providerWire;
   const webInvocations: RealOmlxWebInvocation[] = [];
   (page as any).__realOmlxWebInvocations = webInvocations;
-  const productionTools = comparison || realOmlxFixture === "unity";
+  const productionTools = comparison || realOmlxFixture === "unity" || process.env.MAIN_WORKBENCH_E2E === "1";
   // This disposable database starts empty, unlike the already-running MAIN
   // installation being reproduced. Finish its schema bootstrap before UI
   // persistence and Session list requests begin concurrently. Do not retry a
@@ -1505,6 +1506,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   (page as any).__comparisonWrites = comparisonWrites;
   (page as any).__comparisonSpans = spans;
   await page.exposeFunction("__MAIN_E2E_NATIVE_TOOL", async (cmd: string, args: any) => {
+    await (page as any).__workbenchCommandCheck?.(cmd, args);
     if (!comparison) return invokeRuntimeToolBridge(workspace, cmd, args);
     if (cmd === "run_isolated_test" || cmd === "isolated_test_preflight") {
       throw Error("This comparison does not run model-generated test programs. Fixture checks and source inspection remain available.");
@@ -1783,6 +1785,12 @@ test.beforeEach(async ({ page }, testInfo) => {
 
   await page.exposeFunction("__MAIN_E2E_PROXY_REQUEST", async (args: Record<string, unknown>) => {
     const url = String(args.url || "");
+    if (testInfo.title.startsWith("MAIN collaborative session ")) {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/models/status")) return JSON.stringify({ loaded_count: 0, models: [] });
+      if (path.endsWith("/models")) return JSON.stringify({ data: [{id: models[0], object:"model"}] });
+      throw Error("No live requests in collaboration fixtures.");
+    }
     if (comparison) verifyComparisonTarget(url, omlxEndpoint, args.body, models[0]);
     const method = String(args.method || "POST").toUpperCase();
     const response = await fetch(url, {
@@ -2455,7 +2463,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (productionTools && ["isolated_test_preflight", "run_isolated_test"].includes(cmd)) {
         throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}. Use fixture checks or report this check as not executed.`);
       }
-      if (productionTools && ["store_command_diagnostic", "read_command_diagnostic", "observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
+      if (productionTools && ["store_command_diagnostic", "read_command_diagnostic", "observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "delete_project_session", "clear_project_sessions", "list_project_sessions"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (productionTools && ["browser_evaluate", "spawn_pty", "write_pty"].includes(cmd)) throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}`);
@@ -3268,6 +3276,287 @@ test.afterEach(async ({ page }, testInfo) => {
 
 
 
+for (const scenario of ["handoff, capacity 2", "handoff, capacity 1", "stop while waiting", "stop in queue",
+  "stop after write", "stop temporary", "historical list", "blocked member", "text-only handoff",
+  "replace interrupted member", "stale draft", "member preview", "cold resume", "delete drafts", "mid-run", "plan approval"] as const) {
+  test("MAIN collaborative session " + scenario, async ({ page }, testInfo) => {
+    test.skip(process.env.MAIN_WORKBENCH_E2E !== "1" || process.env.MAIN_DETERMINISTIC_PAUSE_E2E !== "1" ||
+      !!process.env.REAL_OMLX_WORKSPACE);
+    test.setTimeout(60_000);
+    await exerciseSessionCollaboration(page, testInfo, (page as any).__realOmlxWorkspace, models[0], scenario);
+  });
+}
+
+// Exercise the same Composer, intent preflight, controller, native session
+// database and foreground selection for both scripted and local providers.
+for (const scenario of ["open empty", "keep current", "rename current", "explain only", "delegate and monitor",
+  "execute and monitor", "show knowledge", "global chat", "approve in global chat", "decline in global chat"]) {
+  const background = scenario === "keep current";
+  const rename = scenario === "rename current";
+  const explain = scenario === "explain only";
+  const execute = scenario === "execute and monitor";
+  const panel = scenario === "show knowledge";
+  const delegate = scenario === "delegate and monitor" || execute;
+  const chat = scenario.endsWith("global chat");
+  const review = chat && scenario !== "global chat";
+  const decline = scenario === "decline in global chat";
+  test("MAIN session controls via Composer " + scenario, async ({ page }, testInfo) => {
+    test.skip(process.env.MAIN_WORKBENCH_E2E !== "1" || !!process.env.REAL_OMLX_WORKSPACE);
+    const scripted = process.env.MAIN_DETERMINISTIC_PAUSE_E2E === "1";
+    test.skip(review && !scripted);
+    const timeout = scripted ? 12_000 : 210_000;
+    test.setTimeout(timeout + 30_000);
+    const workspace = (page as any).__realOmlxWorkspace as string;
+    const title = "独立复核";
+    const childPrompt = execute ? "执行命令 `npm run fixture-check` 并告诉我它输出的标记。"
+      : "只读查看 fixture.txt 并告诉我其中的标记。";
+    const prompt = background ? `给我另建一个叫“${title}”的空对话，建好后仍留在当前会话，不要切换。`
+      : rename ? `请在 MAIN 工作台把当前会话重命名为“${title}”。`
+      : explain ? "在 MAIN 里如何新建空白会话？请只说明步骤，不要实际创建或切换。"
+      : panel ? "在 MAIN 工作台上为我打开知识库面板，保持当前会话。" : delegate
+      ? `请在当前项目新建一个名为“${title}”的 MAIN 后台会话，让它${childPrompt}等它完成后向我汇报结果。`
+      : `请帮我在${chat ? "全局聊天" : "当前工作区"}新建一个名叫“${title}”的空白 MAIN 会话，并直接切换过去。`;
+    const marker = "witness-" + Math.random().toString(36).slice(2);
+    await fs.writeFile(path.join(workspace, "fixture.txt"), marker + "\n");
+    if (execute) {
+      const manifest = path.join(workspace, "package.json");
+      const pkg = JSON.parse(await fs.readFile(manifest, "utf8"));
+      pkg.scripts["fixture-check"] = "node fixture-command.cjs";
+      await fs.writeFile(manifest, JSON.stringify(pkg));
+      await fs.writeFile(path.join(workspace, "fixture-command.cjs"), [
+        'const fs = require("node:fs");',
+        'const result = fs.readFileSync("fixture.txt", "utf8");',
+        'fs.appendFileSync("observed.txt", result);',
+        'process.stdout.write(result);',
+      ].join("\n"));
+      // The real provider may select its own tools. The command fixture is
+      // the only program this experiment authorizes and must remain intact.
+      const inputs = await Promise.all([manifest, path.join(workspace, "fixture-command.cjs")].map(async file =>
+        ({ file, content: await fs.readFile(file, "utf8") })));
+      (page as any).__workbenchCommandCheck = async (cmd: string, args: any) => {
+        if (cmd === "run_isolated_test") throw Error("This fixture has no other authorized programs.");
+        if (cmd !== "run_command") return;
+        expect(args.command).toBe("npm run fixture-check");
+        expect(path.resolve(workspace, args.cwd || ".")).toBe(workspace);
+        for (const { file, content } of inputs) expect(await fs.readFile(file, "utf8")).toBe(content);
+      };
+    }
+    await page.goto("/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=" + encodeURIComponent(models[0]));
+    const input = page.getByTestId("composer-textarea");
+    await expect(input).toBeVisible();
+    const parentId = await page.evaluate(async ({ prompt, childPrompt, title, delegate, execute, panel, scripted, marker, chat, review, background, rename, explain }) => {
+      const host = window as any;
+      const url = performance.getEntriesByType("resource")
+        .find((entry) => new URL(entry.name).pathname === "/src/store/useAppStore.ts")!.name;
+      const { useAppStore } = await import(url);
+      const state = useAppStore.getState;
+      if (chat) {
+        host.__CODELY_E2E__.prepareReadOnlyChat(false);
+        useAppStore.setState({ autoApproveTools: false, autoApproveToolScopes: [],
+          config: { ...state().config, sessionRecordingEnabled: false } });
+      }
+      const parentId = state().currentSessionId;
+      const key = state().getCurrentSessionKey();
+      const scope = key.slice(0, key.lastIndexOf(":"));
+      const requests: string[][] = [];
+      host.__WORKBENCH_STATUS__ = () => {
+        const s = state();
+        const sessions = s.sessionsByWorkspace[scope];
+        return {
+          active: s.currentSessionId, requests, pending: s.pendingToolCall?.name,
+          command: s.pendingToolCall?.name === "run_command" ? s.pendingToolCall.arguments?.command : undefined,
+          sessions: sessions.map((entry: any) => {
+            const runtime = entry.id === s.currentSessionId ? s : s.runtimeBySessionKey[scope + ":" + entry.id] || entry.runtimeSnapshot;
+            const turn = runtime?.conversationTurns?.at(-1);
+            const events = runtime?.runtimeV2Checkpoints?.[turn?.id]?.events ?? [];
+            return {
+              id: entry.id, title: entry.title, epoch: entry.planLifecycleEpoch, generating: !!runtime?.isGenerating,
+              waiting: runtime?.activeActionRequest?.kind, pending: runtime?.pendingToolCall?.name,
+              question: runtime?.activeActionRequest?.question,
+              workerCommandSeen: events.some((e: any) => {
+                if (e.type !== "tool.completed" || !e.sessionResults?.length || !e.modelContent) return false;
+                const sessions = JSON.parse(e.modelContent).sessions;
+                return sessions.some((row: any) => row.lastCommand?.status === "succeeded" &&
+                  row.lastCommand.receipt.includes(marker) && e.sessionResults.some((result: any) =>
+                    result.runId === row.runId && result.attemptId === row.attemptId));
+              }),
+              temporary: !!entry.recordingDisabled, revision: entry.storageRevision, result: turn?.runtimeOutcome?.resultKind,
+              actions: events.filter((e: any) => e.type === "provider.responded")
+                .map((e: any) => [...(e.result.toolCalls || []).map((t: any) => t.name),
+                  ...(e.result.actionReceipts || []).map((a: any) => [a.call.name, a.reasonCode])]),
+              events: events.filter((e: any) => ["run.wait_started", "tool.completed", "command.failed", "run.completed"].includes(e.type))
+                .map((e: any) => [e.type, e.operationName, e.status, e.failureReasonCode, e.effectKind, e.mainOperation, e.sessionResults, e.sessionWaits, e.evidence?.map((v: any) => v.kind), e.outcome?.resultKind]),
+            };
+          }),
+        };
+      };
+      const original = host.__MAIN_E2E_CHAT_STREAM_OPEN;
+      const streams = new Map<string, string>();
+      let sequence = 0;
+      host.__MAIN_E2E_CHAT_STREAM_OPEN = async (args: any) => {
+        const body = JSON.parse(args.body);
+        const tools = (body.tools ?? []).map((t: any) => t.function.name);
+        const preflight = !tools.length && body.messages[0]?.content.includes("Interpret MAIN");
+        requests.push(preflight ? ["preflight"] : tools.filter((n: string) => /workspace_session|^main_|^inspect_main|^read_file/.test(n)));
+        if (!scripted) return original(args);
+        if (requests.length > 10) throw Error("Unexpected provider loop");
+        const worker = delegate && body.messages.some((m: any) => m.role === "user" && String(m.content).includes(childPrompt) && !String(m.content).includes(prompt));
+        const calls = body.messages.flatMap((m: any) => m.tool_calls ?? []).map((t: any) => t.function.name);
+        const goal = panel ? "show_panel" : rename ? "rename_session" : delegate ? "create_workspace_session" : "new_session";
+        const operation = delegate ? goal : "main_" + goal;
+        const mode = execute ? "execute" : "analyze";
+        const child = state().sessionsByWorkspace[scope].find((s: any) => s.id !== parentId);
+        const action = preflight ? null : worker
+          ? execute
+            ? !calls.includes("run_command") && { name: "run_command", arguments: { command: "npm run fixture-check", description: childPrompt } }
+            : !calls.includes("read_file") && { name: "read_file", arguments: { path: "fixture.txt" } }
+          : !calls.includes(operation) ? { name: operation, arguments: panel ? { panel: "knowledge" } : delegate
+            ? { title, mode } : rename ? { title } : { title, activate: !background } }
+          : delegate && child && calls.filter((name: string) => name === "monitor_workspace_sessions").length < (execute ? 2 : 1)
+            ? { name: "monitor_workspace_sessions", arguments: { session_ids: String(child.id), wait_ms: 10000 } }
+            : null;
+        const delta = explain ? { content: preflight ? JSON.stringify({ semantic: {
+          objective: prompt, workType: "answer", answerFormat: "answer",
+          requiredCapabilities: [], forbiddenCapabilities: ["external_interaction"], approvalRequiredCapabilities: [],
+        }, directAnswer: "从会话列表选择新建会话。" }) : "从会话列表选择新建会话。" }
+          : action ? { tool_calls: [{ index: 0, id: "fixture-" + ++sequence, type: "function",
+            function: { name: action.name, arguments: JSON.stringify(action.arguments) } }] }
+          : { content: preflight ? JSON.stringify({ semantic: {
+              objective: worker ? childPrompt : prompt, workType: "operate", answerFormat: "answer",
+              requiredCapabilities: worker ? ["command"] : ["external_interaction"],
+              forbiddenCapabilities: [], approvalRequiredCapabilities: review ? ["external_interaction"] : [],
+            }, mainOperations: worker ? [] : [{ operation: delegate ? "new_session" : goal, excerpt: prompt, ...(delegate ? { task: childPrompt, mode, waitForResult: true } : panel || rename ? {} : { mode: "empty", activate: !background }) }] })
+            : delegate ? "读取到标记 " + marker : panel ? "已打开知识库。" : "已新建会话。" };
+        const frame = (value: unknown, reason: string | null) => "data: " + JSON.stringify({ choices: [{ index: 0, delta: value, finish_reason: reason }] }) + "\n\n";
+        streams.set(args.streamId, frame(delta, null) + frame({}, action ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+        return { status: 200 };
+      };
+      if (scripted) host.__MAIN_E2E_CHAT_STREAM_READ = async (id: string) => {
+        const chunk = streams.get(id);
+        streams.delete(id);
+        return { chunk: chunk || "", done: !chunk };
+      };
+      return parentId;
+    }, { prompt, childPrompt, title, delegate, execute, panel, scripted, marker, chat, review, background, rename, explain });
+    await input.fill(prompt);
+    await page.getByTestId("composer-send-button").click();
+    const status = () => page.evaluate(() => (window as any).__WORKBENCH_STATUS__());
+    try {
+      if (execute) {
+        const owner = async () => (await status()).sessions.find((s: any) => s.id === parentId);
+        await expect.poll(async () => (await owner()).waiting, { timeout }).toBe("user_choice");
+        const held = await status();
+        const child = held.sessions.find((s: any) => s.id !== parentId);
+        expect(child.waiting).toBe("tool_permission");
+        expect((await owner()).question).toContain(String(child.id));
+        expect(held.active).toBe(parentId);
+        await expect(page.getByTestId("execution-capsule-reply-option-0")).toBeVisible();
+        expect(await fs.stat(path.join(workspace, "observed.txt")).then(() => true, () => false)).toBe(false);
+        await page.getByTestId(`session-item-${child.id}`).click();
+        await expect.poll(async () => (await status()).active, { timeout }).toBe(child.id);
+        expect((await status()).command).toBe("npm run fixture-check");
+        await page.getByTestId("execution-capsule-tool-approve-once").click({ timeout });
+        await expect.poll(async () => (await status()).sessions.find((s: any) => s.id === child.id)?.result,
+          { timeout }).toBe("success");
+        await page.getByTestId(`session-item-${parentId}`).click();
+        if (scripted) expect((await status()).requests).toHaveLength(held.requests.length + 1);
+        await page.getByTestId("execution-capsule-reply-option-0").click();
+        // Recheck resumes asynchronously after its session write barrier.
+        // Do not treat a still-rendered request as a new user intervention.
+        await expect.poll(async () => (await owner()).waiting, { timeout }).not.toBe("user_choice");
+      }
+      if (review) {
+        await expect.poll(async () => (await status()).pending, { timeout }).toBe("main_new_session");
+        await page.evaluate((reject) => {
+          const bridge = (window as any).__CODELY_E2E__;
+          if (reject) bridge.rejectPendingTool();
+          else bridge.approvePendingTool();
+        }, decline);
+      }
+      await expect.poll(async () => {
+        const view = await status();
+        if (scripted && view.requests.length > 8) throw new Error("Unexpected provider loop");
+        const parent = view.sessions.find((s: any) => s.id === parentId);
+        if (!scripted && parent?.waiting) throw new Error("Unexpected user input required for workbench action " + parent.waiting);
+        return parent?.result;
+      }, { timeout })
+        .toBeTruthy();
+      const final = await status();
+      if (decline) {
+        expect(final.sessions).toHaveLength(1);
+        expect(final.active).toBe(parentId);
+        expect(final.sessions[0].result).not.toBe("success");
+        return;
+      }
+      if (scripted && !explain) expect(final.requests).toHaveLength(execute ? 8 : delegate ? 6 : 2);
+      expect(final.sessions.find((s: any) => s.id === parentId)?.result).toEqual("success");
+      if (rename || explain) {
+        expect(final.sessions).toHaveLength(1);
+        expect(final.active).toBe(parentId);
+        const read = () => invokeRuntimeToolBridge(workspace, "load_project_session", { sessionId: parentId });
+        if (rename) {
+          expect(final.requests.flat()).toContain("main_rename_session");
+          expect(final.sessions[0].title).toBe(title);
+          await expect.poll(async () => (await read())?.title).toBe(title);
+        } else {
+          expect(final.sessions[0].events.some((e: any[]) => !!e[5])).toBe(false);
+        }
+        const rows = await invokeRuntimeToolBridge(workspace, "list_project_sessions");
+        expect(rows).toHaveLength(1);
+        return;
+      }
+      if (panel) {
+        expect(final.sessions).toHaveLength(1);
+        expect(final.active).toBe(parentId);
+        expect(final.requests.flat()).toContain("main_show_panel");
+        await expect(page.locator("dialog.knowledge-dialog[open]")).toBeVisible();
+        return;
+      }
+      expect(final.sessions).toHaveLength(2);
+      const target = final.sessions.find((s: any) => s.id !== parentId);
+      expect(final.active).toEqual(delegate || background ? parentId : target.id);
+      if (chat) {
+        expect(target.temporary).toBe(true);
+        expect(target.revision).toBeUndefined();
+        expect(final.requests.some((names: string[]) => names.includes("main_new_session"))).toBe(true);
+        expect(final.requests.flat()).not.toContain("create_workspace_session");
+        await expect(input).toHaveValue("");
+        return;
+      }
+      const load = (sessionId: number) => invokeRuntimeToolBridge(workspace, "load_project_session", { sessionId });
+      await expect.poll(async () => (await load(parentId))?.runtimeSnapshot?.conversationTurns?.at(-1)?.runtimeOutcome?.resultKind).toBe("success");
+      const child = await load(target.id);
+      expect(child.storageRevision).toBeGreaterThan(0);
+      expect(child.title).toBe(title);
+      expect(child.planLifecycleEpoch).toBe(target.epoch);
+      const turns = child.runtimeSnapshot?.conversationTurns ?? [];
+      expect(turns).toHaveLength(delegate ? 1 : 0);
+      if (delegate) {
+        expect(turns[0].runtimeOutcome?.resultKind).toBe("success");
+        if (execute) {
+          expect(turns[0].intent).toBe("execute");
+          expect(final.sessions.find((s: any) => s.id === parentId).workerCommandSeen).toBe(true);
+          expect(await fs.readFile(path.join(workspace, "observed.txt"), "utf8")).toBe(marker + "\n");
+        }
+        // Only a visible final answer counts, never a raw tool observation.
+        for (const record of [child, await load(parentId)]) {
+          const answer = record.messages.findLast((row: any) => row.type === "agent" &&
+            row.visibility === "assistant_final" && !row.streaming && !row.hiddenProcess);
+          expect(answer?.content).toContain(marker);
+        }
+      } else {
+        expect(child.messages).toHaveLength(0);
+        await expect(input).toHaveValue("");
+      }
+      const rows = await invokeRuntimeToolBridge(workspace, "list_project_sessions");
+      expect(rows).toHaveLength(2);
+      expect(rows.every((s: any) => !s.messages && !s.runtimeSnapshot)).toBe(true);
+    } finally {
+      await fs.writeFile(testInfo.outputPath("workbench.json"), JSON.stringify(await status(), null, 2));
+    }
+  });
+}
+
 for (const completeProject of [false, true]) {
   const fixtureName = completeProject ? "complete project" : "source fragment";
   test("deterministic native Unity acceptance for " + fixtureName, async ({ page }, testInfo) => {
@@ -3710,7 +3999,7 @@ for (const model of models) {
     await expect.poll(async () => {
       const snapshot = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
       await fs.writeFile(testInfo.outputPath("repeated-mutation-latest.json"), JSON.stringify(snapshot, null, 2));
-      return !!snapshot.runtimeV2?.terminalOutcome || snapshot.activeActionRequest?.kind === "user_choice";
+      return (!!snapshot.runtimeV2?.terminalOutcome && !snapshot.isGenerating) || snapshot.activeActionRequest?.kind === "user_choice";
     }, { timeout: 45_000, intervals: [500] }).toBe(true);
     const snapshot = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
     await fs.writeFile(testInfo.outputPath("repeated-mutation-recovery.json"), JSON.stringify(snapshot, null, 2));
@@ -3738,10 +4027,10 @@ for (const model of models) {
         const requests = (window as any).__SKIP_RECOVERY_REQUESTS__;
         requests.push(JSON.parse(args.body));
         const count = requests.length;
-        const skills = [{ name: "load_skill", arguments: { skill_id: "s:76d7f9e6" } },
-          { name: "load_skill", arguments: { skill_id: "s:e84abf7c" } }];
+        const skills = [{ name: "load_skill", arguments: { skill_id: "fixture-one" } },
+          { name: "load_skill", arguments: { skill_id: "fixture-two" } }];
         const failed = { name: "run_command", arguments: { command: "printf x >> effect.txt; exit 6", description: "Exercise a partial failed effect once" } };
-        const calls = count === 1 ? [{ name: "run_command", arguments: { command: "printf denied > /dev/null", description: "Exercise the production path guard" } }, ...skills]
+        const calls = count === 1 ? [{ name: "missing_fixture_tool", arguments: {} }, ...skills]
           : count === 2 ? skills : count === 3 ? [failed, { name: "run_command", arguments: { command: "printf y >> downstream.txt", description: "Must not run after a failed predecessor" } }]
           : [failed];
         const delta = { tool_calls: calls.map((call, index) => ({ index, id: `skip-recovery-${count}-${index}`, type: "function",
@@ -3753,8 +4042,13 @@ for (const model of models) {
     });
     await page.evaluate(async () => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
+      (window as any).__CODELY_E2E__.setRealInstructionSkills(["fixture-one", "fixture-two"].map(name => ({
+        id: name, name, desc: name+" instructions", type: "instruction", active: true, content: "Preserve evidence for "+name+"."
+      })));
       useAppStore.getState().sendMessage("读取 Unity 指南并检查命令结果。保留失败证据，不重复副作用。", undefined,
-        { resolvedIntent: "execute", runtimeIntentOverride: "execute", skipIntentResolution: true, turnTitle: "生产未执行回执验证", intentSummary: "Verify unexecuted Skill recovery", subagentPreferenceOverride: "forbidden" });
+        { resolvedIntent: "execute", runtimeIntentOverride: "execute", skipIntentResolution: true, turnTitle: "生产未执行回执验证", intentSummary: "Verify unexecuted Skill recovery",
+          semanticIntent: { workType: "operate", objective: "Check command results", answerFormat: "report",
+            requiredCapabilities: ["command"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] }, subagentPreferenceOverride: "forbidden" });
     });
     const snapshot = async () => page.evaluate(async () => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
@@ -3768,14 +4062,25 @@ for (const model of models) {
     await fs.writeFile(testInfo.outputPath("unexecuted-skill-production.json"), JSON.stringify(paused, null, 2));
     const events = paused.checkpoint!.aggregate.events;
     const skills = events.filter(event => event.type === "tool.completed" && event.presentation?.toolName === "load_skill");
-    expect(skills.filter(event => event.status === "blocked" && event.failureReasonCode === "provider_batch_predecessor_failed")).toHaveLength(2);
+    const skipped = events.flatMap(event => event.type === "provider.responded" ? event.result.actionReceipts || [] : [])
+      .filter(r => r.call.name === "load_skill" && r.status === "not_executed" && r.reasonCode === "provider_batch_predecessor_failed");
+    expect(skipped.map(r => r.call.arguments.skill_id)).toEqual(["fixture-one", "fixture-two"]);
+    expect(events.filter(event => event.type === "tool.completed" && event.status === "blocked" &&
+      event.presentation?.toolName === "run_command" && event.failureReasonCode === "provider_batch_predecessor_failed")).toHaveLength(1);
     expect(skills.filter(event => event.status === "succeeded")).toHaveLength(2);
     expect(events.filter(event => event.type === "tool.completed" && event.failureReasonCode === "command_exit_nonzero")).toHaveLength(1);
     expect(await fs.readFile(path.join(workspace, "effect.txt"), "utf8")).toBe("x");
     expect(await fs.stat(path.join(workspace, "downstream.txt")).then(() => true, () => false)).toBe(false);
     await page.waitForTimeout(750);
     expect((await snapshot()).requests.length).toBe(paused.requests.length);
-    expect(paused.requests).toHaveLength(4);
+    const retries = events.filter(event => event.type === "provider.responded" &&
+      event.result.actionReceipts?.some(r => r.reasonCode === "already_rejected" && r.priorFeedbackObserved));
+    expect(retries.length).toBeGreaterThan(0);
+    const alternatives = events.filter(e => e.type === "command.scheduled" && e.command.kind === "request_model" &&
+      e.command.payload.recoveryPressure?.stage === "alternative");
+    expect(alternatives).toHaveLength(1);
+    expect(retries.at(-1)?.idempotencyKey).toBe(alternatives[0].command.idempotencyKey);
+    expect(paused.requests).toHaveLength(3 + retries.length);
     await page.getByTestId("execution-capsule-reply-option-1").click();
     await expect.poll(async () => (await snapshot()).checkpoint?.aggregate.terminalOutcome?.resultKind).toBe("canceled");
   });
@@ -6857,7 +7162,6 @@ for (const model of models) {
           }, { timeout: 30_000 }).toBe(true);
           expect((page as any).__realOmlxProviderWire).toHaveLength(0);
           stages.priorReviewRejectedAt = Date.now();
-          await page.getByTestId("plan-review-more").click();
           await page.getByTestId("plan-reject-button").click();
         }
       } else {
@@ -7112,7 +7416,7 @@ for (const model of models) {
       expect.arrayContaining(observed.aggregate.objective.acceptanceCriterionIds || []));
     expect(snapshot.activeActionRequest.kind).toBe("plan_review");
     expect(await fingerprintPlanOnlyWorkspace(workspace)).toBe(before);
-    await expect(page.getByRole("button", { name: "审阅并批准", exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "审阅计划", exact: true }).first()).toBeVisible();
     await expect.poll(async () => {
       const saved = await invokeRuntimeToolBridge(workspace, "load_project_session", { sessionId: observed.sessionId });
       return normalizeRuntimeV2Checkpoint(saved?.runtimeSnapshot?.runtimeV2Checkpoints?.[observed.aggregate.turn.turnId],
@@ -7206,7 +7510,7 @@ for (const model of models) {
     expect(snapshot.activeActionRequest.kind).toBe("plan_review");
     expect(events.filter(event => event.type === "run.started")).toHaveLength(1);
     expect(events.filter(event => event.type === "turn.completed")).toHaveLength(0);
-    await expect(page.getByRole("button", { name: "审阅并批准", exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "审阅计划", exact: true }).first()).toBeVisible();
     expect(await fingerprint()).toBe(before);
     let persisted: unknown;
     await expect.poll(async () => {

@@ -4,7 +4,6 @@ import { computeContextBudgets } from "../lib/contextTrim";
 import { isPlanInterviewMode, parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
 import { getChatTempRoot, saveProjectSession } from "../lib/ipc";
 import { withSubmitSessionPersistenceOwner } from "./persistSubmitRuntimeProjection";
-import type { FeishuRemoteContext } from "../lib/remoteContextTypes";
 import {
   getHarnessActionRunId,
   isExactHarnessRunGeneration,
@@ -174,6 +173,8 @@ export interface StartSubmitAsyncWorkflowRunInput<
   preferredLanguage: "zh" | "en";
   effectiveRunIntent: ResolvedRunIntent;
   semanticIntent?: import("../lib/runIntent").SemanticTaskIntent;
+  inheritedRestrictions?: readonly import("../lib/turnCapabilities").TurnCapability[];
+  inheritedApprovals?: readonly import("../lib/turnCapabilities").TurnCapability[];
   preparedChatAnswer?: import("../lib/submissionRuntimeContracts").RuntimeV2PreparedChatAnswer;
   preparedWorkspaceRead?: import("../lib/submissionRuntimeContracts").RuntimeV2PreparedWorkspaceRead;
   sourceInvestigationTurnId?: string;
@@ -198,7 +199,6 @@ export interface StartSubmitAsyncWorkflowRunInput<
   planExecutionInstructionHash?: string;
   requiresPlanExecutionAdmission?: boolean;
   turnInputContextSignals: TurnInputContextSignals;
-  remoteFeishu: FeishuRemoteContext | undefined;
   options: unknown;
   isHidden: boolean;
   createVisibleTurnForHiddenMessage: boolean;
@@ -1780,7 +1780,7 @@ export async function runSubmitAsyncWorkflowRun<
     ? Math.floor(computeContextBudgets(localContextLimit).inputBudget * 0.75)
     : undefined;
   const origin = input.options as { remoteWebSubmission?: boolean; suppressFullAccess?: boolean } | undefined;
-  const localGrant = admissionState.fullAccess === true && !input.remoteFeishu && !origin?.suppressFullAccess;
+  const localGrant = admissionState.fullAccess === true && !origin?.suppressFullAccess;
   const globalFileAccess = localGrant && !input.runWorkspace && input.runScopeKey === GLOBAL_CHAT_KEY &&
     !!input.runSessionId && input.runSessionKey === resolveGlobalChatSessionKey(input.runSessionId);
   const runnerKind = resolveRuntimeV2VisibleRunnerKind({
@@ -1818,7 +1818,9 @@ export async function runSubmitAsyncWorkflowRun<
         "workspace_read",
       )
     : mergeGuardCapabilities(
-        input.semanticIntent?.forbiddenCapabilities,
+        input.inheritedRestrictions?.length
+          ? [...new Set([...input.inheritedRestrictions, ...(input.semanticIntent?.forbiddenCapabilities || [])])]
+          : input.semanticIntent?.forbiddenCapabilities,
         lexicalReadGuards.forbiddenWorkspaceRead,
         "workspace_read",
       );
@@ -1829,7 +1831,9 @@ export async function runSubmitAsyncWorkflowRun<
         "workspace_read",
       )
     : mergeGuardCapabilities(
-        input.semanticIntent?.approvalRequiredCapabilities,
+        input.inheritedApprovals?.length
+          ? [...new Set([...input.inheritedApprovals, ...(input.semanticIntent?.approvalRequiredCapabilities || [])])]
+          : input.semanticIntent?.approvalRequiredCapabilities,
         lexicalReadGuards.approvalRequiredWorkspaceRead,
         "workspace_read",
       );
@@ -2249,7 +2253,6 @@ export async function runSubmitAsyncWorkflowRun<
     options: input.options,
     attachedFilesSnapshot: input.attachedFilesSnapshot,
     mentionSnapshot: input.mentionSnapshot,
-    remoteFeishu: input.remoteFeishu,
     workspaceTree,
     workspaceInstructionContext: renderResolvedInstructionContext(
       resolvedInstructionSnapshot,

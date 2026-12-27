@@ -1,3 +1,4 @@
+import { MAIN_CONTROL_TOOLS } from "./mainOperations";
 import { summarizeApplyPatchTarget } from "./applyPatchTool";
 import { formatPtyInputTarget } from "./ptyCommandRuntime";
 import { resolveWorkspaceMutationTargets } from "./workspaceMutationTools";
@@ -5,6 +6,8 @@ import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "./runtime-v2/workspaceReadPolicy
 
 /** Derive a short display target from tool arguments. */
 export function getToolTarget(name: string, args: Record<string, unknown>): string {
+  const operation = MAIN_CONTROL_TOOLS.get(name);
+  if (operation) return [operation, args.session_id, args.title, args.model_id, args.preference, args.skill_id, args.server, args.panel, args.path].filter(Boolean).join(" · ");
   const mutationTargets = resolveWorkspaceMutationTargets(name, args);
   if (mutationTargets.length > 0) return mutationTargets.join(", ");
   switch (name) {
@@ -54,6 +57,7 @@ export function getToolTarget(name: string, args: Record<string, unknown>): stri
     case "computer_use": return (args.app_name as string) || (args.appName as string) || (args.app as string) || "desktop app";
     case ENABLE_UNITY_OFFICIAL_MCP_TOOL: return "Unity Official MCP";
     case "list_workspace_sessions": return "workspace sessions";
+    case "inspect_main": return "MAIN";
     case "read_workspace_session": return args.session_id != null ? `session #${args.session_id}` : "workspace session";
     case "search_workspace_sessions": return String(args.query || "workspace sessions");
     case "monitor_workspace_sessions": return String(args.session_ids || "workspace sessions");

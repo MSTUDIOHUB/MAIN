@@ -424,10 +424,13 @@ export function projectOpenAiChatHistory<Message extends OpenAiChatHistoryMessag
     readonly model: string;
     readonly nativeTools: boolean;
     readonly includeReasoning: boolean;
+    readonly strictThinkingHistory?: boolean;
+    readonly normalizeNativeMessages?: (mapped: Record<string, unknown>[]) => Record<string, unknown>[];
     readonly mapMessage: (message: Message) => Record<string, unknown>;
   },
 ): Record<string, unknown>[] {
   const projected: Record<string, unknown>[] = [];
+  const preserveNonReplayNativeHistory = options.strictThinkingHistory === false;
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]!;
     if (message.role === "tool") {
@@ -479,6 +482,29 @@ export function projectOpenAiChatHistory<Message extends OpenAiChatHistoryMessag
         projected.push({ ...options.mapMessage(results.get(call.id)!), tool_call_id: call.id });
       }
       continue;
+    }
+
+    if (!replay && preserveNonReplayNativeHistory) {
+      if (!hasToolExchange) {
+        projected.push(options.mapMessage(message));
+        continue;
+      }
+      if (
+        options.nativeTools &&
+        message.tool_calls &&
+        message.tool_calls.length > 0 &&
+        message.tool_calls.length === receipts.length &&
+        results.size === receipts.length &&
+        message.tool_calls.every((call) => results.has(call.id)) &&
+        !receipts.some((receipt) => Boolean(receipt.runtimeToolReceipt))
+      ) {
+        const mappedGroup = [
+          options.mapMessage(message),
+          ...message.tool_calls.map((call) => options.mapMessage(results.get(call.id)!)),
+        ];
+        projected.push(...(options.normalizeNativeMessages ? options.normalizeNativeMessages(mappedGroup) : mappedGroup));
+        continue;
+      }
     }
 
     if (!options.includeReasoning && !hasToolExchange) {

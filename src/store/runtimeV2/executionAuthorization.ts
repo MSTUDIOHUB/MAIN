@@ -1,3 +1,5 @@
+import { mainToolPolicy } from "./executionMainPolicy";
+import { sessionToolDecision, sessionWriteRejection } from "./sessionAuthorization";
 import { fullAccessCriticalShellDecision, resolveRuntimeV2FullAccessBuiltIn, resolveRuntimeV2ShellTarget } from "./executionFullAccess";
 import { isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import {
@@ -8,16 +10,13 @@ import {
 import { isolatedTestPreflight, shellPermissionPreflight } from "../../lib/ipc";
 import { parseApplyPatch } from "../../lib/applyPatchTool";
 import { pendingValidationFailures, sameUnavailableValidation } from "../../lib/runtime-v2/validationRetry";
-import { getShellToolCwd } from "../../lib/toolExecutionContract";
+import { getShellToolCwd, validateShellToolCwd } from "../../lib/toolExecutionContract";
 import {
   canApplyShellAutoReview,
   getShellPermissionCommandForTool,
   resolveShellAutoApproval,
 } from "../../lib/shellAutoApproval";
-import {
-  isWorkspaceMutationToolName,
-  resolveWorkspaceMutationTargets,
-} from "../../lib/workspaceMutationTools";
+import { isWorkspaceMutationToolName, resolveWorkspaceMutationTargets } from "../../lib/workspaceMutationTools";
 import type { WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
 import { directMutationScopeRejection } from "./executionDirectMutationScope";
 import { isAllowedBySessionAutoApprove } from "../../lib/runtimeTools";
@@ -31,9 +30,7 @@ import {
   ENABLE_UNITY_OFFICIAL_MCP_TOOL, CREATE_SKILL_TOOL_NAME,
   isRuntimeV2ReadOnlyToolName,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
-import {
-  aggregateForCurrentTurn,
-} from "./executionAggregate";
+import { aggregateForCurrentTurn } from "./executionAggregate";
 import {
   activeRuntimeV2ChildWriteConflict,
   activeRuntimeV2SubagentJobWriteConflict,
@@ -44,9 +41,7 @@ import { finiteValidationCommandRejection, isShellInputPreflightRejected } from 
 import { runtimeV2InvestigationWriteRejection } from "./executionCapabilityRestrictions";
 import { approvedPlanMutationPostImages, validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
 import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
-import {
-  RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
-} from "./executionContract";
+import { RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME } from "./executionContract";
 import {
   authorizationFor,
   isolatedRequestForReview,
@@ -77,16 +72,12 @@ export {
   type RuntimeV2ToolAuthorizationResult,
 } from "./executionAuthorizationContext";
 
-export {
-  runtimeV2ProviderActionWindowFor,
-} from "./executionProviderActionWindow";
+export { runtimeV2ProviderActionWindowFor } from "./executionProviderActionWindow";
 export {
   finiteValidationCommandRejection,
   type RuntimeV2FiniteValidationRejection,
 } from "./executionValidationCommand";
-export {
-  runtimeV2MutationLeaseRejectionReason,
-} from "./executionMutationRejection";
+export { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 
 export function validateToolAgainstPhaseAndPlan(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -98,6 +89,8 @@ export function validateToolAgainstPhaseAndPlan(input: {
   readonly deferDirectDeleteSourceLease?: boolean;
 }): RuntimeV2PlanToolAuthorizationResult {
   const aggregate = aggregateForCurrentTurn(input.ports);
+  const session = sessionToolDecision(input);
+  if (session) return session;
   if (input.toolName === "run_isolated_test" && (aggregate?.strategy !== "execute" ||
       input.command.kind !== "execute_tool" || !input.ports.context.runWorkspace || runtimeV2CatalogToolSource(authorizationFor(input.ports), input.toolName) !== "built_in")) {
     return { allowed: false, reason: "An isolated check needs a direct execution workspace. It cannot replace a reviewed validator.",
@@ -248,6 +241,8 @@ export function validateToolAgainstPhaseAndPlan(input: {
       input.args,
       input.target,
     );
+    const conflict = sessionWriteRejection(input, requestedTargets);
+    if (conflict) return conflict;
     const childConflict = activeRuntimeV2ChildWriteConflict({
       live: input.ports.live,
       targets: requestedTargets,
@@ -348,6 +343,8 @@ export async function authorizeToolForCurrentTurn(
     };
   }
   const exposedName = catalogResolution.entry.exposedName;
+  const main = mainToolPolicy(aggregateForCurrentTurn(input), exposedName, args, catalogResolution.entry.source, input);
+  if (main.denial) return { allowed: false, allowExternalLocalRead: false, reason: main.denial };
   if (exposedName === "computer_use") {
     const rejection = desktopControlPreapprovalRejection({ ports: input, command: scopedCall?.command, args });
     if (rejection) return { allowed: false, reason: rejection.reason, allowExternalLocalRead: false };
@@ -401,7 +398,7 @@ export async function authorizeToolForCurrentTurn(
   if (exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL && Object.keys(args).length) {
     return { allowed: false, reason: "The Unity Official MCP setting takes no arguments.", allowExternalLocalRead: false };
   }
-  const approvalRequiredCapability = exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL || exposedName === CREATE_SKILL_TOOL_NAME
+  const approvalRequiredCapability = main.review || exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL || exposedName === CREATE_SKILL_TOOL_NAME
     ? "external_interaction" : runtimeV2ToolApprovalCapability(input, exposedName, args);
   const manualReview = approvalRequiredCapability ? {
     allowed: false as const,
@@ -467,6 +464,9 @@ export async function authorizeToolForCurrentTurn(
     const isolatedRequest = local?.request;
     const target = resolveRuntimeV2ShellTarget(input, scopedCall?.command, exposedName, fullAccess);
     if ("denial" in target) return target.denial;
+    const shellCwd = exposedName === "run_command" ? getShellToolCwd(args) : ".";
+    const isWorkspaceRootCwd = (shellCwd.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "") || ".") === ".";
+    const forwardShellCwd = exposedName === "run_command" && !isWorkspaceRootCwd && !validateShellToolCwd(shellCwd);
     const shell = await resolveShellAutoApproval({
       toolName: exposedName,
       args: isolatedRequest ? { ...isolatedRequest } : args,
@@ -475,6 +475,8 @@ export async function authorizeToolForCurrentTurn(
         : exposedName === "browser_evaluate" ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: browserEvaluateStartCwd(args) })
         : target.fullCommand || scopedCall?.command.kind === "execute_validation"
         ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: getShellToolCwd(args), ...(target.fullCommand ? { fullAccess: true } : {}) })
+        : forwardShellCwd
+        ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: shellCwd })
         : shellPermissionPreflight,
     });
     if (shell.error || shell.decision?.decision === "deny") {

@@ -33,13 +33,14 @@ interface WorkspaceTreePanelProps {
   language: "zh" | "en";
   width?: number;
   embedded?: boolean;
+  refreshToken?: number;
   onClose?: () => void;
   onOpenFile?: (path: string) => void | Promise<void>;
   onStartResizing?: (e: React.MouseEvent) => void;
 }
 
 const treeIconClass = "h-3.5 w-3.5 shrink-0";
-const defaultFileIcon = { icon: IconFile, className: "text-[#71717a]" };
+const defaultFileIcon = { icon: IconFile, className: "text-[var(--surface-text-subtle)]" };
 
 const folderIconByName = {
   assets: "text-[#f59e0b]",
@@ -162,6 +163,7 @@ export default function WorkspaceTreePanel({
   language,
   width = 320,
   embedded = false,
+  refreshToken = 0,
   onClose,
   onOpenFile,
   onStartResizing,
@@ -182,6 +184,7 @@ export default function WorkspaceTreePanel({
   const loadingPathsRef = useRef<Record<string, boolean>>({});
   const loadDirectoryNodesRef = useRef<(path: string, options?: { force?: boolean }) => Promise<void>>(async () => {});
   const previousWorkspaceContentVersionRef = useRef<number | null>(null);
+  const previousRefreshTokenRef = useRef(refreshToken);
 
   const workspaceName = useMemo(() => {
     if (!currentWorkspace) return "";
@@ -284,6 +287,13 @@ export default function WorkspaceTreePanel({
     }, 250);
     return () => window.clearTimeout(timer);
   }, [currentWorkspace, refreshLoadedDirectories, workspaceContentVersion]);
+
+  useEffect(() => {
+    if (previousRefreshTokenRef.current === refreshToken) return;
+    previousRefreshTokenRef.current = refreshToken;
+    if (!currentWorkspace) return;
+    void refreshLoadedDirectories();
+  }, [currentWorkspace, refreshLoadedDirectories, refreshToken]);
 
   const handleTogglePath = useCallback(async (node: FileNode) => {
     if (!node.is_dir) return;
@@ -405,6 +415,7 @@ export default function WorkspaceTreePanel({
       </header>
       )}
 
+      {!embedded && (
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--surface-border-soft)] px-3 py-2">
         <button
           type="button"
@@ -430,32 +441,26 @@ export default function WorkspaceTreePanel({
           {copy.clearBrowserValidation}
         </button>
       </div>
+      )}
 
-      {planCleanup === "failed" && (
-        <p
-          role="alert"
-          className={`shrink-0 px-3 py-2 text-[11px] ${themeMode === "light" ? "text-[#be123c]" : "text-[#f48771]"}`}
-        >
+      {!embedded && planCleanup === "failed" && (
+        <p role="alert" className="workbench-panel-banner" data-tone="danger">
           {copy.clearPlansFailed}
         </p>
       )}
-      {planCleanup === "protected" && (
-        <p
-          role="status"
-          data-testid="workspace-clear-plan-files-notice"
-          className={`shrink-0 px-3 py-2 text-[11px] ${themeMode === "light" ? "text-[#b45309]" : "text-[#fbbf24]"}`}
-        >
+      {!embedded && planCleanup === "protected" && (
+        <p role="status" data-testid="workspace-clear-plan-files-notice" className="workbench-panel-banner" data-tone="warning">
           {copy.clearPlansProtected}
         </p>
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
         {!currentWorkspace ? (
-          <div className="px-3 py-3 text-[11px] text-[#71717a]">{copy.empty}</div>
+          <div className="px-3 py-3 text-[12px] text-[var(--surface-text-muted)]">{copy.empty}</div>
         ) : fileTreeError ? (
-          <div className="px-3 py-3 text-[11px] text-[#f48771]">{fileTreeError}</div>
+          <div className="px-3 py-3 text-[12px]" style={{ color: themeMode === "light" ? "rgb(190, 18, 60)" : "rgb(244, 135, 113)" }}>{fileTreeError}</div>
         ) : loadingPaths[currentWorkspace] && !treeNodesByPath[currentWorkspace] ? (
-          <div className="px-3 py-3 text-[11px] text-[#71717a]">{copy.loading}</div>
+          <div className="px-3 py-3 text-[12px] text-[var(--surface-text-muted)]">{copy.loading}</div>
         ) : (
           renderTree(currentWorkspace)
         )}

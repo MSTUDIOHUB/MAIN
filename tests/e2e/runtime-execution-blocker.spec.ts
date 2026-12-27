@@ -122,18 +122,31 @@ for (const theme of ["light", "dark", "black"]) {
       }
       await expect(details).toContainText("当前修改仍缺与任务目标对应的自动验收结果");
       await expect(details).toContainText("请按实际场景核对「条件可用」");
-      await expect(details).toContainText("如果已手动确认结果，或打算稍后再验证，选“保留修改并结束”");
-      await expect(page.getByTestId("execution-capsule-reply-option-1")).toContainText("保留修改并结束");
-      await expect(page.getByTestId("execution-capsule-reply-option-2")).toContainText("取消本轮");
-      await expect(page.getByTestId("execution-capsule-reply-option-1")).toBeInViewport();
-      await expect(page.getByRole("button", { name: "结束本轮", exact: true })).toHaveCount(0);
+      await expect(details).toContainText("停止图标");
+      const stop = page.getByRole("button", { name: "选择结束方式" });
+      await expect(stop).toHaveText("");
+      await stop.click();
+      const dialog = page.getByRole("dialog", { name: "选择结束方式" });
+      await expect(dialog.getByRole("radio")).toHaveCount(2);
+      await expect(page.getByTestId("capsule-confirm-stop")).toBeDisabled();
+      const cancel = dialog.getByRole("radio", { name: "取消本轮" });
+      await expect(cancel).not.toBeChecked();
+      await cancel.check();
+      await expect(page.getByTestId("capsule-confirm-stop")).toHaveAccessibleName("取消本轮");
+      await page.keyboard.press("Escape");
+      await expect(stop).toBeFocused();
+      expect(await page.evaluate(() => (window as any).__BLOCKER_TEST_DISPATCHES__)).toEqual([]);
+      await stop.click();
+      await expect(cancel).not.toBeChecked();
+      await dialog.getByRole("radio", { name: "保留修改并结束" }).check();
+      await expect(page.getByTestId("capsule-confirm-stop")).toHaveAccessibleName("保留修改并结束");
     } else {
-      await expect(page.getByTestId(`execution-capsule-reply-option-${clarification ? 2 : 1}`)).toContainText("停止任务");
+      await expect(page.getByRole("button", { name: "停止任务", exact: true })).toHaveText("");
     }
     await expect(page.getByTestId("execution-capsule-custom-reply-input")).toHaveCount(clarification ? 1 : 0);
     await expect(page.getByText("继续其他可行工作", { exact: true })).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath(`${scenario.replaceAll(" ", "-")}-${theme}.png`), fullPage: true });
-    const choice = page.getByTestId(`execution-capsule-reply-option-${verification ? 1 : 0}`);
+    const choice = page.getByTestId(verification ? "capsule-confirm-stop" : "execution-capsule-reply-option-0");
     if (verification) {
       await choice.focus();
       await expect(choice).toBeFocused();

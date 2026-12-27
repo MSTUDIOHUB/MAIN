@@ -5,7 +5,10 @@ use super::{
     editor_cancellations, project_argument, run_batch_editor, ProjectEditor,
 };
 use crate::{
-    canvas_structure::{digest_ok, scan_canvas_structure, StructureSnapshot, MAX_TEST_VARIANTS},
+    canvas_structure::{
+        digest_ok, scan_canvas_structure, truncate_utf8, StructureDomain, StructureSnapshot,
+        MAX_TEST_VARIANTS,
+    },
     harness::permissions::{PermissionGuard, ShellPermissionApproval},
 };
 use quick_xml::{events::Event, Reader};
@@ -20,7 +23,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MAX_TEST_METHODS: usize = 24;
+pub(crate) const MAX_TEST_METHODS: usize = 24;
+const MAX_SUMMARY_BYTES: usize = 240;
+const MAX_SUMMARY_LINES: usize = 3;
 const INVALID: &str = "CANVAS_EDITMODE_INVALID";
 const STALE: &str = "CANVAS_EDITMODE_CHANGED";
 const REPORT: &str = "CANVAS_EDITMODE_REPORT";
@@ -32,7 +37,7 @@ pub(crate) fn editor_label(project: &Path) -> Option<String> {
 
 #[derive(Deserialize, Serialize, Debug, PartialEq, Eq, Copy, Clone)]
 #[serde(rename_all = "lowercase")]
-enum Outcome {
+pub(crate) enum Outcome {
     Passed,
     Failed,
     Skipped,
@@ -42,9 +47,29 @@ enum Outcome {
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct EditModeReport {
-    revision: String,
-    finished_at: u64,
-    cases: BTreeMap<String, Vec<Outcome>>,
+    pub(crate) revision: String,
+    pub(crate) finished_at: u64,
+    pub(crate) cases: BTreeMap<String, Vec<Outcome>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) summaries: BTreeMap<String, String>,
+}
+
+pub(crate) fn sanitize_summary(raw: &str) -> String {
+    let redacted = crate::terminal_credentials::redact(raw.trim());
+    let lines: Vec<String> = redacted
+        .lines()
+        .map(|line| {
+            line.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .filter(|line| !line.is_empty())
+        .take(MAX_SUMMARY_LINES)
+        .collect();
+    let joined = lines.join("\n");
+    truncate_utf8(&joined, MAX_SUMMARY_BYTES).trim().to_owned()
 }
 
 fn valid_name(name: &str) -> bool {
@@ -89,17 +114,54 @@ fn declared(snapshot: &StructureSnapshot, names: &[String]) -> Option<Declaratio
 
 impl EditModeReport {
     pub(crate) fn valid(&self, data: &StructureSnapshot) -> bool {
+        if data.domain == StructureDomain::Markdown {
+            return false;
+        }
+        if data.domain == StructureDomain::Gdscript
+            && !crate::canvas_godot_tests::is_runnable_godot_editor(data.editor.as_deref())
+        {
+            return false;
+        }
+        let names_valid = self.cases.iter().all(|(name, v)| {
+            let ok_name = match data.domain {
+                StructureDomain::Csharp => valid_name(name),
+                StructureDomain::Typescript => crate::canvas_js_tests::valid_js_test_name(name),
+                StructureDomain::Gdscript => crate::canvas_godot_tests::valid_godot_test_name(name),
+                StructureDomain::Markdown => false,
+            };
+            ok_name && (1..=MAX_TEST_VARIANTS).contains(&v.len())
+        });
+        let declared_ok = self.revision != data.revision || {
+            let keys: Vec<_> = self.cases.keys().cloned().collect();
+            let found = match data.domain {
+                StructureDomain::Csharp => declared(data, &keys),
+                StructureDomain::Typescript => {
+                    crate::canvas_js_tests::declared_js_tests(data, &keys)
+                }
+                StructureDomain::Gdscript => {
+                    crate::canvas_godot_tests::declared_godot_tests(data, &keys)
+                }
+                StructureDomain::Markdown => None,
+            };
+            found.is_some_and(|d| all_present(&d, &self.cases))
+        };
+        let summaries_ok = self.summaries.len() <= MAX_TEST_METHODS
+            && self.summaries.iter().all(|(name, text)| {
+                self.cases
+                    .get(name)
+                    .is_some_and(|outcomes| outcomes.contains(&Outcome::Failed))
+                    && !text.trim().is_empty()
+                    && text.len() <= MAX_SUMMARY_BYTES
+                    && text.lines().count() <= MAX_SUMMARY_LINES
+                    && !text.chars().any(|c| c.is_control() && c != '\n')
+            });
         digest_ok(&self.revision)
             && self.finished_at > 0
             && self.finished_at <= 8_640_000_000_000_000
             && (1..=MAX_TEST_METHODS).contains(&self.cases.len())
-            && self
-                .cases
-                .iter()
-                .all(|(name, v)| valid_name(name) && (1..=MAX_TEST_VARIANTS).contains(&v.len()))
-            && (self.revision != data.revision
-                || declared(data, &self.cases.keys().cloned().collect::<Vec<_>>())
-                    .is_some_and(|d| all_present(&d, &self.cases)))
+            && names_valid
+            && declared_ok
+            && summaries_ok
     }
 }
 
@@ -281,12 +343,13 @@ pub fn run_canvas_editmode(
     if approval.command != command || approval.scope.as_deref() != Some("once") {
         return Err("CANVAS_EDITMODE_APPROVAL".into());
     }
-    let _lock = crate::get_workspace_write_lock()
-        .try_lock()
-        .map_err(|_| "CANVAS_EDITMODE_BUSY")?;
+    // A retryable busy signal must not hide a policy denial. On the
+    // dispatch path the same lock still covers authorization and execution.
+    let lock = crate::get_workspace_write_lock().try_lock();
     PermissionGuard::from_workspace(project)
         .and_then(|g| g.validate_with_approval(&command, Some(approval)))
         .map_err(|_| "CANVAS_EDITMODE_DENIED")?;
+    let _lock = lock.map_err(|_| "CANVAS_EDITMODE_BUSY")?;
     available_time(deadline, canceled, 300)?;
     let editor = ProjectEditor::read(project)?.ok_or("UNITY_PROJECT_REQUIRED")?;
     let methods = check_snapshot(project, path, revision, names)?;
@@ -342,6 +405,17 @@ pub fn run_canvas_editmode(
     let results = parse_report(&bytes, &methods, output.exit_code).ok_or(REPORT)?;
     check_snapshot(project, path, revision, names)?;
     available_time(deadline, canceled, 300)?;
+    let mut summaries = BTreeMap::new();
+    for (name, outcomes) in &results.cases {
+        if outcomes.contains(&Outcome::Failed) {
+            if let Some(detail) = results.details.get(name) {
+                let summary = sanitize_summary(detail);
+                if !summary.is_empty() {
+                    summaries.insert(name.clone(), summary);
+                }
+            }
+        }
+    }
     let report = EditModeReport {
         revision: revision.to_owned(),
         finished_at: SystemTime::now()
@@ -349,6 +423,7 @@ pub fn run_canvas_editmode(
             .unwrap_or_default()
             .as_millis() as u64,
         cases: results.cases,
+        summaries,
     };
     Ok(json!({"report":report,"details":results.details}))
 }
@@ -590,6 +665,7 @@ mod tests {
             "shell:\n  allow: []\n  ask: []\n  deny:\n    - unity test\n",
         )
         .unwrap();
+        let _busy = crate::get_workspace_write_lock().lock().unwrap();
         assert_eq!(check(&names, &approval), "CANVAS_EDITMODE_DENIED");
     }
 }

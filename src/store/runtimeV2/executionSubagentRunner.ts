@@ -72,7 +72,12 @@ import {
   VALIDATION_CHILD_TOOL_NAMES,
 } from "./executionSubagentPolicy";
 import { requestRuntimeV2ChildStep, type RuntimeV2ChildStepResult } from "./executionSubagentProvider";
-import { asModelLaneResourceInterruption, childFailureResult, completedChildResult } from "./executionSubagentResult";
+import {
+  asModelLaneResourceInterruption,
+  buildRuntimeV2ChildOutputRecoveryPrompt,
+  childFailureResult,
+  completedChildResult,
+} from "./executionSubagentResult";
 
 export {
   boundRuntimeV2ChildToolCalls,
@@ -267,6 +272,7 @@ async function runRuntimeV2Child(input: {
   let ordinal = 0;
   let reportRepairUsed = false;
   let retryWithoutReasoning: RuntimeV2ChildStepResult["retryWithoutReasoning"];
+  let outputRecoveryMode: RuntimeV2ChildStepResult["outputRecoveryMode"];
   let reasoningRetryUsed = false;
   let reasonCode: RuntimeV2ChildResult["reasonCode"];
   let recoveryLease: RuntimeV2ChildRecoveryStallLease | null = null;
@@ -287,6 +293,7 @@ async function runRuntimeV2Child(input: {
           tools,
           responseMode: "action_or_final",
           retryWithoutReasoning,
+          outputRecoveryMode,
           deadlineAt,
           recoveryOccurrence: recoveryLease?.occurrence || 0,
         });
@@ -310,30 +317,35 @@ async function runRuntimeV2Child(input: {
         if (result.diagnostics.some(item => item.code === "output_truncated")) {
           // Never append a partial answer or call. Start from the last complete
           // observation, once until further progress, under the same deadline and lane policy.
-          if (result.retryWithoutReasoning && !reasoningRetryUsed && evidence.length > 0 &&
+          // Reasoning that ends before any action can recover without prior
+          // evidence when the child still has something to act on.
+          const canRetryWithoutEvidence = result.reasoningOnlyTruncation === true &&
+            (tools.length > 0 || inheritedEvidence.length > 0);
+          if (result.retryWithoutReasoning && !reasoningRetryUsed &&
+              (evidence.length > 0 || canRetryWithoutEvidence) &&
               !input.signal.aborted && Date.now() < deadlineAt) {
             reasoningRetryUsed = true;
             retryWithoutReasoning = result.retryWithoutReasoning;
+            outputRecoveryMode = result.outputRecoveryMode;
             input.ports.logStoreEvent("runtime_v2_subagent_reasoning_retry", {
               turnId: input.job.run.turnId, runId: input.job.run.runId, parentRunId: input.job.parentRunId,
               jobId: input.job.id, transport: retryWithoutReasoning.variant, evidenceCount: evidence.length,
+              recoveryMode: outputRecoveryMode || "disable_reasoning",
+              ...(result.truncationReason ? { truncationReason: result.truncationReason } : {}),
             });
             messages.push({
               role: "user",
-              content: [
-                "CHILD_OUTPUT_LIMIT: The previous decision exhausted its output before returning an answer or action.",
-                "Use the retained observations directly. Give a concise answer citing the exact source path or evidence ID for each finding. State any gaps.",
-                input.job.taskKind === "review"
-                  ? "Return the highest-priority findings as plain lines only. Start each line with [ADVISORY] or [BLOCKING], then the exact citation (full prefixed ID for inherited evidence, workspace-relative path and line number for your own source reads), then the finding and impact. Repeat the citation on every line. Omit headings, tables, code samples and preambles."
-                  : "",
-                input.job.taskKind === "implement"
-                  ? "If a required target still needs staging, take the next authorized action first. Do not repeat staged changes."
-                  : "Use an allowed tool only if a specific missing fact is essential. Do not repeat the analysis.",
-              ].join(" "),
+              content: buildRuntimeV2ChildOutputRecoveryPrompt({
+                taskKind: input.job.taskKind,
+                evidenceCount: evidence.length,
+                inheritedEvidenceCount: inheritedEvidence.length,
+                truncationReason: result.truncationReason,
+              }),
             });
             continue;
           }
-          reasonCode = "output_truncated";
+          reasonCode = result.truncationReason === "reasoning_only_timeout"
+            ? "reasoning_timeout" : "output_truncated";
         }
         break;
       }
@@ -392,7 +404,7 @@ async function runRuntimeV2Child(input: {
       }
       // A citation correction stays on the recovered decision. Once the
       // child takes a fresh action, later steps use the normal model settings.
-      retryWithoutReasoning = undefined;
+      // Recovery mode persists until the child makes real progress.
       decisionPorts = undefined;
       const acceptedCalls = boundRuntimeV2ChildToolCalls(
         calls,
@@ -652,6 +664,8 @@ async function runRuntimeV2Child(input: {
       }
       if (progressed) {
         reasoningRetryUsed = false;
+        retryWithoutReasoning = undefined;
+        outputRecoveryMode = undefined;
         reportRepairUsed = false;
         rejectedClosedActionIdentities.clear();
         rejectedClosedObservationFingerprints.clear();

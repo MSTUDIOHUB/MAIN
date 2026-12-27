@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type UIEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   IconBook,
   IconCanvas,
@@ -25,6 +25,9 @@ import {
 } from "./Icons";
 import { createPortal } from "react-dom";
 import CanvasSidebar from "./canvas/CanvasSidebar";
+import { CollaborationGroup } from "./CollaborationGroup";
+import { collaborationGroups, type MemberSelection } from "../store/sessionCollaborationView";
+import "./SessionCollaboration.css";
 import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey, useAppStore, type WorkspaceEntry } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { hasForkableCompletedTurn, normalizeManualSessionTitle } from "../lib/sessionFork";
@@ -114,6 +117,8 @@ interface SidebarProps {
   selectedWorkspace: string;
   workspaces?: WorkspaceEntry[];
   sessionsByWorkspace: Record<string, any[]>;
+  previewMember?: MemberSelection | null;
+  onPreviewMember?: (selection: MemberSelection) => void;
   globalSessions: any[];
   currentSessionId: number | null;
   activeSessionByWorkspace?: Record<string, number | null>;
@@ -206,6 +211,8 @@ export default function Sidebar({
   selectedWorkspace = "",
   workspaces = [],
   sessionsByWorkspace = {},
+  previewMember,
+  onPreviewMember,
   globalSessions = [],
   currentSessionId = null,
   activeSessionByWorkspace = {},
@@ -238,6 +245,28 @@ export default function Sidebar({
   onStartResizing,
 }: SidebarProps) {
   const sidebarRef = useRef<HTMLDivElement | null>(null);
+  const autoHideScrollTimersRef = useRef<Map<HTMLElement, number>>(new Map());
+  const handleAutoHideScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
+    const container = event.currentTarget;
+    container.dataset.scrolling = "true";
+    const timers = autoHideScrollTimersRef.current;
+    const existing = timers.get(container);
+    if (existing !== undefined) window.clearTimeout(existing);
+    timers.set(
+      container,
+      window.setTimeout(() => {
+        delete container.dataset.scrolling;
+        timers.delete(container);
+      }, 900),
+    );
+  }, []);
+  useEffect(() => {
+    const timers = autoHideScrollTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
   const surfaceMenuRef = useRef<HTMLDivElement>(null);
   const surfaceMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const surfaceMenuPanelRef = useRef<HTMLDivElement>(null);
@@ -1030,7 +1059,8 @@ export default function Sidebar({
     }
   };
 
-  const renderSession = (scopeKey: string, session: any, activeSessionId: number | null) => {
+  const renderSession = (scopeKey: string, session: any, activeSessionId: number | null,
+      toggle?: React.ReactNode, summary?: React.ReactNode) => {
     const isActive = activeScopeKey === scopeKey && session.id === activeSessionId;
     const sessionStatus = sessionStatuses[`${scopeKey}:${session.id}`] || "idle";
     const isRunning = sessionStatus === "running";
@@ -1077,6 +1107,7 @@ export default function Sidebar({
           isActive ? "bg-[#18181b] text-[#ffffff] shadow-sm" : "text-[#e4e4e7] hover:bg-[#18181b]"
         }`}
       >
+        {toggle}
         {isActive && !isRunning && <IconConversation className="sidebar-chat-icon size-3.5" aria-hidden="true" />}
         {isRunning && (
           <span
@@ -1145,7 +1176,7 @@ export default function Sidebar({
             </span>
           )}
           <span className="mt-0.5 flex items-center gap-1 text-[10px] text-[#71717a]">
-            <span>{formatDate(session.updatedAt || session.date)}</span>
+            {summary ?? <span>{formatDate(session.updatedAt || session.date)}</span>}
             {session.storageStatus === "missing" && (
               <span className="rounded border border-[#7f1d1d] bg-[#2a1010] px-1 text-[#fca5a5]">{missingLabel}</span>
             )}
@@ -1308,6 +1339,7 @@ export default function Sidebar({
           status: workspaceStatuses[workspace.path],
         }))}
         getSessions={scope => (scope === GLOBAL_CHAT_KEY ? sortedGlobalSessions : sortSessions(sessionsByWorkspace[scope] || []))
+          .filter(session => !session.collaborationMember)
           .map(session => ({
             id: session.id,
             title: resolveSessionDisplayTitle(session),
@@ -1401,7 +1433,11 @@ export default function Sidebar({
       </div>
 
       <div ref={sidebarSplitContainerRef} className="flex min-h-0 flex-1 flex-col px-3 pb-4 pt-1">
-        <div className="min-h-[120px] flex-1 overflow-y-auto pr-1">
+        <div
+          data-testid="sidebar-workspace-list"
+          onScroll={handleAutoHideScroll}
+          className="sidebar-auto-scrollbar min-h-[120px] flex-1 overflow-y-auto pr-1"
+        >
           <div className="space-y-2">
             {workspaceEntries.length === 0 ? (
               <div className="mx-1 rounded-lg border border-dashed border-[#27272a] px-3 py-6 text-center text-[11px] leading-relaxed text-[#71717a]">
@@ -1411,7 +1447,7 @@ export default function Sidebar({
               <div className="space-y-1">
                 {workspaceEntries.map((workspace) => {
                   const workspacePath = workspace.path;
-                  const sessions = sortSessions(sessionsByWorkspace[workspacePath] || []);
+                  const { parents: sessions, groups } = collaborationGroups(workspacePath, sortSessions(sessionsByWorkspace[workspacePath] || []));
                   const workspaceName = workspace.name || getWorkspaceName(workspacePath);
                   const isExpanded = expandedWorkspaces[workspacePath] !== false;
                   const isActiveWorkspace = activeScopeKey === workspacePath;
@@ -1524,7 +1560,14 @@ export default function Sidebar({
                               {t.noConversations || "No conversations yet"}
                             </div>
                           ) : (
-                            sessions.map((session) => renderSession(workspacePath, session, activeSessionId))
+                            sessions.map(session => {
+                              const members = groups.get(session.id);
+                              return members?.length ? <CollaborationGroup key={session.id + ":" + session.planLifecycleEpoch}
+                                parent={session} members={members} workspace={workspacePath} zh={config.language !== "en"}
+                                selection={previewMember} onSelect={onPreviewMember}
+                                renderParent={(toggle, summary) => renderSession(workspacePath, session, activeSessionId, toggle, summary)} />
+                                : renderSession(workspacePath, session, activeSessionId);
+                            })
                           )}
                         </div>
                       )}
@@ -1569,9 +1612,11 @@ export default function Sidebar({
             </div>
 
             <div
+              data-testid="sidebar-chat-list"
               role="region"
               aria-label={config.language === "en" ? "Chat sessions" : "聊天会话"}
-              className="space-y-0.5 overflow-y-auto pr-1"
+              onScroll={handleAutoHideScroll}
+              className="sidebar-auto-scrollbar space-y-0.5 overflow-y-auto pr-1"
               style={{ height: `${chatSectionHeight}px` }}
             >
               {sortedGlobalSessions.length === 0 ? (

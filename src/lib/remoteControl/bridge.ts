@@ -27,10 +27,10 @@ import type {
   RemoteSessionTarget,
 } from "./protocol";
 
-const LOCAL_REASONING_MODES = new Set<string>(["auto", "on", "off"]);
-const LOCAL_REASONING_EFFORTS = new Set<string>(["auto", "low", "medium", "high", "xhigh"]);
-const RESPONSES_REASONING_EFFORTS = new Set<string>(["none", "minimal", "low", "medium", "high", "xhigh"]);
-const KIMI_REASONING_EFFORTS = new Set<string>(["low", "high", "xhigh"]);
+export const LOCAL_REASONING_MODES = new Set<string>(["auto", "on", "off"]);
+export const LOCAL_REASONING_EFFORTS = new Set<string>(["auto", "low", "medium", "high", "xhigh"]);
+export const RESPONSES_REASONING_EFFORTS = new Set<string>(["none", "minimal", "low", "medium", "high", "xhigh"]);
+export const KIMI_REASONING_EFFORTS = new Set<string>(["low", "high", "xhigh"]);
 
 const MAX_IDEMPOTENCY_ENTRIES = 200;
 
@@ -73,8 +73,9 @@ export interface RemoteBridgeHost {
     modelId?: string;
     webSearchEnabled?: boolean;
     preferSubagents?: boolean;
+    sessionCollaboration?: boolean;
     knowledgeReferences?: { kbId: string; indexRevision: string }[];
-    source: "im_adapter" | "custom_reply" | "plan_adjustment";
+    source: "remote_web" | "custom_reply" | "plan_adjustment";
     clientSubmissionId?: string;
     dispatchHints?: Record<string, unknown>;
   }) => Promise<{ accepted: boolean; reason?: string; disposition?: string }>;
@@ -102,6 +103,7 @@ export interface RemoteBridgeHost {
   approvePlan: (
     approvalChoice?: string,
     expected?: PlanReviewResolutionIdentity,
+    sessionCollaboration?: boolean,
   ) => Promise<boolean>;
   requestPlanRevision: (request: PlanReviewActionRequest, text: string) => Promise<boolean>;
   rejectPlan: (expected?: PlanReviewResolutionIdentity) => boolean;
@@ -112,6 +114,8 @@ export interface RemoteBridgeHost {
   resolveExecutionChoice: (choice: string, identity: UserChoiceResolutionIdentity) => Promise<boolean>;
   switchSession: (workspaceKey: string, sessionId: number) => Promise<boolean>;
   createSession: (workspaceKey: string) => Promise<boolean>;
+  collaborate?: (cmd: Extract<BridgeCommand, {type: "session_collaboration"}>) =>
+    Promise<Omit<RemoteCommandAckPayload, "type" | "commandId">>;
   manageSession: (cmd: Extract<BridgeCommand, {type: "pin_workspace" | "rename_session" | "fork_session" | "delete_session"}>) => Promise<string | null>;
 }
 
@@ -157,6 +161,12 @@ export class RemoteCommandBridge {
       };
     }
 
+    // A read-only preview can contain private transcript text. Read it only
+    // under current access and session epochs. Never retain it in ack history.
+    if (cmd.type === "session_collaboration" && cmd.action === "preview") {
+      return this.dispatch(cmd, commandId).catch((): RemoteCommandAckPayload =>
+        ({ type: "command_ack", commandId, ok: false, code: "command_failed" }));
+    }
     const cacheKey = `${phoneId}:${commandId}`;
     const existing = this.handled.get(cacheKey);
     if (existing) {
@@ -197,6 +207,13 @@ export class RemoteCommandBridge {
     }
 
     switch (cmd.type) {
+      case "session_collaboration": {
+        if (!this.host.collaborate || !sameRemoteSession(state.sessionTarget, cmd.target) ||
+            state.currentWorkspace === GLOBAL_CHAT_KEY) {
+          return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
+        }
+        return { type: "command_ack", commandId, ...await this.host.collaborate(cmd) };
+      }
       case "send_instruction": {
         if (!this.hasWorkspace(state)) {
           return {
@@ -223,13 +240,14 @@ export class RemoteCommandBridge {
         }
         const acceptance = await this.host.acceptWorkspaceInstruction({
           text,
-          source: "im_adapter",
+          source: "remote_web",
           contextMentions: cmd.contextMentions ?? [],
           attachedFiles: cmd.attachedFiles ?? [],
           images: cmd.images,
           modelId: cmd.modelId,
           webSearchEnabled: cmd.webSearchEnabled === true,
-          preferSubagents: cmd.preferSubagents === true,
+          preferSubagents: cmd.preferSubagents === true && !cmd.sessionCollaboration,
+          ...(cmd.sessionCollaboration === true && { sessionCollaboration: true }),
           knowledgeReferences: cmd.knowledgeReferences,
           ...(cmd.explicitIntent === "chat" || cmd.explicitIntent === "plan" || cmd.explicitIntent === "execute"
             ? { dispatchHints: { explicitIntent: cmd.explicitIntent === "chat" ? "discuss" : cmd.explicitIntent } } : {}),
@@ -555,6 +573,7 @@ export class RemoteCommandBridge {
           const ok = await this.host.approvePlan(
             cmd.approvalChoice,
             cmd.identity as PlanReviewResolutionIdentity,
+            ...(typeof cmd.sessionCollaboration === "boolean" ? [cmd.sessionCollaboration] : []),
           );
           return { type: "command_ack", commandId, ok, code: ok ? undefined : "plan_approve_failed" };
         }

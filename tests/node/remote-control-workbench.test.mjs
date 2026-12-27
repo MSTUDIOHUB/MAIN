@@ -103,3 +103,28 @@ test("paired Files shares desktop image formats, enforces scope, and keeps text 
   assert.equal(page.version, "v1");
   await assert.rejects(f.run({ kind: "read", path: "data.csv", version: "v0" }), /已更新/);
 });
+
+test("remote settings never expose or mutate desktop themeMode", async () => {
+  const f = fixture();
+  let configPatch;
+  f.state.config = {
+    language: "zh",
+    themeMode: "dark",
+    activeProfile: "local",
+    unityOfficialMcpEnabled: false,
+    toolPermissionPolicy: "default",
+    reasoningDisplay: "hidden",
+  };
+  f.state.setConfig = patch => {
+    configPatch = patch;
+    Object.assign(f.state.config, patch);
+  };
+  assert.equal(f.isWorkbenchMutation({ kind: "settings", themeMode: "light" }), false);
+  assert.equal(f.isWorkbenchMutation({ kind: "settings", language: "en" }), true);
+  const res = await f.run({ kind: "settings", themeMode: "light" });
+  assert.equal(configPatch, undefined);
+  assert.equal(f.state.config.themeMode, "dark");
+  assert.equal(res.kind, "settings");
+  assert.equal(res.entries.some(entry => entry.name === "Theme"), false);
+  assert.equal(res.entries.some(entry => entry.name === "Language" && entry.value === "zh"), true);
+});
