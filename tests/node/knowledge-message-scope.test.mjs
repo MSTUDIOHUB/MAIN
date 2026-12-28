@@ -186,7 +186,7 @@ test("knowledge excerpt receipts keep navigation and cannot authorize a foreign 
 
 test("durable FIFO freezes selected versions through restore and rejects a same-submission scope replacement", () => {
   const schema = load("src/lib/workspaceInstruction.ts");
-  const queue = load("src/store/workspaceTurnQueue.ts", { "../lib/networkRead": load("src/lib/networkRead.ts"), "../lib/knowledgeReferences": refs, "../lib/workspaceInstruction": schema });
+  const queue = load("src/store/workspaceTurnQueue.ts", { "../lib/networkRead": load("src/lib/networkRead.ts"), "../lib/grillMe": load("src/lib/grillMe.ts"), "../lib/knowledgeReferences": refs, "../lib/workspaceInstruction": schema });
   const owner = { sessionKey: "/fixture:1", sessionEpoch: "epoch-1" };
   const input = { ...source };
   const instruction = { schemaVersion: 1, kind: "workspace_instruction", ...owner, clientSubmissionId: "submit-1", source: "composer", submittedAt: 1, payload: { text: "依据资料", knowledgeReferences: [input] } };
