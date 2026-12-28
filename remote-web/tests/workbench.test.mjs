@@ -1052,16 +1052,34 @@ test("real-time subagents panel renders live progress, ended reports with outlin
   await expect(page.getByTestId("subagent-section-active")).toContainText("1");
   await expect(page.getByTestId("subagent-section-done")).toContainText("1");
   await expect(page.getByTestId("subagent-detail")).toContainText("read_file");
-  await page.getByTestId("stop-subagent-button").click();
+  const stop = page.getByTestId("stop-subagent-button");
+  await expect(stop).toBeVisible();
+  await expect(stop.locator("svg")).toBeVisible();
+  await stop.tap();
   await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.kind === "agents" && m.action.stopId === "sa-active"));
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.evaluate(data => window.fixture.socket.payload({
+    ...window.fixture.session, seq: 3, subagents: {
+      ...data, runs: [...data.runs, { ...data.runs[0], id: "sa-other", runId: "child-3", name: "独立检查" }],
+    },
+  }), subagents);
+  const stopAll = page.getByTestId("stop-all-subagents-button");
+  await expect(stopAll).toBeInViewport();
+  await expect(stopAll.locator("svg")).toBeVisible();
+  await stopAll.tap();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.kind === "agents" && m.action.stopAll === true));
   await page.getByTestId("clear-ended-subagents-button").click();
   await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.kind === "agents" && m.action.clearEnded === true));
   for (const [theme, width] of [["light", 390], ["dark", 360], ["black", 320]]) {
     await page.setViewportSize({ width, height: 740 });
-    await page.evaluate(value => {
-      document.documentElement.dataset.theme = value;
-      localStorage.setItem("main.remote.theme.v2", value);
+    await page.evaluate(mode => {
+      const key = "main.remote.theme.v3";
+      localStorage.setItem(key, JSON.stringify({ mode }));
+      window.dispatchEvent(new StorageEvent("storage", { key }));
     }, theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    const target = await stopAll.boundingBox();
+    assert.ok(target && target.width >= 44 && target.height >= 44);
     await page.getByTestId("subagent-list-item-sa-done").click();
     await expect(page.getByTestId("subagent-detail")).toContainText("F1");
     await page.getByRole("button", { name: "原文" }).click();
