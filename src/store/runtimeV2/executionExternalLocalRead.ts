@@ -15,61 +15,11 @@ import {
 import { requestRuntimeV2ToolPermission } from "./executionToolPermission";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { getShellPermissionCommandForTool } from "../../lib/shellAutoApproval";
+import { shellInputCorrection } from "../../lib/workspaceToolFailure";
 import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { dismissRuntimeV2UnityOfficialMcpOffer } from "./executionUnityOfficialMcp";
 import { isTrustedValidationPreflightRejection, TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE, TRUSTED_VALIDATION_PREFLIGHT_REASON } from "./executionValidationCommand";
-
-const shellDenialRecovery = new Map([
-  ["trusted_execution::CommandSubstitution", {
-    code: "trusted_execution_rejected",
-    en: "Run the inner command separately and use its returned value as a literal argument.",
-    zh: "先单独执行内部命令，再将返回值作为字面量参数传入。",
-  }],
-  ["trusted_execution::PathnameExpansion", {
-    code: "shell_pathname_expansion",
-    en: 'Reuse exact paths from earlier results. For filename patterns use glob_search or pass a quoted pattern to find -name, such as "*.hlsl". Use grep_search for text.',
-    zh: '复用前面返回的精确路径。文件名模式用 glob_search 或把 "*.hlsl" 这样的模式作为带引号的 find -name 参数。搜索正文用 grep_search。',
-  }],
-  ["trusted_execution::WorkingDirectoryChange", {
-    code: "shell_working_directory_change",
-    en: "Set the run_command cwd field to the exact workspace-relative directory and use literal paths in the command.",
-    zh: "把精确的工作区相对目录填入 run_command 的 cwd 字段，命令内使用确定的路径。",
-  }],
-  ["trusted_execution::WorkspacePathEscape", {
-    code: "shell_workspace_path_escape",
-    en: "Paths resolve relative to the effective cwd (the workspace root '.' when cwd is omitted). Use workspace-relative paths that remain inside the workspace from the effective cwd (or run from the workspace root '.'). For project dependencies, reuse the resolved package path inside the workspace. Use run_isolated_test for disposable probes when available.",
-    zh: "命令中的路径相对于当前生效的 cwd 解析（未指定 cwd 时默认为工作区根目录 '.'）。请使用在当前生效 cwd 下仍留在工作区内的工作区相对路径（或改从工作区根目录 '.' 运行）。调查项目依赖时复用工作区内实际解析的包路径。如需一次性测试，可选用工具列表中的 run_isolated_test。",
-  }],
-  ["trusted_execution::VariableExpansion", {
-    code: "shell_variable_expansion",
-    en: "run_command already captures and returns the exit code automatically, so appending $? (or using shell variables like $VAR) is unnecessary and disallowed. Re-run with literal arguments without $? or variable expansion.",
-    zh: "run_command 会自动捕获并返回退出码，无需也不允许追加 $? 或使用 Shell 变量（如 $VAR）。请去掉 $? 与变量展开，改用字面量参数直接执行。",
-  }],
-  ["trusted_execution::Newline", {
-    code: "shell_multiline_command",
-    en: "Use one shell line per call. Join dependent steps with && or split into separate calls.",
-    zh: "每次调用请使用单行命令；有依赖的步骤用 && 连接，或拆分为多次调用。",
-  }],
-]);
-
-const isolatedShellDenialRecovery = new Map([
-  ["trusted_execution::WorkingDirectoryChange", {
-    code: "shell_working_directory_change",
-    en: "Isolated tests do not allow cd and have no cwd parameter. Commands run from the staging root where staged sources keep their workspace-relative paths; reference staged relative paths directly or place a test script in files.",
-    zh: "隔离测试不允许使用 cd，也没有 cwd 参数。命令从临时目录根执行，源码保留工作区相对路径；请直接引用相对路径（如 subdir/file），或将测试脚本写入 files 后单行运行。",
-  }],
-  ["trusted_execution::WorkspacePathEscape", {
-    code: "shell_workspace_path_escape",
-    en: "Command referenced a path outside the staging directory or used '..'. Staged sources live at their workspace-relative paths under the staging root; use relative paths without '..'.",
-    zh: "命令引用了隔离目录外的路径或包含 ..，未执行。隔离测试中的源码位于临时目录根下的工作区相对路径，请直接使用不带 .. 的相对路径。",
-  }],
-  ["trusted_execution::Newline", {
-    code: "shell_multiline_command",
-    en: "Isolated test commands must be a single shell line (multi-line heredocs are not permitted). Place multi-line scripts in files and run that file in one line.",
-    zh: "隔离测试命令必须为单行（不支持多行 heredoc）。请将多行测试脚本写入 files，再用单行命令运行该临时文件。",
-  }],
-]);
 
 export type RuntimeV2ToolAuthorizationResolution =
   | {
@@ -241,13 +191,12 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   }
 
   const matchedRule = authorization.shellPermissionDecision?.matchedRule || "";
-  const isolatedMultilineFallback = input.toolName === "run_isolated_test" && !matchedRule &&
-    typeof authorization.reason === "string" && authorization.reason.includes("Use one shell line per call")
-    ? isolatedShellDenialRecovery.get("trusted_execution::Newline")
-    : undefined;
-  const correction = input.toolName === "run_isolated_test"
-    ? isolatedShellDenialRecovery.get(matchedRule) || shellDenialRecovery.get(matchedRule) || isolatedMultilineFallback
-    : shellDenialRecovery.get(matchedRule);
+  const isolatedNewline = input.toolName === "run_isolated_test" && !matchedRule &&
+    authorization.reason?.includes("Use one shell line per call");
+  const correction = shellInputCorrection(
+    isolatedNewline ? "trusted_execution::Newline" : matchedRule,
+    input.ports.context.phaseLanguage, input.toolName,
+  );
   const trustedShellPreflight =
     input.toolName === "run_command" &&
     (matchedRule.startsWith("trusted_execution::") || isTrustedValidationPreflightRejection(authorization.reason || ""));
@@ -288,7 +237,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
       ? zh
         ? "请使用本机绝对路径，工作目录填入 cwd，避免在命令中切换目录、使用 ~、变量或 ..。"
         : "Use literal absolute local paths and set cwd directly. Avoid cd, ~, variables and .. in the command."
-      : correction?.[input.ports.context.phaseLanguage],
+      : correction?.hint,
     rejectedBeforeValidation ? undefined : effectiveCwdNote,
   ].filter(Boolean).join("\n");
   recordToolResultHistory({

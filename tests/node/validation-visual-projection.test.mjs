@@ -281,6 +281,12 @@ test("validation visual registry projects multiple browser/desktop screenshots w
   assert.equal(pinnedBoard.nodes.filter((n) => n.kind === "note").length, 2);
   assert.equal(pinnedBoard.visualEdges?.length, 1);
   assert.equal(pinnedAnswerIds(pinnedBoard, source, answer.id).length, 3);
+  const [firstNote, image, secondNote] = pinnedBoard.nodes;
+  assert.equal(image.y, secondNote.y);
+  assert.ok(secondNote.x - (image.x + image.width) >= 140, "label and handles fit between the cards");
+  assert.ok(image.y - (firstNote.y + firstNote.height) >= 200, "a note without an image still leaves room for its prompt");
+  const edited = { ...pinnedBoard, nodes: [{ ...firstNote, x: 777, y: 123 }, image, secondNote] };
+  assert.equal(pinCanvasAnswer(edited, source, answer), edited, "opening the answer again preserves the user's layout");
 });
 
 test("run_command captures fresh workspace screenshots (including paths with spaces), rejects stale files, deduplicates follow-ups, and keeps model context to one frame", async () => {

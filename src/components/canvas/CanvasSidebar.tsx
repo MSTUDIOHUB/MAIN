@@ -172,7 +172,7 @@ export default function CanvasSidebar({
   return (
     <aside className="canvas-sidebar" data-testid="workspace-sidebar" data-workbench-panel="sidebar"
       data-drop-active={isWorkspaceDropActive} style={{ width }}>
-      <div className="canvas-rail-head">{surfaceSwitcher}</div>
+      <div className="canvas-rail-head" data-tauri-drag-region>{surfaceSwitcher}</div>
       {library}
       <div className="canvas-rail-global">{renderScope(globalScope, copy.global)}</div>
       <nav className="canvas-rail-projects" aria-label={copy.workspaces}>

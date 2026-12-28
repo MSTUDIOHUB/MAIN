@@ -56,7 +56,9 @@ function fixture() {
   const tool = load("src/store/runtimeV2/executionToolPort.ts").createRuntimeV2ToolPort(ports);
   const propose = async call => {
     reply = call;
-    const command = { kind: "request_model", idempotencyKey: `request-${++id}`, phase: "acting", run, payload: { mode: "execute" } };
+    const recoveryPressure = runtime.deriveRuntimeV2ProviderRecoveryPressure(aggregate);
+    const command = { kind: "request_model", idempotencyKey: `request-${++id}`, phase: "acting", run,
+      payload: { mode: "execute", ...(recoveryPressure && { recoveryPressure }) } };
     append("command.scheduled", { run, command });
     const result = await provider.request({ command, signal: new AbortController().signal });
     append("provider.responded", { run, idempotencyKey: command.idempotencyKey, result });
@@ -75,7 +77,18 @@ function fixture() {
     append("tool.completed", { run, idempotencyKey: command.idempotencyKey, status, failureKind, failureReasonCode, evidence: [] });
   };
   const read = async path => execute((await propose({ name: "read_file", arguments: { path } })).toolCalls[0]);
-  return { propose, execute, reject, read, files, effects, live, load, failMutation: () => { failNextMutation = true; }, get aggregate() { return aggregate; } };
+  const restore = () => {
+    const saved = runtime.serializeRuntimeV2CheckpointMap(state.runtimeV2Checkpoints);
+    const checkpoint = runtime.normalizeRuntimeV2Checkpoint(saved[turn.turnId]);
+    aggregate = checkpoint.aggregate;
+    state.runtimeV2Checkpoints[turn.turnId] = checkpoint;
+    const fresh = createRuntimeV2LiveExecutionState();
+    fresh.messages = live.messages.slice(0, 2);
+    fresh.providerLaneProfile = live.providerLaneProfile;
+    load("src/store/runtimeV2/executionProviderHistory.ts").restoreRuntimeV2ExecutionHistory(fresh, aggregate);
+    Object.assign(live, fresh);
+  };
+  return { propose, execute, reject, read, files, effects, live, load, append, restore, failMutation: () => { failNextMutation = true; }, get aggregate() { return aggregate; } };
 }
 
 test("ProviderPort retries an unexecuted missing-source patch after a fresh ToolPort source receipt in the same Run", async () => {
@@ -127,6 +140,76 @@ test("a real ToolPort partial execution failure stays closed after a new parent 
   assert.ok(source.evidence.some(entry => entry.kind === "source" && entry.version));
   assert.equal((await f.propose(patch)).toolCalls.length, 0);
   assert.deepEqual(f.effects, ["target.txt"], "a new read cannot replay an executor that already ran");
+});
+
+test("a verified cache replay after an evicted edit restores eligibility, without new evidence or a second write", async () => {
+  const f = fixture();
+  await f.read("target.txt");
+  const edit = (await f.propose(patch)).toolCalls[0];
+  f.live.mutationSourceCoverageByToolCallId.set(edit.id, []); // The original pair did not survive this decision.
+  assert.equal((await f.execute(edit)).failureReasonCode, "mutation_source_lease_missing");
+  const replay = await f.read("target.txt");
+  assert.equal(replay.receiptOrigin, "replayed");
+  assert.deepEqual(replay.evidence, []);
+  assert.deepEqual(f.effects, []);
+  f.restore();
+  const retry = await f.propose(patch);
+  assert.equal(retry.toolCalls.length, 1);
+  assert.equal((await f.execute(retry.toolCalls[0])).status, "succeeded");
+  assert.deepEqual(f.effects, ["target.txt"]);
+  assert.equal((await f.propose(patch)).toolCalls.length, 0);
+});
+
+test("the same visible cache request after explicit alternative feedback pauses, a distinct call stays open", async () => {
+  const f = fixture();
+  const call = { name: "read_file", arguments: { path: "target.txt" } };
+  const runtime = f.load("src/lib/runtime-v2/index.ts");
+  const { isPostAlternativeRepetitionStall } = f.load("src/store/runtimeV2/executionOutcome.ts");
+  const stalled = state => isPostAlternativeRepetitionStall(state, runtime.deriveRuntimeV2ProviderRecoveryPressure(state));
+  await f.read("target.txt");
+  assert.equal((await f.read("target.txt")).receiptOrigin, "replayed");
+  assert.equal((await f.propose(call)).actionReceipts[0].reasonCode, "source_already_visible");
+  assert.equal(stalled(f.aggregate), false);
+  assert.equal((await f.propose(call)).actionReceipts[0].priorFeedbackObserved, true);
+  assert.equal(stalled(f.aggregate), false, "alternative not yet offered");
+  assert.equal((await f.propose(call)).actionReceipts[0].priorFeedbackObserved, true);
+  assert.equal(stalled(f.aggregate), true);
+  assert.equal(stalled(runtime.replayRuntimeV2Events(f.aggregate.events)), true);
+  const { runtimeV2ExecutionRecoveryBlocker } = f.load("src/store/runtimeV2/executionOutcome.ts");
+  const { blocker } = runtimeV2ExecutionRecoveryBlocker({
+    aggregate: f.aggregate, pressure: runtime.deriveRuntimeV2ProviderRecoveryPressure(f.aggregate),
+    lease: null, now: 100, language: "zh",
+  });
+  const requestId = "recover";
+  f.append("run.paused", { run, blocker: { ...blocker, requestId } });
+  f.restore();
+  assert.equal(f.aggregate.run.blocker.reasonCode, "recovery_stalled");
+  assert.deepEqual(runtime.decideNextCommands(f.aggregate), []);
+  assert.equal(f.aggregate.terminalOutcome, null);
+  f.append("run.decision_recorded", { run, requestId, choice: "recheck" });
+  f.append("run.resumed", { run, requestId });
+  assert.equal(stalled(f.aggregate), false);
+  assert.equal((await f.propose(patch)).toolCalls.length, 1);
+  assert.equal(stalled(f.aggregate), false);
+});
+
+test("an exact limited read replays once, then names the visible page without blocking continuation", async () => {
+  const f = fixture();
+  const { formatReadFileWindowForModel, ensureVersionedReadFileResultForModel } = f.load("src/lib/readFileWindow.ts");
+  const text = "first\nsecond\nthird\n";
+  const args = { path: "target.txt", max_chars: 7 };
+  const version = "sha256-" + f.load("src/lib/sha256.ts").sha256Hex(text);
+  f.files.set(args.path, ensureVersionedReadFileResultForModel(args.path, formatReadFileWindowForModel(args.path, text, args), version));
+  const call = { name: "read_file", arguments: args };
+  const first = await f.execute((await f.propose(call)).toolCalls[0]);
+  assert.match(first.modelContent, /returnedLines: 1-1/);
+  assert.equal((await f.execute((await f.propose(call)).toolCalls[0])).receiptOrigin, "replayed");
+  const repeated = await f.propose(call);
+  assert.equal(repeated.toolCalls.length, 0, "an identical page is already visible");
+  assert.equal(repeated.actionReceipts[0].reasonCode, "source_already_visible");
+  const continuation = await f.propose({ ...call, arguments: { ...args, start_line: 2 } });
+  assert.equal(continuation.toolCalls.length, 1);
+  assert.equal(continuation.toolCalls[0].reusedReadReceiptDigest, undefined);
 });
 
 for (const control of ["executed_failure", "permission_denied", "mismatched_target", "old_read", "later_permission_denied", "earlier_execution_failure", "earlier_permission_denied"]) test(`source prerequisite retry does not reopen ${control}`, async () => {
@@ -198,4 +281,64 @@ test("missing sources are computed across the whole patch before limiting the di
   const text = feedback({ call, reason: "already_rejected", workspace: "/fixture", visibleSourceTargets: paths.slice(0, 8) });
   assert.match(text, /part-8\.txt.*part-9\.txt/);
   assert.doesNotMatch(text, /part-0\.txt|already visible|\+y/);
+});
+
+test("an already visible character page closes without granting a mutation lease or blocking the next offset", async () => {
+  const f = fixture();
+  const { formatReadFileWindowForModel, ensureVersionedReadFileResultForModel } = f.load("src/lib/readFileWindow.ts");
+  const text = "before 🌿 " + "a".repeat(60);
+  const args = { path: "target.txt", max_chars: 9 };
+  const version = "sha256-" + f.load("src/lib/sha256.ts").sha256Hex(text);
+  f.files.set(args.path, ensureVersionedReadFileResultForModel(args.path, formatReadFileWindowForModel(args.path, text, args), version));
+  const call = { name: "read_file", arguments: args };
+  const first = await f.execute((await f.propose(call)).toolCalls[0]);
+  assert.match(first.modelContent, /returnedCharRange: 0-9/);
+  assert.equal((await f.execute((await f.propose(call)).toolCalls[0])).receiptOrigin, "replayed");
+  const repeated = await f.propose(call);
+  assert.deepEqual(f.live.latestProviderRequestSourceCoverage, []);
+  assert.equal(repeated.toolCalls.length, 0);
+  assert.equal(repeated.actionReceipts[0].reasonCode, "source_already_visible");
+  const continuation = await f.propose({ ...call, arguments: { ...args, start_char: 9 } });
+  assert.equal(continuation.toolCalls.length, 1);
+  assert.equal(continuation.toolCalls[0].reusedReadReceiptDigest, undefined);
+});
+
+test("a replay cannot overwrite disk drift or keep the next actual read closed", async () => {
+  const f = fixture();
+  const call = { name: "read_file", arguments: { path: "target.txt" } };
+  await f.read("target.txt");
+  const edit = (await f.propose(patch)).toolCalls[0];
+  f.live.mutationSourceCoverageByToolCallId.set(edit.id, []);
+  assert.equal((await f.execute(edit)).failureReasonCode, "mutation_source_lease_missing");
+  assert.equal((await f.read("target.txt")).receiptOrigin, "replayed");
+  assert.equal((await f.propose(call)).actionReceipts[0].reasonCode, "source_already_visible");
+  f.files.set("target.txt", "external edit\n");
+  const reattempt = (await f.propose(patch)).toolCalls[0];
+  const denied = await f.execute(reattempt);
+  assert.equal(denied.failureReasonCode, "mutation_source_changed");
+  assert.deepEqual(f.effects, []);
+  f.restore();
+  const next = await f.propose(call);
+  assert.equal(next.toolCalls.length, 1);
+  assert.equal(next.toolCalls[0].reusedReadReceiptDigest, undefined);
+  const current = await f.execute(next.toolCalls[0]);
+  assert.match(current.modelContent, /external edit/);
+  assert.equal(f.files.get("target.txt"), "external edit\n");
+});
+
+test("a cached prefix missing the patch text cannot reopen a rejected mutation", async () => {
+  const f = fixture();
+  const { formatReadFileWindowForModel, ensureVersionedReadFileResultForModel } = f.load("src/lib/readFileWindow.ts");
+  const text = "unrelated\nbefore\n";
+  const path = "target.txt";
+  const args = { path, end_line: 1 };
+  const version = "sha256-" + f.load("src/lib/sha256.ts").sha256Hex(text);
+  f.files.set(path, ensureVersionedReadFileResultForModel(path, formatReadFileWindowForModel(path, text, args), version));
+  const call = { name: "read_file", arguments: args };
+  await f.execute((await f.propose(call)).toolCalls[0]);
+  f.reject();
+  const replay = await f.execute((await f.propose(call)).toolCalls[0]);
+  assert.equal(replay.receiptOrigin, "replayed");
+  assert.equal((await f.propose(patch)).toolCalls.length, 0);
+  assert.deepEqual(f.effects, []);
 });

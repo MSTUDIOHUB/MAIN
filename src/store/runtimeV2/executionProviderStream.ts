@@ -14,6 +14,7 @@ import {
   type RuntimeV2LiveExecutionState,
 } from "./executionContext";
 import { collectOutboundRejectedActionIdentities } from "./executionProviderFeedback";
+import { visibleRuntimeV2CharacterReplays } from "./executionProviderSourceCoverage";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { boundReadOnlyHistory } from "./readOnlyHistory";
 import type { ProviderContextAudit } from "../../lib/providerContextAudit";
@@ -200,6 +201,7 @@ export function createRuntimeV2RetryMessageRebuilder(input: {
           readTarget,
         }),
       );
+    input.live.latestProviderRequestCharacterPages = visibleRuntimeV2CharacterReplays(recoveryMessages, input.providerEffectFacts);
     input.live.latestProviderRequestRejectedIdentities = collectOutboundRejectedActionIdentities(
       recoveryMessages,
       aggregateForCurrentTurn(input.ports),

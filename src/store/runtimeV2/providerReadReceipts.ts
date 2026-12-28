@@ -2,15 +2,18 @@ import { knowledgeReferenceScopeHash, type KnowledgeReference } from "../../lib/
 import type { AgentMessage } from "../../lib/agentMessages";
 import {
   extractReadFileWindowMetadata,
+  extractExactReadFileWindow,
+  type ReadFileWindowMetadata,
   planReadFileWindowCoverage,
   replayReadFileWindowFromResult,
 } from "../../lib/readFileWindow";
 import type { RuntimeV2NormalizedToolCall } from "../../lib/runtime-v2";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, validateRuntimeV2TurnTasksSubmission } from "../../lib/runtime-v2/turnTaskReceipt";
 import { getShellToolCwd, SHELL_EXECUTION_TOOLS } from "../../lib/toolExecutionContract";
+import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import { sha256Hex } from "../../lib/sha256";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
-import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
+import { matchesRuntimeV2SourceReplay, replayRuntimeV2SourceWindows } from "./executionSourceReplay";
 import { isRuntimeV2WorkspaceReadToolName, WORKSPACE_SESSION_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type {
   RuntimeV2ProviderEffectFacts,
@@ -180,13 +183,6 @@ export function runtimeV2ProviderOmittedKnowledgeCanReplay(
   } catch { return false; }
 }
 
-function normalizedReadPath(value: unknown): string {
-  return String(value || "")
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/^\.\//, "");
-}
-
 /**
  * A cached successful observation is itself the idempotent result. Replay the
  * original standard tool receipt for every safe workspace read instead of
@@ -210,323 +206,217 @@ function isRuntimeV2ReusableReadResult(content: string): boolean {
   ].some((prefix) => normalized.startsWith(prefix));
 }
 
-/** Reconstruct versioned read coverage from completed standard transcript
- * pairs. Any mutation result clears all coverage because the parent must
- * observe a fresh global source boundary before another write. Raw small-file
- * reads have no range envelope and are intentionally left to the exact-action
- * guard. */
+function unusableRead(id: string, effects?: RuntimeV2ProviderEffectFacts) {
+  return effects?.invalidatedSourceReadToolCallIds?.has(id) || effects?.failedToolCallIds?.has(id) ||
+    effects?.unexecutedToolCallIds?.has(id) || effects?.inconclusiveInspectionIds?.has(id);
+}
+
+function sourcePageMetadata(content: string) {
+  const page = extractReadFileWindowMetadata(content);
+  return page?.returnedStartChar !== undefined && !page.truncated
+    ? extractExactReadFileWindow(content)?.metadata : page;
+}
+
+/** Keep the source of cached bytes, the current version and the duplicate
+ * guard on one chronology. A replay can close a range but cannot be the
+ * origin of another replay. A correction opens only its own target. */
+function readHistory(
+  candidate: RuntimeV2NormalizedToolCall,
+  messages: readonly AgentMessage[],
+  effects?: RuntimeV2ProviderEffectFacts,
+) {
+  const workspace = effects?.workspaceKey;
+  const path = String(candidate.arguments.path || "");
+  const file = candidate.name === "read_file";
+  const calls = new Map<string, { name: string; arguments: Record<string, unknown> }>();
+  let windows: { metadata: ReadFileWindowMetadata; content: string; originId?: string }[] = [];
+  const characterReplays = new Set<string>();
+  let exact: string | null = null;
+  let exactHasOrigin = false;
+  let version = "";
+  let replayed = false;
+  const reopen = () => {
+    replayed = false;
+    characterReplays.clear();
+  };
+  const reset = () => {
+    reopen();
+    exact = null;
+    exactHasOrigin = false;
+    version = "";
+    windows.length = 0;
+  };
+  const identity = runtimeV2ProviderToolCallIdentity(candidate);
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      for (const call of message.tool_calls || []) {
+        calls.set(call.id, { name: call.function.name, arguments: parsedToolCallArguments(call.function.arguments) });
+      }
+    }
+    if (message.role !== "tool" || !message.tool_call_id) continue;
+    const id = message.tool_call_id;
+    const call = calls.get(id);
+    if (!call) continue;
+    const targets = committedMutationTargets(id, call.name, effects);
+    if (targets) {
+      // Only the ledger can establish that a read survived an unrelated edit.
+      // Search results, navigation and transcript-only reads have no such proof.
+      if (!file || !effects?.verifiedSourceReplays || !targets.length ||
+          targets.some(target => target === "*" || sameRuntimeV2File(target, path, workspace))) {
+        reset();
+      } else {
+        windows = windows.filter(window => window.originId);
+        if (!exactHasOrigin) exact = null;
+      }
+      continue;
+    }
+    if (file && effects?.correctiveReplayTargetsByToolCallId?.get(id)?.some(target =>
+      sameRuntimeV2File(target, path, workspace))) reopen();
+    if (call.name !== candidate.name || unusableRead(id, effects) || typeof message.content !== "string") continue;
+    const content = message.content;
+    let originId: string | undefined;
+    if (file) {
+      if (!sameRuntimeV2File(String(call.arguments.path || ""), path, workspace)) continue;
+      const cached = effects?.replayedToolCallIds?.has(id);
+      const source = effects?.sourceReadVersionsByToolCallId?.get(id);
+      if (source && (source.laterWriteVersion || !sameRuntimeV2File(source.target, path, workspace) ||
+          (source.receipt !== undefined && source.receipt !== content))) continue;
+      const metadata = sourcePageMetadata(content);
+      if (metadata?.contentVersion) {
+        if (!sameRuntimeV2File(metadata.path, path, workspace) ||
+            (source && source.version !== metadata.contentVersion)) continue;
+        if (cached && effects?.verifiedSourceReplays) {
+          const proof = effects.verifiedSourceReplays.get(id);
+          if (!proof || !matchesRuntimeV2SourceReplay(proof, path, content, workspace)) continue;
+        }
+        if (version && version !== metadata.contentVersion) reset();
+        version = metadata.contentVersion;
+        if (source?.receipt === content && /^sha256-[a-f0-9]{64}$/.test(version)) originId = id;
+        if (metadata.returnedStartChar !== undefined && metadata.truncated) {
+          if (cached) characterReplays.add(id);
+        } else if (metadata.totalLines === 0 ? extractExactReadFileWindow(content) :
+            metadata.returnedStartLine > 0 && metadata.returnedEndLine >= metadata.returnedStartLine) {
+          if (cached) replayed = true;
+          else windows.push({ metadata, content, originId });
+        }
+      }
+      if (cached) continue;
+    }
+    if (isRuntimeV2ReusableReadResult(content) && runtimeV2ProviderToolCallIdentity(call) === identity) {
+      exact = content;
+      exactHasOrigin = !!originId;
+    }
+  }
+  return { windows, version, replayed, exact, characterReplays };
+}
+
+type ReadHistory = ReturnType<typeof readHistory>;
+
+function coversLines(candidate: RuntimeV2NormalizedToolCall, history: ReadHistory) {
+  if (candidate.name !== "read_file" || candidate.arguments.symbol || candidate.arguments.expected_version ||
+      candidate.arguments.start_char !== undefined || !history.windows.length) return false;
+  const total = history.windows[history.windows.length - 1]!.metadata.totalLines;
+  if (total === 0) return true;
+  return planReadFileWindowCoverage(candidate.arguments, total,
+    history.windows.filter(w => w.metadata.totalLines === total).map(({ metadata }) =>
+      ({ startLine: metadata.returnedStartLine, endLine: metadata.returnedEndLine }))).fullyCovered;
+}
+
 export function runtimeV2ProviderReadIsFullyCovered(
   candidate: RuntimeV2NormalizedToolCall,
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
 ): boolean {
-  if (candidate.name !== "read_file" || candidate.arguments.symbol || candidate.arguments.expected_version) return false;
-  const candidatePath = normalizedReadPath(candidate.arguments.path);
-  if (!candidatePath) return false;
-  const callsById = new Map<string, {
-    readonly name: string;
-    readonly arguments: Record<string, unknown>;
-  }>();
-  const coverage = new Map<string, {
-    version: string;
-    totalLines: number;
-    ranges: Array<{ startLine: number; endLine: number }>;
-  }>();
-  for (const message of messages) {
-    if (message.role === "assistant" && message.tool_calls?.length) {
-      for (const call of message.tool_calls) {
-        callsById.set(call.id, {
-          name: call.function.name,
-          arguments: parsedToolCallArguments(
-            call.function.arguments,
-          ),
-        });
-      }
-      continue;
-    }
-    if (message.role !== "tool" || !message.tool_call_id) continue;
-    const call = callsById.get(message.tool_call_id);
-    if (!call) continue;
-    if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
-    const mutationTargets = committedMutationTargets(
-      message.tool_call_id,
-      call.name,
-      effects,
-    );
-    if (mutationTargets) {
-      coverage.clear();
-      continue;
-    }
-    if (call.name !== "read_file") continue;
-    const content = typeof message.content === "string"
-      ? message.content
-      : "";
-    const metadata = extractReadFileWindowMetadata(content);
-    const path = normalizedReadPath(
-      metadata?.path || call.arguments.path,
-    );
-    const version = String(metadata?.contentVersion || "").trim();
-    if (
-      !metadata ||
-      !path ||
-      !version ||
-      metadata.returnedStartLine <= 0 ||
-      metadata.returnedEndLine < metadata.returnedStartLine
-    ) {
-      continue;
-    }
-    const current = coverage.get(path);
-    const entry = current?.version === version
-      ? current
-      : {
-          version,
-          totalLines: metadata.totalLines,
-          ranges: [],
-        };
-    entry.totalLines = metadata.totalLines;
-    entry.ranges.push({
-      startLine: metadata.returnedStartLine,
-      endLine: metadata.returnedEndLine,
-    });
-    coverage.set(path, entry);
-  }
-  const current = coverage.get(candidatePath);
-  if (!current || current.totalLines <= 0) return false;
-  return planReadFileWindowCoverage(
-    candidate.arguments as Record<string, unknown>,
-    current.totalLines,
-    current.ranges,
-  ).fullyCovered;
+  return candidate.name === "read_file" && coversLines(candidate, readHistory(candidate, messages, effects));
 }
 
-/**
- * Reconstruct the path/version replay closure from the durable transcript and
- * effect ledger. The live rejection map is only an optimization; restoring a
- * Run must not grant another large replay for alternate ranges of a source
- * that was already replayed at the same mutation boundary.
- */
+/** Reconstruct the closure across restore. Alternate line arguments alone
+ * cannot reopen a range that is still visible at the same version. */
 export function runtimeV2ProviderCoveredSourceReplayIsClosed(
   candidate: RuntimeV2NormalizedToolCall,
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
 ): boolean {
-  if (
-    candidate.name !== "read_file" ||
-    !effects ||
-    !runtimeV2ProviderReadIsFullyCovered(candidate, messages, effects)
-  ) {
-    return false;
-  }
-  const candidatePath = normalizedReadPath(candidate.arguments.path);
-  if (!candidatePath) return false;
-  const callsById = new Map<string, {
-    readonly name: string;
-    readonly arguments: Record<string, unknown>;
-  }>();
-  let currentVersion = "";
-  let replayedVersion = "";
-  for (const message of messages) {
-    if (message.role === "assistant" && message.tool_calls?.length) {
-      for (const call of message.tool_calls) {
-        callsById.set(call.id, {
-          name: call.function.name,
-          arguments: parsedToolCallArguments(
-            call.function.arguments,
-          ),
-        });
-      }
-      continue;
-    }
-    if (message.role !== "tool" || !message.tool_call_id) continue;
-    const call = callsById.get(message.tool_call_id);
-    if (!call) continue;
-    if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
-    const mutationTargets = committedMutationTargets(
-      message.tool_call_id,
-      call.name,
-      effects,
-    );
-    if (mutationTargets) {
-      currentVersion = "";
-      replayedVersion = "";
-      continue;
-    }
-    const correctiveReplayTargets =
-      effects.correctiveReplayTargetsByToolCallId?.get(
-        message.tool_call_id,
-      ) || [];
-    if (
-      isWorkspaceMutationToolName(call.name) &&
-      correctiveReplayTargets.some((target) =>
-        workspacePathsReferToSameFile(target, candidatePath)
-      )
-    ) {
-      // Correctable source/preflight feedback may depend on another nearby
-      // declaration. Reopen exactly one cached replay for this target without
-      // manufacturing new source evidence or hitting disk.
-      replayedVersion = "";
-      continue;
-    }
-    if (
-      call.name !== "read_file" ||
-      normalizedReadPath(call.arguments.path) !== candidatePath ||
-      typeof message.content !== "string"
-    ) {
-      continue;
-    }
-    const metadata = extractReadFileWindowMetadata(message.content);
-    const version = String(metadata?.contentVersion || "").trim();
-    if (!version) continue;
-    if (currentVersion && currentVersion !== version) {
-      replayedVersion = "";
-    }
-    currentVersion = version;
-    if (effects.replayedToolCallIds.has(message.tool_call_id)) {
-      replayedVersion = version;
-    }
-  }
-  return !!currentVersion && replayedVersion === currentVersion;
+  if (!effects || candidate.name !== "read_file") return false;
+  const history = readHistory(candidate, messages, effects);
+  return history.replayed && coversLines(candidate, history);
 }
 
-/**
- * A replay closure is actionable only while the requested range is still
- * present in the exact outbound decision view. Canonical transcript coverage
- * alone is not model visibility: the bounded workset may have moved to other
- * files, in which case a cache replay must be allowed again.
- */
 export function runtimeV2ProviderReadIsMaterialized(
   candidate: RuntimeV2NormalizedToolCall,
   materialized: readonly RuntimeV2MaterializedSourceCoverage[],
+  workspace?: string,
 ): boolean {
-  if (candidate.name !== "read_file" || candidate.arguments.symbol || candidate.arguments.expected_version) return false;
-  const candidatePath = normalizedReadPath(candidate.arguments.path);
-  if (!candidatePath) return false;
-  const current = materialized.find((entry) =>
-    normalizedReadPath(entry.target) === candidatePath
-  );
+  if (candidate.name !== "read_file" || candidate.arguments.symbol || candidate.arguments.expected_version ||
+      candidate.arguments.start_char !== undefined) return false;
+  const current = materialized.find(entry =>
+    sameRuntimeV2File(entry.target, String(candidate.arguments.path || ""), workspace));
   if (!current) return false;
-  if (current.totalLines === 0) return current.complete;
-  return planReadFileWindowCoverage(
-    candidate.arguments as Record<string, unknown>,
-    current.totalLines,
-    [...current.windows],
-  ).fullyCovered;
+  return current.totalLines === 0 ? current.complete :
+    planReadFileWindowCoverage(candidate.arguments, current.totalLines, [...current.windows]).fullyCovered;
 }
 
-/** Return the exact focused source requested by the provider from a prior
- * same-version window when one cached receipt contains that range. */
+/** Compare the actual cache page with this decision. max_chars can
+ * legitimately return fewer lines than the requested end_line. */
+export function runtimeV2ProviderCachedPageAlreadyVisible(
+  candidate: RuntimeV2NormalizedToolCall,
+  receipt: string | undefined,
+  messages: readonly AgentMessage[],
+  effects: RuntimeV2ProviderEffectFacts,
+  materialized: readonly RuntimeV2MaterializedSourceCoverage[],
+  workspace?: string,
+  visibleCharacterPages?: ReadonlySet<string>,
+): boolean {
+  if (!receipt || candidate.name !== "read_file") return false;
+  const page = sourcePageMetadata(receipt);
+  const path = String(candidate.arguments.path || "");
+  if (!page?.contentVersion || !sameRuntimeV2File(path, page.path, workspace)) return false;
+  const history = readHistory(candidate, messages, effects);
+  if (page.contentVersion !== history.version) return false;
+  if (page.returnedStartChar !== undefined && page.truncated) {
+    return [...history.characterReplays].some(id => visibleCharacterPages?.has(id) &&
+      effects.verifiedSourceReplays?.get(id)?.receipt === receipt);
+  }
+  if (!history.replayed || !extractExactReadFileWindow(receipt)) return false;
+  const focused = { ...candidate, arguments: {
+    path, start_line: page.returnedStartLine, end_line: page.returnedEndLine,
+    max_lines: page.returnedEndLine - page.returnedStartLine + 1,
+  } };
+  const visible = materialized.filter(entry => entry.version === page.contentVersion && entry.totalLines === page.totalLines);
+  return coversLines(focused, history) && runtimeV2ProviderReadIsMaterialized(focused, visible, workspace);
+}
+
+/** The path has already been matched against the workspace. Use its original
+ * spelling to preserve the source receipt when an absolute path was aliased. */
+function focusedReceipt(candidate: RuntimeV2NormalizedToolCall, history: ReadHistory): string | null {
+  if (!coversLines(candidate, history)) return null;
+  for (let i = history.windows.length - 1; i >= 0; i--) {
+    const { content, metadata } = history.windows[i]!;
+    const receipt = replayReadFileWindowFromResult(content, { ...candidate.arguments, path: metadata.path });
+    if (receipt) return receipt;
+  }
+  return replayRuntimeV2SourceWindows(history.windows, candidate.arguments);
+}
+
 export function runtimeV2ProviderCoveredReadReceipt(
   candidate: RuntimeV2NormalizedToolCall,
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
 ): string | null {
-  if (
-    candidate.name !== "read_file" ||
-    !runtimeV2ProviderReadIsFullyCovered(candidate, messages, effects)
-  ) {
-    return null;
-  }
-  const candidatePath = normalizedReadPath(candidate.arguments.path);
-  const callsById = new Map<string, {
-    readonly name: string;
-    readonly arguments: Record<string, unknown>;
-  }>();
-  const receipts: string[] = [];
-  for (const message of messages) {
-    if (message.role === "assistant" && message.tool_calls?.length) {
-      for (const call of message.tool_calls) {
-        callsById.set(call.id, {
-          name: call.function.name,
-          arguments: parsedToolCallArguments(
-            call.function.arguments,
-          ),
-        });
-      }
-      continue;
-    }
-    if (message.role !== "tool" || !message.tool_call_id) continue;
-    const call = callsById.get(message.tool_call_id);
-    if (!call) continue;
-    if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
-    const mutationTargets = committedMutationTargets(
-      message.tool_call_id,
-      call.name,
-      effects,
-    );
-    if (mutationTargets) {
-      receipts.length = 0;
-      continue;
-    }
-    if (
-      call.name !== "read_file" ||
-      normalizedReadPath(call.arguments.path) !== candidatePath ||
-      typeof message.content !== "string"
-    ) {
-      continue;
-    }
-    const replay = replayReadFileWindowFromResult(
-      message.content,
-      candidate.arguments,
-    );
-    if (replay) receipts.push(replay);
-  }
-  return receipts[receipts.length - 1] || null;
+  return candidate.name === "read_file" ? focusedReceipt(candidate, readHistory(candidate, messages, effects)) : null;
 }
 
-/** Reuse an exact successful read receipt at the same mutation boundary.
- * This covers small/raw reads and non-file source tools that have no ranged
- * coverage envelope. A committed mutation invalidates every earlier receipt. */
+function canReuse(candidate: RuntimeV2NormalizedToolCall) {
+  return runtimeV2ProviderCachedReadCanReplay(candidate) &&
+    !(candidate.name === "read_file" && (candidate.arguments.symbol || candidate.arguments.expected_version));
+}
+
 export function runtimeV2ProviderExactReadReceipt(
   candidate: RuntimeV2NormalizedToolCall,
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
 ): string | null {
-  if (!runtimeV2ProviderCachedReadCanReplay(candidate)) return null;
-  if (candidate.name === "read_file" && (candidate.arguments.symbol || candidate.arguments.expected_version)) return null;
-  const candidateIdentity =
-    runtimeV2ProviderToolCallIdentity(candidate);
-  const callsById = new Map<string, {
-    readonly name: string;
-    readonly arguments: Record<string, unknown>;
-  }>();
-  let receipt: string | null = null;
-  for (const message of messages) {
-    if (message.role === "assistant" && message.tool_calls?.length) {
-      for (const call of message.tool_calls) {
-        callsById.set(call.id, {
-          name: call.function.name,
-          arguments: parsedToolCallArguments(
-            call.function.arguments,
-          ),
-        });
-      }
-      continue;
-    }
-    if (message.role !== "tool" || !message.tool_call_id) continue;
-    if (effects?.unexecutedToolCallIds?.has(message.tool_call_id) || effects?.failedToolCallIds?.has(message.tool_call_id) ||
-        effects?.inconclusiveInspectionIds?.has(message.tool_call_id)) continue;
-    const call = callsById.get(message.tool_call_id);
-    if (!call) continue;
-    if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
-    const mutationTargets = committedMutationTargets(
-      message.tool_call_id,
-      call.name,
-      effects,
-    );
-    if (mutationTargets) {
-      receipt = null;
-      continue;
-    }
-    if (
-      runtimeV2ProviderToolCallIdentity(call) !== candidateIdentity ||
-      typeof message.content !== "string" ||
-      !isRuntimeV2ReusableReadResult(message.content)
-    ) {
-      continue;
-    }
-    receipt = message.content;
-  }
-  return receipt;
+  return canReuse(candidate) ? readHistory(candidate, messages, effects).exact : null;
 }
 
 export function runtimeV2ProviderReusableReadReceipt(
@@ -534,10 +424,7 @@ export function runtimeV2ProviderReusableReadReceipt(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
 ): string | null {
-  return runtimeV2ProviderCoveredReadReceipt(
-    candidate,
-    messages,
-    effects,
-  ) ||
-    runtimeV2ProviderExactReadReceipt(candidate, messages, effects);
+  if (!canReuse(candidate)) return null;
+  const history = readHistory(candidate, messages, effects);
+  return focusedReceipt(candidate, history) ?? history.exact;
 }

@@ -51,6 +51,10 @@ test("trusted Shell denials reach the model with the safe next action and do not
   try {
     for (const [rule, commandText, reasonCode, hint] of [
       ["PathnameExpansion", "ls *.hlsl", "shell_pathname_expansion", /find.*-name|glob_search/],
+      ["PathnameExpansion", "grep -r --include=*.ts TODO src", "shell_pathname_expansion", /--include='\*\.ts'/],
+      ["BracketTest", 'for f in a b; do if [ -f "$f.ts" ]; then echo "$f"; fi; done', "shell_bracket_test", /test -f.*python3 -c/],
+      ["Newline", "python3 - <<'PY'\nprint(1)\nPY", "shell_multiline_command", /python3 -c.*heredoc/],
+      ["Newline", "cat > data.json <<'EOF'\n{}\nEOF", "shell_multiline_command", /write_file\(path, content\).*run_command\.input/],
       ["WorkingDirectoryChange", "cd Library && ls", "shell_working_directory_change", /cwd/],
       ["WorkspacePathEscape", 'find / -name "*.hlsl"', "shell_workspace_path_escape", /workspace-relative/],
     ]) {
@@ -294,6 +298,22 @@ test("Rust → executeTool → ToolPort → Controller keeps native failures, sk
   const { createRuntimeV2ToolPort: createPort } = nativeLoad("src/store/runtimeV2/executionToolPort.ts");
   const { createRuntimeV2LiveExecutionState: createLive } = nativeLoad("src/store/runtimeV2/executionTypes.ts");
   const { deriveRuntimeV2ProviderEffectFacts: effects } = nativeLoad("src/store/runtimeV2/executionProviderEffectFacts.ts");
+  for (const [shell, code, hint] of [
+    ['for f in a b; do if [ -f "$f.ts" ]; then echo "$f"; fi; done', "shell_bracket_test", /test -f/],
+    ["grep -r --include=*.ts TODO src", "shell_pathname_expansion", /--include='\*\.ts'/],
+    ["cat > data.json << 'EOF'\n{}\nEOF\necho created", "shell_multiline_command", /write_file\(path, content\).*run_command\.input/],
+  ]) {
+    const ports = { context: { turnId: "turn", runWorkspace: workspace, runSessionKey: "session", phaseLanguage: "zh", runtimeRunIntent: "execute" },
+      live: createLive(), get: () => ({ currentTurnExecutionConsent: { turnId: "turn", granted: true } }),
+      now: Date.now, nextId: scope => scope, logStoreEvent() {} };
+    const command = { run, kind: "execute_tool", phase: "acting", idempotencyKey: code,
+      payload: { toolCallId: code, toolName: "run_command", arguments: { command: shell, description: "Check files" } } };
+    const receipt = await createPort(ports).execute({ command, signal: new AbortController().signal });
+    assert.equal(receipt.status, "blocked");
+    assert.equal(receipt.failureReasonCode, code);
+    assert.match(receipt.modelContent, hint);
+  }
+  assert.equal(nativeResults.some(item => item.cmd === "run_command"), false);
   for (const [shell, timeout] of [["python3 -c 'import sys;sys.exit(6)'", 1000], ["python3 -c 'import time;time.sleep(2)'", 50], ["python3 -c 'from pathlib import Path;Path(\"partial.txt\").write_text(\"x\");raise SystemExit(6)'", 1000]]) {
     let checkpoint = null, ordinal = 0;
     const live = createLive();

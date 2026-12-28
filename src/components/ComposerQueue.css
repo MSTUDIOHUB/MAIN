@@ -1,0 +1,158 @@
+/* Queued instructions share the composer's surface and reading width. */
+.composer-queue {
+  container: instruction-queue / inline-size;
+  min-width: 0;
+  padding: 4px 8px 6px;
+  border-radius: inherit;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  background: color-mix(in srgb, var(--surface-1) 68%, var(--surface-2));
+  border-bottom: 1px solid var(--surface-border);
+  color: var(--surface-text-muted);
+  font-size: 12px;
+}
+.composer-queue button, .composer-run-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 5px;
+  min-height: 32px;
+  padding-inline: 9px;
+  border-radius: 9px;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+}
+.composer-queue button:hover:enabled {
+  background: var(--surface-4);
+  color: var(--surface-text-strong);
+}
+.composer-queue button:focus-visible, .composer-run-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.composer-queue button:disabled, .composer-run-action:disabled {
+  opacity: .48;
+  cursor: default;
+}
+.composer-queue .composer-queue-heading {
+  display: flex;
+  justify-content: start;
+  gap: 8px;
+  width: 100%;
+  font-weight: 550;
+}
+.composer-queue-heading > svg:last-child { margin-left: auto; }
+.composer-queue-heading[aria-expanded="false"] > svg:last-child { transform: rotate(-90deg); }
+.composer-queue ol {
+  max-height: clamp(72px, 19vh, 160px);
+  margin-top: 1px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.composer-queue-row, .composer-queue-guiding {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  padding-inline: 7px 2px;
+}
+.composer-queue-row:hover { background: var(--surface-2); border-radius: 10px; }
+.composer-queue-number {
+  min-width: 19px;
+  padding-inline: 4px;
+  border-radius: 6px;
+  background: var(--surface-4);
+  color: var(--surface-text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  line-height: 19px;
+}
+.composer-queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: max(13px, var(--chat-font-size, 13px));
+  line-height: 1.55;
+  color: var(--surface-text);
+}
+.composer-queue-context, .composer-queue-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+}
+.composer-queue-context svg { width: 14px; height: 14px; }
+.composer-queue-actions button { width: 32px; padding: 0; }
+.composer-queue-saving { padding-right: 8px; }
+.composer-queue-guide, .composer-queue-guiding, .composer-run-guide {
+  color: color-mix(in srgb, var(--panel-icon-active) 70%, var(--surface-text-strong));
+}
+.composer-queue .composer-queue-guide:hover:enabled, .composer-run-guide:hover:enabled {
+  color: color-mix(in srgb, var(--panel-icon-active) 55%, var(--surface-text-strong));
+  background: var(--accent-subtle);
+}
+.composer-queue .composer-queue-delete:hover:enabled, .composer-queue-delete:focus-visible {
+  color: var(--capsule-danger);
+  background: color-mix(in srgb, var(--capsule-stop) 12%, transparent);
+}
+.composer-queue [role="alert"] { margin: 2px 10px 6px; color: var(--capsule-danger); }
+.composer-run-action {
+  border-radius: 999px;
+  font-weight: 550;
+  padding-inline: 12px;
+}
+.composer-run-guide { background: var(--accent-subtle); }
+.composer-run-guide:hover:enabled { background: color-mix(in srgb, var(--accent) 18%, var(--surface-2)); }
+.composer-run-queue { background: var(--surface-text-strong); color: var(--surface-0); }
+.composer-run-queue:hover:enabled { background: var(--surface-text); }
+.composer-run-action:focus-visible { outline-offset: 2px; }
+.composer-run-stop {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  color: white;
+  background: var(--capsule-stop);
+}
+.composer-run-stop:hover { background: color-mix(in srgb, var(--capsule-stop) 86%, black); }
+
+@container instruction-queue (max-width: 540px) {
+  .composer-queue-guiding button { width: 32px; padding: 0; }
+  .composer-queue-guiding button span { display: none; }
+}
+@container instruction-queue (max-width: 360px) {
+  .composer-queue-row, .composer-queue-guiding { gap: 5px; padding-inline: 2px; }
+}
+.composer-running-toolbar {
+  container: running-toolbar / inline-size;
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.composer-running-toolbar > div:last-child {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
+  margin-left: auto;
+}
+@container running-toolbar (max-width: 520px) {
+  .composer-running-toolbar > div:last-child { gap: 5px; }
+  .composer-run-action:not(.composer-run-stop) { padding-inline: 9px; }
+}
+@container running-toolbar (max-width: 295px) {
+  .composer-running-toolbar .composer-reasoning-trigger:disabled span { display: none; }
+  .composer-running-toolbar .composer-run-guide { width: 32px; }
+  .composer-run-guide span { display: none; }
+}
+@media (pointer: coarse) {
+  .composer-queue button, .composer-run-action { min-height: 44px; min-width: 44px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .composer-queue button, .composer-run-action { transition: color .13s, background-color .13s; }
+}

@@ -104,6 +104,7 @@ export interface RuntimeV2LiveExecutionState {
   /** Tracks last captured file mtime per workspace-relative path to avoid
    * re-projecting the same screenshot from follow-up listing commands. */
   capturedVisualFileMtimes?: Map<string, number>;
+  latestProviderRequestCharacterPages?: ReadonlySet<string>;
   latestProviderRequestRejectedIdentities?: ReadonlySet<string>;
   readonly messages: AgentMessage[];
   readonly childRuns: Map<string, Promise<RuntimeV2ChildResult>>;

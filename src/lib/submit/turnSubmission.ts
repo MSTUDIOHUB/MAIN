@@ -1,6 +1,7 @@
 import type { TaskBlock } from "../taskTypes";
 import type { IntentPreflightDiagnostic } from "../intentPreflight";
 import type { AttachedFile } from "../attachments";
+import { isProvisionalCollaboration } from "../sessionCollaboration";
 import {
   GLOBAL_CHAT_KEY,
   resolveSessionRuntimeKey,
@@ -2179,6 +2180,10 @@ export function buildSubmitVisibleTurnPatch(
             params.effectiveRunIntent === "execute";
           return {
           ...turn,
+          // Preflight can classify a queued request as planning after the
+          // provisional Turn was created. Only approval can start its batch.
+          ...(params.effectiveDisplayIntent === "plan" && isProvisionalCollaboration(turn.collaboration)
+            ? { collaboration: undefined } : {}),
           ...(isAdoptedTurn
             ? {
                 title: params.turnTitle,

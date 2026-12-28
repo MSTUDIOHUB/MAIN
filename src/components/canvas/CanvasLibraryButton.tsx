@@ -104,7 +104,7 @@ function CanvasLibraryDialog({ library, language, workspaceName, global, title, 
       <h3>{draft ? (zh ? "回答草稿" : "Answer drafts") : global ? (zh ? "全局画布" : "Global canvases") : (zh ? "项目画布" : "Project canvases")}
         <span>{list.length}</span></h3>
       {!list.length && <p>{draft
-        ? (zh ? "从回答打开完整画布后，草稿会出现在这里。" : "Open a full canvas from a reply to start a draft.")
+        ? (zh ? "在回答预览中点击「创建画布草稿」，即可在这里继续编辑。" : "Select Create canvas draft in a preview to start a draft.")
         : (zh ? "新建画布，或将回答草稿另存到这里。" : "Create a canvas or save a draft here.")}</p>}
       {list.map(item => <button key={item.id} type="button" className="canvas-library-row"
         title={item.name || workspaceName} data-document-id={item.id}

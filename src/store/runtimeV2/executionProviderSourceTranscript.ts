@@ -1,3 +1,4 @@
+import { matchesRuntimeV2SourceReplay } from "./executionSourceReplay";
 import { PATCH_TOOL_NAMES } from "../../lib/workspaceMutationTools";
 import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import type { AgentMessage } from "../../lib/agentMessages";
@@ -111,6 +112,24 @@ function hasExplicitReadWindow(
   ].some((key) => args[key] !== undefined && args[key] !== null);
 }
 
+/** Verification is shared by prefix retention, read feedback and edit
+ * coverage. Only the latter also requires an exact line window. */
+export function verifiedTranscriptReplay(
+  group: RuntimeV2TranscriptToolGroup,
+  call: RuntimeV2TranscriptToolGroup["calls"][number],
+  effects?: RuntimeV2ProviderEffectFacts,
+  workspace?: string,
+) {
+  const proof = effects?.verifiedSourceReplays?.get(call.id);
+  if (!effects || !proof || call.function.name !== "read_file" || !effects.replayedToolCallIds.has(call.id) ||
+      effects.invalidatedSourceReadToolCallIds.has(call.id) ||
+      proof.sourceCallIds.some(id => effects.invalidatedSourceReadToolCallIds.has(id))) return null;
+  const content = group.resultsByCallId.get(call.id)?.content;
+  const path = parsedTranscriptToolArguments(call.function.arguments).path;
+  return typeof content === "string" && matchesRuntimeV2SourceReplay(proof, path, content, workspace ?? effects.workspaceKey)
+    ? proof : null;
+}
+
 /**
  * Source authority needs exact bytes in this request and a matching receipt.
  * A full write already carries its bytes in the call, without a second copy.
@@ -128,8 +147,12 @@ export function transcriptSourceWindow(
   const result = group.resultsByCallId.get(call.id);
   if (!result || typeof result.content !== "string") return null;
   const fact = effects?.sourceReadVersionsByToolCallId.get(call.id);
+  if (fact?.receipt !== undefined && (call.function.name !== "read_file" || fact.receipt !== result.content ||
+      !sameRuntimeV2File(String(parsedTranscriptToolArguments(call.function.arguments).path || ""),
+        fact.target, workspace ?? effects?.workspaceKey))) return null;
   const replayed = effects?.replayedToolCallIds.has(call.id) === true;
   if (effects && !fact && !replayed) return null;
+  if (replayed && effects?.verifiedSourceReplays && !verifiedTranscriptReplay(group, call, effects, workspace)) return null;
   // Reuse only a complete visible body independently matching the latest
   // trusted write. A partial, stale or replayed window cannot prove the bytes.
   const later = fact?.laterWriteVersion;

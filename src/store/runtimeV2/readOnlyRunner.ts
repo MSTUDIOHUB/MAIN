@@ -1,5 +1,5 @@
 import { normalizeNetworkRead } from "../../lib/networkRead";
-import { activeCollaboration } from "../../lib/sessionCollaboration";
+import { collaborationRole } from "./sessionCollaborationTools";
 import { awaitCanceledTurnTerminalProjection, getPendingSessionCancellation } from "../sessionCancellationBarrier";
 import type { SubmitSessionPersistence } from "../persistSubmitRuntimeProjection";
 import { buildLoadSkillToolDefinition } from "../../lib/agentSkills";
@@ -254,7 +254,7 @@ export async function runSubmitRuntimeV2ReadOnly(
       decisionInput: async (state) => {
         if (strategy === "chat") return {};
         const policy = await resolveFreshSubagentCapacityPolicy(input.get().config);
-        const preference = activeCollaboration(input.get(), input.context.turnId)
+        const preference = collaborationRole(input)
           ? "forbidden" : input.context.turnInputContextSignals.subagentPreference;
         const startedAt = state.events.find((event) => event.type === "run.started")?.at;
         const settledJobIds = [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id);

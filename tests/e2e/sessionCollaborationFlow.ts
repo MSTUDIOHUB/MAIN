@@ -9,6 +9,7 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
   const blocked = scenario === "blocked member";
   const handoff = scenario === "text-only handoff" ? "音量保存函数总是返回空值，请主会话接回并保留传入值。" : "";
   const plan = scenario === "plan approval";
+  const solo = scenario === "coordinator only";
   const mid = scenario === "mid-run";
   const preview = scenario === "member preview";
   const capacity = scenario.endsWith("capacity 1") ? 1 : scenario === "stop while waiting" || preview ? 3 : 2;
@@ -21,7 +22,8 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
   const cold = scenario === "cold resume" || deleting || temporary || scenario === "stop after write";
   const files = ["bag.cjs", "volume.cjs"];
   const check = "npm test";
-  const prompt = "修复 bag.cjs 和 volume.cjs 里保存数据时丢失参数的问题，运行 npm test 验证。";
+  const prompt = (scenario === "handoff, capacity 2" ? "很多agent共用这两个模块。" : "") +
+    "修复 bag.cjs 和 volume.cjs 里保存数据时丢失参数的问题，运行 npm test 验证。";
   await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ private: true, scripts: { test: "node --test verify.test.cjs" } }));
   for (const file of files) await fs.writeFile(path.join(root, file), "module.exports = value => null;\n");
   await fs.writeFile(path.join(root, "verify.test.cjs"),
@@ -36,7 +38,7 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
   await page.exposeFunction("userEditsVolume", async () => {
     await fs.writeFile(path.join(root, files[1]!), "// keep user edit\nmodule.exports = value => null;\n");
   });
-  const install = (restore?: any[]) => page.evaluate(async ({ files, check, prompt, capacity, stop, replace, stale, preview, cold, plan, mid, restore, temporary, historical, blocked, handoff }) => {
+  const install = (restore?: any[]) => page.evaluate(async ({ files, check, prompt, capacity, stop, replace, stale, preview, cold, plan, solo, mid, restore, temporary, historical, blocked, handoff }) => {
     const host = window as any;
     const logs: string[] = [];
     const draftsOnExit: number[] = [];
@@ -65,6 +67,9 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
       .find(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts")!.name;
     const { useAppStore, buildRestoredSessionRuntimePatch } = await import(url);
     const state = useAppStore.getState;
+    if (plan) host.__enableBeforeApproval = () => state().enableSessionCollaboration(
+      state().getCurrentSessionKey(), state().currentTurnId,
+    );
     useAppStore.setState({ preferSubagents: true, config: { ...state().config,
       ...(temporary && { sessionRecordingEnabled: false }),
       local: { ...state().config.local, maxActiveRequests: capacity } } });
@@ -75,7 +80,9 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
     const streams = new Map<string, { file?: string; chunks: string[] }>();
     const counters = new Map<string, number>();
     const uploaded = new Set<string>();
-    const read = new Set<string>();
+    // After approval the coordinator can review drafts against the two exact
+    // reads already in the plan, without an extra read from either file.
+    const read = new Set<string>(plan ? files : []);
     const drafts = new Map<string, string>();
     let guidanceSent = false;
     let needsGuidance = false;
@@ -185,7 +192,7 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
         await new Promise(resolve => { host.__releaseHistory = resolve; });
         content = "Stopped";
       }
-      else if (count === 1 && !restore && !plan) call = { name: "coordinate_sessions", arguments: { action: "assign", tasks: [{ task_id: "edit0" }, { task_id: "edit1" }] } };
+      else if (count === 1 && !restore && !plan && !solo) call = { name: "coordinate_sessions", arguments: { action: "assign", tasks: [{ task_id: "edit0" }, { task_id: "edit1" }] } };
       else if (blocked && needsGuidance && !guidanceSent) {
         guidanceSent = true;
         call = {name:"coordinate_sessions",arguments:{ action:"guide",task_id:"edit1",message:correction }};
@@ -199,7 +206,7 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
         call = { name: "coordinate_sessions", arguments: { action: "assign",
           tasks: [{ task_id: "edit1", instruction: "接手未完成的音量保存修改" }] } };
       } else if (uploaded.size < files.length) {
-        const ready = files.find(name => (drafts.has(name) || handoff && takeOver && name === files[1]) && !uploaded.has(name) &&
+        const ready = files.find(name => (solo || drafts.has(name) || handoff && takeOver && name === files[1]) && !uploaded.has(name) &&
           (!cold || name === files[0] || uploaded.has(files[0]!)));
         if (cold && !restore && ready === files[1]) {
           host.__coldReady = true;
@@ -216,14 +223,23 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
         } else if (stale && ready === files[1] && !takeOver) {
           takeOver = true;
           call = { name: "coordinate_sessions", arguments: { action: "take_over", task_id: "edit1", reason: "保留用户修改" } };
-        } else if ((stale || handoff) && ready === files[1]) {
+        } else if (solo || (stale || handoff) && ready === files[1]) {
           uploaded.add(ready);
           call = { name: "replace_in_file", arguments: { path: ready, search_text: "value => null", replace_text: "value => value" } };
         }
         else { uploaded.add(ready); call = { name: "coordinate_sessions", arguments: { action: "apply", draft_id: drafts.get(ready) } }; }
       } else if (!requests.some(r => r.call === "run_command")) call = { name: "run_command", arguments: { command: check, description: "Verify persistence for both saved values" } };
       else content = "已分别修复背包和音量保存，并完成实际验证。";
-      requests.push({ lane, guided: JSON.stringify(body.messages).includes(correction), call: call?.name ?? "answer", action: call?.arguments.action, tools: tools.filter((t:string) =>
+      const instructions = body.messages.filter((m:any) => m.role === "system" || m.role === "user")
+        .map((m:any) => typeof m.content === "string" ? m.content : JSON.stringify(m.content)).join("\n");
+      const frontier = instructions.split("[session_collaboration]").at(-1)!;
+      const conflicting = /subagentPreference:|subagentRequirement:|spawn_subagent|wait_subagents|\bsubagents?\b|required_paths|staged delegation|\[COLLABORATION METHOD\]|用户明确要求本轮不使用子智能体/gi;
+      requests.push({ lane,
+        subagentHints: (instructions + "\n" + JSON.stringify(body.tools ?? [])).match(conflicting) ?? [],
+        frontierHints: frontier.match(conflicting) ?? [],
+        offered: instructions.includes("[session_collaboration]") && frontier.includes("coordinate_sessions") &&
+          frontier.includes("assignable_targets"),
+        guided: JSON.stringify(body.messages).includes(correction), call: call?.name ?? "answer", action: call?.arguments.action, tools: tools.filter((t:string) =>
         ["coordinate_sessions", "prepare_session_change", "spawn_subagent", "replace_in_file", "run_command"].includes(t)),
         last: String(toolResults.at(-1) ?? "").slice(0, 350) });
       const frame = (delta: unknown, finish_reason: string | null) =>
@@ -247,10 +263,34 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
       return { chunk, done: !chunk };
     };
     return owner;
-  }, { files, check, prompt, capacity, stop, replace, stale, preview, cold, plan, mid, restore, temporary, historical, blocked, handoff });
+  }, { files, check, prompt, capacity, stop, replace, stale, preview, cold, plan, solo, mid, restore, temporary, historical, blocked, handoff });
   const parentId = await install();
   const snapshot = () => page.evaluate(() => (window as any).__collaborationStatus());
   try {
+    if (solo) {
+      const planChip = page.getByTestId("composer-mode-chip-plan");
+      const collaborationChip = page.getByTestId("composer-mode-chip-collaborate");
+      await composer.fill("/协作");
+      await page.getByTestId("main-shortcut-item-collaborate").click();
+      await composer.press("Shift+Tab");
+      await expect(planChip).toBeVisible();
+      await expect(collaborationChip).toHaveCount(0);
+      await composer.fill("/协作");
+      await page.getByTestId("main-shortcut-item-collaborate").click();
+      await expect(collaborationChip).toBeVisible();
+      await expect(planChip).toHaveCount(0);
+      await composer.fill("/计划");
+      await page.getByTestId("main-shortcut-item-plan").click();
+      await expect(collaborationChip).toHaveCount(0);
+      await planChip.click();
+      for (const mixed of ["/协作 /计划 保留草稿", "/plan /collab keep draft"]) {
+        await composer.fill(mixed);
+        await page.getByTestId("composer-send-button").click();
+        await expect(page.getByTestId("composer-mode-conflict")).toBeVisible();
+        await expect(composer).toHaveValue(mixed);
+        expect((await snapshot()).requests).toHaveLength(0);
+      }
+    }
     if (!mid && !plan && !historical) {
       await composer.fill("/协作");
       await page.getByTestId("main-shortcut-item-collaborate").click();
@@ -271,7 +311,11 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
       await page.evaluate(() => (window as any).__releaseCoordinator());
     }
     if (plan) {
-      await page.getByTestId("plan-review-capsule-approve").click({timeout:14000});
+      const approve = page.getByTestId("plan-review-capsule-approve");
+      await expect(approve).toBeVisible({timeout:14000});
+      expect(await page.evaluate(() => (window as any).__enableBeforeApproval())).toBe(false);
+      expect((await snapshot()).sessions.some((s:any) => s.batch || s.member)).toBe(false);
+      await approve.click();
       await page.getByTestId("plan-collaboration-checkbox").check();
       await page.getByTestId("plan-approve-button").click();
     }
@@ -417,8 +461,16 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
     const final = await snapshot();
     expect(final.active).toBe(parentId);
     const children = final.sessions.filter((s:any) => s.member);
-    expect(children).toHaveLength(replace ? 3 : 2);
-    expect(new Set(children.filter((s:any) => s.report).map((s:any) => s.report.run.runId)).size).toBe(handoff ? 1 : 2);
+    expect(children).toHaveLength(solo ? 0 : replace ? 3 : 2);
+    expect(new Set(children.filter((s:any) => s.report).map((s:any) => s.report.run.runId)).size).toBe(solo ? 0 : handoff ? 1 : 2);
+    if (solo) {
+      expect(final.requests.some((r:any) => r.offered && r.tools.includes("coordinate_sessions"))).toBe(true);
+      expect(final.requests.some((r:any) => r.call === "coordinate_sessions")).toBe(false);
+    }
+    if (plan) {
+      expect(final.requests.filter((r:any) => r.lane === "parent" && r.call === "read_file")).toHaveLength(0);
+      expect(final.requests.filter((r:any) => r.action === "apply")).toHaveLength(2);
+    }
     if (handoff) {
       expect(children.find((s:any) => s.member.taskId === "edit1").report).toBeUndefined();
       expect(final.requests.filter((r:any) => r.action === "take_over")).toHaveLength(1);
@@ -434,12 +486,24 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
       ["edit0",1], ["edit1",1], ["edit1",2],
     ]);
     const [a,b] = files.map(f => final.times[f]);
-    if (!replace && !cold) expect(Math.min(a[1],b[1]) > Math.max(a[0],b[0])).toBe(capacity > 1);
+    if (!solo && !replace && !cold) expect(Math.min(a[1],b[1]) > Math.max(a[0],b[0])).toBe(capacity > 1);
     if (cold) {
       expect(final.requests.filter((r:any) => r.action === "assign")).toHaveLength(0);
       expect(final.requests.filter((r:any) => r.action === "apply")).toHaveLength(1);
     }
     if (!mid && !plan && !historical) expect(final.requests.some((r:any) => r.tools.includes("spawn_subagent"))).toBe(false);
+    // A mid-run switch preserves the already sent prefix. A new coordinator
+    // or member must never receive the other mechanism's generated hints.
+    for (const r of final.requests) {
+      if (files.includes(r.lane) || (!mid && !historical && (r.lane === "parent" || (!plan && r.lane === "intake")))) {
+        expect(r.subagentHints ?? [], r.lane).toEqual([]);
+      }
+      if (r.action === "assign") {
+        expect(r.tools).toContain("coordinate_sessions");
+        expect(r.offered).toBe(true);
+        expect(r.frontierHints).toEqual([]);
+      }
+    }
     expect(final.requests.some((r:any) => r.call === "spawn_subagent")).toBe(false);
     expect(final.requests.filter((r:any) => files.includes(r.lane)).every((r:any) =>
       !r.tools.includes("replace_in_file") && !r.tools.includes("run_command"))).toBe(true);
@@ -451,7 +515,7 @@ export async function exerciseSessionCollaboration(page: Page, testInfo: TestInf
     const saved = await invokeRuntimeToolBridge(root, "load_project_session", {sessionId: parentId});
     expect(saved.runtimeSnapshot.conversationTurns.at(-1).collaboration.state).toBe("completed");
     expect(saved.runtimeSnapshot.conversationTurns.at(-1).collaboration.assignments.map((a:any) =>
-      [a.phase, a.applied, a.drafts])).toEqual(files.map(f => ["applied", [f], []]));
+      [a.phase, a.applied, a.drafts])).toEqual(solo ? [] : files.map(f => ["applied", [f], []]));
     await expect(page.getByTestId("composer-subagent-preference-toggle")).toHaveAttribute("aria-pressed", "true");
     if (preview) {
       const item = page.getByTestId("session-group-" + parentId).getByTestId(/^session-member-\d+$/).last();

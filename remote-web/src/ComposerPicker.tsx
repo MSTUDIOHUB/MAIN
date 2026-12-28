@@ -57,7 +57,7 @@ export function useComposerPicker(
     if (plan && [plan.command.slice(1), ...plan.aliases].some(name => name.startsWith(query))) {
       choices.push({ label: plan.command, detail: plan.description, action: { type: "plan" } });
     }
-    if (trigger?.atStart && !snapshot.workspace.global && snapshot.sessions.some(s => s.active && s.collaboration) &&
+    if (trigger?.atStart && !snapshot.workspace.global && snapshot.sessions.some(s => s.active && s.collaboration && !s.collaboration.planning) &&
         ["协作","collaborate","collab"].some(name => name.startsWith(query))) {
       choices.push({ label: zh ? "/协作" : "/collaborate", detail: zh ? "由主会话分派和核对本批任务" : "Coordinate this batch across sessions",
         action: { type: "collaborate" } });

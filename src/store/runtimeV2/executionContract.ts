@@ -1,4 +1,5 @@
 import type { ToolDefinition } from "../../lib/toolSchemas";
+import { FINITE_CHECK_GUIDANCE, RESTRICTED_SHELL_SYNTAX } from "../../lib/toolExecutionContract";
 import { compilerRepairDiagnostics } from "../../lib/runtime-v2/compilerRepairScope";
 import { userWriteDirectoryRejection } from "../../lib/runtime-v2/userWriteDirectory";
 import { deriveUnityCompilation, requiresCurrentUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
@@ -142,7 +143,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
                 type: "string",
                 maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars,
                 description:
-                  `For unity_playmode use exactly unity test . --mode PlayMode --filter <suite> and include expected_test_case_names and test_source_paths. For finite_command use one bounded build, test, lint, typecheck, check, or inline assertion with a reliable exit code (max ${RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars} UTF-16 code units).`,
+                  `For unity_playmode use exactly unity test . --mode PlayMode --filter <suite> and include expected_test_case_names and test_source_paths. For finite_command use one bounded check (max ${RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars} UTF-16 code units). ${FINITE_CHECK_GUIDANCE}${RESTRICTED_SHELL_SYNTAX}`,
               },
               expected_outcome: {
                 type: "string",

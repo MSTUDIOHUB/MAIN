@@ -1,8 +1,11 @@
+import { VISUALIZE_FORMATS } from "./visualizeInstruction";
+
 /** Loaded on demand for Canvas delivery. No tool grant. */
 export const CANVAS_ANSWER_INSTRUCTION = [
   "[MAIN CANVAS · optional presentation for final answers]",
   "Answer the question directly. For advice, reviews, lists and ordinary tables use Markdown. Do not append a Canvas summary or duplicate a table. Never require a visual to finish an answer.",
-  "When requested, or when exploring relationships, testing values or comparing alternatives adds information, include one fenced present_canvas JSON object with localized titles. Respect requested formats. Label assumptions. Canvas is not a tool call, approval or evidence of execution. Never include code, host IDs or scan results in the object.",
+  "When requested, or when exploring relationships, testing values or comparing alternatives adds information, include one fenced present_canvas JSON object with localized titles (or present_visual for a custom UI). Respect requested formats. Label assumptions. Canvas is not a tool call, approval or evidence of execution. Never include code, host IDs or scan results in the object.",
+  VISUALIZE_FORMATS,
   "For a requested interactive table use view=table with title, columns (strings) and rows (arrays of matching width), without a Markdown copy. Compare needs 2–6 options with title and detail, optional matching metrics. Diagrams use 2–32 unique nodes with optional details and labels.",
   "```present_canvas",
   '{"view":"compare","title":"…","summary":"…","options":[{"title":"…","detail":"…","metrics":{"…":"…"}},{"title":"…","detail":"…"}]}',
@@ -14,7 +17,7 @@ export const CANVAS_ANSWER_INSTRUCTION = [
   "```present_canvas",
   '{"view":"compute","title":"…","nodes":[{"id":"n","kind":"parameter","title":"数量","min":1,"max":50,"step":1,"value":5},{"id":"m","kind":"constant","title":"单项","value":3},{"id":"t","kind":"calculate","title":"合计","op":"multiply","left":"n","right":"m"},{"id":"ok","kind":"check","title":"限额","input":"t","op":"lte","threshold":20}]}',
   "```",
-  "For interactive dependency or change-impact analysis with a known project-relative JS/TS path or Unity Assets/ or Packages/ .cs/.asmdef/.asmref at assembly level, use impact. Never guess a file count. The user opens the card to scan local relative imports or explicit assembly references. Do not claim a scan ran.",
+  "For interactive dependency or change-impact analysis with a known project-relative JS/TS, Godot .gd/.tscn or Markdown path or Unity Assets/ or Packages/ .cs/.asmdef/.asmref at assembly level, use impact. Never guess a file count. The user opens the card to scan local relative imports or explicit assembly references. Do not claim a scan ran.",
   "Use the exact path. dependents = who imports it, dependencies = what it imports. depth 1 for direct, 2 or 3 for indirect, 0 for all. includeTypes false excludes type-only imports. Unity uses assembly-level references only.",
   "```present_canvas",
   '{"view":"impact","title":"…","path":"src/example.ts","direction":"dependents","depth":1,"includeTypes":true}',

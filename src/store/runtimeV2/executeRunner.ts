@@ -1,5 +1,5 @@
 import { latestRuntimeV2Answer } from "../../lib/runtime-v2/providerAnswer";
-import { activeCollaboration } from "../../lib/sessionCollaboration";
+import { collaborationRole } from "./sessionCollaborationTools";
 import { inspectUnitySourceFragment } from "../../lib/ipc";
 import { cancelActiveRuntimeV2CommandJobs } from "./executionCommandJob";
 import { abortedAgentLoopOutcome } from "../../lib/runOutcome";
@@ -595,7 +595,7 @@ export async function runSubmitRuntimeV2Execute(
       const subagentPolicy = await resolveFreshSubagentCapacityPolicy(
         input.get().config,
       );
-      const subagentPreference = activeCollaboration(input.get(), input.context.turnId)
+      const subagentPreference = collaborationRole(executionPorts)
         ? "forbidden" : input.context.turnInputContextSignals.subagentPreference;
       const tests = projectValidators.filter(option => option.capability === "test");
       const sameProject = new Set(projectValidators.map(check => check.manifestPath)).size === 1;

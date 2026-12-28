@@ -104,8 +104,8 @@ export function buildToolProtocolCard(profile: ToolProtocolCardProfile): string 
       `protocol=native; available=${availableNames.join(", ") || "none"}.`,
       availableSet.has("tool_search")
         ? (language === "zh"
-            ? "默认仅暴露高频核心工具；若需要更多专业工具（如 git、浏览器、表格、子代理、MCP 工具），请先调用 tool_search 解锁。"
-            : "Only core tools are exposed by default; call tool_search to discover and unlock specialized or MCP tools on demand.")
+            ? "已列出的工具可直接调用。需要其他能力时用 tool_search 查找，匹配的工具在下一次请求中可用。"
+            : "Call listed tools directly. Use tool_search for missing capabilities. Matches become available on the next request.")
         : "",
       language === "zh"
         ? "工具 schema 是名称、参数和描述的唯一事实来源。需要工具时直接发起 native tool call；不要在正文伪造 JSON/XML 或输出 `[Tool call: ...]`。"

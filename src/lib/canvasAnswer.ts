@@ -2,6 +2,8 @@ import {
   createCanvasNodeId, type CanvasAssetMeta, type CanvasBoard, type CanvasNode, type CanvasPoint, type CanvasReplySource,
 } from "./canvasBoard";
 import { buildTable, tableToMarkdown } from "./canvasTable";
+import { widgetSource, widgetSummary, type VisualWidget } from "./visualize";
+import { readVisualizeChart } from "./visualizeChart";
 import { isLocalNode, type LocalGraph } from "./canvasCompute";
 import { appendExperiment, experimentSnapshot, readComputation, readImpact, readStructure } from "./canvasExperiments";
 import {
@@ -56,9 +58,11 @@ export interface CanvasValidationVisual extends AnswerBase {
   view: "validation_visual";
   frames: CanvasValidationVisualFrame[];
   initialFrameId?: string;
+  initialMode?: "single" | "compare";
   language?: "zh" | "en";
 }
 export type CanvasAnswer =
+  | VisualWidget
   | CanvasComparison
   | CanvasDiagram
   | CanvasAnswerTable
@@ -88,6 +92,11 @@ export function readCanvasAnswer(value: unknown, id: string, language: "zh" | "e
       || (value.summary !== undefined && !text(value.summary, 480))) return null;
   const keys = ["version", "view", "title", "summary"];
   const base = { id, title: value.title.trim(), ...(value.summary ? { summary: value.summary.trim() } : {}) };
+  if (value.view === "chart") {
+    const { version: _version, summary: _summary, ...data } = value;
+    const spec = readVisualizeChart(data);
+    return spec && { ...base, view: "chart", spec };
+  }
   if (value.view === "compute" || value.view === "impact" || value.view === "structure") {
     const graph = value.view === "compute" ? readComputation(value)
       : value.view === "structure" ? readStructure(value, language) : readImpact(value, language);
@@ -132,6 +141,7 @@ export function readCanvasAnswer(value: unknown, id: string, language: "zh" | "e
 
 /** Text snapshot for a composer draft. A selection never substitutes the entire comparison. */
 export function canvasAnswerMarkdown(answer: CanvasAnswer, selected?: number, language: "zh" | "en" = "zh"): string {
+  if (answer.view === "visual" || answer.view === "chart") return widgetSummary(answer, language);
   if ("graph" in answer) return [answer.title, experimentSnapshot(answer.graph, language)].join("\n\n");
   const parts = [answer.title];
   if (answer.summary && selected === undefined) parts.push(answer.summary);
@@ -225,7 +235,10 @@ export function pinCanvasAnswer(
   if ("graph" in answer) return appendExperiment(board, answer.graph, { x, y }, source);
   const added: CanvasNode[] = [];
   let visualEdges = board.visualEdges;
-  if (answer.view === "table") {
+  if (answer.view === "visual" || answer.view === "chart") {
+    added.push({ kind: "note", id: createCanvasNodeId(), source, title: answer.title, x, y, width: 570, height: 530,
+      markdown: widgetSource(answer), visualizeState: answer.state ?? {} });
+  } else if (answer.view === "table") {
     added.push({ kind: "table", source, title: answer.title, id: createCanvasNodeId(), x, y, width: 540, height: 324,
       ...buildTable(answer.columns, answer.rows) });
   } else if (answer.view === "compare") {
@@ -252,8 +265,11 @@ export function pinCanvasAnswer(
       id: createCanvasNodeId(), source: ids.get(edge.from)!, target: ids.get(edge.to)!, label: edge.label,
     }))];
   } else if (answer.view === "validation_visual") {
-    const rowStepY = 340;
-    const noteOffsetX = 420;
+    const card = { width: 380, height: 280 };
+    // Leave room for the edge label and arrowheads, and the fixed-size note
+    // prompt between rows even when the board is fitted below 100% zoom.
+    const noteOffsetX = card.width + 160;
+    const rowStepY = card.height + 216;
     const lang = answer.language ?? "zh";
     answer.frames.forEach((frame, index) => {
       const rowY = y + index * rowStepY;
@@ -268,8 +284,7 @@ export function pinCanvasAnswer(
           id: assetId,
           x,
           y: rowY,
-          width: 380,
-          height: 280,
+          ...card,
           title: frame.evidence.title,
           assetId: frame.assetMeta.assetId,
           fileName: frame.assetMeta.fileName,
@@ -284,8 +299,7 @@ export function pinCanvasAnswer(
           id: noteId,
           x: x + noteOffsetX,
           y: rowY,
-          width: 380,
-          height: 280,
+          ...card,
           title: frame.evidence.title,
           markdown: noteMarkdown,
         });
@@ -303,7 +317,7 @@ export function pinCanvasAnswer(
           x,
           y: rowY,
           width: 480,
-          height: 280,
+          height: card.height,
           title: frame.evidence.title,
           markdown: noteMarkdown,
         });

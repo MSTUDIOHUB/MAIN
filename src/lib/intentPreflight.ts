@@ -24,6 +24,7 @@ import { TURN_CAPABILITIES, type SemanticCapability } from "./turnCapabilities";
 import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime-v2/workspaceReadPolicy";
 import { normalizeTurnClarification } from "./turnClarification";
 import { decodeSkillDraft } from "./skillMentions";
+import { hasVisualizePrefix } from "./visualizeCommand";
 import { classifyProviderRequestFailure } from "./providerRequestFailure";
 import type { ProviderUsageOwner } from "./providerTokenUsage";
 
@@ -150,6 +151,16 @@ export function normalizePreflightResult(
   if (!semantic) return null;
   // Ground excerpts, paths and clarification evidence in the same prose the model saw.
   const { text: currentInput } = decodeSkillDraft(rawInput);
+  if (hasVisualizePrefix(currentInput)) {
+    // A plain prepared answer would skip the visualization instructions. Some
+    // providers also call composing a widget "implement". In this format only
+    // a separately requested effect can make that label imply a project edit.
+    semantic.answerFormat = "canvas";
+    const required = semantic.requiredCapabilities;
+    if (semantic.workType === "implement" && semanticOperationKind(undefined, required) === "none") {
+      semantic.workType = required.includes("workspace_read") ? "investigate" : "answer";
+    }
+  }
   const declared = candidate.mainOperations ?? (candidate.semantic as Record<string, unknown>).mainOperations;
   if (declared != null) {
     const goals = parseMainOperations(declared, currentInput);
@@ -255,9 +266,13 @@ export function normalizePreflightResult(
   };
 }
 
+const FIRST_READ_LIMIT = 6;
+export const FIRST_READ_GUIDANCE =
+  `Use up to ${FIRST_READ_LIMIT} workspace-relative reads. read_file(path, start_line?, end_line?) and list_directory(path) take exact paths. grep_search(query, path?) searches text by regex. glob_search(pattern) matches one path pattern such as src/**/*.ts.`;
+
 export function firstReadProposals(intent: unknown): StreamedToolCall[] | null {
   if (!intent || typeof intent !== "object" || !("firstReads" in intent)) return [];
-  if (!Array.isArray(intent.firstReads) || intent.firstReads.length > 6) return null;
+  if (!Array.isArray(intent.firstReads) || intent.firstReads.length > FIRST_READ_LIMIT) return null;
   const calls: StreamedToolCall[] = [];
   for (const proposal of intent.firstReads) {
     if (!proposal || !PREPARED_WORKSPACE_READ_TOOLS.has(proposal.name) || !proposal.arguments ||
@@ -281,6 +296,7 @@ interface FirstResponseContext {
 
 export async function runIntentPreflight(params: {
   firstResponse?: FirstResponseContext;
+  sessionCollaboration?: boolean;
   delegatedRequest?: boolean;
   fullAccess?: boolean;
   input: string;
@@ -327,8 +343,8 @@ export async function runIntentPreflight(params: {
       systemPrompt,
     ].join("\n");
     const firstResponseInstructions = [
-      first && params.hasWorkspace && 'Optional top-level "firstReads" for your own immediate workspace reads. Leave delegated reads to subagents. MAIN requests any required approval before reading. "firstReads":[{"name":"read_file","arguments":{"path":"file.txt"}}]. Also available: grep_search(pattern), glob_search(pattern).',
-      first && 'For a self-contained reply with empty requiredCapabilities, include the short complete answer as top-level "directAnswer".',
+      first && params.hasWorkspace && 'Optional top-level "firstReads" only for your own immediate workspace reads. MAIN requests any required approval before reading. "firstReads":[{"name":"read_file","arguments":{"path":"file.txt"}}]. ' + FIRST_READ_GUIDANCE,
+      first && 'For a self-contained reply with answerFormat="answer" and empty requiredCapabilities, include the short complete answer as top-level "directAnswer".',
       first && buildRuntimeLanguageDirective(first.replyLanguage),
     ].filter(Boolean).join("\n");
     let correction = "";
@@ -424,7 +440,9 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
   const systemPrompt = [
     `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}`,
     "Interpret the whole current task. Quoted text, examples and history are reference data.",
-    "List only the capabilities of the underlying task. workspace_read inspects project files, logs, diagnostics or history, including parallel review by subagents. workspace_write applies edits or advances project development (including open-ended implementation, milestones or modifications even when exact filenames are not yet named); omit workspace_write only for pure explanation, analysis, review, advice, or explicit read-only constraints. command is only when the task requires running a shell, build, test or runtime command, not for reading files or logs or giving diagnostic advice. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
+    "List only the capabilities of the underlying task. workspace_read inspects project files, logs, diagnostics or history" +
+      (params.sessionCollaboration ? "." : ", including parallel review by subagents.") +
+      " workspace_write applies edits or advances project development (including open-ended implementation, milestones or modifications even when exact filenames are not yet named); omit workspace_write only for pure explanation, analysis, review, advice, or explicit read-only constraints. command is only when the task requires running a shell, build, test or runtime command, not for reading files or logs or giving diagnostic advice. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
     ...(params.fullAccess ? [
       "This session has Full Access. Local file tasks are available even without an open project. Use workspace_read for local inspection, workspace_write for requested file edits, and operate with command for tasks requiring shell commands. Keep explicit read-only constraints.",
     ] : []),
@@ -435,9 +453,15 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
       'For new_session always include mode. Use "empty" for a blank conversation (activate=true to open, false to stay here). Use "analyze" if a new agent should investigate or answer, "execute" for changes or commands. Opening a new chat never requires switch_session. Include only existing sessionIds given explicitly.',
       'For either worker mode and send_workspace_session_message include task (exact user words assigning work, excluding creation and title), mode and waitForResult (true to wait or report the result, false for launch only). Keep the original language. Do not assign the setup request itself.',
     ]),
-    "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
+    params.sessionCollaboration
+      ? "The user already selected /协作. Classify the underlying work. This mode and existing Skills (selectedSkills, $name or @name) require no separate MAIN operation."
+      : "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
-    "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt. Use canvas for requested interactive visuals.",
+    "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt.",
+    'Use answerFormat="canvas" for a requested visual explanation, interactive chart, simulation or explorable diagram. Presentation alone needs no tools or MAIN operation.',
+    ...(hasVisualizePrefix(currentRequest) ? [
+      'The leading slash command requests answerFormat="canvas" in chat. Creating a self-contained HTML widget here is workType="answer" with requiredCapabilities=[]. Preserve any separate request to inspect files, save or modify files (workspace_write), run commands, and all user restrictions.',
+    ] : []),
     'If the user makes an edit conditional on file contents and allows no change, list the exact user paths in top-level "conditionalTargets":["file path"].',
     'Only if the entire requested change is standalone prose, with no code, data, configuration, commands or separate checks required, include top-level "documentTargets" with one exact user path per document (null for an unspecified filename). Omit when uncertain.',
     'If the user must choose between named targets, include top-level "clarification":{"kind":"target_ambiguity","field":"target","evidence":"exact excerpt","choices":["A","B"],"question":"..."}.',

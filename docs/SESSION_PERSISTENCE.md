@@ -88,6 +88,8 @@ Runtime v2 的引导通过 `guideWorkspaceRun` 写入当前 Run 的 `guidance.ad
 
 用户主动将可引导的纯文本排队项转交给当前 Run 时，检查目标身份、排队内容和检查点修订。工作区通过 `promote_to_guidance` 移除原待分发项及对应的占位回合。全局聊天只清除精确匹配的消息槽。转交失败不能吞掉新消息，恢复时不能重复执行已转交的指令。
 
+桌面端撤回或删除单条工作区指令时，只处理该会话代次下内容和凭证均匹配、尚未被领取的排队项。两种操作都移除占位回合，并保留 `returnedToComposer` 标记，防止旧快照、历史分页或同一提交重试把它重新放回队列。只有撤回编辑（`return_to_composer`）会添加 `returnedDrafts`，删除（`discard_queued`）不改动草稿。全局聊天按待发消息身份清空单槽。
+
 ## TypeScript FIFO 状态机
 
 正常分发时，队头条目依次经历以下状态。图中的 `removed` 表示已经不在队列中。

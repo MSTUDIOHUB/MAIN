@@ -389,6 +389,7 @@ export function runtimeV2ProviderToolArgumentViolation(
 export function formatRuntimeV2ToolSchemaHint(
   toolName: string,
   tools: readonly ToolDefinition[],
+  fieldPath?: string,
 ): string {
   const definition = tools.find((tool) => tool.function.name === toolName);
   if (!definition) return "";
@@ -398,52 +399,53 @@ export function formatRuntimeV2ToolSchemaHint(
     const itemsRequired = schema.type === "array" ? schema.items?.required : undefined;
     return itemsRequired?.length ? [`${name}[] items require ${JSON.stringify(itemsRequired)}`] : [];
   });
-  if (!required.length && !itemHints.length) return "";
-  return [
+  let field: ToolParameterSchema | undefined = params;
+  for (const segment of fieldPath?.split(".").slice(1) ?? []) {
+    field = field?.properties?.[segment.replace(/\[\d+\]$/, "")];
+    if (segment.endsWith("]")) field = field?.items;
+  }
+  const usage = fieldPath && field?.description ? `${fieldPath} — ${field.description.slice(0, 320)}` : "";
+  const fields = [
     required.length ? `Required fields for ${toolName}: ${JSON.stringify(required)}` : "",
     ...itemHints,
-  ].filter(Boolean).join("; ") + ".";
+  ].filter(Boolean).join("; ");
+  return [fields && fields + ".", usage].filter(Boolean).join(" ");
 }
 
 export function buildRuntimeV2TextEnvelopeCatalog(
   tools: readonly ToolDefinition[],
 ): string {
-  const compactSchema = (
-    schema: ToolParameterSchema,
-  ): Record<string, unknown> => ({
-    ...(schema.type ? { type: schema.type } : {}),
-    ...(schema.enum ? { enum: [...schema.enum] } : {}),
-    ...(schema.required ? { required: [...schema.required] } : {}),
-    ...(typeof schema.minItems === "number"
-      ? { minItems: schema.minItems }
-      : {}),
-    ...(schema.properties
-      ? {
-          properties: Object.fromEntries(
-            Object.entries(schema.properties).map(([name, property]) => [
-              name,
-              compactSchema(property),
-            ]),
-          ),
-        }
-      : {}),
-    ...(schema.items ? { items: compactSchema(schema.items) } : {}),
-    ...(schema.anyOf
-      ? { anyOf: schema.anyOf.map(compactSchema) }
-      : {}),
-    ...(schema.not ? { not: compactSchema(schema.not) } : {}),
-    ...(typeof schema.additionalProperties === "boolean"
-      ? { additionalProperties: schema.additionalProperties }
-      : schema.additionalProperties
-        ? { additionalProperties: compactSchema(schema.additionalProperties) }
-        : {}),
+  // Only project supported schema fields, not provider metadata or runtime
+  // identity defaults. A parameter named "description" is a normal property.
+  function project(schema: ToolParameterSchema, prose: boolean): ToolParameterSchema {
+    const { type, description, required, minItems, maxItems, maxLength, properties, items, anyOf, not, additionalProperties } = schema;
+    return {
+      type, enum: schema.enum, required, minItems, maxItems, maxLength,
+      description: prose ? description : undefined,
+      properties: properties && Object.fromEntries(
+        Object.entries(properties).map(([key, value]) => [key, project(value, prose)]),
+      ),
+      items: items && project(items, prose),
+      anyOf: anyOf?.map(branch => project(branch, prose)),
+      not: not && project(not, prose),
+      additionalProperties: typeof additionalProperties === "object"
+        ? project(additionalProperties, prose) : additionalProperties,
+    };
+  }
+  // Keep each admitted tool intact. A raw character cut used to lose the
+  // last tools and leave invalid JSON. Spend the compact budget on argument
+  // prose in order, so appending a tool never rewrites earlier entries.
+  // Request assembly accounts for the actual serialized catalog size.
+  const header = "[runtime-v2 allowed tool catalog]\n";
+  let remaining = 12_000 - header.length - 2;
+  const entries = tools.map(({ function: { name, description, parameters } }) => {
+    const encode = (prose: boolean) => JSON.stringify({
+      name, ...project(parameters, prose), description,
+    });
+    let encoded = encode(remaining > 0);
+    if (remaining > 0 && encoded.length > remaining) encoded = encode(false);
+    remaining -= encoded.length + 1;
+    return encoded;
   });
-  const entries = tools.map((definition) => ({
-    name: definition.function.name,
-    ...compactSchema(definition.function.parameters),
-  }));
-  return [
-    "[runtime-v2 allowed tool catalog]",
-    JSON.stringify(entries),
-  ].join("\n").slice(0, 12_000);
+  return header + "[" + entries.join(",") + "]";
 }

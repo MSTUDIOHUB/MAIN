@@ -491,8 +491,10 @@ export function boundRuntimeMessageGroupsToInputBudget(
   inputBudget: number,
   options: {
     readonly priorityToolCallIds?: ReadonlySet<string>;
+    readonly reclaimPriorityToolCallIds?: ReadonlySet<string>;
     readonly secondaryPriorityToolCallIds?: ReadonlySet<string>;
     readonly hardBudgetToolCallIds?: ReadonlySet<string>;
+    readonly priorityOrderByToolCallId?: ReadonlyMap<string, number>;
     readonly reclaimTargetBudget?: number;
     readonly priorityMessages?: ReadonlySet<AgentMessage>;
     readonly secondaryMessages?: ReadonlySet<AgentMessage>;
@@ -543,24 +545,36 @@ export function boundRuntimeMessageGroupsToInputBudget(
   // source or Skill receipt pairs under the same hard token bound.
   const groupPriority = (group: AgentMessage[]): number => {
     const first = group[0]!;
-    if (first.tool_calls?.some(call => options.priorityToolCallIds?.has(call.id))) return 2;
+    if (first.tool_calls?.some(call => options.priorityToolCallIds?.has(call.id))) return 4;
     if (options.secondaryMessages?.has(first)) return -1;
-    if (
-      options.priorityMessages?.has(first) ||
-      first.tool_calls?.some(call => options.secondaryPriorityToolCallIds?.has(call.id))
-    ) return 1;
+    if (options.priorityMessages?.has(first)) return 3;
+    if (first.tool_calls?.some(call => options.reclaimPriorityToolCallIds?.has(call.id))) return 2;
+    if (first.tool_calls?.some(call => options.secondaryPriorityToolCallIds?.has(call.id))) return 1;
     return 0;
+  };
+  const groupIndex = new Map(groups.map((group, index) => [group, index]));
+  const groupRecency = (group: AgentMessage[]): number => {
+    const calls = group[0]?.tool_calls;
+    if (calls?.length && options.priorityOrderByToolCallId?.size) {
+      let best = -1;
+      for (const call of calls) {
+        const order = options.priorityOrderByToolCallId.get(call.id);
+        if (order !== undefined && order > best) best = order;
+      }
+      if (best >= 0) return best;
+    }
+    return groupIndex.get(group) ?? 0;
   };
   // Fit whole pairs by relevance and recency. A large batch that cannot
   // fit should not evict smaller, older receipts that still can.
   const retained = new Set([...protectedGroups].flat());
   let result = messages.filter(message => retained.has(message));
   const candidates = groups.filter(group => !protectedGroups.has(group)).reverse()
-    .sort((left, right) => groupPriority(right) - groupPriority(left));
+    .sort((left, right) => groupPriority(right) - groupPriority(left) || groupRecency(right) - groupRecency(left));
   for (const group of candidates) {
     const first = group[0]!;
     const priority = groupPriority(group);
-    const usesHardBudget = priority >= 2 || Boolean(
+    const usesHardBudget = priority >= 4 || Boolean(
       first.tool_calls?.some(call => options.hardBudgetToolCallIds?.has(call.id)),
     );
     const groupBudget = usesHardBudget ? budget : softBudget;

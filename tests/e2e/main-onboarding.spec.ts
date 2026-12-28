@@ -41,6 +41,7 @@ test("composer help opens the MAIN guide without submitting a turn", async ({ pa
   await expect(dismissButton).toBeFocused();
   await expect(guide).toContainText("MAIN 使用指南");
   await expect(guide).toContainText("斜杠命令");
+  await expect(guide).toContainText("/可视化 或 /visualize");
   await expect(guide).toContainText("/计划");
   await expect(guide).toContainText("/规则");
   await expect(guide).toContainText("@ 引用文件");
@@ -95,6 +96,7 @@ test("composer help explains Skill search and selection keys in English", async 
   });
   await page.getByTestId("composer-help-button").click();
   const guide = page.getByTestId("main-onboarding-panel");
+  await expect(guide).toContainText("/visualize");
   await expect(guide).toContainText("$ Skill shortcuts");
   await expect(guide).toContainText("Type $ to search Skills currently added and enabled in MAIN.");
   await expect(guide).toContainText("↑↓ to choose, Enter / Tab to insert, and Esc to close.");

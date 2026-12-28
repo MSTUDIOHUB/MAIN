@@ -16,6 +16,7 @@ import { runtimeV2ParallelReadCount } from "./executionText";
 import { createRuntimeV2RunnerSettlement } from "./executionRunnerIdentity";
 import { ASK_PLAN_QUESTIONS, SUBMIT_PLAN_DOCUMENT, planDocumentMessages, planDocumentTools } from "./planDocumentProtocol";
 import { createRuntimeV2PlanCollaboration } from "./planCollaboration";
+import { collaborationRole } from "./sessionCollaborationTools";
 import { requestPlanModel } from "./planProviderPort";
 import { derivePlanAdmissionRejectionRecovery, narrowedPlanSubmissionTools } from "./planProviderAdmission";
 import { executeReadOnlyPlanTool, settlePlanTool } from "./planEvidencePort";
@@ -39,7 +40,7 @@ function rulesInspection(ledger: PlanLedger): ProjectInitInspection | null {
 export async function runPlanDocumentInterview({ input, ledger, turn, run, objective }: {
   input: RuntimeV2PlanRunnerInput; ledger: PlanLedger; turn: RuntimeV2TurnIdentity; run: RuntimeV2RunIdentity; objective: string;
 }) {
-  const messages = planDocumentMessages(input.context, objective);
+  const messages = planDocumentMessages(input.context, objective, !!collaborationRole(input));
   messages.splice(1, 0, ...priorPlanConversationMessages(input.get(), turn.turnId));
   const evidence: WorkPlanRuntimeEvidence[] = [];
   const evidenceContents = new Map<string, string>();
@@ -118,7 +119,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
     if (narrowRejectionSynthesis) {
       const directive = askOnly
         ? "Use ask_plan_questions for an unresolved decision. After the user answers, summarize the requirements in chat."
-        : collaboration.activeChildCount() === 0
+        : collaborationPayload.collaborationAllowed && collaboration.activeChildCount() === 0
         ? "STOP calling discovery or subagent tools (all subagents have already completed and reports are in context). Choose only from the narrowed submission tools (ask_plan_questions or submit_plan_document)."
         : "STOP calling unadvertised tools. Use only the narrowed submission tools next.";
       if (!messages.some(message => message.role === "system" && message.content === directive)) {

@@ -165,6 +165,14 @@ export function runtimeV2CurrentToolSurfaceInstruction(
   }
   return [
     `CURRENT_TOOL_SURFACE: this decision exposes exactly ${names.length} ${names.length === 1 ? "tool" : "tools"}: ${names.join(", ")}.`,
+    names.includes("run_command") && names.includes("write_file")
+      ? [
+          "Create a file directly with write_file(path, content), including multiline JSON, scripts and fixtures.",
+          names.includes("replace_in_file") && "Edit one block with replace_in_file.",
+          names.includes("apply_patch") && "Use apply_patch for multiple edits.",
+          "Use run_command to run programs. Pass stdin in input. Avoid cat > and <<EOF.",
+        ].filter(Boolean).join(" ")
+      : "",
     names.includes("tool_search")
       ? "Call tool_search if you need specialized or MCP tools not listed above."
       : "",

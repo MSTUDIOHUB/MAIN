@@ -348,6 +348,14 @@
   background: color-mix(in srgb, var(--surface-2) 70%, transparent);
 }
 
+.canvas-note-markdown {
+  min-width: 0;
+  white-space: normal;
+  user-select: text;
+}
+.canvas-note-markdown .markdown-body > :last-child { margin-bottom: 0; }
+.canvas-note-markdown .markdown-body :is(th, td) { padding: 7px 9px; overflow-wrap: break-word; }
+
 .canvas-note-body-input {
   flex: 1 1 auto;
   width: 100%;
@@ -1855,8 +1863,10 @@
 .canvas-inspector .canvas-card-heading { justify-content: space-between; }
 .canvas-inspector-relation { border-left: 1px dashed var(--canvas-ink); padding-left: 8px; }
 .canvas-inspector h3 { font-weight: 600; font-size: 14px; }
-.canvas-inspector p { line-height: 1.65; white-space: pre-wrap; }
-.canvas-inspector span, .canvas-inspector p { color: var(--surface-text-muted); }
+.canvas-inspector > p { line-height: 1.65; white-space: pre-wrap; }
+.canvas-inspector > span, .canvas-inspector > p, .canvas-inspector > .canvas-card-heading > span { color: var(--surface-text-muted); }
+.canvas-inspector[data-kind="note"] { width: clamp(260px, 23cqw, 340px); }
+.canvas-inspector .canvas-note-markdown:not(:empty) { overflow: auto; min-height: 3em; }
 .canvas-file-drop-hint {
   pointer-events: none;
   position: absolute;

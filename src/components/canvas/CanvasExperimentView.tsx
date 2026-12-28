@@ -13,9 +13,10 @@ interface Props {
   onChange: (update: (previous: LocalGraph) => LocalGraph) => void;
   onPreview: (path: string, line?: number) => void;
   onBusy: (busy: boolean) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[]; append?: boolean }) => void;
 }
 
-export default function CanvasExperimentView({ graph, language, workspace, startScan, onChange, onPreview, onBusy }: Props) {
+export default function CanvasExperimentView({ graph, language, workspace, startScan, onChange, onPreview, onBusy, onHandOffToChat }: Props) {
   const zh = language === "zh";
   const previous = useRef<Map<string, LocalFrame>>(undefined);
   const frames = useMemo(() => evaluateCanvas(graph, previous.current), [graph]);
@@ -24,7 +25,8 @@ export default function CanvasExperimentView({ graph, language, workspace, start
     onChange(current => updateCanvasNode(current, id, patch) as LocalGraph);
   const structure = graph.nodes.find(n => n.kind === "structure");
   if (structure) return <ComputeBody frame={frames.get(structure.id)!}
-    {...{ language, workspace, startScan, onPreview, onUpdate, onBusy }} />;
+    {...{ language, workspace, startScan, onPreview, onUpdate, onBusy }}
+    onHandOffToChat={onHandOffToChat && (payload => onHandOffToChat({ ...payload, append: true }))} />;
   const impact = graph.nodes.find(n => n.kind === "impact");
   const render = (node: LocalNode) => {
     const frame = frames.get(node.id)!;

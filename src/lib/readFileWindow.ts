@@ -323,7 +323,7 @@ export function planReadFileWindowCoverage(
 }
 
 function selectExactWindowLines(
-  lines: string[],
+  lines: readonly string[],
   startLine: number,
   requestedEndLine: number,
   maxChars: number,
@@ -470,10 +470,16 @@ export function extractExactReadFileWindow(
   ) {
     return null;
   }
-  return {
-    metadata,
-    content: exactContent,
-  };
+  // Only a character window proven above to span the whole file also
+  // supplies complete lines. Keep the wire envelope and raw offsets intact.
+  if (metadata.returnedStartChar !== undefined && metadata.totalLines > 0) {
+    if (exactSourceLineRecords(exactContent).length !== metadata.totalLines) return null;
+    return {
+      metadata: { ...metadata, returnedStartLine: 1, returnedEndLine: metadata.totalLines },
+      content: exactContent,
+    };
+  }
+  return { metadata, content: exactContent };
 }
 
 /**
@@ -499,6 +505,7 @@ export function replayReadFileWindowFromResult(
   if (requestedPath && requestedPath !== cachedPath) return null;
   const normalized = normalizeWindowArgs(args, metadata.totalLines);
   if (
+    normalized.startChar !== undefined ||
     normalized.startLine < metadata.returnedStartLine ||
     normalized.requestedEndLine > metadata.returnedEndLine
   ) {
@@ -510,19 +517,24 @@ export function replayReadFileWindowFromResult(
   const expectedCachedLines =
     metadata.returnedEndLine - metadata.returnedStartLine + 1;
   if (cachedLines.length < expectedCachedLines) return null;
-  const relativeStart =
-    normalized.startLine - metadata.returnedStartLine + 1;
-  const relativeEnd =
-    normalized.requestedEndLine - metadata.returnedStartLine + 1;
-  const selected = selectExactWindowLines(
-    cachedLines,
-    relativeStart,
-    relativeEnd,
-    normalized.requestedMaxChars,
+  return formatReplayedFileLines(metadata, args,
+    cachedLines.slice(normalized.startLine - metadata.returnedStartLine,
+      normalized.requestedEndLine - metadata.returnedStartLine + 1),
   );
+}
+
+/** Lines already resolved to the requested interval, including their original line endings. */
+export function formatReplayedFileLines(
+  metadata: ReadFileWindowMetadata,
+  args: Record<string, unknown>,
+  lines: readonly string[],
+): string | null {
+  const normalized = normalizeWindowArgs(args, metadata.totalLines);
+  if (normalized.startChar !== undefined ||
+      lines.length !== normalized.requestedEndLine - normalized.startLine + 1) return null;
+  const selected = selectExactWindowLines(lines, 1, lines.length, normalized.requestedMaxChars);
   if (selected.lineTruncated) return null;
-  const returnedEndLine =
-    normalized.startLine + selected.endLine - relativeStart;
+  const returnedEndLine = normalized.startLine + selected.endLine - 1;
   const moreRequestedLines =
     returnedEndLine < normalized.requestedEndLine;
   const moreFileLines = returnedEndLine < metadata.totalLines;

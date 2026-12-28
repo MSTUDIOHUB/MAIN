@@ -101,5 +101,13 @@ for (const theme of ["light", "dark", "black"]) {
     expect(restoredThumbnail).not.toBe(livePreview);
     await previewButton.click();
     await expect(page.getByTestId("user-image-preview")).toHaveAttribute("src", restoredThumbnail);
+    await page.keyboard.press("Escape");
+    const review = page.getByTestId("open-validation-visual-canvas");
+    await expect(review).toHaveAccessibleName("查看与批注");
+    await expect(page.getByTestId("compare-validation-visual-canvas")).toHaveCount(0);
+    await review.click();
+    await expect(page.getByTestId("canvas-vv-stage-image")).toHaveAttribute("src", restoredThumbnail);
+    await page.getByTestId("return-to-conversation").click();
+    await expect(review).toBeFocused();
   });
 }

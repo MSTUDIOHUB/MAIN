@@ -4,7 +4,7 @@ import { AUTO_CHAT_WIDTH_PERCENT, normalizeChatWidth } from "../lib/chatLayout";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconCopy, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconTerminal, IconZap } from "./Icons";
+import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconCopy, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconTerminal, IconGuide, IconQueue, IconRecall } from "./Icons";
 import { collectNonForkableTurnIds, isForkableCompletedTurn } from "../lib/sessionFork";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { SessionCollaborationActions } from "./SessionCollaborationActions";
@@ -20,13 +20,16 @@ import JobListCard from "./JobListCard";
 import MarkdownRenderer from "./MarkdownRenderer";
 import StreamingCursor from "./StreamingCursor";
 import ExecutionCapsule from "./ExecutionCapsule";
+import TurnChangeEntry from "./TurnChangeEntry";
+import { readImpact } from "../lib/canvasExperiments";
+import { InlineVisual, canShowInline } from "./canvas/VisualizeWidget";
+import { hasVisualizePrefix } from "../lib/visualizeCommand";
 import CanvasAnswerCapsule from "./canvas/CanvasAnswerCapsule";
 import ValidationVisualStrip from "./ValidationVisualStrip";
 import {
   extractValidationVisualFromBlock,
   extractValidationVisualModelObservation,
   isValidationVisualSystemBlock,
-  validationVisualCanvasIdentity,
   type ValidationVisualFrame,
 } from "../lib/validationVisual";
 import { parseCanvasDocument, streamingAnswerText } from "../lib/canvasAnswerMarkdown";
@@ -1087,6 +1090,7 @@ function TurnChangesCard({
   totalExecutedEdits,
   language,
   onOpenDiff,
+  onAnalyzeImpact,
   chatFontSize,
   validationSummary,
 }: {
@@ -1101,6 +1105,7 @@ function TurnChangesCard({
   totalExecutedEdits: number;
   language: "zh" | "en";
   onOpenDiff: (taskId: number) => void;
+  onAnalyzeImpact?: (path: string) => void;
   chatFontSize?: number;
   validationSummary?: TurnValidationSummary | null;
 }) {
@@ -1193,28 +1198,8 @@ function TurnChangesCard({
       </div>
       {verification && <div className="mt-2 border-t border-[var(--surface-border-soft)] px-1.5 pt-2">{verification}</div>}
       {expanded && <div data-testid="turn-changes-details" className="mt-2.5 space-y-1.5 border-t border-[var(--surface-border-soft)] pt-2.5">
-        {entries.map((entry) => (
-          <button
-            key={`${entry.target}-${entry.taskId}`}
-            type="button"
-            onClick={() => onOpenDiff(entry.taskId)}
-            data-testid="turn-change-entry"
-            data-target={entry.target}
-            className="flex w-full items-center gap-3 rounded-lg border border-[var(--surface-border-soft)] bg-[var(--surface-2)] px-3 py-1.5 text-left transition-colors hover:border-[var(--surface-border)] hover:bg-[var(--surface-3)]"
-          >
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-[12.5px] font-medium text-[var(--surface-text-strong)]">{entry.displayTarget}</span>
-              <span className="block truncate text-[11px] text-[var(--surface-text-subtle)]">{entry.target}</span>
-            </span>
-            {entry.editCount > 1 && (
-              <span className="shrink-0 rounded-full border border-[var(--surface-border)] bg-[var(--surface-1)] px-2 py-0.5 text-[10px] text-[var(--surface-text-muted)]">
-                {language === "zh" ? `${entry.editCount} 次编辑` : `${entry.editCount} edits`}
-              </span>
-            )}
-            <span className="shrink-0 text-[11px] font-medium text-[#10b981]">+{entry.added}</span>
-            <span className="shrink-0 text-[11px] font-medium text-[#f87171]">-{entry.removed}</span>
-          </button>
-        ))}
+        {entries.map(entry => <TurnChangeEntry key={entry.target + "-" + entry.taskId} entry={entry}
+          language={language} onOpenDiff={onOpenDiff} onAnalyzeImpact={onAnalyzeImpact} />)}
       </div>}
     </div>
   );
@@ -1923,16 +1908,21 @@ function TurnActivityDisclosure({
   );
 }
 
-function canvasReplyDocument(content: string, language: "zh" | "en") {
+function canvasReplyDocument(content: string, language: "zh" | "en", requested = false) {
   // Use only the same public text segments as the transcript, never reasoning, plans or receipts.
-  if (!/present_canvas|mermaid|\|/i.test(content)) return null;
+  if (!requested && !/present_canvas|present_visual|mermaid|\|/i.test(content)) return null;
   const visible = stripLeakedReasoning(sanitizeAssistantDisplayContent(content));
   const segments = parseMessageContent(visible);
   if (segments.some(segment => segment.type === "plan")) return null;
   const markdown = segments.filter(segment => segment.type === "text")
     .map(segment => sanitizeVisibleAssistantText(segment.content)).filter(Boolean).join("\n\n");
-  const document = parseCanvasDocument(markdown, language);
+  const document = parseCanvasDocument(markdown, language, requested);
   return document.blocks.length || document.tables?.length ? document : null;
+}
+
+function inlineAnswer(document: ReturnType<typeof canvasReplyDocument>, requested: boolean) {
+  const answer = document?.blocks.length === 1 && document.blocks[0];
+  return answer && canShowInline(answer) && (requested || answer.view !== "compute") ? answer : undefined;
 }
 
 function AgentContentBlock({
@@ -1942,6 +1932,8 @@ function AgentContentBlock({
   onSaveToCanvas,
   canvasSource,
   onOpenCanvasAnswer,
+  onQuoteVisual,
+  visualizeRequested = false,
   dockedCanvas,
   canvasDocument,
   canvasPage,
@@ -1954,6 +1946,8 @@ function AgentContentBlock({
   onSaveToCanvas?: (markdown: string) => void;
   canvasSource?: import("../lib/canvasBoard").CanvasReplySource;
   onOpenCanvasAnswer?: (target: import("../lib/canvasAnswer").CanvasAnswerTarget) => void;
+  visualizeRequested?: boolean;
+  onQuoteVisual?: (source: import("../lib/canvasBoard").CanvasReplySource, snapshot: string) => void;
   dockedCanvas?: boolean;
   canvasDocument?: ReturnType<typeof canvasReplyDocument>;
   canvasPage?: string;
@@ -1971,8 +1965,10 @@ function AgentContentBlock({
   const eligible = Boolean(canvasSource && onOpenCanvasAnswer && !isDisplayingEscalationSnapshot);
   const visual = useMemo(() => {
     if (!eligible) return null;
-    return canvasDocument === undefined ? canvasReplyDocument(rawContent, language) : canvasDocument;
-  }, [eligible, canvasDocument, rawContent, language]);
+    return canvasDocument === undefined ? canvasReplyDocument(rawContent, language, visualizeRequested) : canvasDocument;
+  }, [eligible, canvasDocument, rawContent, language, visualizeRequested]);
+  const inline = inlineAnswer(visual, visualizeRequested);
+  const hasReplyCard = !!inline || (!!visual?.blocks.length && !dockedCanvas);
   const { sessionKey, turnId, messageId } = canvasSource ?? {};
   const openTable = useCallback((answer: import("../lib/canvasAnswer").CanvasAnswerTable) => {
     if (sessionKey && messageId) onOpenCanvasAnswer?.({ source: { sessionKey, turnId, messageId }, answer });
@@ -2213,47 +2209,61 @@ function AgentContentBlock({
       data-testid={blockTestId}
       data-message-id={String(block.id)}
       data-turn-id={block.turnId || undefined}
-      className={`${isAssistantUpdate ? "mt-3" : "mt-4"} flex w-full min-w-0 items-start justify-start gap-3`}
+      className={`${isAssistantUpdate ? "mt-3" : "mt-4"} w-full min-w-0 items-start gap-x-3 ${hasReplyCard ? "grid grid-cols-[auto_minmax(0,1fr)]" : "flex"}`}
     >
-      <div className="mt-1 flex w-6 flex-shrink-0 items-center justify-center">
-        <IconLogoM
-          className={
+      {(!hasReplyCard || displaySourceContent.trim() || lastFailedAttempt) && <>
+        <div className="mt-1 flex w-6 flex-shrink-0 items-center justify-center">
+          <IconLogoM
+            className={
+              isAssistantUpdate
+                ? "theme-text h-5 w-5 opacity-85"
+                : "theme-text h-6 w-6 drop-shadow-[0_0_8px_var(--accent-subtle)]"
+            }
+          />
+        </div>
+        <div
+          className={`chat-agent-content min-w-0 flex-1 px-2 ${
             isAssistantUpdate
-              ? "theme-text h-5 w-5 opacity-85"
-              : "theme-text h-6 w-6 drop-shadow-[0_0_8px_var(--accent-subtle)]"
-          }
-        />
-      </div>
-      <div
-        className={`chat-agent-content min-w-0 flex-1 px-2 ${
-          isAssistantUpdate
-            ? "my-0.5 py-0.5 text-[var(--surface-text-muted)]"
-            : "my-1 py-1 text-[#e4e4e7]"
-        }`}
-        style={{ fontSize: `${chatFontSize}px` }}
-      >
-        {innerBody}
-        {!!visual?.blocks.length && !dockedCanvas && <CanvasAnswerCapsule
+              ? "my-0.5 py-0.5 text-[var(--surface-text-muted)]"
+              : "my-1 py-1 text-[#e4e4e7]"
+          }`}
+          style={{ fontSize: `${chatFontSize}px` }}
+        >
+          {innerBody}
+          {eligible && visualizeRequested && !visual && /^(?:`{3,}|~{3,})(?:present_canvas|present_visual|html|json)\b/im.test(displaySourceContent) &&
+            <small className="vz-fallback" data-testid="visualize-incomplete">
+              {language === "zh" ? "Visualize 没有识别到完整的交互内容。可用 /可视化 重新请求一张原生图表或一组试算。"
+                : "Visualize could not read a complete interactive block. Try /visualize with one native chart or calculation."}
+            </small>}
+          {onSaveToCanvas && !activeCanvasBlockId && displaySourceContent.trim() && <button
+            type="button"
+            className="canvas-add-reply"
+            onClick={() => {
+              const markdown = parseMessageContent(displaySourceContent)
+                .filter(segment => segment.type === "text")
+                .map(segment => sanitizeVisibleAssistantText(segment.content))
+                .filter(Boolean)
+                .join("\n\n")
+                .trim();
+              if (markdown) onSaveToCanvas(markdown);
+            }}
+          >
+            {visual ? (language === "en" ? "Save reply text" : "保存回复正文")
+              : (language === "en" ? "Add to canvas" : "加入画布")}
+          </button>}
+        </div>
+      </>}
+      {hasReplyCard && <div className="chat-canvas-card col-span-full">
+        {inline && <div hidden={!!activeCanvasBlockId}>
+          <InlineVisual key={JSON.stringify([sessionKey, turnId, messageId, inline.id])} initial={inline} language={language}
+            onQuote={snapshot => onQuoteVisual?.(canvasSource, snapshot)}
+            onOpen={answer => onOpenCanvasAnswer({ source: canvasSource, answer })} />
+        </div>}
+        {!!visual?.blocks.length && (!inline || activeCanvasBlockId) && !dockedCanvas && <CanvasAnswerCapsule
           blocks={visual.blocks} source={canvasSource} language={language} onOpen={onOpenCanvasAnswer}
           currentId={canvasPage} onPage={onCanvasPage} activeId={activeCanvasBlockId}
         />}
-        {onSaveToCanvas && !activeCanvasBlockId && displaySourceContent.trim() && <button
-          type="button"
-          className="canvas-add-reply"
-          onClick={() => {
-            const markdown = parseMessageContent(displaySourceContent)
-              .filter(segment => segment.type === "text")
-              .map(segment => sanitizeVisibleAssistantText(segment.content))
-              .filter(Boolean)
-              .join("\n\n")
-              .trim();
-            if (markdown) onSaveToCanvas(markdown);
-          }}
-        >
-          {visual ? (language === "en" ? "Save reply text" : "保存回复正文")
-            : (language === "en" ? "Add to canvas" : "加入画布")}
-        </button>}
-      </div>
+      </div>}
     </div>
   );
 }
@@ -2488,6 +2498,8 @@ export default function ChatArea({
   canvasDraft,
   onSaveCanvasReply,
   onOpenCanvasAnswer,
+  onRefreshCanvasScreenshots,
+  onQuoteVisual,
   onChatNeedsAttention,
   canvasReturn,
   activeCanvasAnswer,
@@ -3262,8 +3274,9 @@ export default function ChatArea({
     return finals;
   }, [activeSessionKey, groupedTurns, onOpenCanvasAnswer]);
   const lastCanvasBlock = canvasFinals.get(lastGroup?.turn?.id);
+  const latestRequested = hasVisualizePrefix(lastGroup?.turn?.userPrompt || "");
   const recentVisual = useMemo(() => lastCanvasBlock
-    ? canvasReplyDocument(String(lastCanvasBlock.content || ""), language) : null, [lastCanvasBlock, language]);
+    ? canvasReplyDocument(String(lastCanvasBlock.content || ""), language, latestRequested) : null, [lastCanvasBlock, language, latestRequested]);
   const [dismissedVisual, setDismissedVisual] = useState("");
   const visualKey = lastCanvasBlock && JSON.stringify([activeSessionKey, lastCanvasBlock.turnId, String(lastCanvasBlock.id)]);
   // Preserve the chosen page when the card is opened or moved back to the reply.
@@ -3272,7 +3285,7 @@ export default function ChatArea({
   const selectVisualPage = useCallback((id: string) => setVisualPage({ key: visualKey, id }), [visualKey]);
   // Keep one card in the transcript flow. Moving it in and out on scroll changes
   // the scroll range and WebKit can clamp the viewport before it reaches the end.
-  const dockedCanvas = Boolean(recentVisual?.blocks.length && !canvasMode && !shouldShowMainCapsule && !pendingRunDecision &&
+  const dockedCanvas = Boolean(recentVisual?.blocks.length && !inlineAnswer(recentVisual, latestRequested) && !canvasMode && !shouldShowMainCapsule && !pendingRunDecision &&
     !isStreaming && dismissedVisual !== visualKey);
   const openVisual = useCallback((target) => {
     setDismissedVisual(JSON.stringify([target.source.sessionKey, target.source.turnId, target.source.messageId]));
@@ -3293,9 +3306,12 @@ export default function ChatArea({
       pauseAutoScrollUntilRef.current = performance.now() + 250;
       const table = Array.from(target.querySelectorAll<HTMLButtonElement>("[data-testid=markdown-table-canvas]"))
         .find(button => button.dataset.blockId === canvasReturn.answer.id);
-      const trigger = table
+      const compare = canvasReturn.answer.view === "validation_visual" && canvasReturn.answer.initialMode === "compare"
+        ? target.querySelector<HTMLButtonElement>("[data-testid=compare-validation-visual-canvas]") : null;
+      const trigger = table ?? compare
         ?? target.querySelector<HTMLButtonElement>("[data-testid=open-canvas-answer]")
-        ?? target.querySelector<HTMLButtonElement>("[data-testid=open-validation-visual-canvas]");
+        ?? target.querySelector<HTMLButtonElement>("[data-testid=open-validation-visual-canvas]")
+        ?? target.querySelector<HTMLButtonElement>("[data-testid=turn-change-impact]");
       (table ?? target).scrollIntoView({ block: "center" });
       trigger?.focus({ preventScroll: true });
     });
@@ -3422,7 +3438,6 @@ export default function ChatArea({
     turnValidationVisuals?: {
       readonly entries: readonly { readonly blockIndex: number; readonly frame: ValidationVisualFrame }[];
       readonly lastBlockIndex: number;
-      readonly openInCanvas?: (selectedFrameId: string) => void;
     },
   ) => {
     if (block.type === "user") {
@@ -3463,8 +3478,16 @@ export default function ChatArea({
       const visualContextProgress = hasImageContext
         ? visualContextProgressByTurnId.get(String(block.turnId || ""))
         : null;
+      const queued = ownerTurn && queuedTurnIds.has(ownerTurn.id);
       const bubble = (
-          <div className="theme-subtle-bg theme-subtle-border min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border p-4">
+          <div data-testid={queued ? "turn-state-anchor" : undefined}
+            className={queued ? "queued-user-message" : "theme-subtle-bg theme-subtle-border min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border p-4"}>
+            {queued && (
+              <span className="queued-user-status">
+                <IconQueue className="size-3.5" aria-hidden="true" />
+                {language === "en" ? "Queued" : "已排队"}
+              </span>
+            )}
             {block.runtimeGuidance?.id && (
               <div
                 data-testid="runtime-guidance-record"
@@ -3472,7 +3495,7 @@ export default function ChatArea({
                 className="mb-2 flex items-center justify-end gap-1.5 text-[10px] font-semibold"
                 style={{ color: "var(--surface-text-muted)" }}
               >
-                <IconZap className="h-3 w-3" />
+                <IconGuide className="size-3.5" aria-hidden="true" />
                 {(!guidanceDelivery || guidanceDelivery === "waiting")
                   ? (language === "en" ? "Waiting to guide this turn" : "等待引导本回合")
                   : guidanceDelivery === "unapplied"
@@ -3482,10 +3505,11 @@ export default function ChatArea({
                   <button
                     type="button"
                     data-testid="restore-unapplied-guidance"
-                    className="ml-2 rounded border px-1.5 py-0.5"
+                    className="ml-1 inline-flex items-center gap-1 rounded-md border px-2 py-1"
                     style={{ borderColor: "var(--surface-border)", color: "var(--surface-text)" }}
                     onClick={() => restoreComposerDraft.current?.(block.content)}
                   >
+                    <IconRecall className="size-3.5" aria-hidden="true" />
                     {language === "en" ? "Restore to composer" : "恢复到输入框"}
                   </button>
                 )}
@@ -3545,22 +3569,18 @@ export default function ChatArea({
         if (turnValidationVisuals && turnValidationVisuals.entries.length > 0) {
           if (index !== turnValidationVisuals.lastBlockIndex) return null;
           const frames = turnValidationVisuals.entries.map((entry) => entry.frame);
-          const { messageId } = validationVisualCanvasIdentity(block.turnId, frames);
-          const activeBlockId =
-            activeCanvasAnswer?.source.turnId === block.turnId &&
-            activeCanvasAnswer?.source.messageId === messageId
-              ? activeCanvasAnswer.answer.id
-              : undefined;
           return (
             <ValidationVisualStrip
-              key={`validation-visual-${block.turnId || block.id}-${frames.length}`}
-              turnId={block.turnId}
+              key={`validation-visual-${activeSessionKey}-${ownerTurn?.id || block.id}`}
+              sessionKey={activeSessionKey}
+              turnId={ownerTurn?.id ?? block.turnId}
               frames={frames}
               language={language}
               workspace={currentWorkspace}
-              activeCanvasBlockId={activeBlockId}
+              activeTarget={activeCanvasAnswer}
               onPreviewImage={(item) => setPreviewImageItem(item)}
-              onOpenInCanvas={turnValidationVisuals.openInCanvas}
+              onOpenInCanvas={onOpenCanvasAnswer && activeSessionKey ? openVisual : undefined}
+              onRefresh={onRefreshCanvasScreenshots}
             />
           );
         }
@@ -3752,6 +3772,9 @@ export default function ChatArea({
             ? { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) }
             : undefined}
           onOpenCanvasAnswer={onOpenCanvasAnswer ? openVisual : undefined}
+          onQuoteVisual={onQuoteVisual}
+          visualizeRequested={block === lastCanvasBlock ? latestRequested : !!canvasFinals.get(block.turnId) &&
+            hasVisualizePrefix(conversationTurns.find(turn => turn.id === block.turnId)?.userPrompt || "")}
           dockedCanvas={dockedCanvas && block === lastCanvasBlock}
           canvasDocument={block === lastCanvasBlock ? recentVisual : undefined}
           canvasPage={block === lastCanvasBlock ? currentVisualId : undefined}
@@ -3775,7 +3798,6 @@ export default function ChatArea({
     turnValidationVisuals?: {
       readonly entries: readonly { readonly blockIndex: number; readonly frame: ValidationVisualFrame }[];
       readonly lastBlockIndex: number;
-      readonly openInCanvas?: (selectedFrameId: string) => void;
     },
   ) => {
     if (item.kind === "operationCluster") {
@@ -3874,10 +3896,8 @@ export default function ChatArea({
       language,
       planContext: turnIsQueued ? undefined : turnCheckpointAggregate,
       statusLabel: turnIsQueued ? (language === "en" ? "Queued" : "已排队") : copy.turnStatusLabels[turn.status] || turn.status,
-      // A workspace submission is always a durable Turn. Keep its title,
-      // lifecycle, and timer visible even when intent resolution says respond.
-      // Only global chat uses the anchorless continuous transcript.
-      showStateAnchorOverride: !isGlobalChat,
+      // A waiting message carries its own status until its Turn starts.
+      showStateAnchorOverride: !isGlobalChat && !turnIsQueued,
     });
     // Compatibility: persisted `collapsed` now projects to process-only collapse.
     // The user request and final assistant response remain part of the continuous flow.
@@ -4032,33 +4052,6 @@ export default function ChatArea({
       ? {
           entries: turnValidationVisualEntries,
           lastBlockIndex: turnValidationVisualEntries[turnValidationVisualEntries.length - 1].blockIndex,
-          openInCanvas: onOpenCanvasAnswer && activeSessionKey
-            ? (selectedFrameId: string) => {
-                const frames = turnValidationVisualEntries.map((item) => item.frame);
-                const selected = frames.find((item) => item.id === selectedFrameId) ?? frames[frames.length - 1];
-                const { messageId, blockId } = validationVisualCanvasIdentity(turn.id, frames);
-                openVisual({
-                  source: { sessionKey: activeSessionKey, turnId: turn.id, messageId },
-                  answer: {
-                    id: blockId,
-                    view: "validation_visual",
-                    title: frames.length > 1
-                      ? (language === "zh" ? `验证截图 (${frames.length})` : `Validation Screenshots (${frames.length})`)
-                      : selected.evidence.title,
-                    summary: selected.evidence.summary,
-                    frames: frames.map((item) => ({
-                      id: item.id,
-                      evidence: item.evidence,
-                      ...(item.previewDataUrl ? { previewDataUrl: item.previewDataUrl } : {}),
-                      ...(item.thumbnailDataUrl ? { thumbnailDataUrl: item.thumbnailDataUrl } : {}),
-                      ...(item.modelObservation ? { modelObservation: item.modelObservation } : {}),
-                    })),
-                    initialFrameId: selected.id,
-                    language,
-                  },
-                });
-              }
-            : undefined,
         }
       : undefined;
     const publicTurnUpdates = [
@@ -4475,7 +4468,7 @@ export default function ChatArea({
         }}
         data-turn-id={turn.id}
         data-turn-presentation={turnPresentation.kind}
-        className="group/turn py-3"
+        className={turnIsQueued ? "group/turn queued-user-turn" : "group/turn py-3"}
       >
         {turnPresentation.showStateAnchor && (
           <div
@@ -4644,6 +4637,16 @@ export default function ChatArea({
               totalExecutedEdits={totalExecutedEdits}
               language={language}
               onOpenDiff={openDiffForTask}
+              onAnalyzeImpact={!isGlobalChat && onOpenCanvasAnswer && activeSessionKey &&
+                (isConversationTurnRuntimeClosed(turn.runtimeOutcome) || ["done", "completed_with_changes", "success", "error", "failed"].includes(turn.status))
+                ? (path: string) => {
+                  const graph = readImpact({ path }, language);
+                  const entry = turnChangeEntries.find(item => item.target === path);
+                  if (graph && entry) openVisual({
+                    source: { sessionKey: activeSessionKey, turnId: turn.id, messageId: "change-" + entry.taskId },
+                    answer: { id: "impact-" + entry.taskId, view: "impact", title: path.split("/").pop() || path, graph },
+                  });
+                } : undefined}
               chatFontSize={resolvedTurnProcessFontSize}
               validationSummary={turnValidationSummary}
             />
@@ -4732,7 +4735,7 @@ export default function ChatArea({
             </div>
           );
         })()}
-        {shouldRenderTurnBoundary(index, groupedTurns.length) && (
+        {!turnIsQueued && shouldRenderTurnBoundary(index, groupedTurns.length) && (
           <div
             data-testid="turn-boundary-divider"
             data-after-turn-id={turn.id}
@@ -5181,13 +5184,18 @@ export default function ChatArea({
       }
       needsLayout ||= entries.some(entry => entry.target !== history);
       if (frame) return;
+      // Scrolling alone doesn't resize observed boxes. Follow new lines before
+      // paint so the latest one never slips underneath the composer or queue.
+      if (!needsLayout && !retainedHeight) {
+        followTranscriptTail();
+        return;
+      }
       frame = window.requestAnimationFrame(() => {
         frame = 0;
         if (history && retainedHeight && history.style.minHeight !== `${retainedHeight}px`) {
           history.style.minHeight = `${retainedHeight}px`;
         }
         if (needsLayout) updateLayout();
-        else followTranscriptTail();
         needsLayout = false;
       });
     });
@@ -5319,7 +5327,8 @@ export default function ChatArea({
             </div>
           )
         ) : (
-          <div ref={chatHistoryRef} className="main-conversation-body chat-content-width space-y-5">
+          <div ref={chatHistoryRef} className="main-conversation-body chat-content-width space-y-5"
+            style={{ "--chat-font-size": `${resolvedChatFontSize}px` } as React.CSSProperties}>
             {forkedFrom && (
               <div data-testid="session-fork-banner" className="session-fork-banner">
                 <IconFork aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />

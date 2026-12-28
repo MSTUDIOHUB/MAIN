@@ -190,7 +190,11 @@ export function acceptWorkspaceComposerInstruction<TAcceptance>(
         snapshot: input.intentSnapshot,
       })
     : undefined;
-  const dispatchHints = collaborate ? { ...hints, sessionCollaboration: true } : hints;
+  // A restored or programmatic snapshot may predate the mutually exclusive
+  // chips. Preserve explicit planning without starting an execution batch.
+  const plan = hints?.explicitIntent === "plan" || hints?.resolvedIntent === "plan" ||
+    parseMainIntentShortcutForMode(text, input.intentSnapshot?.mainModeKey ?? "main_mode")?.intent === "plan";
+  const dispatchHints = collaborate && !plan ? { ...hints, sessionCollaboration: true } : hints;
   return input.acceptWorkspaceInstruction({
     text: resolveComposerSubmissionText(text, input.intentSnapshot, input.language),
     ...(input.images?.length ? { images: [...input.images] } : {}),

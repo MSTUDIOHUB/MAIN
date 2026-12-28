@@ -74,6 +74,45 @@ test("one old checklist follows actual reads, file writes and the latest compile
   assert.equal(runtime.deriveExplicitRuntimeV2TurnTasks(replay)[0].status, "in_progress");
 });
 
+test("revising the checklist preserves the same inspection's proven read batch across restore", () => {
+  const f = start();
+  const inspect = { id: "inspect", title: "Locate the missing output", kind: "inspect", status: "in_progress" };
+  const change = { id: "edit", title: "Correct the exporter", kind: "change", status: "pending" };
+  const read = checklist(f, [inspect, change]);
+  read(0);
+  read(1);
+  assert.equal(statuses(f.state)[0], "completed");
+  for (const path of targets) {
+    f.execute("update_tasks", { tasks: [{ ...change, targets: [path] }, { ...inspect, status: "completed" }] });
+    f.edit(path, hash("a"));
+    assert.equal(statuses(runtime.replayRuntimeV2Events(f.state.events))[1], "completed");
+  }
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+});
+
+test("a checklist claim cannot replace missing reads or inherit them after changing or reopening a step", () => {
+  const inspect = { id: "inspect", title: "Identify inputs", kind: "inspect", status: "in_progress" };
+  const done = { ...inspect, status: "completed" };
+  for (const interruption of [
+    null, { ...done, id: "another" }, { ...done, title: "New scope" }, { ...done, kind: "change" },
+    { ...done, targets: ["other.txt"] }, { ...done, command: "npm test" }, { ...done, status: "blocked" }, inspect,
+  ]) {
+    const f = start();
+    const read = checklist(f, [inspect]);
+    read(0);
+    if (interruption) {
+      read(1);
+      f.execute("update_tasks", { tasks: [interruption] });
+    }
+    f.execute("update_tasks", { tasks: [done] });
+    assert.notEqual(statuses(f.state)[0], "completed", JSON.stringify(interruption));
+    if (!interruption) {
+      read(1);
+      assert.notEqual(statuses(f.state)[0], "completed", "a late read cannot backfill a prior revision");
+    }
+  }
+});
+
 test("the model learns about automatic Unity compilation before it selects contract checks", () => {
   const guide = load("src/store/runtimeV2/executionEditorGuidance.ts").runtimeV2ExecutionEditorGuidance;
   const f = start();

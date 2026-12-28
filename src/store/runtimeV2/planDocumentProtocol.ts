@@ -20,13 +20,13 @@ export function planDocumentTools(context: RuntimeV2SubmissionContext): ToolDefi
   return [...planModelToolCandidates(context), PLAN_QUESTION_TOOL, ...(interview ? [] : [submit])];
 }
 
-export function planDocumentMessages(context: RuntimeV2SubmissionContext, objective: string): AgentMessage[] {
+export function planDocumentMessages(context: RuntimeV2SubmissionContext, objective: string, sessionCollaboration = false): AgentMessage[] {
   const rules = context.planPurpose === "rules";
   const grillMode = Boolean(context.planInterviewMode);
   const interview = context.planInterviewMode === "grill" && !context.planPurpose;
   const interviewOptional = !rules && !grillMode && !context.planPurpose;
   const collaborationRequirement = context.turnInputContextSignals?.subagentRequirement;
-  const collaborationGuidance = buildSubagentDelegationGuidance({
+  const collaborationGuidance = sessionCollaboration ? "" : buildSubagentDelegationGuidance({
     preference: collaborationRequirement === "required" ? "allowed" : context.turnInputContextSignals?.subagentPreference ?? "unspecified",
     requirement: collaborationRequirement,
     language: context.phaseLanguage,

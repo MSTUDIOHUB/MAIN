@@ -1,8 +1,9 @@
+import { runtimeV2MaterializedSourceCoversMutation } from "./correctiveMutationPolicy";
 import { bindMainLaunch } from "./executionMainPolicy";
 import { bindSessionDraft, refreshSessionActions } from "./sessionWork";
 import { collaborationRole } from "./sessionCollaborationTools";
 import { activeCollaboration, COORDINATE_SESSIONS, hasOutstandingSessionWork } from "../../lib/sessionCollaboration";
-import { runtimeV2ProviderOmittedKnowledgeCanReplay } from "./providerReadReceipts";
+import { runtimeV2ProviderCachedPageAlreadyVisible, runtimeV2ProviderOmittedKnowledgeCanReplay } from "./providerReadReceipts";
 import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
 import { runtimeV2ContractSlotForCall, runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
 import { parseSourceNavigationReceipt } from "../../lib/sourceNavigation";
@@ -40,8 +41,6 @@ import {
   boundRuntimeV2ProviderToolCalls,
   completedRuntimeV2ProviderToolCallIdentities,
   runtimeV2ProviderCachedReadCanReplay,
-  runtimeV2ProviderCoveredSourceReplayIsClosed,
-  runtimeV2ProviderReadIsMaterialized,
   runtimeV2ProviderReusableReadReceipt,
   runtimeV2ProviderToolCallIdentity,
   scopeRuntimeV2ProviderToolCallIds,
@@ -381,6 +380,11 @@ export function createRuntimeV2ProviderPort(
             providerEffectFacts.rejectedActionIdentities,
           );
           for (const call of schedulingCalls) {
+            const identity = runtimeV2ProviderToolCallIdentity(call);
+            if (providerEffectFacts.replayRepairableActions?.has(identity) && runtimeV2MaterializedSourceCoversMutation({
+              toolName: call.name, args: call.arguments, workspace: input.context.runWorkspace,
+              sourceCoverage: input.live.latestProviderRequestSourceCoverage,
+            })) rejectedIdentities.delete(identity);
             if (call.name === COORDINATE_SESSIONS) refreshSessionActions(input, call, completedIdentities, rejectedIdentities);
             if (call.name === WAIT_COMMAND_JOB) {
               rejectedIdentities.delete(runtimeV2ProviderToolCallIdentity(call));
@@ -397,18 +401,10 @@ export function createRuntimeV2ProviderPort(
           }
           for (const call of schedulingCalls) {
             const identity = runtimeV2ProviderToolCallIdentity(call);
-            if (
-              coveredReadReceipts.has(identity) &&
-              runtimeV2ProviderReadIsMaterialized(
-                call,
-                input.live.latestProviderRequestSourceCoverage,
-              ) &&
-              runtimeV2ProviderCoveredSourceReplayIsClosed(
-                call,
-                input.live.messages,
-                providerEffectFacts,
-              )
-            ) {
+            if (runtimeV2ProviderCachedPageAlreadyVisible(
+              call, coveredReadReceipts.get(identity), input.live.messages, providerEffectFacts,
+              input.live.latestProviderRequestSourceCoverage, input.context.runWorkspace, input.live.latestProviderRequestCharacterPages,
+            )) {
               rejectedIdentities.add(identity);
               sourceAlreadyVisibleIdentities.add(identity);
             }

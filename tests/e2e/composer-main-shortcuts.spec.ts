@@ -280,7 +280,7 @@ test("composer keeps a two-line minimum height and grows until it scrolls", asyn
   await page.goto("/?e2eScenario=composer-main-shortcuts");
 
   const textarea = page.getByTestId("composer-textarea");
-  await expect(textarea).toHaveAttribute("placeholder", "输入需求，/ 选择计划或规则，# 选择资料...");
+  await expect(textarea).toHaveAttribute("placeholder", "输入需求，/ 选择可视化、计划或规则，# 选择资料...");
 
   const initialBox = await textarea.boundingBox();
   const lineHeight = await textarea.evaluate(node => parseFloat(getComputedStyle(node).lineHeight));
@@ -415,7 +415,7 @@ test("MAIN shortcut order, keyboard selection, and labels stay aligned", async (
     .locator("[data-testid^='main-shortcut-item-']")
     .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-testid")));
   expect(shortcutIds).toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules",
-    "main-shortcut-item-collaborate"]);
+    "main-shortcut-item-collaborate", "main-shortcut-item-visualize"]);
 
   await page.keyboard.press("Enter");
 
@@ -425,6 +425,47 @@ test("MAIN shortcut order, keyboard selection, and labels stay aligned", async (
     )
     .toBe("plan");
   await expect(textarea).toHaveValue("");
+});
+
+test("visualize completes a project prompt in place and preserves its original submission", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  const textarea = page.getByTestId("composer-textarea");
+  await textarea.fill("解释抛物线");
+  await textarea.press("Home");
+  await page.keyboard.type("/VIS");
+  const option = page.getByTestId("main-shortcut-item-visualize");
+  await expect(option.getByText("/可视化", { exact: true })).toBeVisible();
+  await textarea.press("Tab");
+  await expect(textarea).toHaveValue("/可视化 解释抛物线");
+  await page.keyboard.insertText("用图形");
+  const prompt = "/可视化 用图形解释抛物线";
+  await expect(textarea).toHaveValue(prompt);
+  await expect(option).toHaveCount(0);
+  await textarea.press("Enter");
+  await expect.poll(() => page.evaluate(text => {
+    const sessions = (window as any).__WORKSPACE_ADMISSION_E2E__.savedSessions;
+    const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])
+      .find(candidate => candidate.instruction.payload.text === text);
+    return entry?.instruction.payload.dispatchHints;
+  }, prompt)).toEqual({ subagentPreference: "unspecified" });
+});
+
+test("visualize also completes in global chat without selecting a workflow mode", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  await page.getByTitle("新建聊天", { exact: true }).click();
+  await page.getByRole("button", { name: "系统设置", exact: true }).click();
+  await page.getByTestId("settings-tab-general").click();
+  await page.locator("select").filter({ has: page.locator('option[value="en"]') }).selectOption("en");
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  const textarea = page.getByTestId("composer-textarea");
+  const option = page.getByTestId("main-shortcut-item-visualize");
+  await textarea.fill("Explain /可视化");
+  await expect(option).toHaveCount(0);
+  await textarea.fill("/可视");
+  await option.getByText("/visualize", { exact: true }).click();
+  await expect(textarea).toHaveValue("/visualize ");
+  await expect(textarea).toBeFocused();
+  await expect(page.locator("[data-testid^='composer-mode-chip-']")).toHaveCount(0);
 });
 
 for (const { language, query, command, alias, request } of [

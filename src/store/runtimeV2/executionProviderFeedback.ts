@@ -71,7 +71,7 @@ export function runtimeV2RepeatedActionFeedback(
     return [
       `SOURCE_ALREADY_VISIBLE: read_file${readTarget ? ` on ${JSON.stringify(readTarget)}` : ""} requested a same-version source range that is already visible in this request.`,
       "effect: none",
-      "next: use the already visible current source directly to apply the next edit (e.g. replace_in_file), or read another uncovered file or line range.",
+      "next: use the visible result, or continue at nextStartLine or nextStartChar for missing content. Only [editable_source_v1] ranges support edits.",
     ].join("\n");
   }
   const completed = input.reason === "already_completed";

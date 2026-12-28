@@ -71,7 +71,7 @@ export default function MainOnboardingPanel({
           {
             label: "Commands",
             title: "/ Slash commands",
-            description: "Use /plan to investigate, confirm choices, and save a plan. Use /rules to draft and review AGENTS.md before saving.",
+            description: "Start with /visualize and a space to request an interactive chart or demo. Use /plan to review a plan or /rules to draft AGENTS.md.",
           },
           {
             label: "Context",
@@ -108,7 +108,7 @@ export default function MainOnboardingPanel({
           {
             label: "命令",
             title: "/ 斜杠命令",
-            description: "使用 /计划 调查需求、确认选择并保存计划文档；使用 /规则 起草 AGENTS.md，编辑和审阅后再保存。",
+            description: "用 /可视化 或 /visualize 加空格开头，请求交互图表或演示。用 /计划 调查并审阅计划，用 /规则 起草和审阅 AGENTS.md。",
           },
           {
             label: "上下文",

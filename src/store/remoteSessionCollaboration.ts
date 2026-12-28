@@ -1,6 +1,6 @@
 import type { AppState, Session } from "./useAppStore";
 import type { RemoteCollaboration, RemoteMemberPreview } from "../lib/remoteControl/protocol";
-import { activeCollaboration, remainingChangeTask, unreviewedSessionDrafts } from "../lib/sessionCollaboration";
+import { activeCollaboration, planningSessionTurn, remainingChangeTask, unreviewedSessionDrafts } from "../lib/sessionCollaboration";
 import { collaborationGroups, latestCollaborationBatches, findAssignment, memberState,
   type SessionWithAssignment } from "./sessionCollaborationView";
 import { getCapsuleLiveActivitySnapshot } from "../lib/capsuleLiveActivity";
@@ -58,6 +58,8 @@ export function projectRemoteSessionList(store: AppState, workspace: string, sel
     }
     const collaboration: RemoteCollaboration = {
       ...(foreground && { active: !!current, temporary: !!parent.recordingDisabled || !store.config.sessionRecordingEnabled,
+        ...((foreground.isGenerating || foreground.agentStatus === "running" || foreground.activeActionRequest) &&
+          planningSessionTurn(foreground, foreground.currentTurnId) && { planning: true }),
         resume: resumeInfo(foreground), approvals }),
       members: members.map(member => {
         const link = member.collaborationMember;

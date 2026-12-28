@@ -1,0 +1,65 @@
+.vz-inline, .vz-board, .vz-preview {
+  min-width: 0;
+  color: var(--surface-text);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: left;
+  container-type: inline-size;
+}
+.vz-inline, .vz-preview {
+  background: var(--surface-elevated);
+  border: 1px solid var(--surface-border);
+  border-radius: 16px;
+  padding: 14px;
+  margin: 12px 0 6px;
+}
+.vz-inline {
+  background: var(--surface-2);
+  padding: 16px;
+  font-size: inherit;
+}
+.vz-inline .vz-actions button { min-height: var(--capsule-action); }
+.vz-inline .vz-head button { min-height: var(--capsule-hit); }
+.vz-inline button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.vz-inline .vz-head, .vz-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.vz-head { margin-bottom: 12px; }
+.vz-head > svg { color: var(--accent-light); flex-shrink: 0; }
+.vz-head strong { font-size: 14px; font-weight: 600; flex: 1; overflow-wrap: anywhere; }
+.vz-inline > p { margin: 0 0 12px; color: var(--surface-text-muted); }
+.vz-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  border-top: 1px solid var(--surface-border-soft);
+  margin-top: 12px;
+  padding-top: 10px;
+}
+.vz-actions small, .vz-custom small { color: var(--surface-text-muted); font-size: 11px; margin-right: auto; }
+.vz-head button, .vz-actions button, .vz-custom button {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.vz-actions button:not(.theme-plan-primary):hover, .vz-head button:hover, .vz-custom button:hover { background: var(--surface-3); }
+.vz-preview { max-width: 920px; margin: auto; }
+.vz-fallback { display: block; color: var(--surface-text-muted); margin-top: 8px; }
+.vz-board { min-height: 0; overflow: auto; flex: 1; padding: 0 12px 8px; }
+.vz-custom iframe { display: block; width: 100%; border: 0; color-scheme: normal; }
+.vz-custom iframe[hidden] { display: none; }
+.vz-custom [role=alert] { padding: 10px; border-radius: 8px; background: var(--surface-2); }
+.vz-custom pre { font-size: 12px; overflow: auto; white-space: pre-wrap; max-height: 240px; }
+.vz-calc { display: grid; gap: 6px; }
+.vz-calc label { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px; padding: 7px 10px; border-radius: 8px; background: var(--surface-2); overflow-wrap: anywhere; }
+.vz-calc input { grid-column: span 2; width: 100%; accent-color: var(--accent); cursor: pointer; }
+.vz-calc output { font-variant-numeric: tabular-nums; font-weight: 600; }
+.vz-calc output[data-bool=true] {color: color-mix(in srgb,#10b981 70%,var(--surface-text));}
+.vz-calc output[data-error=true], .vz-calc output[data-bool=false] {color: color-mix(in srgb,#ef4444 70%,var(--surface-text));}
+@container (max-width: 355px) { .vz-actions small { flex-basis: 100%; } }

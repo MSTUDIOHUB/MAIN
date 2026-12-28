@@ -21,40 +21,43 @@ async function loadCloudProtocolModule(sourcePath = path.join(workspaceRoot, "sr
   }).outputText;
 
   const module = { exports: {} };
-  const runtimeRequire = (specifier) => {
-    if (specifier.startsWith(".")) {
-      const basePath = path.resolve(path.dirname(sourcePath), specifier);
-      const candidates = [
-        basePath,
-        `${basePath}.ts`,
-        `${basePath}.tsx`,
-        path.join(basePath, "index.ts"),
-      ];
+  const makeRequire = (fromPath) => {
+    const fromRequire = createRequire(fromPath);
+    return (specifier) => {
+      if (specifier.startsWith(".")) {
+        const basePath = path.resolve(path.dirname(fromPath), specifier);
+        const candidates = [
+          basePath,
+          `${basePath}.ts`,
+          `${basePath}.tsx`,
+          path.join(basePath, "index.ts"),
+        ];
 
-      for (const candidate of candidates) {
-        if (!require("node:fs").existsSync(candidate)) continue;
-        if (candidate.endsWith(".ts") || candidate.endsWith(".tsx")) {
-          const nestedSource = require("node:fs").readFileSync(candidate, "utf8");
-          const nestedTranspiled = ts.transpileModule(nestedSource, {
-            compilerOptions: {
-              module: ts.ModuleKind.CommonJS,
-              target: ts.ScriptTarget.ES2020,
-            },
-            fileName: candidate,
-          }).outputText;
-          const nestedModule = { exports: {} };
-          const nestedFactory = new Function("exports", "module", "require", nestedTranspiled);
-          nestedFactory(nestedModule.exports, nestedModule, runtimeRequire);
-          return nestedModule.exports;
+        for (const candidate of candidates) {
+          if (!require("node:fs").existsSync(candidate)) continue;
+          if (candidate.endsWith(".ts") || candidate.endsWith(".tsx")) {
+            const nestedSource = require("node:fs").readFileSync(candidate, "utf8");
+            const nestedTranspiled = ts.transpileModule(nestedSource, {
+              compilerOptions: {
+                module: ts.ModuleKind.CommonJS,
+                target: ts.ScriptTarget.ES2020,
+              },
+              fileName: candidate,
+            }).outputText;
+            const nestedModule = { exports: {} };
+            const nestedFactory = new Function("exports", "module", "require", nestedTranspiled);
+            nestedFactory(nestedModule.exports, nestedModule, makeRequire(candidate));
+            return nestedModule.exports;
+          }
         }
       }
-    }
 
-    return localRequire(specifier);
+      return fromRequire(specifier);
+    };
   };
 
   const factory = new Function("exports", "module", "require", transpiled);
-  factory(module.exports, module, runtimeRequire);
+  factory(module.exports, module, makeRequire(sourcePath));
   return module.exports;
 }
 

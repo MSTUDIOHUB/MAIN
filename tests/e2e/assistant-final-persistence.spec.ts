@@ -80,7 +80,7 @@ test("a historical visual belongs to its completed message and returns to it acr
   await button.click();
   const view = page.getByTestId("canvas-answer-view");
   await expect(view.getByRole("heading", { name: "状态 9102" })).toBeVisible();
-  await view.getByTitle("返回原回复").click();
+  await view.getByTestId("return-to-conversation").click();
   await expect(button).toBeFocused();
   await expect(button).toBeInViewport();
 });

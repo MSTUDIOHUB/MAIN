@@ -379,6 +379,24 @@ export function validationVisualStatusLabel(status: ValidationVisualStatus, lang
   return zh ? "已捕获" : "Captured";
 }
 
+/** Keep the default summary reproducible so a compact card can show its facts
+ * once while preserving custom validation messages and failure descriptions. */
+export function validationCheckSummary(facts: readonly ValidationVisualFact[], language: "zh" | "en") {
+  const zh = language === "zh";
+  const value = (id: string) => facts.find(fact => fact.id === id)?.value;
+  const http = value("http_status");
+  const actions = value("actions");
+  const assertions = value("assertions");
+  const errors = value("runtime_errors");
+  return [
+    http && `HTTP ${http}`,
+    actions && (zh ? `${actions} 步操作` : `${actions} actions`),
+    assertions && (zh ? `${assertions} 断言通过` : `${assertions} assertions passed`),
+    value("blank_page") && (zh ? "页面为空白" : "Blank page"),
+    errors && (zh ? `${errors} 项控制台错误` : `${errors} console/page error(s)`),
+  ].filter(Boolean).join(" · ");
+}
+
 export function buildValidationVisualEvidence(input: {
   toolName: string;
   toolCallId: string;
@@ -500,20 +518,6 @@ export function buildValidationVisualEvidence(input: {
     for (const err of consoleErrors) pushUniqueDiagnostic(diagnostics, err);
     for (const req of failedRequests) pushUniqueDiagnostic(diagnostics, req);
 
-    const summaryParts: string[] = [];
-    if (failureSummary) {
-      summaryParts.push(failureSummary);
-    } else {
-      if (httpStatus !== undefined) summaryParts.push(`HTTP ${httpStatus}`);
-      if (assertions.length > 0) {
-        summaryParts.push(zh ? `${passedAssertions}/${assertions.length} 断言通过` : `${passedAssertions}/${assertions.length} assertions passed`);
-      }
-      if (blankPage) summaryParts.push(zh ? "页面为空白" : "Blank page");
-      if (runtimeErrorCount > 0) {
-        summaryParts.push(zh ? `${runtimeErrorCount} 项控制台错误` : `${runtimeErrorCount} console/page error(s)`);
-      }
-    }
-
     return {
       id: `${descriptor.kind}:${input.toolCallId}`,
       source: descriptor.kind,
@@ -524,7 +528,7 @@ export function buildValidationVisualEvidence(input: {
       ...(url ? { target: url } : {}),
       ...(input.screenshotPath ? { screenshotPath: input.screenshotPath } : {}),
       ...(typeof input.capturedAtMs === "number" ? { capturedAtMs: input.capturedAtMs } : {}),
-      summary: clampText(summaryParts.join(" · "), MAX_SUMMARY_CHARS) || validationVisualStatusLabel(status, input.language),
+      summary: clampText(failureSummary || validationCheckSummary(facts, input.language), MAX_SUMMARY_CHARS) || validationVisualStatusLabel(status, input.language),
       facts,
       ...(diagnostics.length > 0 ? { diagnostics } : {}),
     };
@@ -610,18 +614,6 @@ export function buildValidationVisualEvidence(input: {
   }
   if (record?.error) pushUniqueDiagnostic(diagnostics, String(record.error));
 
-  const summaryParts: string[] = [];
-  if (failureSummary) {
-    summaryParts.push(failureSummary);
-  } else {
-    if (actions.length > 0) {
-      summaryParts.push(zh ? `${passedActions}/${actions.length} 步操作` : `${passedActions}/${actions.length} actions`);
-    }
-    if (assertions.length > 0) {
-      summaryParts.push(zh ? `${passedAssertions}/${assertions.length} 断言通过` : `${passedAssertions}/${assertions.length} assertions passed`);
-    }
-  }
-
   return {
     id: `${descriptor.kind}:${input.toolCallId}`,
     source: descriptor.kind,
@@ -632,7 +624,7 @@ export function buildValidationVisualEvidence(input: {
     ...(appName ? { target: appName } : {}),
     ...(input.screenshotPath ? { screenshotPath: input.screenshotPath } : {}),
     ...(typeof input.capturedAtMs === "number" ? { capturedAtMs: input.capturedAtMs } : {}),
-    summary: clampText(summaryParts.join(" · "), MAX_SUMMARY_CHARS) || validationVisualStatusLabel(status, input.language),
+    summary: clampText(failureSummary || validationCheckSummary(facts, input.language), MAX_SUMMARY_CHARS) || validationVisualStatusLabel(status, input.language),
     facts,
     ...(diagnostics.length > 0 ? { diagnostics } : {}),
   };

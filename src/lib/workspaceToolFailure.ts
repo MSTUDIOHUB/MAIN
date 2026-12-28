@@ -6,6 +6,8 @@ export type WorkspaceToolFailureCode =
   | "target_not_found"
   | "target_is_directory"
   | "target_inaccessible"
+  | "invalid_glob_pattern"
+  | "invalid_search_regex"
   | "read_failed"
   | "browser_runtime_unavailable"
   | "browser_service_not_ready"
@@ -21,6 +23,7 @@ export type WorkspaceToolFailureCode =
   | "unity_project_fragment"
   | "isolated_test_invalid_input"
   | "shell_workspace_path_escape"
+  | "shell_bracket_test"
   | "shell_pathname_expansion"
   | "shell_variable_expansion"
   | "shell_working_directory_change"
@@ -39,12 +42,48 @@ export interface WorkspaceToolFailureCopy {
   readonly modelHint: string;
 }
 
+const shellFailureCodes = new Map<string, WorkspaceToolFailureCode>([
+  ["trusted_execution::BracketTest", "shell_bracket_test"],
+  ["trusted_execution::PathnameExpansion", "shell_pathname_expansion"],
+  ["trusted_execution::WorkingDirectoryChange", "shell_working_directory_change"],
+  ["trusted_execution::WorkspacePathEscape", "shell_workspace_path_escape"],
+  ["trusted_execution::VariableExpansion", "shell_variable_expansion"],
+  ["trusted_execution::Newline", "shell_multiline_command"],
+]);
+
+const batchFileCheck = `python3 -c 'from pathlib import Path; print([(f, Path(f).is_file()) for f in ("a.ts", "b.ts")])'`;
+
+/** Use only the guard's structured rule, never guesses based on command text. */
+export function shellInputCorrection(rule: string, language: "zh" | "en", toolName: string) {
+  const code = shellFailureCodes.get(rule);
+  if (code) return { code, hint: describeWorkspaceToolFailure(code, language, toolName)?.modelHint };
+  const zh = language === "zh";
+  switch (rule) {
+    case "trusted_execution::CommandSubstitution":
+      return { code: "trusted_execution_rejected", hint: zh
+        ? "先单独执行内部命令，再将返回值作为字面量参数传入。"
+        : "Run the inner command separately and use its returned value as a literal argument." };
+    case "trusted_execution::NestedShell":
+    case "trusted_execution::UnsupportedControlOperator":
+    case "trusted_execution::BackgroundExecution":
+      return { code: "trusted_execution_rejected", hint: zh
+        ? "请直接调用目标程序，移除嵌套 Shell、分组、大括号展开和后台 &。"
+        : "Invoke the program directly without a nested shell, grouping, brace expansion or background &." };
+  }
+}
+
 /** Classify read-tool filesystem/path errors into durable failureReasonCode values.
  * Inspects explicit Rust/tool prefixes and inner WorkspacePathError messages BEFORE
  * looking at localized wrapper phrases so path escapes and permission errors never
  * masquerade as missing files. */
 export function classifyWorkspaceReadFailure(rawError: unknown): ClassifiedWorkspaceToolFailure {
   const message = rawError instanceof Error ? rawError.message : String(rawError || "");
+  if (/^glob 模式(?:错误[:：]|不允许)/.test(message)) {
+    return { code: "invalid_glob_pattern", failureKind: "target_invalid" };
+  }
+  if (/^无效正则表达式[:：]/.test(message)) {
+    return { code: "invalid_search_regex", failureKind: "target_invalid" };
+  }
   if (
     /^READ_PATH_OUT_OF_WORKSPACE:/i.test(message) ||
     /(?:escapes canonical workspace|路径越界[：:]|禁止访问工作区之外)/i.test(message)
@@ -160,6 +199,16 @@ export function describeWorkspaceToolFailure(
         cardMessage: zh ? "目标路径无法访问（权限受限或文件系统错误）。" : "Target path cannot be accessed due to permissions or an I/O error.",
         modelHint: "Check workspace permissions or choose another readable file.",
       };
+    case "invalid_glob_pattern":
+      return {
+        cardMessage: zh ? "每次用一个工作区相对模式，如 src/**/*.ts。多个目录请分开搜索。" : "Use one workspace-relative glob per call, such as src/**/*.ts. Search separate directories individually.",
+        modelHint: "Pass one workspace-relative pattern such as src/**/*.ts. Use ** as an entire segment. Split {a,b} alternatives across calls. No absolute paths or '..' even with Full Access. For an authorized external folder use list_directory if available.",
+      };
+    case "invalid_search_regex":
+      return {
+        cardMessage: zh ? "搜索表达式无效。请使用 Rust 正则，查找原文时转义特殊字符。" : "Invalid Rust regex. Escape special characters for a literal search.",
+        modelHint: "Use a Rust regex in query, without lookaround or backreferences. For literal text escape regex metacharacters. Set path to an exact file or directory.",
+      };
     case "read_failed":
       return {
         cardMessage: zh ? "读取目标失败，原始错误已保留在调试详情中。" : "Reading the target failed; details are preserved in debug diagnostics.",
@@ -218,51 +267,95 @@ export function describeWorkspaceToolFailure(
         modelHint: "Do not probe external compilers; verify edits against read_file sources.",
       };
     case "shell_workspace_path_escape":
+      if (toolName === "browser_evaluate") {
+        return {
+          cardMessage: zh ? "启动服务的路径超出工作区。" : "Server startup path is outside the workspace.",
+          modelHint: "Use a workspace-relative start_cwd and keep all start_command paths inside the project.",
+        };
+      }
       if (toolName === "run_isolated_test") {
         return {
           cardMessage: zh ? "命令引用了隔离目录外的路径或包含 ..，未执行。请直接使用临时目录内的相对路径。" : "Command referenced a path outside the staging directory or used '..'. Use relative paths under the staging root.",
-          modelHint: "Use relative paths under the staging root without '..'.",
+          modelHint: zh ? "请直接使用临时目录根下的相对路径，不含 ..。" : "Use relative paths under the staging root without '..'.",
         };
       }
       return {
         cardMessage: zh
           ? "命令引用了当前工作区外部路径，或相对当前生效 cwd 越界，未执行。请使用留在工作区内的相对路径。"
           : "Command references a path outside the canonical workspace relative to its effective cwd (workspace root when omitted) and was not executed.",
-        modelHint: "Paths resolve relative to the effective cwd (workspace root '.' when omitted). Use workspace-relative paths that remain inside the project root (or run from the workspace root '.').",
+        modelHint: zh
+          ? "路径从生效 cwd 解析，默认工作区根目录 .。请使用留在工作区内的相对路径。"
+          : "Paths resolve relative to the effective cwd (workspace root '.' when omitted). Use workspace-relative paths that remain inside the project root (or run from the workspace root '.').",
+      };
+    case "shell_bracket_test":
+      return {
+        cardMessage: zh ? "受限 Shell 不支持 [ ] 或 [[ ]] 条件判断。检查单个文件可用 test -f 加确切路径。" : "Shell bracket tests are unsupported. Use test -f with a literal file path.",
+        modelHint: toolName === "run_isolated_test"
+          ? "Use test -f with a literal staged path or put the checks in a script in files."
+          : zh
+          ? `单个目标用 test -f src/a.ts 或 test -d src。不要用 Shell 循环、[ ] 或 $变量。批量检查可用 ${batchFileCheck}`
+          : `Use test -f src/a.ts or test -d src for a literal path. Avoid shell loops, [ ] and $variables. To check multiple files use ${batchFileCheck}`,
       };
     case "shell_pathname_expansion":
       return {
-        cardMessage: zh ? "受限 Shell 不支持未加引号的通配符路径展开，请改用 glob_search 或为 find -name 模式加引号。" : "Unquoted shell glob expansion is not permitted; use glob_search or quote find -name patterns.",
-        modelHint: "Use glob_search or quote patterns in find -name.",
+        cardMessage: zh ? "受限 Shell 不展开通配符。请传确切路径，或将模式作为带引号的参数交给 find、grep 等程序。" : "Shell globs are disabled. Pass exact paths or quote patterns for programs such as find and grep.",
+        modelHint: toolName === "run_isolated_test"
+          ? "List staged paths explicitly or match files inside a test script in files. The shell will not expand quoted globs."
+          : zh
+          ? "工作区路径可用 glob_search，搜索内容可用 grep_search。Shell 中传确切路径，或让程序匹配带引号的模式，如 find src -name '*.ts' 或 grep -r --include='*.ts' 'TODO' src。引号不会让 ls 或 cat 展开路径。"
+          : "Use exact paths, glob_search for workspace paths or grep_search for text when available. Quote patterns for programs that interpret them, e.g. find src -name '*.ts' or grep -r --include='*.ts' 'TODO' src. Quoting a glob does not expand it for ls or cat.",
       };
     case "shell_variable_expansion":
+      if (toolName === "browser_evaluate" || toolName === "run_isolated_test") {
+        return {
+          cardMessage: zh ? "请直接传入参数值，双引号中的 Shell 变量也会被拒绝。" : "Use literal values. Shell variables are blocked even in double quotes.",
+          modelHint: "Use literal arguments without shell variables or $?. Double quotes still allow expansion.",
+        };
+      }
       return {
         cardMessage: zh
           ? "受限 Shell 不支持变量或退出码展开（如 $? / $VAR）。run_command 会自动捕获并返回退出码，无需在命令末尾追加 $?；其他参数请使用字面量。"
           : "Shell variable or exit-code expansion (such as $? or $VAR) is not permitted. run_command automatically captures and returns the exit code, so do not append $?; pass literal arguments instead.",
-        modelHint: "run_command already captures and returns the exit code automatically; remove $? / variable expansion and pass literal arguments.",
+        modelHint: zh
+          ? "run_command 会自动捕获并返回退出码，请移除 $?。双引号中的 $变量 也会展开，请直接传值，批量检查可用单引号包裹的 python3 -c 或 node -e 代码。"
+          : "run_command captures and returns the exit code automatically. Appending $? is unnecessary and disallowed. Even double-quoted $variables expand. Use literals or single-quoted code with python3 -c or node -e for loops.",
       };
     case "shell_working_directory_change":
+      if (toolName === "browser_evaluate") {
+        return {
+          cardMessage: zh ? "请用 start_cwd 指定服务目录，从 start_command 中移除 cd。" : "Set start_cwd for the server and remove cd from start_command.",
+          modelHint: "Set start_cwd to the workspace-relative service directory and use a direct start_command without cd.",
+        };
+      }
       if (toolName === "run_isolated_test") {
         return {
           cardMessage: zh ? "隔离测试不允许使用 cd 且没有 cwd 参数。请从临时目录根直接引用工作区相对路径，或将脚本写入 files。" : "Isolated tests do not allow cd and have no cwd parameter. Reference staged relative paths from the staging root or place a script in files.",
-          modelHint: "Do not use cd or cwd in run_isolated_test; reference staged relative paths directly.",
+          modelHint: zh ? "隔离测试没有 cwd 参数，请从临时目录根直接引用相对路径，不要 cd。"
+            : "Isolated tests have no cwd parameter. Use staged relative paths from the staging root without cd.",
         };
       }
       return {
         cardMessage: zh ? "受限 Shell 不允许直接 cd 切换目录，请通过 cwd 参数指定工作区相对目录。" : "Direct cd is not permitted; set the cwd parameter to a workspace-relative directory.",
-        modelHint: "Set run_command cwd instead of using cd.",
+        modelHint: zh ? "把工作区相对目录填入 run_command 的 cwd 字段，移除 cd。" : "Set run_command cwd to a workspace-relative path instead of using cd.",
       };
     case "shell_multiline_command":
+      if (toolName === "browser_evaluate") {
+        return {
+          cardMessage: zh ? "请用单行 start_command 启动本地服务，目录填在 start_cwd。" : "Use one line for start_command and set start_cwd separately.",
+          modelHint: "Use a single service command in start_command. Set start_cwd separately. Omit heredocs and background &.",
+        };
+      }
       if (toolName === "run_isolated_test") {
         return {
           cardMessage: zh ? "隔离测试命令必须为单行（不支持多行 heredoc）。请将多行脚本写入 files 后单行运行。" : "Isolated test commands must be a single line (heredocs are not permitted). Place multi-line scripts in files.",
-          modelHint: "Place multi-line test scripts in files and invoke them on a single shell line.",
+          modelHint: zh ? "隔离测试命令必须为单行。请将多行脚本放入 files，移除 heredoc。" : "Use a single shell line. Place multi-line test scripts in files without a heredoc.",
         };
       }
       return {
-        cardMessage: zh ? "每次调用请使用单行命令；有依赖的步骤用 && 连接，或拆分为多次调用。" : "Use one shell line per call. Join dependent steps with && or split into separate calls.",
-        modelHint: "Use a single shell line per call.",
+        cardMessage: zh ? "Shell 命令需写在一行。写文件请用 write_file，程序的多行输入请填入 input。" : "Use one shell line. Use write_file for file contents or input for multiline stdin.",
+        modelHint: zh
+          ? "如果要新建文件，直接用当前可用的 write_file(path, content)，将多行原文放入 content，去掉 cat 和 EOF 包装。程序输入放入 run_command.input。内联代码用 python3 -c 或 node -e 的单引号参数。依赖步骤可用 &&，不要用 heredoc。"
+          : "To create a file, use write_file(path, content) if available, with just the file text, omitting cat and EOF. Pass stdin in run_command.input. For inline code use a single-quoted python3 -c or node -e argument. Join dependent commands with &&. No heredoc.",
       };
     case "mutation_target_lease_mismatch":
     case "mutation_source_lease_missing":

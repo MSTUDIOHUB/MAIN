@@ -158,6 +158,8 @@ enum NodeContent {
     Note {
         #[serde(rename = "markdown")]
         _markdown: String,
+        #[serde(default, rename = "visualizeState")]
+        visualize_state: HashMap<String, String>,
         #[serde(default, rename = "prompt")]
         _prompt: Option<String>,
         #[serde(default, rename = "modelRef")]
@@ -507,6 +509,19 @@ fn valid_identity(value: &str) -> bool {
     !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
+// Match boundedVisualState in src/lib/visualize.ts, including JavaScript string lengths.
+fn valid_visualize_state(state: &HashMap<String, String>) -> bool {
+    state.len() <= 48
+        && state.iter().all(|(key, value)| {
+            key.len() <= 64
+                && key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                && value.encode_utf16().count() <= 256
+        })
+}
+
 fn validate_dimension(value: Option<f64>) -> bool {
     value.is_none_or(|value| value.is_finite() && value > 0.0 && value <= MAX_NODE_DIMENSION)
 }
@@ -739,8 +754,12 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
         NodeContent::Note {
             binding,
             last_input_hash,
+            visualize_state,
             ..
         } => {
+            if !valid_visualize_state(visualize_state) {
+                return Err(invalid_board("Invalid Visualize control state."));
+            }
             if let Some(b) = binding {
                 if scope == GLOBAL_SCOPE {
                     return Err(invalid_board(
@@ -2039,6 +2058,53 @@ mod tests {
                 "expected rejection for arguments={bad_args}"
             );
         }
+    }
+
+    #[test]
+    fn note_visualize_state_round_trips_with_legacy_notes_and_rejects_invalid_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("canvas.sqlite3");
+        let mut store = CanvasStore::open(&path).unwrap();
+        let mut state = json!({"A.a_1-b": "第一行\n第二行", "x": ""});
+        state["k".repeat(64)] = json!("🌐".repeat(128));
+        for i in 3..48 {
+            state[format!("input{i}")] = json!("0");
+        }
+        let mut widget = note("widget");
+        widget["visualizeState"] = state.clone();
+        let mut empty = note("empty");
+        empty["visualizeState"] = json!({});
+        let valid = board_v2(vec![note("legacy"), empty, widget], vec![]);
+        assert_eq!(store.save(GLOBAL_SCOPE, 0, valid.clone()).unwrap(), 1);
+        drop(store);
+
+        let mut store = CanvasStore::open(&path).unwrap();
+        assert_eq!(store.load(GLOBAL_SCOPE).unwrap().unwrap().board, valid);
+        state["extra"] = json!("49");
+        for invalid in [
+            state,
+            Value::Null,
+            json!([]),
+            json!({"x": 0}),
+            json!({"x": {"nested": "no"}}),
+            json!({"": ""}),
+            json!({"1x": ""}),
+            json!({"_x": ""}),
+            json!({"x中": ""}),
+            json!({"x y": ""}),
+            json!({("k".repeat(65)): ""}),
+            json!({"x": format!("{}a", "🌐".repeat(128))}),
+        ] {
+            let mut candidate = note("widget");
+            candidate["visualizeState"] = invalid;
+            let error = store
+                .save(GLOBAL_SCOPE, 1, board_v2(vec![candidate], vec![]))
+                .unwrap_err();
+            assert!(error.starts_with("CANVAS_INVALID_BOARD:"), "{error}");
+        }
+        let unchanged = store.load(GLOBAL_SCOPE).unwrap().unwrap();
+        assert_eq!(unchanged.revision, 1);
+        assert_eq!(unchanged.board, valid);
     }
 
     #[test]

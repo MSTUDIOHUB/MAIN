@@ -1,56 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import path from "node:path";
-import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
-
-import ts from "typescript";
-
-const require = createRequire(import.meta.url);
-const workspaceRoot = process.cwd();
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 async function loadStreamingModule(invokeMock, listenMock) {
-  const sourcePath = path.join(workspaceRoot, "src/lib/streaming.ts");
-  const source = await fs.readFile(sourcePath, "utf8");
-  const transpiled = ts.transpileModule(source, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2020,
-    },
-    fileName: sourcePath,
-  }).outputText;
-
-  const module = { exports: {} };
-  const runtimeRequire = (specifier) => {
-    if (specifier === "@tauri-apps/api/core") {
-      return { invoke: invokeMock };
-    }
-    if (specifier === "@tauri-apps/api/event") {
-      return { listen: listenMock ?? (async () => () => {}) };
-    }
-    if (specifier.startsWith(".")) {
-      const basePath = path.resolve(path.dirname(sourcePath), specifier);
-      const candidate = `${basePath}.ts`;
-      const nestedSource = require("node:fs").readFileSync(candidate, "utf8");
-      const nestedTranspiled = ts.transpileModule(nestedSource, {
-        compilerOptions: {
-          module: ts.ModuleKind.CommonJS,
-          target: ts.ScriptTarget.ES2020,
-        },
-        fileName: candidate,
-      }).outputText;
-      const nestedModule = { exports: {} };
-      const nestedFactory = new Function("exports", "module", "require", nestedTranspiled);
-      nestedFactory(nestedModule.exports, nestedModule, runtimeRequire);
-      return nestedModule.exports;
-    }
-    return require(specifier);
-  };
-
-  const factory = new Function("exports", "module", "require", transpiled);
-  factory(module.exports, module, runtimeRequire);
-  return module.exports;
+  const load = createTsModuleLoader({
+    "@tauri-apps/api/core": { invoke: invokeMock },
+    "@tauri-apps/api/event": { listen: listenMock ?? (async () => () => {}) },
+  });
+  return load("src/lib/streaming.ts");
 }
 
 // #region Responses 路由与降级

@@ -1,4 +1,5 @@
 import type { AttachedFile } from "./attachments";
+import type { CanvasDraftImage } from "./canvasDraftImages";
 import { availableInput, isLocalNode, type InputPort, type LocalNode } from "./canvasCompute";
 
 export interface CanvasDraftRequest {
@@ -7,7 +8,7 @@ export interface CanvasDraftRequest {
   sessionId: number | null;
   prompt: string;
   files: AttachedFile[];
-  images: Array<{ path: string; dataUrl: string }>;
+  images: CanvasDraftImage[];
   unavailable: string[];
   /** Append an answer snapshot without replacing existing Canvas references. */
   append?: boolean;
@@ -45,6 +46,8 @@ export interface CanvasNoteBinding {
 export interface CanvasNoteNode extends CanvasNodeBase {
   kind: "note";
   markdown: string;
+  /** Present on a Visualize draft, including when no controls have been changed yet. */
+  visualizeState?: Record<string, string>;
   source?: CanvasReplySource;
   prompt?: string;
   modelRef?: string;

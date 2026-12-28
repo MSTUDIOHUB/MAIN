@@ -245,6 +245,21 @@ test("delegating a workspace review uses the same permissions as doing the revie
   assert.equal(result.commandDirective.kind, "none");
 });
 
+test("session preflight describes the project work without subagent directions", async () => {
+  const wire = candidate({ workType: "implement", requiredCapabilities: ["workspace_read", "workspace_write"] });
+  const preflight = loadPreflight(null, async messages => {
+    const instructions = messages.filter(m => m.role === "system").map(m => m.content).join("\n");
+    assert.match(instructions, /\/协作/);
+    assert.match(instructions, /firstReads/);
+    assert.doesNotMatch(instructions, /subagent/i);
+    return { content: JSON.stringify(wire), finishReason: "stop", toolCalls: [] };
+  });
+  const result = await preflight({ ...params, hasWorkspace: true, sessionCollaboration: true,
+    input: "Update both modules", firstResponse: { recentConversation: [], replyLanguage: "en" } });
+  assert.equal(result?.intent, "execute");
+  assert.deepEqual(result.semantic.requiredCapabilities, wire.semantic.requiredCapabilities);
+});
+
 test("public web research uses network capability without becoming an interactive operation", async () => {
   for (const [workType, intent] of [["answer", "respond"], ["investigate", "analyze"], ["operate", "respond"]]) {
     const wire = candidate({

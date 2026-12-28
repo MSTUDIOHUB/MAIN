@@ -83,6 +83,44 @@ const { CANVAS_FILE_REFERENCE_ID_PREFIX } = loadTranspiledModuleSync(
 const sessionKey = "/repo::session-7";
 const sessionEpoch = "session-epoch-7";
 
+test("conflicting snapshots and restored queue hints never start a session batch in Plan", async () => {
+  const { conflictingPlanAndCollaboration } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/sessionCollaborationUI.ts"));
+  for (const text of ["/计划 /协作 修改两处", "/collab /plan fix both", "/PLAN\n/collaborate fix both"]) {
+    assert.equal(conflictingPlanAndCollaboration(text, false, false), true);
+  }
+  assert.equal(conflictingPlanAndCollaboration("解释 /计划 和 /协作", false, false), false);
+  assert.equal(conflictingPlanAndCollaboration("/协作 解释 /计划", false, false), false);
+  const accepted = await acceptWorkspaceComposerInstruction({
+    text: "Inspect the launch flow", language: "en",
+    intentSnapshot: { mainModeKey: "main_mode", lockedComposerIntent: "plan",
+      sessionCollaboration: true, subagentPreference: "preferred" },
+    payloadSnapshot: { contextMentions: [], attachedFiles: [] },
+    acceptWorkspaceInstruction: async input => input,
+  });
+  assert.equal(accepted.dispatchHints.explicitIntent, "plan");
+  assert.equal(accepted.dispatchHints.sessionCollaboration, undefined);
+  for (const source of ["composer", "remote_web"]) {
+    for (const hints of [{ explicitIntent: "plan" }, { resolvedIntent: "plan" }, { runtimeIntentOverride: "plan" }, { resolvedIntent: "execute" }]) {
+      const queued = instruction("batch", 10, { source, payload: {
+        text: accepted.text, dispatchHints: { ...hints, sessionCollaboration: true },
+      } });
+      const turn = buildWorkspaceInstructionConversationTurn({ instruction: queued, receipt: receipt("batch", 10), language: "en" });
+      assert.equal(turn.collaboration?.state, hints.resolvedIntent === "execute" ? "active" : undefined);
+      if (turn.intent === "plan") {
+        const entry = { instruction: queued, receipt: receipt("batch", 10), status: "queued", claim: null,
+          enqueuedAt: 10, persistedAt: 11, updatedAt: 11 };
+        const old = { id: turn.id, startedAt: 10, state: "paused", assignments: [] };
+        const restore = collaboration => reconcileWorkspaceInstructionProjection({
+          entry, taskFlow: [], conversationTurns: [{ ...turn, collaboration }], language: "en",
+        }).turn;
+        assert.equal(restore(old).collaboration, undefined);
+        const resumed = { ...old, previousTurnId: "previous", delivered: ["index.js"] };
+        assert.deepEqual(restore(resumed).collaboration, resumed);
+      }
+    }
+  }
+});
+
 test("knowledge selections and versions survive FIFO normalization and reject same-id replacement", () => {
   const references = [{ kind: "source", kbId: "kb-1", sourceId: "source-1", sourceRevision: "rev-1", label: "Selected manual" }];
   const admitted = instruction("knowledge", 10, { payload: { text: "answer from this source", knowledgeReferences: references } });
@@ -367,6 +405,29 @@ test("manual stop returns exact unsent receipts in FIFO order and preserves draf
   assert.equal(consumed.returnedDrafts, undefined);
   assert.deepEqual(consumed.entries, restored.entries);
   assert.equal(reduceWorkspaceTurnQueue(consumed, { ...consume, expectedVersion: consumed.version }).disposition, "idempotent");
+});
+
+test("deleting a queued receipt never recalls its payload or touches another draft, a claim or pending admission", () => {
+  let state = createWorkspaceTurnQueueState({ sessionKey, sessionEpoch });
+  for (const [index, id] of ["running", "edit", "discard", "keep"].entries()) {
+    const at = 10 + index * 2;
+    state = commit(append(state, id, at), id, at + 1);
+  }
+  state = claim(state, "active", 18);
+  state = append(state, "saving", 19);
+  state = apply(state, { type: "return_to_composer", sessionKey, sessionEpoch, expectedVersion: state.version,
+    at: 20, receiptIds: ["receipt-edit"] });
+  const discard = { type: "discard_queued", sessionKey, sessionEpoch, expectedVersion: state.version, at: 21,
+    receiptIds: ["receipt-running", "receipt-discard", "receipt-saving"] };
+  assert.equal(reduceWorkspaceTurnQueue(state, { ...discard, sessionEpoch: "stale" }).reason, "queue_owner_mismatch");
+  assert.equal(reduceWorkspaceTurnQueue(state, { ...discard, expectedVersion: state.version - 1 }).reason, "version_conflict");
+  const next = apply(state, discard);
+  assert.deepEqual(next.entries.map(e => e.instruction.clientSubmissionId), ["running", "keep", "saving"]);
+  assert.deepEqual(next.returnedDrafts, [{ text: "instruction edit" }]);
+  assert.equal(reduceWorkspaceTurnQueue(next, { ...discard, expectedVersion: next.version }).disposition, "idempotent");
+  const restored = reconcileWorkspaceTurnQueueOnRestore({ snapshot: JSON.parse(JSON.stringify(next)), sessionKey, sessionEpoch, at: 22 });
+  assert.deepEqual(restored.entries.map(e => e.instruction.clientSubmissionId), ["running", "keep", "saving"]);
+  assert.deepEqual(restored.returnedDrafts, next.returnedDrafts);
 });
 
 test("returned Composer receipt keeps its idempotency tombstone for the exact Session epoch", () => {

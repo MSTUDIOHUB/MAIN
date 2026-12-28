@@ -1,4 +1,5 @@
 import type { AgentMessage, ContentPart } from "../../lib/agentMessages";
+import { withoutSubagentIntakeGuidance } from "../../lib/turnIntake";
 import { MAX_TURN_IMAGE_PARTS } from "../../lib/visualContext";
 
 export function conversationText(value: unknown): string {
@@ -28,6 +29,7 @@ export function currentTurnUserMessage(
   turnId: string,
   fallback: string,
   markExecutionTurn: boolean,
+  sessionCollaboration = false,
 ): AgentMessage {
   const agentMessages = Array.isArray(state?.agentMessages)
     ? state.agentMessages as AgentMessage[]
@@ -43,9 +45,17 @@ export function currentTurnUserMessage(
     (message) => message.role === "user",
   );
   const selected = exact || latestUser;
+  let content = selected ? conversationContent(selected.content) : conversationText(fallback) || "请处理当前任务。";
+  if (selected && sessionCollaboration) {
+    if (typeof content === "string") content = withoutSubagentIntakeGuidance(content);
+    else {
+      const intake = content.find(part => part.type === "text");
+      if (intake) intake.text = withoutSubagentIntakeGuidance(intake.text);
+    }
+  }
   return {
     role: "user",
-    content: selected ? conversationContent(selected.content) : conversationText(fallback) || "请处理当前任务。",
+    content,
     ...(exact?.runtimeTurnId || markExecutionTurn ? { runtimeTurnId: turnId } : {}),
   };
 }

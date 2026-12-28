@@ -1303,7 +1303,7 @@ export default function Sidebar({
         aria-haspopup="menu"
         aria-controls={surfaceMenuOpen ? surfaceMenuId : undefined}
         aria-expanded={surfaceMenuOpen}
-        title={switchViewLabel}
+        title={config.language === "en" ? "Switch view" : "切换工作台"}
         data-testid="workbench-surface-menu-button"
         className={`canvas-surface-trigger${canvasMode ? " canvas-rail-mode" : ""}`}
         onClick={() => setSurfaceMenuOpen(value => !value)}
@@ -1313,12 +1313,8 @@ export default function Sidebar({
           setSurfaceMenuOpen(true);
         }}
       >
-        <IconLogoM className="size-[18px] theme-text" aria-hidden="true" />
-        {!canvasMode && <>
-          <span className="canvas-surface-brand">AIN</span>
-          <span className="canvas-surface-hint"><IconCanvas className="size-3.5" aria-hidden="true" />Canvas</span>
-        </>}
-        <IconChevronDown className="canvas-surface-chevron size-3.5" aria-hidden="true" />
+        <IconLogoM className={canvasMode ? "size-5 theme-text" : "size-[18px] theme-text"} aria-hidden="true" />
+        {!canvasMode && <span className="canvas-surface-brand">AIN</span>}
       </button>
       {canvasMode ? surfaceMenu && createPortal(surfaceMenu, document.body) : surfaceMenu}
     </div>
@@ -1382,7 +1378,7 @@ export default function Sidebar({
         }`}
       >
         <div className="mb-4 flex flex-wrap items-center gap-2 select-none">
-          <div className="canvas-brand-slot min-w-24 flex-1" data-tauri-drag-region>
+          <div className="min-w-24 flex-1" data-tauri-drag-region>
             {surfaceSwitcher}
           </div>
           {showUpdateButton && (

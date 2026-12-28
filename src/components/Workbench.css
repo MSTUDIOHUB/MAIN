@@ -426,6 +426,13 @@
 /* Use the chat container, so opening panels and resizing the Canvas split reflow the whole column. */
 .chat-content-width { width: 100%; max-width: var(--chat-content-width); }
 .main-conversation-body { margin-inline: auto; }
+.main-conversation-body .chat-canvas-card {
+  width: 100%;
+  max-width: 960px;
+  min-width: 0;
+  margin-inline: auto;
+  font-size: max(12px, var(--chat-font-size, 13px));
+}
 .chat-transcript { padding-inline: 20px; }
 .chat-overlay-inset { inset-inline: 20px; margin-inline-end: var(--chat-drawer-inset, 0px); }
 /* Preserve identifiers when the adjacent Canvas narrows chat. The table wrapper owns horizontal scrolling. */
@@ -451,6 +458,29 @@
 .main-conversation-body .turn-state-anchor .text-right {
   font-weight: 500;
   font-size: 12px;
+  color: var(--surface-text-muted);
+}
+.main-conversation-body .queued-user-turn:not(:last-child) { margin-bottom: 8px; }
+.queued-user-message {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: 10px;
+  min-width: 0;
+  max-width: 85%;
+  padding: 8px 13px;
+  border: 1px solid var(--surface-border);
+  border-radius: 13px 4px 13px 13px;
+  background: var(--surface-1);
+}
+.queued-user-message > :not(.queued-user-status) { grid-column: 2; min-width: 0; overflow-wrap: anywhere; }
+.queued-user-message [data-testid="user-message-content"] { color: var(--surface-text); }
+.queued-user-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  white-space: nowrap;
   color: var(--surface-text-muted);
 }
 [data-workbench-panel="chat"] [data-testid="composer-input-shell"] {

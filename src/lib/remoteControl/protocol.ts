@@ -466,6 +466,7 @@ export interface RemoteCollaborationMember {
 
 export interface RemoteCollaboration {
   active?: boolean;
+  planning?: boolean;
   temporary?: boolean;
   members: RemoteCollaborationMember[];
   resume?: { turnId: string; checklist: boolean; remaining: number; drafts: number; applied: number;

@@ -46,6 +46,7 @@
     "test:aimax-gateway": "node --test tests/node/aimax-gateway.test.mjs"
   },
   "dependencies": {
+    "@jitl/quickjs-singlefile-browser-release-sync": "0.32.0",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.7.0",
@@ -57,6 +58,7 @@
     "@xyflow/react": "^12.12.1",
     "mdast-util-to-string": "^4.0.0",
     "mermaid": "^11.14.0",
+    "quickjs-emscripten-core": "0.32.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",

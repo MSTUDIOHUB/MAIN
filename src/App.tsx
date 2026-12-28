@@ -129,7 +129,8 @@ import { watchTemporaryDrafts } from "./store/sessionCollaborationExit";
 import { mountRemoteControlController } from "./store/remoteControlController";
 
 const CanvasWorkspace = lazy(() => import("./components/canvas/CanvasWorkspace"));
-const CANVAS_SIDEBAR_WIDTH = 64;
+// The overlaid macOS window controls extend to x=69. Keep the divider clear of them.
+const CANVAS_SIDEBAR_WIDTH = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform) ? 80 : 64;
 const MIN_CENTER_WIDTH = 368;
 const MIN_SIDEBAR_WIDTH = 220;
 const MIN_RIGHT_PANEL_WIDTH = 340;
@@ -821,17 +822,21 @@ export default function App() {
     [activeSessionScope, currentSessionId],
   );
   const canvasLanguage = config.language === "en" ? "en" : "zh";
-  const [canvasMode, setCanvasMode] = useState(() => localStorage.getItem(CANVAS_SURFACE_KEY) === "canvas");
+  const [canvasSelected, setCanvasSelected] = useState(() => localStorage.getItem(CANVAS_SURFACE_KEY) === "canvas");
+  // A preview lives only for its source conversation. The presence of a saved
+  // document must not determine whether a click opens the preview or editor.
+  const [canvasRoute, setCanvasRoute] = useState<{ target: CanvasAnswerTarget; draft: boolean } | null>(null);
+  const activeCanvasTarget = canvasRoute?.target.source.sessionKey === activeSessionKey ? canvasRoute.target : null;
+  const canvasMode = canvasSelected || !!activeCanvasTarget;
+  const editingDraft = !!activeCanvasTarget && !!canvasRoute?.draft;
   const [memberPreview, setMemberPreview] = useState<MemberSelection | null>(null);
   useEffect(() => setMemberPreview(null), [activeSessionKey, canvasMode]);
   const [canvasChatRatio, setCanvasChatRatio] = useState(readCanvasRatio);
-  const [canvasTarget, setCanvasTarget] = useState<CanvasAnswerTarget | null>(null);
   const [canvasReturn, setCanvasReturn] = useState<CanvasAnswerTarget | null>(null);
   const [canvasFocused, setCanvasFocused] = useState(false);
   const [chatNeedsAttention, setChatNeedsAttention] = useState(false);
   const canFocusCanvas = !isStreaming && !pendingToolCall && !chatNeedsAttention;
   const focused = canvasMode && canvasFocused && canFocusCanvas;
-  const activeCanvasTarget = canvasTarget?.source.sessionKey === activeSessionKey ? canvasTarget : null;
   const [canvasDraft, setCanvasDraft] = useState<CanvasDraftRequest | null>(null);
   const canvasDraftRequestId = useRef(0);
   const canvas = useCanvasBoard(activeSessionScope, canvasMode && sessionMigrationReady, canvasLanguage, activeCanvasTarget);
@@ -841,9 +846,9 @@ export default function App() {
     : canvasLanguage === "en" ? "Global draft board" : "全局草稿板";
   const selectWorkbenchSurface = useCallback((nextCanvasMode: boolean) => {
     localStorage.setItem(CANVAS_SURFACE_KEY, nextCanvasMode ? "canvas" : "main");
-    setCanvasMode(nextCanvasMode);
+    setCanvasSelected(nextCanvasMode);
     setCanvasLibraryOpen(false);
-    setCanvasTarget(null);
+    setCanvasRoute(null);
     setCanvasFocused(false);
   }, []);
   const openCanvasAnswer = useCallback((target: CanvasAnswerTarget) => {
@@ -852,31 +857,42 @@ export default function App() {
     if (owner.showFilePanel) owner.closeFilePanel();
     if (owner.showDiff || owner.showTerminal || owner.showPlanPanel || owner.rightPanelTab === "subagents") owner.closeRightPanel();
     setCanvasReturn(null);
-    selectWorkbenchSurface(true);
-    setCanvasTarget(target);
-  }, [selectWorkbenchSurface]);
+    setCanvasLibraryOpen(false);
+    setCanvasFocused(false);
+    setCanvasRoute({ target, draft: false });
+  }, []);
+  const refreshCanvasScreenshots = useCallback((target: CanvasAnswerTarget) => {
+    setCanvasRoute(current => current && !current.draft && current.target.source === target.source &&
+      current.target.answer.view === "validation_visual" && target.answer.view === "validation_visual"
+      ? { ...current, target } : current);
+  }, []);
   const returnToCanvasReply = useCallback(() => {
     if (!activeCanvasTarget) return;
     setCanvasReturn(activeCanvasTarget);
     selectWorkbenchSurface(false);
   }, [activeCanvasTarget, selectWorkbenchSurface]);
-  const draftCanvasAnswer = useCallback((snapshot: string, options?: { images?: Array<{ path: string; dataUrl: string }> }) => {
+  const quoteVisual = useCallback((source: CanvasReplySource, snapshot: string, options?: { images?: CanvasDraftRequest["images"] }) => {
     const owner = useAppStore.getState();
-    if (!activeCanvasTarget || activeCanvasTarget.source.sessionKey !==
-        resolveSessionRuntimeKey(owner.currentWorkspace, owner.currentSessionId)) return;
+    if (source.sessionKey !== resolveSessionRuntimeKey(owner.currentWorkspace, owner.currentSessionId)) return;
     setCanvasDraft({
       id: String(++canvasDraftRequestId.current), workspace: owner.currentWorkspace, sessionId: owner.currentSessionId,
       prompt: [canvasLanguage === "zh" ? "引用画布" : "Canvas reference", snapshot].join("\n"),
       files: [], images: options?.images ?? [], unavailable: [], append: true,
     });
     setCanvasFocused(false);
-  }, [activeCanvasTarget, canvasLanguage]);
+  }, [canvasLanguage]);
+  const draftCanvasAnswer = useCallback((snapshot: string, options?: { images?: CanvasDraftRequest["images"]; returnToChat?: boolean }) => {
+    if (!activeCanvasTarget) return;
+    quoteVisual(activeCanvasTarget.source, snapshot, options);
+    // Let the composer focus itself once it has packed the attachments.
+    if (options?.returnToChat) selectWorkbenchSurface(false);
+  }, [activeCanvasTarget, quoteVisual, selectWorkbenchSurface]);
   useEffect(() => {
     canvasDraftRequestId.current++;
     setCanvasDraft(null);
     setCanvasReturn(null);
     setCanvasLibraryOpen(false);
-    setCanvasTarget(null);
+    setCanvasRoute(null);
     setCanvasFocused(false);
   }, [activeSessionScope, currentSessionId]);
 
@@ -1381,7 +1397,6 @@ export default function App() {
     const heading = /^#{1,6}\s+(.+)$/m.exec(value.markdown)?.[1]?.trim();
     const title = heading || (canvasLanguage === "en" ? "Model reply" : "模型回复");
     canvas.update(board => addCanvasReply(board, title.slice(0, 160), value.markdown, value.source));
-    setCanvasTarget(null);
   }, [activeSessionKey, canvas.update, canvasLanguage, currentSessionId, currentWorkspace]);
   useEffect(() => {
     if (!activeSessionKey || activeSessionScope === GLOBAL_CHAT_KEY) return;
@@ -4449,7 +4464,7 @@ export default function App() {
           key={activeSessionScope} library={canvas.library} language={canvasLanguage}
           workspaceName={canvasScopeName} global={!currentWorkspace}
           open={canvasLibraryOpen} onOpenChange={setCanvasLibraryOpen}
-          onSelect={() => setCanvasTarget(null)}
+          onSelect={() => selectWorkbenchSurface(true)}
         />}
         onSelectWorkbenchSurface={selectWorkbenchSurface}
         workspaceStatuses={workspaceStatuses}
@@ -4508,8 +4523,10 @@ export default function App() {
         onOpenSkills={() => setIsSkillsOpen(true)}
         canvasMode={canvasMode}
         canvasDraft={canvasDraft}
-        onSaveCanvasReply={canvasMode && canvas.board ? saveCanvasReply : undefined}
+        onSaveCanvasReply={canvasMode && canvas.board && (!activeCanvasTarget || editingDraft) ? saveCanvasReply : undefined}
         onOpenCanvasAnswer={openCanvasAnswer}
+        onRefreshCanvasScreenshots={editingDraft ? undefined : refreshCanvasScreenshots}
+        onQuoteVisual={quoteVisual}
         onChatNeedsAttention={setChatNeedsAttention}
         canvasReturn={canvasReturn}
         activeCanvasAnswer={activeCanvasTarget}
@@ -4532,14 +4549,28 @@ export default function App() {
         <div className="canvas-workbench-pane">
           <Suspense fallback={<p role="status" className="canvas-workbench-loading">{canvasLanguage === "en" ? "Loading canvas…" : "正在加载画布…"}</p>}>
             <CanvasWorkspace
-              key={JSON.stringify([activeSessionScope, canvas.meta?.id])}
+              key={JSON.stringify([activeSessionScope, activeCanvasTarget?.answer.view === "validation_visual"
+                ? activeCanvasTarget.source : canvas.meta?.id])}
+              documentId={canvas.meta?.id}
               board={canvas.board}
               loading={canvas.loading}
               isDraft={!!canvas.meta?.origin}
-              onOpenDraft={canvas.openDraft}
+              editingDraft={editingDraft}
+              onOpenDraft={(target, layout) => {
+                if (!canvas.openDraft(target, layout)) return;
+                localStorage.setItem(CANVAS_SURFACE_KEY, "canvas");
+                setCanvasSelected(true);
+                setCanvasRoute(current => current && { ...current, draft: true });
+                if (showFilePanel) closeFilePanel();
+                setCanvasFocused(canFocusCanvas);
+              }}
               onOpenLibrary={() => setCanvasLibraryOpen(true)}
               answerTarget={activeCanvasTarget}
-              onCloseAnswer={() => setCanvasTarget(null)}
+              onShowPreview={() => {
+                if (showFilePanel) closeFilePanel();
+                setCanvasRoute(current => current && { ...current, draft: false });
+                setCanvasFocused(false);
+              }}
               onReturnToReply={returnToCanvasReply}
               onDraftAnswer={draftCanvasAnswer}
               focused={focused}
@@ -4577,7 +4608,10 @@ export default function App() {
       {memberPreview ? <SessionMemberViewer key={memberPreview.epoch} selection={memberPreview}
         sidebarWidth={activeSidebarWidth} onClose={() => setMemberPreview(null)} /> : <>
         <FilePanel onStartResizing={(event) => startPanelResize(event, "files")} />
-        <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
+        {/* A closed chat drawer must not reappear over Canvas when the window narrows. */}
+        {(!canvasMode || isRightPanelVisible) && (
+          <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
+        )}
       </>}
       {pendingWorkspaceAction?.action === "clear-sessions" &&
         hasCollaborationGroup(useAppStore.getState(), pendingWorkspaceAction.path) ?

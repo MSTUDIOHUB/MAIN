@@ -628,23 +628,31 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
   sourceId,
   presentation = "document",
   linkWorkspaceFiles = false,
+  renderImages = true,
   canvasTables,
   onOpenTable,
 }: TableActions & {
   content: string;
   baseFontSize?: number;
   sourceId?: string;
-  presentation?: "document" | "assistant_update";
+  presentation?: "document" | "assistant_update" | "observation";
   linkWorkspaceFiles?: boolean;
+  renderImages?: boolean;
 }) {
   const normalized = useMemo(() => normalizeMarkdownForDisplay(content), [content]);
-  const compact = presentation === "assistant_update";
+  const compact = presentation !== "document";
+  const observation = presentation === "observation";
   const workspace = useAppStore((state) => linkWorkspaceFiles ? state.currentWorkspace : "");
   const fileLinkPlugins = useMemo(() => workspace ? [linkWorkspaceFilesInMarkdown(workspace)] : undefined, [workspace]);
 
   const components = useMemo(() => ({
     code: (props: any) => <CodeBlock {...props} baseFontSize={baseFontSize} />,
-    pre: PreBlock,
+    // Keep model commentary separate from captured evidence. Never load suggested
+    // images or mount a second interactive preview inside the inspector.
+    pre: observation
+      ? ({ children }: { children?: React.ReactNode }) => <pre><code>{collectText(children)}</code></pre>
+      : PreBlock,
+    ...((observation || !renderImages) && { img: ({ alt }: { alt?: string }) => alt || null }),
     h1: ({ children }: any) => <Heading level={1} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact}>{children}</Heading>,
     h2: ({ children }: any) => <Heading level={2} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact}>{children}</Heading>,
     h3: ({ children }: any) => <Heading level={3} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact}>{children}</Heading>,
@@ -715,7 +723,7 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
         </span>
       );
     },
-  }), [baseFontSize, compact, normalized, sourceId, workspace, canvasTables, onOpenTable]);
+  }), [baseFontSize, compact, observation, renderImages, normalized, sourceId, workspace, canvasTables, onOpenTable]);
 
   if (!normalized) return null;
 

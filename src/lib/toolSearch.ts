@@ -1,5 +1,6 @@
 /// <reference lib="es2022.intl" />
 import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS } from "./mainOperations";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime-v2/workspaceReadPolicy";
 import { FILE_EDIT_TOOL_NAMES } from "./workspaceMutationTools";
 import type { UnityCliCatalog } from "./unityCli";
 import type { ToolCatalog } from "./toolCatalog";
@@ -13,10 +14,10 @@ export const TOOL_SEARCH_TOOL_NAME = "tool_search";
  * stable across turns to improve prefix cache reuse and limit overlapping schemas.
  */
 export const CORE_DEFAULT_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "read_file",
+  // Intake can propose these reads before any discovery call. The runtime
+  // still filters candidates by the admitted workspace and capabilities.
+  ...PREPARED_WORKSPACE_READ_TOOLS,
   ...FILE_EDIT_TOOL_NAMES,
-  "grep_search",
-  "glob_search",
   "run_command",
   "run_isolated_test",
   "load_skill",
@@ -28,7 +29,7 @@ export const TOOL_SEARCH_DEFINITION: ToolDefinition = {
   function: {
     name: TOOL_SEARCH_TOOL_NAME,
     description:
-      "Find tools by name or capability, including Git, code, browser, documents, sessions, questions, skills and MCP. Matches are available next with normal permission checks. Use all to preview names without loading tools.",
+      "Use a listed tool directly. Find additional tools by exact name or specific capability, including Git, code, browser, documents, sessions, questions, skills and MCP. Matches become available on the next request with normal permission checks. Use all to preview names without loading tools.",
     parameters: {
       type: "object",
       properties: {

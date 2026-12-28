@@ -8,19 +8,29 @@ const paths = ["design/gameplay.md", "engine/gameplay.md", "config/balance.json"
 const storagePrefix = "canvas-native-fixture:";
 const reply = "# Encounter summary\n\nThe encounter starts with a supply check.";
 
-const test = base.extend<{ answerText: string; globalAnswer: boolean; appearance: "dark" | "light" | "black" }>({
+const test = base.extend<{ answerText: string; userPrompt: string; globalAnswer: boolean; appearance: "dark" | "light" | "black" }>({
+  userPrompt: ["Summarize the encounter", { option: true }],
   answerText: [reply, { option: true }],
   globalAnswer: [false, { option: true }],
   appearance: ["dark", { option: true }],
 });
 test.use({ viewport: { width: 1600, height: 960 } });
 
-test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
-  await page.addInitScript(({ studio, archive, globalScope, paths, storagePrefix, reply, globalAnswer, appearance }) => {
+async function expectCenteredInChat(card: Locator) {
+  const offset = await card.evaluate(element => {
+    const outer = element.closest(".main-conversation-body")!.getBoundingClientRect();
+    const inner = element.getBoundingClientRect();
+    return Math.abs(inner.left + inner.width / 2 - outer.left - outer.width / 2);
+  });
+  expect(offset).toBeLessThan(1);
+}
+
+test.beforeEach(async ({ page, answerText, userPrompt, globalAnswer, appearance }) => {
+  await page.addInitScript(({ studio, archive, globalScope, paths, storagePrefix, reply, userPrompt, globalAnswer, appearance }) => {
     const now = Date.now();
     const turn = {
       id: "canvas-test-reply", mode: "chat", status: "done", title: "Summarize the encounter",
-      userPrompt: "Summarize the encounter", summary: reply, blockIds: [1, 2], createdAt: now,
+      userPrompt, summary: reply, blockIds: [1, 2], createdAt: now,
     };
     const messages = [
       { id: 1, type: "user", turnId: turn.id, content: turn.userPrompt },
@@ -419,13 +429,17 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
         },
       },
     });
-  }, { studio, archive, globalScope, paths, storagePrefix, reply: answerText, globalAnswer, appearance });
+  }, { studio, archive, globalScope, paths, storagePrefix, reply: answerText, userPrompt, globalAnswer, appearance });
   await page.goto("/");
 });
 
 async function selectSurface(page: Page, name: "MAIN" | "MAIN Canvas") {
   await page.getByTestId("workbench-surface-menu-button").click();
   await page.getByRole("menuitemradio", { name, exact: true }).click();
+}
+
+function currentAnswerView(page: Page) {
+  return page.getByRole("navigation", { name: "Answer views" }).locator('[aria-current="page"]');
 }
 
 async function addNote(page: Page, title: string, markdown: string) {
@@ -535,7 +549,8 @@ test("the logo is the sole view switch and keeps keyboard navigation on both sur
   await expect(header.locator(".main-surface-switch, [data-testid^=switch-to-]")).toHaveCount(0);
   await expect(header.getByTestId("model-settings-button")).toBeVisible();
   await expect(trigger).toHaveAccessibleName(/Switch.*Canvas/);
-  await expect(trigger).toContainText("Canvas");
+  await expect(trigger).toHaveText("AIN");
+  await expect(trigger.locator("svg")).toHaveCount(1);
   await trigger.focus();
   await page.keyboard.press("ArrowDown");
   const picker = page.getByRole("menu", { name: "Workbench view" });
@@ -545,6 +560,8 @@ test("the logo is the sole view switch and keeps keyboard navigation on both sur
   await expect(page.getByTestId("canvas-workspace")).toBeVisible();
   await expect(header.locator(".main-surface-switch, [data-testid^=switch-to-]")).toHaveCount(0);
   await expect(trigger).toHaveAccessibleName(/Switch.*MAIN/);
+  await expect(trigger).toHaveText("");
+  await expect(trigger.locator("svg")).toHaveCount(1);
   await expect(trigger).toBeFocused();
   await page.keyboard.press("ArrowUp");
   await expect(picker.getByRole("menuitemradio", { name: "MAIN Canvas" })).toBeFocused();
@@ -553,6 +570,46 @@ test("the logo is the sole view switch and keeps keyboard navigation on both sur
   await expect(trigger).toBeFocused();
   await selectSurface(page, "MAIN");
   await expect(page.getByTestId("canvas-workspace")).toHaveCount(0);
+});
+
+test.describe("Canvas window controls", () => {
+  test.use({ appearance: "light", viewport: { width: 1120, height: 720 } });
+
+  for (const [platform, width] of [["MacIntel", 80], ["Win32", 64]] as const) {
+    test(`centers the logo and keeps the menu clear of the rail on ${platform}`, async ({ page }, info) => {
+      await page.addInitScript(value => Object.defineProperty(navigator, "platform", { value }), platform);
+      await page.reload();
+      const trigger = page.getByTestId("workbench-surface-menu-button");
+      const rail = page.getByTestId("workspace-sidebar");
+      const menu = page.getByRole("menu", { name: "Workbench view" });
+      const capture = (name: string) => page.screenshot({
+        path: info.outputPath(name + ".png"), clip: { x: 0, y: 0, width: 320, height: 215 }, animations: "disabled",
+      });
+      await expect(trigger).toBeVisible();
+      await capture("main-logo");
+      await trigger.click();
+      await expect(menu).toBeVisible();
+      await capture("main-menu");
+      await menu.getByRole("menuitemradio", { name: "MAIN Canvas" }).click();
+      await expect(page.getByTestId("canvas-workspace")).toBeVisible();
+      for (const mode of ["split", "focused"]) {
+        if (mode === "focused") {
+          await page.getByTestId("canvas-focus-toggle").click();
+          await expect(page.locator('[data-canvas-focused="true"]')).toBeVisible();
+        }
+        await expect(rail).toHaveCSS("width", width + "px");
+        const box = (await trigger.boundingBox())!;
+        expect(Math.abs(box.x + box.width / 2 - width / 2)).toBeLessThan(1);
+        expect(box.y).toBeGreaterThanOrEqual(36);
+        await capture("canvas-" + mode);
+        await trigger.click();
+        await expect(menu).toBeVisible();
+        expect((await menu.boundingBox())!.x).toBeGreaterThan(width);
+        await page.keyboard.press("Escape");
+        await expect(trigger).toBeFocused();
+      }
+    });
+  }
 });
 
 test("keeps the surface menu available when a pointer click transfers no focus", async ({ page }) => {
@@ -604,8 +661,7 @@ test("keeps a Canvas draft and its exact file references when changing links and
   await expect(page.locator('[data-testid^="workbench-view"]')).toHaveCount(0);
   await expect(page.getByTestId("local-game-preview-pane")).toHaveCount(0);
   await expect(page.locator('[data-testid^="canvas-web"][data-testid$="game-card"]')).toHaveCount(0);
-  await expect.poll(() => sidebar.evaluate(element => element.getBoundingClientRect().width)).toBeLessThanOrEqual(68);
-  expect(await sidebar.evaluate(element => element.getBoundingClientRect().width)).toBeGreaterThanOrEqual(60);
+  await expect(sidebar).toHaveCSS("width", /^(64|80)px$/);
   await expect(sidebar.getByTestId("canvas-sidebar-workspace")).toHaveCount(2);
   await expect(sidebar.getByRole("button", { name: "Studio", exact: true })).toHaveCount(1);
   await expect(sidebar.getByRole("button", { name: "Archive", exact: true })).toHaveCount(1);
@@ -663,11 +719,61 @@ test("keeps a Canvas draft and its exact file references when changing links and
 
   await files.getByRole("button", { name: "Preview file backlog.md", exact: true }).click();
   const preview = page.getByTestId("file-panel");
-  await expect(preview.getByText("Project backlog preview", { exact: true })).toBeVisible();
+  await expect(preview.getByRole("article").getByText(/Project backlog preview/)).toBeVisible();
   await expect(preview).toHaveCSS("position", "absolute");
   await preview.getByRole("button", { name: "Close file panel", exact: true }).click();
   await expect(preview).toHaveCount(0);
   await expect(note.getByText("2 linked files")).toBeVisible();
+});
+
+test("focused Canvas renders Markdown on the note and in its inspector while editing and quoting the source", async ({ page }, info) => {
+  const markdown = [
+    "### frame-custom.png",
+    "- **封面图**正常显示",
+    "- **字幕**使用 `Noto Sans SC`",
+    "",
+    "**模型观察说明**",
+    "",
+    "| 字段 | 值 |", "| --- | --- |", "| 字号 | 96px |",
+    "",
+    "```css", ".caption { font-size: 96px; }", "```",
+    "",
+    "![预览图](/canvas-note-preview.png)",
+  ].join("\n");
+  await selectSurface(page, "MAIN Canvas");
+  await page.getByTestId("canvas-focus-toggle").click();
+  await addNote(page, "Frame details", "Initial note");
+  const card = page.getByTestId("canvas-note-card");
+  const body = card.getByTestId("canvas-note-body");
+  const input = card.getByTestId("canvas-note-body-input");
+  await body.click();
+  await input.fill(markdown);
+  await input.blur();
+  await card.locator("h3").click();
+  const inspector = page.getByTestId("canvas-inspector");
+  await expect(inspector).toBeVisible();
+  for (const container of [inspector, body]) {
+    await expect(container.locator('[data-markdown-heading-level="3"]')).toHaveText("frame-custom.png");
+    await expect(container.locator("li strong")).toHaveText(["封面图", "字幕"]);
+    await expect(container.locator("li code")).toHaveText("Noto Sans SC");
+    await expect(container.getByRole("cell", { name: "96px" })).toHaveCount(1);
+    await expect(container.locator("img")).toHaveCount(0);
+    await expect(container).toContainText("预览图");
+    expect(await container.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  }
+  await inspector.screenshot({ path: info.outputPath("note-inspector.png"), animations: "disabled" });
+  await body.getByTestId("markdown-table-copy").click();
+  await expect(input).toHaveCount(0);
+  await body.locator("li strong").first().click();
+  await expect(input).toHaveValue(markdown);
+  await input.blur();
+  await page.setViewportSize({ width: 1080, height: 540 });
+  const preview = inspector.locator(".canvas-note-markdown");
+  await expect.poll(() => preview.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await preview.getByText("预览图").scrollIntoViewIfNeeded();
+  await expect(preview.getByText("预览图")).toBeInViewport();
+  await inspector.getByRole("button", { name: "Quote in chat" }).click();
+  await expect(page.getByTestId("composer-textarea")).toHaveValue(/\*\*封面图\*\*正常显示[\s\S]*`Noto Sans SC`/);
 });
 
 test("stores completed replies in the selected board and separates project and global boards", async ({ page }) => {
@@ -689,7 +795,9 @@ test("stores completed replies in the selected board and separates project and g
   await sessions.getByTestId("session-item-7201").click();
   await expect(sessions).toHaveCount(0);
   await page.getByTestId("assistant-final").getByRole("button", { name: "Add to canvas" }).click();
-  await expect(notes).toHaveText([/Encounter summary[\s\S]+The encounter starts with a supply check/]);
+  await expect(notes).toHaveCount(1);
+  await expect(notes.getByText("Encounter summary", { exact: true })).toHaveCount(1);
+  await expect(notes.getByTestId("canvas-note-body")).toHaveText("The encounter starts with a supply check.");
   await expect.poll(() => readFixtureBoard(page, studio)).toMatchObject({
     board: {
       nodes: [{
@@ -1095,7 +1203,7 @@ test.describe("visual replies", () => {
     const capsule = page.getByTestId("agent-explanation-capsule");
     const open = page.getByTestId("open-canvas-answer");
     const view = page.getByTestId("canvas-answer-view");
-    const fullCanvas = view.locator("header").getByRole("button", { name: "Full canvas", exact: true });
+    const fullCanvas = view.getByTestId("open-full-canvas");
     const chat = page.getByTestId("composer-shell");
     await expect(capsule).toContainText("Input loop");
     await capsule.getByRole("button", { name: "Next visual" }).click();
@@ -1110,7 +1218,15 @@ test.describe("visual replies", () => {
     await expect(page.getByTestId("composer-textarea")).toHaveValue(/2 \| 10/);
     await expect(page.getByTestId("composer-textarea")).not.toHaveValue(/1 \| 20/);
     await expect(view.locator("footer button")).toHaveCount(1);
-    await expect(view.getByTestId("canvas-focus-toggle")).toHaveCount(0);
+    await expect(view.getByTestId("return-to-conversation")).toHaveAccessibleName("Back to chat");
+    await expect(currentAnswerView(page)).toHaveText("Data preview");
+    await expect(fullCanvas).toHaveAccessibleName("Create canvas draft");
+    const focusPreview = view.getByTestId("canvas-focus-toggle");
+    await focusPreview.click();
+    await expect(chat).toBeHidden();
+    await expect(view.getByRole("row").nth(1)).toContainText("10");
+    await focusPreview.click();
+    await expect(chat).toBeVisible();
     await expect(fullCanvas).toHaveAttribute("title", /Studio/);
     expect(await readFixtureBoard(page, studio)).toBeNull();
     await fullCanvas.click();
@@ -1118,6 +1234,8 @@ test.describe("visual replies", () => {
     await expect(chat).toBeHidden();
     await expect(page.getByTestId("canvas-table-card")).toBeVisible();
     await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes.length).toBe(1);
+    await expect(currentAnswerView(page)).toHaveText("Canvas draft");
+    await expect(page.getByTestId("canvas-reopen-preview")).toHaveAccessibleName("Data preview");
     await page.getByTestId("canvas-reopen-preview").click();
     await expect(chat).toBeVisible();
     await expect(view).toHaveAttribute("data-view", "table");
@@ -1126,8 +1244,8 @@ test.describe("visual replies", () => {
     await page.getByRole("button", { name: "Show conversation", exact: true }).click();
     await expect(chat).toBeVisible();
     await expect(page.getByTestId("composer-textarea")).toHaveValue(/2 \| 10/);
-    await selectSurface(page, "MAIN");
-    await expect(page.getByTestId("assistant-final").getByTestId("open-canvas-answer")).toBeVisible();
+    await page.getByTestId("return-to-conversation").click();
+    await expect(page.getByTestId("assistant-final").getByTestId("open-canvas-answer")).toBeFocused();
     // Opening and closing the chat refits the viewport. Snapshot the table
     // after leaving it, before opening the unrelated diagram.
     const table = (await readFixtureBoard(page, studio))!;
@@ -1156,12 +1274,9 @@ test.describe("visual replies", () => {
     await page.reload();
     await expect(note).toContainText("User edit survives");
     await open.click();
-    await expect(page.getByTestId("canvas-reopen-preview")).toBeVisible();
-    await expect(view).toHaveCount(0);
-    await expect(note).toBeInViewport();
-    await page.getByTestId("canvas-reopen-preview").click();
     await expect(view).toContainText("Read controls");
-    await expect(fullCanvas).toHaveAttribute("title", /existing nodes/);
+    await expect(currentAnswerView(page)).toHaveText("Diagram");
+    await expect(fullCanvas).toHaveAccessibleName("Canvas draft");
     await fullCanvas.click();
     await expect(chat).toBeHidden();
     await expect(note).toBeInViewport();
@@ -1176,6 +1291,9 @@ test.describe("visual replies", () => {
     await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
     await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.visualEdges).toEqual([]);
     await open.click();
+    await expect(view).toBeVisible();
+    await fullCanvas.click();
+    await page.getByRole("button", { name: "Show conversation", exact: true }).click();
     await expect(note).toContainText("Movement");
     await expect(view).toHaveCount(0);
     await expect(page.getByTestId("canvas-note-card")).toHaveCount(1);
@@ -1187,6 +1305,7 @@ test.describe("visual replies", () => {
     await expect(view).toBeVisible();
     await view.getByRole("heading", { name: "Input loop" }).press("Escape");
     await expect(view).toHaveCount(0);
+    await expect(open).toBeFocused();
     await expect(page.getByTestId("canvas-note-card")).toHaveCount(0);
     expect((await readFixtureBoard(page, studio))?.board.nodes).toHaveLength(0);
     expect(await readFixtureBoard(page, studio, table.id)).toEqual(table);
@@ -1213,7 +1332,7 @@ test.describe("visual replies", () => {
     await expect(page.getByTestId("composer-textarea")).toHaveValue(/Read controls/);
   });
 
-  test("Full canvas opens the editor with the preview layout and keeps relationships out of the executable graph", async ({ page }) => {
+  test("a new canvas draft uses the preview layout and keeps relationships out of the executable graph", async ({ page }) => {
     await page.getByTestId("open-canvas-answer").click();
     const card = page.getByTestId("canvas-diagram-node").first();
     await card.click();
@@ -1224,7 +1343,7 @@ test.describe("visual replies", () => {
     await page.mouse.down();
     await page.mouse.move(x, y + 90, { steps: 8 });
     await page.mouse.up();
-    await page.getByRole("button", { name: "Full canvas", exact: true }).click();
+    await page.getByTestId("open-full-canvas").click();
     await expect(page.getByTestId("composer-shell")).toBeHidden();
     await expect.poll(async () => {
       const board = (await readFixtureBoard(page, studio))?.board;
@@ -1259,11 +1378,12 @@ test.describe("visual replies", () => {
     await page.getByTestId("composer-textarea").fill("Notes about rate");
     await card.getByTitle("Move to reply").click();
     await expect(card).toContainText("Values");
+    await expectCenteredInChat(card);
     await card.getByTestId("open-canvas-answer").click();
     const view = page.getByTestId("canvas-answer-view");
     await expect(view).toHaveAttribute("data-view", "table");
     await expect(card).toHaveAttribute("data-current", "true");
-    await view.getByTitle("Back to reply").click();
+    await view.getByTestId("return-to-conversation").click();
     await expect(card).toContainText("Values");
     await expect(card.getByTestId("open-canvas-answer")).toBeFocused();
     await expect(page.getByTestId("composer-textarea")).toHaveValue("Notes about rate");
@@ -1274,14 +1394,16 @@ test.describe("visual replies", () => {
     await page.getByTestId("open-canvas-answer").click();
     await expect(page.getByTestId("canvas-answer-view")).toBeVisible();
     await page.getByTestId("workspace-sidebar").getByRole("button", { name: "Archive", exact: true }).click();
-    await expect(page.getByText("Your canvas is empty")).toBeVisible();
+    await expect(page.locator('[data-workbench-surface="main"]')).toBeVisible();
     await expect(page.getByTestId("canvas-answer-view")).toHaveCount(0);
     await expect(page.getByTestId("open-canvas-answer")).toHaveCount(0);
+    await selectSurface(page, "MAIN Canvas");
+    await expect(page.getByText("Your canvas is empty")).toBeVisible();
     expect(await readFixtureBoard(page, studio)).toBeNull();
     expect(await readFixtureBoard(page, archive)).toBeNull();
   });
 
-  test("Full canvas clears unrelated selections and panels before framing the answer", async ({ page }) => {
+  test("a canvas draft clears unrelated selections and panels before framing the answer", async ({ page }) => {
     await selectSurface(page, "MAIN Canvas");
     await addNote(page, "Earlier note", "Keep this note");
     const earlier = page.getByTestId("canvas-note-card").first();
@@ -1292,7 +1414,7 @@ test.describe("visual replies", () => {
     await page.getByTestId("open-canvas-answer").click();
     await page.getByRole("button", { name: "Files", exact: true }).click();
     await expect(page.getByTestId("file-panel")).toBeVisible();
-    await page.getByRole("button", { name: "Full canvas", exact: true }).click();
+    await page.getByTestId("open-full-canvas").click();
     await expect(earlier).toHaveAttribute("data-selected", "false");
     await expect(page.getByTestId("file-panel")).toBeHidden();
     await expect(page.getByTestId("canvas-inspector")).toBeHidden();
@@ -1317,7 +1439,7 @@ test.describe("visual replies", () => {
     });
     await page.getByTestId("open-canvas-answer").click();
     const view = page.getByTestId("canvas-answer-view");
-    const fullCanvas = view.getByRole("button", { name: "Full canvas", exact: true });
+    const fullCanvas = view.getByTestId("open-full-canvas");
     await expect(view.getByRole("alert")).toContainText("Fixture board unavailable");
     await expect(fullCanvas).toBeDisabled();
     await expect(view.getByTestId("quote-canvas-answer")).toBeEnabled();
@@ -1330,7 +1452,7 @@ test.describe("visual replies", () => {
   });
 });
 
-test.describe("Full canvas from global chat", () => {
+test.describe("Canvas draft from global chat", () => {
   test.use({ globalAnswer: true, answerText: [
     "Compare both options.", "```present_canvas",
     JSON.stringify({ view: "compare", title: "Jump",
@@ -1345,7 +1467,7 @@ test.describe("Full canvas from global chat", () => {
     await page.getByTestId("open-canvas-answer").click();
     const view = page.getByTestId("canvas-answer-view");
     await view.getByRole("button", { name: /More control/ }).click();
-    const fullCanvas = view.getByRole("button", { name: "Full canvas", exact: true });
+    const fullCanvas = view.getByTestId("open-full-canvas");
     await expect(fullCanvas).toHaveAttribute("title", /Global draft board/);
     await fullCanvas.click();
     await expect(page.getByTestId("composer-shell")).toBeHidden();
@@ -1363,7 +1485,7 @@ test.describe("Markdown diagram in a narrow pane", () => {
     appearance: "light", viewport: { width: 840, height: 650 },
   });
 
-  test("opens a real Mermaid diagram from history, fits the header and keeps editable source in Full canvas", async ({ page }) => {
+  test("opens a real Mermaid diagram from history, fits the header and keeps editable source in the canvas draft", async ({ page }, info) => {
     const dock = page.getByTestId("agent-explanation-capsule");
     await expect(dock).toContainText("Round stages");
     await dock.getByTitle("Move to reply").click();
@@ -1372,15 +1494,19 @@ test.describe("Markdown diagram in a narrow pane", () => {
     const view = page.getByTestId("canvas-answer-view");
     await expect(view).toHaveAttribute("data-view", "mermaid");
     await expect(view.locator(".canvas-answer-mermaid svg")).toContainText("Reward", { timeout: 15000 });
-    for (const selector of [".canvas-answer-header", ".canvas-answer-footer", ".main-conversation-header"]) {
+    for (const selector of [".canvas-answer-header", ".canvas-answer-nav", ".canvas-answer-footer", ".main-conversation-header"]) {
       expect(await page.locator(selector).evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
     }
     await view.getByTitle("Zoom in").click();
     await expect(view.getByTitle("Reset")).toHaveText("125%");
-    await view.getByRole("button", { name: "Full canvas", exact: true }).click();
+    await page.screenshot({ path: info.outputPath("narrow-diagram-preview.png"), animations: "disabled" });
+    await view.getByTestId("open-full-canvas").click();
     await expect(page.getByTestId("composer-shell")).toBeHidden();
+    await expect(page.getByTestId("canvas-reopen-preview")).toHaveAccessibleName("Diagram preview");
+    await expect(page.getByTestId("return-to-conversation")).toBeInViewport({ ratio: 1 });
     const body = page.getByTestId("canvas-note-body");
     await expect(body.locator("svg")).toContainText("Check");
+    await page.screenshot({ path: info.outputPath("narrow-diagram-draft.png"), animations: "disabled" });
     await body.click();
     await expect(page.getByTestId("canvas-note-body-input")).toHaveValue(/```mermaid\nflowchart LR/);
   });
@@ -1423,7 +1549,7 @@ test.describe("Interactive dependency answer", () => {
     await expect(page.getByTestId("composer-textarea")).toHaveValue(/Selected · src\/View.tsx:12 → src\/Editor.tsx:3/);
     expect(await page.evaluate(() => (window as any).canvasFixture.dependencyScans)).toHaveLength(1);
   });
-  test("filters a local snapshot, solves a budget and saves the edited graph only on Full canvas", async ({ page }) => {
+  test("filters a local snapshot, solves a budget and saves the edited graph only on explicit draft creation", async ({ page }) => {
     const open = page.getByTestId("open-canvas-answer");
     await expect(open).toHaveText("Analyze in Canvas");
     await open.click();
@@ -1545,7 +1671,7 @@ test("creates local nodes and edits parameter bounds from the toolbar without in
   await toolbar.click();
   await page.getByRole("button", {name:"Choose file"}).click();
   await expect(dialog.getByLabel("Project-relative path")).toHaveValue("src/lib/canvasBoard.ts");
-  await dialog.getByLabel(/Add a review estimate/).check();
+  await dialog.getByLabel(/Add review estimate/).check();
   await dialog.getByRole("button", {name:"Analyze", exact:true}).click();
   await expect(page.getByTestId("impact-count")).toHaveText("2");
   await expect(page.getByTestId("compute-card")).toHaveCount(9);
@@ -1712,13 +1838,50 @@ test.describe("ordinary advice", () => {
     await checkInline();
     await openMarkdownTable(page);
     await expect(page.getByTestId("canvas-answer-view")).toContainText("Review priorities");
-    await page.getByTitle("Back to reply").click();
+    await page.getByTestId("return-to-conversation").click();
     await expect(table.getByTestId("markdown-table-canvas")).toBeFocused();
     await checkInline();
     await page.reload();
     await checkInline();
     expect(await readFixtureBoard(page, studio)).toBeNull();
     expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+  });
+
+  test("reopening a table previews its source and leaves the project selection alone until the draft is requested", async ({ page }) => {
+    const source = page.getByTestId("markdown-table-canvas");
+    const preview = page.getByTestId("canvas-answer-view");
+    const cell = page.getByTestId("canvas-table-cell").first();
+    const composer = page.getByTestId("composer-textarea");
+    await openMarkdownTable(page);
+    await preview.getByTestId("open-full-canvas").click();
+    await cell.fill("Hand edited");
+    await cell.blur();
+    await expect.poll(async () => JSON.stringify((await readFixtureBoard(page, studio))?.board.nodes)).toContain("Hand edited");
+    const draft = (await readFixtureBoard(page, studio))!;
+    await nameCanvas(page, "create", "Project notes");
+    const project = (await readFixtureBoard(page, studio))!;
+    await selectSurface(page, "MAIN");
+    await page.reload();
+    await composer.fill("Keep this message");
+    await openMarkdownTable(page);
+    await expect(preview.getByRole("button", { name: "Select row 1" })).toHaveText("P0");
+    await expect(preview.getByTestId("open-full-canvas")).toHaveAccessibleName("Canvas draft");
+    expect((await readFixtureBoard(page, studio))?.id).toBe(project.id);
+    await preview.getByRole("heading", { name: "Review priorities" }).press("Escape");
+    await expect(source).toBeFocused();
+    await expect(page.getByTestId("canvas-workspace")).toHaveCount(0);
+    await selectSurface(page, "MAIN Canvas");
+    await expect(page.getByTestId("canvas-current-document")).toHaveText("Project notes");
+    await selectSurface(page, "MAIN");
+    await openMarkdownTable(page);
+    await preview.getByTestId("open-full-canvas").click();
+    await expect(cell).toHaveValue("Hand edited");
+    expect((await readFixtureBoard(page, studio))?.id).toBe(draft.id);
+    await page.getByTestId("return-to-conversation").click();
+    await expect(source).toBeFocused();
+    await expect(composer).toHaveValue("Keep this message");
+    expect((await readFixtureBoard(page, studio, draft.id))?.board.nodes).toEqual(draft.board.nodes);
+    expect(await readFixtureBoard(page, studio, project.id)).toEqual(project);
   });
 
   test("draft changes reach a chosen canvas only on confirmation, with no repeat import", async ({ page }) => {
@@ -1741,7 +1904,7 @@ test.describe("ordinary advice", () => {
     await first.blur();
     await expect.poll(async () => JSON.stringify((await readFixtureBoard(page, studio))?.board.nodes)).toContain("High");
     await expect(page.getByTestId("canvas-note-card")).toHaveCount(0);
-    await expect(page.getByTestId("canvas-current-document")).toContainText("Draft");
+    await expect(currentAnswerView(page)).toHaveText("Canvas draft");
     const merge = async () => {
       await page.getByTestId("canvas-library").click();
       await expect(page.getByTestId("canvas-library-boards").getByRole("button")).toHaveCount(2);
@@ -1787,6 +1950,7 @@ test.describe("ordinary advice", () => {
     const copy = (await readFixtureBoard(page, studio))!;
     await switchDocument(page, original.id);
     await expect(page.getByTestId("canvas-current-document")).toContainText("Draft");
+    await expect(page.getByTestId("return-to-conversation")).toHaveCount(0);
     await page.getByTestId("canvas-library").click();
     await page.getByTestId("canvas-library-delete").click();
     await page.getByTestId("canvas-library-confirm").click();
@@ -1795,7 +1959,7 @@ test.describe("ordinary advice", () => {
     await selectSurface(page, "MAIN");
     await openMarkdownTable(page);
     await page.getByTestId("open-full-canvas").click();
-    await expect(page.getByTestId("canvas-current-document")).toContainText("Draft");
+    await expect(currentAnswerView(page)).toHaveText("Canvas draft");
     const recreated = (await readFixtureBoard(page, studio))!;
     expect(recreated.origin).toEqual(original.origin);
     expect(recreated.id).not.toEqual(original.id);
@@ -1819,7 +1983,8 @@ test.describe("two identical tables", () => {
       return (await readFixtureBoard(page, studio))!;
     };
     const first = await open(0);
-    await selectSurface(page, "MAIN");
+    await page.keyboard.press("Escape");
+    await expect(buttons.first()).toBeFocused();
     const second = await open(1);
     expect(second.id).not.toBe(first.id);
     expect(second.name).not.toBe(first.name);
@@ -1828,6 +1993,11 @@ test.describe("two identical tables", () => {
     await page.getByTestId("canvas-library").click();
     await expect(page.getByTestId("canvas-library-boards").getByRole("button")).toHaveCount(0);
     await expect(page.getByTestId("canvas-library-drafts").getByRole("button")).toHaveCount(2);
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("canvas-library-dialog")).toHaveCount(0);
+    await page.getByTestId("return-to-conversation").press("Escape");
+    await expect(buttons.last()).toBeFocused();
+    await expect(page.getByTestId("canvas-workspace")).toHaveCount(0);
   });
 });
 
@@ -1975,7 +2145,10 @@ test.describe("MFramework project canvases", () => {
     await expect(page.getByTestId("canvas-table-card")).toHaveCount(0);
     await expect(page.getByTestId("structure-trail")).toContainText("MGameEntry.Awake");
     await page.getByTestId("open-canvas-answer").click();
-    await expect(page.getByTestId("canvas-current-document")).toContainText("Draft");
+    await expect(page.getByTestId("canvas-answer-view")).toHaveAttribute("data-view", "structure");
+    expect((await readFixtureBoard(page, studio))?.id).toBe(project.id);
+    await page.getByTestId("open-full-canvas").click();
+    await expect(currentAnswerView(page)).toHaveText("Canvas draft");
     expect((await readFixtureBoard(page, studio))?.id).toBe(tree.id);
     expect(await readFixtureBoard(page, studio, project.id)).toEqual(project);
     expect(await structureScans(page)).toEqual([]);
@@ -2081,6 +2254,17 @@ test.describe("C# structure answers", () => {
     await page.reload();
     await expect(page.getByTestId("structure-method-clear")).toHaveText("Awake()");
     expect(await structureScans(page)).toEqual([]);
+    // Load the draft from a cold chat entry as well. Mounting the preview
+    // before the document is read must not start another project scan.
+    await selectSurface(page, "MAIN");
+    await page.reload();
+    await expect(page.getByTestId("canvas-workspace")).toHaveCount(0);
+    await page.getByTestId("open-canvas-answer").click();
+    await expect(view.getByTestId("structure-overview")).toBeVisible();
+    await expect(currentAnswerView(page)).toHaveText("Structure analysis");
+    await view.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("structure-method-clear")).toHaveText("Awake()");
+    expect(await structureScans(page)).toEqual([]);
     const unfold = page.getByTestId("structure-expand");
     await unfold.click();
     await expect(page.getByTestId("canvas-file-card")).toHaveCount(2);
@@ -2107,6 +2291,8 @@ test.describe("C# structure answers", () => {
     test("remains usable without overflowing when showing a focused interface", async ({ page }) => {
       await page.getByTestId("open-canvas-answer").click();
       const search = page.getByTestId("structure-search");
+      await expect(search).toBeVisible();
+      expect((await search.boundingBox())!.width).toBeGreaterThanOrEqual(100);
       await search.fill("IModule");
       await search.press("Enter");
       await expect(page.getByTestId("structure-graph")).toBeVisible();
@@ -2268,6 +2454,9 @@ test.describe("C# change review", () => {
     await expect(t("composer-textarea")).toHaveValue(/1 passed · 1 failed/);
     await expect(t("composer-textarea")).toHaveValue(/Module.Stop.*12 \(baseline\)/);
     await expect(t("composer-textarea")).not.toHaveValue(/Local assertion only/);
+    await t("review-handoff-fix").click();
+    await expect(t("composer-textarea")).toHaveValue(/1 passed · 1 failed[\s\S]*Please investigate and fix[\s\S]*Local assertion only/);
+    expect(await editorCalls(page)).toHaveLength(calls.length);
     expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
   });
 
@@ -2403,5 +2592,149 @@ test.describe("MFramework EditMode", () => {
     await t("review-metric").selectOption("failures");
     await expect(t("review-value")).toHaveText("0");
     expect(runs).toBe(1);
+  });
+});
+
+test.describe("Visualize native chart", () => {
+  test.use({ userPrompt: "/visualize Compare latency", answerText: [
+    "The new release cut the median latency.", "```json",
+    JSON.stringify({ view:"chart", title:"Request latency", type:"bar", unit:"ms", labels:["Jan","Feb","Mar"],
+      series:[{ name:"Median", values:[12,7,5] },{ name:"P95", values:[22,16,12] }] }), "```",
+  ].join("\n") });
+  test("selects data inline, quotes into a draft and persists the editable widget", async ({ page }, info) => {
+    const inline = page.getByTestId("visualize-inline");
+    const draft = page.getByTestId("composer-textarea");
+    await expect(inline).toBeVisible();
+    await expectCenteredInChat(inline);
+    await draft.fill("Explain the improvement");
+    await inline.getByRole("button", {name:"Line", exact:true}).click();
+    await inline.getByRole("button", {name:"P95", exact:true}).click();
+    await inline.getByRole("button", {name:/^Feb,/}).click();
+    await inline.screenshot({ path:info.outputPath("chart.png") });
+    await inline.getByTestId("visualize-quote").click();
+    await expect(draft).toHaveValue(/Explain the improvement[\s\S]*Selected point[\s\S]*Feb\s+7/);
+    await expect(draft).not.toHaveValue(/Jan|P95|Mar/);
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+    await inline.getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    await expect(view.getByTestId("visualize-chart")).toHaveAttribute("data-chart-type", "line");
+    await view.getByTestId("open-full-canvas").click();
+    const board = page.getByTestId("visualize-board");
+    await expect(board.getByRole("button", {name:/^Feb,/})).toHaveAttribute("aria-pressed", "true");
+    await board.getByRole("button", {name:/^Mar,/}).click();
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes[0]?.visualizeState?.chartIndex).toBe("2");
+    await page.reload();
+    await expect(board.getByRole("button", {name:/^Mar,/})).toHaveAttribute("aria-pressed", "true");
+    const trigger = inline.getByTestId("open-canvas-answer");
+    await trigger.click();
+    await expect(view.getByTestId("visualize-chart")).toBeVisible();
+    await expect(currentAnswerView(page)).toHaveText("Interactive preview");
+    await view.getByRole("button", { name: /^Jan,/ }).click();
+    await view.getByTestId("open-full-canvas").click();
+    await expect(board.getByRole("button", { name: /^Mar,/ })).toHaveAttribute("aria-pressed", "true");
+    await page.getByTestId("return-to-conversation").click();
+    await expect(trigger).toBeFocused();
+    await trigger.click();
+    await view.getByTestId("open-full-canvas").click();
+    await board.getByRole("button",{name:"Edit source"}).click();
+    await expect(page.getByTestId("canvas-note-body-input")).toHaveValue(/present_canvas/);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+  });
+});
+
+const visualHTML = [
+  '<label>Items <input id="n" type="range" min="1" max="20" value="2"></label><output id="result"></output><b id="status"></b>',
+  '<script>const n=document.getElementById("n");function show(){document.getElementById("status").textContent=n.value>2?"over":"ok";document.getElementById("result").textContent=(n.value*3)+" ms / "+[typeof fetch,typeof window.__TAURI_INTERNALS__,typeof parent,typeof localStorage,typeof postMessage].join(",")} n.addEventListener("input",show);show()</script>',
+].join("\n");
+test.describe("Visualize custom controls", () => {
+  test.use({ userPrompt:"/可视化 试算", appearance: "light", answerText: ["## Frame budget","```html",visualHTML,"```"].join("\n") });
+  test("uses isolated JS to update a control and saves values across reload", async ({ page }, info) => {
+    const inline = page.getByTestId("visualize-inline");
+    const frame = inline.frameLocator("iframe");
+    await expect(inline.getByTestId("visualize-custom")).toHaveAttribute("data-ready", "true", {timeout:12000});
+    await expect(inline.locator("iframe")).toHaveAttribute("sandbox","allow-scripts");
+    expect(await inline.locator("iframe").evaluate(el => (el as HTMLIFrameElement).contentDocument)).toBeNull();
+    await expect(frame.locator("#result")).toHaveText("6 ms / undefined,undefined,undefined,undefined,undefined");
+    await frame.getByRole("slider").press("ArrowRight");
+    await expect(frame.locator("#result")).toContainText("9 ms");
+    await inline.screenshot({ path:info.outputPath("custom.png") });
+    await inline.getByTestId("visualize-quote").click();
+    const draft = page.getByTestId("composer-textarea");
+    await expect(draft).toHaveValue(/n = "3"[\s\S]*9 ms[\s\S]*status = "over"/);
+    await expect(draft).not.toHaveValue(/script|TAURI/);
+    await inline.getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    await expect(view.frameLocator("iframe").locator("#result")).toContainText("9 ms");
+    await view.getByTestId("open-full-canvas").click();
+    const pinned = page.getByTestId("visualize-board").frameLocator("iframe");
+    await expect(pinned.locator("#result")).toContainText("9 ms");
+    await pinned.getByRole("slider").press("ArrowRight");
+    await expect.poll(async () => (await readFixtureBoard(page,studio))?.board.nodes[0]?.visualizeState?.n).toBe("4");
+    await page.reload();
+    await expect(pinned.locator("#result")).toContainText("12 ms");
+    await page.getByTestId("visualize-board").getByRole("button", { name:"Quote result" }).click();
+    await expect(draft).toHaveValue(/12 ms/);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+  });
+});
+test.describe("Visualize ordinary HTML", () => {
+  test.use({ answerText: ["```html",visualHTML,"```"].join("\n") });
+  test("keeps an ordinary HTML example as text", async ({ page }) => {
+    await expect(page.getByTestId("assistant-final").locator("code").filter({ hasText:"getElementById" }).first()).toBeVisible();
+    await expect(page.getByTestId("visualize-custom")).toHaveCount(0);
+  });
+});
+for (const [kind, content] of [["timeout", "<script>while(true){}</script>"],["markup", '<img src="https://forbidden.invalid/demo" onerror="alert(1)">']]) {
+  test.describe("Visualize failure " + kind, () => {
+    test.use({ answerText:["```present_visual","<div>Demo</div>",content,"```"].join("\n") });
+    test("stops unsafe or stuck content and keeps source accessible", async ({page}) => {
+      const requests: string[] = [];
+      page.on("request", req => { if (req.url().includes("forbidden.invalid")) requests.push(req.url()); });
+      const feedback = page.getByTestId("visualize-custom").getByRole("alert");
+      await expect(feedback).toContainText(kind === "timeout" ? "Time limit" : "Cannot run", {timeout:12000});
+      await feedback.getByText("View source").click();
+      await expect(feedback.locator("pre")).toContainText(content);
+      await page.getByTestId("composer-textarea").fill("Next task");
+      expect(requests).toEqual([]);
+    });
+  });
+}
+
+test.describe("Visualize inline calculations", () => {
+  test.use({ userPrompt:"/visualize Adjust the batch size", appearance:"black", viewport:{width:895,height:760}, answerText:[
+    "```present_canvas", JSON.stringify({ view:"compute", title:"Frame budget", nodes:[
+      {id:"n",kind:"parameter",title:"Enemies",min:1,max:20,step:1,value:5},
+      {id:"c",kind:"constant",title:"Unit cost",value:3,unit:"ms"},
+      {id:"t",kind:"calculate",title:"Total",op:"multiply",left:"n",right:"c",unit:"ms"},
+      {id:"ok",kind:"check",title:"Within budget",input:"t",op:"lte",threshold:16},
+    ] }), "```",
+  ].join("\n") });
+  test("does local math without a model request and transfers edited values to full canvas", async ({ page }) => {
+    const inline = page.getByTestId("visualize-inline");
+    const slider = inline.getByRole("slider",{name:"Enemies"});
+    await expect(inline).toContainText("15 ms");
+    await slider.press("ArrowRight");
+    await expect(inline).toContainText("18 ms");
+    await expect(inline).toContainText("Fail");
+    await inline.getByTestId("visualize-quote").click();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/18 ms/);
+    await inline.getByRole("button",{name:"Reset preview"}).click();
+    await expect(inline).toContainText("15 ms");
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/18 ms/);
+    await slider.press("ArrowLeft");
+    await inline.getByTestId("open-canvas-answer").click();
+    await page.getByTestId("open-full-canvas").click();
+    await expect(page.locator('[data-kind="calculate"]').getByTestId("compute-output")).toHaveText("12 ms");
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+  });
+});
+
+test.describe("Visualize incomplete model response", () => {
+  test.use({ userPrompt:"/visualize Frame time", answerText: ["```present_visual","<div>Unfinished</div><script>while(true){}"].join("\n") });
+  test("keeps truncated code visible and suggests a smaller native response", async ({page}) => {
+    await expect(page.getByTestId("assistant-final").locator("code")).toContainText("Unfinished");
+    await expect(page.getByTestId("visualize-incomplete")).toContainText("/visualize");
+    await expect(page.getByTestId("visualize-inline")).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
   });
 });

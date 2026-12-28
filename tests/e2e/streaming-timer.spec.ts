@@ -223,6 +223,137 @@ test("natural workspace completion still dispatches queued Turns in FIFO order",
   await expect(queue).toHaveCount(0);
 });
 
+test("queue actions target one receipt, preserve the draft and only dispatch retained or resubmitted text", async ({ page }) => {
+  await openWorkspaceWithHeldModel(page);
+  const input = page.getByTestId("composer-textarea");
+  const rows = page.getByTestId("composer-queued-item");
+  const first = "请用一句话问候。";
+  const repeated = "请给我一句晨间问候。";
+  const recall = "请给我一句晚间问候。";
+  const draft = "我正在写的内容";
+  const revised = "改为一句午后问候。";
+  const ids = () => page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    return useAppStore.getState().workspaceTurnQueue.entries.map(entry => entry.receipt.turnId);
+  });
+  const requests = () => page.evaluate(() => (window as any).__WORKSPACE_FIFO_PROVIDER__.map(({ body }) =>
+    JSON.stringify(JSON.parse(body).input.findLast(message => message.role === "user")?.content)));
+
+  await input.fill(first);
+  await input.press("Enter");
+  await expect.poll(requests).toEqual([expect.stringContaining(first)]);
+  for (const text of [repeated, repeated, recall]) {
+    await input.fill(text);
+    await input.press("Enter");
+    await expect(input).toHaveValue("");
+  }
+  await expect(rows).toHaveCount(3);
+  const [kept, , recalled] = await ids();
+  const toggle = page.getByRole("button", { name: "已排队 · 3 个回合" });
+  await toggle.click();
+  await expect(rows.first()).toBeHidden();
+  await toggle.press("Enter");
+  await expect(rows.first()).toBeVisible();
+  await input.fill(draft);
+  await rows.nth(1).getByRole("button", { name: "从队列删除" }).click();
+  await expect.poll(ids).toEqual([kept, recalled]);
+  await expect(input).toHaveValue(draft);
+  await expect(page.getByTestId("user-message-content")).toHaveText([first, repeated, recall]);
+  await rows.last().getByRole("button", { name: "撤回编辑" }).press("Enter");
+  await expect(input).toHaveValue(`${draft}\n\n${recall}`);
+  await expect(input).toBeFocused();
+  expect(await ids()).toEqual([kept]);
+  await expect(page.getByTestId("turn-state-anchor").filter({ hasText: recall })).toHaveCount(0);
+  await expect(page.getByTestId("composer-stop-button")).toBeVisible();
+  await input.fill(revised);
+  await page.getByTestId("composer-queue-button").click();
+  await expect(rows).toHaveCount(2);
+  const savedIds = await ids();
+  expect(savedIds[0]).toBe(kept);
+  expect(savedIds[1]).not.toBe(recalled);
+  for (const [index, result] of ["您好。", "早上好。", "下午好。"].entries()) {
+    await expect.poll(requests).toEqual([first, repeated, revised].slice(0, index + 1).map(text => expect.stringContaining(text)));
+    await page.evaluate(({ index, result }) => (window as any).__WORKSPACE_FIFO_PROVIDER__[index].finish(result), { index, result });
+    await expect(page.getByTestId("assistant-final").filter({ hasText: result })).toHaveCount(1);
+  }
+  await expect(rows).toHaveCount(0);
+  await expect(page.getByTestId("user-message-content")).toHaveText([first, repeated, revised]);
+});
+
+test("a failed queue edit keeps the original until a successful retry and restores the Composer mode and files", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-running-guidance");
+  const text = "复核项目规则。";
+  const input = page.getByTestId("composer-textarea");
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.getState().setLockedComposerCommand("rules");
+    useAppStore.getState().setAttachedFiles(["/tmp/notes.txt"]);
+    const bridge = (window as any).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "save_project_session" && args.session?.runtimeSnapshot?.workspaceTurnQueue?.returnedDrafts?.length) {
+        bridge.invoke = invoke;
+        throw new Error("test queue save failure");
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await input.fill(text);
+  await input.press("Enter");
+  const queue = page.getByTestId("composer-queued-message");
+  const edit = queue.getByTestId("composer-edit-queued-message");
+  await expect(input).toHaveValue("");
+  await expect(queue.getByTestId("composer-guide-queued-message")).toHaveCount(0);
+  await edit.click();
+  await expect(queue.getByRole("alert")).toBeVisible();
+  await expect(queue).toContainText(text);
+  await expect(input).toHaveValue("");
+  await edit.click();
+  await expect(input).toHaveValue(text);
+  await expect(input).toBeFocused();
+  await expect(queue).toHaveCount(0);
+  await expect(page.getByTestId("composer-mode-chip-rules")).toBeVisible();
+  await expect(page.getByTestId("composer-input-shell").getByText("notes.txt")).toBeVisible();
+});
+
+test("Stop during a queue deletion only restores the remaining receipt and the latest draft", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-running-guidance");
+  const input = page.getByTestId("composer-textarea");
+  const discard = "这条指令要删除。";
+  const keep = "这条指令需要保留。";
+  for (const text of [discard, keep]) {
+    await input.fill(text);
+    await input.press("Enter");
+    await expect(input).toHaveValue("");
+  }
+  await page.evaluate(() => {
+    const bridge = (window as any).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "save_project_session" && args.session?.runtimeSnapshot?.workspaceInstructionLedger?.some(item => item.returnedToComposer)) {
+        bridge.invoke = invoke;
+        await new Promise(resolve => { (window as any).finishQueueSave = resolve; });
+      }
+      return invoke(cmd, args);
+    };
+  });
+  const remove = page.getByTestId("composer-delete-queued-message").first();
+  await remove.click();
+  await page.waitForFunction(() => !!(window as any).finishQueueSave);
+  const draft = "保存期间输入的草稿。";
+  try {
+    await expect(remove).toBeDisabled();
+    await input.fill(draft);
+    await page.getByTestId("composer-stop-button").click();
+  } finally {
+    await page.evaluate(() => (window as any).finishQueueSave());
+  }
+  await expect(page.getByTestId("composer-send-button")).toBeEnabled();
+  await expect(page.getByTestId("composer-queued-message")).toHaveCount(0);
+  await expect(input).toHaveValue(`${draft}\n\n${keep}`);
+  await expect(page.getByTestId("turn-state-anchor")).toHaveCount(1);
+});
+
 test("composer explicitly queues additional durable Turns while a run is active and Enter defaults to Queue", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-running-guidance");
 
@@ -585,6 +716,12 @@ test("queued plain text is shown as waiting and can guide the exact v2 Turn", as
   await expect(page.getByTestId("turn-state-anchor").filter({ hasText: text })).toContainText("已排队");
   await expect(page.getByTestId("turn-state-anchor").filter({ hasText: text }).getByTestId("turn-elapsed-time")).toHaveCount(0);
   const guide = queue.getByTestId("composer-guide-queued-message");
+  for (const name of ["引导当前回合", "撤回编辑", "从队列删除"]) {
+    const action = queue.getByRole("button", { name, exact: true });
+    await expect(action.locator("svg")).toBeVisible();
+    await expect(action).toHaveText("");
+    await expect(action).toHaveAttribute("title", name);
+  }
   for (const theme of ["light", "dark", "black"] as const) {
     await page.evaluate(nextTheme => (window as any).__CODELY_E2E__?.setThemeMode?.(nextTheme), theme);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);

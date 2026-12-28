@@ -247,12 +247,13 @@ export function providerPlanMessages(input: {
   readonly subagentRequirement?: "optional" | "required";
 }): AgentMessage[] {
   const language = input.context.phaseLanguage === "en" ? "English" : "简体中文";
-  const collaborationRequired = (
+  const sessionCollaboration = input.turn.collaboration?.state === "active";
+  const collaborationRequired = !sessionCollaboration && (
     input.subagentRequirement ??
     input.context.turnInputContextSignals?.subagentRequirement ??
     "optional"
   ) === "required";
-  const collaborationGuidance = collaborationRequired
+  const collaborationGuidance = sessionCollaboration || collaborationRequired
     ? ""
     : buildSubagentDelegationGuidance({
         preference:
@@ -283,7 +284,7 @@ export function providerPlanMessages(input: {
           input.context.allowVoluntaryPlanQuestions) && PLAN_CLARIFICATION_GUIDANCE,
         PLAN_ASSUMPTION_GUIDANCE,
         "Do not invent file paths or modify project files during planning. Never guess unverified filenames from a folder name; list the subdirectory or search first when its files are not yet in workspace overview.",
-        "When spawn_subagent is available, a child can inspect one component while you resolve dependencies and check external references. Reuse returned evidence before reading the same files again.",
+        sessionCollaboration ? "" : "When spawn_subagent is available, a child can inspect one component while you resolve dependencies and check external references. Reuse returned evidence before reading the same files again.",
         "Reuse prior read receipts. Inspect the smallest missing fact before expanding scope.",
         input.context.runWorkspace ? "If get_project_skeleton is available, use detail:symbols to locate relevant modules, and read their exact symbols or line ranges before citing source evidence." : "",
         ...(input.context.projectBaselineContext?.facts.runtimes.some(runtime => ["unity", "tuanjie"].includes(runtime.name)) ? [

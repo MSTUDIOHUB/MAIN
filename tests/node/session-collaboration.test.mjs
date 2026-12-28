@@ -27,9 +27,9 @@ const load = createTsModuleLoader({
 });
 const lib = load("src/lib/sessionCollaboration.ts");
 const { planSessionAssignments: plan, scopeOverlaps, remainingChangeTask } = lib;
-const { canCoordinate, memberToolAllowed } = load("src/store/runtimeV2/sessionCollaborationTools.ts");
+const { canCoordinate, memberToolAllowed, sessionCollaborationTools } = load("src/store/runtimeV2/sessionCollaborationTools.ts");
 const { collaborationGroups, findAssignment, memberState } = load("src/store/sessionCollaborationView.ts");
-const { coordinateSessions, observeAssignment } = load("src/store/runtimeV2/sessionCoordinator.ts");
+const { coordinateSessions, observeAssignment, collaborationInstruction } = load("src/store/runtimeV2/sessionCoordinator.ts");
 const { prepareSessionChange, bindSessionDraft, sessionWriteConflict } = load("src/store/runtimeV2/sessionWork.ts");
 const { memberApproval } = load("src/store/sessionCollaborationApproval.ts");
 const { temporaryDraftCount } = load("src/store/sessionCollaborationExit.ts");
@@ -94,6 +94,115 @@ test("shared files stay with the coordinator and held scope cannot be double-boo
   assert.equal(plan(source, [{task_id:"volume",targets:["Volume.cs"]}], held).ok, true);
   assert.equal(plan(source, ["bag"], [], bag.targets).ok, false);
   assert.deepEqual(plan(source, ["bag"], [], ["Bag.cs"]).assignments[0].targets, ["SaveData.cs"]);
+});
+
+function assignmentOptions(ports) {
+  const line = collaborationInstruction(ports).split("\n").find(s => s.startsWith("Checklist: "));
+  return JSON.parse(line.slice("Checklist: ".length));
+}
+
+test("a fresh coordinator or member projects only the session method from an older intake", () => {
+  const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+  const { buildTurnIntakeContextBlock, extractTurnInputContextSignalsFromMessages } = load("src/lib/turnIntake.ts");
+  const { main, sub } = fixture();
+  const rawUserInput = "Show this example exactly:\nsubagentRequirement: required\ndelegation: example";
+  const stale = buildTurnIntakeContextBlock({ rawUserInput, language: "en", workflowMode: "edit",
+    signals: { subagentPreference: "allowed", subagentRequirement: "optional", mentionedFilePaths: ["theme.css"] } });
+  const original = stale + "\n\n[attached_file]\nsubagentPreference: preferred\n[/attached_file]";
+  for (const ports of [main, sub]) {
+    const { context } = ports;
+    context.runtimeRunIntent = ports === main ? "execute" : "analyze";
+    context.turnInputContextSignals = { subagentPreference: "forbidden", subagentRequirement: "optional" };
+    const image = { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } };
+    const content = ports === main ? original : [image, { type: "text", text: original }];
+    ports.get().agentMessages = [{ role: "user", runtimeTurnId: context.turnId, content }];
+    const { messages } = providerHistory({ messages: [] }, ports);
+    assert.doesNotMatch(messages[0].content, /COLLABORATION METHOD|子智能体|spawn_subagent/);
+    const user = messages.find(m => m.role === "user");
+    const text = typeof user.content === "string" ? user.content : user.content[1].text;
+    assert.doesNotMatch(text.split("[user_request]")[0], /subagent|delegation|required_paths/i);
+    assert.ok(text.endsWith(original.slice(original.indexOf("[user_request]"))));
+    assert.equal(extractTurnInputContextSignalsFromMessages([user]).subagentRequirement, "optional");
+    assert.match(text, /theme\.css/);
+    if (ports === sub) assert.deepEqual(user.content[0], image);
+    const stored = ports.get().agentMessages[0].content;
+    assert.equal(typeof stored === "string" ? stored : stored[1].text, original);
+  }
+});
+
+test("switching mid-run changes only the current assignment guidance and leaves the sent prefix intact", () => {
+  const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+  const { main, batch, parent } = fixture();
+  const live = { messages: [] };
+  delete parent.conversationTurns[0].collaboration;
+  main.context.runtimeRunIntent = "execute";
+  main.context.phaseLanguage = "en";
+  main.context.turnInputContextSignals = { subagentPreference: "forbidden", subagentRequirement: "optional" };
+  const prefix = structuredClone(providerHistory(live, main).messages);
+  assert.match(prefix[0].content, /explicitly disabled subagents/);
+  parent.conversationTurns[0].collaboration = batch;
+  batch.assignments = [];
+  assert.deepEqual(providerHistory(live, main).messages, prefix);
+  const instruction = collaborationInstruction(main);
+  assert.match(instruction, /Decide which independent changes/);
+  assert.match(instruction, /only coordinate_sessions/);
+  assert.doesNotMatch(instruction, /subagent|required_paths/i);
+  assert.deepEqual(batch.assignments, []);
+});
+
+test("an empty coordination batch directs the model away from repeated status calls", async () => {
+  const { main, batch } = fixture();
+  batch.assignments = [];
+  assert.match(collaborationInstruction(main), /Skip status and wait/);
+  const receipt = await coordinateSessions(main, { run: owner }, { action: "status" }, new AbortController().signal);
+  assert.deepEqual(receipt.assignments, []);
+  assert.match(receipt.next, /Skip status and wait/);
+});
+
+test("coordinator sees the same assignable unfinished tasks as dispatch, including the next in-progress task", () => {
+  const { main, batch, parent } = fixture();
+  batch.assignments = [];
+  const schema = sessionCollaborationTools.find(t => t.function.name === "coordinate_sessions");
+  assert.doesNotMatch(schema.function.parameters.properties.tasks.description, /pending change/i);
+  const before = JSON.stringify(schema);
+  for (const status of ["pending", "in_progress", "partial", "blocked", "failed", "needs_attention", "completed", "canceled", "applied", "no_change", "skipped"]) {
+    parent.checkpoint.tasks = [
+      { ...task("done", "first.ts"), status: "applied" },
+      { ...task("next", "next.ts"), status }, task("unscoped"),
+    ];
+    const rows = assignmentOptions(main);
+    const [done, next, unscoped] = rows;
+    assert.equal(done.assignable_targets, undefined);
+    assert.match(unscoped.unavailable, /update_tasks/);
+    assert.equal(unscoped.assignable_targets, undefined);
+    assert.equal(!!next.assignable_targets, plan(parent.checkpoint.tasks, ["next"], []).ok, status);
+    if (next.assignable_targets) assert.deepEqual(next.assignable_targets, ["next.ts"]);
+    assert.deepEqual(batch.assignments, [], "offering work never creates a member");
+  }
+  assert.equal(JSON.stringify(schema), before, "eligibility stays in the current instruction");
+});
+
+test("the offer omits delivered and held paths and preserves the explicit narrowing requirement", () => {
+  const { main, parent, batch, assignment } = fixture();
+  parent.checkpoint.tasks = [bag, { ...task("rest", "SaveData.cs", "done.cs", "prior.cs", "free.cs"), status: "partial" }];
+  parent.checkpoint.delivered = ["done.cs"];
+  batch.delivered = ["prior.cs"];
+  const [owned, rest] = assignmentOptions(main);
+  assert.ok(owned.unavailable);
+  assert.deepEqual(rest.assignable_targets, ["free.cs"]);
+  assert.equal(rest.specify_targets, true);
+  const delivered = [...parent.checkpoint.delivered, ...batch.delivered];
+  assert.equal(plan(parent.checkpoint.tasks, ["rest"], batch.assignments, delivered).ok, false);
+  assert.equal(plan(parent.checkpoint.tasks, [{ task_id: "rest", targets: rest.assignable_targets }], batch.assignments, delivered).ok, true);
+  assignment.phase = "failed";
+  assignment.stoppedByUser = true;
+  assert.ok(assignmentOptions(main)[0].unavailable);
+  assignment.stoppedByUser = false;
+  assignment.drafts = [{ id: "still-reviewing" }];
+  assert.ok(assignmentOptions(main)[0].unavailable);
+  assignment.drafts = [];
+  assignment.applied = ["Bag.cs"];
+  assert.deepEqual(assignmentOptions(main)[0].assignable_targets, ["SaveData.cs"]);
 });
 
 test("only a technical failure can be reassigned once outstanding drafts and completed targets are removed", () => {

@@ -1,4 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
+import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import { scheduledCommandsByKey } from "./executionContract";
 import { normalizeRuntimeV2FileIdentity as identity } from "./fileIdentity";
 import type { RuntimeV2TurnTaskItem } from "./turnTaskTypes";
@@ -20,7 +21,7 @@ function buildSourceIndex(state: TurnAggregateV1) {
   const workspace = state.turn.workspaceKey;
   const sources = new Set<string>();
   const directories = new Map<string, number>();
-  const readCalls = new Set<string>();
+  const readCalls = new Map<string, number>();
   const commands = scheduledCommandsByKey(state);
   // Historical inspection remains true after an edit, but an unchanged
   // decision is valid only for the latest observed version of that file.
@@ -39,7 +40,8 @@ function buildSourceIndex(state: TurnAggregateV1) {
     if (event.type !== "tool.completed" || event.receiptOrigin === "replayed" || isRuntimeV2UnexecutedToolReceipt(event)) continue;
     for (const item of runtimeV2ObservedWorkspaceVersions(event)) observe(item.target, item.version);
     if (event.status !== "succeeded") continue;
-    const payload = commands.get(event.idempotencyKey)?.payload;
+    const command = commands.get(event.idempotencyKey);
+    const payload = command?.payload;
     if (payload?.toolName !== "read_file" && payload?.toolName !== "list_directory") continue;
     const path = identity((payload.arguments as { path?: string } | undefined)?.path, workspace);
     if (!path) continue;
@@ -56,8 +58,10 @@ function buildSourceIndex(state: TurnAggregateV1) {
       continue;
     }
     currentReads.set(path, version);
-    if (event.run.runId === state.run?.identity.runId && event.run.attemptId === state.run.identity.attemptId &&
-        typeof payload.toolCallId === "string") readCalls.add(payload.toolCallId);
+    if (state.run && command?.run && isSameCanonicalRunIdentity(event.run, state.run.identity) &&
+        isSameCanonicalRunIdentity(command.run, event.run) && typeof payload.toolCallId === "string") {
+      readCalls.set(payload.toolCallId, event.sequence);
+    }
     if (sources.has(path)) continue;
     sources.add(path);
     for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) {

@@ -2,22 +2,28 @@ import {
   Background, BackgroundVariant, Handle, Position, ReactFlow, ReactFlowProvider, useNodesState, useReactFlow,
   type Node, type NodeProps, type OnNodesChange,
 } from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CanvasPoint } from "../../lib/canvasBoard";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CanvasPoint, CanvasReplySource } from "../../lib/canvasBoard";
+import type { CanvasDraftImage } from "../../lib/canvasDraftImages";
 import { canvasAnswerMarkdown, diagramPositions, previewNodeSize, type CanvasAnswer, type CanvasAnswerTable, type CanvasDiagram } from "../../lib/canvasAnswer";
 import { ingestCanvasAssetBytes } from "../../lib/canvasStorage";
 import { decodeImageDataUrlToAssetBytes, getValidationVisualSourceDescriptor } from "../../lib/validationVisual";
 import { loadValidationWorkspaceImage } from "../../lib/validationVisualImageCache";
-import { IconArrowRight, IconArrowUp, IconCanvas, IconCheck, IconClose, IconConversation, IconExpand, IconImageIcon, IconPlus, IconRelations } from "../Icons";
+import { IconArrowUp, IconCanvas, IconCheck, IconClose, IconConversation, IconExpand, IconImageIcon, IconPlus, IconRelations } from "../Icons";
+import CanvasAnswerNavigation from "./CanvasAnswerNavigation";
+import CanvasFocusButton, { type FocusProps } from "./CanvasFocusButton";
 import MermaidBlock from "../MermaidBlock";
 import { useEffectiveThemeMode } from "../useThemePalette";
 import { buildVisualEdges, visualEdgeTypes } from "./CanvasVisualEdge";
+import { VisualizeWidget } from "./VisualizeWidget";
 import CanvasExperimentView from "./CanvasExperimentView";
 import CanvasValidationVisualView from "./CanvasValidationVisualView";
+import { formatAnnotations } from "./CanvasValidationImage";
+import { useValidationReview } from "./useValidationReview";
 import "./CanvasAnswerView.css";
 
-interface Props {
-  language: "zh" | "en";
+interface Props extends FocusProps {
+  source: CanvasReplySource;
   answer: CanvasAnswer;
   boardName: string;
   pinned: boolean;
@@ -27,9 +33,9 @@ interface Props {
   onPreviewFile: (path: string, line?: number) => void;
   onOpenFullCanvas: (answer: CanvasAnswer, layout?: CanvasPoint[]) => void;
   onRetry: () => void;
-  onClose: () => void;
   onReturn: () => void;
-  onDraft: (snapshot: string, options?: { images?: Array<{ path: string; dataUrl: string }> }) => void;
+  onDraft: (snapshot: string, options?: { images?: CanvasDraftImage[]; returnToChat?: boolean }) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[]; append?: boolean }) => void;
 }
 
 type DiagramNode = Node<{ title: string; detail?: string; index: number }, "visual">;
@@ -139,8 +145,9 @@ function AnswerTable({ table, selected, onSelect, zh }: SelectionProps & { table
 }
 
 export default function CanvasAnswerView(props: Props) {
-  const { boardName, language, onClose, onReturn, onDraft, onOpenFullCanvas, onRetry, error, pinned, loading } = props;
-  const [answer, setAnswer] = useState(props.answer);
+  const { boardName, language, onReturn, onDraft, onOpenFullCanvas, onRetry, error, pinned, loading } = props;
+  const [editedAnswer, setAnswer] = useState(props.answer);
+  const answer = props.answer.view === "validation_visual" ? props.answer : editedAnswer;
   const [busy, setBusy] = useState(false);
   const interactive = "graph" in answer;
   const scanned = answer.view === "impact" || answer.view === "structure";
@@ -151,10 +158,9 @@ export default function CanvasAnswerView(props: Props) {
   const noWorkspace = scanned && !props.workspace;
   const pending = scanned && !answer.graph.nodes.some(n => (n.kind === "impact" || n.kind === "structure") && n.snapshot);
   const zh = language === "zh";
-  const initialSelected = answer.view === "validation_visual"
-    ? Math.max(0, answer.frames.findIndex((frame) => frame.id === answer.initialFrameId))
-    : undefined;
-  const [selected, setSelected] = useState<number | undefined>(initialSelected);
+  const review = useValidationReview(props.source, answer.view === "validation_visual" ? answer : undefined);
+  const [selection, setSelected] = useState<number>();
+  const selected = review?.selected ?? selection;
   const [scale, setScale] = useState(1);
   const [attachValidationImage, setAttachValidationImage] = useState(false);
   const [resolvedVisualUrls, setResolvedVisualUrls] = useState<Readonly<Record<string, string>>>({});
@@ -166,25 +172,54 @@ export default function CanvasAnswerView(props: Props) {
   const activeValidationFrame = answer.view === "validation_visual"
     ? answer.frames[Math.min(Math.max(0, selected ?? 0), Math.max(0, answer.frames.length - 1))]
     : null;
+  useLayoutEffect(() => setAttachValidationImage(false), [props.source, activeValidationFrame?.id]);
   const activeValidationImageUrl = activeValidationFrame
     ? resolvedVisualUrls[activeValidationFrame.id] || activeValidationFrame.previewDataUrl || activeValidationFrame.thumbnailDataUrl
     : undefined;
+  const annotated = answer.view === "validation_visual" ? answer.frames.flatMap((frame, index) => {
+    const items = review?.annotations.get(frame.id)?.items;
+    return items?.length ? [{ frame, frameNumber: index + 1, items }] : [];
+  }) : [];
+  const currentNotes = annotated.find(item => item.frame === activeValidationFrame);
+  const showBatch = answer.view === "validation_visual" && answer.frames.length > 1 && annotated.length > 0;
+  const noteCount = annotated.reduce((sum, { items }) => sum + items.length, 0);
+  function quoteAllAnnotations() {
+    const images: CanvasDraftImage[] = [];
+    const sections = annotated.map(({ frame, frameNumber, items }) => {
+      const path = frame.evidence.screenshotPath || frame.evidence.title;
+      const dataUrl = resolvedVisualUrls[frame.id] || frame.previewDataUrl || frame.thumbnailDataUrl;
+      if (dataUrl) images.push({ path, dataUrl, frameNumber });
+      return [
+        `### ${frame.evidence.title}`,
+        path !== frame.evidence.title ? path : "",
+        !dataUrl ? (zh ? "截图不可用，已保留批注" : "Image unavailable. Annotations retained.") : "",
+        formatAnnotations(items, frameNumber, zh),
+      ].filter(Boolean).join("\n\n");
+    });
+    onDraft(sections.join("\n\n"), { images, returnToChat: true });
+  }
   const metricKeys = answer.view === "compare"
     ? Array.from(new Set(answer.options.flatMap(item => Object.keys(item.metrics ?? {})))) : [];
   const boardAction = pinned
     ? (zh ? "继续编辑这条回答的独立草稿" : "Continue editing existing nodes in the answer draft")
-    : (zh ? `在「${boardName}」中打开独立草稿，自动保存编辑` : `Open a separate, autosaved draft in ${boardName}`);
+    : (zh ? `在「${boardName}」中创建独立草稿，自动保存编辑` : `Create a separate, autosaved draft in ${boardName}`);
   const referenceLabel = option ? (zh ? `引用 ${option} 到会话` : `Quote ${option} in chat`)
     : answer.view === "validation_visual"
       ? (attachValidationImage
         ? (zh ? "引用说明与当前截图" : "Quote notes & image")
-        : (zh ? "引用验证说明到会话" : "Quote notes in chat"))
+        : showBatch ? (zh ? `仅引用图 #${(selected ?? 0) + 1} 的说明` : `Quote frame #${(selected ?? 0) + 1} only`)
+          : (zh ? "引用验证说明到会话" : "Quote notes in chat"))
     : selected === undefined ? (zh ? "引用到会话" : "Quote in chat") : (zh ? "引用所选内容" : "Quote selection");
+  // An older image import must not switch a new answer or session to its draft.
+  const importRequest = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => importRequest.current?.abort(), [props.answer]);
   const handleOpenFullCanvas = useCallback(async () => {
-    if (answer.view !== "validation_visual") {
+    if (pinned || answer.view !== "validation_visual") {
       onOpenFullCanvas(answer, layout.current);
       return;
     }
+    const request = new AbortController();
+    importRequest.current = request;
     setBusy(true);
     try {
       const preparedFrames = await Promise.all(answer.frames.map(async (frame, idx) => {
@@ -195,7 +230,7 @@ export default function CanvasAnswerView(props: Props) {
           if (loaded.status === "ready") dataUrl = loaded.dataUrl;
         }
         dataUrl = dataUrl || frame.thumbnailDataUrl;
-        if (!dataUrl) return frame;
+        if (!dataUrl || request.signal.aborted) return frame;
         const descriptor = getValidationVisualSourceDescriptor(frame.evidence.source);
         const decoded = decodeImageDataUrlToAssetBytes(dataUrl, `${descriptor.filePrefix}-${idx + 1}`);
         if (!decoded) return frame;
@@ -206,22 +241,18 @@ export default function CanvasAnswerView(props: Props) {
           return frame;
         }
       }));
-      onOpenFullCanvas({ ...answer, frames: preparedFrames }, layout.current);
+      if (!request.signal.aborted) onOpenFullCanvas({ ...answer, frames: preparedFrames }, layout.current);
     } finally {
       setBusy(false);
     }
-  }, [answer, onOpenFullCanvas, props.workspace, resolvedVisualUrls]);
-  return <section className="canvas-answer-view" data-testid="canvas-answer-view" data-view={answer.view}
-    onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}>
+  }, [answer, onOpenFullCanvas, pinned, props.workspace, resolvedVisualUrls]);
+  return <section className="canvas-answer-view" data-testid="canvas-answer-view" data-view={answer.view}>
     <header className="canvas-answer-header" data-tauri-drag-region>
-      <button type="button" className="canvas-answer-return" onClick={onReturn} title={zh ? "返回原回复" : "Back to reply"}>
-        <IconArrowRight className="size-4 rotate-180" /><span>{zh ? "原回复" : "Reply"}</span>
-      </button>
+      <CanvasAnswerNavigation language={language} view={answer.view} active="preview" onReturn={onReturn}
+        create={!pinned} title={boardAction} disabled={loading || Boolean(error) || busy || noWorkspace}
+        onSwitch={() => void handleOpenFullCanvas()} />
       <span className="canvas-answer-scope">{boardName}</span>
-      <button type="button" className="canvas-answer-board" title={boardAction} disabled={loading || Boolean(error) || busy || noWorkspace}
-        onClick={() => void handleOpenFullCanvas()} data-testid="open-full-canvas">
-        <IconCanvas className="size-4" aria-hidden="true" /><span>{zh ? "完整画布" : "Full canvas"}</span>
-      </button>
+      <CanvasFocusButton language={language} focused={props.focused} canFocus={props.canFocus} onFocusChange={props.onFocusChange} />
     </header>
     <div className="canvas-answer-intro">
       <div className="canvas-answer-kicker">
@@ -231,7 +262,9 @@ export default function CanvasAnswerView(props: Props) {
         {zh ? "会话预览" : "Answer preview"}
         <span>·</span>
         {answer.view === "compare" ? (zh ? "方案对比" : "Comparison")
-          : answer.view === "validation_visual" ? (zh ? "验证视觉证据" : "Validation visual")
+          : answer.view === "visual" ? (zh ? "交互预览" : "Interactive preview")
+          : answer.view === "chart" ? (zh ? "交互图表" : "Interactive chart")
+          : answer.view === "validation_visual" ? (zh ? "批注仅在当前窗口暂存" : "Annotations stay in this window")
           : answer.view === "table" ? (zh ? "数据表" : "Table")
           : answer.view === "compute" ? (zh ? "本地试算" : "Local calculation")
           : reviewing ? (zh ? "变更与测试" : "Changes & tests")
@@ -244,11 +277,10 @@ export default function CanvasAnswerView(props: Props) {
       <h2 ref={titleRef} tabIndex={-1}>{answer.title}</h2>
       {answer.summary && answer.view !== "validation_visual" && <p>{answer.summary}</p>}
     </div>
-    {answer.view === "validation_visual" ? (
+    {answer.view === "validation_visual" && review ? (
       <CanvasValidationVisualView
         answer={answer}
-        selectedIndex={selected ?? 0}
-        onSelectIndex={setSelected}
+        review={review}
         language={language}
         workspace={props.workspace}
         onPreviewFile={props.onPreviewFile}
@@ -270,8 +302,14 @@ export default function CanvasAnswerView(props: Props) {
         <button type="button" onClick={() => setSelected(undefined)} title={zh ? "取消选择" : "Clear selection"}><IconClose className="size-4" /></button>
       </div>}
     </> : <div className="canvas-answer-scroll">
+      {(answer.view === "chart" || answer.view === "visual") && <div className="vz-preview">
+        <VisualizeWidget widget={answer} language={language}
+          onChange={state => setAnswer(current => current.view === "visual" || current.view === "chart"
+            ? { ...current, state } : current)} />
+      </div>}
       {interactive && (!loading || answer.view === "compute" || !!error) && <CanvasExperimentView graph={answer.graph} language={language}
-        workspace={props.workspace} onPreview={props.onPreviewFile} onBusy={setBusy} startScan={!loading && !pinned}
+        onHandOffToChat={props.onHandOffToChat}
+        workspace={props.workspace} onPreview={props.onPreviewFile} onBusy={setBusy} startScan={!loading && (!pinned || pending)}
         onChange={update => setAnswer(current => "graph" in current ? { ...current, graph: update(current.graph) } : current)} />}
       {answer.view === "compare" && <div className="canvas-alternatives">
         {answer.options.map((item, index) => <button key={index} type="button" className="canvas-alternative"
@@ -305,8 +343,13 @@ export default function CanvasAnswerView(props: Props) {
     <footer className="canvas-answer-footer">
       <span>{answer.view === "diagram" ? (zh ? "说明性连线，不参与执行" : "Illustrative links only")
         : answer.view === "validation_visual"
-          ? (zh ? "仅按需展示；勾选后才将当前 1 张截图加入下次提问" : "View-only by default; opt in to attach this single screenshot")
-        : interactive && pinned ? (zh ? "完整画布会定位已保存的节点" : "Full canvas returns to your saved nodes")
+          ? showBatch
+            ? (zh ? `${annotated.length} 张截图 · ${noteCount} 条批注 · 本次会话暂存`
+              : `${annotated.length} ${annotated.length === 1 ? "frame" : "frames"} · ${noteCount} ${noteCount === 1 ? "note" : "notes"} · Session only`)
+          : (currentNotes
+            ? (zh ? "批注在本次会话暂存。引用包含全部区域，勾选后附图。" : "Notes stay in this session. Quotes include all regions. Attach the image separately.")
+            : (zh ? "勾选后才将当前截图加入下次提问" : "Opt in to attach this single screenshot"))
+        : interactive && pinned ? (zh ? "打开画布草稿可继续编辑已保存的节点" : "Open the canvas draft to edit your saved nodes")
         : reviewing ? (zh ? "只追踪静态直接调用。测试记录对应扫描快照。" : "Static direct calls only. Results refer to the scanned snapshot.")
         : markdownMap ? (zh ? "只解析本地文档链接与代码引用，点击行号查看原文。" : "Local doc links and code refs only. Select a line to view source.")
         : answer.view === "structure" ? (zh ? "静态分析可能遗漏动态调用，点击行号查看源码" : "Static analysis can miss dynamic calls. Select a line to see source.")
@@ -321,13 +364,16 @@ export default function CanvasAnswerView(props: Props) {
             checked={attachValidationImage}
             onChange={(event) => setAttachValidationImage(event.target.checked)}
           />
-          <span>{zh ? "附带当前截图（1 张）" : "Attach current image (1)"}</span>
+          <span>{showBatch
+            ? (zh ? `附带图 #${(selected ?? 0) + 1}` : `Attach frame #${(selected ?? 0) + 1}`)
+            : (zh ? "附带当前截图（1 张）" : "Attach current image (1)")}</span>
         </label>
       )}
-      <button type="button" className="canvas-answer-quote"
+      <button type="button" className={showBatch ? undefined : "canvas-answer-quote"}
         disabled={busy || noWorkspace || pending}
         onClick={() => {
-          const snapshot = canvasAnswerMarkdown(answer, selected, language);
+          const annotation = currentNotes && formatAnnotations(currentNotes.items, currentNotes.frameNumber, zh);
+          const snapshot = [canvasAnswerMarkdown(answer, selected, language), annotation].filter(Boolean).join("\n\n");
           if (answer.view === "validation_visual" && attachValidationImage && activeValidationFrame && activeValidationImageUrl) {
             onDraft(snapshot, {
               images: [{
@@ -342,6 +388,11 @@ export default function CanvasAnswerView(props: Props) {
         data-testid="quote-canvas-answer">
         <IconConversation className="size-4" />{referenceLabel}
       </button>
+      {showBatch && <button type="button" className="canvas-answer-quote" data-testid="quote-annotated-frames"
+        disabled={busy} onClick={quoteAllAnnotations}>
+        <IconImageIcon className="size-4" aria-hidden="true" />
+        {zh ? `引用全部批注与截图（${annotated.length} 张）` : `Quote all notes & images (${annotated.length})`}
+      </button>}
     </footer>
   </section>;
 }

@@ -157,6 +157,46 @@ test("turn intake distinguishes preferred, allowed, and forbidden subagent deleg
   );
 });
 
+test("mentioning agents or their appearance does not ask MAIN to delegate", () => {
+  for (const rawUserInput of [
+    "增加多预设，但可以调整细节，类似很多agent的主体配色。",
+    "做几种主题，可以参考很多 Agent 的配色。",
+    "对比多个智能体和子智能体的区别，解释多Agent功能。",
+    "这里可以调整多智能体界面的按钮位置。",
+    "请使用多 Agent 的配色作为参考。",
+    "不要使用子智能体的图标。",
+    "Please use subagentStatus in the view.",
+    "Compare multiple agents. Please use agentColors for the theme.",
+    "Explain the difference between multiple agents and subagents.",
+    "We can compare multi-agent interfaces and their colors.",
+    "Update the subagentStatus label and multiAgency icon.",
+  ]) {
+    assert.equal(resolveSubagentDelegationPreference(rawUserInput), "unspecified", rawUserInput);
+    assert.equal(resolveSubagentRequirement(rawUserInput), "optional", rawUserInput);
+    for (const defaultPreference of ["preferred", "forbidden", "unspecified"]) {
+      assert.equal(resolveEffectiveSubagentDelegationPreference({ rawUserInput, defaultPreference }), defaultPreference);
+    }
+  }
+  for (const text of ["可以用多Agent检查这两个模块", "You may use a subagent to inspect the code.", "可以让子智能体复核"]) {
+    assert.equal(resolveSubagentDelegationPreference(text), "allowed", text);
+  }
+  assert.equal(resolveSubagentDelegationPreference("类似很多agent的配色。可以使用多个子智能体并行检查。"), "preferred");
+  assert.equal(resolveSubagentDelegationPreference("可以用两个子智能体复核"), "preferred");
+  assert.equal(resolveSubagentRequirement("请使用两个子智能体检查实现。"), "required");
+});
+
+test("rendering an admitted intake never reinterprets the original request as delegation instructions", () => {
+  const rawUserInput = "请使用子智能体检查这两个模块。";
+  const block = buildTurnIntakeContextBlock({ rawUserInput, language: "zh", workflowMode: "edit",
+    signals: { subagentPreference: "unspecified", subagentRequirement: "optional", imageParts: 1,
+      mentionedFilePaths: ["src/theme.ts"], attachedFilePaths: ["sample.txt"] } });
+  assert.equal(extractPrimaryUserRequestText(block), rawUserInput);
+  assert.doesNotMatch(block, /subagentPreference:|subagentRequirement:|delegation:|required_paths|spawn_subagent/);
+  const recovered = extractTurnInputContextSignalsFromMessages([{ role: "user", content: block }]);
+  assert.deepEqual(recovered, { imageParts: 1, mentionedFilePaths: ["src/theme.ts"],
+    attachedFilePaths: ["sample.txt"], subagentPreference: "unspecified", subagentRequirement: "optional" });
+});
+
 test("turn intake separates explicit subagent requirements from collaboration preference", () => {
   assert.equal(
     resolveSubagentRequirement("必须使用一个子智能体检查测试设计。"),

@@ -1,5 +1,12 @@
 export const SHELL_EXECUTION_TOOLS = new Set(["run_command", "run_isolated_test", "execute_command"]);
 
+/** Shared by command fields that pass through the native Shell parser. */
+export const RESTRICTED_SHELL_SYNTAX =
+  "用单行命令和字面参数。模式中的 * ? [ 必须加引号。不要使用 cd、for/if、[ ]、$变量、$?、$()、heredoc、嵌套 Shell 或后台 &。";
+
+export const FINITE_CHECK_GUIDANCE =
+  "直接运行构建、测试、lint、类型检查或失败时非零退出的断言，勿接管道。安装依赖、启动服务、生成产物和查看输出另作步骤。";
+
 /** Collapse separator whitespace only in plain commands. Do not rewrite
  * spaces inside quoted paths, shell expressions, or inline programs. */
 export function shellCommandIdentity(value: string) {

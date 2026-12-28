@@ -26,6 +26,7 @@ import {
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 import {
+  formatRuntimeV2ToolSchemaHint,
   runtimeV2ProviderToolArgumentViolation,
 } from "./executionProviderTools";
 import { providerAssistantHistory, withProviderToolCallIds } from "./providerChatHistory";
@@ -211,8 +212,9 @@ export function rejectRuntimeV2InvalidProviderToolArguments(input: {
   const feedback = [
     `TOOL_ARGUMENTS_REJECTED: ${violation.call.name} did not satisfy the exact advertised argument schema; no tool ran.`,
     violation.reason,
+    formatRuntimeV2ToolSchemaHint(violation.call.name, input.tools, violation.fieldPath),
     "Use only the currently advertised enum values and required fields. Submit one corrected structured action; do not narrate or repeat the rejected arguments.",
-  ].join("\n");
+  ].filter(Boolean).join("\n");
   return rejectedProviderResult({
     ...input,
     rejectedCall: violation.call,

@@ -11,24 +11,47 @@ import { unresolvedDirectChecks } from "./validationRetry";
 import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "./fileIdentity";
 import { taskSourceIndex, inspectionCoverage, verifiedNoChange, type TaskSourceIndex } from "./turnTaskTargets";
 import { commandTaskProgress } from "./turnTaskCommands";
-import { pendingTurnTaskTargets, taskChangeTargets, type latestTurnTaskReceipt, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
+import {
+  pendingTurnTaskTargets, taskChangeTargets, turnTaskReceipts, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+  type latestTurnTaskReceipt, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus,
+} from "./turnTaskReceipt";
 
 type TaskReceipt = NonNullable<ReturnType<typeof latestTurnTaskReceipt>>;
 
-/** A legacy target-free list can still be associated with a unique read batch. */
+/** Only one active inspection can own a batch of successful companion reads.
+ * A later checklist may retain that evidence but cannot create it. */
 function readProgress(state: TurnAggregateV1, list: TaskReceipt, { readCalls }: TaskSourceIndex) {
-  // Older lists had no target metadata. A single active read in the same
-  // provider batch can advance only once every companion read has succeeded.
-  const active = list.tasks.filter(task => task.status === "in_progress");
-  const batch = typeof list.toolCallId === "string" && state.events.find(event =>
-    event.type === "provider.responded" && event.sequence < list.event.sequence &&
-    event.run.runId === list.event.run.runId && event.result.toolCalls.some(call => call.id === list.toolCallId));
-  const calls = batch && batch.type === "provider.responded"
-    ? batch.result.toolCalls.filter(call => call.id !== list.toolCallId) : [];
-  const batchComplete = calls.length > 0 && calls.every(call => call.name === "read_file" && readCalls.has(call.id));
+  const ownsBatch = (receipt: TaskReceipt, task: RuntimeV2TurnTaskItem, before: number) => {
+    if (task.status !== "in_progress" || receipt.tasks.some(row => row !== task && row.status === "in_progress") ||
+        typeof receipt.toolCallId !== "string" || !state.run || !isSameCanonicalRunIdentity(receipt.event.run, state.run.identity)) return false;
+    const batch = state.events.find(event => event.type === "provider.responded" &&
+      event.sequence < receipt.event.sequence && isSameCanonicalRunIdentity(event.run, receipt.event.run) &&
+      event.result.toolCalls.some(call => call.id === receipt.toolCallId && call.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME));
+    if (batch?.type !== "provider.responded") return false;
+    const calls = batch.result.toolCalls.filter(call => call.id !== receipt.toolCallId);
+    return calls.length > 0 && calls.every(call => {
+      const sequence = readCalls.get(call.id);
+      return call.name === "read_file" && sequence !== undefined && sequence > batch.sequence && sequence < before;
+    });
+  };
+  const unbound = (task: RuntimeV2TurnTaskItem) =>
+    !task.targets?.length && !task.directories?.length && !task.command && !task.evidenceIds;
   return (task: RuntimeV2TurnTaskItem) => {
-    return active.length === 1 && task === active[0] && batchComplete &&
-      (task.kind === "inspect" || (!task.kind && /^(?:read\b|inspect\b|review\b|读取|查看|检查|审阅)/i.test(task.title)));
+    if (!unbound(task)) return false;
+    if (task.status === "in_progress") {
+      return (task.kind === "inspect" || (!task.kind && /^(?:read\b|inspect\b|review\b|读取|查看|检查|审阅)/i.test(task.title))) &&
+        ownsBatch(list, task, Infinity);
+    }
+    if (task.kind !== "inspect" || task.status !== "completed") return false;
+    let before = list.event.sequence;
+    for (const prior of turnTaskReceipts(state, before)) {
+      if (!isSameCanonicalRunIdentity(prior.event.run, list.event.run)) break;
+      const row = prior.tasks.find(item => item.id === task.id);
+      if (!row || row.title !== task.title || row.kind !== task.kind || !unbound(row)) break;
+      if (row.status !== "completed") return ownsBatch(prior, row, before);
+      before = prior.event.sequence;
+    }
+    return false;
   };
 }
 
