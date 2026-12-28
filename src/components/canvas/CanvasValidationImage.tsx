@@ -18,6 +18,7 @@ export interface FrameAnnotations {
   nextId: number;
   editing: boolean;
   selectedId?: number;
+  zoom?: number | "fit";
 }
 const emptyDraft: FrameAnnotations = { items: [], nextId: 1, editing: false };
 const extent = 1000;
@@ -66,8 +67,8 @@ function RegionBox({ region, children, selected }: { region: Region; children?: 
 
 export default function CanvasValidationImage({ src, title, language, draft = emptyDraft, onChange }: Props) {
   const zh = language === "zh";
-  const { items, editing, selectedId } = draft;
-  const [zoom, setZoom] = useState<number | "fit">("fit");
+  const { items, editing, selectedId, zoom = "fit" } = draft;
+  const setZoom = (value: number | "fit") => onChange({ ...draft, zoom: value });
   const current = items.find(item => item.id === selectedId);
   const [preview, setPreview] = useState<Region>();
   const drag = useRef<{ id: number; start: Point; clientX: number; clientY: number } | null>(null);
@@ -96,7 +97,7 @@ export default function CanvasValidationImage({ src, title, language, draft = em
 
   function add(region: Region) {
     const id = draft.nextId;
-    onChange({ editing: true, nextId: id + 1, selectedId: id, items: [...items, { id, region, note: "" }] });
+    onChange({ ...draft, editing: true, nextId: id + 1, selectedId: id, items: [...items, { id, region, note: "" }] });
   }
 
   function update(change: Partial<Pick<Annotation, "region" | "note">>) {

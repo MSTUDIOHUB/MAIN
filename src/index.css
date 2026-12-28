@@ -114,8 +114,8 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
 
 .canvas-surface-trigger {
   min-height: 34px;
-  padding: 0 8px;
-  gap: 5px;
+  padding: 0 10px;
+  gap: 3px;
   border: 1px solid var(--surface-border);
   border-radius: 10px;
   background: var(--surface-2);
@@ -127,31 +127,13 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
 }
 
 .canvas-surface-brand {
-  margin-left: -2px;
   font-weight: 800;
   letter-spacing: 0.075em;
 }
 
-.canvas-surface-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: 4px;
-  padding-left: 9px;
-  border-left: 1px solid var(--surface-border);
-  font-weight: 500;
-  color: var(--surface-text);
-}
-.canvas-surface-hint svg,
 .canvas-surface-menu button[aria-checked="true"] svg {
   color: var(--accent-light);
 }
-.canvas-brand-slot { container: brand / inline-size; }
-@container brand (width < 10.5rem) {
-  .canvas-surface-hint { display: none; }
-}
-.canvas-surface-chevron { color: var(--surface-text-muted); }
-.canvas-surface-trigger[aria-expanded="true"] .canvas-surface-chevron { transform: rotate(180deg); }
 .canvas-surface-trigger:hover,
 .canvas-surface-trigger[aria-expanded="true"] {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--surface-border));

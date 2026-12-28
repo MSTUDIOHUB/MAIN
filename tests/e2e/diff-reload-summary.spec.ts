@@ -155,7 +155,7 @@ test("a finished Turn scans only the chosen file on demand, without opening Diff
   await expect(page.getByTestId("diff-panel-title")).toHaveCount(0);
   await view.getByTestId("quote-canvas-answer").click();
   await expect(page.getByTestId("composer-textarea")).toHaveValue(/src\/main\.ts:3 → src\/utils\/helper\.ts/);
-  await view.getByTitle("返回原回复").click();
+  await view.getByTestId("return-to-conversation").click();
   await expect(view).toHaveCount(0);
   await expect(action).toBeFocused();
   await expect(page.getByTestId("composer-textarea")).toHaveValue(/src\/utils\/helper\.ts/);

@@ -58,6 +58,7 @@ export interface CanvasValidationVisual extends AnswerBase {
   view: "validation_visual";
   frames: CanvasValidationVisualFrame[];
   initialFrameId?: string;
+  initialMode?: "single" | "compare";
   language?: "zh" | "en";
 }
 export type CanvasAnswer =

@@ -171,7 +171,10 @@ async function seedValidationVisuals(page: Page, theme: "light" | "dark" | "blac
         taskFlow.splice(-1, 0, {
           ...template, id: n + 5,
           image: { ...template.image!, id, path, previewDataUrl, thumbnailDataUrl: await createPersistedImageThumbnail(previewDataUrl, [256]) },
-          validationVisual: { ...template.validationVisual!, id, toolCallId: `eval-${n}`, screenshotPath: path },
+          validationVisual: {
+            ...template.validationVisual!, id, toolCallId: `eval-${n}`, screenshotPath: path,
+            facts: template.validationVisual!.facts.map(fact => fact.id === "screenshot_path" ? { ...fact, value: path } : fact),
+          },
         });
       }
     } else if (running) {
@@ -212,7 +215,7 @@ async function seedValidationVisuals(page: Page, theme: "light" | "dark" | "blac
       throw new Error("Full validation PNG leaked into persisted session snapshot");
     }
     useAppStore.setState(current);
-    return { failPng, passPng };
+    return { failPng, passPng, storeUrl: url };
   }, { theme, language, scenario, observation });
 }
 
@@ -278,11 +281,13 @@ test("a single browser check stays centered and surfaces console errors alongsid
   await expect(page.getByTestId("user-image-preview")).toBeVisible();
   await page.keyboard.press("Escape");
   const action = card.getByTestId("open-validation-visual-canvas");
+  await expect(action).toHaveAccessibleName("查看与批注");
+  await expect(card.getByTestId("compare-validation-visual-canvas")).toHaveCount(0);
   await action.focus();
   await page.keyboard.press("Enter");
   await expect(page.getByTestId("canvas-validation-visual-view")).toBeVisible();
   await expect(card).toHaveAttribute("data-active", "true");
-  await page.getByTitle("返回原回复").click();
+  await page.getByTestId("return-to-conversation").click();
   await expect(action).toBeFocused();
 });
 
@@ -338,24 +343,196 @@ async function mockScreenshotAssets(page: Page) {
   await page.evaluate(() => {
     const bridge = (window as any).__TAURI_INTERNALS__;
     const invoke = bridge.invoke;
-    const assets = new Map();
     bridge.invoke = async (command: string, args: any) => {
+      if (command === "list_canvas_boards" || command === "load_canvas_board") {
+        const saved = JSON.parse(sessionStorage.getItem("saved-board") ?? "null");
+        if (command === "list_canvas_boards") return saved ? [saved.meta] : [];
+        return saved?.meta.id === args.boardId ? { ...saved.meta, board: saved.board, revision: saved.revision } : null;
+      }
       if (command === "save_canvas_board") {
-        sessionStorage.setItem("saved-board", JSON.stringify(args.board));
-        return args.expectedRevision + 1;
+        const revision = args.expectedRevision + 1;
+        sessionStorage.setItem("saved-board", JSON.stringify({ meta: args.meta, board: args.board, revision }));
+        return revision;
       }
       if (command === "ingest_canvas_asset_bytes") {
+        sessionStorage.setItem("asset-imports", String(Number(sessionStorage.getItem("asset-imports")) + 1));
         const { fileName, mime, bytes } = args;
         const meta = { assetId: fileName, fileName, mime, assetKind: "image", sizeBytes: bytes.length };
         const dataUrl = `data:${mime};base64,` + btoa(bytes.map((byte: number) => String.fromCharCode(byte)).join(""));
-        assets.set(fileName, { ...meta, dataUrl });
+        sessionStorage.setItem("asset:" + fileName, JSON.stringify({ ...meta, dataUrl }));
         return meta;
       }
-      if (command === "read_canvas_asset_content") return assets.get(args.assetId);
+      if (command === "read_canvas_asset_content") return JSON.parse(sessionStorage.getItem("asset:" + args.assetId) ?? "null");
       return invoke(command, args);
     };
   });
 }
+
+test("screenshot actions always open the chosen review, even after editing its saved draft", async ({ page }, info) => {
+  await installCapsuleFixtureStartup(page);
+  await seedValidationVisuals(page, "light", "zh", "many");
+  await mockScreenshotAssets(page);
+  const t = (id: string) => page.getByTestId(id);
+  const open = t("open-validation-visual-canvas");
+  const compare = t("compare-validation-visual-canvas");
+  const back = t("return-to-conversation");
+  const left = t("canvas-vv-compare-left");
+  const right = t("canvas-vv-compare-right");
+  const imports = () => page.evaluate(() => Number(sessionStorage.getItem("asset-imports")));
+
+  await t("validation-visual-filmstrip-item").nth(3).click();
+  await expect(compare).toHaveAccessibleName(/并排对比/);
+  await compare.click();
+  await expect(left.getByRole("combobox")).toHaveValue("2");
+  await expect(right.getByRole("combobox")).toHaveValue("3");
+  await left.getByTitle("放大", { exact: true }).click();
+  await expect(left.getByTitle("适应画幅 / 100%")).toHaveText("125%");
+  await expect(right.getByRole("combobox")).toHaveValue("3");
+  await left.getByRole("combobox").selectOption("1");
+  await right.getByTestId("canvas-vv-annotate").click();
+  await page.keyboard.press("ArrowDown");
+  await right.getByRole("textbox").fill("只在第四张截图上修改");
+  await right.getByTitle("放大", { exact: true }).click();
+  const focus = t("canvas-answer-view").getByTestId("canvas-focus-toggle");
+  await focus.click();
+  await expect(focus).toHaveAttribute("aria-pressed", "true");
+  await expect(right.getByRole("textbox")).toHaveValue("只在第四张截图上修改");
+  await focus.click();
+  await expect(left.getByRole("combobox")).toHaveValue("1");
+  await expect(right.getByRole("combobox")).toHaveValue("3");
+  expect(await imports()).toBe(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("saved-board"))).toBeNull();
+
+  await expect(t("open-full-canvas")).toHaveText("创建画布草稿");
+  await t("open-full-canvas").click();
+  const firstNote = t("canvas-note-card").first();
+  await firstNote.locator(".canvas-card-heading h3").dblclick();
+  const title = firstNote.getByTestId("canvas-note-title-input");
+  await title.fill("保留已修改的标题");
+  await title.press("Enter");
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem("saved-board"))).toContain("保留已修改的标题");
+  expect(await page.evaluate(() => sessionStorage.getItem("saved-board"))).not.toContain("只在第四张截图上修改");
+  expect(await imports()).toBe(6);
+  await t("canvas-reopen-preview").click();
+  await expect(left.getByRole("combobox")).toHaveValue("1");
+  await expect(right.getByRole("combobox")).toHaveValue("3");
+  await expect(right.getByRole("textbox")).toHaveValue("只在第四张截图上修改");
+  await expect(right.getByTitle("适应画幅 / 100%")).toHaveText("125%");
+  await back.click();
+  await expect(compare).toBeFocused();
+
+  await t("validation-visual-filmstrip-item").nth(3).click();
+  await open.click();
+  await expect(t("canvas-vv-mode-single")).toHaveAttribute("aria-pressed", "true");
+  await expect(t("canvas-vv-frame-tab").nth(3)).toHaveAttribute("aria-pressed", "true");
+  await expect(t("canvas-vv-frame-tab").nth(3)).toBeInViewport({ ratio: .98 });
+  await expect(t("canvas-vv-annotation")).toHaveValue("只在第四张截图上修改");
+  await t("canvas-vv-annotation").press("Escape");
+  await expect(t("canvas-vv-region")).toHaveCount(1);
+  await t("canvas-answer-view").screenshot({ path: info.outputPath("review-with-existing-draft.png") });
+  await back.press("Escape");
+  await expect(open).toBeFocused();
+  await expect(t("canvas-workspace")).toHaveCount(0);
+
+  await compare.click();
+  await expect(left.getByRole("combobox")).toHaveValue("1");
+  await expect(right.getByRole("combobox")).toHaveValue("3");
+  await expect(right.getByTestId("canvas-vv-annotation-select")).toContainText("只在第四张截图上修改");
+  await expect(t("open-full-canvas")).toHaveText("画布草稿");
+  await t("open-full-canvas").click();
+  await expect(firstNote.locator(".canvas-card-heading h3")).toHaveText("保留已修改的标题");
+  await expect(t("canvas-note-card")).toHaveCount(6);
+  expect(await imports()).toBe(6);
+  await back.click();
+  await expect(compare).toBeFocused();
+  await expect(t("composer-textarea")).toHaveValue("");
+
+  // A fresh window restores the saved board, but not private in-memory regions.
+  await seedValidationVisuals(page, "light", "zh", "many");
+  await mockScreenshotAssets(page);
+  await open.click();
+  await expect(t("canvas-vv-stage-image")).toBeVisible();
+  await expect(t("canvas-vv-note-count")).toHaveCount(0);
+  await expect(t("open-full-canvas")).toHaveText("画布草稿");
+  await t("open-full-canvas").click();
+  await expect(firstNote.locator(".canvas-card-heading h3")).toHaveText("保留已修改的标题");
+  expect(await imports()).toBe(6);
+});
+
+test("a live capture appends a frame without interrupting review or sharing private regions", async ({ page }) => {
+  await installCapsuleFixtureStartup(page);
+  const { storeUrl } = await seedValidationVisuals(page, "light", "zh", "running");
+  const t = (id: string) => page.getByTestId(id);
+  const open = t("open-validation-visual-canvas");
+  const tabs = t("canvas-vv-frame-tab");
+  await t("validation-visual-filmstrip-item").first().click();
+  await open.click();
+  await expect(tabs.first()).toHaveAttribute("aria-pressed", "true");
+  await expect(t("canvas-answer-view").getByTestId("canvas-focus-toggle")).toBeDisabled();
+  await t("canvas-vv-annotate").click();
+  await page.keyboard.press("ArrowRight");
+  const note = t("canvas-vv-annotation");
+  await note.fill("待确认的区域");
+  const leaked = await page.evaluate(async storeUrl => {
+    const { useAppStore, buildSessionRuntimeSnapshotFromStoreState } = await import(storeUrl);
+    const state = useAppStore.getState();
+    const previous = state.taskFlow.find((block: any) => block.id === 6);
+    const id = "browser_evaluate:eval-extra";
+    const path = ".MAIN/browser-validation/extra.png";
+    const extra = {
+      ...previous, id: 7, image: { ...previous.image, id, path },
+      validationVisual: { ...previous.validationVisual, id, toolCallId: "eval-extra", screenshotPath: path },
+    };
+    useAppStore.setState({
+      taskFlow: [...state.taskFlow, extra],
+      conversationTurns: state.conversationTurns.map((turn: any) =>
+        turn.id === previous.turnId ? { ...turn, blockIds: [...turn.blockIds, extra.id] } : turn),
+    });
+    const snapshot = buildSessionRuntimeSnapshotFromStoreState(useAppStore.getState());
+    return JSON.stringify([snapshot, localStorage, sessionStorage]).includes("待确认的区域");
+  }, storeUrl);
+  expect(leaked).toBe(false);
+  await expect(tabs).toHaveCount(3);
+  await expect(tabs.first()).toHaveAttribute("aria-pressed", "true");
+  await expect(note).toBeFocused();
+  await expect(note).toHaveValue("待确认的区域");
+  await tabs.last().click();
+  await expect(t("canvas-vv-region")).toHaveCount(0);
+  await t("return-to-conversation").click();
+  await expect(open).toBeFocused();
+  await t("validation-visual-filmstrip-item").first().click();
+  await open.click();
+  await expect(note).toHaveValue("待确认的区域");
+  await expect(t("composer-textarea")).toHaveValue("");
+});
+
+test("the same frame IDs cannot expose annotations in another turn or session", async ({ page }) => {
+  await installCapsuleFixtureStartup(page);
+  const { storeUrl } = await seedValidationVisuals(page, "dark");
+  const t = (id: string) => page.getByTestId(id);
+  await t("open-validation-visual-canvas").click();
+  await t("canvas-vv-annotate").click();
+  await page.keyboard.press("ArrowLeft");
+  await t("canvas-vv-annotation").fill("批注只属于原回合");
+  await t("return-to-conversation").click();
+  for (const destination of ["another-turn", "another-session"]) {
+    await page.evaluate(async ({ storeUrl, destination }) => {
+      const { useAppStore } = await import(storeUrl);
+      const state = useAppStore.getState();
+      const turnId = destination === "another-turn" ? "new-turn" : state.harnessRunMarker.turnId;
+      useAppStore.setState({
+        currentSessionId: destination === "another-session" ? Number(state.currentSessionId) + 1 : state.currentSessionId,
+        taskFlow: state.taskFlow.map((block: any) => ({ ...block, turnId })),
+        conversationTurns: state.conversationTurns.map((turn: any) => ({ ...turn, id: turnId })),
+      });
+    }, { storeUrl, destination });
+    await t("open-validation-visual-canvas").click();
+    await expect(t("canvas-vv-stage-image")).toBeVisible();
+    await expect(t("canvas-vv-region")).toHaveCount(0);
+    await expect(t("canvas-vv-note-count")).toHaveCount(0);
+    await t("return-to-conversation").click();
+  }
+});
 
 test("full Canvas starts a long screenshot list at a readable size and can still fit all rows", async ({ page }) => {
   await installCapsuleFixtureStartup(page);
@@ -481,11 +658,16 @@ test("quote all annotated frames from comparison in screenshot order, preserving
   await expect(draft).toHaveValue("根据下列截图修改。");
   await t("canvas-answer-view").screenshot({ path: info.outputPath("compare-annotations.png"), animations: "disabled" });
   await t("quote-annotated-frames").click();
+  await expect(t("canvas-workspace")).toHaveCount(0);
+  await expect(draft).toBeFocused();
   await expect(draft).toHaveValue(/根据下列截图修改。[^]*browser-fail-1\.png[^]*x=3%[^]*第一张页脚下移[^]*browser-pass-2\.png[^]*x=68%[^]*第二张按钮改大[^]*第二张标题加粗/);
   await expect(draft).toHaveValue(/截图 #1 → 附件 #1[^]*截图 #2 → 附件 #2/);
   await expect(page.locator("img[alt^='pasted-']")).toHaveCount(2);
   await expect(page.locator("img[alt='pasted-0']")).toHaveAttribute("src", failPng);
   await expect(page.locator("img[alt='pasted-1']")).toHaveAttribute("src", passPng);
+  await t("compare-validation-visual-canvas").click();
+  await expect(left.getByTestId("canvas-vv-region")).toHaveCount(2);
+  await expect(right.getByRole("textbox")).toHaveValue("第一张页脚下移");
   await t("quote-annotated-frames").click();
   await expect.poll(async () => (await draft.inputValue()).split("第一张页脚下移").length).toBe(3);
   await expect(page.locator("img[alt^='pasted-']")).toHaveCount(2);
@@ -522,13 +704,20 @@ test("batch quote skips unmarked screenshots, packs overflow and reports a full 
   });
   expect(sheet.height).toBeGreaterThan(sheet.width);
   await info.attach("numbered-sheet", { body: Buffer.from((await images.last().getAttribute("src"))!.split(",")[1], "base64"), contentType: "image/jpeg" });
+  await expect(draft).toBeFocused();
+  await t("validation-visual-filmstrip-item").nth(2).click();
+  await t("compare-validation-visual-canvas").click();
   const pane = t("canvas-vv-compare-right");
+  await expect(pane.getByRole("combobox")).toHaveValue("2");
   await pane.getByTestId("canvas-vv-annotate").click();
   await page.keyboard.press("ArrowRight");
   await pane.getByRole("textbox").fill("补充第三张");
   await t("quote-annotated-frames").click();
   await expect(draft).toHaveValue(/补充第三张[^]*未附上的截图：截图 #3 · .*checkout-3\.png/);
   await expect(images).toHaveCount(4);
+  await expect(draft).toBeFocused();
+  await t("compare-validation-visual-canvas").click();
+  await expect(pane.getByRole("textbox")).toHaveValue("补充第三张");
 });
 
 test("damaged and repeated screenshots keep their original frame numbers", async ({ page }) => {
@@ -620,14 +809,16 @@ test.describe("Touch and keyboard annotations", () => {
         await body.evaluate((element, w) => { element.style.width = w + "px"; }, width);
         const outer = (await body.boundingBox())!;
         const box = (await card.boundingBox())!;
-        const action = (await card.getByTestId("open-validation-visual-canvas").boundingBox())!;
         expect(outer.width).toBeCloseTo(width, 0);
         expect(Math.abs(box.x + box.width / 2 - outer.x - outer.width / 2)).toBeLessThan(1);
         expect(await card.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
         expect(await card.getByRole("group").evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
-        expect(action.x).toBeGreaterThanOrEqual(box.x);
-        expect(action.x + action.width).toBeLessThanOrEqual(box.x + box.width);
-        expect(action.height).toBeGreaterThanOrEqual(44);
+        for (const id of ["open-validation-visual-canvas", "compare-validation-visual-canvas"]) {
+          const action = (await card.getByTestId(id).boundingBox())!;
+          expect(action.x).toBeGreaterThanOrEqual(box.x);
+          expect(action.x + action.width).toBeLessThanOrEqual(box.x + box.width);
+          expect(action.height).toBeGreaterThanOrEqual(44);
+        }
         if (width === 344 || width === 480) {
           await card.screenshot({ path: info.outputPath(`split-${width}.png`), animations: "disabled" });
         }
@@ -713,7 +904,7 @@ for (const theme of ["dark", "light", "black"] as const) {
     await expect(card.getByText("Confirm Order 按钮与底部页脚存在 18px 纵向重叠")).toBeVisible();
     await expect(page.getByTestId("canvas-workspace")).toHaveCount(0);
 
-    // Switch back to latest frame, then manually click "Compare in Canvas (2)"
+    // Switch back to the latest frame and open the single-frame review.
     await card.getByTestId("validation-visual-filmstrip-item").nth(1).click();
     const openCanvasBtn = card.getByTestId("open-validation-visual-canvas");
     await openCanvasBtn.click();
@@ -724,6 +915,7 @@ for (const theme of ["dark", "light", "black"] as const) {
     await expect(page.getByTestId("canvas-vv-receipt-panel")).toBeVisible();
     await expect(page.getByTestId("canvas-vv-observation-panel")).toBeVisible();
     await expect(page.getByTestId("canvas-vv-stage-image")).toBeVisible();
+    await expect(page.getByTestId("canvas-vv-frame-tab").nth(1)).toHaveAttribute("aria-pressed", "true");
 
     if (theme === "dark" || theme === "light") {
       await page.screenshot({ path: testInfo.outputPath(`canvas-inspector-single-${theme}.png`) });

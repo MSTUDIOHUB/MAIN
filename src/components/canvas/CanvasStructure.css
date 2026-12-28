@@ -163,8 +163,8 @@ p.structure-warning { margin-block: 4px 8px; }
 }
 @container structure (max-width: 620px) {
   .structure-panel .structure-crumbs { flex: 1 1 100%; }
-  .structure-search, .structure-search input[type=search] { flex: 1; }
-  .structure-panel .structure-search input { width: 0; }
+  .structure-search { flex: 1 1 156px; }
+  .structure-panel .structure-search input { flex: 1; width: 0; }
   .structure-stats > span { flex-direction: column; gap: 2px; }
   .structure-stats b { font-size: 21px; }
   .structure-panel .structure-stats span { font-size: 11px; }
@@ -183,7 +183,6 @@ p.structure-warning { margin-block: 4px 8px; }
 }
 @container structure (max-width: 355px) {
   .structure-stats > span { white-space: normal; }
-  .structure-panel .structure-search { min-width: 104px; }
   .structure-panel .structure-tiles { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .canvas-workspace .structure-tiles .structure-tile { padding-inline: 7px; }
 }

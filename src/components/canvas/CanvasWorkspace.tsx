@@ -27,6 +27,7 @@ import { parseCanvasDocument } from "../../lib/canvasAnswerMarkdown";
 import { pinnedAnswerIds, type CanvasAnswerTarget } from "../../lib/canvasAnswer";
 import { resolveWorkspaceFileDrag, WORKSPACE_FILE_MIME } from "../../lib/workspaceFileDrag";
 import CanvasAnswerView from "./CanvasAnswerView";
+import CanvasAnswerNavigation from "./CanvasAnswerNavigation";
 import ComputeNodeCard from "./ComputeNodeCard";
 import ComputePalette, { EditComputeNode } from "./ComputePalette";
 import { evaluateCanvas, isLocalNode, localNames, type LocalFrame, type LocalNode, type LocalGraph } from "../../lib/canvasCompute";
@@ -81,6 +82,7 @@ import "./CanvasWorkspace.css";
 
 export interface CanvasWorkspaceProps extends FocusProps {
   answerTarget: CanvasAnswerTarget | null;
+  documentId?: string;
   scopeName: string;
   loading: boolean;
   isDraft: boolean;
@@ -89,9 +91,10 @@ export interface CanvasWorkspaceProps extends FocusProps {
   sessionTitle: string;
   filesVisible: boolean;
   onToggleFiles: () => void;
-  onCloseAnswer: () => void;
+  editingDraft: boolean;
+  onShowPreview: () => void;
   onReturnToReply: () => void;
-  onDraftAnswer: (snapshot: string, options?: { images?: CanvasDraftRequest["images"] }) => void;
+  onDraftAnswer: (snapshot: string, options?: { images?: CanvasDraftRequest["images"]; returnToChat?: boolean }) => void;
   board: CanvasBoard | null;
   boardName: string;
   workspace?: string;
@@ -121,7 +124,7 @@ const labels = {
     noteTitle: "未命名笔记", tableDefaultTitle: "表格", toolDefaultTitle: "外部工具", noBody: "点击输入笔记内容…",
     noteBodyPlaceholder: "输入笔记内容（支持 Markdown）…", doubleClickRename: "双击重命名",
     toolServerRequired: "请先为外部工具节点选择 MCP 服务。",
-    emptyTitle: "画布还是空的", emptyDescription: "从文件面板拖入引用，或在回答预览中点击「完整画布」。",
+    emptyTitle: "画布还是空的", emptyDescription: "从文件面板拖入引用，或在回答预览中点击「创建画布草稿」。",
     emptyGlobalDescription: "创建笔记或表格，添加网页与外部素材，或把对话回复加入画布。",
     select: "选择", edit: "编辑", rename: "重命名", preview: "预览", close: "关闭",
     openFile: "预览文件", draft: "根据引用起草", markdown: "Markdown 正文", save: "保存",
@@ -158,7 +161,7 @@ const labels = {
     noteTitle: "Untitled note", tableDefaultTitle: "Table", toolDefaultTitle: "External Tool", noBody: "Click to write note…",
     noteBodyPlaceholder: "Write note content (Markdown)…", doubleClickRename: "Double-click to rename",
     toolServerRequired: "Select an MCP server for this tool node first.",
-    emptyTitle: "Your canvas is empty", emptyDescription: "Drag files here from the Files panel or select Full canvas in an answer preview.",
+    emptyTitle: "Your canvas is empty", emptyDescription: "Drag files here from the Files panel or select Create canvas draft in an answer preview.",
     emptyGlobalDescription: "Create a note or table, add web links or external assets, or add a reply from chat.",
     select: "Select", edit: "Edit", rename: "Rename", preview: "Preview", close: "Close",
     openFile: "Preview file", draft: "Draft from references", markdown: "Markdown body", save: "Save",
@@ -246,7 +249,6 @@ interface CascadeProgressState {
 type LoadedCanvasProps = CanvasWorkspaceProps & {
   board: CanvasBoard;
   location: CanvasAnswerTarget | null;
-  onShowOriginal: () => void;
 };
 
 const CARD_WIDTH = 256;
@@ -1771,7 +1773,7 @@ function CanvasSurface({
   onChange, onImportFiles, onImportExternalAssets = DEFAULT_IMPORT_ASSETS, onPreviewFile,
   onDraftFromNote, onDraftFromNodes, onHandOffToChat,
   mcpServers, mcpDiscoveredTools, onOpenMcpSettings,
-  location, answerTarget, onShowOriginal, focused, canFocus, onFocusChange, sessionTitle, filesVisible, onToggleFiles,
+  location, answerTarget, onShowPreview, onReturnToReply, focused, canFocus, onFocusChange, sessionTitle, filesVisible, onToggleFiles,
 }: LoadedCanvasProps) {
   const copy = labels[language];
   const resolvedConfig = useMemo(() => config ?? createDefaultAppConfig(), [config]);
@@ -1965,6 +1967,7 @@ function CanvasSurface({
   // (and its edit/delete controls) into the answer the user has just opened.
   useLayoutEffect(() => {
     if (!location) return;
+    hostRef.current?.focus({ preventScroll: true });
     setHandMode(false);
     setSelectedEdges(current => current.size ? new Set() : current);
     setNodes(current => current.some(node => node.selected)
@@ -3275,13 +3278,11 @@ function CanvasSurface({
 
   return (
     <>
-      <header className="canvas-topbar">
+      <header className="canvas-topbar" data-tauri-drag-region>
+        {location && <CanvasAnswerNavigation language={language} view={location.answer.view} active="draft"
+          title={location.answer.title} onReturn={onReturnToReply} onSwitch={onShowPreview} />}
         <CanvasStatus boardName={boardName} copy={copy} saving={saving} error={!!error}
-          onOpenLibrary={onOpenLibrary} draftLabel={isDraft ? (language === "zh" ? "草稿" : "Draft") : undefined} />
-        {location && <button type="button" className="canvas-answer-board" data-testid="canvas-reopen-preview"
-          onClick={onShowOriginal} title={location.answer.title}>
-          {language === "zh" ? "查看原回答" : "Original answer"}
-        </button>}
+          onOpenLibrary={onOpenLibrary} draftLabel={isDraft && !location ? (language === "zh" ? "草稿" : "Draft") : undefined} />
         <div className="canvas-topbar-actions" role="group" aria-label={language === "zh" ? "添加节点" : "Add nodes"}>
           <button
             type="button"
@@ -3772,12 +3773,11 @@ function CanvasSurface({
 export default function CanvasWorkspace(props: CanvasWorkspaceProps) {
   const copy = labels[props.language];
   const target = props.answerTarget;
-  const [display, setDisplay] = useState<{ target: CanvasAnswerTarget; board: boolean }>();
-  const [boardMounted, setBoardMounted] = useState(false);
-  const savedIds = target && props.isDraft && props.board ? pinnedAnswerIds(props.board, target.source, target.answer.id) : [];
-  const pinned = savedIds.length > 0;
-  const showBoard = !target || (display?.target === target ? display.board : pinned);
-  const preview = showBoard ? null : target;
+  const [mountedDocument, setMountedDocument] = useState<string>();
+  const preview = props.editingDraft ? null : target;
+  // Even a draft whose original nodes were deleted is still the user's document.
+  const pinned = !!target && props.isDraft;
+  const savedIds = preview && pinned && props.board ? pinnedAnswerIds(props.board, preview.source, preview.answer.id) : [];
   // The original answer retains its own filters. Reuse this answer's index and evidence,
   // so returning to it neither scans the project nor changes the edited board.
   let original = preview?.answer;
@@ -3799,33 +3799,30 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps) {
     }
   }
   useLayoutEffect(() => {
-    // Resolve each click once. Deleting the last edited node must not reopen the preview.
-    if (target && props.board && display?.target !== target) setDisplay({ target, board: pinned });
-    if (!target && display) setDisplay(undefined);
-    if (showBoard && props.board && !boardMounted) setBoardMounted(true);
-  }, [target, props.board, display, pinned, showBoard, boardMounted]);
+    if (!preview && props.board) setMountedDocument(props.documentId);
+  }, [preview, props.board, props.documentId]);
+  const waitingForSnapshot = (original?.view === "structure" || original?.view === "impact") && props.loading;
   return (
-    <section className="canvas-workspace" aria-label={copy.canvas} data-testid="canvas-workspace">
-      {preview && original && <CanvasAnswerView key={JSON.stringify([preview.source, preview.answer.id])}
-        {...props} boardName={props.scopeName} answer={original} pinned={pinned}
+    <section className="canvas-workspace" aria-label={copy.canvas} data-testid="canvas-workspace"
+      onKeyDown={event => {
+        if (!target || event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
+        if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"], dialog, [role="dialog"], [role="menu"]')) return;
+        event.stopPropagation();
+        props.onReturnToReply();
+      }}>
+      {preview && original && <CanvasAnswerView key={JSON.stringify([preview.source,
+        original.view === "validation_visual" ? original.view : original.id, waitingForSnapshot])}
+        {...props} source={preview.source} boardName={props.scopeName} answer={original} pinned={pinned}
         onOpenFullCanvas={(answer, layout) => {
           if (props.loading || props.error) return;
           props.onOpenDraft({ source: preview.source, answer }, layout);
-          if (props.filesVisible) props.onToggleFiles();
-          setDisplay({ target: preview, board: true });
-          props.onFocusChange(props.canFocus);
         }}
-        onClose={props.onCloseAnswer} onReturn={props.onReturnToReply} onDraft={props.onDraftAnswer}
+        onReturn={props.onReturnToReply} onDraft={props.onDraftAnswer}
       />}
-      {(!preview || boardMounted) && <div className="canvas-board-content" inert={!!preview} aria-hidden={preview ? true : undefined}>
+      {(!preview || (mountedDocument && mountedDocument === props.documentId)) && <div className="canvas-board-content" inert={!!preview} aria-hidden={preview ? true : undefined}>
         {props.board ? (
-          <ReactFlowProvider>
-            <CanvasSurface {...props} board={props.board} answerTarget={preview} location={pinned && showBoard ? target : null}
-              onShowOriginal={() => {
-                if (!target) return;
-                props.onFocusChange(false);
-                setDisplay({ target, board: false });
-              }} />
+          <ReactFlowProvider key={props.documentId}>
+            <CanvasSurface {...props} board={props.board} location={props.editingDraft ? target : null} />
           </ReactFlowProvider>
         ) : (
           <>

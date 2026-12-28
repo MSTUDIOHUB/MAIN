@@ -904,15 +904,16 @@ test("MAIN can present a native Canvas comparison in a tool-free Chat and open i
   await capsule.getByRole("button", { name: "在画布中比较" }).click();
   const view = page.getByTestId("canvas-answer-view");
   await expect(view).toBeVisible();
-  await expect(view.locator("header").getByRole("button", { name: "完整画布", exact: true })).toBeVisible();
+  await expect(view.getByTestId("open-full-canvas")).toHaveAccessibleName("创建画布草稿");
+  await expect(view.getByTestId("return-to-conversation")).toHaveAccessibleName("返回会话");
   await expect(view.locator("footer button")).toHaveText(["引用到会话"]);
   await view.getByRole("button", { name: /延长滞空/ }).click();
   await view.getByRole("button", { name: "引用 B 到会话" }).click();
   await expect(composer).toHaveValue(/保留我的草稿[\s\S]*延长滞空[\s\S]*5.2 m\/s/);
   await expect(composer).not.toHaveValue(/5.6 m\/s/);
-  await view.getByTitle("返回原回复").click();
+  await view.getByTestId("return-to-conversation").click();
   await expect(view).toHaveCount(0);
-  await expect(chat.getByTestId("assistant-final").getByTestId("open-canvas-answer")).toBeVisible();
+  await expect(chat.getByTestId("assistant-final").getByTestId("open-canvas-answer")).toBeFocused();
   await expectStreams(page, 2);
 });
 

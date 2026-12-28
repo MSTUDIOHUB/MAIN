@@ -339,6 +339,12 @@ export function describeWorkspaceToolFailure(
         modelHint: zh ? "把工作区相对目录填入 run_command 的 cwd 字段，移除 cd。" : "Set run_command cwd to a workspace-relative path instead of using cd.",
       };
     case "shell_multiline_command":
+      if (toolName === "browser_evaluate") {
+        return {
+          cardMessage: zh ? "请用单行 start_command 启动本地服务，目录填在 start_cwd。" : "Use one line for start_command and set start_cwd separately.",
+          modelHint: "Use a single service command in start_command. Set start_cwd separately. Omit heredocs and background &.",
+        };
+      }
       if (toolName === "run_isolated_test") {
         return {
           cardMessage: zh ? "隔离测试命令必须为单行（不支持多行 heredoc）。请将多行脚本写入 files 后单行运行。" : "Isolated test commands must be a single line (heredocs are not permitted). Place multi-line scripts in files.",
@@ -346,10 +352,10 @@ export function describeWorkspaceToolFailure(
         };
       }
       return {
-        cardMessage: zh ? "每次调用请使用单行命令；有依赖的步骤用 && 连接，或拆分为多次调用。" : "Use one shell line per call. Join dependent steps with && or split into separate calls.",
+        cardMessage: zh ? "Shell 命令需写在一行。写文件请用 write_file，程序的多行输入请填入 input。" : "Use one shell line. Use write_file for file contents or input for multiline stdin.",
         modelHint: zh
-          ? "使用一条命令或用 && 连接依赖步骤。不要用 heredoc。多行代码可放入 python3 -c 或 node -e 的单引号参数中。"
-          : "Use one shell line or join dependent steps with &&. For multiline code use a single-quoted python3 -c or node -e argument without a heredoc.",
+          ? "如果要新建文件，直接用当前可用的 write_file(path, content)，将多行原文放入 content，去掉 cat 和 EOF 包装。程序输入放入 run_command.input。内联代码用 python3 -c 或 node -e 的单引号参数。依赖步骤可用 &&，不要用 heredoc。"
+          : "To create a file, use write_file(path, content) if available, with just the file text, omitting cat and EOF. Pass stdin in run_command.input. For inline code use a single-quoted python3 -c or node -e argument. Join dependent commands with &&. No heredoc.",
       };
     case "mutation_target_lease_mismatch":
     case "mutation_source_lease_missing":

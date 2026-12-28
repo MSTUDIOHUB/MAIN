@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CanvasValidationVisual, CanvasValidationVisualFrame } from "../../lib/canvasAnswer";
 import {
   getValidationVisualSourceDescriptor,
@@ -11,55 +11,52 @@ import {
 } from "../../lib/validationVisualImageCache";
 import { IconColumns, IconEdit, IconImageIcon } from "../Icons";
 import MarkdownRenderer from "../MarkdownRenderer";
-import CanvasValidationImage, { type FrameAnnotations } from "./CanvasValidationImage";
+import CanvasValidationImage from "./CanvasValidationImage";
+import type { ValidationReview } from "./useValidationReview";
 import "./CanvasValidationVisualView.css";
 
 interface CanvasValidationVisualViewProps {
   answer: CanvasValidationVisual;
-  selectedIndex: number;
-  onSelectIndex: (index: number) => void;
+  review: ValidationReview;
   language: "zh" | "en";
   workspace?: string;
   onPreviewFile: (path: string, line?: number) => void;
   onResolvedUrlsChange?: (urls: Readonly<Record<string, string>>) => void;
-  annotations: ReadonlyMap<string, FrameAnnotations>;
-  onAnnotationChange: (frameId: string, draft: FrameAnnotations) => void;
 }
-
-type ViewMode = "single" | "compare";
 
 export default function CanvasValidationVisualView({
   answer,
-  selectedIndex,
-  onSelectIndex,
+  review,
   language,
   workspace,
   onPreviewFile,
   onResolvedUrlsChange,
-  annotations,
-  onAnnotationChange,
 }: CanvasValidationVisualViewProps) {
   const zh = language === "zh";
   const frames = answer.frames;
-  const safeIndex = Math.min(Math.max(0, selectedIndex), Math.max(0, frames.length - 1));
+  const { mode, setMode, selected: safeIndex, select, annotations, leftIndex: compareLeftIndex, rightIndex: compareRightIndex } = review;
   const activeFrame = frames[safeIndex];
-  const [mode, setMode] = useState<ViewMode>("single");
-  const [compareLeftIndex, setCompareLeftIndex] = useState<number>(() => Math.max(0, frames.length - 2));
-  const [compareRightIndex, setCompareRightIndex] = useState<number>(() => Math.max(0, frames.length - 1));
   const [diskResults, setDiskResults] = useState<Record<string, ValidationImageLoadResult>>({});
   const leftSelectId = useId();
   const rightSelectId = useId();
+  const selectedTab = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    if (frames.length < 2 && mode === "compare") {
-      setMode("single");
-    }
-    setCompareRightIndex((current) => {
-      if (mode === "compare" && safeIndex !== compareLeftIndex) return safeIndex;
-      return current < frames.length ? current : Math.max(0, frames.length - 1);
-    });
-    setCompareLeftIndex((current) => (current < frames.length ? current : Math.max(0, frames.length - 2)));
-  }, [frames.length, mode, safeIndex, compareLeftIndex]);
+  useLayoutEffect(() => {
+    const tab = selectedTab.current;
+    const strip = tab?.parentElement;
+    if (!tab || !strip) return;
+    const reveal = () => {
+      const bounds = strip.getBoundingClientRect();
+      const item = tab.getBoundingClientRect();
+      // Align with the strip's start snap point without scrolling the review or chat.
+      if (item.left < bounds.left || item.right > bounds.right) strip.scrollLeft += item.left - bounds.left;
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    observer.observe(tab);
+    return () => observer.disconnect();
+  }, [activeFrame?.id, frames.length]);
 
   useEffect(() => {
     let active = true;
@@ -119,18 +116,9 @@ export default function CanvasValidationVisualView({
   const leftMedia = resolveFrameImage(leftFrame);
   const rightMedia = resolveFrameImage(rightFrame);
 
-  function selectCompareRight(index: number) {
-    if (index === compareLeftIndex) setCompareLeftIndex(compareRightIndex);
-    setCompareRightIndex(index);
-    onSelectIndex(index);
-  }
-
-  function frameEditor(frame: CanvasValidationVisualFrame, src: string, index: number) {
+  function frameEditor(frame: CanvasValidationVisualFrame, src: string) {
     return <CanvasValidationImage key={frame.id} src={src} title={frame.evidence.title} language={language}
-      draft={annotations.get(frame.id)} onChange={draft => {
-        if (index !== safeIndex) onSelectIndex(index);
-        onAnnotationChange(frame.id, draft);
-      }} />;
+      draft={annotations.get(frame.id)} onChange={draft => review.annotate(frame.id, draft)} />;
   }
 
   return (
@@ -149,11 +137,12 @@ export default function CanvasValidationVisualView({
               return (
                 <button
                   key={frame.id}
+                  ref={isSelected ? selectedTab : undefined}
                   type="button"
                   className="canvas-vv-frame-btn"
                   data-testid="canvas-vv-frame-tab"
                   aria-pressed={isSelected}
-                  onClick={() => onSelectIndex(index)}
+                  onClick={() => select(index)}
                 >
                   {thumb && <img src={thumb} alt="" className="canvas-vv-frame-thumb" />}
                   <span className="canvas-vv-frame-dot" data-status={frame.evidence.status} aria-hidden="true" />
@@ -200,11 +189,7 @@ export default function CanvasValidationVisualView({
               frame: leftFrame,
               media: leftMedia,
               value: compareLeftIndex,
-              onChange: (index: number) => {
-                if (index === compareRightIndex) setCompareRightIndex(compareLeftIndex);
-                setCompareLeftIndex(index);
-                onSelectIndex(index);
-              },
+              onChange: (index: number) => select(index, "left"),
             },
             {
               key: "right",
@@ -213,7 +198,7 @@ export default function CanvasValidationVisualView({
               frame: rightFrame,
               media: rightMedia,
               value: compareRightIndex,
-              onChange: selectCompareRight,
+              onChange: (index: number) => select(index, "right"),
             },
           ].map((pane) => {
             const paneStatus = validationVisualStatusLabel(pane.frame.evidence.status, language);
@@ -238,7 +223,7 @@ export default function CanvasValidationVisualView({
                     {paneStatus}
                   </span>
                 </div>
-                {pane.media.src ? frameEditor(pane.frame, pane.media.src, pane.value) : (
+                {pane.media.src ? frameEditor(pane.frame, pane.media.src) : (
                   <div className="canvas-vv-compare-media">
                     <span className="canvas-vv-empty">
                       {zh ? "原图已清理，暂无缩略图" : "Image unavailable"}
@@ -280,7 +265,7 @@ export default function CanvasValidationVisualView({
               )}
             </div>
 
-            {activeMedia.src ? frameEditor(activeFrame, activeMedia.src, safeIndex) : (
+            {activeMedia.src ? frameEditor(activeFrame, activeMedia.src) : (
               <div className="canvas-vv-viewport">
                 <p className="canvas-vv-empty">
                   {zh ? "原始截图文件已清理，且此历史记录未保存缩略图。" : "The temporary screenshot file was cleared and no thumbnail is stored."}

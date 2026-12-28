@@ -79,6 +79,22 @@ test("large text catalogs can append tools without rewriting earlier entries or 
   assert.doesNotMatch(extended, /runtimeIdentityDefault/);
 });
 
+test("file creation, edits and stdin are distinguished before the first call in both protocols", () => {
+  const { runtimeV2CurrentToolSurfaceInstruction } = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
+  const selected = tools.filter(t => ["run_command", "write_file", "replace_in_file", "apply_patch"].includes(t.function.name));
+  const instruction = runtimeV2CurrentToolSurfaceInstruction(selected);
+  assert.match(instruction, /write_file\(path, content\).*JSON.*replace_in_file.*apply_patch.*run_command.*stdin.*input/);
+  const shellOnly = selected.filter(t => t.function.name === "run_command");
+  assert.doesNotMatch(runtimeV2CurrentToolSurfaceInstruction(shellOnly), /write_file|replace_in_file|apply_patch/);
+  const native = normalizeToolDefinitions(selected).map(t => t.function);
+  const text = JSON.parse(buildRuntimeV2TextEnvelopeCatalog(tools).split("\n")[1]);
+  for (const catalog of [native, text]) {
+    const description = name => catalog.find(t => t.name === name).description;
+    assert.match(description("run_command").slice(0, 160), /write_file\(path, content\).*cat >.*<<EOF.*input/);
+    assert.match(description("write_file"), /JSON.*content.*当前版本全文/);
+  }
+});
+
 test("first-read instructions match the advertised parameters and old grep calls keep literal regexes", () => {
   const { FIRST_READ_GUIDANCE } = load("src/lib/intentPreflight.ts");
   for (const name of ["list_directory", "read_file", "grep_search", "glob_search"]) {

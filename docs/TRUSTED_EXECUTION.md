@@ -68,6 +68,8 @@ Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下
 
 [工具说明](../src/lib/toolSchemas.ts)在调用前给出可用写法。查工作区路径用 `glob_search(pattern)`，每次传一个相对模式。搜索内容用 `grep_search(query, path?)`。Shell 检查单个文件可用 `test -f src/a.ts`。需要程序匹配模式时，用 `find src -name '*.ts'` 或 `grep -r --include='*.ts' 'TODO' src`。引号使程序收到模式原文，`ls '*.ts'` 不会列出匹配文件。
 
+创建 JSON、脚本或测试数据文件时，直接向 `write_file(path, content)` 提交完整文本。修改已有文件的一处或多处内容可分别用 `replace_in_file` 或 `apply_patch`。程序需要多行标准输入时，用 `run_command.input` 传入，命令本身保持单行。将 heredoc 拆成多条命令会丢失输入关系。[当前工具列表](../src/store/runtimeV2/executionProviderRequestPolicy.ts)按本次可用的工具提示选择，文件写入和程序运行各自经过授权与校验。
+
 普通重定向目标须为工作区相对路径。标准输出和标准错误之间的复制（如 `2>&1`）以及当前平台的空设备（Unix 的 `/dev/null`、Windows 的 `NUL`）有专门处理。Unix 的 `NUL` 仍是普通工作区文件。允许一种重定向不代表管道能证明上游测试成功。
 
 结构检查通过后，`PermissionGuard` 再结合 `.MAIN/permissions.yaml`、默认规则和精确 approval 决定 allow、ask 或 deny。策略匹配不能只检查整串文本的第一个命令。每个 pipeline / `&&` / `||` / sequence segment 都需要决策。

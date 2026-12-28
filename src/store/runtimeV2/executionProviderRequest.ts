@@ -3,6 +3,7 @@ import { sessionMemberFor, activeCollaboration } from "../../lib/sessionCollabor
 import { commitProviderToolPrefix, projectProviderToolPrefix } from "./providerToolPrefix";
 import { markRuntimeV2AnchorSent } from "./executionProviderAnchors";
 import { RuntimeV2InputRebuild } from "./executionInputRecovery";
+import { immediateShellCorrection } from "./executionRecoveryContext";
 import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
 import { isRuntimeContextBudgetExceededError, RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
 import { reclassifyMemoryConstrainedBudgetError } from "../../lib/runtimeContextBudget";
@@ -310,7 +311,14 @@ async function performRuntimeV2ProviderRequest(
     recoveryStage,
     actionWindow,
   });
-  const reasoningRequest = reuseReasoningFallback ? "off" : derivedReasoningRequest;
+  // A parser rejection already has an exact correction. Use the adapter's
+  // direct response for this decision only, without changing prior history,
+  // the user's reasoning preference, or the next action's reasoning scope.
+  const shellCorrection = guardReasoningOnly && settings.localReasoningMode === "auto" &&
+    derivedReasoningRequest === "auto" && !reuseReasoningFallback && !canReportValidation &&
+    !readOnly && !compilerDecision && !validationCorrection.active && toolNames.has("run_command")
+      ? immediateShellCorrection(aggregate, input.command) : undefined;
+  const reasoningRequest = reuseReasoningFallback || shellCorrection ? "off" : derivedReasoningRequest;
   const maxOutputTokens = rebuild?.outputTokens ?? runtimeV2ExecutionProviderOutputTokenLimit(
     input.command,
     input.textEnvelope,
@@ -326,7 +334,7 @@ async function performRuntimeV2ProviderRequest(
     : {
         ...settings,
         reasoningRequest,
-        preserveAssistantReasoning: false,
+        preserveAssistantReasoning: shellCorrection ? settings.preserveAssistantReasoning : false,
       };
   const omitMaxTokens = !budget && !isLocalProfile(requestSettings);
   const decisionContextBase = {
@@ -542,6 +550,7 @@ async function performRuntimeV2ProviderRequest(
       compilerDiagnosticsRepeated: compilerDecision?.repeated ?? null,
       recoveryPressure, readOnly, removedDecisionMessages,
     }),
+    ...(shellCorrection ? { shellInputCorrection: shellCorrection } : {}),
     ...(stickyCompactionStatus ? { stickyCompactionStatus } : {}),
   });
   // Even a read proposed during intake needs the real next-request budget.

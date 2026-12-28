@@ -54,7 +54,8 @@ export interface ToolDefinition {
 export const SUBMIT_PLAN_CANDIDATE_TOOL_NAME = "submit_plan_candidate";
 
 export const RUN_COMMAND_SHELL_CONTRACT = [
-  "执行会自行结束的构建、测试或诊断，目录用 cwd。" + RESTRICTED_SHELL_SYNTAX,
+  "运行构建、测试或诊断。写入已知文本时，若有 write_file(path, content) 就直接使用，不要用 cat >、echo 重定向或 <<EOF。程序的标准输入用 input，目录用 cwd。",
+  RESTRICTED_SHELL_SYNTAX,
   "工具可用时，查工作区路径用 glob_search，查内容用 grep_search。Shell 不展开模式，可交给程序匹配，如 find src -name '*.ts' 或 grep -r --include='*.ts' 'TODO' src。",
   "单文件判断用 test -f src/a.ts，批量逻辑用 python3 -c 或 node -e 的单引号代码参数。验收命令直接运行，失败须非零退出，勿接 | tail。",
 ].join(" ");
@@ -959,12 +960,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "write_file",
-      description: "创建新文件或写入文件全文。覆盖已有文件需看到当前版本全文。局部修改用 replace_in_file，工作区内多处修改可用 apply_patch。",
+      description: "新建文件或写入全文直接用本工具，包括 JSON、脚本和临时测试数据。多行原文放入 content，无需 Shell。覆盖已有文件需看到当前版本全文。局部修改用 replace_in_file，工作区内多处修改可用 apply_patch。",
       parameters: {
         type: "object",
         properties: {
           path: { type: "string", description: "文件路径" },
-          content: { type: "string", description: "完整的文件内容" },
+          content: { type: "string", description: "完整文件文本，保留换行。JSON 文件也传字符串。不要额外包裹代码围栏、Shell 命令或 EOF 标记。" },
         },
         required: ["path", "content"],
       },
@@ -1076,19 +1077,19 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       name: "run_command",
       description: [
         RUN_COMMAND_SHELL_CONTRACT,
-        "返回 stdout、stderr、exitCode、timedOut、durationMs。修改文件用可用的编辑工具。删除单个文本文件用 delete_workspace_path。完全访问下删除目录或二进制文件时，先核实目标，再用确切路径请求审批。",
+        "返回 stdout、stderr、exitCode、timedOut、durationMs。删除单个文本文件用 delete_workspace_path。完全访问下删除目录或二进制文件时，先核实目标，再用确切路径请求审批。",
       ].join(" "),
       parameters: {
         type: "object",
         properties: {
-          command: { type: "string", description: "单行 Shell 命令，只有带引号的参数可跨行。依赖步骤用 &&。失败会跳过同批后续调用，独立读取可放在命令前。" },
+          command: { type: "string", description: "单行 Shell 命令，只有带引号的参数可跨行。写文件请用编辑工具。依赖步骤用 &&。失败会跳过同批后续调用，独立读取可放在命令前。" },
           description: { type: "string", description: "本次命令的简短目的说明。必须说明为什么要执行，供审批与审计显示。" },
           cwd: { type: "string", description: "工作区相对目录，根目录用 `.`。完全访问时也可指定本机绝对路径。不要使用 `..`。" },
           workdir: { type: "string", description: "cwd 的兼容别名；优先使用 cwd。" },
           timeout_ms: { type: "number", description: "超时毫秒数，默认 60000，最大 600000（10 分钟）。等待工作区锁也会计时，实际执行受工具和当前任务的剩余时间限制。" },
           background: { type: "boolean", description: "可选，默认 false。仅用于耗时较长但会自行结束的任务（如下载大模型、长编译），交给运行时在后台托管执行并返回 job_id，之后用 wait_command_job 阻塞等待结果；不要用 nohup、& 或手写 sleep 轮询脚本。" },
           initial_wait_ms: { type: "number", description: "可选，仅配合 background=true 使用，启动后先等待的毫秒数（默认 5000，范围 500-30000）；若在此期间已结束则直接返回最终结果。" },
-          input: { type: "string", description: "可选 stdin 文本，无需 heredoc。" },
+          input: { type: "string", description: "程序读取的标准输入，可传多行文本。例如 command 为 python3 - 时把脚本放在这里，不使用 heredoc。" },
           screenshot_paths: { type: "array", items: { type: "string" }, maxItems: MAX_COMMAND_SCREENSHOT_CANDIDATES,
             description: "仅当本条前台命令生成截图时指定预期输出的工作区相对路径。运行时核实文件变化后才会展示。" },
         },

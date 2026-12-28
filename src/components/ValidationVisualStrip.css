@@ -86,7 +86,7 @@
   gap: 6px 10px;
   font-size: max(12px, .92em);
 }
-.validation-visual-source svg, .validation-visual-open-btn svg:first-child { color: var(--vv-accent); }
+.validation-visual-source svg { color: var(--vv-accent); }
 .validation-visual-count { color: var(--surface-text-muted); font-weight: 400; }
 .validation-visual-card [data-status="passed"] { --vv-tone: var(--vv-success); }
 .validation-visual-card [data-status="failed"] { --vv-tone: var(--vv-error); }
@@ -142,7 +142,15 @@
 .validation-visual-facts :is([data-tone="error"], [data-tone="warning"]) strong {
   color: color-mix(in srgb, var(--vv-alert) 68%, var(--surface-text-strong));
 }
-.validation-visual-open-btn { margin-inline-start: auto; }
+.validation-visual-footer .validation-visual-open-btn {
+  border-color: var(--surface-text-strong);
+  background: var(--surface-text-strong);
+  color: var(--surface-1);
+}
+.validation-visual-footer .validation-visual-open-btn:hover:not(:disabled) {
+  background: var(--surface-text);
+  border-color: var(--surface-text);
+}
 
 .validation-visual-filmstrip {
   display: flex;

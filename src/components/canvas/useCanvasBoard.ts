@@ -173,7 +173,7 @@ export function useCanvasBoard(
     if (!enabled) return;
     if (!catalog.ready && !catalog.error) void loadCatalog(scope, catalog, notify);
     if (!entry) return;
-    if (entry.meta.id !== catalog.selected) remember(scope, catalog, entry.meta.id);
+    // Looking up the source draft for an answer preview must not select it.
     if (!entry.board && !entry.error) void loadBoard(scope, entry, notify);
     // Keep only metadata for closed, clean documents. Structure snapshots can
     // be large, and another window may edit an inactive canvas.
@@ -194,8 +194,13 @@ export function useCanvasBoard(
   }, [catalog, entry, scope]);
 
   const openDraft = useCallback((target: CanvasAnswerTarget, layout?: readonly CanvasPoint[]) => {
-    if (!catalog.ready || !origin || origin !== answerDraftOrigin(target.source, target.answer.id)) return;
-    if (Array.from(catalog.entries.values()).some(item => item.meta.origin === origin)) return;
+    if (!catalog.ready || !origin || origin !== answerDraftOrigin(target.source, target.answer.id)) return false;
+    const existing = Array.from(catalog.entries.values()).find(item => item.meta.origin === origin);
+    if (existing) {
+      if (!existing.board) return false;
+      remember(scope, catalog, existing.meta.id);
+      return true;
+    }
     const { meta, board } = createAnswerDraft(target, layout);
     const names = new Set(Array.from(catalog.entries.values()).filter(item => item.meta.origin).map(item => item.meta.name));
     const title = meta.name;
@@ -208,6 +213,7 @@ export function useCanvasBoard(
     remember(scope, catalog, meta.id);
     notify();
     saveBoard(scope, draft, notify);
+    return true;
   }, [catalog, origin, scope]);
 
   const retry = useCallback(async () => {

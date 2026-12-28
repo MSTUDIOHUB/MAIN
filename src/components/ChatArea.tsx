@@ -30,7 +30,6 @@ import {
   extractValidationVisualFromBlock,
   extractValidationVisualModelObservation,
   isValidationVisualSystemBlock,
-  validationVisualCanvasIdentity,
   type ValidationVisualFrame,
 } from "../lib/validationVisual";
 import { parseCanvasDocument, streamingAnswerText } from "../lib/canvasAnswerMarkdown";
@@ -2499,6 +2498,7 @@ export default function ChatArea({
   canvasDraft,
   onSaveCanvasReply,
   onOpenCanvasAnswer,
+  onRefreshCanvasScreenshots,
   onQuoteVisual,
   onChatNeedsAttention,
   canvasReturn,
@@ -3306,7 +3306,9 @@ export default function ChatArea({
       pauseAutoScrollUntilRef.current = performance.now() + 250;
       const table = Array.from(target.querySelectorAll<HTMLButtonElement>("[data-testid=markdown-table-canvas]"))
         .find(button => button.dataset.blockId === canvasReturn.answer.id);
-      const trigger = table
+      const compare = canvasReturn.answer.view === "validation_visual" && canvasReturn.answer.initialMode === "compare"
+        ? target.querySelector<HTMLButtonElement>("[data-testid=compare-validation-visual-canvas]") : null;
+      const trigger = table ?? compare
         ?? target.querySelector<HTMLButtonElement>("[data-testid=open-canvas-answer]")
         ?? target.querySelector<HTMLButtonElement>("[data-testid=open-validation-visual-canvas]")
         ?? target.querySelector<HTMLButtonElement>("[data-testid=turn-change-impact]");
@@ -3436,7 +3438,6 @@ export default function ChatArea({
     turnValidationVisuals?: {
       readonly entries: readonly { readonly blockIndex: number; readonly frame: ValidationVisualFrame }[];
       readonly lastBlockIndex: number;
-      readonly openInCanvas?: (selectedFrameId: string) => void;
     },
   ) => {
     if (block.type === "user") {
@@ -3568,22 +3569,18 @@ export default function ChatArea({
         if (turnValidationVisuals && turnValidationVisuals.entries.length > 0) {
           if (index !== turnValidationVisuals.lastBlockIndex) return null;
           const frames = turnValidationVisuals.entries.map((entry) => entry.frame);
-          const { messageId } = validationVisualCanvasIdentity(block.turnId, frames);
-          const activeBlockId =
-            activeCanvasAnswer?.source.turnId === block.turnId &&
-            activeCanvasAnswer?.source.messageId === messageId
-              ? activeCanvasAnswer.answer.id
-              : undefined;
           return (
             <ValidationVisualStrip
-              key={`validation-visual-${block.turnId || block.id}-${frames.length}`}
-              turnId={block.turnId}
+              key={`validation-visual-${activeSessionKey}-${ownerTurn?.id || block.id}`}
+              sessionKey={activeSessionKey}
+              turnId={ownerTurn?.id ?? block.turnId}
               frames={frames}
               language={language}
               workspace={currentWorkspace}
-              activeCanvasBlockId={activeBlockId}
+              activeTarget={activeCanvasAnswer}
               onPreviewImage={(item) => setPreviewImageItem(item)}
-              onOpenInCanvas={turnValidationVisuals.openInCanvas}
+              onOpenInCanvas={onOpenCanvasAnswer && activeSessionKey ? openVisual : undefined}
+              onRefresh={onRefreshCanvasScreenshots}
             />
           );
         }
@@ -3801,7 +3798,6 @@ export default function ChatArea({
     turnValidationVisuals?: {
       readonly entries: readonly { readonly blockIndex: number; readonly frame: ValidationVisualFrame }[];
       readonly lastBlockIndex: number;
-      readonly openInCanvas?: (selectedFrameId: string) => void;
     },
   ) => {
     if (item.kind === "operationCluster") {
@@ -4056,33 +4052,6 @@ export default function ChatArea({
       ? {
           entries: turnValidationVisualEntries,
           lastBlockIndex: turnValidationVisualEntries[turnValidationVisualEntries.length - 1].blockIndex,
-          openInCanvas: onOpenCanvasAnswer && activeSessionKey
-            ? (selectedFrameId: string) => {
-                const frames = turnValidationVisualEntries.map((item) => item.frame);
-                const selected = frames.find((item) => item.id === selectedFrameId) ?? frames[frames.length - 1];
-                const { messageId, blockId } = validationVisualCanvasIdentity(turn.id, frames);
-                openVisual({
-                  source: { sessionKey: activeSessionKey, turnId: turn.id, messageId },
-                  answer: {
-                    id: blockId,
-                    view: "validation_visual",
-                    title: frames.length > 1
-                      ? (language === "zh" ? `验证截图 (${frames.length})` : `Validation Screenshots (${frames.length})`)
-                      : selected.evidence.title,
-                    summary: selected.evidence.summary,
-                    frames: frames.map((item) => ({
-                      id: item.id,
-                      evidence: item.evidence,
-                      ...(item.previewDataUrl ? { previewDataUrl: item.previewDataUrl } : {}),
-                      ...(item.thumbnailDataUrl ? { thumbnailDataUrl: item.thumbnailDataUrl } : {}),
-                      ...(item.modelObservation ? { modelObservation: item.modelObservation } : {}),
-                    })),
-                    initialFrameId: selected.id,
-                    language,
-                  },
-                });
-              }
-            : undefined,
         }
       : undefined;
     const publicTurnUpdates = [

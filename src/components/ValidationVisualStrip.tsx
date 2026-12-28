@@ -1,4 +1,5 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import type { CanvasAnswerTarget, CanvasValidationVisual } from "../lib/canvasAnswer";
 import type { UserContextItem } from "../lib/userContextItems";
 import {
   getValidationVisualSourceDescriptor,
@@ -11,17 +12,34 @@ import {
   loadValidationWorkspaceImage,
   peekCachedValidationImage,
 } from "../lib/validationVisualImageCache";
-import { IconArrowRight, IconCanvas, IconCheck, IconClose, IconExpand, IconGlobe, IconImageIcon, IconTerminal } from "./Icons";
+import { IconCheck, IconClose, IconColumns, IconEdit, IconExpand, IconGlobe, IconImageIcon, IconTerminal } from "./Icons";
+import { lastReviewedFrame } from "./canvas/useValidationReview";
 import "./ValidationVisualStrip.css";
 
 interface ValidationVisualStripProps {
+  sessionKey?: string;
   turnId?: string;
   frames: readonly ValidationVisualFrame[];
   language: "zh" | "en";
   workspace?: string | null;
-  activeCanvasBlockId?: string;
+  activeTarget?: CanvasAnswerTarget | null;
   onPreviewImage: (item: UserContextItem) => void;
-  onOpenInCanvas?: (selectedFrameId: string) => void;
+  onOpenInCanvas?: (target: CanvasAnswerTarget) => void;
+  onRefresh?: (target: CanvasAnswerTarget) => void;
+}
+
+function screenshotAnswer(frames: readonly ValidationVisualFrame[], blockId: string, language: "zh" | "en",
+  initialFrameId?: string, initialMode?: CanvasValidationVisual["initialMode"]): CanvasValidationVisual {
+  const selected = frames.find(item => item.id === initialFrameId) ?? frames[frames.length - 1];
+  return {
+    id: blockId, view: "validation_visual", language, initialFrameId: selected.id, initialMode,
+    title: frames.length > 1
+      ? (language === "zh" ? `验证截图 (${frames.length})` : `Validation Screenshots (${frames.length})`)
+      : selected.evidence.title,
+    summary: selected.evidence.summary,
+    frames: frames.map(({ id, evidence, previewDataUrl, thumbnailDataUrl, modelObservation }) =>
+      ({ id, evidence, previewDataUrl, thumbnailDataUrl, modelObservation })),
+  };
 }
 
 function cardDetails({ source, title, summary, facts, status }: ValidationVisualFrame["evidence"]) {
@@ -41,28 +59,40 @@ function cardDetails({ source, title, summary, facts, status }: ValidationVisual
 }
 
 const ValidationVisualStrip = memo(function ValidationVisualStrip({
+  sessionKey,
   turnId,
   frames,
   language,
   workspace,
-  activeCanvasBlockId,
+  activeTarget,
   onPreviewImage,
   onOpenInCanvas,
+  onRefresh,
 }: ValidationVisualStripProps) {
   const zh = language === "zh";
   const latestFrameId = frames[frames.length - 1]?.id ?? "";
-  const [selectedFrameId, setSelectedFrameId] = useState<string>(latestFrameId);
+  const { messageId, blockId } = validationVisualCanvasIdentity(turnId, frames);
+  const isActiveInCanvas = !!activeTarget && activeTarget.source.sessionKey === sessionKey &&
+    activeTarget.source.turnId === turnId && activeTarget.source.messageId === messageId;
+  const [selectedFrameId, setSelectedFrameId] = useState<string>();
 
+  useLayoutEffect(() => {
+    if (!isActiveInCanvas && sessionKey) setSelectedFrameId(lastReviewedFrame(sessionKey, turnId));
+  }, [sessionKey, turnId, isActiveInCanvas]);
+
+  // Keep a live review in sync without interpreting new evidence as another click.
   useEffect(() => {
-    setSelectedFrameId((current) =>
-      frames.some((frame) => frame.id === current) ? current : latestFrameId,
-    );
-  }, [frames, latestFrameId]);
+    if (!onRefresh || !isActiveInCanvas || activeTarget?.answer.view !== "validation_visual") return;
+    const answer = activeTarget.answer;
+    if (!frames.length || frames.length < answer.frames.length) return;
+    if (answer.id === blockId && frames.every((frame, i) => frame.modelObservation === answer.frames[i]?.modelObservation)) return;
+    onRefresh({ source: activeTarget.source, answer: screenshotAnswer(frames, blockId, language, answer.initialFrameId, answer.initialMode) });
+  }, [activeTarget, isActiveInCanvas, frames, blockId, language, onRefresh]);
 
   const activeIndex = useMemo(() => {
-    const idx = frames.findIndex((frame) => frame.id === selectedFrameId);
+    const idx = frames.findIndex((frame) => frame.id === (selectedFrameId ?? latestFrameId));
     return idx >= 0 ? idx : frames.length - 1;
-  }, [frames, selectedFrameId]);
+  }, [frames, selectedFrameId, latestFrameId]);
 
   const activeFrame = frames[activeIndex];
   const [lazyUrls, setLazyUrls] = useState<Record<string, string>>({});
@@ -92,8 +122,6 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
 
   const descriptor = getValidationVisualSourceDescriptor(activeFrame.evidence.source);
   const statusText = validationVisualStatusLabel(activeFrame.evidence.status, language);
-  const { messageId, blockId } = validationVisualCanvasIdentity(turnId, frames);
-  const isActiveInCanvas = Boolean(activeCanvasBlockId && activeCanvasBlockId === blockId);
   const isSingleUnity = frames.length === 1 && activeFrame.evidence.source === "unity_game_view";
 
   const displaySrc = activeFrame.previewDataUrl || lazyUrls[activeFrame.id] || activeFrame.thumbnailDataUrl;
@@ -101,11 +129,12 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
     ? descriptor.label[language]
     : activeFrame.evidence.title || descriptor.label[language];
   const previewAriaLabel = zh ? `预览 ${previewLabel}` : `Preview ${previewLabel}`;
-  const openCanvasLabel = isActiveInCanvas
-    ? (zh ? "正在画布中查看" : "Viewing in Canvas")
-    : frames.length > 1
-      ? (zh ? `在画布中对比 (${frames.length})` : `Compare in Canvas (${frames.length})`)
-      : (zh ? "在画布中查看" : "View in Canvas");
+  const open = (mode: "single" | "compare") => {
+    if (sessionKey) onOpenInCanvas?.({
+      source: { sessionKey, turnId, messageId },
+      answer: screenshotAnswer(frames, blockId, language, activeFrame.id, mode),
+    });
+  };
 
   const { target, summary, metrics } = cardDetails(activeFrame.evidence);
   const SourceIcon = descriptor.kind === "browser_evaluate" ? IconGlobe
@@ -200,18 +229,19 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
                 </ul>
               )}
               {onOpenInCanvas && (
-                <button
-                  type="button"
-                  className="validation-visual-open-btn"
-                  data-testid="open-validation-visual-canvas"
-                  data-block-id={blockId}
-                  data-active={isActiveInCanvas || undefined}
-                  onClick={() => onOpenInCanvas(activeFrame.id)}
-                >
-                  <IconCanvas className="size-4" aria-hidden="true" />
-                  <span>{openCanvasLabel}</span>
-                  <IconArrowRight className="capsule-decorative size-3.5" aria-hidden="true" />
-                </button>
+                <div className="capsule-pair">
+                  <button type="button" className="validation-visual-open-btn"
+                    data-testid="open-validation-visual-canvas" data-block-id={blockId}
+                    data-active={isActiveInCanvas || undefined} onClick={() => open("single")}>
+                    <IconEdit className="size-4" aria-hidden="true" />
+                    <span>{zh ? "查看与批注" : "View & annotate"}</span>
+                  </button>
+                  {frames.length > 1 && <button type="button" data-testid="compare-validation-visual-canvas"
+                    data-block-id={blockId} onClick={() => open("compare")}>
+                    <IconColumns className="size-4" aria-hidden="true" />
+                    <span>{zh ? "并排对比" : "Compare"}</span>
+                  </button>}
+                </div>
               )}
             </footer>
           )}

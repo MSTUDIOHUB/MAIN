@@ -33,7 +33,7 @@ function describe(answer: CanvasAnswer, zh: boolean) {
       return zh ? `${answer.rows.length} 行 · ${answer.columns.length} 列，可选取数据继续讨论。`
         : `${answer.rows.length} rows · ${answer.columns.length} columns. Select a row to discuss it.`;
     case "mermaid":
-      return zh ? "放大查看图中的细节，或进入完整画布编辑。" : "Zoom in for details or open Full canvas to edit the diagram.";
+      return zh ? "放大查看图中的细节，或在画布草稿中编辑源码。" : "Zoom in for details or edit the source in a canvas draft.";
     case "validation_visual":
       return zh ? `共 ${answer.frames.length} 张验证截图，可在画布中检视回执与对比细节。`
         : `${answer.frames.length} validation screenshot(s). Inspect receipts or compare in Canvas.`;

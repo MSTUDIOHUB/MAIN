@@ -610,6 +610,83 @@ function executeReplyAggregate(result, phase = "observing") {
   return runtime.transition(state, event(state, "provider.responded", { run, idempotencyKey: next.idempotencyKey, result: { visibleText: "", toolCalls: [], diagnostics: [], ...result } }));
 }
 
+function rejectedShellBatch() {
+  const toolCalls = [
+    { id: "shell", name: "run_command", arguments: { command: "cat > fixture.json << 'EOF'\n{}\nEOF", description: "Create fixture" } },
+    { id: "read", name: "read_file", arguments: { path: "view.tsx" } },
+  ];
+  let state = executeReplyAggregate({ toolCalls });
+  const run = state.run.identity;
+  const emit = (type, fields) => {
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: state.nextSequence,
+      eventId: "event-" + state.nextSequence, at: state.updatedAt + 1, run, type, ...fields });
+  };
+  for (const call of toolCalls) {
+    const next = runtime.decideNextCommands(state)[0];
+    assert.equal(next.payload.toolName, call.name);
+    emit("command.scheduled", { command: next });
+    emit("tool.completed", { idempotencyKey: next.idempotencyKey, status: "blocked", evidence: [],
+      failureKind: call.id === "shell" ? "protocol_invalid" : "execution_failed",
+      failureReasonCode: call.id === "shell" ? "shell_multiline_command" : "provider_batch_predecessor_failed" });
+  }
+  const next = runtime.decideNextCommands(state)[0];
+  assert.equal(next.kind, "request_model");
+  emit("command.scheduled", { command: next });
+  return { state, next };
+}
+
+test("only an immediate preflight syntax correction qualifies, even with skipped siblings", () => {
+  const { immediateShellCorrection } = loadTs("src/store/runtimeV2/executionRecoveryContext.ts");
+  const { state, next } = rejectedShellBatch();
+  const check = (change = {}, tail = []) => immediateShellCorrection({ ...state,
+    events: [...state.events.map(e => e.failureReasonCode === "shell_multiline_command" ? { ...e, ...change } : e), ...tail] }, next);
+  for (const failureReasonCode of ["shell_multiline_command", "shell_pathname_expansion", "shell_bracket_test",
+    "shell_variable_expansion", "shell_working_directory_change"]) assert.equal(check({ failureReasonCode }), failureReasonCode);
+  for (const failureReasonCode of ["shell_workspace_path_escape", "trusted_execution_rejected", "command_exit_nonzero", "command_timed_out"])
+    assert.equal(check({ failureReasonCode }), undefined);
+  for (const change of [{ failureKind: "not_authorized" }, { receiptOrigin: "replayed" },
+    { status: "failed" }, { run: { ...next.run, attemptId: "old" } }]) assert.equal(check(change), undefined);
+  for (const type of ["guidance.admitted", "provider.responded", "validation.completed", "tool.completed"])
+    assert.equal(check({}, [{ type, run: next.run, status: "succeeded" }]), undefined);
+  assert.equal(immediateShellCorrection(state, { ...next, payload: { ...next.payload, mode: "validate" } }), undefined);
+});
+
+test("a local auto request immediately corrects a shell syntax error once and retains its native tool history", async () => {
+  const { state, next } = rejectedShellBatch();
+  const cp = runtime.createRuntimeV2Checkpoint({ revision: state.events.length, aggregate: state, updatedAt: state.updatedAt });
+  const tools = loadTs("src/lib/toolSchemas.ts").TOOL_DEFINITIONS.filter(t => ["write_file", "run_command", "read_file"].includes(t.function.name));
+  await withStreamFixture("omlx", () => ({ content: "", finishReason: "tool_calls",
+    toolCalls: [{ id: "fix", name: "write_file", arguments: { path: "fixture.json", content: "{}" } }] }), async (fixture, calls) => {
+    const config = { ...fixture.get(), runtimeV2Checkpoints: runtime.serializeRuntimeV2CheckpointMap({ turn: cp }) };
+    fixture.get = () => config;
+    fixture.context.runtimeRunIntent = "execute";
+    fixture.context.runWorkspace = "/fixture";
+    const prepared = [];
+    fixture.logStoreEvent = (event, data) => { if (event === "runtime_v2_context_prepared") prepared.push(data); };
+    const invoke = cmd => request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: cmd,
+      tools, textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
+    const result = await invoke(next);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].settings.reasoningRequest, "off");
+    assert.equal(calls[0].settings.preserveAssistantReasoning, true);
+    assert.equal(calls[0].options.reasoningOnlyTimeoutMs, undefined);
+    assert.equal(calls[0].options.toolChoice, undefined);
+    assert.equal(prepared[0].shellInputCorrection, "shell_multiline_command");
+    assert.ok(calls[0].messages.some(m => m.role === "system" && m.content.includes("write_file(path, content)")));
+    assert.equal(result.toolCalls[0].name, "write_file");
+    assert.equal(result.reasoningActionScope, undefined);
+    await invoke({ ...next, payload: { mode: "execute" } });
+    assert.equal(calls[1].settings.reasoningRequest, "auto");
+    assert.ok(calls[1].options.reasoningOnlyTimeoutMs >= 60_000);
+    assert.deepEqual(calls[1].tools, calls[0].tools);
+    config.config.local.reasoningMode = "on";
+    await invoke(next);
+    assert.equal(calls[2].settings.localReasoningMode, "on");
+    assert.equal(calls[2].settings.reasoningRequest, "auto");
+    assert.equal(prepared[2].shellInputCorrection, undefined);
+  });
+});
+
 test("a cold Execute checkpoint restores its current reply and feedback before the actual request", async () => {
   const reply = "COLD_CANONICAL_REPLY: which core game idea should we discuss first?";
   let aggregate = executeReplyAggregate({ visibleText: reply });
