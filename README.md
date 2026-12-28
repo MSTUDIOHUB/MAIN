@@ -1,4 +1,5 @@
 <div align="center">
+  <p><strong>简体中文</strong> · <a href="README.en.md" lang="en">English</a></p>
   <p>
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/logo-dark.webp">
