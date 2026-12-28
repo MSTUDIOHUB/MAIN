@@ -1038,10 +1038,10 @@ test("Execute offers a checklist after investigation and renders only tasks the 
   await expect(card).toContainText("修复场景名称");
 });
 
-async function startSceneRename(page: Page) {
+async function submitSceneRename(page: Page, instruction = "") {
   await mountPlanTransport(page, "workspace");
   const composer = page.getByTestId("composer-textarea");
-  await composer.fill("修复两个场景中的命名错误，并核对结果。");
+  await composer.fill("修复两个场景中的命名错误，并核对结果。" + instruction);
   await composer.press("Enter");
   await expectStreams(page, 1);
   await page.evaluate(path => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
@@ -1049,10 +1049,99 @@ async function startSceneRename(page: Page) {
       requiredCapabilities: ["workspace_read", "workspace_write"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
     firstReads: [{ name: "read_file", arguments: { path } }],
   })), scenePath);
+}
+
+async function startSceneRename(page: Page, instruction = "") {
+  await submitSceneRename(page, instruction);
   await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads.length)).toBe(1);
   await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
   await expectStreams(page, 2);
 }
+
+for (const firstRequired of [true, false]) test(firstRequired
+  ? "Execute asks first before even a prepared read and resumes the same Run with the recommendation answered"
+  : "Execute can voluntarily ask a decision question without a user invitation or tool search", async ({ page }) => {
+  if (firstRequired) {
+    await submitSceneRename(page, "请先向我提问，等我回答后再开始。");
+    await expectStreams(page, 2);
+  } else {
+    await startSceneRename(page);
+  }
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const run = await capsule.getAttribute("data-run-id");
+  const names = await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    return { tools: io.streams[1].body.tools.map((tool: any) => tool.function.name), reads: io.reads.length };
+  });
+  if (firstRequired) expect(names).toEqual({ tools: ["ask_user_questions"], reads: 0 });
+  else {
+    expect(names.tools).toContain("ask_user_questions");
+    expect(names.tools).toContain("read_file");
+    expect(names.reads).toBe(1);
+  }
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "ask_user_questions", { title: "确认命名风格", questions: [{
+      id: "style", prompt: "场景名称使用哪种格式？", selectionMode: "single", required: true,
+      options: [{ id: "camel", label: "大驼峰（推荐）" }, { id: "snake", label: "下划线" }],
+    }] });
+    io.finish(1);
+  });
+  const form = capsule.getByTestId("structured-user-questionnaire");
+  await form.getByRole("radio", { name: "大驼峰（推荐）", exact: true }).check();
+  await form.getByRole("button", { name: "确认并继续", exact: true }).click();
+  await expectStreams(page, 3);
+  await expect(capsule).toHaveAttribute("data-run-id", run!);
+  const body = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body);
+  expect(JSON.stringify(body.messages)).toContain("大驼峰");
+  expect(body.messages.some((message: any) => message.role === "user" &&
+    message.content.includes("[confirmed_user_answers]") && message.content.includes("camel"))).toBe(true);
+  const first = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[1].body);
+  expect(body.tools.slice(0, first.tools.length)).toEqual(first.tools);
+  expect(body.tools.map((tool: any) => tool.function.name)).toContain("read_file");
+  await page.getByTestId("composer-stop-button").click();
+});
+
+test("Execute accepts an invited clarification in ordinary text after inspection", async ({ page }) => {
+  await startSceneRename(page, "如果有任何不清楚的地方向我提问。");
+  const question = "场景名称使用哪种格式？";
+  await page.evaluate(prompt => (window as any).__CAPSULE_PLAN_IO__.finishText(1, prompt), question);
+  const form = page.getByTestId("structured-user-questionnaire");
+  await expect(form).toContainText(question);
+  await expect(page.getByTestId("assistant-final")).toHaveCount(0);
+  await form.getByRole("textbox").first().fill("使用大驼峰");
+  await form.getByRole("button", { name: "确认并继续", exact: true }).click();
+  await expectStreams(page, 3);
+  const body = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body);
+  expect(JSON.stringify(body.messages)).toContain("使用大驼峰");
+  expect(JSON.stringify(body.messages)).toContain(question);
+  await page.getByTestId("composer-stop-button").click();
+});
+
+test("Execute changes a repeated held decision into a tool request and accepts a new action", async ({ page }) => {
+  await startSceneRename(page);
+  const draft = "我已核对场景，接下来会修复命名。";
+  for (let i = 1; i <= 2; i++) {
+    await page.evaluate(({ i, draft }) => (window as any).__CAPSULE_PLAN_IO__.finishText(i, draft), { i, draft });
+    await expectStreams(page, i + 2);
+  }
+  const choices = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams.map((s: any) => s.body.tool_choice));
+  expect(choices[2]).toEqual(choices[1]);
+  expect(choices[3]).toBe("required");
+  await page.getByRole("button", { name: "查看模型反馈历史" }).click();
+  await expect(page.getByTestId("capsule-feedback-row").filter({ hasText: draft })).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(3, "replace_in_file", { path, search_text: "sceneName: SampleScene", replace_text: "sceneName: MainScene" });
+    io.finish(3);
+  }, scenePath);
+  await expectStreams(page, 5);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.writes)).toEqual([sceneContent.replace("SampleScene", "MainScene")]);
+  await expect(page.getByTestId("assistant-final")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[4].body.tool_choice)).toEqual(choices[1]);
+  await page.getByTestId("composer-stop-button").click();
+});
 
 test("Execute replaces a withheld stream with its reason until new activity takes over", async ({ page }, testInfo) => {
   await startSceneRename(page);
@@ -1070,7 +1159,9 @@ test("Execute replaces a withheld stream with its reason until new activity take
   await expect(capsule).not.toContainText(draft);
   await page.getByRole("button", { name: "查看模型反馈历史" }).click();
   await expect(page.getByTestId("effective-progress-popover")).toBeVisible();
-  await expect(page.getByTestId("capsule-feedback-row").filter({ hasText: draft })).toHaveCount(0);
+  const draftRow = page.getByTestId("capsule-feedback-row").filter({ hasText: draft });
+  await expect(draftRow).toHaveCount(1);
+  await expect(draftRow.getByTestId("capsule-unverified")).toContainText("未核验");
   await expect(page.getByTestId("capsule-feedback-row").filter({ hasText: notice })).toHaveCount(0);
   await page.keyboard.press("Escape");
   for (const theme of ["light", "dark", "black"] as const) {
@@ -1351,12 +1442,15 @@ test("standalone command receipts advance the linked checklist in all themes wit
   const instruction = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body.messages.at(-1).content);
   expect(instruction).toContain("Continue past intermediate results");
   expect(instruction).not.toContain("现在可以直接答复");
+  expect(instruction).not.toContain("依据标准输出和诊断信息直接回答");
   await page.evaluate(() => {
     const io = (window as any).__CAPSULE_PLAN_IO__;
     io.tool(2, "run_command", { command: "npm run build", description: "执行构建" });
     io.finish(2);
   });
   await expectStreams(page, 4);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[3].body.messages.at(-1).content))
+    .toContain("已收到符合要求的命令回执");
   await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(3, "类型检查和前端构建均已通过。"));
   await expect(page.getByTestId("assistant-final")).toHaveCount(1);
   for (const theme of ["light", "dark", "black"]) {

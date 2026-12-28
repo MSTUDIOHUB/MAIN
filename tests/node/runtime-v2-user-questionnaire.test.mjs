@@ -64,11 +64,40 @@ for (const purpose of ["plan_confirmation", "plan_interview", "rules_interview"]
   assert.equal(append(stopped.state, "run.resumed", { run, requestId: "optional-request" }).disposition, "rejected");
 });
 
+test("a requested plain-text clarification can pause Execute but never grants permission or completes the task", () => {
+  const { pendingExecutionQuestion } = load("src/store/runtimeV2/executionQuestionControl.ts");
+  const { requestsExplicitPlanInterview } = load("src/lib/grillMe.ts");
+  const objective = "撰写说明。如有不清楚的地方，向我提问。";
+  assert.equal(requestsExplicitPlanInterview(objective), false, "no compulsory Plan interview");
+  const question = "目标读者是初学者还是专业用户？我建议面向初学者，可以吗？";
+  const respond = (visibleText, objectiveText = objective, extra = {}) => {
+    let state = append(null, "turn.admitted", { turn: owner, strategy: "execute", objective: objectiveText,
+      constraints: [], acceptanceCriteria: [] }).state;
+    state = append(state, "run.started", { run, phase: "observing" }).state;
+    const command = runtime.decideNextCommands(state)[0];
+    state = append(state, "command.scheduled", { run, command }).state;
+    return append(state, "provider.responded", { run, idempotencyKey: command.idempotencyKey,
+      result: { toolCalls: [], diagnostics: [], visibleText, withheldReason: "awaiting_execution_evidence", ...extra } }).state;
+  };
+  const state = respond(question);
+  const blocker = pendingExecutionQuestion(state);
+  assert.equal(blocker.questionnaire.questions[0].prompt, question);
+  assert.equal(blocker.questionnaire.questions[0].selectionMode, "text");
+  assert.equal(blocker.questionnaire.questions[0].required, true);
+  assert.equal(state.terminalOutcome, null);
+  assert.equal(pendingExecutionQuestion(respond("现在开始撰写。")), null);
+  assert.equal(pendingExecutionQuestion(respond("？？？？")), null);
+  assert.equal(pendingExecutionQuestion(respond("Title: What is ML?", "Write an FAQ")), null);
+  assert.equal(pendingExecutionQuestion(respond("<think>private</think>问题？")), null);
+  assert.equal(pendingExecutionQuestion(respond(question, objective, { diagnostics: [{ code: "output_truncated" }] })), null);
+});
+
 test("an Execute question receipt survives restart and a committed answer resumes only its owning turn", async () => {
   const { pendingExecutionQuestion, settleExecutionQuestion } = load("src/store/runtimeV2/executionQuestionControl.ts");
   const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
   const { installRuntimeV2ExecutionDecisionReplay } = load("src/store/runtimeV2/executionDecisionReplay.ts");
-  let aggregate = append(null, "turn.admitted", { turn: owner, strategy: "execute", objective: "Run an approved check", constraints: [], acceptanceCriteria: [] }).state;
+  const { executionQuestionPolicy } = load("src/store/runtimeV2/executionQuestionPolicy.ts");
+  let aggregate = append(null, "turn.admitted", { turn: owner, strategy: "execute", objective: "Ask me questions first, then run an approved check", constraints: [], acceptanceCriteria: [] }).state;
   const commit = (type, fields) => {
     const result = append(aggregate, type, { run, ...fields });
     assert.equal(result.disposition, "applied", type);
@@ -95,6 +124,7 @@ test("an Execute question receipt survives restart and a committed answer resume
     return runtime.normalizeRuntimeV2Checkpoint(wire[owner.turnId]);
   };
   aggregate = coldCheckpoint().aggregate;
+  assert.equal(executionQuestionPolicy(aggregate).mode, "first", "a question receipt alone does not release execution");
   const blocker = pendingExecutionQuestion(aggregate);
   assert.equal(blocker.questionnaire.purpose, "execution_clarification");
   assert.equal(blocker.evidenceSequence, aggregate.events.at(-1).sequence);
@@ -102,6 +132,7 @@ test("an Execute question receipt survives restart and a committed answer resume
   const answer = { requestId: blocker.requestId, revision: blocker.questionnaire.revision, answers: [{ questionId: "mode", selectedValues: [], text: "Registry only" }] };
   commit("run.decision_recorded", { requestId: blocker.requestId, choice: "recheck", answer });
   const checkpoint = coldCheckpoint();
+  assert.equal(executionQuestionPolicy(checkpoint.aggregate).mode, undefined, "a committed answer releases the interview on replay");
   const dispatches = [];
   let currentSession = "/other:1";
   const state = { runtimeV2Checkpoints: { [owner.turnId]: checkpoint }, activeActionRequest: null, currentTurnId: owner.turnId,

@@ -261,7 +261,9 @@ export function providerModeInstruction(
     "If no further source is accessible, state what remains unverified. Do not repeat the previous summary or claim an unavailable result.",
   ].join(" ") : recoveryPressure
     ? recoveringCompleteReply
-      ? `Previous response had no tool call (${String(recoveryPressure.reason)}). Use the actual prior result: take the next authorized action if work remains, give a complete final report when successful receipts cover the full request, or ask a focused question if user input is required.`
+      ? recoveryPressure.repeatedWithheldReply
+        ? "The same reply was withheld twice and no action ran. Use an available tool for the outstanding authorized work, or ask the user about a missing decision. Do not repeat the update."
+        : `Previous response had no tool call (${String(recoveryPressure.reason)}). Use the actual prior result: take the next authorized action if work remains, give a complete final report when successful receipts cover the full request, or ask a focused question if user input is required.`
       : recoveryPressure.reason === "non_novel_evidence"
         ? toolSurface.validationOutcome ? "" : "Use the results so far. Check the remaining gap before repeating the last action."
         : mode === "validate" && recoveryPressure.reason === "repeated_action_rejected"

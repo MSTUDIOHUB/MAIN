@@ -2039,7 +2039,7 @@ test("a failed Rust stream acknowledgement cancels the exact dispatched request 
 });
 
 for (const transport of ["Rust", "fetch"]) {
-  for (const nextOutput of ["empty tool", "semantic text", "named tool", "Anthropic thinking"]) test(`${transport} Plan reasoning-only timer distinguishes ${nextOutput}`, async () => {
+  for (const nextOutput of ["empty tool", "semantic text", "named tool", "Anthropic thinking", "buffered tool"]) test(`${transport} Plan reasoning-only timer distinguishes ${nextOutput}`, async () => {
     const listeners = new Map();
     const cancelled = [];
     const originalFetch = globalThis.fetch;
@@ -2058,6 +2058,8 @@ for (const transport of ["Rust", "fetch"]) {
     const firstOutput = new Promise(resolve => { markProgress = resolve; });
     let doneCount = 0;
     const anthropic = nextOutput === "Anthropic thinking";
+    const buffered = nextOutput === "buffered tool";
+    const hasOutput = buffered || nextOutput === "semantic text" || nextOutput === "named tool";
     const { streamChatCompletion, isStreamOutputLimited } = await loadStreamingModule(async (command, args) => {
       if (command === "cancel_chat_stream") {
         cancelled.push(args.streamId);
@@ -2078,7 +2080,8 @@ for (const transport of ["Rust", "fetch"]) {
       cancel() { cancelled.push("fetch"); },
     }));
     globalThis.setTimeout = (callback, delay, ...args) => {
-      if (delay !== limitMs) return originalSetTimeout(callback, delay, ...args);
+      if (delay !== limitMs && !(buffered && delay === 600_000)) return originalSetTimeout(callback, delay, ...args);
+      assert.equal(delay, buffered ? 600_000 : limitMs);
       expire = callback;
       return timerHandle;
     };
@@ -2092,7 +2095,7 @@ for (const transport of ["Rust", "fetch"]) {
     const pending = streamChatCompletion(
       [{ role: "user", content: "Inspect the requested target." }],
       {
-        baseUrl: "http://127.0.0.1:8000/v1", model: "fixture", provider: anthropic ? "Anthropic" : "OMLX",
+        baseUrl: "http://127.0.0.1:8000/v1", model: "fixture", provider: anthropic ? "Anthropic" : buffered ? "OpenAI" : "OMLX",
         ...(anthropic ? { apiProtocol: "anthropic" } : {}), useRustProxy: transport === "Rust",
       },
       {
@@ -2101,7 +2104,9 @@ for (const transport of ["Rust", "fetch"]) {
         onError() {},
         onRequestDispatched() { return markProgress; },
       },
-      controller.signal, undefined, 22_118,
+      controller.signal, buffered ? [{ type: "function", function: {
+        name: "read_file", description: "Read one file", parameters: { type: "object", properties: { path: { type: "string" } } },
+      } }] : undefined, 22_118,
       { reasoningOnlyTimeoutMs: limitMs, contextOwnership: "caller" },
     );
     try {
@@ -2118,7 +2123,11 @@ for (const transport of ["Rust", "fetch"]) {
       const deadline = expire;
       pushChunk(": keepalive\n\n");
       assert.equal(expire, deadline, "heartbeats cannot clear the timer");
-      if (nextOutput === "semantic text" || nextOutput === "named tool") {
+      if (buffered) {
+        pushDelta({ tool_calls: [{ index: 0, id: "read-a", function: { name: "read_file", arguments: '{"path":"a"}' } }] }, "tool_calls");
+        closeRust?.();
+        closeFetch?.();
+      } else if (hasOutput) {
         if (nextOutput === "semantic text") pushDelta({ content: '{"changes": [' });
         else pushDelta({ tool_calls: [{ index: 0, id: "read-a", function: { name: "read_file", arguments: '{"path":' } }] });
         await new Promise(setImmediate);
@@ -2134,7 +2143,7 @@ for (const transport of ["Rust", "fetch"]) {
         deadline();
       }
       const result = await pending;
-      if (nextOutput === "semantic text" || nextOutput === "named tool") {
+      if (hasOutput) {
         assert.equal(result.clientStopReason, undefined);
         assert.equal(isStreamOutputLimited(result), false);
         assert.deepEqual(cancelled, []);

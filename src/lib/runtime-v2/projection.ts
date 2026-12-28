@@ -1,7 +1,9 @@
 import { sanitizeAssistantDisplayContent } from "../sanitize";
+import { detectVisibleTextRepetition } from "../visibleTextRepetition";
 import type { TurnAggregateV1 } from "./aggregate";
 import type {
   RuntimeV2Command,
+  RuntimeV2NormalizedProviderResult,
   RuntimeV2Projection,
   RuntimeV2ProjectionAudience,
   RuntimeV2ResultKind,
@@ -113,6 +115,16 @@ function isToolEnvelopeText(text: string): boolean {
   // Ordinary Markdown code is public. Raw text-tool actions are transport
   // payloads, including when a compatibility provider puts the JSON in a fence.
   return hasRuntimeV2ToolMarkup(text) || parseExplicitTextToolEnvelope(text).length > 0;
+}
+
+/** Only a short, complete public text response is eligible for a draft
+ * preview. Never recover text from private replay or rejected actions. */
+export function publicInterimDraft(result: RuntimeV2NormalizedProviderResult): string {
+  const text = result.visibleText?.trim();
+  if (!text || text.length > 280 || !/[\p{L}\p{N}]/u.test(text) || result.toolCalls.length || result.diagnostics.length ||
+      result.actionReceipts?.length || /^(?:#{1,6}\s|[\[{])|\x60{3}|<\/?(?:think|analysis|reasoning|tool|atem:)|<\|/im.test(text) ||
+      isToolEnvelopeText(text) || detectVisibleTextRepetition(text)) return "";
+  return sanitizeAssistantDisplayContent(text) === text ? text : "";
 }
 
 function phaseTitle(phase: TurnAggregateV1["phase"]): string {

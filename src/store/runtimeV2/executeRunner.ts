@@ -407,7 +407,7 @@ export async function runSubmitRuntimeV2Execute(
         projectRuntimeV2ExecutionBlocker({ aggregate: before, get: input.get, set: input.set, language: input.context.phaseLanguage });
         return createRuntimeV2RunnerSettlement(input.context, pausedAgentLoopOutcome(before.run.blocker?.reasonCode || "action_required", "action_required"));
       }
-      const question = pendingExecutionQuestion(before);
+      const question = pendingExecutionQuestion(before, input.context.phaseLanguage);
       if (question) {
         if (await controller.driveOnce({ joinBeforeUserInput: true })) continue;
         signal.throwIfAborted();

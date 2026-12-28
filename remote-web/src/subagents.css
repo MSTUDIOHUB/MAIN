@@ -59,8 +59,30 @@
   font-weight: inherit;
 }
 
-:is(.sa-panel, .document-reader) button:hover:not(:disabled):not([aria-pressed="true"]) {
+:is(.sa-panel, .document-reader) button:hover:not(:disabled):not([aria-pressed="true"]):not(.workbench-stop-button) {
   background: transparent;
+}
+
+/* The phone shares the panel without the desktop Workbench or Tailwind styles. */
+.sa-panel .workbench-stop-button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border: 6px solid transparent;
+  border-radius: 50%;
+  background: #c32e43 padding-box;
+  color: white;
+}
+
+[data-theme="light"] .sa-panel .workbench-stop-button { background-color: #c3263c; }
+.sa-panel .workbench-stop-button:hover:not(:disabled) { background-color: #a91f33; }
+.sa-panel .workbench-stop-button > svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+  stroke: none;
 }
 
 .sa-panel .sa-icon {

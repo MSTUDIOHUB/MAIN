@@ -11,6 +11,8 @@ export interface RuntimeV2ProviderRecoveryPressure {
     | "non_novel_evidence";
   readonly occurrence: number;
   readonly stage: "reconsider" | "reframe" | "alternative";
+  /** Same held public response on the last two decisions, with no intervening work. */
+  readonly repeatedWithheldReply?: true;
 }
 
 export interface RuntimeV2ProviderRecoveryWindow {

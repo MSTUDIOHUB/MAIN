@@ -225,6 +225,29 @@ test("remaining deadline bounds derived timeout for cloud and local including su
   );
 });
 
+test("a buffered tool can arrive after the reasoning budget, without exempting ongoing reasoning or a stalled stream", t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  const progress = { reasoningChars: 17, visibleChars: 0, toolCalls: [], finished: false };
+  for (const next of ["tool", "text", "continued reasoning", "stall", "cancel"]) {
+    let count = 0;
+    const timer = createReasoningOnlyTimer(100, () => count++, { bufferedToolTimeoutMs: 600 });
+    timer.observe(progress);
+    t.mock.timers.tick(150);
+    timer.observe({ ...progress, toolCalls: [{ name: "", arguments: "" }] });
+    assert.equal(count, 0, "a quiet interval is not evidence of continued reasoning");
+    if (next === "tool") timer.observe({ ...progress, toolCalls: [{ name: "write_file", arguments: "{}" }] });
+    if (next === "text") timer.observe({ ...progress, visibleChars: 1 });
+    if (next === "cancel") timer.clear();
+    if (next === "continued reasoning") {
+      timer.observe({ ...progress, reasoningChars: 18 });
+      assert.equal(count, 1);
+    }
+    t.mock.timers.tick(450);
+    assert.equal(count, Number(next === "stall" || next === "continued reasoning"), next);
+    timer.clear();
+  }
+});
+
 test("createReasoningOnlyTimer fires at expected time under constant timeout", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
   let firedCount = 0;

@@ -1,8 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
 import fs from "node:fs";
 
-const INSTALLED_VERSION = "3.0.1";
-const RELEASE_VERSION = "3.0.2";
+const INSTALLED_VERSION = "3.0.2";
+const RELEASE_VERSION = "3.0.3";
 const RELEASE_NOTES = fs.readFileSync(`docs/releases/Release_Notes_${RELEASE_VERSION}_ZH.md`, "utf8");
 const RELEASES_URL = "https://github.com/MSTUDIOHUB/MAIN/releases";
 const RELEASE_URL = `${RELEASES_URL}/tag/v${RELEASE_VERSION}`;

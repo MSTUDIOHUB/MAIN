@@ -1,4 +1,5 @@
 import { currentUnityEditorIssue } from "../../lib/runtime-v2/unityEditorIssue";
+import { executionQuestionPolicy } from "./executionQuestionPolicy";
 import { compactDebugString } from "../../lib/debugLog";
 import type { RuntimeV2Command, RuntimeV2EventDraft, RuntimeV2ExecutionValidationAuthority } from "../../lib/runtime-v2";
 import { authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
@@ -164,7 +165,10 @@ export function runtimeV2ToolPreExecutionReceipt(input: {
   });
   const interrupted = interruptedRuntimeV2ShellBatchReceipt(input);
   if (interrupted) return interrupted;
-  const restriction = runtimeV2ToolCapabilityRestriction(ports, toolName, args);
+  const aggregate = aggregateForCurrentTurn(ports);
+  const restriction = executionQuestionPolicy(aggregate)?.mode === "first"
+    ? "The user requested questions before work. Call ask_user_questions alone and wait for the answer."
+    : runtimeV2ToolCapabilityRestriction(ports, toolName, args);
   if (restriction) {
     const content = `TURN_CAPABILITY_RESTRICTED: ${restriction}`;
     recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
@@ -174,7 +178,6 @@ export function runtimeV2ToolPreExecutionReceipt(input: {
       ? { ...receipt, evidence: [], failureKind: "not_executed", failureReasonCode: "turn_capability_restricted" }
       : receipt;
   }
-  const aggregate = aggregateForCurrentTurn(ports);
   const contract = command.kind === "execute_validation" ? deriveRuntimeV2ExecutionContract(aggregate) : null;
   if (aggregate && contract) {
     const slot = runtimeV2ContractSlotForCall(contract, toolName, args, aggregate.turn.workspaceKey);

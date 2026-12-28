@@ -140,13 +140,14 @@ export default function CapsuleActivityPopover({
               data-streaming={row.streaming ? "true" : undefined}
               className="flex min-w-0 flex-col gap-1 px-1 py-2.5"
             >
-              {(row.at !== null || row.streaming) && (
+              {(row.at !== null || row.streaming || row.unverified) && (
                 <div className="flex min-w-0 items-center gap-2 text-[10px] text-[var(--surface-text-muted)]">
                   {row.at !== null && (
                     <time dateTime={new Date(row.at).toISOString()} className="shrink-0 tabular-nums">
                       {timeFormat.format(row.at)}
                     </time>
                   )}
+                  {row.unverified && <span data-testid="capsule-unverified">{language === "zh" ? "模型反馈 · 未核验" : "Model update · Unverified"}</span>}
                   {row.streaming && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--accent-light)]">
                       <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] motion-safe:animate-pulse" />
