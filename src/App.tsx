@@ -860,17 +860,19 @@ export default function App() {
     setCanvasReturn(activeCanvasTarget);
     selectWorkbenchSurface(false);
   }, [activeCanvasTarget, selectWorkbenchSurface]);
-  const draftCanvasAnswer = useCallback((snapshot: string, options?: { images?: Array<{ path: string; dataUrl: string }> }) => {
+  const quoteVisual = useCallback((source: CanvasReplySource, snapshot: string, options?: { images?: CanvasDraftRequest["images"] }) => {
     const owner = useAppStore.getState();
-    if (!activeCanvasTarget || activeCanvasTarget.source.sessionKey !==
-        resolveSessionRuntimeKey(owner.currentWorkspace, owner.currentSessionId)) return;
+    if (source.sessionKey !== resolveSessionRuntimeKey(owner.currentWorkspace, owner.currentSessionId)) return;
     setCanvasDraft({
       id: String(++canvasDraftRequestId.current), workspace: owner.currentWorkspace, sessionId: owner.currentSessionId,
       prompt: [canvasLanguage === "zh" ? "引用画布" : "Canvas reference", snapshot].join("\n"),
       files: [], images: options?.images ?? [], unavailable: [], append: true,
     });
     setCanvasFocused(false);
-  }, [activeCanvasTarget, canvasLanguage]);
+  }, [canvasLanguage]);
+  const draftCanvasAnswer = useCallback((snapshot: string, options?: Parameters<typeof quoteVisual>[2]) => {
+    if (activeCanvasTarget) quoteVisual(activeCanvasTarget.source, snapshot, options);
+  }, [activeCanvasTarget, quoteVisual]);
   useEffect(() => {
     canvasDraftRequestId.current++;
     setCanvasDraft(null);
@@ -4510,6 +4512,7 @@ export default function App() {
         canvasDraft={canvasDraft}
         onSaveCanvasReply={canvasMode && canvas.board ? saveCanvasReply : undefined}
         onOpenCanvasAnswer={openCanvasAnswer}
+        onQuoteVisual={quoteVisual}
         onChatNeedsAttention={setChatNeedsAttention}
         canvasReturn={canvasReturn}
         activeCanvasAnswer={activeCanvasTarget}
@@ -4577,7 +4580,10 @@ export default function App() {
       {memberPreview ? <SessionMemberViewer key={memberPreview.epoch} selection={memberPreview}
         sidebarWidth={activeSidebarWidth} onClose={() => setMemberPreview(null)} /> : <>
         <FilePanel onStartResizing={(event) => startPanelResize(event, "files")} />
-        <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
+        {/* A closed chat drawer must not reappear over Canvas when the window narrows. */}
+        {(!canvasMode || isRightPanelVisible) && (
+          <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
+        )}
       </>}
       {pendingWorkspaceAction?.action === "clear-sessions" &&
         hasCollaborationGroup(useAppStore.getState(), pendingWorkspaceAction.path) ?

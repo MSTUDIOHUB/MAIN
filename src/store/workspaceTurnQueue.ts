@@ -1,4 +1,5 @@
 import { normalizeNetworkRead } from "../lib/networkRead";
+import { isPlanInterviewMode } from "../lib/grillMe";
 import { normalizeKnowledgeReferences } from "../lib/knowledgeReferences";
 import {
   WORKSPACE_INSTRUCTION_SCHEMA_VERSION,
@@ -74,7 +75,7 @@ export type WorkspaceTurnQueueCommand =
       readonly type: "promote_to_guidance";
     })
   | (WorkspaceTurnQueueCommandBase & Pick<WorkspaceTurnQueueEntryIdentity, "sessionKey" | "sessionEpoch"> & {
-      readonly type: "return_to_composer";
+      readonly type: "return_to_composer" | "discard_queued";
       readonly receiptIds: readonly string[];
     })
   | (WorkspaceTurnQueueCommandBase & Pick<WorkspaceTurnQueueEntryIdentity, "sessionKey" | "sessionEpoch"> & {
@@ -278,11 +279,16 @@ export function normalizeInstructionPayload(value: unknown): WorkspaceInstructio
   });
 }
 
-function normalizeReturnedDraft(value: unknown, preservePlanIntent: boolean): WorkspaceInstructionPayload | null {
+function normalizeReturnedDraft(value: unknown, preserveComposerMode: boolean): WorkspaceInstructionPayload | null {
   if (!isRecord(value)) return null;
-  const dispatchHints = preservePlanIntent && isRecord(value.dispatchHints) && value.dispatchHints.explicitIntent === "plan"
-    ? { explicitIntent: "plan" }
-    : undefined;
+  // Restore visible Composer choices only. Approval, continuation and Run
+  // identities from the withdrawn submission must not follow the draft.
+  const hints = preserveComposerMode && isRecord(value.dispatchHints) ? value.dispatchHints : null;
+  const dispatchHints = hints?.explicitIntent === "plan" ? {
+    explicitIntent: "plan",
+    ...(hints.planPurpose === "rules" ? { planPurpose: "rules" } :
+      isPlanInterviewMode(hints.planInterviewMode) ? { planInterviewMode: hints.planInterviewMode } : {}),
+  } : hints?.sessionCollaboration === true ? { sessionCollaboration: true } : undefined;
   return normalizeInstructionPayload({ ...value, dispatchHints });
 }
 
@@ -686,25 +692,30 @@ export function reduceWorkspaceTurnQueue(
       ) return rejected(state, "terminal_owner_mismatch", head);
       return applied(state, command.at, Object.freeze(state.entries.slice(1)), head);
     }
+    case "discard_queued":
     case "return_to_composer": {
       const receiptIds = new Set(command.receiptIds);
       const entries: WorkspaceTurnQueueEntry[] = [];
       const returnedEntries: WorkspaceTurnQueueEntry[] = [];
       const returnedDrafts = [...(state.returnedDrafts || [])];
       for (const entry of state.entries) {
-        const draft = entry.status === "queued" && !entry.claim && receiptIds.has(entry.receipt.receiptId)
-          ? normalizeReturnedDraft(entry.instruction.payload, entry.instruction.source === "composer")
-          : null;
-        if (draft) {
-          returnedEntries.push(entry);
-          returnedDrafts.push(draft);
-        } else {
+        if (entry.status !== "queued" || entry.claim || !receiptIds.has(entry.receipt.receiptId)) {
           entries.push(entry);
+          continue;
         }
+        if (command.type === "return_to_composer") {
+          const draft = normalizeReturnedDraft(entry.instruction.payload, entry.instruction.source === "composer");
+          if (!draft) {
+            entries.push(entry);
+            continue;
+          }
+          returnedDrafts.push(draft);
+        }
+        returnedEntries.push(entry);
       }
       if (returnedEntries.length === 0) return idempotent(state);
       return Object.freeze({
-        ...applied({ ...state, returnedDrafts }, command.at, entries),
+        ...applied(command.type === "discard_queued" ? state : { ...state, returnedDrafts }, command.at, entries),
         returnedEntries: Object.freeze(returnedEntries),
       });
     }

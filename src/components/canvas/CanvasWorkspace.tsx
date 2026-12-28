@@ -1,8 +1,8 @@
 import {
   Background, BackgroundVariant, Handle, MarkerType, NodeResizer, Position, ReactFlow,
-  ReactFlowProvider, applyNodeChanges, useReactFlow, useViewport,
+  ReactFlowProvider, applyNodeChanges, getViewportForBounds, useReactFlow, useViewport,
   type AriaLabelConfig, type Connection, type Edge, type EdgeChange, type Node,
-  type NodeChange, type NodeProps, type Viewport, type XYPosition,
+  type NodeChange, type NodeProps, type Rect, type Viewport, type XYPosition,
 } from "@xyflow/react";
 import {
   createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect,
@@ -15,12 +15,15 @@ import {
   createAssetNode, createCanvasBoard, createCanvasNodeId, createDefaultTableNode, createDefaultToolNode,
   createWebNode, duplicateCanvasNode, getCanvasIncomingNodes, isMarkdownBindingPath,
   removeCanvasNodes, updateCanvasNode,
-  type CanvasAssetMeta, type CanvasAssetNode, type CanvasBoard, type CanvasFileNode, type CanvasFileRange,
+  type CanvasAssetMeta, type CanvasAssetNode, type CanvasBoard, type CanvasDraftRequest, type CanvasFileNode, type CanvasFileRange,
   type CanvasNode, type CanvasNoteNode, type CanvasPoint, type CanvasTableColumn, type CanvasTableNode,
   type CanvasTableRow, type CanvasToolNode,
   type CanvasWebNode,
 } from "../../lib/canvasBoard";
 import { reloadNoteFromWorkspaceFile, syncNoteToWorkspaceFile } from "../../lib/canvasNoteSync";
+import { VisualizeWidget } from "./VisualizeWidget";
+import { boundedVisualState, widgetSummary, type VisualState } from "../../lib/visualize";
+import { parseCanvasDocument } from "../../lib/canvasAnswerMarkdown";
 import { pinnedAnswerIds, type CanvasAnswerTarget } from "../../lib/canvasAnswer";
 import { resolveWorkspaceFileDrag, WORKSPACE_FILE_MIME } from "../../lib/workspaceFileDrag";
 import CanvasAnswerView from "./CanvasAnswerView";
@@ -88,7 +91,7 @@ export interface CanvasWorkspaceProps extends FocusProps {
   onToggleFiles: () => void;
   onCloseAnswer: () => void;
   onReturnToReply: () => void;
-  onDraftAnswer: (snapshot: string, options?: { images?: Array<{ path: string; dataUrl: string }> }) => void;
+  onDraftAnswer: (snapshot: string, options?: { images?: CanvasDraftRequest["images"] }) => void;
   board: CanvasBoard | null;
   boardName: string;
   workspace?: string;
@@ -104,7 +107,7 @@ export interface CanvasWorkspaceProps extends FocusProps {
   onPreviewFile: (path: string, line?: number) => void;
   onDraftFromNote: (nodeId: string) => void;
   onDraftFromNodes?: (nodeIds: string[]) => void;
-  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[]; append?: boolean }) => void;
   mcpServers?: MCPServer[];
   mcpDiscoveredTools?: MCPTool[];
   onOpenMcpSettings?: () => void;
@@ -258,6 +261,20 @@ const ROW_HEIGHT = 160;
 const SECONDARY_PAN_BUTTONS = [1];
 const VIEWPORT_EPSILON = 0.5;
 const ZOOM_EPSILON = 0.001;
+function screenshotViewport(bounds: Rect, width: number, height: number): Viewport {
+  // Match .canvas-inspector[data-kind="note"] before it opens. Allow for the
+  // fixed-width prompt extending past a scaled note and the dock at the bottom.
+  const inspector = width > 830 ? Math.min(340, Math.max(260, width * .23)) : 0;
+  const top = 24, bottom = 84;
+  // Start long lists at the top instead of shrinking every row to fit.
+  // At 75% the row gap still accommodates the prompt. Fit canvas shows all.
+  const visibleHeight = Math.max(1, height - top - bottom) / .75;
+  return getViewportForBounds({ ...bounds, height: Math.min(bounds.height, visibleHeight) },
+    width, height, .25, 1.08, {
+      left: "20px", right: `${inspector ? inspector + 60 : 20}px`, top: `${top}px`, bottom: `${bottom}px`,
+    });
+}
+
 function sameViewport(a: Viewport, b: Viewport) {
   return Math.abs(a.x - b.x) < VIEWPORT_EPSILON && Math.abs(a.y - b.y) < VIEWPORT_EPSILON &&
     Math.abs(a.zoom - b.zoom) < ZOOM_EPSILON;
@@ -375,7 +392,7 @@ interface CardActionsValue {
   onBindNote: (id: string) => void;
   onSyncNote: (id: string) => void;
   onReloadNote: (id: string) => void;
-  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[] }) => void;
+  onHandOffToChat?: (payload: { prompt: string; filePaths?: string[]; append?: boolean }) => void;
   onPinStructureSlice?: (req: { nodeId: string; path: string; title: string; focus: number; method?: string; snapshot: StructureSnapshot }) => void;
   onOpenMarkdownAsNote?: (req: { nodeId: string; path: string; title: string }) => void;
   onExportTableJson: (id: string) => void;
@@ -503,6 +520,22 @@ const FileCard = memo(function FileCard({
   );
 });
 
+// Generated receipts repeat the card title as their first Markdown heading.
+// The card keeps its editable title, the inspector keeps the rendered heading.
+function matchingNoteHeadingLength(note: CanvasNoteNode): number {
+  const heading = /^#{1,6}[ \t]+([^\r\n]+)(?:\r?\n|$)/.exec(note.markdown);
+  return heading?.[1].trim() === note.title ? heading[0].length : 0;
+}
+
+function NoteMarkdown({ content, fontSize }: { content: string; fontSize: AppConfig["chatFontSize"] }) {
+  return (
+    <div className="canvas-note-markdown">
+      <MarkdownRenderer content={content} baseFontSize={Math.min(20, Math.max(10, Number(fontSize) || 13))}
+        linkWorkspaceFiles renderImages={false} />
+    </div>
+  );
+}
+
 const NoteCard = memo(function NoteCard({
   node,
   data,
@@ -556,6 +589,17 @@ const NoteCard = memo(function NoteCard({
   const displayBody = running
     ? (streamPreview?.trim() || copy.generating)
     : node.markdown.trim();
+  const hasWidget = !!node.visualizeState;
+  const widget = useMemo(() => {
+    if (!hasWidget || running || editingBody) return;
+    const { blocks, markdown } = parseCanvasDocument(displayBody, language);
+    const first = blocks[0];
+    if (blocks.length === 1 && !markdown.trim() && (first.view === "chart" || first.view === "visual")) return first;
+  }, [hasWidget, displayBody, language, running, editingBody]);
+  const savedWidget = widget && { ...widget, title: node.title, state: boundedVisualState(node.visualizeState) };
+  // Opening a board or scrolling a preview into view may recompute values. Only
+  // user interactions should dirty the document, even for random simulations.
+  const readout = useRef<{ source: typeof widget; saved: VisualState | undefined; values: VisualState } | null>(null);
 
   return (
     <>
@@ -632,11 +676,11 @@ const NoteCard = memo(function NoteCard({
           <textarea
             ref={bodyInputRef}
             data-testid="canvas-note-body-input"
-            className="canvas-note-body-input nodrag nopan nokey"
+            className="canvas-note-body-input nodrag nopan nokey nowheel"
             placeholder={copy.noteBodyPlaceholder}
             spellCheck={false}
             value={node.markdown}
-            onChange={event => onUpdateNode(node.id, { markdown: event.target.value })}
+            onChange={event => onUpdateNode(node.id, { markdown: event.target.value, ...(hasWidget && { visualizeState: {} }) })}
             onBlur={() => setEditingBody(false)}
             onClick={event => event.stopPropagation()}
             onKeyDown={event => {
@@ -646,19 +690,45 @@ const NoteCard = memo(function NoteCard({
               }
             }}
           />
+        ) : savedWidget ? (
+          <div className="vz-board nodrag nopan nokey nowheel" data-testid="visualize-board"
+            onDoubleClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
+            <VisualizeWidget widget={savedWidget} language={language}
+              onChange={(state, interacted = true) => {
+                readout.current = { source: widget, saved: node.visualizeState, values: state };
+                if (interacted) onUpdateNode(node.id, { visualizeState: state });
+              }} />
+            <div className="vz-actions">
+              <button type="button" onClick={() => setEditingBody(true)}>
+                {language === "zh" ? "编辑源码" : "Edit source"}
+              </button>
+              {actions.onHandOffToChat && <button type="button" onClick={() => {
+                const latest = readout.current;
+                const state = latest && latest.source === widget && latest.saved === node.visualizeState
+                  ? latest.values : savedWidget.state;
+                actions.onHandOffToChat?.({ prompt: widgetSummary({ ...savedWidget, state }, language), append: true });
+              }}>
+                {language === "zh" ? "引用当前结果" : "Quote result"}
+              </button>}
+            </div>
+          </div>
         ) : (
           <div
             data-testid="canvas-note-body"
-            className="canvas-card-body canvas-note-body-editable nodrag nopan"
+            className="canvas-card-body canvas-note-body-editable nodrag nopan nowheel"
             data-empty={!displayBody}
             onClick={event => {
               event.stopPropagation();
-              if (!running) setEditingBody(true);
+              // Links, copy actions and portalled code previews own their clicks.
+              if (running || !(event.target instanceof Element) || !event.currentTarget.contains(event.target)
+                || event.target.closest("a, button")) return;
+              setEditingBody(true);
             }}
           >
             {node.source?.blockId && /^```mermaid\n[\s\S]+\n```$/.test(displayBody)
               ? <MermaidBlock code={displayBody.slice(11, -4)} />
-              : displayBody || copy.noBody}
+              : !displayBody || running ? displayBody || copy.noBody
+              : <NoteMarkdown content={node.markdown.slice(matchingNoteHeadingLength(node))} fontSize={config.chatFontSize} />}
           </div>
         )}
         {node.binding && (
@@ -1755,7 +1825,7 @@ function CanvasSurface({
 
   const [nodes, setNodes] = useState<FlowNode[]>([]);
   const [selectedEdges, setSelectedEdges] = useState(new Set<string>());
-  const { screenToFlowPosition, fitView, zoomIn, zoomOut, getViewport, setViewport } = useReactFlow<FlowNode>();
+  const { screenToFlowPosition, fitView, zoomIn, zoomOut, getViewport, setViewport, getNodesBounds } = useReactFlow<FlowNode>();
   const { zoom } = useViewport();
 
   const notes = useMemo(() => board.nodes.filter((node): node is CanvasNoteNode => node.kind === "note"), [board.nodes]);
@@ -1904,12 +1974,13 @@ function CanvasSurface({
 
   // Refit only on navigation, membership or pane-size changes, never on ordinary edits.
   const locatedIds = location ? pinnedAnswerIds(board, location.source, location.answer.id) : [];
+  const focusedScreenshots = focused && location?.answer.view === "validation_visual";
   const measuredGroup = locatedIds.length && locatedIds.every(id => nodes.some(node => node.id === id && node.measured?.width))
     ? JSON.stringify(locatedIds) : "";
   useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host || !location || !measuredGroup) return;
-    const group = (JSON.parse(measuredGroup) as string[]).map(id => ({ id }));
+    const ids = JSON.parse(measuredGroup) as string[];
     let frame = 0;
     let fitted: Viewport | undefined;
     const observer = new ResizeObserver(() => {
@@ -1919,13 +1990,17 @@ function CanvasSurface({
         // A manual pan or zoom takes precedence over the initial framing.
         if (fitted && (Math.abs(current.x - fitted.x) > 1 || Math.abs(current.y - fitted.y) > 1 ||
             Math.abs(current.zoom - fitted.zoom) > .01)) return;
-        await fitView({ nodes: group, padding: .22, minZoom: .25, maxZoom: 1.08 });
+        if (focusedScreenshots) {
+          await setViewport(screenshotViewport(getNodesBounds(ids), host.clientWidth, host.clientHeight));
+        } else {
+          await fitView({ nodes: ids.map(id => ({ id })), padding: .22, minZoom: .25, maxZoom: 1.08 });
+        }
         fitted = getViewport();
       });
     });
     observer.observe(host);
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
-  }, [location, measuredGroup, fitView, getViewport]);
+  }, [location, measuredGroup, focusedScreenshots, fitView, getViewport, getNodesBounds, setViewport]);
 
   const selectedNodeIds = useMemo(
     () => nodes.filter(node => node.selected).map(node => node.id),
@@ -3329,16 +3404,18 @@ function CanvasSurface({
           </ReactFlow>
         </CardActions.Provider>
 
-        {inspected && !isLocalNode(inspected) && <aside className="canvas-inspector" data-testid="canvas-inspector">
+        {inspected && !isLocalNode(inspected) && <aside className="canvas-inspector" data-testid="canvas-inspector" data-kind={inspected.kind}>
           <div className="canvas-card-heading">
             <span>{kindLabel(inspected.kind)}</span>
             <ActionButton label={copy.close} onClick={() => onSelect(inspected.id)}><IconClose className="canvas-glyph" /></ActionButton>
           </div>
-          <h3>{inspected.title}</h3>
-          <p>{inspected.kind === "note" ? inspected.markdown : inspected.kind === "file" ? inspected.path
-            : inspected.kind === "table" ? inspected.columns.map(column => column.name).join(" · ")
-            : inspected.kind === "web" ? inspected.url : inspected.kind === "asset" ? inspected.fileName
-            : [inspected.serverName, inspected.toolName].filter(Boolean).join(" / ")}</p>
+          {(inspected.kind !== "note" || !matchingNoteHeadingLength(inspected)) && <h3>{inspected.title}</h3>}
+          {inspected.kind === "note"
+            ? <NoteMarkdown key={inspected.id} content={inspected.markdown} fontSize={resolvedConfig.chatFontSize} />
+            : <p>{inspected.kind === "file" ? inspected.path
+              : inspected.kind === "table" ? inspected.columns.map(column => column.name).join(" · ")
+              : inspected.kind === "web" ? inspected.url : inspected.kind === "asset" ? inspected.fileName
+              : [inspected.serverName, inspected.toolName].filter(Boolean).join(" / ")}</p>}
           {board.edges.filter(edge => edge.target === inspected.id || edge.source === inspected.id).map(edge =>
             <span key={edge.id}>{edge.target === inspected.id ? "← " : "→ "}
               {nodesById.get(edge.target === inspected.id ? edge.source : edge.target)?.title}</span>)}

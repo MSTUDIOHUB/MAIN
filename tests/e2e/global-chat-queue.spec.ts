@@ -239,6 +239,34 @@ test("a queued Chat message guides the same Turn's next model request", async ({
   await expect(page.getByTestId("runtime-guidance-record")).toContainText("已引导本回合");
 });
 
+test("Chat recalls attachments for editing and deleting a requeued message leaves the live turn alone", async ({ page }) => {
+  const textarea = await queueFollowUp(page, true);
+  const queue = page.getByTestId("composer-queued-message");
+  const draft = "还在编辑的草稿。";
+  await textarea.fill(draft);
+  await queue.getByTestId("composer-edit-queued-message").click();
+  await expect(textarea).toBeFocused();
+  await expect(textarea).toHaveValue(`${draft}\n\n${followUp}`);
+  await expect(page.getByText(attachmentName, { exact: true })).toBeVisible();
+  await expect(queue).toHaveCount(0);
+  const revised = "改成晚上好。";
+  await textarea.fill(revised);
+  await textarea.press("Enter");
+  await expect(queue).toContainText(revised);
+  await expect(queue.getByTestId("composer-guide-queued-message")).toHaveCount(0);
+  await textarea.fill(draft);
+  await queue.getByTestId("composer-delete-queued-message").click();
+  await expect(queue).toHaveCount(0);
+  await expect(page.getByTestId("composer-stop-button")).toBeVisible();
+  await expect(page.getByText(attachmentName, { exact: true })).toHaveCount(0);
+  await finishModelCall(page, 0, "你好！");
+  await expect(page.getByTestId("assistant-final")).toContainText("你好！");
+  await expect(page.getByTestId("composer-send-button")).toBeEnabled();
+  await expect(textarea).toHaveValue(draft);
+  await waitForModelCalls(page, 1);
+  expect(await visibleTurns(page)).toHaveLength(1);
+});
+
 test("stopping Chat restores the queued message alongside the current draft", async ({ page }) => {
   const textarea = await queueFollowUp(page);
   const draft = "草稿里还想补一句。";

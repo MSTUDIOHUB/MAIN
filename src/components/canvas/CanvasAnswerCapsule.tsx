@@ -7,6 +7,10 @@ import "./CanvasAnswerCapsule.css";
 function describe(answer: CanvasAnswer, zh: boolean) {
   if (answer.summary && answer.view !== "impact" && answer.view !== "structure") return answer.summary;
   switch (answer.view) {
+    case "chart":
+      return zh ? "切换图表，选取数据点并引用到会话。" : "Switch chart types or quote a selected data point.";
+    case "visual":
+      return zh ? "在本地调整控件，将结果带回会话。" : "Adjust controls locally and bring the results back to chat.";
     case "compute":
       return zh ? "调整参数，立即查看计算结果。" : "Adjust parameters and see the result locally.";
     case "structure": {

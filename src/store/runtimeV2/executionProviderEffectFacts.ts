@@ -1,5 +1,6 @@
 import { commandObservation } from "../../lib/runtime-v2/commandObservation";
 import { createRuntimeV2SourceReplayIndex, type RuntimeV2SourceReplay } from "./executionSourceReplay";
+import { approvedPlanReads } from "./executionPlanRead";
 import type {
   RuntimeV2Command,
   TurnAggregateV1,
@@ -145,6 +146,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
   aggregate: TurnAggregateV1 | null,
 ): RuntimeV2ProviderEffectFacts {
   const writes = new Set(aggregate ? runtimeV2WorkspaceChangeReceipts(aggregate) : []);
+  const planReads = approvedPlanReads(aggregate);
   const sameFile = (a: string, b: string) => sameRuntimeV2File(a, b, aggregate?.turn?.workspaceKey);
   const packet = aggregate?.knowledgeContext;
   const knowledge = packet?.references.length && packet.state !== "stale" && packet.state !== "error"
@@ -484,6 +486,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
       workspaceReads.add(toolCallId);
     }
     if (toolCallId && source) {
+      const read = currentRead ? planReads?.receipt(event) ?? event : event;
       const target = String(source.target || "").trim();
       const version = String(source.version || "").trim();
       const key = normalizeRuntimeV2FileIdentity(target, aggregate?.turn?.workspaceKey);
@@ -501,12 +504,12 @@ export function deriveRuntimeV2ProviderEffectFacts(
           }
         }
         latestSourceVersion.set(key, version);
-        if (!replays.read(target, { id: toolCallId, version, event })) invalidatedSourceReadToolCallIds.add(toolCallId);
+        if (!replays.read(target, { id: toolCallId, version, event: read })) invalidatedSourceReadToolCallIds.add(toolCallId);
       } else if (toolName === "read_file" && aggregate?.run) {
         invalidatedSourceReadToolCallIds.add(toolCallId);
       }
       sourceReadVersionsByToolCallId.set(toolCallId, { target, version,
-        ...(currentRead && event.modelContent !== undefined && { receipt: event.modelContent }) });
+        ...(currentRead && read.modelContent !== undefined && { receipt: read.modelContent }) });
     }
     const replay = toolCallId && replays.proofs.get(toolCallId);
     const supplied = source || (replay && !replay.characterPage && replay.receipt !== undefined ? replay : undefined);

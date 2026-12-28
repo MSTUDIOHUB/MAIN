@@ -8,6 +8,7 @@ import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS, MAIN_PANELS, MAIN_PREFERENCES
 import type { Skill } from "./appTypes";
 import type { MCPTool } from "./mcpClient";
 import { TOOL_SEARCH_DEFINITION } from "./toolSearch";
+import { RESTRICTED_SHELL_SYNTAX } from "./toolExecutionContract";
 import {
   MAX_COMMAND_SCREENSHOT_CANDIDATES,
   SUPPORTED_BROWSER_INTERACTION_ACTION_KINDS,
@@ -53,9 +54,9 @@ export interface ToolDefinition {
 export const SUBMIT_PLAN_CANDIDATE_TOOL_NAME = "submit_plan_candidate";
 
 export const RUN_COMMAND_SHELL_CONTRACT = [
-  "Set cwd and use literal arguments. For inline checks, pass quoted code to python3 -c or node -e and exit nonzero on failure.",
-  "Use one shell line per call. Only quoted arguments can span lines. No expansion, command substitution or nested shells.",
-  "Run each check directly without pipes so MAIN receives its exit code. Use glob_search or grep_search for discovery.",
+  "执行会自行结束的构建、测试或诊断，目录用 cwd。" + RESTRICTED_SHELL_SYNTAX,
+  "工具可用时，查工作区路径用 glob_search，查内容用 grep_search。Shell 不展开模式，可交给程序匹配，如 find src -name '*.ts' 或 grep -r --include='*.ts' 'TODO' src。",
+  "单文件判断用 test -f src/a.ts，批量逻辑用 python3 -c 或 node -e 的单引号代码参数。验收命令直接运行，失败须非零退出，勿接 | tail。",
 ].join(" ");
 
 const PLAN_EXPECTED_SCALAR_SCHEMA = {
@@ -505,31 +506,31 @@ export const RUNTIME_V2_SUBAGENT_IMPLEMENTATION_OPERATIONS = [
 
 const MAIN_CONTROL_PARAMETERS: Record<string, ToolParameterSchema> = {
   request_index: { type: "integer", description: "Zero-based requested operation index for multiple targets." },
-  session_id: { type: "integer" },
-  session_epoch: { type: "string" },
+  session_id: { type: "integer", description: "Positive sessionId of the target. Always pair with its session_epoch." },
+  session_epoch: { type: "string", description: "Exact sessionEpoch from the same current session record." },
   storage_revision: { type: "integer", description: "Exact storageRevision returned with the target. Use zero only for a temporary conversation." },
-  turn_id: { type: "string" },
-  run_id: { type: "string" },
-  attempt_id: { type: "string" },
-  title: { type: "string" },
-  activate: { type: "boolean" },
-  message: { type: "string" },
-  model_id: { type: "string" },
-  reasoning_mode: { type: "string" },
-  reasoning_effort: { type: "string" },
+  turn_id: { type: "string", description: "Exact turnId from the target session." },
+  run_id: { type: "string", description: "Current runId for that turn." },
+  attempt_id: { type: "string", description: "Current attemptId for the same run. Refresh the record after a retry." },
+  title: { type: "string", description: "Nonempty conversation title." },
+  activate: { type: "boolean", description: "Whether to switch the foreground to the new conversation." },
+  message: { type: "string", description: "Nonempty instruction for the target conversation." },
+  model_id: { type: "string", description: "Profile identifier from inspect_main (models[].id or reasoning[].modelId)." },
+  reasoning_mode: { type: "string", description: "Local only. Use auto, on or off. Supply a mode or effort. With auto, omit effort or use auto." },
+  reasoning_effort: { type: "string", description: "Use a level supported by the selected profile. Cloud profiles require effort and omit mode." },
   preference: { type: "string", enum: Object.keys(MAIN_PREFERENCES) },
-  value: { description: "An advertised preference value.", anyOf: [{ type: "string" }, { type: "boolean" }] },
-  enabled: { type: "boolean" },
-  skill_id: { type: "string" },
+  value: { description: "Choose a value from inspect_main.editable for this preference, preserving its JSON type.", anyOf: [{ type: "string" }, { type: "boolean" }] },
+  enabled: { type: "boolean", description: "Desired state after the operation." },
+  skill_id: { type: "string", description: "Exact installed skill ID from inspect_main.skills." },
   server: { type: "string", description: "Exact configured server name" },
   panel: { type: "string", enum: [...MAIN_PANELS] },
   path: { type: "string", description: "Workspace-relative path" },
-  line: { type: "integer" },
+  line: { type: "integer", description: "One-based line number." },
 };
 const MAIN_WORKBENCH_TOOLS: ToolDefinition[] = [...MAIN_CONTROL_TOOLS].map(([name, operation]) => {
   const { description, zh, fields, required } = MAIN_CONTROL_CATALOG[operation];
   const hint = fields.includes("session_id")
-    ? " Use session_id and session_epoch together from list_workspace_sessions."
+    ? " Take target identifiers from one list_workspace_sessions record or inspect_main.sessions in global chat."
     : " See inspect_main for available values.";
   return {
     type: "function",
@@ -626,13 +627,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "list_directory",
-      description: "列出指定目录的文件和子目录，目录以 / 结尾。列出工作区外的目录需要完全访问，返回绝对路径。后续工具可直接复用返回的路径。",
+      description: "列出一个目录的直接子项，子目录以 / 结尾。工作区根用 .。完全访问下可列出外部目录，返回绝对路径。",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description: "要扫描的目录路径（相对于工作区根目录，或绝对路径）",
+            description: "一个确切目录路径，不含通配符。",
           },
         },
         required: ["path"],
@@ -643,11 +644,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "glob_search",
-      description: "通过通配符搜索工作区文件列表（如 **/*.tsx）",
+      description: "按名称查工作区路径。每次一个相对模式，如 src/**/*.tsx。** 须独占一段。即使完全访问也不接受绝对路径或 ..。不展开 {a,b}，多个模式分别调用。",
       parameters: {
         type: "object",
         properties: {
-          pattern: { type: "string", description: "glob 搜索模式，如 **/*.ts" },
+          pattern: { type: "string", description: "从工作区根用 / 分段，* 匹配一段内的字符。递归会跳过依赖和生成目录，查其中内容时写明具体目录前缀。" },
         },
         required: ["pattern"],
       },
@@ -657,12 +658,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "grep_search",
-      description: "在指定文件或目录中正则搜索文本。工作区外搜索需要完全访问。",
+      description: "逐行搜索文件内容。query 是 Rust 正则，path 是一个确切文件或目录。递归跳过依赖和生成目录，可直接指定目标目录。工作区外搜索需要完全访问。",
       parameters: {
         type: "object",
         properties: {
-          query: { type: "string", description: "正则搜索表达式" },
-          path: { type: "string", description: "默认为 .。工作区外用绝对路径，不使用 .." },
+          query: { type: "string", description: "如 (?i)error|warning。搜索字面文本须转义正则元字符。不支持前后查找或反向引用。" },
+          path: { type: "string", description: "默认 .，不使用 glob 或 ..。工作区外用绝对路径。" },
         },
         required: ["query"],
       },
@@ -809,7 +810,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "read_file",
-      description: "按路径、symbol 或行号读取带版本的内容窗口。同批读取共享窗口，大文件可能先返回符号目录。truncated 时可按需从 nextStartLine 或 nextStartChar 续读同一版本。工作区外的本机文件在完全访问下直接读取，其他模式需用户授权后通过附件副本读取。",
+      description: "按确切文件路径读取带版本的内容窗口。symbol 或行号可定位片段。同批读取共享窗口，大文件可能先返回符号目录。truncated 时可按 nextStartLine 或 nextStartChar 续读同一版本。工作区外的本机文件在完全访问下直接读取，其他模式需用户授权后通过附件副本读取。",
       parameters: {
         type: "object",
         properties: {
@@ -942,7 +943,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "replace_in_file",
-      description: "Replace the smallest block that matches the current file verbatim exactly once. For multiple edits to the same version, use one apply_patch with multiple hunks.",
+      description: "Copy the smallest block matching visible current source exactly once, including indentation and line breaks. For multiple workspace edits to one version, use separate hunks in apply_patch when available.",
       parameters: {
         type: "object",
         properties: {
@@ -958,7 +959,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "write_file",
-      description: "创建新文件或写入文件全文。已有文件可用 replace_in_file 改一处，或用 apply_patch 改多处。",
+      description: "创建新文件或写入文件全文。覆盖已有文件需看到当前版本全文。局部修改用 replace_in_file，工作区内多处修改可用 apply_patch。",
       parameters: {
         type: "object",
         properties: {
@@ -973,7 +974,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "apply_patch",
-      description: "Apply related edits against current source in one Codex patch. Use a separate @@ hunk for each block. Removing or moving files requires approval.",
+      description: "Apply one Codex patch with workspace-relative paths. Copy unique context and removed lines verbatim from visible current source, including indentation. Use separate @@ hunks. Deleting or moving files requires approval.",
       parameters: {
         type: "object",
         properties: {
@@ -1040,7 +1041,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          command: { type: "string", description: "要执行的 shell 命令" },
+          command: { type: "string", description: RESTRICTED_SHELL_SYNTAX },
           description: { type: "string", description: "本次命令的简短目的说明。必须说明为什么要执行，供审批与审计显示。" },
           cwd: { type: "string", description: "工作区相对目录；工作区根目录用 `.`。不要使用绝对路径或 `..`。" },
           workdir: { type: "string", description: "cwd 的兼容别名；优先使用 cwd。" },
@@ -1074,21 +1075,20 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "run_command",
       description: [
-        "执行有时限的 shell 命令，返回 stdout、stderr、exitCode、timedOut、durationMs。适合构建、测试和一次性诊断。",
         RUN_COMMAND_SHELL_CONTRACT,
-        "文件改动用 write_file、replace_in_file 或工作区内的 apply_patch。删除单个文本文件用 delete_workspace_path。完全访问下删除目录或二进制文件时，先核实目标，再用指定确切路径的命令请求审批。",
+        "返回 stdout、stderr、exitCode、timedOut、durationMs。修改文件用可用的编辑工具。删除单个文本文件用 delete_workspace_path。完全访问下删除目录或二进制文件时，先核实目标，再用确切路径请求审批。",
       ].join(" "),
       parameters: {
         type: "object",
         properties: {
-          command: { type: "string", description: "单行 shell 命令。多个步骤可分次调用，依赖上一步成功时可用 && 连接。" },
+          command: { type: "string", description: "单行 Shell 命令，只有带引号的参数可跨行。依赖步骤用 &&。失败会跳过同批后续调用，独立读取可放在命令前。" },
           description: { type: "string", description: "本次命令的简短目的说明。必须说明为什么要执行，供审批与审计显示。" },
           cwd: { type: "string", description: "工作区相对目录，根目录用 `.`。完全访问时也可指定本机绝对路径。不要使用 `..`。" },
           workdir: { type: "string", description: "cwd 的兼容别名；优先使用 cwd。" },
           timeout_ms: { type: "number", description: "超时毫秒数，默认 60000，最大 600000（10 分钟）。等待工作区锁也会计时，实际执行受工具和当前任务的剩余时间限制。" },
           background: { type: "boolean", description: "可选，默认 false。仅用于耗时较长但会自行结束的任务（如下载大模型、长编译），交给运行时在后台托管执行并返回 job_id，之后用 wait_command_job 阻塞等待结果；不要用 nohup、& 或手写 sleep 轮询脚本。" },
           initial_wait_ms: { type: "number", description: "可选，仅配合 background=true 使用，启动后先等待的毫秒数（默认 5000，范围 500-30000）；若在此期间已结束则直接返回最终结果。" },
-          input: { type: "string", description: "可选 stdin 输入" },
+          input: { type: "string", description: "可选 stdin 文本，无需 heredoc。" },
           screenshot_paths: { type: "array", items: { type: "string" }, maxItems: MAX_COMMAND_SCREENSHOT_CANDIDATES,
             description: "仅当本条前台命令生成截图时指定预期输出的工作区相对路径。运行时核实文件变化后才会展示。" },
         },
@@ -1100,7 +1100,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "run_isolated_test",
-      description: "隔离运行局部测试。源码按工作区原相对路径复制，工程内的引用相对工程文件解析。临时文件不在工作区，MAIN 自动清理，勿用工作区工具清理。修正测试可用 retry_from 和 edits。正式回归测试仍写入工作区。仅报告实际覆盖的范围。",
+      description: "隔离运行局部测试。首次提供 files 或已读取的 sources。源码按工作区原相对路径复制，工程引用相对工程文件解析。命令从临时根执行，无 cwd，多行脚本放入 files。MAIN 自动清理。修正输入用 retry_from 和 edits。正式回归测试仍写入工作区，仅报告实际覆盖的范围。",
       parameters: {
         type: "object",
         properties: {
@@ -1112,10 +1112,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           files: { type: "array", items: { type: "object", properties: {
             path: { type: "string" }, content: { type: "string" },
           }, required: ["path", "content"], additionalProperties: false }, description: "新建或替换指定临时文件，路径不得与源码重叠。首次提供 files 或 sources。" },
-          command: { type: "string", description: "从临时目录根执行的单行有限命令（无 cwd 参数，不支持 cd 或多行 heredoc；多行脚本请放入 files）。源码保留工作区相对路径。断言失败时应非零退出。" },
+          command: { type: "string", description: RESTRICTED_SHELL_SYNTAX + "无 cwd 参数，多行脚本请放入 files。断言失败时应非零退出。" },
           description: { type: "string", description: "测试目的与预期行为，供审批时查看。" },
           expected_stdout: { type: "string", description: "可选。MAIN 逐字核对完整 stdout，包括换行。只能证实输出是否一致。" },
-          timeout_ms: { type: "number" },
+          timeout_ms: { type: "integer", description: "可选，正整数毫秒。" },
         },
         required: ["command", "description"],
         additionalProperties: false,
@@ -1131,7 +1131,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         type: "object",
         properties: {
           url: { type: "string", description: "要打开的本地 URL，例如 http://localhost:5173 或工作区内 file:// 页面" },
-          start_command: { type: "string", description: "可选。先由 MAIN 托管启动的本地开发或预览服务命令（受 Shell 权限与工作区约束），待 url 端口就绪后执行浏览器验证并在结束时自动终止进程组。仅允许搭配 localhost/127.0.0.1/[::1] URL。" },
+          start_command: { type: "string", description: "可选，仅限本机回环 URL。MAIN 托管服务并自动停止，目录用 start_cwd。" + RESTRICTED_SHELL_SYNTAX },
           start_cwd: { type: "string", description: "可选，配合 start_command 使用的工作区相对目录，默认根目录 `.`。" },
           ready_timeout_ms: { type: "number", description: "可选，等待 start_command 监听本地端口的超时毫秒数，默认 20000，范围 1000-60000。" },
           actions: { type: "string", description: "可选，逐行 Playwright 动作 DSL：click: selector；hover: selector；right_click: selector；dblclick: selector；drag: selector => dx,dy | targetSelector；fill: selector => text；press: selector => Enter；select_file: selector => relative/file.csv；wait_for_selector: selector；wait_for_text: text（只检查 document.body 正文，不检查页面 title）。优先使用工具返回的 DOM/locator 事实，不要猜 selector。" },

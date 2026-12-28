@@ -777,6 +777,15 @@ test("prepared Analyze accepts only currently advertised, schema-valid source pr
     const port = createPort("read_file", { path: "src/example.cs" });
     const result = await request(port, "prepare-read");
     assert.deepEqual(result.toolCalls, [{ id: "canonical-call", name: "read_file", arguments: { path: "src/example.cs" } }]);
+    for (const [name, args, expected = args] of [
+      ["grep_search", { query: "a\\.b" }],
+      ["grep_search", { pattern: "a\\.b" }, { query: "a\\.b" }],
+      ["glob_search", { pattern: "src/**/*.cs" }],
+      ["list_directory", { path: "." }],
+    ]) {
+      const read = await request(createPort(name, args), "prepare-" + name);
+      assert.deepEqual(read.toolCalls, [{ id: "canonical-call", name, arguments: expected }], name);
+    }
     assert.equal(wireCount, 0);
     await request(port, "next");
     for (const [name, args, restrictions] of [

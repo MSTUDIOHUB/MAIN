@@ -87,6 +87,7 @@ pub enum ShellViolationKind {
     UnsupportedControlOperator,
     CommandSubstitution,
     VariableExpansion,
+    BracketTest,
     PathnameExpansion,
     NestedShell,
     WorkingDirectoryChange,
@@ -355,6 +356,25 @@ fn split_structured_segments(
                 ShellViolationKind::VariableExpansion,
                 Some(current.clone()),
                 "unresolved shell variables are not permitted",
+            ));
+        }
+        // A separate [ or [[ in command position is a condition, unlike
+        // the character class in [ab].txt. Keep both forms fail-closed,
+        // but don't tell the caller to quote a shell test as a file glob.
+        if ch == '['
+            && (current.is_empty() || current.ends_with(char::is_whitespace))
+            && matches!(
+                current.split_whitespace().next_back(),
+                None | Some("if" | "elif" | "while" | "until" | "do" | "then" | "else" | "!")
+            )
+            && (chars.get(index + 1).is_some_and(|c| c.is_whitespace())
+                || (chars.get(index + 1) == Some(&'[')
+                    && chars.get(index + 2).is_some_and(|c| c.is_whitespace())))
+        {
+            return Err(ShellValidationError::critical(
+                ShellViolationKind::BracketTest,
+                Some(current),
+                "shell bracket tests are not supported. Use test -f with a literal path or check multiple files without a shell loop",
             ));
         }
         if matches!(ch, '*' | '?' | '[') {
@@ -1793,6 +1813,38 @@ mod tests {
             assert_eq!(error.kind, expected, "{command}");
             assert_eq!(error.risk, TrustedExecutionRisk::Critical);
         }
+    }
+
+    #[test]
+    fn shell_parser_distinguishes_bracket_tests_from_unquoted_patterns() {
+        for command in [
+            r#"for f in a b; do if [ -f "$f.ts" ]; then echo "$f"; fi; done"#,
+            r#"for p in a b; do if [ -d "modules/$p" ]; then echo ok; fi; done"#,
+            "if [[ -f a ]]; then echo yes; fi",
+            "pwd && [ -f src/a.ts ]",
+        ] {
+            for access in [FileSystemAccess::Workspace, FileSystemAccess::Full] {
+                let error = inspect_shell_command_with_access(command, None, access)
+                    .expect_err(command);
+                assert_eq!(error.kind, ShellViolationKind::BracketTest, "{command}");
+            }
+        }
+        for command in ["grep -r x src --include=*.ts", "ls file?.js", "cat [ab].txt"] {
+            let error = inspect_shell_command(command).expect_err(command);
+            assert_eq!(error.kind, ShellViolationKind::PathnameExpansion, "{command}");
+        }
+        for command in [
+            "test -f src/a.ts",
+            "find src -name '*.ts'",
+            "grep -r x src --include='*.ts'",
+            r#"python3 -c 'from pathlib import Path; print([p.name for p in Path(".").glob("*.ts")])'"#,
+        ] {
+            inspect_shell_command(command).expect(command);
+        }
+        assert_eq!(
+            inspect_shell_command(r#"test -f "$f.ts""#).unwrap_err().kind,
+            ShellViolationKind::VariableExpansion
+        );
     }
 
     #[test]

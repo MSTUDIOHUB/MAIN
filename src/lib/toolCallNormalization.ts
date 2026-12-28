@@ -332,6 +332,8 @@ function normalizeLeadingWorkspaceCd(
   const requestedDirectory = String(match[1] ?? match[2] ?? match[3] ?? "").trim();
   const remainingCommand = String(match[4] || "").trim();
   if (!requestedDirectory || !remainingCommand || /[$`~]/.test(requestedDirectory)) return null;
+  // Keep unquoted dynamic paths in the original command for native inspection.
+  if (match[3] && /[*?\[{}()<>]/.test(requestedDirectory)) return null;
 
   const normalizedWorkspace = normalizeSlashPath(workspace.trim());
   const currentCwd = normalizeSlashPath(typeof cwd === "string" && cwd.trim() ? cwd.trim() : ".") || ".";
@@ -370,6 +372,13 @@ export function normalizeToolCallForExecution(
     args || {},
     schema,
   );
+  // Older first-read instructions named the grep regex "pattern". Preserve
+  // its literal bytes and let the advertised query field win on conflict.
+  if (toolName === "grep_search" && schema?.properties?.query && !schema.properties.pattern &&
+      typeof executionArgs.pattern === "string") {
+    executionArgs.query ??= executionArgs.pattern;
+    delete executionArgs.pattern;
+  }
   if (toolName === "spawn_subagent") {
     const lists = normalizeSubagentLists(executionArgs);
     if (!lists) return executionArgs;

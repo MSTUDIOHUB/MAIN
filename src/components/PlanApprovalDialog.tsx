@@ -98,7 +98,7 @@ export default function PlanApprovalDialog<T extends ReviewVersion>({
             <input type="checkbox" data-testid="plan-collaboration-checkbox" checked={collaborate}
               disabled={disabled || pending} onChange={event => setCollaborate(event.currentTarget.checked)}
               className="h-3.5 w-3.5 accent-[var(--accent)]" />
-            {zh ? "多会话协作" : "Collaborate across sessions"}
+            {zh ? "批准后开启多会话协作" : "Collaborate across sessions after approval"}
           </label>}
           <div className="capsule-pair">
             <button ref={closeRef} type="button" disabled={pending} onClick={onClose}>{zh ? "稍后审阅" : "Review later"}</button>

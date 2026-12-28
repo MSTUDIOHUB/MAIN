@@ -25,8 +25,7 @@
   line-height: 1.55;
   text-align: left;
 }
-.chat-agent-content .canvas-result {
-  max-width: 560px;
+.chat-canvas-card .canvas-result {
   margin-block: 12px 4px;
 }
 .canvas-result-head, .canvas-result-pages, .canvas-result button {

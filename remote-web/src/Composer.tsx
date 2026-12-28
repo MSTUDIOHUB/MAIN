@@ -3,7 +3,7 @@ import {
   IconArrowUp, IconAt, IconBook, IconChat, IconCheck, IconCircleHelp, IconClose, IconParameter, IconGlobe,
   IconImageIcon, IconNote, IconPlus, IconStop, IconSubagent, IconZap,
 } from "../../src/components/Icons";
-import { parseCollaborationCommand } from "../../src/lib/sessionCollaborationUI";
+import { conflictingPlanAndCollaboration, parseCollaborationCommand, planCollaborationConflict } from "../../src/lib/sessionCollaborationUI";
 import { CollaborationNotices } from "./SessionCollaboration";
 import { parseMainIntentShortcut } from "../../src/lib/runIntent";
 import { parseGrillMeCommand } from "../../src/lib/grillMe";
@@ -126,6 +126,10 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const running = !!collaboration?.active;
   const enableNow = async (text: string, submitted = false) => {
     if (!sessionTarget || !stopTarget || disabled || !collaboration) return;
+    if (collaboration.planning || conflictingPlanAndCollaboration(text, draft.intent === "plan", true)) {
+      notify(planCollaborationConflict[zh ? "zh" : "en"]);
+      return;
+    }
     if (!running) {
       const ack = await send(commandId => ({ type: "session_collaboration", commandId,
         target: sessionTarget, action: "enable", run: stopTarget }));
@@ -153,13 +157,13 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const picker = useComposerPicker(snapshot, request, input, (choice, text) => {
     if (choice.type === "collaborate") {
       if (stopTarget) void enableNow(text);
-      else edit({ text, collaborate: true, intent: draft.intent === "chat" ? undefined : draft.intent });
+      else edit({ text, collaborate: true, intent: draft.intent === "execute" ? "execute" : undefined });
       return;
     }
     if (choice.type === "file") values.reference(choice.path);
     if (choice.type === "knowledge") values.addKnowledge(choice.kbId, choice.indexRevision, choice.name);
     if (choice.type === "interview" && draft.intent !== "plan") edit({ text, intent: undefined });
-    else edit(choice.type === "plan" ? { text, intent: "plan" } : { text });
+    else edit(choice.type === "plan" ? { text, intent: "plan", collaborate: false } : { text });
   });
   const closePicker = picker.close;
   const engine = useEngineManual({
@@ -245,6 +249,11 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
 
   async function submit(action: Submission["type"] = "send_instruction") {
     if (disabledSend || !sessionTarget || (action === "guide_run" && !canGuide)) return;
+    if (project && conflictingPlanAndCollaboration(draft.text, draft.intent === "plan", !!draft.collaborate)) {
+      closePicker();
+      notify(planCollaborationConflict[zh ? "zh" : "en"]);
+      return;
+    }
     if (stopTarget && collaborationText !== null) {
       await enableNow(collaborationText, true);
       closePicker();
@@ -317,7 +326,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const ModeIcon = intent === "plan" ? IconNote : intent === "chat" ? IconChat : intent === "execute" ? IconZap : IconParameter;
   const selectMode = (next: Draft["intent"]) => {
     edit({ intent: next, ...(shortcut?.intent === "plan" ? { text: shortcut.rest } : {}),
-      ...(next === "chat" && collaborate ? { collaborate: false, text } : {}) });
+      ...((next === "chat" || next === "plan") && collaborate ? { collaborate: false, text } : {}) });
     setPopup(undefined);
     closePicker();
     input.current?.focus();

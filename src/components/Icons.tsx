@@ -58,6 +58,24 @@ export const IconPlus = createIcon(<><line x1="12" y1="5" x2="12" y2="19" /><lin
 export const IconEllipsis = createIcon(<><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></>);
 export const IconPin = createIcon(<><path d="m16 3 5 5-3 1-4 4v3l-2 2-6-6 2-2h3l4-4z" /><path d="m9 15-6 6" /></>);
 export const IconArrowUp = createIcon(<path d="M12 20V4m-7 7 7-7 7 7" />);
+export const IconQueue = createIcon(<>
+  <path d="M3 5h17M3 11h7M3 17h5" />
+  <circle cx="16.5" cy="15.5" r="5.5" />
+  <path d="M16.5 12.75v3l1.9 1.1" />
+</>);
+export const IconGuide = createIcon(<>
+  <circle cx="12" cy="12" r="9.5" />
+  <path d="m16.5 7.5-2.8 6.2-6.2 2.8 2.8-6.2Z" />
+  <path d="m16.5 7.5-2.8 6.2-3.4-3.4Z" fill="currentColor" stroke="none" />
+</>);
+export const IconRecall = createIcon(<>
+  <path d="m9 4-6 6 6 6M3 10h12a6 6 0 0 1 6 6v2" />
+  <path d="M4 20h11" />
+</>);
+export const IconDiscard = createIcon(<>
+  <path d="M3 6.5h18M9 6V4a1.5 1.5 0 0 1 1.5-1.5h3A1.5 1.5 0 0 1 15 4v2M5.5 6.5l.85 13a2 2 0 0 0 2 1.9h7.3a2 2 0 0 0 2-1.9l.85-13" />
+  <path d="M10 10.5V17m4-6.5V17" />
+</>);
 export const IconDownload = createIcon(<path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />);
 export const IconPhone = createIcon(<><rect x="5.5" y="2" width="13" height="20" rx="3" /><path d="M10.5 18.5h3" /></>);
 export const IconExpand = createIcon(<><polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" /><line x1="21" y1="3" x2="14" y2="10" /><line x1="3" y1="21" x2="10" y2="14" /></>);

@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useState } from "react";
 import type { UserContextItem } from "../lib/userContextItems";
 import {
   getValidationVisualSourceDescriptor,
+  validationCheckSummary,
   validationVisualCanvasIdentity,
   validationVisualStatusLabel,
   type ValidationVisualFrame,
@@ -10,7 +11,7 @@ import {
   loadValidationWorkspaceImage,
   peekCachedValidationImage,
 } from "../lib/validationVisualImageCache";
-import { IconArrowRight, IconCanvas, IconImageIcon } from "./Icons";
+import { IconArrowRight, IconCanvas, IconCheck, IconClose, IconExpand, IconGlobe, IconImageIcon, IconTerminal } from "./Icons";
 import "./ValidationVisualStrip.css";
 
 interface ValidationVisualStripProps {
@@ -23,7 +24,21 @@ interface ValidationVisualStripProps {
   onOpenInCanvas?: (selectedFrameId: string) => void;
 }
 
-const COMPACT_FACT_LIMIT = 3;
+function cardDetails({ source, title, summary, facts, status }: ValidationVisualFrame["evidence"]) {
+  const target = facts.find(fact => fact.id === "url" || fact.id === "command" || fact.id === "app_name");
+  const metrics = facts.filter(fact => fact !== target && fact.id !== "screenshot_path" && fact.id !== "capture_scope");
+  const isCheck = source === "browser_evaluate" || source === "computer_use";
+  const repeated = !summary || summary === title || summary === target?.value ||
+    metrics.some(fact => summary === fact.value) ||
+    (source === "command_screenshot" && summary === [target?.value, facts.find(f => f.id === "file_size")?.value].filter(Boolean).join(" · ")) ||
+    (isCheck && (["zh", "en"] as const).some(lang =>
+      summary === validationCheckSummary(metrics, lang) || summary === validationVisualStatusLabel(status, lang)));
+  return {
+    target: target?.value !== title ? target : undefined,
+    summary: repeated ? undefined : summary,
+    metrics,
+  };
+}
 
 const ValidationVisualStrip = memo(function ValidationVisualStrip({
   turnId,
@@ -81,8 +96,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
   const isActiveInCanvas = Boolean(activeCanvasBlockId && activeCanvasBlockId === blockId);
   const isSingleUnity = frames.length === 1 && activeFrame.evidence.source === "unity_game_view";
 
-  const displaySrc = activeFrame.thumbnailDataUrl || activeFrame.previewDataUrl || lazyUrls[activeFrame.id];
-  const immediatePreviewSrc = activeFrame.previewDataUrl || lazyUrls[activeFrame.id] || activeFrame.thumbnailDataUrl;
+  const displaySrc = activeFrame.previewDataUrl || lazyUrls[activeFrame.id] || activeFrame.thumbnailDataUrl;
   const previewLabel = isSingleUnity
     ? descriptor.label[language]
     : activeFrame.evidence.title || descriptor.label[language];
@@ -93,9 +107,11 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
       ? (zh ? `在画布中对比 (${frames.length})` : `Compare in Canvas (${frames.length})`)
       : (zh ? "在画布中查看" : "View in Canvas");
 
-  const visibleFacts = activeFrame.evidence.facts
-    .filter((fact) => fact.id !== "screenshot_path" && fact.id !== "capture_scope")
-    .slice(0, COMPACT_FACT_LIMIT);
+  const { target, summary, metrics } = cardDetails(activeFrame.evidence);
+  const SourceIcon = descriptor.kind === "browser_evaluate" ? IconGlobe
+    : descriptor.kind === "command_screenshot" ? IconTerminal : IconImageIcon;
+  const StatusIcon = activeFrame.evidence.status === "passed" ? IconCheck
+    : activeFrame.evidence.status === "failed" ? IconClose : IconImageIcon;
 
   const handleOpenLightbox = () => {
     const baseItem: UserContextItem = activeFrame.image ?? {
@@ -105,8 +121,8 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
       path: activeFrame.evidence.screenshotPath,
       status: "ready",
     };
-    if (immediatePreviewSrc) {
-      onPreviewImage({ ...baseItem, label: previewLabel, previewDataUrl: immediatePreviewSrc });
+    if (displaySrc) {
+      onPreviewImage({ ...baseItem, label: previewLabel, previewDataUrl: displaySrc });
     }
     if (!activeFrame.previewDataUrl && activeFrame.evidence.screenshotPath && workspace) {
       void loadValidationWorkspaceImage(workspace, activeFrame.evidence.screenshotPath).then((result) => {
@@ -119,7 +135,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
 
   return (
     <article
-      className="validation-visual-card"
+      className="validation-visual-card chat-canvas-card capsule-panel"
       data-testid={isSingleUnity ? "validation-visual-unity-card" : "validation-visual-capture"}
       data-visual-source={activeFrame.evidence.source}
       data-visual-status={activeFrame.evidence.status}
@@ -139,74 +155,64 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
             disabled={!displaySrc}
           >
             {displaySrc ? (
-              <img
-                alt={previewLabel}
-                src={displaySrc}
-                loading="lazy"
-                className="validation-visual-preview-img"
-              />
+              <>
+                <img alt={previewLabel} src={displaySrc} loading="lazy" className="validation-visual-preview-img" />
+                <IconExpand className="validation-visual-expand" aria-hidden="true" />
+              </>
             ) : (
               <span className="validation-visual-preview-empty">
                 {zh ? "原图已清理，暂无本地缩略图" : "Screenshot file cleared"}
               </span>
             )}
           </button>
-          <figcaption
-            className={isSingleUnity ? "validation-visual-caption" : "sr-only"}
-            title={previewLabel}
-          >
-            {previewLabel}
-          </figcaption>
         </figure>
 
         <div className="validation-visual-details">
-          <div className="validation-visual-meta">
-            <span className="validation-visual-source-pill">
-              <IconImageIcon className="size-3.5" aria-hidden="true" />
+          <header className="validation-visual-meta">
+            <span className="validation-visual-source">
+              <SourceIcon className="size-4" aria-hidden="true" />
               {descriptor.badgeLabel[language]}
             </span>
-            <span className="validation-visual-status-pill" data-status={activeFrame.evidence.status}>
-              <span className="validation-visual-status-dot" aria-hidden="true" />
+            {frames.length > 1 && <span className="validation-visual-count">{activeIndex + 1} / {frames.length}</span>}
+            <span className="validation-visual-status" data-status={activeFrame.evidence.status}>
+              <StatusIcon className="size-3.5" aria-hidden="true" />
               {statusText}
             </span>
-            {frames.length > 1 && (
-              <span className="validation-visual-count-pill">
-                {activeIndex + 1} / {frames.length}
-              </span>
-            )}
+          </header>
+
+          <div className="validation-visual-description">
+            <h4 className="validation-visual-title">{activeFrame.evidence.title}</h4>
+            {target && <p className="validation-visual-target" title={target.value}>
+              <span className="sr-only">{target.label} </span>{target.value}
+            </p>}
+            {summary && <p className="validation-visual-summary">{summary}</p>}
           </div>
 
-          <h4 className="validation-visual-title">{activeFrame.evidence.title}</h4>
-
-          {activeFrame.evidence.summary && activeFrame.evidence.summary !== activeFrame.evidence.title && (
-            <p className="validation-visual-summary">{activeFrame.evidence.summary}</p>
-          )}
-
-          {visibleFacts.length > 0 && (
-            <ul className="validation-visual-facts">
-              {visibleFacts.map((fact) => (
-                <li key={fact.id} className="validation-visual-fact" data-tone={fact.tone || "neutral"}>
-                  <span className="validation-visual-fact-label">{fact.label}</span>
-                  <span className="validation-visual-fact-value" title={fact.value}>{fact.value}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-
-          {onOpenInCanvas && (
-            <footer className="validation-visual-footer">
-              <button
-                type="button"
-                className="validation-visual-open-btn"
-                data-testid="open-validation-visual-canvas"
-                data-block-id={blockId}
-                data-active={isActiveInCanvas || undefined}
-                onClick={() => onOpenInCanvas(activeFrame.id)}
-              >
-                <IconCanvas className="size-3.5" aria-hidden="true" />
-                <span>{openCanvasLabel}</span>
-                <IconArrowRight className="size-3.5" aria-hidden="true" />
-              </button>
+          {(metrics.length > 0 || onOpenInCanvas) && (
+            <footer className="validation-visual-footer capsule-actions">
+              {metrics.length > 0 && (
+                <ul className="validation-visual-facts">
+                  {metrics.map(fact => (
+                    <li key={fact.id} data-tone={fact.tone}>
+                      {fact.label} <strong>{fact.value}</strong>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {onOpenInCanvas && (
+                <button
+                  type="button"
+                  className="validation-visual-open-btn"
+                  data-testid="open-validation-visual-canvas"
+                  data-block-id={blockId}
+                  data-active={isActiveInCanvas || undefined}
+                  onClick={() => onOpenInCanvas(activeFrame.id)}
+                >
+                  <IconCanvas className="size-4" aria-hidden="true" />
+                  <span>{openCanvasLabel}</span>
+                  <IconArrowRight className="capsule-decorative size-3.5" aria-hidden="true" />
+                </button>
+              )}
             </footer>
           )}
         </div>
@@ -223,6 +229,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
             const isSelected = frame.id === activeFrame.id;
             const frameDescriptor = getValidationVisualSourceDescriptor(frame.evidence.source);
             const thumbTitle = frame.evidence.title || frameDescriptor.badgeLabel[language];
+            const thumbStatus = validationVisualStatusLabel(frame.evidence.status, language);
             return (
               <button
                 key={frame.id}
@@ -230,7 +237,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
                 className="validation-visual-thumb-btn"
                 data-testid="validation-visual-filmstrip-item"
                 aria-pressed={isSelected}
-                aria-label={`${zh ? `第 ${index + 1} 张` : `Frame ${index + 1}`} · ${thumbTitle}`}
+                aria-label={`${zh ? `第 ${index + 1} 张` : `Frame ${index + 1}`} · ${thumbTitle} · ${thumbStatus}`}
                 onClick={() => setSelectedFrameId(frame.id)}
               >
                 {thumbSrc ? (
@@ -244,8 +251,10 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
                   <span className="validation-visual-thumb-placeholder">#{index + 1}</span>
                 )}
                 <span className="validation-visual-thumb-meta">
-                  <span className="validation-visual-thumb-dot" data-status={frame.evidence.status} aria-hidden="true" />
-                  <span className="validation-visual-thumb-label">#{index + 1} {thumbTitle}</span>
+                  <span className="validation-visual-thumb-status" data-status={frame.evidence.status}>
+                    #{index + 1} {thumbStatus}
+                  </span>
+                  <span className="validation-visual-thumb-label" title={thumbTitle}>{thumbTitle}</span>
                 </span>
               </button>
             );

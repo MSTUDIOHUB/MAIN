@@ -71,6 +71,13 @@ test.beforeEach(async ({ page }) => {
       if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "save_project_session") return args?.session ?? {};
       if (cmd === "load_project_session") return {};
+      if (cmd === "list_canvas_boards") return [];
+      if (cmd === "canvas_dependency_graph") {
+        return {
+          root: 0, kind: "modules", capturedAt: Date.now(), skipped: 0, unresolved: 0, truncated: false,
+          paths: [args?.path, "src/main.ts"], links: [[1, 0, 3, false]],
+        };
+      }
       if (cmd === "get_file_metadata") {
         const path = resolvePath(args?.path);
         if (!Object.prototype.hasOwnProperty.call(files, path)) throw new Error(`ENOENT: ${path}`);
@@ -117,6 +124,7 @@ test("live file changes are reachable without opening turn activity", async ({ p
   await expect(changes).toContainText("3 个文件");
   await changes.click();
   const details = page.getByTestId("turn-changes-details");
+  await expect(details.getByTestId("turn-change-impact")).toHaveCount(0);
   await expect(details.getByTestId("turn-change-entry").filter({ hasText: "helper.ts" })).toBeVisible();
   await expect(details.getByTestId("turn-change-entry").filter({ hasText: "generated.ts" })).toBeVisible();
   const main = details.getByTestId("turn-change-entry").filter({ hasText: "main.ts" });
@@ -128,6 +136,50 @@ test("live file changes are reachable without opening turn activity", async ({ p
   await expect(page.getByTestId("diff-panel-title")).toContainText("src/main.ts");
   await activity.click();
   await expect(page.getByTestId("turn-changes-toggle")).toHaveCount(1);
+});
+
+test("a finished Turn scans only the chosen file on demand, without opening Diff or saving a board", async ({ page }) => {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  const effects = () => page.evaluate(() => (window as any).__DIFF_REVERT_TEST__.calls
+    .filter(({ cmd }) => ["canvas_dependency_graph", "save_canvas_board", "write_file"].includes(cmd)));
+  await page.getByTestId("turn-changes-toggle").click();
+  const action = page.getByRole("button", { name: "在画布中分析依赖 · src/utils/helper.ts" });
+  await expect(action).toBeVisible();
+  await action.focus();
+  expect(await effects()).toEqual([]);
+  await action.press("Enter");
+  const view = page.getByTestId("canvas-answer-view");
+  await expect(view).toHaveAttribute("data-view", "impact");
+  await expect(view.getByTestId("impact-count")).toHaveText("1");
+  await expect(view.getByTestId("impact-panel")).toContainText("src/utils/helper.ts");
+  await expect(page.getByTestId("diff-panel-title")).toHaveCount(0);
+  await view.getByTestId("quote-canvas-answer").click();
+  await expect(page.getByTestId("composer-textarea")).toHaveValue(/src\/main\.ts:3 → src\/utils\/helper\.ts/);
+  await view.getByTitle("返回原回复").click();
+  await expect(view).toHaveCount(0);
+  await expect(action).toBeFocused();
+  await expect(page.getByTestId("composer-textarea")).toHaveValue(/src\/utils\/helper\.ts/);
+  expect(await effects()).toEqual([
+    { cmd: "canvas_dependency_graph", args: { workspace: "/tmp/e2e-diff-reload", path: "src/utils/helper.ts" } },
+  ]);
+});
+
+test("dependency actions follow Canvas path support, including Unity assets and documentation", async ({ page }) => {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  await expect(page.getByTestId("turn-changes-toggle")).toBeVisible();
+  await page.evaluate(async () => {
+    const storeUrl = performance.getEntriesByType("resource")
+      .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
+    const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+    const paths = ["Assets/Play/Player.cs", "docs/balance.md", "../external.ts"];
+    useAppStore.setState(state => ({ taskFlow: state.taskFlow.map(block => block.diff
+      ? { ...block, diff: { ...block.diff, path: paths.shift() } } : block) }));
+  });
+  await page.getByTestId("turn-changes-toggle").click();
+  await expect(page.getByTestId("turn-change-impact")).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "在画布中分析依赖 · Assets/Play/Player.cs" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "在画布中分析依赖 · docs/balance.md" })).toBeVisible();
+  await expect(page.getByTestId("turn-change-entry").filter({ hasText: "../external.ts" })).toBeVisible();
 });
 
 test("intermediate stage conclusions fold inside process archive while final conclusion stays visible", async ({ page }) => {

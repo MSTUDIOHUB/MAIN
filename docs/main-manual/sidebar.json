@@ -57,7 +57,7 @@
           "path": "run-modes.md",
           "title": "对话与计划",
           "sidebarTitle": "工作方式",
-          "description": "按目标选择自然语言、/计划、/问我或 /规则。"
+          "description": "按目标选择自然语言、/可视化、/计划、/问我或 /规则。"
         },
         {
           "slug": "agent-loop",
@@ -100,7 +100,7 @@
           "path": "canvas.md",
           "title": "MAIN Canvas 使用指南",
           "sidebarTitle": "Canvas 画布",
-          "description": "从回答打开画布，整理资料、查看依赖、对照 C# 改动、运行关联测试或调整参数。"
+          "description": "用 /可视化 或 /visualize 生成交互图表和试算工具，在画布中查看依赖、批注验证截图并把结果带回会话。"
         },
         {
           "slug": "coding-workflows",

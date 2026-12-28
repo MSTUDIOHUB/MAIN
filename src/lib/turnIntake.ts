@@ -32,34 +32,64 @@ export interface TurnInputContextLike {
   diagnosisRequirement?: DiagnosisOutcomeRequirement;
 }
 
-const SUBAGENT_REFERENCE_RE = /(?:sub[\s_-]?agents?|子智能体|子代理|子\s*agents?|多智能体|多\s*agents?|multi[\s_-]?agents?|multiple\s+agents?)/i;
-// A negative instruction about what a child may read or mutate is not a ban
-// on delegation. Keep this predicate syntactically tied to enabling/using the
-// child itself instead of treating arbitrary nearby negation as "forbidden".
-const SUBAGENT_FORBIDDEN_RE = /(?:(?:不要|禁止|无需|不需要|别|不可|不能)\s*(?:再\s*)?(?:使用|启用|开启|调用|创建|启动|派遣|委派)\s*(?:任何\s*|一个\s*|多个\s*)?(?:sub[\s_-]?agents?|子智能体|子代理|子\s*agents?|多智能体|多\s*agents?)|(?:不要|禁止|无需|不需要|别|不可|不能)\s*(?:任何\s*|一个\s*|多个\s*)?(?:sub[\s_-]?agents?|子智能体|子代理|子\s*agents?|多智能体|多\s*agents?)\s*(?:参与|介入|协作|工作)?(?=$|[，,。.!！？?；;])|(?:do\s+not|don't)\s+(?:use\s+|spawn\s+|create\s+|enable\s+)(?:sub[\s_-]?agents?|multi[\s_-]?agents?|multiple\s+agents?)|without\s+(?:using\s+)?(?:sub[\s_-]?agents?|multi[\s_-]?agents?|multiple\s+agents?)|(?:^|[.!?;]\s*)no\s+(?:sub[\s_-]?agents?|multi[\s_-]?agents?|multiple\s+agents?)(?:\s+(?:for|in|on)\s+(?:this\s+)?(?:turn|task|request))?(?=$|[.!?;]))/i;
-const SUBAGENT_REQUIRED_RE = /(?:(?:必须|务必|需要|请)\s*(?:(?:先|连续|立即|优先)\s*)*(?:调用|使用|启动|创建|派遣|委派)(?:\s*或\s*(?:调用|使用|启动|创建|派遣|委派))?\s*(?:一个|多个|\d+\s*个|[一二三四五六七八九十]+\s*个)?\s*(?:spawn[\s_-]?sub[\s_-]?agent|sub[\s_-]?agents?|子智能体|子代理|子\s*agents?|多智能体|多\s*agents?)|(?:必须|务必|需要|请)\s*把[^。.!！？?]{0,160}?(?:交给|委派给)\s*(?:只读\s*)?(?:spawn[\s_-]?sub[\s_-]?agent|sub[\s_-]?agents?|子智能体|子代理|子\s*agents?|多智能体|多\s*agents?)|(?:must|required\s+to|need\s+to|please)\s+(?:first\s+)?(?:use|spawn|create|start|call)(?:\s+or\s+(?:use|spawn|create|start|call))?\s+(?:one|two|three|several|multiple|\d+)?\s*(?:spawn[\s_-]?sub[\s_-]?agent|sub[\s_-]?agents?|agents?))/i;
-const SUBAGENT_IMPERATIVE_RE = /(?:^|[，,。.!！？?；;]\s*|(?:过程中|同时|另外|然后|并且|并|也|并行|协同)\s*)(?:也\s*)?(?:请\s*)?(?:使用|启用|开启|调用|创建|启动|派遣|委派)\s*(?:一个|多个|\d+\s*个|[一二三四五六七八九十]+\s*个)?\s*(?:sub[\s_-]?agents?|子智能体|子代理|子\s*agents?|多智能体|多\s*agents?)(?:\s*功能|\s*模式|\s*协作)?/i;
-const SUBAGENT_PARALLEL_RE = /(?:(?:多个|两个|多开|并行|协同|分工).{0,32}(?:sub[\s_-]?agents?|子智能体|子代理|多\s*agents?|智能体)|(?:sub[\s_-]?agents?|子智能体|子代理|多\s*agents?|智能体).{0,32}(?:多个|两个|多开|并行|协同|分工)|(?:parallel|multiple|two|several|collaborat(?:e|ion)|divide\s+the\s+work).{0,32}(?:sub[\s_-]?agents?|agents?))/i;
-const SUBAGENT_ALLOWED_RE = /(?:(?:可以|可用|允许|同意|可开启|可使用).{0,28}(?:sub[\s_-]?agents?|子智能体|子代理|多智能体|多\s*agents?)|(?:may|can|allowed\s+to|feel\s+free\s+to).{0,28}(?:use\s+|spawn\s+)?(?:sub[\s_-]?agents?|agents?))/i;
+// Match the action and its object in the same directive. A mention elsewhere
+// in the prompt, an identifier, or an attribute of an agent conveys no policy.
+const ZH_AGENT = String.raw`(?:(?:spawn[\s_-]?)?sub[\s_-]?agents?|子智能体|子代理|子\s*agents?|多智能体|多\s*agents?)(?![a-z0-9_]|\s*的)`;
+const EN_AGENT = String.raw`(?:(?:spawn[\s_-]?)?sub[\s_-]?agents?|multi[\s_-]?agents?|multiple\s+agents?)\b(?!['’]s\b)`;
+const ZH_OBJECT = String.raw`(?:只读\s*)?(?:(?:多|几|\d+|[一二三四五六七八九十两]+)\s*个\s*)?${ZH_AGENT}`;
+const EN_OBJECT = String.raw`(?:(?:a|an|one|two|three|several|multiple|parallel|\d+)\s+)?${EN_AGENT}`;
+const ZH_ACTION = String.raw`(?:使用|启用|开启|调用|创建|启动|派遣|委派)`;
+const EN_ACTION = String.raw`(?:use|spawn|create|start|call)`;
 
-function delegationRequest(input: string): string {
-  return decodeSkillDraft(String(input || "")).text.replace(/\s+/g, " ").trim();
+// Restricting what a child may do does not prohibit starting one.
+const SUBAGENT_FORBIDDEN_RE = new RegExp([
+  String.raw`(?:不要|禁止|无需|不需要|别|不可|不能)\s*(?:再\s*)?${ZH_ACTION}\s*(?:任何\s*)?${ZH_OBJECT}`,
+  String.raw`(?:不要|禁止|无需|不需要|别|不可|不能)\s*(?:任何\s*)?${ZH_OBJECT}\s*(?:参与|介入|协作|工作)?(?=$|[，,。.!！？?；;])`,
+  String.raw`\b(?:do\s+not|don't)\s+(?:${EN_ACTION}|enable)\s+${EN_OBJECT}`,
+  String.raw`\bwithout\s+(?:using\s+)?${EN_OBJECT}`,
+  String.raw`(?:^|[.!?;]\s*)no\s+${EN_AGENT}(?:\s+(?:for|in|on)\s+(?:this\s+)?(?:turn|task|request))?(?=$|[.!?;])`,
+].join("|"), "i");
+const SUBAGENT_REQUIRED_RE = new RegExp([
+  String.raw`(?:必须|务必|(?<!不)需要|请)\s*(?:(?:先|连续|立即|优先)\s*)*${ZH_ACTION}(?:\s*或\s*${ZH_ACTION})?\s*${ZH_OBJECT}`,
+  String.raw`(?:必须|务必|(?<!不)需要|请)\s*把[^。.!！？?]{0,160}?(?:交给|委派给)\s*${ZH_OBJECT}`,
+  String.raw`(?:^|[，,。.!！？?；;]\s*|(?:过程中|同时|另外|然后|并且|并|也|并行|协同)\s*)(?:也\s*)?(?:请\s*)?${ZH_ACTION}\s*${ZH_OBJECT}`,
+  String.raw`\b(?:must|required\s+to|need\s+to|please)\s+(?:first\s+)?${EN_ACTION}(?:\s+or\s+${EN_ACTION})?\s+${EN_OBJECT}`,
+].join("|"), "i");
+const SUBAGENT_ACTION_RE = new RegExp([
+  String.raw`(?:${ZH_ACTION}|交给|可用|可以用|允许用|让)\s*${ZH_OBJECT}(?:\s*(?:并行|协同|分工))?`,
+  String.raw`\b(?:${EN_ACTION}|delegate\s+to)\s+${EN_OBJECT}`,
+].join("|"), "i");
+const PARALLEL_ACTION_RE = /(?:多|几|两|[二三四五六七八九十]|[2-9]|\d{2,})\s*个|并行|协同|分工|\b(?:two|three|several|multiple|parallel)\b/i;
+
+type SubagentIntent = Pick<TurnInputContextSignals, "subagentPreference" | "subagentRequirement">;
+
+/** Interpret text once at admission. A user prohibition, a request to
+ * delegate and a session's internal scheduling policy are distinct facts. */
+export function resolveTurnSubagentIntent(input: {
+  rawUserInput: string;
+  defaultPreference?: SubagentDelegationPreference;
+  defaultRequirement?: SubagentRequirement;
+}): SubagentIntent {
+  const text = decodeSkillDraft(String(input.rawUserInput || "")).text.replace(/\s+/g, " ").trim();
+  const subagentPreference = normalizeSubagentDelegationPreference(input.defaultPreference);
+  const subagentRequirement = normalizeSubagentRequirement(input.defaultRequirement);
+  const required = SUBAGENT_REQUIRED_RE.exec(text);
+  const forbidden = SUBAGENT_FORBIDDEN_RE.exec(text);
+  if (forbidden && (!required || forbidden.index > required.index)) {
+    return { subagentPreference: "forbidden", subagentRequirement: "optional" };
+  }
+  if (required) return { subagentPreference: "preferred", subagentRequirement: "required" };
+  const action = SUBAGENT_ACTION_RE.exec(text);
+  if (action) {
+    // Permission alone does not weaken a preference the user already selected.
+    const preferred = subagentPreference === "preferred" || PARALLEL_ACTION_RE.test(action[0]);
+    return { subagentPreference: preferred ? "preferred" : "allowed", subagentRequirement };
+  }
+  return { subagentPreference, subagentRequirement };
 }
 
-export function resolveSubagentDelegationPreference(input: string): SubagentDelegationPreference {
-  const text = delegationRequest(input);
-  if (!text || !SUBAGENT_REFERENCE_RE.test(text)) return "unspecified";
-  const requiredDirective = SUBAGENT_REQUIRED_RE.exec(text) ||
-    SUBAGENT_IMPERATIVE_RE.exec(text);
-  const forbiddenDirective = SUBAGENT_FORBIDDEN_RE.exec(text);
-  if (requiredDirective && forbiddenDirective) {
-    return requiredDirective.index > forbiddenDirective.index ? "preferred" : "forbidden";
-  }
-  if (requiredDirective) return "preferred";
-  if (forbiddenDirective) return "forbidden";
-  if (SUBAGENT_PARALLEL_RE.test(text)) return "preferred";
-  if (SUBAGENT_ALLOWED_RE.test(text)) return "allowed";
-  return "allowed";
+export function resolveSubagentDelegationPreference(rawUserInput: string): SubagentDelegationPreference {
+  return resolveTurnSubagentIntent({ rawUserInput }).subagentPreference;
 }
 
 export function normalizeSubagentDelegationPreference(
@@ -76,48 +106,22 @@ export function normalizeSubagentRequirement(
   return value === "required" ? "required" : "optional";
 }
 
-/** Lexical classification is isolated at Turn admission. Downstream Runtime
- * policy consumes only this typed fact and never reparses user prose. */
-export function resolveSubagentRequirement(input: string): SubagentRequirement {
-  const text = delegationRequest(input);
-  if (!text || !SUBAGENT_REFERENCE_RE.test(text)) return "optional";
-  const requiredDirective = SUBAGENT_REQUIRED_RE.exec(text) ||
-    SUBAGENT_IMPERATIVE_RE.exec(text);
-  if (!requiredDirective) return "optional";
-  const forbiddenDirective = SUBAGENT_FORBIDDEN_RE.exec(text);
-  return forbiddenDirective && forbiddenDirective.index > requiredDirective.index
-    ? "optional"
-    : "required";
+export function resolveSubagentRequirement(rawUserInput: string): SubagentRequirement {
+  return resolveTurnSubagentIntent({ rawUserInput }).subagentRequirement;
 }
 
 export function resolveEffectiveSubagentRequirement(input: {
   rawUserInput: string;
   defaultRequirement?: SubagentRequirement;
 }): SubagentRequirement {
-  const preference = resolveSubagentDelegationPreference(input.rawUserInput);
-  if (preference === "forbidden") return "optional";
-  if (resolveSubagentRequirement(input.rawUserInput) === "required") {
-    return "required";
-  }
-  return normalizeSubagentRequirement(input.defaultRequirement);
+  return resolveTurnSubagentIntent(input).subagentRequirement;
 }
 
 export function resolveEffectiveSubagentDelegationPreference(input: {
   rawUserInput: string;
   defaultPreference?: SubagentDelegationPreference;
 }): SubagentDelegationPreference {
-  const explicitPreference = resolveSubagentDelegationPreference(input.rawUserInput);
-  const defaultPreference = normalizeSubagentDelegationPreference(
-    input.defaultPreference,
-  );
-  if (explicitPreference === "unspecified") return defaultPreference;
-  if (explicitPreference === "forbidden") return "forbidden";
-  if (explicitPreference === "preferred") return "preferred";
-  // The Composer collaboration switch is a durable preference for this Turn,
-  // not an instruction to spawn at a particular lifecycle boundary.
-  // Permissive wording such as "可以启动子智能体" agrees with that preference
-  // and must not silently weaken it from preferred to allowed.
-  return defaultPreference === "preferred" ? "preferred" : "allowed";
+  return resolveTurnSubagentIntent(input).subagentPreference;
 }
 
 /**
@@ -241,18 +245,19 @@ export function buildTurnIntakeContextBlock(input: {
   if (!hasContext && !String(input.rawUserInput || "").trim()) return "";
 
   const rawUserInput = String(input.rawUserInput || "").trim();
-  const subagentPreference = resolveEffectiveSubagentDelegationPreference({
-    rawUserInput,
-    defaultPreference: signals.subagentPreference,
-  });
-  const subagentRequirement = resolveEffectiveSubagentRequirement({
-    rawUserInput,
-    defaultRequirement: signals.subagentRequirement,
-  });
+  // Only callers without an admitted pair need text classification. In
+  // particular, a managed task description is never a new user instruction.
+  const { subagentPreference, subagentRequirement } =
+    input.signals.subagentPreference !== undefined && input.signals.subagentRequirement !== undefined
+      ? signals : resolveTurnSubagentIntent({
+          rawUserInput, defaultPreference: signals.subagentPreference, defaultRequirement: signals.subagentRequirement,
+        });
   const lines: string[] = ["[turn_intake]"];
   lines.push(`workflowMode: ${input.workflowMode || "chat"}`);
-  lines.push(`subagentPreference: ${subagentPreference}`);
-  lines.push(`subagentRequirement: ${subagentRequirement}`);
+  if (subagentPreference !== "unspecified" || subagentRequirement === "required") {
+    lines.push("subagentPreference: " + subagentPreference);
+    lines.push("subagentRequirement: " + subagentRequirement);
+  }
   if (signals.diagnosisRequirement) {
     lines.push(`diagnosisRequirement: ${signals.diagnosisRequirement}`);
   }
@@ -301,6 +306,16 @@ export function buildTurnIntakeContextBlock(input: {
   lines.push("[/user_request]");
   lines.push("[/turn_intake]");
   return lines.join("\n");
+}
+
+/** A restored, not-yet-sent intake may predate the session batch. Project
+ * only MAIN's generated header. Keep the request and all appended data. */
+export function withoutSubagentIntakeGuidance(text: string): string {
+  if (!text.startsWith("[turn_intake]\nworkflowMode: ")) return text;
+  const request = text.indexOf("\n[user_request]\n");
+  if (request < 0 || !text.includes("\n[/user_request]\n[/turn_intake]", request)) return text;
+  const header = text.slice(0, request).replace(/^(?:subagentPreference|subagentRequirement|delegation): .*\n/gm, "");
+  return header + text.slice(request);
 }
 
 export function extractPrimaryUserRequestText(text: string): string {
@@ -365,7 +380,7 @@ export function extractTurnInputContextSignalsFromMessages(messages: MessageLike
 
   const intakeImage = text.match(/^imageParts:\s*(\d+)\s*$/mi);
   const imagePartsFromIntake = intakeImage ? Number(intakeImage[1]) : 0;
-  const intakeBlock = text.match(/\[turn_intake\]([\s\S]*?)\[\/turn_intake\]/i)?.[1] || "";
+  const intakeBlock = text.match(/\[turn_intake\]([\s\S]*?)\[\/turn_intake\]/i)?.[1].split(/\[user_request\]/i, 1)[0] || "";
   const intakeSubagentPreference = intakeBlock.match(
     /^subagentPreference:\s*(unspecified|forbidden|allowed|preferred)\s*$/mi,
   )?.[1];

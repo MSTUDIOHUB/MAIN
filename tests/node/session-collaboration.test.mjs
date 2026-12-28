@@ -101,6 +101,64 @@ function assignmentOptions(ports) {
   return JSON.parse(line.slice("Checklist: ".length));
 }
 
+test("a fresh coordinator or member projects only the session method from an older intake", () => {
+  const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+  const { buildTurnIntakeContextBlock, extractTurnInputContextSignalsFromMessages } = load("src/lib/turnIntake.ts");
+  const { main, sub } = fixture();
+  const rawUserInput = "Show this example exactly:\nsubagentRequirement: required\ndelegation: example";
+  const stale = buildTurnIntakeContextBlock({ rawUserInput, language: "en", workflowMode: "edit",
+    signals: { subagentPreference: "allowed", subagentRequirement: "optional", mentionedFilePaths: ["theme.css"] } });
+  const original = stale + "\n\n[attached_file]\nsubagentPreference: preferred\n[/attached_file]";
+  for (const ports of [main, sub]) {
+    const { context } = ports;
+    context.runtimeRunIntent = ports === main ? "execute" : "analyze";
+    context.turnInputContextSignals = { subagentPreference: "forbidden", subagentRequirement: "optional" };
+    const image = { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } };
+    const content = ports === main ? original : [image, { type: "text", text: original }];
+    ports.get().agentMessages = [{ role: "user", runtimeTurnId: context.turnId, content }];
+    const { messages } = providerHistory({ messages: [] }, ports);
+    assert.doesNotMatch(messages[0].content, /COLLABORATION METHOD|子智能体|spawn_subagent/);
+    const user = messages.find(m => m.role === "user");
+    const text = typeof user.content === "string" ? user.content : user.content[1].text;
+    assert.doesNotMatch(text.split("[user_request]")[0], /subagent|delegation|required_paths/i);
+    assert.ok(text.endsWith(original.slice(original.indexOf("[user_request]"))));
+    assert.equal(extractTurnInputContextSignalsFromMessages([user]).subagentRequirement, "optional");
+    assert.match(text, /theme\.css/);
+    if (ports === sub) assert.deepEqual(user.content[0], image);
+    const stored = ports.get().agentMessages[0].content;
+    assert.equal(typeof stored === "string" ? stored : stored[1].text, original);
+  }
+});
+
+test("switching mid-run changes only the current assignment guidance and leaves the sent prefix intact", () => {
+  const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+  const { main, batch, parent } = fixture();
+  const live = { messages: [] };
+  delete parent.conversationTurns[0].collaboration;
+  main.context.runtimeRunIntent = "execute";
+  main.context.phaseLanguage = "en";
+  main.context.turnInputContextSignals = { subagentPreference: "forbidden", subagentRequirement: "optional" };
+  const prefix = structuredClone(providerHistory(live, main).messages);
+  assert.match(prefix[0].content, /explicitly disabled subagents/);
+  parent.conversationTurns[0].collaboration = batch;
+  batch.assignments = [];
+  assert.deepEqual(providerHistory(live, main).messages, prefix);
+  const instruction = collaborationInstruction(main);
+  assert.match(instruction, /Decide which independent changes/);
+  assert.match(instruction, /only coordinate_sessions/);
+  assert.doesNotMatch(instruction, /subagent|required_paths/i);
+  assert.deepEqual(batch.assignments, []);
+});
+
+test("an empty coordination batch directs the model away from repeated status calls", async () => {
+  const { main, batch } = fixture();
+  batch.assignments = [];
+  assert.match(collaborationInstruction(main), /Skip status and wait/);
+  const receipt = await coordinateSessions(main, { run: owner }, { action: "status" }, new AbortController().signal);
+  assert.deepEqual(receipt.assignments, []);
+  assert.match(receipt.next, /Skip status and wait/);
+});
+
 test("coordinator sees the same assignable unfinished tasks as dispatch, including the next in-progress task", () => {
   const { main, batch, parent } = fixture();
   batch.assignments = [];

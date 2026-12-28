@@ -1,6 +1,7 @@
 import { compactDebugString } from "../../lib/debugLog";
 import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { shellPermissionPreflight } from "../../lib/ipc";
+import { shellInputCorrection } from "../../lib/workspaceToolFailure";
 import type { RuntimeV2ExecutionContractValidation } from "../../lib/runtime-v2/executionContract";
 
 export interface RuntimeV2FiniteValidationRejection {
@@ -17,7 +18,7 @@ export function isShellInputPreflightRejected(
   toolName: string,
   shell: { readonly error?: string | null; readonly decision?: { readonly matchedRule?: string | null } | null },
 ): boolean {
-  if (toolName === "run_command") {
+  if (toolName === "run_command" || toolName === "browser_evaluate") {
     return Boolean(shell.decision?.matchedRule?.startsWith("trusted_execution::")) ||
       (typeof shell.error === "string" && isTrustedValidationPreflightRejection(shell.error));
   }
@@ -26,7 +27,7 @@ export function isShellInputPreflightRejected(
       /^(?:ISOLATED_TEST_(?:NO_INPUT|INVALID_PATH|PATH_COLLISION|SOURCE_VERSION_REQUIRED|LONG_RUNNING)|TRUSTED_EXECUTION_REJECTED):/.test(shell.error) &&
       !shell.error.includes("shell path must remain within the canonical workspace")) ||
     (typeof shell.decision?.matchedRule === "string" &&
-      /^trusted_execution::(?:Newline|WorkingDirectoryChange|PathnameExpansion|VariableExpansion|CommandSubstitution|NestedShell|InvalidSyntax|ControlOperator|EmptyCommand)$/.test(shell.decision.matchedRule))
+      /^trusted_execution::(?:Newline|WorkingDirectoryChange|BracketTest|PathnameExpansion|VariableExpansion|CommandSubstitution|NestedShell|InvalidSyntax|ControlOperator|UnsupportedControlOperator|BackgroundExecution|EmptyCommand)$/.test(shell.decision.matchedRule))
   );
 }
 
@@ -48,6 +49,8 @@ export async function preflightRuntimeV2ContractValidators(
       const decision = await shellPermissionPreflight(check.command, workspace, { cwd: check.cwd });
       signal.throwIfAborted();
       if (decision?.decision !== "deny") continue;
+      const correction = shellInputCorrection(decision.matchedRule || "", "en", "run_command");
+      if (correction?.hint) return `Validation ${index + 1} failed command preflight. No validator started. ${correction.hint}`;
       return `Validation ${index + 1} is denied by the workspace shell policy. ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`;
     } catch (error) {
       signal.throwIfAborted();

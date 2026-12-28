@@ -172,7 +172,7 @@ test("workspace mutations preserve messages[0] baseline topology and report stal
 
 test("skipSessionToolUnlock prevents child tool execution from altering parent unlocked tool schemas", async () => {
   const mocks = new Map([
-    ["@tauri-apps/api/core", { invoke: async () => [{ name: "a.ts", path: "a.ts", is_dir: false }] }],
+    ["@tauri-apps/api/core", { invoke: async () => "a.ts" }],
   ]);
   const cache = new Map();
   const { executeTool } = loadTs(path.join(process.cwd(), "src/lib/toolExecutor.ts"), mocks, cache);
@@ -180,15 +180,16 @@ test("skipSessionToolUnlock prevents child tool execution from altering parent u
   const sessionKey = "prefix-stability-child-session";
   clearUnlockedToolsForSession(sessionKey);
   const defs = [
-    "read_file", "write_file", "replace_in_file", "apply_patch", "grep_search", "glob_search", "run_command", "run_isolated_test", "tool_search", "list_directory",
+    "read_file", "write_file", "replace_in_file", "apply_patch", "grep_search", "glob_search", "run_command", "run_isolated_test", "tool_search", "get_project_skeleton",
   ].map(name => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } } }));
   const before = filterToCoreAndUnlockedTools(defs, { sessionKey }).map(d => d.function.name);
-  await executeTool("list_directory", { path: "." }, "/fixture", sessionKey, { skipSessionToolUnlock: true });
+  assert.ok(!before.includes("get_project_skeleton"));
+  await executeTool("get_project_skeleton", {}, "/fixture", sessionKey, { skipSessionToolUnlock: true });
   const afterChild = filterToCoreAndUnlockedTools(defs, { sessionKey }).map(d => d.function.name);
   assert.deepEqual(afterChild, before, "skipSessionToolUnlock must keep parent tool list unchanged");
-  await executeTool("list_directory", { path: "." }, "/fixture", sessionKey);
+  await executeTool("get_project_skeleton", {}, "/fixture", sessionKey);
   const afterParent = filterToCoreAndUnlockedTools(defs, { sessionKey }).map(d => d.function.name);
-  assert.ok(afterParent.includes("list_directory"), "parent calls still unlock as before");
+  assert.ok(afterParent.includes("get_project_skeleton"), "parent calls still unlock as before");
   clearUnlockedToolsForSession(sessionKey);
 });
 
@@ -622,6 +623,56 @@ function sha256Version(text) {
   const crypto = createRequire(import.meta.url)("node:crypto");
   return `sha256-${crypto.createHash("sha256").update(text).digest("hex")}`;
 }
+
+test("an approved Plan read supplies the same exact receipt to history, replay and draft review", () => {
+  const cache = new Map();
+  const load = name => loadTs("src/store/runtimeV2/" + name + ".ts", new Map(), cache);
+  const { restoreRuntimeV2ExecutionHistory, materializedRuntimeV2SourceCoverage } = load("executionProviderHistory");
+  const { deriveRuntimeV2ProviderEffectFacts } = load("executionProviderEffectFacts");
+  const run = { sessionKey: "/fixture:1", sessionEpoch: "e1", turnId: "turn", runId: "r", attemptId: "a", parentRunId: null };
+  const target = "src/index.js";
+  const body = "export const enabled = false;";
+  const version = sha256Version(body);
+  const read = readWindowResult(target, version, body);
+  const labeled = "[E2] " + target + "\n" + read;
+  const call = { id: "read", name: "read_file", arguments: { path: target } };
+  const plan = { id: "plan", revision: 1, digest: "digest", draft: { steps: [{ basis: ["E2"], targets: [target] }] } };
+  const command = { kind: "execute_tool", run, idempotencyKey: "read-cmd",
+    payload: { toolName: call.name, toolCallId: call.id, arguments: call.arguments } };
+  const receipt = { type: "tool.completed", run, sequence: 3, idempotencyKey: command.idempotencyKey,
+    status: "succeeded", receiptOrigin: "executed", modelContent: labeled, evidence: [{ id: "E2", kind: "source", target, version }] };
+  function restore(changes = {}) {
+    const aggregate = {
+      turn: { workspaceKey: "/fixture" }, run: { identity: run }, strategy: "plan",
+      workPlan: { ...plan, status: "approved" }, sealedWorkPlan: plan, evidence: receipt.evidence, events: [
+        { type: "provider.responded", run, sequence: 1, result: { toolCalls: [call] } },
+        { type: "command.scheduled", run, sequence: 2, command },
+        { ...receipt, ...changes },
+        { type: "work_plan.approved", run, sequence: 4, workPlan: plan },
+      ],
+    };
+    const live = load("executionTypes").createRuntimeV2LiveExecutionState();
+    restoreRuntimeV2ExecutionHistory(live, aggregate);
+    const facts = deriveRuntimeV2ProviderEffectFacts(aggregate);
+    const coverage = messages => materializedRuntimeV2SourceCoverage(messages, "/fixture", facts);
+    return { messages: live.messages, facts, coverage, original: aggregate.events[2].modelContent };
+  }
+  const { messages, facts, coverage, original } = restore();
+  assert.equal(original, labeled);
+  assert.equal(messages.at(-1).content, read);
+  assert.equal(facts.sourceReadVersionsByToolCallId.get(call.id).receipt, read);
+  assert.equal(coverage(messages)[0].windows[0].content, body);
+  const altered = read.replace("= false;", "= true ;");
+  assert.deepEqual(coverage([...messages.slice(0, -1), { ...messages.at(-1), content: altered }]), []);
+  for (const changes of [
+    { modelContent: labeled.replace("[E2]", "[E3]") }, { modelContent: labeled.replace("path: src/", "path: lib/") },
+    { modelContent: labeled.replace(version, sha256Version("different")) }, { modelContent: labeled.replace(read, altered) },
+    { receiptOrigin: "replayed", evidence: [] }, { run: { ...run, attemptId: "old" } },
+  ]) {
+    const rejected = restore(changes);
+    assert.deepEqual(rejected.coverage(rejected.messages), [], JSON.stringify(changes));
+  }
+});
 
 test("complete version-verified READ_FILE_RESULT replay preserves sticky prefix and coverage while keeping replayed anti-loop ledger semantics", () => {
   const { boundRuntimeV2ProviderConversation, createExecuteHistoryCompactionState } = loadTs(

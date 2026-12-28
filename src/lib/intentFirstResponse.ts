@@ -1,6 +1,6 @@
 import type { AppConfig } from "./appTypes";
 import { normalizeLocalToolProtocol } from "./cloudProtocol";
-import { buildIntentPreflightPrompt, canPrepareChatAnswer, deriveIntentStreamSettings, firstReadProposals, normalizePreflightResult, runIntentPreflight } from "./intentPreflight";
+import { buildIntentPreflightPrompt, canPrepareChatAnswer, deriveIntentStreamSettings, FIRST_READ_GUIDANCE, firstReadProposals, normalizePreflightResult, runIntentPreflight } from "./intentPreflight";
 import { buildRuntimeLanguageDirective } from "./languageContract";
 import { endpointLooksOpenAiCompatible } from "./localProviderRouting";
 import { acquireModelLane } from "./modelLaneCoordinator";
@@ -82,7 +82,7 @@ export async function runIntentFirstResponse(params: Parameters<typeof runIntent
     "Preserve the current user's requested answer format and literal wording. For a request to repeat text, emit exactly the requested text after the intent line.",
     ...(offerReads ? [
       'When workspace_read is needed you may add firstReads to the intent JSON. Example for a referenced file: "firstReads":[{"name":"read_file","arguments":{"path":"src/file.cs"}}].',
-      'Allowed firstReads: read_file(path, start_line?, end_line?), grep_search(pattern, path?), glob_search(pattern), list_directory(path?). Prefer the exact selected file. Omit firstReads for all other intents.',
+      FIRST_READ_GUIDANCE + " Prefer the exact selected file. Omit firstReads for all other intents.",
     ] : []),
     buildRuntimeLanguageDirective(params.replyLanguage),
     systemPrompt,

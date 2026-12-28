@@ -97,6 +97,22 @@ test("plan intent analysis receives the collaboration method before decompositio
   assert.match(system, /waits only when a child result becomes a dependency/);
 });
 
+test("session planning and document interviews ignore stale child preferences and requirements", () => {
+  const { planDocumentMessages } = loadTs("src/store/runtimeV2/planDocumentProtocol.ts");
+  const userPrompt = "Plan the UI changes for this project.";
+  for (const subagentPreference of ["preferred", "forbidden"]) {
+    const context = {
+      phaseLanguage: "en", runWorkspace: "/tmp/project",
+      turnInputContextSignals: { subagentPreference, subagentRequirement: "required" },
+    };
+    const turn = { userPrompt, collaboration: { state: "active" } };
+    for (const messages of [protocol.providerPlanMessages({ turn, context }), planDocumentMessages(context, userPrompt, true)]) {
+      assert.doesNotMatch(messages[0].content, /spawn_subagent|planning child|subagents|COLLABORATION|delegation/i);
+      assert.equal(messages[1].content, userPrompt);
+    }
+  }
+});
+
 test("required Plan collaboration does not render optional guidance", () => {
   const messages = protocol.providerPlanMessages({
     turn: { userPrompt: "Use a planning child before submitting." },

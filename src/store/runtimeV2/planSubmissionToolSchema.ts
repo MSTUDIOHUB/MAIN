@@ -1,4 +1,5 @@
 import type { ToolDefinition } from "../../lib/toolSchemas";
+import { FINITE_CHECK_GUIDANCE, RESTRICTED_SHELL_SYNTAX } from "../../lib/toolExecutionContract";
 
 export const SUBMIT_WORK_PLAN_TOOL_NAME = "submit_runtime_v2_work_plan";
 
@@ -72,7 +73,8 @@ export const SUBMIT_WORK_PLAN_TOOL: ToolDefinition = {
               },
               command: {
                 type: "string",
-                description: "finite_command 的单条构建、测试或检查命令。项目 Editor PlayMode 必须填写 unity test . --mode PlayMode --filter SuiteName，将 SuiteName 换成计划实际覆盖的测试套件。",
+                description: "finite_command 每项一条命令。" + FINITE_CHECK_GUIDANCE + RESTRICTED_SHELL_SYNTAX +
+                  "项目 Editor PlayMode 必须填写 unity test . --mode PlayMode --filter SuiteName，将 SuiteName 换成计划实际覆盖的测试套件。",
               },
               cwd: { type: "string", description: "工作区相对目录，根目录用 ." },
               expectedTestCases: { type: "integer", description: "为 Unity 测试定义了确定的用例集时填正整数用例数。运行时要求该数量全部通过。" },

@@ -1,3 +1,4 @@
+import { conflictingPlanAndCollaboration } from "../sessionCollaborationUI";
 import {
   isExactPlanReviewResolutionIdentity,
   isExactToolPermissionResolutionIdentity,
@@ -228,6 +229,9 @@ export class RemoteCommandBridge {
           return { type: "command_ack", commandId, ok: false, code: "session_target_mismatch" };
         }
         const text = String(cmd.text || "").trim();
+        if (conflictingPlanAndCollaboration(text, cmd.explicitIntent === "plan", cmd.sessionCollaboration === true)) {
+          return { type: "command_ack", commandId, ok: false, code: "plan_collaboration_conflict" };
+        }
         if (!text && !cmd.images?.length && !cmd.attachedFiles?.length &&
             !cmd.contextMentions?.length && !cmd.knowledgeReferences?.length) {
           return {

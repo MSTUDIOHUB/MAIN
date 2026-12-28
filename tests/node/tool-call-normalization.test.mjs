@@ -47,6 +47,9 @@ test("shell normalization converts a literal leading workspace cd into structure
 test("shell normalization leaves dynamic and out-of-workspace cd for Rust to reject", () => {
   for (const command of [
     "cd $TARGET && npm test",
+    "cd src* && npm test",
+    "cd pkg[12] && npm test",
+    "cd {app,src} && npm test",
     "cd ../outside && npm test",
     "cd /tmp/outside && npm test",
     "cd \"/tmp/outside\" && npm test",

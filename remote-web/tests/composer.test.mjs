@@ -699,6 +699,26 @@ test("reasoning capsule popover matches desktop Codex design across themes, touc
   await expect(button("停止运行")).toBeVisible();
 });
 
+test("mobile Plan and Collaborate replace one another and pasted conflicts stay in the draft", async t => {
+  const {page, input, button} = await open(t);
+  await page.evaluate(() => window.update({ sessions: [{ id:1, active:true, collaboration: { members:[] } }] }));
+  const plan = page.getByTestId("composer-mode-chip-plan");
+  const collaboration = page.getByTestId("composer-mode-chip-collaborate");
+  for (const name of ["计划", "协作", "计划"]) {
+    await input.fill("/" + name);
+    await page.getByRole("option", {name:new RegExp(name)}).click();
+    await expect(name === "计划" ? plan : collaboration).toBeVisible();
+    await expect(name === "计划" ? collaboration : plan).toHaveCount(0);
+  }
+  await plan.click();
+  for (const text of ["/计划 /协作 改颜色", "/collab /plan change colors"]) {
+    await input.fill(text);
+    await button("发送").click();
+    await expect(input).toHaveValue(text);
+    assert.equal(await page.evaluate(() => window.commands.length), 0);
+  }
+});
+
 test("mobile collaboration sends one batch, preserves delegation and can join the exact running turn", async t => {
   const {page, input, button} = await open(t);
   await page.evaluate(() => window.update({ sessions: [{ id:1, active:true, collaboration: { members:[] } }],

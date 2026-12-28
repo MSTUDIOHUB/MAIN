@@ -1,9 +1,10 @@
 // @ts-nocheck
-import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
+import ComposerQueue, { type QueuedInstruction, type QueueAction } from "./ComposerQueue";
 import { parseCollaborationCommand, resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
-import { activeCollaboration } from "../lib/sessionCollaboration";
+import { activeCollaboration, planningSessionTurn } from "../lib/sessionCollaboration";
+import { conflictingPlanAndCollaboration, planCollaborationConflict } from "../lib/sessionCollaborationUI";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
-import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconZap, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
+import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconGuide, IconQueue, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
 import ComposerEngineManual from "./ComposerEngineManual";
 import ComposerPermissions from "./ComposerPermissions";
 import ComposerReasoningMenu from "./ComposerReasoningMenu";
@@ -62,8 +63,10 @@ import {
   removeSkillPickerToken,
   type SkillPickerCandidate,
 } from "../lib/skillPicker";
-import { decodeSkillDraft, displaySkillMentions, encodeSkillDraft } from "../lib/skillMentions";
+import { decodeSkillDraft, encodeSkillDraft } from "../lib/skillMentions";
+import { VISUALIZE_COMMAND } from "../lib/visualizeCommand";
 import type { CanvasDraftRequest } from "../lib/canvasBoard";
+import { packCanvasDraftImages } from "../lib/canvasDraftImages";
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "../lib/canvasFileReference";
 import { resolveWorkspaceFileDrag, WORKSPACE_FILE_MIME } from "../lib/workspaceFileDrag";
 import { readCanvasImage } from "../lib/canvasStorage";
@@ -161,8 +164,9 @@ export default function Composer({
   const [mentionQuery, setMentionQuery] = useState("");
   const [mentionResults, setMentionResults] = useState<string[]>([]);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
-  const [showSlashMenu, setShowSlashMenu] = useState(false);
-  const [slashQuery, setSlashQuery] = useState("");
+  const [activeSlash, setActiveSlash] = useState<ReturnType<typeof getSlashSession>>(null);
+  const showSlashMenu = !!activeSlash;
+  const slashQuery = activeSlash?.query ?? "";
   const [highlightedSlashIndex, setHighlightedSlashIndex] = useState(0);
   const [showSkillMenu, setShowSkillMenu] = useState(false);
   const [knowledgeSession, setKnowledgeSession] = useState(null);
@@ -230,7 +234,6 @@ export default function Composer({
     });
   }, []);
   const helpButtonRef = useRef<HTMLButtonElement>(null);
-  const slashAnchorRef = useRef(-1);
   const slashSelectionCaretRef = useRef<number | null>(null);
   const submitPendingRef = useRef(false);
   const isComposingRef = useRef(false);
@@ -308,7 +311,7 @@ export default function Composer({
     const textarea = textareaRef.current;
     textarea?.focus();
     textarea?.setSelectionRange(caret, caret);
-  }, [draftInput]);
+  }, [draftInput, activeSlash]);
   const [draftOwnerKey, setDraftOwnerKey] = useState(knowledgeOwnerKey);
   const skillChips = draftOwnerKey === knowledgeOwnerKey ? draftSkills : [];
   const lastSyncedStoreInput = useRef(storeInput);
@@ -327,16 +330,20 @@ export default function Composer({
   // that a live process can be canceled from this surface.
   const composerRunActive = resolvedTurnIngressMode !== "submit";
   const currentCollaboration = useAppStore(s => activeCollaboration(s, s.currentTurnId ?? undefined));
+  const planning = useAppStore(s => composerRunActive && planningSessionTurn(s, s.currentTurnId));
   const collaborationRunning = !!currentCollaboration && composerRunActive && !isChatComposer;
   const collaborationSelected = !isChatComposer && (selectedCommand?.mode === "collaborate" ||
     parseCollaborationCommand(draftInput) !== null);
+  const modeConflict = !!currentWorkspace && conflictingPlanAndCollaboration(
+    draftInput, lockedComposerIntent === "plan" || planning, selectedCommand?.mode === "collaborate",
+  );
   const composerGuidanceAvailable = resolvedTurnIngressMode === "guidance_or_queue" &&
     !!(guidanceTarget as CanonicalRunIdentity | null | undefined);
   const isComposerSubmitting = isSubmitPending;
   const resolvedComposerFontSize = Math.min(20, Math.max(10, Number(chatFontSize ?? useAppStore.getState().config.chatFontSize) || 13));
   const mainIntentSearchLabel = slashQuery
     ? (language === "en" ? `Shortcut: ${slashQuery}` : `快捷入口：${slashQuery}`)
-    : (language === "en" ? "Use /plan or /rules; select reference material with #" : "使用 /计划、/规则；输入 # 选择参考资料");
+    : (language === "en" ? "Try /visualize, /plan or /rules. Select references with #" : "试试 /可视化、/计划、/规则，输入 # 选择资料");
   const mainIntentEmptyLabel = language === "en" ? "No matching commands" : "没有匹配的命令";
   const mainIntentHint = language === "en"
     ? "Use natural language for direct execution; shortcuts are optional."
@@ -378,11 +385,10 @@ export default function Composer({
     contextMentions.length > 0 ||
     attachedFiles.length > 0 ||
     pendingImages.length > 0;
-  const workspaceQueueEntries = workspaceTurnQueue?.sessionKey === activeSessionKey
-    ? workspaceTurnQueue?.entries || []
-    : [];
-  const workspaceDraftsReady = workspaceTurnQueue?.sessionKey === activeSessionKey &&
-    Boolean(workspaceTurnQueue?.returnedDrafts?.length);
+  const ownsQueue = workspaceTurnQueue && workspaceTurnQueue.sessionKey === activeSessionKey &&
+    workspaceTurnQueue.sessionEpoch === knowledgeSessionEpoch;
+  const workspaceQueueEntries = ownsQueue ? workspaceTurnQueue.entries : [];
+  const workspaceDraftsReady = ownsQueue && Boolean(workspaceTurnQueue.returnedDrafts?.length);
   // The idle head passes through durable admission before it starts. Only
   // entries waiting behind another turn belong in the visible queue.
   const queuedWorkspaceEntries = workspaceQueueEntries.filter((entry, index) =>
@@ -390,26 +396,14 @@ export default function Composer({
     (index > 0 || composerRunActive)
   );
   const queuedChatMessage = isChatComposer && activeSessionKey &&
-    (!queuedUserMessage?.sessionKey || queuedUserMessage.sessionKey === activeSessionKey)
+    (!queuedUserMessage?.sessionKey || queuedUserMessage.sessionKey === activeSessionKey) &&
+    (!queuedUserMessage?.sessionEpoch || queuedUserMessage.sessionEpoch === knowledgeSessionEpoch)
     ? queuedUserMessage : null;
-  const queuedTurnCount = queuedWorkspaceEntries.length + (queuedChatMessage ? 1 : 0);
   const queuedGuidanceAvailable = composerGuidanceAvailable && runtimeV2Guidance && !guidancePending && !activeGuidance;
-  const queuedRows = queuedWorkspaceEntries.map(entry => ({
-    id: entry.receipt.receiptId,
-    text: entry.instruction.payload.text,
-    guidanceSource: isQueuedWorkspaceGuidanceEligible(entry) ? { receiptId: entry.receipt.receiptId } : null,
-  }));
-  if (queuedChatMessage) queuedRows.push({
-    id: queuedChatMessage.id,
-    text: queuedChatMessage.text,
-    guidanceSource: queuedChatMessage.sessionKey === activeSessionKey &&
-      (!queuedChatMessage.afterTurnId || queuedChatMessage.afterTurnId === guidanceTarget?.turnId) &&
-      isQueuedChatGuidanceEligible(queuedChatMessage) ? { queuedMessageId: queuedChatMessage.id } : null,
-  });
-  const activeGuidancePreview = String(activeGuidance?.text || "").trim();
   const hasGuidanceUnsupportedPayload =
-    contextMentions.length > 0 || attachedFiles.length > 0 || pendingImages.length > 0 || skillChips.length > 0;
+    contextMentions.length > 0 || attachedFiles.length > 0 || pendingImages.length > 0 || skillChips.length > 0 || knowledgeReferences.length > 0;
   const draftHasExplicitTurnIntent = Boolean(
+    collaborationSelected ||
     parseProjectInitCommand(draftInput) ||
     parseGrillMeCommand(draftInput) ||
     selectedCommand ||
@@ -421,26 +415,25 @@ export default function Composer({
     composerGuidanceAvailable &&
     draftInput.trim() &&
     !hasGuidanceUnsupportedPayload &&
-    knowledgeReferences.length === 0 &&
     !draftHasExplicitTurnIntent &&
     !activeGuidance &&
     !guidancePending,
   );
   const guidanceButtonTitle = language === "en"
-    ? activeGuidance
-      ? "Guidance is already waiting for the next model iteration. Undo it or wait until it is consumed."
+    ? activeGuidance || guidancePending
+      ? "Another instruction is waiting to guide the current turn."
       : hasGuidanceUnsupportedPayload
-        ? "Guidance is text-only. Queue this input to preserve files, attachments, and images."
+        ? "Guidance accepts plain text only. Queue to keep attachments, references and skills."
         : draftHasExplicitTurnIntent
           ? "Plan and other explicit intents must be queued as their own Turn."
           : "Guide the current run at its next model iteration without creating a new Turn."
-    : activeGuidance
-      ? "已有一条引导等待下一次模型迭代；请先撤销或等待它被消费。"
+    : activeGuidance || guidancePending
+      ? "已有一条指令等待引导当前回合。"
       : hasGuidanceUnsupportedPayload
-        ? "引导仅支持文本；请排队以保留文件、附件和图片。"
+        ? "引导仅支持纯文本。请排队以保留附件、引用和技能。"
         : draftHasExplicitTurnIntent
           ? "计划等显式意图必须排队为独立回合。"
-          : "在下一次模型迭代引导当前执行，不创建新回合。";
+          : "在下一次模型请求中引导当前回合。";
   const subagentPreferenceToggleDisabled = Boolean(composerRunActive || collaborationSelected);
   const subagentPreferenceButtonTitle = collaborationSelected || collaborationRunning
     ? (language === "en" ? "Subagents are paused for this batch. Your preference is saved." : "本批多会话协作期间暂停子智能体，结束后恢复原设置。")
@@ -675,68 +668,116 @@ export default function Composer({
     if (!request || appliedCanvasDraft.current === request.id || draftOwnerKey !== knowledgeOwnerKey || isSubmitPending) return;
     const state = useAppStore.getState();
     if (state.currentWorkspace !== request.workspace || state.currentSessionId !== request.sessionId) return;
-    appliedCanvasDraft.current = request.id;
-
     const draft = decodeSkillDraft(encodedDraft);
-    const retainedImages = pendingImages.filter(image => !canvasImageRefs.current.includes(image));
+    const applyPrompt = (prompt: string) => {
+      appliedCanvasDraft.current = request.id;
+      const previousPrompt = request.append ? "" : canvasPrompt.current;
+      const base = previousPrompt && draft.text.endsWith(previousPrompt)
+        ? draft.text.slice(0, -previousPrompt.length).trimEnd()
+        : draft.text;
+      canvasPrompt.current = request.append ? "" : prompt;
+      const next = encodeSkillDraft([base, prompt].filter(Boolean).join("\n\n"), draft.skills);
+      lastSyncedStoreInput.current = next;
+      setEncodedDraft(next);
+      setStoreInput(next, { preserveLockedComposerIntent: true });
+      textareaRef.current?.focus();
+    };
+    // Resolve attachment numbers against this draft's existing images. A change
+    // of owner, request, or draft invalidates any unfinished image conversion.
+    if (request.append && request.images.some(image => image.frameNumber !== undefined)) {
+      let cancelled = false;
+      void packCanvasDraftImages(request.images, pendingImages, language === "en" ? "en" : "zh")
+        .catch(() => ({ added: [], mapping: [], unavailable: request.images.map(image => image.path) }))
+        .then(({ added, mapping, unavailable }) => {
+          const owner = useAppStore.getState();
+          if (cancelled || submitPendingRef.current || appliedCanvasDraft.current === request.id || knowledgeOwnerKey !== knowledgeOwnerRef.current ||
+            owner.currentWorkspace !== request.workspace || owner.currentSessionId !== request.sessionId) return;
+          const missing = [...request.unavailable, ...unavailable];
+          const notice = missing.length ? (language === "en" ? "Images not attached: " : "未附上的截图：") + missing.join(", ") : "";
+          applyPrompt([request.prompt, mapping.join("\n"), notice].filter(Boolean).join("\n\n"));
+          if (added.length) setPendingImages([...pendingImages, ...added]);
+          setAttachmentNotice(notice || null);
+        });
+      return () => { cancelled = true; };
+    }
+    const retainedImages = request.append ? pendingImages : pendingImages.filter(image => !canvasImageRefs.current.includes(image));
+    const incoming = request.append ? request.images.filter(image => !pendingImages.includes(image.dataUrl)) : request.images;
     const slots = Math.max(0, MAX_TURN_IMAGE_PARTS - retainedImages.length);
-    const availableImages = request.images.slice(0, slots);
-    const unavailable = [...request.unavailable, ...request.images.slice(slots).map(image => image.path)];
+    const availableImages = incoming.slice(0, slots).map(image => image.dataUrl);
+    const unavailable = [...request.unavailable, ...incoming.slice(slots).map(image => image.path)];
     const missingList = unavailable.length
       ? [language === "en" ? "Unavailable references for this draft" : "本次无法加入的引用",
         ...unavailable.map(path => `- ${path}`)].join("\n")
       : "";
-    const prompt = [request.prompt, missingList].filter(Boolean).join("\n\n");
-    const previousPrompt = request.append ? "" : canvasPrompt.current;
-    const base = previousPrompt && draft.text.endsWith(previousPrompt)
-      ? draft.text.slice(0, -previousPrompt.length).trimEnd()
-      : draft.text;
-    canvasPrompt.current = request.append ? "" : prompt;
-    const text = [base, prompt].filter(Boolean).join("\n\n");
-    const next = encodeSkillDraft(text, draft.skills);
-    lastSyncedStoreInput.current = next;
-    setEncodedDraft(next);
-    setStoreInput(next, { preserveLockedComposerIntent: true });
+    applyPrompt([request.prompt, missingList].filter(Boolean).join("\n\n"));
 
     if (request.append) {
-      if (availableImages.length > 0) {
-        const nextImages = [...pendingImages];
-        for (const image of availableImages) {
-          if (nextImages.length >= MAX_TURN_IMAGE_PARTS) break;
-          if (!nextImages.includes(image.dataUrl)) nextImages.push(image.dataUrl);
-        }
-        setPendingImages(nextImages);
-      }
-      if (unavailable.length > 0) {
-        setAttachmentNotice(
-          (language === "en" ? "Unavailable references: " : "无法加入的引用：") + unavailable.join(", "),
-        );
-      }
-      textareaRef.current?.focus();
-      return;
+      if (availableImages.length) setPendingImages([...pendingImages, ...new Set(availableImages)]);
+    } else {
+      // Replace references from the previous canvas task and keep other attachments.
+      const marked = state.attachedFiles.filter(file => !normalizeAttachedFile(file).id.startsWith(CANVAS_FILE_REFERENCE_ID_PREFIX));
+      setAttachedFiles(mergeAttachedFiles(request.files, marked));
+      canvasImageRefs.current = availableImages;
+      setPendingImages([...retainedImages, ...availableImages]);
     }
-    // Replace references from the previous canvas task and keep other attachments.
-    const marked = state.attachedFiles.filter(file => !normalizeAttachedFile(file).id.startsWith(CANVAS_FILE_REFERENCE_ID_PREFIX));
-    setAttachedFiles(mergeAttachedFiles(request.files, marked));
-    canvasImageRefs.current = availableImages.map(image => image.dataUrl);
-    setPendingImages([...retainedImages, ...canvasImageRefs.current]);
     setAttachmentNotice(unavailable.length
       ? (language === "en" ? "Unavailable references: " : "无法加入的引用：") + unavailable.join(", ")
       : null);
-    textareaRef.current?.focus();
   }, [canvasDraft, draftOwnerKey, encodedDraft, isSubmitPending, knowledgeOwnerKey, language, pendingImages, setAttachedFiles, setStoreInput]);
 
   useEffect(() => {
     if (!workspaceDraftsReady || !workspaceTurnQueue || isSubmitPending || draftOwnerKey !== knowledgeOwnerKey) return;
     const restored = useAppStore.getState().restoreReturnedWorkspaceDrafts(workspaceTurnQueue, encodedDraft, hasDraftPayload);
     if (!restored) return;
+    lastSyncedStoreInput.current = restored.text;
     setEncodedDraft(restored.text);
-    if (restored.lockedComposerGrill || restored.lockedComposerRules) {
-      setLockedComposerCommand(restored.lockedComposerRules ? "rules" : "grill");
-    }
+    if (restored.command) setLockedComposerCommand(restored.command);
     mergeRestoredDraftContext(restored);
   }, [encodedDraft, draftOwnerKey, hasDraftPayload, isSubmitPending, knowledgeOwnerKey, mergeRestoredDraftContext, setLockedComposerCommand,
     workspaceDraftsReady, workspaceTurnQueue]);
+
+  const takeQueuedChatMessage = useCallback((message, action: "delete" | "edit") => {
+    const latest = useAppStore.getState();
+    if (!activeSessionKey || latest.getCurrentSessionKey() !== activeSessionKey || latest.queuedUserMessage !== message ||
+        !latest.clearQueuedUserMessage({ expectedId: message.id, disposition: action === "edit" ? "restored" : "discarded" })) return false;
+    if (action === "delete") return true;
+    const { text, contextMentions: mentions, attachedFiles: files } = message;
+    const restoredDraft = [encodedDraft, text].filter(Boolean).join("\n\n");
+    lastSyncedStoreInput.current = restoredDraft;
+    setEncodedDraft(restoredDraft);
+    setStoreInput(restoredDraft, { preserveLockedComposerIntent: true });
+    if (!draftInput.trim() && !latest.lockedComposerCommand && message.planInterviewMode) {
+      setLockedComposerCommand("grill");
+    }
+    if (!draftInput.trim() && !latest.lockedComposerIntent && message.runtimeIntentOverride === "plan") {
+      setLockedComposerIntent("plan");
+    }
+    if (mentions?.length) setContextMentions([...new Set([...latest.contextMentions, ...mentions])]);
+    if (files?.length) setAttachedFiles(mergeAttachedFiles(latest.attachedFiles, files));
+    mergeRestoredDraftContext(message);
+    return true;
+  }, [activeSessionKey, draftInput, encodedDraft, mergeRestoredDraftContext, setAttachedFiles, setContextMentions,
+    setLockedComposerCommand, setLockedComposerIntent, setStoreInput]);
+
+  const handleQueueAction = async (item: QueuedInstruction, action: QueueAction) => {
+    const latest = useAppStore.getState();
+    if (draftOwnerKey !== knowledgeOwnerKey || latest.getCurrentSessionKey() !== activeSessionKey ||
+        submitPendingRef.current || getPendingSessionCancellation(activeSessionKey)) return false;
+    const workspace = "receipt" in item;
+    if (!workspace && (latest.queuedUserMessage !== item || !composerRunActive || item !== queuedChatMessage)) return false;
+    if (action === "guide") {
+      if (!queuedGuidanceAvailable || !guidanceTarget) return false;
+      return latest.guideWorkspaceRun({
+        target: guidanceTarget,
+        ...(workspace ? { receiptId: item.receipt.receiptId } : { queuedMessageId: item.id }),
+      });
+    }
+    const removed = workspace
+      ? await latest.withdrawWorkspaceInstruction(item, action)
+      : takeQueuedChatMessage(item, action);
+    if (removed && knowledgeOwnerRef.current === knowledgeOwnerKey) textareaRef.current?.focus();
+    return removed;
+  };
 
   useEffect(() => {
     if (composerRunActive || !queuedChatMessage || !activeSessionKey || draftOwnerKey !== knowledgeOwnerKey) return;
@@ -767,25 +808,11 @@ export default function Composer({
 
       const latest = readOwnedQueue();
       if (!latest || latest.isGenerating || !["idle", "error"].includes(latest.agentStatus)) return;
-      if (!latest.clearQueuedUserMessage({ expectedId: queuedChatMessage.id, disposition: "restored" })) return;
-      const { text, contextMentions: mentions, attachedFiles: files } = queuedChatMessage;
-      const restoredDraft = [encodedDraft, text].filter(Boolean).join("\n\n");
-      setEncodedDraft(restoredDraft);
-      setStoreInput(restoredDraft, { preserveLockedComposerIntent: true });
-      if (!draftInput.trim() && !latest.lockedComposerCommand && queuedChatMessage.planInterviewMode) {
-        setLockedComposerCommand("grill");
-      }
-      if (!draftInput.trim() && !latest.lockedComposerIntent && queuedChatMessage.runtimeIntentOverride === "plan") {
-        setLockedComposerIntent("plan");
-      }
-      if (mentions?.length) setContextMentions([...new Set([...latest.contextMentions, ...mentions])]);
-      if (files?.length) setAttachedFiles(mergeAttachedFiles(latest.attachedFiles, files));
-      mergeRestoredDraftContext(queuedChatMessage);
+      takeQueuedChatMessage(queuedChatMessage, "edit");
     };
     void settleQueuedChatMessage();
     return () => { active = false; };
-  }, [activeSessionKey, composerRunActive, draftInput, encodedDraft, draftOwnerKey, knowledgeOwnerKey, mergeRestoredDraftContext,
-    onSendMessage, queuedChatMessage, setAttachedFiles, setContextMentions, setLockedComposerCommand, setLockedComposerIntent, setStoreInput]);
+  }, [activeSessionKey, composerRunActive, draftOwnerKey, knowledgeOwnerKey, onSendMessage, queuedChatMessage, takeQueuedChatMessage]);
 
   useEffect(() => {
     if (!restoreDraftRef) return;
@@ -969,6 +996,7 @@ export default function Composer({
     });
   }, [language, mainIntentShortcuts, slashQuery]);
 
+  const prefixSlash = !!activeSlash && !draftInput.slice(0, activeSlash.anchor).trim();
   const projectInitSlashItems = useMemo(() => {
     const commands = [
       {
@@ -1003,10 +1031,23 @@ export default function Composer({
         optionId: "collaborate",
         command: language === "en" ? "/collaborate" : "/协作",
         label: language === "en" ? "Parallel sessions" : "多会话协作",
-        description: language === "en" ? "This session assigns work, reviews drafts and brings the results together."
+        description: planning ? planCollaborationConflict[language === "en" ? "en" : "zh"]
+          : language === "en" ? "This session assigns work, reviews drafts and brings the results together."
           : "由当前会话分配任务，多个会话并行执行，完成后统一汇总。",
         aliases: ["collaborate", "collab", "协作", "多会话"],
-        disabled: collaborationRunning,
+        disabled: collaborationRunning || planning,
+      }] : []),
+      ...(prefixSlash ? [{
+        kind: "workspace_command" as const,
+        key: "presentation:visualize",
+        optionId: "visualize",
+        command: VISUALIZE_COMMAND[language === "en" ? "en" : "zh"],
+        label: language === "en" ? "Visualize" : "可视化",
+        description: language === "en"
+          ? "Create an interactive chart or demo in chat. Open it in Canvas to edit."
+          : "在回复中生成交互图表或演示，可转入画布编辑。",
+        aliases: Object.values(VISUALIZE_COMMAND),
+        disabled: false,
       }] : []),
     ];
     const query = slashQuery.trim().toLowerCase();
@@ -1017,7 +1058,7 @@ export default function Composer({
         .toLowerCase();
       return haystack.includes(query);
     });
-  }, [composerRunActive, currentWorkspace, language, slashQuery, collaborationRunning]);
+  }, [composerRunActive, currentWorkspace, language, slashQuery, collaborationRunning, planning, prefixSlash]);
 
   const mainIntentSlashGroups = useMemo(() => {
     if (filteredSlashItems.length === 0) return [];
@@ -1068,7 +1109,7 @@ export default function Composer({
     }
     if (projectInitSlashItems.length > 0) {
       const commandGroup = [
-        language === "en" ? "Workspace Commands" : "工作区命令",
+        language === "en" ? "Commands" : "快捷命令",
         projectInitSlashItems,
       ];
       if (groups.length > 0) {
@@ -1091,9 +1132,8 @@ export default function Composer({
   }, []);
 
   const closeSlashMenu = useCallback(() => {
-    setShowSlashMenu(false);
+    setActiveSlash(null);
     setHighlightedSlashIndex(0);
-    slashAnchorRef.current = -1;
   }, []);
 
   const closeSkillMenu = useCallback(() => {
@@ -1158,12 +1198,8 @@ export default function Composer({
         closeMentionMenu();
       }
       const clickedSlashMenu = !!slashMenuRef.current?.contains(target);
-      const clickedComposerShell = !!composerShellRef.current?.contains(target);
       if (slashMenuRef.current && !clickedSlashMenu) {
         closeSlashMenu();
-        if (clickedComposerShell) {
-          slashAnchorRef.current = -1;
-        }
       }
       if (skillMenuRef.current && !skillMenuRef.current.contains(target) && target !== textareaRef.current) closeSkillMenu();
       if (showWebSearchPanel && webSearchPanelRef.current && !webSearchPanelRef.current.contains(target)) {
@@ -1490,10 +1526,17 @@ export default function Composer({
   }, [bumpWorkspaceContentVersion, composerRunActive, language, projectInitReview, refreshInstructionAndHookState]);
 
   const handleSelectSlashItem = (entry) => {
-    if (!entry || entry.disabled) return;
-    const slashAnchor = slashAnchorRef.current;
-    const nextInput = removeSlashSessionToken(draftInput, slashAnchor, slashQuery);
-    if (entry.kind === "workspace_command") {
+    if (!activeSlash || !entry || entry.disabled) return;
+    const slashAnchor = activeSlash.anchor;
+    let nextInput = removeSlashSessionToken(draftInput, slashAnchor, slashQuery);
+    let caret = slashAnchor;
+    if (entry.optionId === "visualize") {
+      // Keep this prefix in the editable request, including queued and restored drafts.
+      const suffix = nextInput.slice(slashAnchor);
+      const prefix = entry.command + (/^\s/.test(suffix) ? "" : " ");
+      nextInput = nextInput.slice(0, slashAnchor) + prefix + suffix;
+      caret += entry.command.length + 1;
+    } else if (entry.kind === "workspace_command") {
       if (entry.optionId === "collaborate") {
         const state = useAppStore.getState();
         if (!composerRunActive || !state.enableSessionCollaboration(activeSessionKey, state.currentTurnId)) {
@@ -1504,7 +1547,7 @@ export default function Composer({
       setLockedComposerIntent(entry.item.intent);
     }
     closeSlashMenu();
-    slashSelectionCaretRef.current = slashAnchor >= 0 ? slashAnchor : null;
+    slashSelectionCaretRef.current = caret;
     setDraftInput(nextInput);
     setStoreInput(encodeSkillDraft(nextInput, skillChips), { preserveLockedComposerIntent: true });
   };
@@ -1574,6 +1617,11 @@ export default function Composer({
     const lockedIntentToConsume = lockedComposerIntent;
     const commandToConsume = selectedCommand;
     const request = currentWorkspace ? parseCollaborationCommand(draftInput) : null;
+    if (modeConflict) {
+      closeSlashMenu();
+      textareaRef.current?.focus();
+      return;
+    }
     if (request !== null && (!request || composerRunActive) && !skillChips.length && !imagesToSend.length && !attachedFilesToSend.length &&
         !contextMentionsToSend.length && !knowledgeToSend.length) {
       const live = useAppStore.getState();
@@ -1720,25 +1768,37 @@ export default function Composer({
       submitPendingRef.current = false;
       setIsSubmitPending(false);
     }
-  }, [activeSessionKey, attachedFiles, closeSlashMenu, closeSkillMenu, composerRunActive, contextMentions, currentWorkspace, draftInput, draftOwnerKey, encodedDraft, guidanceTarget, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, onSendMessage, pendingImages, preferSubagents, selectedCommand, setLockedComposerCommand, setLockedComposerIntent, setStoreInput, skillChips]);
+  }, [activeSessionKey, attachedFiles, closeSlashMenu, closeSkillMenu, composerRunActive, contextMentions, currentWorkspace, draftInput, draftOwnerKey, encodedDraft, guidanceTarget, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, modeConflict, onSendMessage, pendingImages, preferSubagents, selectedCommand, setLockedComposerCommand, setLockedComposerIntent, setStoreInput, skillChips]);
 
   const handleGuideCurrentRun = useCallback(async () => {
     const guidanceText = draftInput.trim();
-    if (!guidanceEligible || !guidanceText) return;
+    if (!guidanceEligible || !guidanceText || !guidanceTarget || submitPendingRef.current) return;
 
     const latest = useAppStore.getState();
-    if (!guidanceTarget) return;
-    const accepted = runtimeV2Guidance
-      ? await latest.guideWorkspaceRun({ text: guidanceText, target: guidanceTarget })
-      : latest.setActiveGuidance(guidanceText, guidanceTarget);
-    if (!accepted) return;
-    closeMentionMenu();
-    closeSlashMenu();
-    setDraftInput((currentDraft) => currentDraft === draftInput ? "" : currentDraft);
-    if (useAppStore.getState().input === draftInput) {
-      setStoreInput("", { preserveLockedComposerIntent: true });
+    submitPendingRef.current = true;
+    setIsSubmitPending(true);
+    try {
+      const accepted = runtimeV2Guidance
+        ? await latest.guideWorkspaceRun({ text: guidanceText, target: guidanceTarget })
+        : latest.setActiveGuidance(guidanceText, guidanceTarget);
+      const current = useAppStore.getState();
+      if (current.getCurrentSessionKey() !== guidanceTarget.sessionKey || knowledgeOwnerRef.current !== knowledgeOwnerKey) return;
+      if (!accepted) {
+        setAttachmentNotice(language === "en" ? "Couldn’t guide this turn. The draft is still here." : "未能引导当前回合，草稿已保留。");
+        return;
+      }
+      closeMentionMenu();
+      closeSlashMenu();
+      setDraftInput((currentDraft) => currentDraft === draftInput ? "" : currentDraft);
+      if (current.input === latest.input) {
+        lastSyncedStoreInput.current = "";
+        setStoreInput("", { preserveLockedComposerIntent: true });
+      }
+    } finally {
+      submitPendingRef.current = false;
+      setIsSubmitPending(false);
     }
-  }, [closeMentionMenu, closeSlashMenu, draftInput, guidanceEligible, guidanceTarget, runtimeV2Guidance, setStoreInput]);
+  }, [closeMentionMenu, closeSlashMenu, draftInput, guidanceEligible, guidanceTarget, knowledgeOwnerKey, language, runtimeV2Guidance, setStoreInput]);
 
   // ── Handle textarea change (detect @ typing) ──
   const resizeTextarea = useCallback(() => {
@@ -1802,12 +1862,10 @@ export default function Composer({
     const slashSession = getSlashSession(value, cursorPos);
 
     if (parseMainDebugShortcut(value)) {
-      slashAnchorRef.current = -1;
       closeSlashMenu();
     } else if (slashSession) {
-      slashAnchorRef.current = slashSession.anchor;
-      setSlashQuery(slashSession.query);
-      setShowSlashMenu(true);
+      setActiveSlash(slashSession);
+      setHighlightedSlashIndex(0);
     } else if (showSlashMenu) {
       closeSlashMenu();
     }
@@ -2035,11 +2093,16 @@ export default function Composer({
 
   // ── Helper: extract display name from path ──
   const displayName = (path: any) => normalizeAttachedFile(path).displayName || String(path).split("/").pop() || String(path);
+  const stopLabel = collaborationRunning ? (language === "en" ? "Stop entire batch" : "停止整批协作")
+    : (language === "en" ? "Stop current run" : "停止当前执行");
   const composerPlaceholder = activeDiffTask
     ? "..."
-    : language === "en"
-          ? "Describe what you need; / for plans or rules, # for references..."
-          : "输入需求，/ 选择计划或规则，# 选择资料...";
+    : composerRunActive
+      ? isChatComposer && queuedChatMessage
+        ? (language === "en" ? "Enter replaces the queued message" : "按回车将替换当前排队的消息")
+        : (language === "en" ? "Add an instruction, press Enter to queue" : "补充指令，按回车排队")
+      : (language === "en" ? "Describe a task, / for visuals, plans or rules, # for references..."
+        : "输入需求，/ 选择可视化、计划或规则，# 选择资料...");
 
   return (
     <>
@@ -2133,9 +2196,35 @@ export default function Composer({
         <div
           data-testid="composer-input-shell"
           className={`relative ${showUsageTooltip ? "z-50" : "z-20 has-[.composer-permissions-panel,.composer-reasoning-panel]:z-50"} flex flex-col bg-[var(--surface-2)] ${activeDiffTask ? "rounded-b-xl" : "rounded-xl"}`}
-          style={{ paddingBottom: COMPOSER_BOTTOM_EXTENSION_PX }}
+          style={{ paddingBottom: COMPOSER_BOTTOM_EXTENSION_PX, "--chat-font-size": `${resolvedComposerFontSize}px` }}
         >
 
+          {(queuedWorkspaceEntries.length > 0 || queuedChatMessage || activeGuidance) && (
+            <ComposerQueue
+              key={knowledgeOwnerKey}
+              language={language}
+              entries={queuedWorkspaceEntries}
+              chatMessage={queuedChatMessage}
+              guideTurnId={queuedGuidanceAvailable ? guidanceTarget?.turnId : undefined}
+              activeGuidance={activeGuidance?.text}
+              disabled={isSubmitPending || draftOwnerKey !== knowledgeOwnerKey || (!!queuedChatMessage && !composerRunActive)}
+              onAction={handleQueueAction}
+              onUndoGuidance={() => {
+                if (!activeGuidance || useAppStore.getState().activeGuidance !== activeGuidance) return;
+                clearActiveGuidance();
+                const next = [encodedDraft, activeGuidance.text].filter(Boolean).join("\n\n");
+                lastSyncedStoreInput.current = next;
+                setEncodedDraft(next);
+                setStoreInput(next, { preserveLockedComposerIntent: true });
+                textareaRef.current?.focus();
+              }}
+            />
+          )}
+          {modeConflict && !showSlashMenu && (
+            <div data-testid="composer-mode-conflict" role="alert" className="px-4 pt-3 text-[11px] text-[#fbbf24]">
+              {planCollaborationConflict[language === "en" ? "en" : "zh"]}
+            </div>
+          )}
           {attachmentNotice && (
             <div className="flex items-center justify-between gap-3 px-4 pt-3 text-[11px] text-[#fbbf24]">
               <span className="min-w-0 truncate">{attachmentNotice}</span>
@@ -2453,84 +2542,7 @@ export default function Composer({
 
           </div>
 
-          {(queuedTurnCount > 0 || activeGuidance) && (
-            <div className={`border-t px-3 py-2 ${isLightTheme ? "border-[#e4e4e7] bg-[#fafafa]" : "border-[#27272a] bg-[#070709]"}`}>
-              {queuedTurnCount > 0 && (
-                <div
-                  data-testid="composer-queued-message"
-                  className={`flex min-h-9 items-center gap-2 rounded-md border px-3 py-2 text-[11px] ${
-                    isLightTheme
-                      ? "border-blue-200 bg-blue-50 text-blue-950"
-                      : "border-[rgba(96,165,250,0.24)] bg-[rgba(37,99,235,0.08)] text-[#dbeafe]"
-                  }`}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${isLightTheme ? "text-blue-700" : "text-[#93c5fd]"}`}>
-                      {language === "en" ? `Queued · ${queuedTurnCount} turn${queuedTurnCount === 1 ? "" : "s"}` : `已排队 · ${queuedTurnCount} 个回合`}
-                    </div>
-                    <div className="max-h-28 overflow-y-auto">
-                      {queuedRows.map(row => (
-                        <div key={row.id} className="mt-0.5 flex items-center gap-2">
-                          <div className="min-w-0 flex-1 truncate text-[12px] leading-snug">
-                            {displaySkillMentions(row.text).trim() || (language === "en" ? "Turn with attachments or images" : "包含附件或图片的回合")}
-                          </div>
-                          {queuedGuidanceAvailable && row.guidanceSource && (
-                            <button
-                              type="button"
-                              data-testid="composer-guide-queued-message"
-                              onClick={async () => {
-                                if (guidanceTarget && !await useAppStore.getState().guideWorkspaceRun({
-                                  ...row.guidanceSource, target: guidanceTarget,
-                                })) {
-                                  setAttachmentNotice(language === "en" ? "Guidance could not be confirmed. Check the current turn and queue." : "引导未能确认，请查看当前回合和队列。");
-                                }
-                              }}
-                              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-emerald-600/40 px-2 transition-colors hover:bg-emerald-600/10"
-                            >
-                              <IconZap className="h-3.5 w-3.5" />
-                              {language === "en" ? "Guide current turn" : "引导当前回合"}
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-              {activeGuidance && (
-                <div
-                  data-testid="composer-active-guidance"
-                  className={`${queuedTurnCount > 0 ? "mt-2" : ""} flex min-h-9 items-center gap-2 rounded-md border px-3 py-2 text-[11px] ${
-                    isLightTheme
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-950"
-                      : "border-[rgba(52,211,153,0.24)] bg-[rgba(16,185,129,0.08)] text-[#bbf7d0]"
-                  }`}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${isLightTheme ? "text-emerald-700" : "text-[#86efac]"}`}>
-                      {language === "en" ? "Guiding current run" : "正在引导当前执行"}
-                    </div>
-                    <div className="mt-0.5 truncate text-[12px] leading-snug">{activeGuidancePreview}</div>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="composer-guidance-undo-button"
-                    onClick={clearActiveGuidance}
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
-                      isLightTheme
-                        ? "border-emerald-200 bg-white text-emerald-700 hover:bg-emerald-100"
-                        : "border-[#34343b] bg-[#050507] text-[#a1a1aa] hover:border-[#52525b] hover:text-white"
-                    }`}
-                    title={language === "en" ? "Undo guidance before it is consumed" : "在引导被消费前撤销"}
-                  >
-                    <IconClose className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          <div data-testid="composer-input-toolbar" className="flex items-center justify-between gap-3 px-3 py-1">
+          <div data-testid="composer-input-toolbar" className={`flex items-center justify-between gap-3 px-3 py-1 ${composerRunActive ? "composer-running-toolbar" : ""}`}>
             <div className="relative flex min-w-0 flex-wrap items-center gap-2">
 
               <div
@@ -2848,17 +2860,14 @@ export default function Composer({
                       <button
                         type="button"
                         data-testid="composer-guidance-button"
-                        disabled={!guidanceEligible}
+                        disabled={!guidanceEligible || isSubmitPending}
                         onClick={handleGuideCurrentRun}
-                        className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-semibold shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                          isLightTheme
-                            ? "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
-                            : "border-[rgba(52,211,153,0.30)] bg-[rgba(16,185,129,0.10)] text-[#bbf7d0] hover:bg-[rgba(16,185,129,0.18)]"
-                        }`}
+                        className="composer-run-action composer-run-guide"
                         title={guidanceButtonTitle}
+                        aria-label={language === "en" ? "Guide" : "引导"}
                       >
-                        <IconZap className="h-3.5 w-3.5" />
-                        {language === "en" ? "Guide" : "引导"}
+                        <IconGuide aria-hidden="true" />
+                        <span>{language === "en" ? "Guide" : "引导"}</span>
                       </button>
                     )}
                     {(hasDraftPayload || !composerCanStop) && (
@@ -2867,27 +2876,25 @@ export default function Composer({
                         data-testid="composer-queue-button"
                         disabled={isSubmitPending || !hasDraftPayload}
                         onClick={handleSubmitComposerMessage}
-                        className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-semibold shadow-sm transition-colors disabled:opacity-50 ${
-                          isLightTheme
-                            ? "border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100"
-                            : "border-[rgba(96,165,250,0.30)] bg-[rgba(37,99,235,0.10)] text-[#bfdbfe] hover:bg-[rgba(37,99,235,0.18)]"
-                        }`}
+                        className="composer-run-action composer-run-queue"
                         title={concurrentSubmitButtonTitle}
+                        aria-label={language === "en" ? "Queue" : "排队"}
                       >
-                        <IconArrowUp className="h-3.5 w-3.5" />
-                        {language === "en" ? "Queue" : "排队"}
+                        <IconQueue aria-hidden="true" />
+                        <span>{language === "en" ? "Queue" : "排队"}</span>
                       </button>
                     )}
                     {composerCanStop && (
                       <button
                         type="button"
                         data-testid="composer-stop-button"
+                        data-action="stop"
                         onClick={onStopGeneration}
-                        className="flex h-8 w-8 items-center justify-center rounded-md border border-[#7f1d1d] bg-[#09090b] text-[#f48771] shadow-sm transition-colors hover:bg-[#7f1d1d] hover:text-white"
-                        title={collaborationRunning ? (language === "en" ? "Stop entire batch" : "停止整批协作") :
-                          (language === "en" ? "Stop current run" : "停止当前执行")}
+                        className="composer-run-action composer-run-stop"
+                        title={stopLabel}
+                        aria-label={stopLabel}
                       >
-                        <IconStop className="h-4 w-4" />
+                        <IconStop aria-hidden="true" />
                       </button>
                     )}
                   </>

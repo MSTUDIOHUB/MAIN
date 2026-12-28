@@ -87,8 +87,13 @@ export function validateRuntimeV2TurnTasksSubmission(
       paths.every(path => typeof path === "string" && path.length <= RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars && !!normalizeContractTarget(path));
     const targets = record.targets === undefined ? [] : record.targets;
     const directories = record.directories === undefined ? [] : record.directories;
-    if (!validPaths(targets) || !validPaths(directories) || (directories.length && kind !== "inspect")) {
-      return { ok: false, message: `Task at index ${idx} requires valid workspace-relative paths. Directories apply to inspect tasks.` };
+    const validTargets = validPaths(targets);
+    if (!validTargets || !validPaths(directories)) {
+      const field = validTargets ? "directories" : "targets";
+      return { ok: false, message: `tasks[${idx}].${field} needs workspace-relative paths (no absolute paths, '.' or '..'). Omit paths for external work. Only kind=inspect accepts directories. For changes use exact files in targets.` };
+    }
+    if (directories.length && kind !== "inspect") {
+      return { ok: false, message: `tasks[${idx}].directories requires kind=inspect. Omit directories for this step and use targets for known workspace-relative files.` };
     }
     const reason = typeof record.reason === "string" ? stripTaskMarkdown(record.reason).slice(0, 360) : "";
     if (status === "no_change" && (kind !== "change" || !reason || !targets.length)) {

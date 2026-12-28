@@ -3277,7 +3277,7 @@ test.afterEach(async ({ page }, testInfo) => {
 
 
 for (const scenario of ["handoff, capacity 2", "handoff, capacity 1", "stop while waiting", "stop in queue",
-  "stop after write", "stop temporary", "historical list", "blocked member", "text-only handoff",
+  "stop after write", "stop temporary", "historical list", "blocked member", "text-only handoff", "coordinator only",
   "replace interrupted member", "stale draft", "member preview", "cold resume", "delete drafts", "mid-run", "plan approval"] as const) {
   test("MAIN collaborative session " + scenario, async ({ page }, testInfo) => {
     test.skip(process.env.MAIN_WORKBENCH_E2E !== "1" || process.env.MAIN_DETERMINISTIC_PAUSE_E2E !== "1" ||

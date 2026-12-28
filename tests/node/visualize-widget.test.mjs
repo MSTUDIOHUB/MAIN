@@ -1,0 +1,55 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
+
+const load = createTsModuleLoader();
+const { parseCanvasDocument, streamingAnswerText } = load("src/lib/canvasAnswerMarkdown.ts");
+const { widgetSource, widgetSummary, boundedVisualState } = load("src/lib/visualize.ts");
+const { createAnswerDraft } = load("src/lib/canvasDocuments.ts");
+const { buildChatRenderSegments } = load("src/lib/toolUiGrouping.ts");
+const html = '<input type="range" id="n"><output id="budget"></output><script>const n=document.getElementById("n")</script>';
+const block = ["```present_visual",html,"```"].join("\n");
+const source = { sessionKey: "workspace:1", turnId:"turn", messageId:"reply" };
+
+test("a visual-only final stays public even when narration deduplication discards fenced text", () => {
+  const final = { id:3, type:"agent", visibility:"assistant_final", content:block };
+  const segments = buildChatRenderSegments({ blocks:[final], language:"en" });
+  assert.equal(segments.length,1);
+  assert.equal(segments[0].block,final);
+  assert.equal(streamingAnswerText("Ready\n\n" + block.slice(0,-12)),"Ready");
+  assert.equal(streamingAnswerText(block),"");
+});
+
+test("only complete top-level visuals are projected and ordinary HTML stays code without an explicit request", () => {
+  for (const text of [
+    block.slice(0,-1), block.replace("</script>",""), block.replace(html,""), block.replace(html,"<p>"+"x".repeat(32000)),
+    block.replace("present_visual","present_visual example"), block.split("\n").map(s => "> "+s).join("\n"),
+    block.replace("present_visual","html"), block.replace(html,'{"view":"visual","html":"<input>","tool":"run"}'),
+  ]) assert.deepEqual(parseCanvasDocument(text,"en"),{markdown:text,blocks:[]});
+  assert.equal(parseCanvasDocument(block.replace("present_visual","html"),"en",true).blocks[0].view,"visual");
+  const result = parseCanvasDocument("# Demo\n\n"+block+"\n\nAfter","zh");
+  assert.equal(result.blocks[0].title,"Demo");
+  assert.equal(result.blocks[0].html,html);
+  assert.match(result.markdown,/^# Demo\s+After$/);
+});
+
+test("a widget draft stores the source and current values separately, and quotes only the snapshot", () => {
+  const [reply] = parseCanvasDocument(block,"en").blocks;
+  const state = { n:"6", budget:"18 ms" };
+  const answer = { ...reply, state };
+  const { board } = createAnswerDraft({ source, answer });
+  const [node] = board.nodes;
+  assert.equal(node.markdown,widgetSource(answer));
+  assert.equal(parseCanvasDocument(node.markdown,"en").blocks[0].html,html);
+  assert.deepEqual(node.visualizeState,state);
+  const quote = widgetSummary(answer,"en");
+  assert.match(quote,/n = "6"\nbudget = "18 ms"/);
+  assert.doesNotMatch(quote,/script|<input|document/);
+  assert.equal(reply.state,undefined);
+});
+
+test("only bounded string fields enter the control state", () => {
+  assert.deepEqual(boundedVisualState({ url:[], "0start":"abc", "bad key":"hi", x:"a".repeat(257), ok:"✓" }),{ok:"✓"});
+  assert.deepEqual(boundedVisualState(null),{});
+  assert.equal(Object.keys(boundedVisualState(Object.fromEntries(Array.from({length:70},(_,i)=>["rate"+i,"1"])))).length,48);
+});

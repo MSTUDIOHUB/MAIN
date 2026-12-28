@@ -441,7 +441,7 @@ export async function requestPlanModel(input: {
               ? {
                   code: "tool_arguments_rejected",
                   message: [`${argumentViolation.call.name} did not satisfy its exact advertised Plan schema: ${argumentViolation.reason}.`,
-                    formatRuntimeV2ToolSchemaHint(argumentViolation.call.name, planTools), `Allowed tools: ${advertisedToolNames.join(", ")}.`,
+                    formatRuntimeV2ToolSchemaHint(argumentViolation.call.name, planTools, argumentViolation.fieldPath), `Allowed tools: ${advertisedToolNames.join(", ")}.`,
                     "The entire provider-selected batch was rejected; no tool was admitted or executed."].filter(Boolean).join(" "),
                   retryable: true,
                 }

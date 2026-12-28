@@ -11,9 +11,10 @@ import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 export const sessionCollaborationTools: ToolDefinition[] = [
   { type: "function", function: {
     name: COORDINATE_SESSIONS,
-    description: "The current conversation coordinates this batch. Assign independent implementation tasks together from update_tasks or the approved plan. Keep inspections, simple work, commands and verification here. Members prepare drafts only. Wait for reports, review each edit, read its current source, then apply one draft or take the task back. Verify the actual project before concluding.",
+    description: "The current conversation coordinates this batch. Choose whether to assign independent implementation tasks from update_tasks or the approved plan. Keep inspections, simple work, commands and verification here. Members prepare drafts only. Wait for reports, review each edit against current source, then apply one draft or take the task back. Verify the actual project before concluding.",
     parameters: { type: "object", properties: {
-      action: { type: "string", enum: ["assign", "wait", "status", "guide", "apply", "take_over", "cancel"] },
+      action: { type: "string", enum: ["assign", "wait", "status", "guide", "apply", "take_over", "cancel"],
+        description: "Only assign creates members. Use wait for pending reports and status for existing draft IDs. Skip both when there are no assignments." },
       tasks: { type: "array", description: "For assign, choose distinct IDs with assignable_targets in the current checklist, including eligible in_progress changes. Limit targets to those files and specify them when specify_targets is true.",
         items: { type: "object", properties: {
           task_id: { type: "string" }, instruction: { type: "string", description: "Implementation details, constraints and acceptance criteria for this member." },
@@ -36,7 +37,7 @@ export const sessionCollaborationTools: ToolDefinition[] = [
   } },
 ];
 
-export function collaborationRole(input: RuntimeV2ExecutionPortsInput) {
+export function collaborationRole(input: Pick<RuntimeV2ExecutionPortsInput, "get" | "context">) {
   const state = input.get?.();
   if (!state || !input.context?.runWorkspace) return;
   if (sessionMemberFor(state, input.context)) return "member";

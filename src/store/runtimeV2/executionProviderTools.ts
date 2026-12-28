@@ -448,7 +448,9 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         tool => tool.function.name === name && !selected.includes(tool),
       );
       const hints = [
-        deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && "record_execution_contract defines checks and changes for staged delegation",
+        deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && (collaborationRole(input.ports)
+          ? "record_execution_contract defines expected changes and validation checks"
+          : "record_execution_contract defines checks and changes for staged delegation"),
         deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
         deferred("main_new_session") && "inspect_main and main_* control MAIN conversations, preferences, models, panels and installed tools",
         deferred("create_workspace_session") && "create_workspace_session/send_workspace_session_message/cancel_workspace_session/list_workspace_sessions create and manage independent parallel workspace sessions in MAIN",

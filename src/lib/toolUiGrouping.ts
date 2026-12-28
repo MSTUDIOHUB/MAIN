@@ -522,7 +522,7 @@ function isOperationCandidate(
 }
 
 function isTransparentOperationNarration(block: ToolUiGroupBlock): boolean {
-  if (block.type !== "agent" || block.streaming || block.hiddenProcess || block.visibility === "assistant_update") return false;
+  if (block.type !== "agent" || block.streaming || block.hiddenProcess || block.visibility === "assistant_update" || block.visibility === "assistant_final") return false;
   return isThinModelToolNarration(String(block.content || ""));
 }
 
@@ -758,9 +758,9 @@ export function buildChatRenderSegments(input: BuildChatRenderSegmentsInput): Ch
     }
 
     if (block?.type === "agent" && !block.streaming && !block.hiddenProcess) {
-      // Runtime already admitted and deduplicated public progress. These
-      // updates are visible messages and delimit adjacent tool groups.
-      if (block.visibility !== "assistant_update") {
+      // Public updates and final answers already have runtime-owned identities.
+      // Narration dedupe strips fences, which can be the entire final answer.
+      if (block.visibility !== "assistant_update" && block.visibility !== "assistant_final") {
         const decision = dedupeModelFeedbackText(String(block.content || ""), feedbackState);
         const nextIsOperation = index + 1 < blocks.length && isOperationCandidate(blocks[index + 1], input.completedToolGrouping);
         if (decision.shouldSuppress || (decision.thinToolNarration && nextIsOperation && visibleNarrativeCount > 0)) {

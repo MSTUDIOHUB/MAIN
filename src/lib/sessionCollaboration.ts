@@ -75,9 +75,29 @@ export function newSessionCollaboration(turnId: string, now: number): SessionCol
   return { id: turnId, startedAt: now, state: "active", assignments: [] };
 }
 
+/** Only an unused selection can be retired if admission resolves to Plan.
+ * A resumed batch may carry effects even before a new assignment exists. */
+export function isProvisionalCollaboration(batch?: SessionCollaboration) {
+  return !!batch && (batch.state === "active" || batch.state === "paused") &&
+    !batch.previousTurnId && !batch.assignments.length && !batch.delivered?.length && !batch.uncertain?.length;
+}
+
 export function activeCollaboration(state: { conversationTurns?: ConversationTurn[] }, turnId?: string) {
   const batch = state?.conversationTurns?.find(turn => turn.id === turnId)?.collaboration;
   return batch?.state === "active" ? batch : undefined;
+}
+
+/** Approved execution keeps the original Plan identity. Only its execution
+ * phase can accept a new batch. The scheduler separately checks approval. */
+export function planningSessionTurn(state: {
+  conversationTurns: ConversationTurn[];
+  activeActionRequest?: { kind: string; turnId?: string } | null;
+  isPlanApproved?: boolean;
+}, turnId?: string | null) {
+  if (!turnId) return false;
+  if (state.activeActionRequest?.turnId === turnId && state.activeActionRequest.kind === "plan_review") return true;
+  const turn = state.conversationTurns.find(item => item.id === turnId);
+  return (turn?.intent ?? turn?.mode) === "plan" && !(state.isPlanApproved && turn?.displayIntent === "execute");
 }
 
 export function isSessionMemberOf(

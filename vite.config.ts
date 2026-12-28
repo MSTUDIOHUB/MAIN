@@ -11,6 +11,9 @@ const frozenRuntimeValidation = process.env.MAIN_FROZEN_RUNTIME_E2E === "1";
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
+  // Bundle the optional QuickJS interpreter into the lazily loaded offline worker.
+  optimizeDeps: { include: ["quickjs-emscripten-core", "@jitl/quickjs-singlefile-browser-release-sync"] },
+  worker: { rollupOptions: { output: { inlineDynamicImports: true } } },
   plugins: [
     react(),
     tailwindcss(),

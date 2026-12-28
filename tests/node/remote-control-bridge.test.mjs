@@ -439,6 +439,11 @@ test("collaboration controls use current project identity, deduplicate changes a
   assert.equal((await send(instruction)).ok,true);
   assert.equal(accepted[0].preferSubagents,false);
   assert.equal(accepted[0].sessionCollaboration,true);
+  for (const conflict of [{ explicitIntent: "plan" }, { text: "/计划 update settings" }]) {
+    const response = await send({ ...instruction, ...conflict, commandId: "mixed-" + JSON.stringify(conflict) });
+    assert.equal(response.code, "plan_collaboration_conflict");
+  }
+  assert.equal(accepted.length, 1);
   state = {...state,sessionTarget:{...target,sessionEpoch:"recreated"}};
   assert.equal((await send(view)).ok,false);
   assert.equal((await send({...start,commandId:"old",action:"resume"})).ok,false);

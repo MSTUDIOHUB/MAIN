@@ -237,6 +237,31 @@ test("permissive user wording does not downgrade the captured Composer collabora
   assert.equal(draft.turnInputContextSignals.subagentRequirement, "optional");
 });
 
+test("an active session batch isolates the coordinator from the toggle, raw text and prior plan preferences", () => {
+  const turn = conversationTurn({ blockIds: [41], collaboration: { state: "active", assignments: [] } });
+  const checkpoint = admittedCheckpoint(turn.id, {
+    imageParts: 0, mentionedFilePaths: ["theme.ts"], attachedFilePaths: [],
+    subagentPreference: "preferred", subagentRequirement: "required",
+  });
+  for (const reuseCurrentTurn of [false, true]) {
+    const draft = prepareSubmitTurnDraft(baseInput({
+      text: "请使用子智能体给设置页增加多套配色。",
+      conversationTurns: [turn], turnIdOverride: turn.id, reuseCurrentTurn, reusableTurnId: turn.id,
+      adoptExistingTurn: !reuseCurrentTurn, admittedUserBlockId: 41,
+      subagentPreference: "preferred", runSessionKey: "/tmp/project:7",
+      sessionGet: () => ({ ...baseInput().sessionGet(),
+        turnRuntimeCheckpoints: reuseCurrentTurn ? { [turn.id]: checkpoint } : {} }),
+    }));
+    assert.equal(draft.turnId, turn.id);
+    assert.equal(draft.turnInputContextSignals.subagentPreference, "unspecified");
+    assert.equal(draft.turnInputContextSignals.subagentRequirement, "optional");
+    if (reuseCurrentTurn) assert.deepEqual(draft.turnInputContextSignals.mentionedFilePaths, ["theme.ts"]);
+  }
+  assert.equal(checkpoint.input.admittedUserContext.subagentRequirement, "required");
+  const next = prepareSubmitTurnDraft(baseInput({ conversationTurns: [turn], preferSubagents: true }));
+  assert.equal(next.turnInputContextSignals.subagentPreference, "preferred");
+});
+
 test("submit turn draft reuses existing turn title and UI parent", () => {
   const draft = prepareSubmitTurnDraft(baseInput({
     reuseCurrentTurn: true,

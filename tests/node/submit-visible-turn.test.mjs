@@ -164,6 +164,22 @@ test("submit visible turn can mark context items failed after attachment read er
   assert.equal(state.taskFlow[0].contextItems[0].status, "failed");
 });
 
+test("a late Plan decision retires the empty provisional batch before the planning request", () => {
+  const state = createState({
+    taskFlow: [{ id: 41, turnId: "turn-1", type: "user", content: "Please fix the bug" }],
+    conversationTurns: [{ id: "turn-1", userPrompt: "Please fix the bug", title: "Queued", mode: "edit",
+      intent: "execute", blockIds: [41], status: "planning", collaboration: { state: "active", assignments: [] } }],
+  });
+  const harness = createHarness(state);
+  applySubmitVisibleTurn(baseInput(state, harness, {
+    adoptExistingTurn: true, admittedUserBlockId: 41, effectiveRunIntent: "plan", effectiveDisplayIntent: "plan",
+    effectiveWorkflowMode: "plan", initialTurnStatus: "planning", shouldGrantExecutionConsentForTurn: false,
+  }));
+  assert.equal(state.conversationTurns.length, 1);
+  assert.equal(state.conversationTurns[0].intent, "plan");
+  assert.equal(state.conversationTurns[0].collaboration, undefined);
+});
+
 test("submit visible turn adopts the exact admitted Turn and consumes its exact source choice", () => {
   const admittedUserBlock = {
     id: 41,

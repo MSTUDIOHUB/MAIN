@@ -8,19 +8,29 @@ const paths = ["design/gameplay.md", "engine/gameplay.md", "config/balance.json"
 const storagePrefix = "canvas-native-fixture:";
 const reply = "# Encounter summary\n\nThe encounter starts with a supply check.";
 
-const test = base.extend<{ answerText: string; globalAnswer: boolean; appearance: "dark" | "light" | "black" }>({
+const test = base.extend<{ answerText: string; userPrompt: string; globalAnswer: boolean; appearance: "dark" | "light" | "black" }>({
+  userPrompt: ["Summarize the encounter", { option: true }],
   answerText: [reply, { option: true }],
   globalAnswer: [false, { option: true }],
   appearance: ["dark", { option: true }],
 });
 test.use({ viewport: { width: 1600, height: 960 } });
 
-test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
-  await page.addInitScript(({ studio, archive, globalScope, paths, storagePrefix, reply, globalAnswer, appearance }) => {
+async function expectCenteredInChat(card: Locator) {
+  const offset = await card.evaluate(element => {
+    const outer = element.closest(".main-conversation-body")!.getBoundingClientRect();
+    const inner = element.getBoundingClientRect();
+    return Math.abs(inner.left + inner.width / 2 - outer.left - outer.width / 2);
+  });
+  expect(offset).toBeLessThan(1);
+}
+
+test.beforeEach(async ({ page, answerText, userPrompt, globalAnswer, appearance }) => {
+  await page.addInitScript(({ studio, archive, globalScope, paths, storagePrefix, reply, userPrompt, globalAnswer, appearance }) => {
     const now = Date.now();
     const turn = {
       id: "canvas-test-reply", mode: "chat", status: "done", title: "Summarize the encounter",
-      userPrompt: "Summarize the encounter", summary: reply, blockIds: [1, 2], createdAt: now,
+      userPrompt, summary: reply, blockIds: [1, 2], createdAt: now,
     };
     const messages = [
       { id: 1, type: "user", turnId: turn.id, content: turn.userPrompt },
@@ -419,7 +429,7 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
         },
       },
     });
-  }, { studio, archive, globalScope, paths, storagePrefix, reply: answerText, globalAnswer, appearance });
+  }, { studio, archive, globalScope, paths, storagePrefix, reply: answerText, userPrompt, globalAnswer, appearance });
   await page.goto("/");
 });
 
@@ -663,11 +673,61 @@ test("keeps a Canvas draft and its exact file references when changing links and
 
   await files.getByRole("button", { name: "Preview file backlog.md", exact: true }).click();
   const preview = page.getByTestId("file-panel");
-  await expect(preview.getByText("Project backlog preview", { exact: true })).toBeVisible();
+  await expect(preview.getByRole("article").getByText(/Project backlog preview/)).toBeVisible();
   await expect(preview).toHaveCSS("position", "absolute");
   await preview.getByRole("button", { name: "Close file panel", exact: true }).click();
   await expect(preview).toHaveCount(0);
   await expect(note.getByText("2 linked files")).toBeVisible();
+});
+
+test("focused Canvas renders Markdown on the note and in its inspector while editing and quoting the source", async ({ page }, info) => {
+  const markdown = [
+    "### frame-custom.png",
+    "- **封面图**正常显示",
+    "- **字幕**使用 `Noto Sans SC`",
+    "",
+    "**模型观察说明**",
+    "",
+    "| 字段 | 值 |", "| --- | --- |", "| 字号 | 96px |",
+    "",
+    "```css", ".caption { font-size: 96px; }", "```",
+    "",
+    "![预览图](/canvas-note-preview.png)",
+  ].join("\n");
+  await selectSurface(page, "MAIN Canvas");
+  await page.getByTestId("canvas-focus-toggle").click();
+  await addNote(page, "Frame details", "Initial note");
+  const card = page.getByTestId("canvas-note-card");
+  const body = card.getByTestId("canvas-note-body");
+  const input = card.getByTestId("canvas-note-body-input");
+  await body.click();
+  await input.fill(markdown);
+  await input.blur();
+  await card.locator("h3").click();
+  const inspector = page.getByTestId("canvas-inspector");
+  await expect(inspector).toBeVisible();
+  for (const container of [inspector, body]) {
+    await expect(container.locator('[data-markdown-heading-level="3"]')).toHaveText("frame-custom.png");
+    await expect(container.locator("li strong")).toHaveText(["封面图", "字幕"]);
+    await expect(container.locator("li code")).toHaveText("Noto Sans SC");
+    await expect(container.getByRole("cell", { name: "96px" })).toHaveCount(1);
+    await expect(container.locator("img")).toHaveCount(0);
+    await expect(container).toContainText("预览图");
+    expect(await container.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  }
+  await inspector.screenshot({ path: info.outputPath("note-inspector.png"), animations: "disabled" });
+  await body.getByTestId("markdown-table-copy").click();
+  await expect(input).toHaveCount(0);
+  await body.locator("li strong").first().click();
+  await expect(input).toHaveValue(markdown);
+  await input.blur();
+  await page.setViewportSize({ width: 1080, height: 540 });
+  const preview = inspector.locator(".canvas-note-markdown");
+  await expect.poll(() => preview.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await preview.getByText("预览图").scrollIntoViewIfNeeded();
+  await expect(preview.getByText("预览图")).toBeInViewport();
+  await inspector.getByRole("button", { name: "Quote in chat" }).click();
+  await expect(page.getByTestId("composer-textarea")).toHaveValue(/\*\*封面图\*\*正常显示[\s\S]*`Noto Sans SC`/);
 });
 
 test("stores completed replies in the selected board and separates project and global boards", async ({ page }) => {
@@ -689,7 +749,9 @@ test("stores completed replies in the selected board and separates project and g
   await sessions.getByTestId("session-item-7201").click();
   await expect(sessions).toHaveCount(0);
   await page.getByTestId("assistant-final").getByRole("button", { name: "Add to canvas" }).click();
-  await expect(notes).toHaveText([/Encounter summary[\s\S]+The encounter starts with a supply check/]);
+  await expect(notes).toHaveCount(1);
+  await expect(notes.getByText("Encounter summary", { exact: true })).toHaveCount(1);
+  await expect(notes.getByTestId("canvas-note-body")).toHaveText("The encounter starts with a supply check.");
   await expect.poll(() => readFixtureBoard(page, studio)).toMatchObject({
     board: {
       nodes: [{
@@ -1259,6 +1321,7 @@ test.describe("visual replies", () => {
     await page.getByTestId("composer-textarea").fill("Notes about rate");
     await card.getByTitle("Move to reply").click();
     await expect(card).toContainText("Values");
+    await expectCenteredInChat(card);
     await card.getByTestId("open-canvas-answer").click();
     const view = page.getByTestId("canvas-answer-view");
     await expect(view).toHaveAttribute("data-view", "table");
@@ -1545,7 +1608,7 @@ test("creates local nodes and edits parameter bounds from the toolbar without in
   await toolbar.click();
   await page.getByRole("button", {name:"Choose file"}).click();
   await expect(dialog.getByLabel("Project-relative path")).toHaveValue("src/lib/canvasBoard.ts");
-  await dialog.getByLabel(/Add a review estimate/).check();
+  await dialog.getByLabel(/Add review estimate/).check();
   await dialog.getByRole("button", {name:"Analyze", exact:true}).click();
   await expect(page.getByTestId("impact-count")).toHaveText("2");
   await expect(page.getByTestId("compute-card")).toHaveCount(9);
@@ -2268,6 +2331,9 @@ test.describe("C# change review", () => {
     await expect(t("composer-textarea")).toHaveValue(/1 passed · 1 failed/);
     await expect(t("composer-textarea")).toHaveValue(/Module.Stop.*12 \(baseline\)/);
     await expect(t("composer-textarea")).not.toHaveValue(/Local assertion only/);
+    await t("review-handoff-fix").click();
+    await expect(t("composer-textarea")).toHaveValue(/1 passed · 1 failed[\s\S]*Please investigate and fix[\s\S]*Local assertion only/);
+    expect(await editorCalls(page)).toHaveLength(calls.length);
     expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
   });
 
@@ -2403,5 +2469,138 @@ test.describe("MFramework EditMode", () => {
     await t("review-metric").selectOption("failures");
     await expect(t("review-value")).toHaveText("0");
     expect(runs).toBe(1);
+  });
+});
+
+test.describe("Visualize native chart", () => {
+  test.use({ userPrompt: "/visualize Compare latency", answerText: [
+    "The new release cut the median latency.", "```json",
+    JSON.stringify({ view:"chart", title:"Request latency", type:"bar", unit:"ms", labels:["Jan","Feb","Mar"],
+      series:[{ name:"Median", values:[12,7,5] },{ name:"P95", values:[22,16,12] }] }), "```",
+  ].join("\n") });
+  test("selects data inline, quotes into a draft and persists the editable widget", async ({ page }, info) => {
+    const inline = page.getByTestId("visualize-inline");
+    const draft = page.getByTestId("composer-textarea");
+    await expect(inline).toBeVisible();
+    await expectCenteredInChat(inline);
+    await draft.fill("Explain the improvement");
+    await inline.getByRole("button", {name:"Line", exact:true}).click();
+    await inline.getByRole("button", {name:"P95", exact:true}).click();
+    await inline.getByRole("button", {name:/^Feb,/}).click();
+    await inline.screenshot({ path:info.outputPath("chart.png") });
+    await inline.getByTestId("visualize-quote").click();
+    await expect(draft).toHaveValue(/Explain the improvement[\s\S]*Selected point[\s\S]*Feb\s+7/);
+    await expect(draft).not.toHaveValue(/Jan|P95|Mar/);
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+    await inline.getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    await expect(view.getByTestId("visualize-chart")).toHaveAttribute("data-chart-type", "line");
+    await view.getByTestId("open-full-canvas").click();
+    const board = page.getByTestId("visualize-board");
+    await expect(board.getByRole("button", {name:/^Feb,/})).toHaveAttribute("aria-pressed", "true");
+    await board.getByRole("button", {name:/^Mar,/}).click();
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes[0]?.visualizeState?.chartIndex).toBe("2");
+    await page.reload();
+    await expect(board.getByRole("button", {name:/^Mar,/})).toHaveAttribute("aria-pressed", "true");
+    await board.getByRole("button",{name:"Edit source"}).click();
+    await expect(page.getByTestId("canvas-note-body-input")).toHaveValue(/present_canvas/);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+  });
+});
+
+const visualHTML = [
+  '<label>Items <input id="n" type="range" min="1" max="20" value="2"></label><output id="result"></output><b id="status"></b>',
+  '<script>const n=document.getElementById("n");function show(){document.getElementById("status").textContent=n.value>2?"over":"ok";document.getElementById("result").textContent=(n.value*3)+" ms / "+[typeof fetch,typeof window.__TAURI_INTERNALS__,typeof parent,typeof localStorage,typeof postMessage].join(",")} n.addEventListener("input",show);show()</script>',
+].join("\n");
+test.describe("Visualize custom controls", () => {
+  test.use({ userPrompt:"/可视化 试算", appearance: "light", answerText: ["## Frame budget","```html",visualHTML,"```"].join("\n") });
+  test("uses isolated JS to update a control and saves values across reload", async ({ page }, info) => {
+    const inline = page.getByTestId("visualize-inline");
+    const frame = inline.frameLocator("iframe");
+    await expect(inline.getByTestId("visualize-custom")).toHaveAttribute("data-ready", "true", {timeout:12000});
+    await expect(inline.locator("iframe")).toHaveAttribute("sandbox","allow-scripts");
+    expect(await inline.locator("iframe").evaluate(el => (el as HTMLIFrameElement).contentDocument)).toBeNull();
+    await expect(frame.locator("#result")).toHaveText("6 ms / undefined,undefined,undefined,undefined,undefined");
+    await frame.getByRole("slider").press("ArrowRight");
+    await expect(frame.locator("#result")).toContainText("9 ms");
+    await inline.screenshot({ path:info.outputPath("custom.png") });
+    await inline.getByTestId("visualize-quote").click();
+    const draft = page.getByTestId("composer-textarea");
+    await expect(draft).toHaveValue(/n = "3"[\s\S]*9 ms[\s\S]*status = "over"/);
+    await expect(draft).not.toHaveValue(/script|TAURI/);
+    await inline.getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    await expect(view.frameLocator("iframe").locator("#result")).toContainText("9 ms");
+    await view.getByTestId("open-full-canvas").click();
+    const pinned = page.getByTestId("visualize-board").frameLocator("iframe");
+    await expect(pinned.locator("#result")).toContainText("9 ms");
+    await pinned.getByRole("slider").press("ArrowRight");
+    await expect.poll(async () => (await readFixtureBoard(page,studio))?.board.nodes[0]?.visualizeState?.n).toBe("4");
+    await page.reload();
+    await expect(pinned.locator("#result")).toContainText("12 ms");
+    await page.getByTestId("visualize-board").getByRole("button", { name:"Quote result" }).click();
+    await expect(draft).toHaveValue(/12 ms/);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+  });
+});
+test.describe("Visualize ordinary HTML", () => {
+  test.use({ answerText: ["```html",visualHTML,"```"].join("\n") });
+  test("keeps an ordinary HTML example as text", async ({ page }) => {
+    await expect(page.getByTestId("assistant-final").locator("code").filter({ hasText:"getElementById" }).first()).toBeVisible();
+    await expect(page.getByTestId("visualize-custom")).toHaveCount(0);
+  });
+});
+for (const [kind, content] of [["timeout", "<script>while(true){}</script>"],["markup", '<img src="https://forbidden.invalid/demo" onerror="alert(1)">']]) {
+  test.describe("Visualize failure " + kind, () => {
+    test.use({ answerText:["```present_visual","<div>Demo</div>",content,"```"].join("\n") });
+    test("stops unsafe or stuck content and keeps source accessible", async ({page}) => {
+      const requests: string[] = [];
+      page.on("request", req => { if (req.url().includes("forbidden.invalid")) requests.push(req.url()); });
+      const feedback = page.getByTestId("visualize-custom").getByRole("alert");
+      await expect(feedback).toContainText(kind === "timeout" ? "Time limit" : "Cannot run", {timeout:12000});
+      await feedback.getByText("View source").click();
+      await expect(feedback.locator("pre")).toContainText(content);
+      await page.getByTestId("composer-textarea").fill("Next task");
+      expect(requests).toEqual([]);
+    });
+  });
+}
+
+test.describe("Visualize inline calculations", () => {
+  test.use({ userPrompt:"/visualize Adjust the batch size", appearance:"black", viewport:{width:895,height:760}, answerText:[
+    "```present_canvas", JSON.stringify({ view:"compute", title:"Frame budget", nodes:[
+      {id:"n",kind:"parameter",title:"Enemies",min:1,max:20,step:1,value:5},
+      {id:"c",kind:"constant",title:"Unit cost",value:3,unit:"ms"},
+      {id:"t",kind:"calculate",title:"Total",op:"multiply",left:"n",right:"c",unit:"ms"},
+      {id:"ok",kind:"check",title:"Within budget",input:"t",op:"lte",threshold:16},
+    ] }), "```",
+  ].join("\n") });
+  test("does local math without a model request and transfers edited values to full canvas", async ({ page }) => {
+    const inline = page.getByTestId("visualize-inline");
+    const slider = inline.getByRole("slider",{name:"Enemies"});
+    await expect(inline).toContainText("15 ms");
+    await slider.press("ArrowRight");
+    await expect(inline).toContainText("18 ms");
+    await expect(inline).toContainText("Fail");
+    await inline.getByTestId("visualize-quote").click();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/18 ms/);
+    await inline.getByRole("button",{name:"Reset preview"}).click();
+    await expect(inline).toContainText("15 ms");
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/18 ms/);
+    await slider.press("ArrowLeft");
+    await inline.getByTestId("open-canvas-answer").click();
+    await page.getByTestId("open-full-canvas").click();
+    await expect(page.locator('[data-kind="calculate"]').getByTestId("compute-output")).toHaveText("12 ms");
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+  });
+});
+
+test.describe("Visualize incomplete model response", () => {
+  test.use({ userPrompt:"/visualize Frame time", answerText: ["```present_visual","<div>Unfinished</div><script>while(true){}"].join("\n") });
+  test("keeps truncated code visible and suggests a smaller native response", async ({page}) => {
+    await expect(page.getByTestId("assistant-final").locator("code")).toContainText("Unfinished");
+    await expect(page.getByTestId("visualize-incomplete")).toContainText("/visualize");
+    await expect(page.getByTestId("visualize-inline")).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
   });
 });

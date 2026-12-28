@@ -59,11 +59,14 @@ mutation-adjacent revalidation 能显著缩窄 symlink/rename 竞态窗口，但
 
 Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下文的 `inspect_shell_command()` 继续拒绝绝对路径。在默认权限和自动审查下，已绑定工作区的预检与执行复用同一解析器，仅允许经 canonical containment 确认的工作区内绝对 argv 路径，包括根目录本身。命令原文不被重写，这项路径判断也不代替 allow/ask/deny 审批。以下形式会被拒绝。
 
-- NUL、多行、未闭合引号或不完整转义。
+- NUL、引号外换行、反斜杠续行、未闭合引号或不完整转义。只有带引号的参数可包含换行。
+- 未加引号的 `*`、`?`、`[` 路径模式。命令位置的 `[ … ]` 和 `[[ … ]]` 条件测试单独报告为 `BracketTest`，同样拒绝执行。
 - 命令替换、变量展开、后台执行和不支持的控制操作符。
 - 嵌套 shell、`eval` / `source`、命令内 `cd` / `pushd` / `popd`。
 - 未绑定或位于工作区外的绝对 argv 路径、home 展开、`..` 路径逃逸。
 - heredoc、进程替换、任意描述符操作等危险重定向。
+
+[工具说明](../src/lib/toolSchemas.ts)在调用前给出可用写法。查工作区路径用 `glob_search(pattern)`，每次传一个相对模式。搜索内容用 `grep_search(query, path?)`。Shell 检查单个文件可用 `test -f src/a.ts`。需要程序匹配模式时，用 `find src -name '*.ts'` 或 `grep -r --include='*.ts' 'TODO' src`。引号使程序收到模式原文，`ls '*.ts'` 不会列出匹配文件。
 
 普通重定向目标须为工作区相对路径。标准输出和标准错误之间的复制（如 `2>&1`）以及当前平台的空设备（Unix 的 `/dev/null`、Windows 的 `NUL`）有专门处理。Unix 的 `NUL` 仍是普通工作区文件。允许一种重定向不代表管道能证明上游测试成功。
 

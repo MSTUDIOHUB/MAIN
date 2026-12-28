@@ -95,6 +95,11 @@ const CHECKPOINT_PROJECTION_ATTEMPTS = 3;
 // exact Session's append and publication form one writer boundary.
 const checkpointWriters = createKeyedAsyncQueue();
 
+/** A queue edit changes the same Session snapshot as an in-flight checkpoint. */
+export function withRuntimeV2SessionWriter<T>(sessionKey: string, write: () => Promise<T>): Promise<T> {
+  return checkpointWriters.run(sessionKey, write);
+}
+
 /**
  * Store-side CAS port. Runtime v2 itself never sees Zustand, Session records,
  * or IPC; this adapter persists each ledger append before the controller can
@@ -519,8 +524,8 @@ export function createRuntimeV2CheckpointPort(
   };
   return {
     ...port,
-    append: (request) => checkpointWriters.run(request.owner.sessionKey, () => port.append(request)),
-    commitEmergencyTerminal: (request) => checkpointWriters.run(request.owner.sessionKey, () => port.commitEmergencyTerminal(request)),
+    append: (request) => withRuntimeV2SessionWriter(request.owner.sessionKey, () => port.append(request)),
+    commitEmergencyTerminal: (request) => withRuntimeV2SessionWriter(request.owner.sessionKey, () => port.commitEmergencyTerminal(request)),
   };
 }
 

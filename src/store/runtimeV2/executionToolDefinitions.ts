@@ -130,7 +130,7 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
   function: {
     name: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
     description:
-      "Share the full progress checklist. Each update replaces the list and includes every item's title and status.",
+      "Replace the full checklist (1–10 items, title and status required). Paths are optional and workspace-relative only. Use directories only for kind=inspect. Use targets for specific files. Omit paths for external work.",
     parameters: {
       type: "object",
       properties: {
@@ -141,17 +141,17 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
           items: {
             type: "object",
             properties: {
-              id: { type: "string", description: "Stable task ID such as task-1." },
+              id: { type: "string", description: "Unique stable task ID such as task-1." },
               title: { type: "string", description: "Short imperative task title (2-8 words) in the user's language." },
               kind: { type: "string", enum: ["inspect", "change", "compile", "verify"], description: "For automatic progress, distinguish file reads, edits, compilation and validation." },
               targets: { type: "array", maxItems: 24, items: { type: "string", maxLength: 520 },
                 description: "Workspace-relative files for a read/edit, not directories. Link generated outputs to a command. Never grants permission." },
               directories: { type: "array", maxItems: 24, items: { type: "string", maxLength: 520 },
-                description: "Optional inspection scopes. Add the specific files in targets once known. Reading a sample proves partial coverage only." },
+                description: "Only for kind=inspect. Relative subdirectories, without . or .. entries. Reading a sample proves partial coverage only." },
               reason: { type: "string", maxLength: 360,
-                description: "Brief explanation of blocked, failed or skipped work. For no_change explain why inspected targets need no edit." },
+                description: "Explain blocked, failed or skipped work. no_change requires kind=change, inspected file targets and a reason." },
               evidence_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 12,
-                description: "Link one or more actual run_command receipt IDs from the current checklist context. For display only. Omit command and cwd." },
+                description: "For command steps only. Distinct run_command receipt IDs (e.g. E1) from the current context. Omit command and cwd. For display only." },
               command: { type: "string", maxLength: 4096,
                 description: "Exact single command with its cwd. Never abbreviate or combine separate invocations. Prefer evidence_ids for executed steps." },
               cwd: { type: "string", maxLength: 400, description: "Workspace-relative directory for command, default workspace root." },

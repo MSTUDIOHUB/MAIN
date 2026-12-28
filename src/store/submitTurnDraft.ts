@@ -1,5 +1,6 @@
 import type { AttachedFile } from "../lib/attachments";
 import { normalizeAttachedFile } from "../lib/attachments";
+import { activeCollaboration } from "../lib/sessionCollaboration";
 import {
   resolveSubmitExistingTurnAdoptionDecision,
   resolveSubmitTurnTitleDecision,
@@ -9,8 +10,7 @@ import {
 import type { TaskBlock } from "../lib/taskTypes";
 import {
   normalizeTurnInputContextSignals,
-  resolveEffectiveSubagentDelegationPreference,
-  resolveEffectiveSubagentRequirement,
+  resolveTurnSubagentIntent,
   type SubagentDelegationPreference,
   type TurnInputContextSignals,
 } from "../lib/turnIntake";
@@ -95,23 +95,6 @@ export function prepareSubmitTurnDraft(input: PrepareSubmitTurnDraftInput): Subm
         : availableNewTurnId || input.createTurnId?.() || `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const uiDisplayTurnId = input.uiParentTurnId || turnId;
   const currentImages = input.images || [];
-  const submittedTurnInputContextSignals = normalizeTurnInputContextSignals({
-    imageParts: currentImages.length,
-    mentionedFilePaths: input.mentionSnapshot,
-    attachedFilePaths: input.attachedFilesSnapshot.map((file) => {
-      const attachment = normalizeAttachedFile(file);
-      return attachment.sourcePath || attachment.path;
-    }),
-    subagentPreference: resolveEffectiveSubagentDelegationPreference({
-      rawUserInput: input.text,
-      defaultPreference: input.subagentPreference ??
-        (input.preferSubagents ? "preferred" : "unspecified"),
-    }),
-    subagentRequirement: resolveEffectiveSubagentRequirement({
-      rawUserInput: input.text,
-    }),
-    diagnosisRequirement: input.diagnosisRequirement,
-  });
   const inheritedTurnRuntimeCheckpoint =
     (input.reuseCurrentTurn || adoptionDecision.kind === "adopted")
       ? normalizeTurnRuntimeCheckpoint(
@@ -126,9 +109,28 @@ export function prepareSubmitTurnDraft(input: PrepareSubmitTurnDraftInput): Subm
           },
         )
       : null;
-  const turnInputContextSignals = inheritedTurnRuntimeCheckpoint
-    ? inheritedTurnRuntimeCheckpoint.input.admittedUserContext
-    : submittedTurnInputContextSignals;
+  const inherited = inheritedTurnRuntimeCheckpoint?.input.admittedUserContext;
+  // Session coordination is selected on the admitted Turn. It supersedes
+  // the separate subagent preference, including one from a previous plan.
+  const { subagentPreference, subagentRequirement } = activeCollaboration(input, turnId)
+    ? { subagentPreference: "unspecified" as const, subagentRequirement: "optional" as const }
+    : inherited ?? resolveTurnSubagentIntent({
+        rawUserInput: input.text,
+        defaultPreference: input.subagentPreference ?? (input.preferSubagents ? "preferred" : "unspecified"),
+      });
+  const turnInputContextSignals = normalizeTurnInputContextSignals({
+    ...(inherited ?? {
+      imageParts: currentImages.length,
+      mentionedFilePaths: input.mentionSnapshot,
+      attachedFilePaths: input.attachedFilesSnapshot.map((file) => {
+        const attachment = normalizeAttachedFile(file);
+        return attachment.sourcePath || attachment.path;
+      }),
+      diagnosisRequirement: input.diagnosisRequirement,
+    }),
+    subagentPreference,
+    subagentRequirement,
+  });
   const userContextItems = buildUserContextItems({
     contextMentions: input.mentionSnapshot,
     attachedFiles: input.attachedFilesSnapshot,

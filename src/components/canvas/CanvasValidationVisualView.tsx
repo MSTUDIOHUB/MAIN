@@ -9,7 +9,9 @@ import {
   peekCachedValidationImage,
   type ValidationImageLoadResult,
 } from "../../lib/validationVisualImageCache";
-import { IconColumns, IconExpand, IconImageIcon, IconPlus } from "../Icons";
+import { IconColumns, IconEdit, IconImageIcon } from "../Icons";
+import MarkdownRenderer from "../MarkdownRenderer";
+import CanvasValidationImage, { type FrameAnnotations } from "./CanvasValidationImage";
 import "./CanvasValidationVisualView.css";
 
 interface CanvasValidationVisualViewProps {
@@ -20,13 +22,11 @@ interface CanvasValidationVisualViewProps {
   workspace?: string;
   onPreviewFile: (path: string, line?: number) => void;
   onResolvedUrlsChange?: (urls: Readonly<Record<string, string>>) => void;
+  annotations: ReadonlyMap<string, FrameAnnotations>;
+  onAnnotationChange: (frameId: string, draft: FrameAnnotations) => void;
 }
 
 type ViewMode = "single" | "compare";
-
-const MIN_ZOOM = 0.5;
-const MAX_ZOOM = 3;
-const ZOOM_STEP = 0.25;
 
 export default function CanvasValidationVisualView({
   answer,
@@ -36,13 +36,14 @@ export default function CanvasValidationVisualView({
   workspace,
   onPreviewFile,
   onResolvedUrlsChange,
+  annotations,
+  onAnnotationChange,
 }: CanvasValidationVisualViewProps) {
   const zh = language === "zh";
   const frames = answer.frames;
   const safeIndex = Math.min(Math.max(0, selectedIndex), Math.max(0, frames.length - 1));
   const activeFrame = frames[safeIndex];
   const [mode, setMode] = useState<ViewMode>("single");
-  const [zoom, setZoom] = useState<number | "fit">("fit");
   const [compareLeftIndex, setCompareLeftIndex] = useState<number>(() => Math.max(0, frames.length - 2));
   const [compareRightIndex, setCompareRightIndex] = useState<number>(() => Math.max(0, frames.length - 1));
   const [diskResults, setDiskResults] = useState<Record<string, ValidationImageLoadResult>>({});
@@ -53,9 +54,12 @@ export default function CanvasValidationVisualView({
     if (frames.length < 2 && mode === "compare") {
       setMode("single");
     }
-    setCompareRightIndex((current) => (current < frames.length ? current : Math.max(0, frames.length - 1)));
+    setCompareRightIndex((current) => {
+      if (mode === "compare" && safeIndex !== compareLeftIndex) return safeIndex;
+      return current < frames.length ? current : Math.max(0, frames.length - 1);
+    });
     setCompareLeftIndex((current) => (current < frames.length ? current : Math.max(0, frames.length - 2)));
-  }, [frames.length, mode]);
+  }, [frames.length, mode, safeIndex, compareLeftIndex]);
 
   useEffect(() => {
     let active = true;
@@ -115,7 +119,19 @@ export default function CanvasValidationVisualView({
   const leftMedia = resolveFrameImage(leftFrame);
   const rightMedia = resolveFrameImage(rightFrame);
 
-  const zoomPercent = zoom === "fit" ? (zh ? "适应" : "Fit") : `${Math.round(zoom * 100)}%`;
+  function selectCompareRight(index: number) {
+    if (index === compareLeftIndex) setCompareLeftIndex(compareRightIndex);
+    setCompareRightIndex(index);
+    onSelectIndex(index);
+  }
+
+  function frameEditor(frame: CanvasValidationVisualFrame, src: string, index: number) {
+    return <CanvasValidationImage key={frame.id} src={src} title={frame.evidence.title} language={language}
+      draft={annotations.get(frame.id)} onChange={draft => {
+        if (index !== safeIndex) onSelectIndex(index);
+        onAnnotationChange(frame.id, draft);
+      }} />;
+  }
 
   return (
     <div className="canvas-vv-root" data-testid="canvas-validation-visual-view">
@@ -128,7 +144,8 @@ export default function CanvasValidationVisualView({
           >
             {frames.map((frame, index) => {
               const thumb = frame.thumbnailDataUrl || resolvedUrls[frame.id];
-              const isSelected = index === safeIndex && mode === "single";
+              const isSelected = index === safeIndex;
+              const count = annotations.get(frame.id)?.items.length ?? 0;
               return (
                 <button
                   key={frame.id}
@@ -136,14 +153,15 @@ export default function CanvasValidationVisualView({
                   className="canvas-vv-frame-btn"
                   data-testid="canvas-vv-frame-tab"
                   aria-pressed={isSelected}
-                  onClick={() => {
-                    onSelectIndex(index);
-                    if (mode === "compare") setCompareRightIndex(index);
-                  }}
+                  onClick={() => onSelectIndex(index)}
                 >
                   {thumb && <img src={thumb} alt="" className="canvas-vv-frame-thumb" />}
                   <span className="canvas-vv-frame-dot" data-status={frame.evidence.status} aria-hidden="true" />
                   <span className="canvas-vv-frame-title">#{index + 1} {frame.evidence.title}</span>
+                  {count > 0 && <span className="canvas-vv-note-count" data-testid="canvas-vv-note-count"
+                    aria-label={zh ? `${count} 条批注` : `${count} annotations`}>
+                    <IconEdit className="size-3" aria-hidden="true" />{count}
+                  </span>}
                 </button>
               );
             })}
@@ -182,7 +200,11 @@ export default function CanvasValidationVisualView({
               frame: leftFrame,
               media: leftMedia,
               value: compareLeftIndex,
-              onChange: setCompareLeftIndex,
+              onChange: (index: number) => {
+                if (index === compareRightIndex) setCompareRightIndex(compareLeftIndex);
+                setCompareLeftIndex(index);
+                onSelectIndex(index);
+              },
             },
             {
               key: "right",
@@ -191,17 +213,16 @@ export default function CanvasValidationVisualView({
               frame: rightFrame,
               media: rightMedia,
               value: compareRightIndex,
-              onChange: (idx: number) => {
-                setCompareRightIndex(idx);
-                onSelectIndex(idx);
-              },
+              onChange: selectCompareRight,
             },
           ].map((pane) => {
             const paneStatus = validationVisualStatusLabel(pane.frame.evidence.status, language);
             return (
-              <section key={pane.key} className="canvas-vv-compare-pane">
+              <section key={pane.key} className="canvas-vv-compare-pane" aria-labelledby={pane.selectId + "-label"}
+                data-current={pane.value === safeIndex || undefined}
+                data-testid={`canvas-vv-compare-${pane.key}`}>
                 <div className="canvas-vv-compare-head">
-                  <label htmlFor={pane.selectId}>{pane.label}</label>
+                  <label id={pane.selectId + "-label"} htmlFor={pane.selectId}>{pane.label}</label>
                   <select
                     id={pane.selectId}
                     value={pane.value}
@@ -217,15 +238,13 @@ export default function CanvasValidationVisualView({
                     {paneStatus}
                   </span>
                 </div>
-                <div className="canvas-vv-compare-media">
-                  {pane.media.src ? (
-                    <img src={pane.media.src} alt={pane.frame.evidence.title} />
-                  ) : (
+                {pane.media.src ? frameEditor(pane.frame, pane.media.src, pane.value) : (
+                  <div className="canvas-vv-compare-media">
                     <span className="canvas-vv-empty">
                       {zh ? "原图已清理，暂无缩略图" : "Image unavailable"}
                     </span>
-                  )}
-                </div>
+                  </div>
+                )}
                 {(pane.frame.evidence.summary || pane.frame.evidence.diagnostics?.length) && (
                   <div className="canvas-vv-compare-summary">
                     {pane.frame.evidence.summary && <span>{pane.frame.evidence.summary}</span>}
@@ -261,46 +280,11 @@ export default function CanvasValidationVisualView({
               )}
             </div>
 
-            <div className="canvas-vv-viewport">
-              {activeMedia.src ? (
-                <img
-                  src={activeMedia.src}
-                  alt={activeFrame.evidence.title}
-                  className="canvas-vv-stage-img"
-                  data-testid="canvas-vv-stage-image"
-                  data-zoomed={zoom !== "fit" || undefined}
-                  style={zoom === "fit" ? undefined : { width: `${zoom * 100}%` }}
-                />
-              ) : (
+            {activeMedia.src ? frameEditor(activeFrame, activeMedia.src, safeIndex) : (
+              <div className="canvas-vv-viewport">
                 <p className="canvas-vv-empty">
                   {zh ? "原始截图文件已清理，且此历史记录未保存缩略图。" : "The temporary screenshot file was cleared and no thumbnail is stored."}
                 </p>
-              )}
-            </div>
-
-            {activeMedia.src && (
-              <div className="canvas-answer-zoom">
-                <button
-                  type="button"
-                  title={zh ? "缩小" : "Zoom out"}
-                  onClick={() => setZoom((current) => Math.max(MIN_ZOOM, Number(((current === "fit" ? 1 : current) - ZOOM_STEP).toFixed(2))))}
-                >
-                  −
-                </button>
-                <button
-                  type="button"
-                  title={zh ? "适应画幅 / 100%" : "Toggle Fit / 100%"}
-                  onClick={() => setZoom((current) => (current === "fit" ? 1 : "fit"))}
-                >
-                  {zoom === "fit" ? <IconExpand className="size-3.5" /> : zoomPercent}
-                </button>
-                <button
-                  type="button"
-                  title={zh ? "放大" : "Zoom in"}
-                  onClick={() => setZoom((current) => Math.min(MAX_ZOOM, Number(((current === "fit" ? 1 : current) + ZOOM_STEP).toFixed(2))))}
-                >
-                  <IconPlus className="size-3.5" />
-                </button>
               </div>
             )}
           </div>
@@ -363,7 +347,9 @@ export default function CanvasValidationVisualView({
                 <p className="canvas-vv-panel-note">
                   {zh ? "来自本回合助手回复，与上方客观回执分开展示" : "From this turn's assistant reply, shown separately from runtime receipts"}
                 </p>
-                <p className="canvas-vv-observation">{activeFrame.modelObservation}</p>
+                <div className="canvas-vv-observation">
+                  <MarkdownRenderer content={activeFrame.modelObservation} presentation="observation" baseFontSize={12.5} />
+                </div>
               </section>
             )}
           </aside>

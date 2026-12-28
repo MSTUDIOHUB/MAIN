@@ -5,6 +5,8 @@ import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { isRuntimeV2ProviderAnswerHandoff } from "../../lib/runtime-v2/providerAnswer";
 import { CANVAS_ANSWER_INSTRUCTION } from "../../lib/canvasAnswerInstruction";
+import { hasVisualizePrefix } from "../../lib/visualizeCommand";
+import { VISUALIZE_INSTRUCTION } from "../../lib/visualizeInstruction";
 import { describeNetworkReadForPrompt } from "../../lib/networkRead";
 import { isChatContext, isReadOnlyContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import { renderKnowledgeContextAnchor } from "../../lib/knowledgeReferences";
@@ -19,10 +21,10 @@ import {
   skillCatalogContextCharBudget,
 } from "../../lib/agentSkills";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
-import { extractExactReadFileWindow } from "../../lib/readFileWindow";
+import { approvedPlanReads } from "./executionPlanRead";
 import { conversationText, conversationContent, currentTurnUserMessage } from "./executionUserMessage";
+import { collaborationRole } from "./sessionCollaborationTools";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
-import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { approvedContinuationSkillHistory } from "./executionSkillHistory";
 import { mainSkillCatalogQuery } from "./skillCatalogQuery";
 import {
@@ -48,13 +50,8 @@ export { upsertRuntimeV2ContextAnchor } from "./executionProviderAnchors";
 
 /** Restore actual receipts, never execute tools to reconstruct context. */
 export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionState, aggregate: TurnAggregateV1): void {
-  const plan = aggregate.workPlan?.status === "approved" ? aggregate.sealedWorkPlan : null;
-  const approval = plan ? [...aggregate.events].reverse().find(event =>
-    event.type === "work_plan.approved" && event.workPlan.id === plan.id &&
-    event.workPlan.revision === plan.revision && event.workPlan.digest === plan.digest
-  ) : null;
-  const planTargets = plan?.draft.steps.flatMap(step => step.targets) || [];
-  const planBasis = new Set(plan?.draft.steps.flatMap(step => step.basis));
+  const planReads = approvedPlanReads(aggregate);
+  const approval = planReads?.approval;
   const commands = new Map(aggregate.events.flatMap(event => event.type === "command.scheduled" ? [[event.command.idempotencyKey, event.command] as const] : []));
   const results = new Map(aggregate.events.flatMap(event => {
     if (event.type === "command.completed" && event.failureReasonCode === EFFECT_OUTCOME_UNKNOWN) {
@@ -72,19 +69,9 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
     if (!approval || event.sequence >= approval.sequence) {
       return [[id, content || event.presentation?.message || "Tool completed without a model receipt."] as const];
     }
-    if (event.type !== "tool.completed" || event.status !== "succeeded" || !content) return [];
-    if (command?.payload.toolName !== "read_file") return [];
-    const source = event.evidence.find(item => item.kind === "source" && item.version && (
-      planBasis.has(item.id) || planTargets.some(path => workspacePathsReferToSameFile(path, item.target))
-    ));
-    if (!source) return [];
-    // Old Plan receipts wrap the exact read in a display heading. Strip only
-    // the heading bound to this committed source and validate the inner window.
-    const header = `[${source.id}] ${source.target}\n`;
-    const body = content.startsWith(header) ? content.slice(header.length) : content;
-    const exact = extractExactReadFileWindow(body);
-    return exact?.metadata.contentVersion === source.version &&
-      workspacePathsReferToSameFile(exact.metadata.path, source.target) ? [[id, body] as const] : [];
+    if (event.type !== "tool.completed" || command?.payload.toolName !== "read_file") return [];
+    const body = planReads.receipt(event)?.modelContent;
+    return body ? [[id, body] as const] : [];
   }));
   const pendingCallIds = new Set((aggregate.pendingToolCalls ?? []).map(call => call.id));
   const hasGuidance = aggregate.events.some(event => event.type === "guidance.admitted");
@@ -533,10 +520,11 @@ export {
 export { pruneAlternativeRecoveryStaleExamplesAndFeedback } from "./executionProviderFeedback";
 export { materializedRuntimeV2SourceCoverage } from "./executionProviderSourceCoverage";
 
-function systemInstruction(input: RuntimeV2ExecutionPortsInput, includeTopology = true): string {
+function systemInstruction(input: RuntimeV2ExecutionPortsInput, userPrompt: string, sessionCollaboration: boolean, includeTopology = true): string {
   const workspace = input.context.runWorkspace || "未绑定工作区";
   const language = buildRuntimeLanguageDirective(input.context.phaseLanguage);
-  const canvas = input.context.semanticIntent?.answerFormat === "canvas" ? CANVAS_ANSWER_INSTRUCTION : "";
+  const canvas = hasVisualizePrefix(userPrompt) ? VISUALIZE_INSTRUCTION
+    : input.context.semanticIntent?.answerFormat === "canvas" ? CANVAS_ANSWER_INSTRUCTION : "";
   const readOnlyTurn =
     input.context.runtimeRunIntent === "respond" ||
     input.context.runtimeRunIntent === "discuss" ||
@@ -596,7 +584,7 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput, includeTopology 
   // Optional delegation belongs to the current tool surface. Cached system
   // history outlives a child and can also be used when no slot is available.
   const signals = input.context.turnInputContextSignals;
-  const collaborationGuidance = !readOnlyTurn &&
+  const collaborationGuidance = !readOnlyTurn && !sessionCollaboration &&
       (signals?.subagentPreference === "forbidden" || signals?.subagentRequirement === "required")
     ? buildSubagentDelegationGuidance({
         preference: signals.subagentPreference,
@@ -709,7 +697,8 @@ function baseProviderHistory(
     if (suppliedHistory.length) history.splice(0, history.length, ...suppliedHistory.map((message) => ({ ...message, content: conversationContent(message.content) })));
   }
   const original = String(turn?.userPrompt || "");
-  const user = currentTurnUserMessage(state, input.context.turnId, original, !isReadOnlyContext(input));
+  const sessionCollaboration = !!collaborationRole(input);
+  const user = currentTurnUserMessage(state, input.context.turnId, original, !isReadOnlyContext(input), sessionCollaboration);
   // A worker may have the complete parent instruction as its context.
   // Highlight only an exact span of that instruction, never a generated
   // replacement. Keep the original request, restrictions and ownership intact.
@@ -719,7 +708,7 @@ function baseProviderHistory(
     typeof user.content === "string" && user.content.includes(assignment)
     ? { ...user, content: user.content + "\n[Assigned task excerpt]\n" + JSON.stringify(assignment) } : user;
   live.messages.push(
-    { role: "system", content: systemInstruction(input) },
+    { role: "system", content: systemInstruction(input, original, sessionCollaboration) },
     ...history,
     scoped,
     ...(continuation ? approvedContinuationSkillHistory(continuation, state.runtimeV2Checkpoints || {}, preloadedContext) : []),

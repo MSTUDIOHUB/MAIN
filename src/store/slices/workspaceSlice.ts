@@ -16,6 +16,7 @@ export interface WorkspaceSlice {
   contextMentions: string[];
   attachedFiles: AttachedFile[];
   selectedMainModeKey: MainModeKey;
+  lockedComposerIntent: MainIntentShortcut | null;
   lockedComposerCommand: ComposerCommandSelection | null;
   workspaceContentVersion: number;
 
@@ -58,6 +59,7 @@ export const createWorkspaceSlice = (set: any): WorkspaceSlice => ({
   contextMentions: [],
   attachedFiles: [],
   selectedMainModeKey: "main_mode",
+  lockedComposerIntent: null,
   lockedComposerCommand: null,
   workspaceContentVersion: 1,
 
@@ -101,12 +103,14 @@ export const createWorkspaceSlice = (set: any): WorkspaceSlice => ({
   })),
   setLockedComposerIntent: (intent) => set((state: WorkspaceSlice) => ({
     lockedComposerIntent: intent,
-    ...(intent && state.lockedComposerCommand?.mode === "rules" ? { lockedComposerCommand: null } : {}),
+    ...(intent && (state.lockedComposerCommand?.mode === "rules" ||
+      intent === "plan" && state.lockedComposerCommand?.mode === "collaborate") ? { lockedComposerCommand: null } : {}),
   })),
-  setLockedComposerCommand: (mode) => set({
+  setLockedComposerCommand: (mode) => set((state: WorkspaceSlice) => ({
     lockedComposerCommand: mode ? { mode } : null,
-    ...(mode === "rules" ? { lockedComposerIntent: null } : {}),
-  }),
+    ...(mode === "rules" || mode === "collaborate" && state.lockedComposerIntent === "plan"
+      ? { lockedComposerIntent: null } : {}),
+  })),
   bumpWorkspaceContentVersion: () => set((state: any) => ({
     workspaceContentVersion: state.workspaceContentVersion + 1,
   })),

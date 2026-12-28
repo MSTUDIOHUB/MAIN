@@ -3,7 +3,7 @@ import { admittedSessionRun, captureSessionCaller, managedCaller, isCompleteSess
   sessionRequiresHydration, staleCaller, staleTarget, type ManagedSessionCaller, type MainControlRequest, type SessionRunTarget } from "./managedSessionControl";
 import { isStoredSessionRecord } from "../lib/sessionTypes";
 import { logCollaboration } from "../lib/sessionCollaborationLog";
-import { activeCollaboration, newSessionCollaboration } from "../lib/sessionCollaboration";
+import { activeCollaboration, newSessionCollaboration, planningSessionTurn } from "../lib/sessionCollaboration";
 import { stopCollaborationForTurn } from "./sessionCollaborationStop";
 import { continueSessionCollaboration, restoredCollaboration, type CollaborationResume } from "./sessionCollaborationRecovery";
 import { archiveEditedCancellation } from "./interruptedMessage";
@@ -203,7 +203,7 @@ import {
   normalizeRuntimeV2EmergencyTerminalEnvelopeMap,
   type RuntimeV2EmergencyTerminalEnvelopeMap,
 } from "../lib/runtime-v2/emergencyTerminal";
-import { createRuntimeV2CheckpointPort } from "./runtimeV2/checkpointPort";
+import { createRuntimeV2CheckpointPort, withRuntimeV2SessionWriter } from "./runtimeV2/checkpointPort";
 import { RUNTIME_V2_EVENT_SCHEMA_VERSION } from "../lib/runtime-v2/contracts";
 import { recoverRuntimeV2TerminalCheckpoint, runtimeV2CompletedTurnElapsedSeconds, runtimeV2TerminalProjection } from "../lib/runtime-v2/terminal";
 import { localizedRuntimeV2FinalProjection } from "./runtimeV2/projectionTerminal";
@@ -415,6 +415,7 @@ import {
 } from "./slices/workspaceSlice";
 import {
   createSubmitPreRunSessionPatcher,
+  createSubmitSessionRuntimeFacade,
   preserveSubmitSessionRuntimeOwnership,
   startSubmitElapsedTimer,
 } from "./submitRuntimeFacade";
@@ -1508,10 +1509,10 @@ export interface AppState {
   ) => Promise<WorkspaceInstructionAcceptance>;
   /** Reconcile a terminal head and claim at most one exact FIFO entry. */
   dispatchNextWorkspaceInstruction: (expectedSessionKey?: string) => boolean;
+  withdrawWorkspaceInstruction: (entry: WorkspaceTurnQueueEntry, action: "edit" | "delete") => Promise<boolean>;
   restoreReturnedWorkspaceDrafts: (expectedQueue: WorkspaceTurnQueueState, draftText: string, hasDraftPayload: boolean) =>
     (Pick<WorkspaceInstructionPayload, "text" | "images" | "knowledgeReferences"> & {
-      lockedComposerGrill?: true;
-      lockedComposerRules?: true;
+      command?: ComposerCommandSelection["mode"];
     }) | null;
   resolveReview: (action: "accept" | "reject") => void;
   allowToolAction: (taskId: number, identity?: ToolPermissionResolutionIdentity) => void;
@@ -2190,12 +2191,13 @@ function workspaceInstructionEnvelopeIdentity(
 
 function projectWorkspaceQueueReturn(
   state: AppState,
-  stoppedTurnId: string,
-  captured: WorkspaceTurnQueueState,
+  captured: Pick<WorkspaceTurnQueueState, "sessionKey" | "sessionEpoch" | "entries">,
+  action: "edit" | "delete",
+  stoppedTurnId?: string,
 ): AppState {
   const queue = state.workspaceTurnQueue;
-  if (queue?.sessionKey !== captured.sessionKey || queue.sessionEpoch !== captured.sessionEpoch ||
-    !state.runtimeEvents.some(event => event.type === "turn.completed" && event.threadId === queue.sessionKey &&
+  if (queue?.sessionKey !== captured.sessionKey || queue.sessionEpoch !== captured.sessionEpoch) return state;
+  if (stoppedTurnId && !state.runtimeEvents.some(event => event.type === "turn.completed" && event.threadId === queue.sessionKey &&
       event.turnId === stoppedTurnId && event.resultKind === "canceled")) return state;
 
   const startedTurns = new Set(state.runtimeEvents.flatMap(event => event.threadId === queue.sessionKey &&
@@ -2208,7 +2210,7 @@ function projectWorkspaceQueueReturn(
   const receiptIds = queue.entries.flatMap(entry => {
     const original = capturedByReceipt.get(entry.receipt.receiptId);
     const recorded = ledgerBySubmission.get(entry.receipt.clientSubmissionId);
-    return original && entry.receipt.turnId !== stoppedTurnId &&
+    return original && entry.receipt.turnId !== (stoppedTurnId ?? state.currentTurnId) &&
       (!recorded || recorded.receipt.receiptId === entry.receipt.receiptId) &&
       !startedTurns.has(entry.receipt.turnId) && !state.runtimeV2Checkpoints?.[entry.receipt.turnId] &&
       !state.turnRuntimeCheckpoints?.[entry.receipt.turnId]?.canonical.run &&
@@ -2217,7 +2219,8 @@ function projectWorkspaceQueueReturn(
       ? [entry.receipt.receiptId] : [];
   });
   const transition = reduceWorkspaceTurnQueue(queue, {
-    type: "return_to_composer", expectedVersion: queue.version, at: Math.max(Date.now(), queue.updatedAt),
+    type: action === "edit" ? "return_to_composer" : "discard_queued",
+    expectedVersion: queue.version, at: Math.max(Date.now(), queue.updatedAt),
     sessionKey: queue.sessionKey, sessionEpoch: queue.sessionEpoch, receiptIds,
   });
   if (!transition.returnedEntries?.length) return state;
@@ -2235,6 +2238,8 @@ function projectWorkspaceQueueReturn(
         source: instruction.source,
         dispatchHints: Object.keys(dispatchHints).length ? dispatchHints : undefined,
       });
+    // Both actions retire the receipt for paging, replay and stale saves.
+    // Only Edit puts a payload in returnedDrafts.
     ledgerBySubmission.set(clientSubmissionId, { clientSubmissionId, payloadIdentity, receipt, returnedToComposer: true });
   }
   const ledger = [...ledgerBySubmission.values()];
@@ -6405,7 +6410,8 @@ function getSessionRuntimeUiPatch(
   }
   const normalizedRuntime = {
     ...runtime,
-    lockedComposerCommand: runtime.lockedComposerCommand ?? null,
+    lockedComposerCommand: runtime.lockedComposerIntent === "plan" && runtime.lockedComposerCommand?.mode === "collaborate"
+      ? null : runtime.lockedComposerCommand ?? null,
     taskFlow: projectHistory(archiveConsumedReplyOptionsFromTaskFlow(runtime.taskFlow || [])),
     conversationTurns: projectHistory(runtime.conversationTurns),
     agentMessages: projectHistory(runtime.agentMessages),
@@ -8421,7 +8427,7 @@ function enqueueWorkspaceInstructionAdmission<T>(
 
 const pendingApprovedPlanFollowups = new Map<string, { sessionKey: string; turnId: string }>();
 const pendingPlanReviewDecisions = new Set<string>();
-const pendingWorkspaceGuidance = new Set<string>();
+const pendingQueueActions = new Set<string>();
 const memberGuidanceAuthority = Symbol("member-guidance");
 
 function isCurrentPlanReview(state: AppState, expected: PlanReviewResolutionIdentity): boolean {
@@ -8654,7 +8660,7 @@ const createAppState = (
       ? current.workspaceTurnQueue : null;
     const pendingAdmissions = capturedQueue ? workspaceInstructionAdmissionPipelines.get(sessionKey) : undefined;
     const projectQueueAfterCancellation = capturedQueue
-      ? (state: AppState) => projectWorkspaceQueueReturn(state, turnId, capturedQueue)
+      ? (state: AppState) => projectWorkspaceQueueReturn(state, capturedQueue, "edit", turnId)
       : undefined;
     const {
       sessionGet,
@@ -8816,6 +8822,7 @@ const createAppState = (
     const state = get();
     if (!state.currentWorkspace || state.currentTurnId !== turnId || state.getCurrentSessionKey() !== sessionKey ||
         state.planLifecycle.sessionKey !== sessionKey || managedCaller(state, sessionKey, turnId) ||
+        planningSessionTurn(state, turnId) ||
         !state.conversationTurns.some(t => t.id === turnId && !t.runtimeOutcome?.resultKind) ||
         (!state.isGenerating && state.agentStatus !== "running" && !state.activeActionRequest)) return false;
     const existing = state.conversationTurns.find(turn => turn.id === turnId)?.collaboration;
@@ -9361,7 +9368,6 @@ const createAppState = (
 
       // Composer / workspace state
       ...createWorkspaceSlice(set),
-      lockedComposerIntent: null,
       pendingRunDecision: null,
       dismissedPendingDecisionInputKey: null,
       executionConsentPolicy: "ask_per_turn" as ExecutionConsentPolicy,
@@ -13245,7 +13251,7 @@ const createAppState = (
     const scopeKey = resolveSessionWorkspaceKey(initial.currentWorkspace);
     const sessionId = initial.currentSessionId;
     const sessionKey = resolveSessionRuntimeKey(scopeKey, sessionId);
-    if (!sessionKey || sessionKey !== target.sessionKey || pendingWorkspaceGuidance.has(sessionKey)) return false;
+    if (!sessionKey || sessionKey !== target.sessionKey || pendingQueueActions.has(sessionKey)) return false;
     if (initial.sessionsByWorkspace[scopeKey]?.some(s => s.id === sessionId && s.collaborationMember) &&
         coordinator !== memberGuidanceAuthority) return false;
     const ingress = selectCurrentTurnIngress(initial);
@@ -13321,7 +13327,7 @@ const createAppState = (
         };
       },
     });
-    pendingWorkspaceGuidance.add(sessionKey);
+    pendingQueueActions.add(sessionKey);
     try {
       const result = await enqueueWorkspaceInstructionAdmission(sessionKey, () => port.append({
         owner: checkpoint.owner, expectedRevision: checkpoint.revision,
@@ -13345,13 +13351,66 @@ const createAppState = (
       });
       return false;
     } finally {
-      pendingWorkspaceGuidance.delete(sessionKey);
+      pendingQueueActions.delete(sessionKey);
       scheduleRuntimeTask(() => get().dispatchNextWorkspaceInstruction(sessionKey));
     }
   },
   clearActiveGuidance: () => {
     set({ activeGuidance: null });
     logStoreEvent("active_guidance_cleared");
+  },
+  withdrawWorkspaceInstruction: async (entry, action) => {
+    const { sessionKey, sessionEpoch, receiptId } = entry.receipt;
+    const initial = get();
+    const scopeKey = resolveSessionWorkspaceKey(initial.currentWorkspace);
+    const sessionId = initial.currentSessionId;
+    if (scopeKey === GLOBAL_CHAT_KEY || entry.status !== "queued" || entry.claim ||
+        resolveActiveSessionPlanLifecycleEpoch(initial, sessionKey) !== sessionEpoch ||
+        pendingQueueActions.has(sessionKey) || getPendingSessionCancellation(sessionKey)) return false;
+
+    const captured = { sessionKey, sessionEpoch, entries: [entry] };
+    const borrow = () => createSubmitSessionRuntimeFacade<AppState, SessionRuntimeState>({
+      get, set, runSessionKey: sessionKey, borrowExistingRuntimeOwnership: true,
+      createRuntimeFromState: createSessionRuntimeFromState, pickRuntimePatch: pickSessionRuntimePatch,
+    });
+    const project = (owner: ReturnType<typeof borrow>) => {
+      if (!owner.hasSessionRuntimeOwnership()) return null;
+      const state = owner.sessionGet();
+      if (resolveActiveSessionPlanLifecycleEpoch(state, sessionKey) !== sessionEpoch) return null;
+      const next = projectWorkspaceQueueReturn(state, captured, action);
+      return next === state ? null : next;
+    };
+
+    pendingQueueActions.add(sessionKey);
+    try {
+      return await enqueueWorkspaceInstructionAdmission(sessionKey, () => withRuntimeV2SessionWriter(sessionKey, async () => {
+        const owner = borrow();
+        const projected = project(owner);
+        if (!projected) return false;
+        const durable = await persistSubmitRuntimeProjection({
+          state: projected, scopeKey, sessionId, sanitizeTaskBlocksForPersist,
+          buildRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState, persistSessionRecord: saveProjectSession,
+          isCurrent: () => !!project(owner),
+        });
+        // Stop may have taken the Run lease while waiting for this write.
+        // Apply only the same unclaimed receipt to the latest Session state.
+        const current = borrow();
+        const rebased = project(current);
+        if (!rebased) return false;
+        return current.publishOwnerScopedRuntimeProjection({
+          scopeKey, sessionId, expectedRevisionToken: current.getSessionRevisionToken(),
+          projectedState: rebased, durableState: { ...rebased, sessionsByWorkspace: durable.sessionsByWorkspace },
+        }).published;
+      }));
+    } catch (error) {
+      logStoreEvent("workspace_queue_withdrawal_failed", {
+        sessionKey, receiptId, action, reason: error instanceof Error ? error.message : "persistence_failed",
+      });
+      return false;
+    } finally {
+      pendingQueueActions.delete(sessionKey);
+      scheduleRuntimeTask(() => get().dispatchNextWorkspaceInstruction(sessionKey));
+    }
   },
   restoreReturnedWorkspaceDrafts: (expectedQueue, draftText, hasDraftPayload) => {
     const state = get();
@@ -13378,14 +13437,14 @@ const createAppState = (
       input: text,
       contextMentions,
       attachedFiles,
-      ...(restorePlan ? { lockedComposerIntent: "plan" } : {}),
+      ...(restorePlan ? { lockedComposerIntent: "plan",
+        ...(state.lockedComposerCommand?.mode === "collaborate" && { lockedComposerCommand: null }) } : {}),
     });
     return {
       text,
       images: drafts.flatMap(draft => draft.images ?? []),
       knowledgeReferences: drafts.flatMap(draft => draft.knowledgeReferences ?? []),
-      ...(restoreGrill ? { lockedComposerGrill: true } : {}),
-      ...(restoreRules ? { lockedComposerRules: true } : {}),
+      command: restoreRules ? "rules" : restoreGrill ? "grill" : hints?.sessionCollaboration === true ? "collaborate" : undefined,
     };
   },
   acceptWorkspaceInstruction: async (input) => {
@@ -14803,7 +14862,7 @@ const createAppState = (
     }
 
     const head = queue.entries[0];
-    if (!head || head.status !== "queued" || pendingWorkspaceGuidance.has(sessionKey)) return false;
+    if (!head || head.status !== "queued" || pendingQueueActions.has(sessionKey)) return false;
     // A cancel transaction owns the Session until its terminal projection is
     // durable. Keep the exact FIFO head queued; it must never become a second
     // owner or fall back to the legacy latest-wins message slot.
@@ -16500,8 +16559,11 @@ const createAppState = (
                 preceding.runtimeOutcome.resultKind === "success")) &&
               resolveConversationTurnIntent(preceding) === "analyze"
               ? { turnId: preceding.id, request: preceding.userPrompt, findings } : undefined;
-            const intakeRequest = hadFullAccess
-              ? { ...request, fullAccess: true } : request;
+            const intakeRequest = {
+              ...request,
+              ...(hadFullAccess ? { fullAccess: true } : {}),
+              sessionCollaboration: !!turnId && !!activeCollaboration(state, turnId),
+            };
             const intake = previousInvestigation
               ? { ...intakeRequest, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
               : { ...intakeRequest, ...(options?.fromHistory ? { previousRequest: preceding?.userPrompt } : {}), usageOwner };
@@ -16858,9 +16920,7 @@ const createAppState = (
     const turnId = turnDraft.turnId;
     const uiDisplayTurnId = turnDraft.uiDisplayTurnId;
     const currentImages = turnDraft.currentImages;
-    const turnInputContextSignals = activeCollaboration(state, turnId)
-      ? { ...turnDraft.turnInputContextSignals, subagentPreference: "forbidden" as const, subagentRequirement: "optional" as const }
-      : turnDraft.turnInputContextSignals;
+    const turnInputContextSignals = turnDraft.turnInputContextSignals;
     const userContextItems = turnDraft.userContextItems;
     const existingTurn = turnDraft.existingTurn;
     const titleDecision = turnDraft.titleDecision;
@@ -17575,7 +17635,7 @@ const createAppState = (
         imageParts: 0,
         mentionedFilePaths: [],
         attachedFilePaths: [],
-        subagentPreference: member ? "forbidden" : "unspecified",
+        subagentPreference: "unspecified",
         subagentRequirement: "optional",
       },
       options: {
