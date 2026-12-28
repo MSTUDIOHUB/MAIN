@@ -3,6 +3,9 @@ import type { RuntimeV2Strategy } from "./runtime-v2/contracts";
 import type { TaskBlock } from "./taskTypes";
 import { isSameCanonicalRunIdentity } from "./turnRuntimeContract";
 import { isRuntimeV2ProviderAnswerHandoff } from "./runtime-v2/providerAnswer";
+import { publicInterimDraft } from "./runtime-v2/projection";
+import { shouldPublishPublicCommentary } from "./languageContract";
+import { executionTextQuestions } from "./userQuestionHistory";
 import { describeCapsuleToolActivity } from "./capsuleToolActivity";
 import { describeWorkspaceToolFailure } from "./workspaceToolFailure";
 import { playModeIssueDescription } from "./runtime-v2/unityVerificationGuidance";
@@ -26,6 +29,7 @@ export interface CapsuleModelFeedbackItem {
   readonly content: string;
   readonly streaming?: boolean;
   readonly historyOnly?: boolean;
+  readonly unverified?: boolean;
 }
 
 export interface CapsuleDisplayProjection {
@@ -145,6 +149,9 @@ export function isTurnInterimFeedbackBlock(
 
 export function normalizeCapsuleFeedbackMarkdown(value?: string, legacyCheckpoint = false): string {
   const markdown = (value || "").replace(/\r\n/g, "\n").trim();
+  // A broken stream can send only punctuation for many frames before
+  // repetition detection cancels it. Do not flash it as public progress.
+  if (/^[\p{P}\s]+$/u.test(markdown)) return "";
   return legacyCheckpoint && !markdown.includes("\n") ? markdown.replace(/^[-*+]\s+/, "") : markdown;
 }
 
@@ -179,6 +186,7 @@ export function shouldStreamCommentaryInCapsule(input: {
 
 export function collectTurnModelFeedbackHistory(input: {
   readonly blocks: readonly TaskBlock[];
+  readonly language?: "zh" | "en";
   readonly displayTurnId?: string | null;
   readonly logicalTurnId?: string | null;
   readonly sessionKey?: string | null;
@@ -193,12 +201,28 @@ export function collectTurnModelFeedbackHistory(input: {
 
   const projectionTimestampByKey = new Map<string, number>();
   const run = input.aggregate?.run?.identity;
+  const logicalTurnId = String(input.logicalTurnId || displayTurnId).trim();
+  const sessionKey = String(input.sessionKey || "").trim() || undefined;
+  const draftByText = new Map<string, CapsuleModelFeedbackItem>();
+  const textQuestions = executionTextQuestions(input.aggregate);
+  const comparison = (text: string) => text.replace(/\s+/g, " ").trim();
   let latestToolFeedbackKey: string | undefined;
   for (const event of input.aggregate?.events || []) {
     // Keep a preamble through its tools and the next wait. Only a new tool
     // decision in this run supersedes it, even when that decision is silent.
-    if (event.type === "provider.responded" && event.result.toolCalls.length && run && isSameCanonicalRunIdentity(run, event.run)) {
-      latestToolFeedbackKey = `${run.turnId}:provider-commentary:${event.idempotencyKey}`;
+    if (event.type === "provider.responded" && run && isSameCanonicalRunIdentity(run, event.run)) {
+      if (event.result.toolCalls.length) {
+        latestToolFeedbackKey = `${run.turnId}:provider-commentary:${event.idempotencyKey}`;
+      } else if (event.result.withheldReason && !textQuestions.has(event.sequence) &&
+          run.turnId === logicalTurnId && run.sessionKey === sessionKey) {
+        const content = publicInterimDraft(event.result);
+        const normalized = comparison(content);
+        if (content && !draftByText.has(normalized) &&
+            (!input.language || shouldPublishPublicCommentary(content, input.language).allow)) {
+          draftByText.set(normalized, { key: `draft:${event.idempotencyKey}`, at: event.at,
+            content, historyOnly: true, unverified: true });
+        }
+      }
     }
     if (
       event.type === "projection.published" &&
@@ -212,13 +236,13 @@ export function collectTurnModelFeedbackHistory(input: {
 
   const items: CapsuleModelFeedbackItem[] = [];
   const settledProjectionKeys = new Set<string>();
-  const sessionKey = String(input.sessionKey || "").trim() || undefined;
 
   for (const block of input.blocks) {
     if (!isTurnInterimFeedbackBlock(block, displayTurnId, sessionKey)) continue;
     const projectionKey = block.runtimeProjectionKey;
     const content = normalizeCapsuleFeedbackMarkdown(block.content, !projectionKey && block.publicProgress?.kind === "assistant_commentary");
     if (!content || (projectionKey && settledProjectionKeys.has(projectionKey))) continue;
+    draftByText.delete(comparison(content));
     if (projectionKey) settledProjectionKeys.add(projectionKey);
     const at =
       (projectionKey ? projectionTimestampByKey.get(projectionKey) : undefined) ??
@@ -231,8 +255,13 @@ export function collectTurnModelFeedbackHistory(input: {
     });
   }
 
+  // The original response is already durable. Do not add a chat milestone,
+  // change the acceptance outcome, or promote an unverified claim to status.
+  if (draftByText.size) {
+    items.push(...draftByText.values());
+    items.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+  }
   const liveContent = normalizeCapsuleFeedbackMarkdown(input.liveCommentary);
-  const logicalTurnId = String(input.logicalTurnId || "").trim();
   const liveCommandKey = String(input.liveCommandKey || "").trim();
   const expectedLiveKey = logicalTurnId && liveCommandKey
     ? `${logicalTurnId}:provider-commentary:${liveCommandKey}`
@@ -241,7 +270,7 @@ export function collectTurnModelFeedbackHistory(input: {
     ? settledProjectionKeys.has(expectedLiveKey)
     : items[items.length - 1]?.content === liveContent;
 
-  if (liveContent && !alreadySettled) {
+  if (liveContent && !alreadySettled && !draftByText.has(comparison(liveContent))) {
     items.push({
       key: expectedLiveKey ? `projection:${expectedLiveKey}` : `live:${input.liveKey || items.length}`,
       at: typeof input.liveStartedAt === "number" ? input.liveStartedAt : null,

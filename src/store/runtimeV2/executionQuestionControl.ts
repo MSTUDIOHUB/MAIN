@@ -1,5 +1,8 @@
 import type { RuntimeV2Command, RuntimeV2ExecutionBlocker, RuntimeV2EventDraft, TurnAggregateV1 } from "../../lib/runtime-v2";
 import { confirmedUserQuestionAnswers, userQuestionDefinitionKey } from "../../lib/userQuestionHistory";
+import { publicInterimDraft } from "../../lib/runtime-v2/projection";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
+import { executionQuestionPolicy } from "./executionQuestionPolicy";
 import { ASK_USER_QUESTIONS, userQuestionnaireDefinitionFeedback, validateUserQuestionnaireDefinition } from "../../lib/userQuestions";
 import { appendRuntimeV2ToolResultHistory } from "./executionProviderHistory";
 import type { RuntimeV2LiveExecutionState } from "./executionTypes";
@@ -39,21 +42,42 @@ export function settleExecutionQuestion(
   return receipt("succeeded", JSON.stringify({ awaitingUserInformation: true, ...(answers.length ? { alreadyAnswered: answers } : {}) }));
 }
 
-/** Recover the pause from the successful control receipt before any new provider decision. */
-export function pendingExecutionQuestion(aggregate: TurnAggregateV1): RuntimeV2ExecutionBlocker | null {
+/** Recover a clarification from the last committed response or control receipt. */
+export function pendingExecutionQuestion(aggregate: TurnAggregateV1, language: "zh" | "en" = "zh"): RuntimeV2ExecutionBlocker | null {
   if (aggregate.run?.status !== "running" || aggregate.pendingToolCalls.length || aggregate.scheduledCommands.length) return null;
   const run = aggregate.run.identity;
   const latest = [...aggregate.events].reverse();
-  const response = latest.find(event => event.type === "provider.responded" || event.type === "run.paused");
-  if (response?.type !== "provider.responded" || response.run.runId !== run.runId || response.result.toolCalls.length !== 1) return null;
+  const response = latest.find(event => event.type === "provider.responded" || event.type === "run.paused" ||
+    event.type === "guidance.admitted" || event.type === "run.started");
+  if (response?.type !== "provider.responded" || !isSameCanonicalRunIdentity(response.run, run)) return null;
+  // Some providers reply to a user invitation with a question in plain text.
+  // Keep the real assistant message. Do not invent an executed tool, options,
+  // or consent. An ordinary deliverable ending in '?' is not an invitation.
+  if (!response.result.toolCalls.length && response.result.withheldReason) {
+    const mode = executionQuestionPolicy(aggregate)?.mode;
+    if (mode !== "first" && mode !== "if_needed") return null;
+    const prompt = publicInterimDraft(response.result);
+    if (!/[?？]$/.test(prompt)) return null;
+    const checked = executionQuestionnaire(aggregate, {
+      title: language === "zh" ? "需要你确认的问题" : "Clarification needed",
+      questions: [{ id: "clarification", prompt, selectionMode: "text", options: [], required: true }],
+    });
+    if (!checked.ok || confirmedUserQuestionAnswers(aggregate, run).has(userQuestionDefinitionKey(checked.questionnaire.questions[0]!))) return null;
+    return {
+      requestId: `execution-question:${response.idempotencyKey}`, reasonCode: "user_questionnaire",
+      evidenceSequence: response.sequence, message: checked.questionnaire.title, options: ["recheck", "stop"],
+      questionnaire: checked.questionnaire,
+    };
+  }
+  if (response.result.toolCalls.length !== 1) return null;
   const call = response.result.toolCalls[0]!;
   if (call.name !== ASK_USER_QUESTIONS) return null;
   const command = latest.find(event => event.sequence > response.sequence && event.type === "command.scheduled" &&
-    event.run.runId === run.runId && event.command.kind === "execute_tool" && event.command.payload.toolCallId === call.id &&
+    isSameCanonicalRunIdentity(event.run, run) && event.command.kind === "execute_tool" && event.command.payload.toolCallId === call.id &&
     event.command.payload.toolName === ASK_USER_QUESTIONS);
   if (command?.type !== "command.scheduled") return null;
   const receipt = latest.find(event => event.sequence > command.sequence && event.type === "tool.completed" &&
-    event.idempotencyKey === command.command.idempotencyKey && event.status === "succeeded");
+    isSameCanonicalRunIdentity(event.run, run) && event.idempotencyKey === command.command.idempotencyKey && event.status === "succeeded");
   if (!receipt) return null;
   const checked = executionQuestionnaire(aggregate, call.arguments);
   if (!checked.ok) return null;

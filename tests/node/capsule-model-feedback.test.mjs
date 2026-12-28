@@ -335,6 +335,31 @@ test("a newer tool decision without public text moves the old preamble to histor
   assert.equal(project(fresh, waiting, false).primaryFeedback.content, "入口已确认。");
 });
 
+test("Capsule retains a short public progress draft once without publishing a milestone or a final", () => {
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const content = "已核对素材，接下来按每段的时间要求撰写并保存。";
+  const held = (at, visibleText = content, overrides = {}) => ({ type: "provider.responded", run, at,
+    idempotencyKey: "draft-" + at, result: { toolCalls: [], diagnostics: [], withheldReason: "awaiting_execution_evidence", visibleText, ...overrides } });
+  const events = [held(2), held(3), held(4, " <think>private</think>"), held(5, "<tool_call>raw</tool_call>"),
+    held(6, "truncated", { diagnostics: [{ code: "output_truncated" }] }), held(7, "draft ".repeat(100)),
+    { ...held(8, "foreign"), run: { ...run, attemptId: "other" } }, held(9, "!!!".repeat(100)),
+    held(10, "not held", { withheldReason: undefined }), held(11), held(12, "!!!!!!!!!!!")];
+  const aggregate = { run: { status: "running", identity: run }, events };
+  const input = { blocks: [], displayTurnId: "t", logicalTurnId: "t", sessionKey: "s", aggregate, language: "zh" };
+  const feedbackHistory = collectTurnModelFeedbackHistory(JSON.parse(JSON.stringify(input)));
+  assert.deepEqual(feedbackHistory.map(row => [row.at, row.content, row.historyOnly, row.unverified]), [[2, content, true, true]]);
+  assert.equal(collectTurnModelFeedbackHistory({ ...input, liveCommentary: content, liveCommandKey: "draft-11" }).length, 1);
+  assert.deepEqual(collectTurnModelFeedbackHistory({ ...input, liveCommentary: "！".repeat(42) }), feedbackHistory);
+  assert.deepEqual(collectTurnModelFeedbackHistory({ ...input, sessionKey: "other" }), []);
+  assert.deepEqual(collectTurnModelFeedbackHistory({ ...input, logicalTurnId: "other" }), []);
+  const pendingReplyStatus = pendingCapsuleReply(aggregate, "zh").statusTitle;
+  const display = buildCapsuleDisplayProjection({ feedbackHistory, pendingReplyStatus, hasActionKind: false,
+    hasRunningTool: false, baseActivityLine: { title: "等待" }, statusLabel: "执行" });
+  assert.equal(display.primaryFeedback, undefined);
+  assert.equal(display.activityLine.statusTitle, pendingReplyStatus);
+  assert.equal(events.some(e => e.type === "projection.published"), false);
+});
+
 test("a held reply explains only the active Run's next wait and yields to subsequent facts", () => {
   const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
   const held = { type: "provider.responded", run, idempotencyKey: "draft", result: { withheldReason: "awaiting_verification" } };

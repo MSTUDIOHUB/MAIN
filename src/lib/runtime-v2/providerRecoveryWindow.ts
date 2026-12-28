@@ -1,4 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
+import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { RuntimeV2Command } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { runtimeV2NovelExecutionObservationSequences } from "./executionObservationProgress";
@@ -71,6 +72,29 @@ function providerToolCallProgress(
       : settled ? "non_novel_evidence" : "tool_execution_failed");
   }
   return outcomes;
+}
+
+/** The recovery counter alone cannot distinguish a repeated draft from
+ * useful new text. Cross only scheduling and presentation bookkeeping. */
+function repeatedWithheldReply(state: TurnAggregateV1): boolean {
+  if (!state.run) return false;
+  let previous: string | undefined;
+  let reason: string | undefined;
+  for (let i = state.events.length - 1; i >= 0; i--) {
+    const event = state.events[i]!;
+    if (!("run" in event) || !isSameCanonicalRunIdentity(state.run.identity, event.run)) return false;
+    if (event.type === "command.scheduled" && event.command.kind === "request_model" ||
+        event.type === "soft_signal.observed" || event.type === "projection.published" && event.audience !== "final" ||
+        isRuntimeV2ProviderAnswerHandoff(event, state.events)) continue;
+    if (event.type !== "provider.responded") return false;
+    const result = event.result;
+    const text = result.visibleText?.trim();
+    if (!text || !result.withheldReason || result.toolCalls.length || result.diagnostics.length || result.actionReceipts?.length) return false;
+    if (previous) return text === previous && reason === result.withheldReason;
+    previous = text;
+    reason = result.withheldReason;
+  }
+  return false;
 }
 
 /**
@@ -173,6 +197,8 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
       schemaVersion: "runtime-v2-provider-recovery.v1",
       reason: latestReason,
       occurrence,
+      ...(latestReason === "non_actionable_response" && occurrence >= 2 && repeatedWithheldReply(state)
+        ? { repeatedWithheldReply: true as const } : {}),
       stage: occurrence === 1
         ? "reconsider"
         : occurrence === 2

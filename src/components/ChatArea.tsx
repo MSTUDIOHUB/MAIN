@@ -4927,6 +4927,7 @@ export default function ChatArea({
   const capsuleFeedbackHistory = useMemo(
     () =>
       collectTurnModelFeedbackHistory({
+        language,
         blocks: capsuleTurnBlocks,
         displayTurnId: capsuleTurn?.id,
         logicalTurnId: capsuleActivityTurnId,
@@ -4938,6 +4939,7 @@ export default function ChatArea({
         liveKey: currentModelRequest?.key,
       }),
     [
+      language,
       capsuleTurnBlocks,
       capsuleTurn?.id,
       capsuleActivityTurnId,

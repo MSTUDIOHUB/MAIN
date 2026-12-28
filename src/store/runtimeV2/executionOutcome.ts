@@ -467,6 +467,12 @@ export function isPostAlternativeRepetitionStall(
     if (event.type !== "command.completed" && event.type !== "provider.responded") continue;
     const request = requests.get(event.idempotencyKey);
     if (!request) continue;
+    const pressure = request.payload.recoveryPressure as ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>;
+    if (providerRecoveryPressure.repeatedWithheldReply) {
+      // Require an actual alternative decision made in response to the
+      // repeat. A first retry or different answer still gets its own chance.
+      return pressure?.stage === "alternative" && pressure.repeatedWithheldReply === true;
+    }
     let key: string;
     if (event.type === "command.completed") {
       if (
@@ -516,7 +522,6 @@ export function isPostAlternativeRepetitionStall(
       }
     }
     if (latestKey) return latestKey === key;
-    const pressure = request.payload.recoveryPressure as ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>;
     if (pressure?.stage !== "alternative") return false;
     latestKey = key;
   }
@@ -538,6 +543,9 @@ export function runtimeV2ExecutionRecoveryBlocker(input: {
       !isPostAlternativeRepetitionStall(aggregate, pressure)) return;
   const zh = input.language === "zh";
   const message = (() => {
+    if (pressure.repeatedWithheldReply) return zh
+      ? "模型多次返回相同说明，没有提交下一步操作。可补充指示后重试，或停止任务。"
+      : "The model repeated the same reply without taking the next action. Provide guidance and retry, or stop the task.";
     switch (pressure.reason) {
       case "repeated_action_rejected":
         return zh

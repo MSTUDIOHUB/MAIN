@@ -503,6 +503,9 @@ export function createReasoningOnlyTimer(
   onTimeout: () => void,
   options: {
     readonly resolveTimeoutMs?: () => number | undefined;
+    /** With native tools, the next delta can contain an entire buffered call.
+     * Silence is bounded separately from observed reasoning. */
+    readonly bufferedToolTimeoutMs?: number;
     readonly now?: () => number;
   } = {},
 ) {
@@ -511,6 +514,8 @@ export function createReasoningOnlyTimer(
     typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
   const currentBudgetMs = () =>
     validBudget(options.resolveTimeoutMs?.()) ?? validBudget(timeoutMs);
+  const bufferedToolTimeoutMs = validBudget(options.bufferedToolTimeoutMs);
+  let lastReasoningChars = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let started = false;
   let lastUpdatedAt = 0;
@@ -521,6 +526,7 @@ export function createReasoningOnlyTimer(
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
     started = false;
+    lastReasoningChars = 0;
     lastUpdatedAt = 0;
     consumedFraction = 0;
     scheduledBudgetMs = undefined;
@@ -568,6 +574,10 @@ export function createReasoningOnlyTimer(
         return;
       }
       if (input.reasoningChars <= 0 || fired) return;
+      // Some transports send nothing (or only usage/heartbeat frames) while
+      // generating arguments. Only more reasoning can confirm a soft timeout.
+      if (bufferedToolTimeoutMs && input.reasoningChars <= lastReasoningChars) return;
+      lastReasoningChars = input.reasoningChars;
       const now = nowFn();
       if (!started) {
         const budgetMs = currentBudgetMs();
@@ -575,7 +585,12 @@ export function createReasoningOnlyTimer(
         started = true;
         lastUpdatedAt = now;
         consumedFraction = 0;
-        arm(budgetMs, now);
+        if (bufferedToolTimeoutMs) {
+          scheduledBudgetMs = budgetMs;
+          timer = setTimeout(fire, bufferedToolTimeoutMs);
+        } else {
+          arm(budgetMs, now);
+        }
         return;
       }
       const budgetMs = currentBudgetMs();
@@ -583,6 +598,10 @@ export function createReasoningOnlyTimer(
       charge(now, budgetMs);
       if (consumedFraction >= 1 - 1e-9) {
         fire();
+        return;
+      }
+      if (bufferedToolTimeoutMs) {
+        scheduledBudgetMs = budgetMs;
         return;
       }
       if (scheduledBudgetMs === undefined ||
@@ -2270,6 +2289,11 @@ function createUnifiedStreamSession(params: {
 
   const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, onReasoningTimeout, {
     resolveTimeoutMs: options.resolveReasoningOnlyTimeoutMs,
+    // Match the native transport's default stream phase deadline. Decide from
+    // the actual outgoing request, including tool-free compatibility retries.
+    bufferedToolTimeoutMs: Array.isArray(body.tools) && body.tools.length
+      ? (options.timeoutMs && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 600_000)
+      : undefined,
   });
 
   const buildSemanticDiagnostics = (): StreamSemanticDiagnostics => ({

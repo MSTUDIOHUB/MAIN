@@ -67,7 +67,7 @@ const EXECUTION_QUESTION_TOOL: ToolDefinition = {
   function: {
     ...PLAN_QUESTION_TOOL.function,
     name: ASK_USER_QUESTIONS,
-    description: "Ask for missing information or a decision. Call alone. For permission, propose the actual tool instead. MAIN will pause it for review.",
+    description: "Ask the user about missing information or a choice that materially changes the outcome. Offer a recommendation and alternatives when helpful. Call alone to pause for answers. For tool permission, propose the actual action for review.",
     parameters: {
       ...PLAN_QUESTION_TOOL.function.parameters,
       properties: {

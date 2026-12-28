@@ -25,6 +25,24 @@ export function userQuestionDefinitionKey({ id: _id, ...definition }: UserQuesti
   return JSON.stringify(definition);
 }
 
+/** Plain-text questions point at the response itself. Native questions
+ * point at a tool receipt and already have a paired assistant message. */
+export function executionTextQuestions(aggregate?: TurnAggregateV1 | null): ReadonlyMap<number, string> {
+  const prompts = new Map<number, string>();
+  const run = aggregate?.run?.identity;
+  if (!run || !aggregate) return prompts;
+  for (const event of aggregate.events) {
+    if (event.type !== "run.paused" || event.blocker.questionnaire?.purpose !== "execution_clarification" ||
+        requestKey(event.run, "") !== requestKey(run, "")) continue;
+    const source = aggregate.events[event.blocker.evidenceSequence];
+    if (source?.type !== "provider.responded" || source.result.toolCalls.length ||
+        requestKey(source.run, "") !== requestKey(run, "")) continue;
+    const prompt = event.blocker.questionnaire.questions[0]?.prompt;
+    if (prompt && source.result.visibleText?.trim() === prompt) prompts.set(source.sequence, prompt);
+  }
+  return prompts;
+}
+
 /** Find confirmed answers for equivalent normalized questions on this exact Run. */
 export function confirmedUserQuestionAnswers(aggregate: TurnAggregateV1, run: RuntimeV2RunIdentity): ReadonlyMap<string, UserQuestionAnswer> {
   const owner = requestKey(run, "");

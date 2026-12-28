@@ -43,6 +43,7 @@ import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/t
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
+import { executionQuestionPolicy } from "./executionQuestionPolicy";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
   deriveRuntimeV2ExecutionContract,
@@ -385,6 +386,12 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       collaboration.has(name);
   });
 
+  // This is also the admission surface for prepared reads and tool_search.
+  // The wire prefix stays append-only even if a new user instruction narrows it.
+  const questions = executionQuestionPolicy(aggregate);
+  if (questions?.mode === "first") {
+    return executeCandidates.filter(tool => tool.function.name === ASK_USER_QUESTIONS);
+  }
   const editor = input.ports.live && runtimeV2WorkspaceMcpSnapshot(input.ports);
   const directCli = editor?.unityCliCatalog && executeCandidates.some(tool => tool.function.name === "run_command");
   const deferMcpActivation = (directCli || editor?.unityCliIssue) &&
@@ -415,7 +422,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ...planTools,
+    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ASK_USER_QUESTIONS, ...planTools,
       ...(contract || canDelegateDirectExecuteWrites ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(!investigationOnly && requestedControls.length
         ? [...requestedControls.map(goal => mainOperationTool(goal.operation)), "list_workspace_sessions", "inspect_main",
@@ -434,7 +441,12 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       COORDINATE_SESSIONS,
     ]),
   });
-  return selected.map((definition) => {
+  // A pause creates a fresh live state on resume. Preserve the original
+  // question-only prefix when appending the newly available tools.
+  const ordered = questions?.initiallyRequired && !input.discovery
+    ? [...selected.filter(t => t.function.name === ASK_USER_QUESTIONS), ...selected.filter(t => t.function.name !== ASK_USER_QUESTIONS)]
+    : selected;
+  return ordered.map((definition) => {
     if (requestedControls.some(goal => goal.mode && goal.operation === definition.function.name)) {
       const { parameters } = definition.function;
       const { prompt: _boundPrompt, ...properties } = parameters.properties;
@@ -451,7 +463,6 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && (collaborationRole(input.ports)
           ? "record_execution_contract defines expected changes and validation checks"
           : "record_execution_contract defines checks and changes for staged delegation"),
-        deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
         deferred("main_new_session") && "inspect_main and main_* control MAIN conversations, preferences, models, panels and installed tools",
         deferred("create_workspace_session") && "create_workspace_session/send_workspace_session_message/cancel_workspace_session/list_workspace_sessions create and manage independent parallel workspace sessions in MAIN",
         deferred(CREATE_SKILL_TOOL_NAME) && "create_skill saves a reusable MAIN skill",

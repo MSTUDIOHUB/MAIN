@@ -505,6 +505,30 @@ test("recovery stall blocker explains repeated rejected actions without blaming 
   assert.doesNotMatch(blocker?.blocker.message, /权限|资源/);
 });
 
+test("only consecutive identical held replies change the next decision and a failed alternative can stop early", () => {
+  const f = fixture();
+  const draft = { visibleText: "I checked the material and will now save the file.", withheldReason: "awaiting_execution_evidence" };
+  const pressure = () => runtime.deriveRuntimeV2ProviderRecoveryPressure(f.state);
+  f.respond(draft);
+  assert.equal(pressure().repeatedWithheldReply, undefined);
+  f.respond(draft);
+  assert.equal(pressure().repeatedWithheldReply, true);
+  assert.equal(f.stall(), false, "give the provider a chance to act");
+  f.respond(draft);
+  assert.equal(f.stall(), false, "an alternative must actually be sent");
+  const last = f.respond(draft);
+  assert.equal(last.payload.recoveryPressure.stage, "alternative");
+  assert.equal(f.stall(), true);
+  f.respond({ ...draft, visibleText: "Which output format should I use?" });
+  assert.equal(pressure().repeatedWithheldReply, undefined);
+  assert.equal(f.stall(), false);
+  f.respond(draft);
+  f.append("observation.recorded", { evidence: { id: "extra", kind: "source", target, version: version("1") } });
+  f.respond(draft);
+  assert.equal(pressure().repeatedWithheldReply, undefined);
+  assert.equal(f.stall(), false);
+});
+
 test("repeated prose cannot replace an unconfirmed MAIN operation after alternative recovery", () => {
   const f = fixture(undefined, { kind: "requested_operation", channel: "external",
     mainOperations: [{ operation: "new_session", excerpt: "Open another conversation" }] });

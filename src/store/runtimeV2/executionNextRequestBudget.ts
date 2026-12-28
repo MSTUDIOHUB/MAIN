@@ -9,6 +9,7 @@ import { estimateTokens } from "../../lib/contextTrim";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import {
   areRuntimeV2SubagentWriteScopesDisjoint,
+  deriveRuntimeV2TurnTasks,
   formatRuntimeV2TurnTasksAnchor,
   isRuntimeV2MilestoneCommentaryDue,
   optionalImplementationTargets,
@@ -55,6 +56,8 @@ import {
 } from "./executionVerificationGuidance";
 import { providerModeInstruction } from "./executionProviderInstruction";
 import { runtimeV2CurrentToolSurfaceInstruction } from "./executionProviderRequestPolicy";
+import { executionQuestionPolicy } from "./executionQuestionPolicy";
+import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import { selectRuntimeV2ProviderToolDefinitions } from "./executionProviderTools";
 import type {
   RuntimeV2MaterializedSourceCoverage,
@@ -164,6 +167,13 @@ export function prepareRuntimeV2DecisionInstruction(
   const { aggregate, executionContract, executionContractAdvance, validationCorrection, canReportValidation } = input;
   const requestMode = String(input.command.payload.mode || "").trim();
   const toolNames = new Set(input.tools.map((tool) => tool.function.name));
+  const questions = toolNames.has(ASK_USER_QUESTIONS) ? executionQuestionPolicy(aggregate)?.mode : undefined;
+  if (questions === "first") {
+    return () => ({
+      role: "system", runtimeSystemOrigin: "main_runtime_v2",
+      content: "The user requires questions before work. Call ask_user_questions alone now with the most useful decisions for this task. Offer a recommended choice when helpful. Wait for answers before acting.",
+    });
+  }
   const direct = aggregate?.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan && !executionContract &&
     (requestMode === "execute" || requestMode === "validate");
   const uncertain = uncertainEffects(aggregate);
@@ -174,10 +184,13 @@ export function prepareRuntimeV2DecisionInstruction(
   const commandOperation = direct && !lastChange &&
     aggregate.objective.completionRequirement?.kind === "requested_operation" &&
     aggregate.objective.completionRequirement.channel === "command";
-  // A confirmed command is a source for synthesis, not a request for
-  // another invocation. Keep tools available for independent obligations.
+  // Keep the normal decision prompt when a linked command is still open.
+  // The checklist guides the model without authorizing a command or adding
+  // a new acceptance requirement.
   const commandReceiptReady = commandOperation && !uncertain.length && !input.canReportPartial &&
-    runtimeV2CommandTaskReadyForConclusion(aggregate);
+    runtimeV2CommandTaskReadyForConclusion(aggregate) &&
+    !deriveRuntimeV2TurnTasks(aggregate, input.phaseLanguage).some(task =>
+      task.command && (task.status === "pending" || task.status === "in_progress"));
   const controls = direct && !uncertain.length && aggregate ? mainOperationProgress(aggregate) : [];
   const controlStatus = controls.map(({ goal, receipt, result, index, rejection }) => ({
     request_index: index, tool: mainOperationTool(goal.operation),
@@ -360,6 +373,9 @@ export function prepareRuntimeV2DecisionInstruction(
         input.tools,
         input.structuredActionRequired,
       ),
+      questions === "if_needed"
+        ? "The user welcomes clarification. If a material choice remains unclear after checking available evidence, call ask_user_questions alone with a recommendation and alternatives. Otherwise continue."
+        : "",
       !validationOutcome && aggregate && input.command.payload.modelImplementationAllowed === true && toolNames.has("spawn_subagent")
         ? implementationSuggestion(
             aggregate,

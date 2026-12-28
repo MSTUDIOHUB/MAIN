@@ -82,10 +82,12 @@ function publicHistory(items: readonly CapsuleModelFeedbackItem[]) {
   for (let i = items.length - 1; i >= 0 && remaining > 0 && result.length < MAX_HISTORY; i--) {
     const item = items[i];
     const limit = Math.min(remaining, 2_000);
-    const content = item.content.length > limit ? item.content.slice(0, limit - 1) + "…" : item.content;
+    const text = item.unverified ? publicText(item.content) : item.content;
+    const content = text.length > limit ? text.slice(0, limit - 1) + "…" : text;
     if (!content || result[result.length - 1]?.content === content) continue;
     // The desktop dedupe key can include internal provider command identifiers.
     result.push({ key: "feedback-" + i, at: item.at, content,
+      ...(item.unverified ? { unverified: true } : {}),
       ...(item.streaming ? { streaming: true } : {}), ...(item.historyOnly ? { historyOnly: true } : {}) });
     remaining -= content.length;
   }
@@ -194,7 +196,7 @@ export function projectRemoteCapsule(state: RemoteCapsuleState, language: Langua
     if (blocks.length >= MAX_HISTORY) break;
   }
   const history = publicHistory(collectTurnModelFeedbackHistory({
-    blocks: blocks.reverse(), displayTurnId: turnId, logicalTurnId: turnId, sessionKey, aggregate,
+    blocks: blocks.reverse(), displayTurnId: turnId, logicalTurnId: turnId, sessionKey, aggregate, language,
     liveCommentary: commentary, liveCommandKey: model?.commandKey, liveStartedAt: model?.startedAt, liveKey: model?.key,
   }));
   const baseActivityLine = tool || legacyTool ? {

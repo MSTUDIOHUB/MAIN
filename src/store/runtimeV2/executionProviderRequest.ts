@@ -273,22 +273,18 @@ async function performRuntimeV2ProviderRequest(
     compilerKey: compilerRecoveryScope, settings, textEnvelope: input.textEnvelope,
     eligible: input.tools.length > 0 && state.config.activeProfile === "local" && adapterCapabilities.reasoningToggle,
   });
-  const structuredActionRequired = !readOnly && !canReportValidation && (
+  // A repeated held reply needs a different decision. Preserve the full
+  // output budget for large actions, and leave normal prose recovery alone.
+  const forceStructuredAction = !readOnly && !canReportValidation && (
     trailingRepetitionFeedback ||
     !!actionWindow ||
-    executionContractAdvance.required ||
-    validationCorrection.active ||
-    validationCorrection.validationCommandUnavailable ||
+    (executing && recoveryPressure?.repeatedWithheldReply === true) ||
     runtimeV2RecoveryRequiresStructuredAction(
       recoveryPressure as RuntimeV2ProviderRecoveryPressure | null,
     ));
   const recoveryStage = String(recoveryPressure?.stage || "").trim();
-  const forceStructuredAction = !readOnly && !canReportValidation && (
-    trailingRepetitionFeedback ||
-    !!actionWindow ||
-    runtimeV2RecoveryRequiresStructuredAction(
-      recoveryPressure as RuntimeV2ProviderRecoveryPressure | null,
-    )
+  const structuredActionRequired = forceStructuredAction || !readOnly && !canReportValidation && (
+    executionContractAdvance.required || validationCorrection.active || validationCorrection.validationCommandUnavailable
   );
   const effectiveToolChoice = runtimeV2ExecutionEffectiveToolChoice({
     requested: input.toolChoice,
@@ -647,8 +643,8 @@ async function performRuntimeV2ProviderRequest(
     activity,
     logRequestTiming,
     contextAudit: runtimeV2MainProviderContextAudit(input.command, input.ports, input.live.authorization?.toolCatalog, removedDecisionMessages > 0),
-    // Transient native prose can be shown while the request runs. Only
-    // commentary attached to an admitted action reaches the durable history.
+    // Suppress a live replay of an already held public draft. The Capsule
+    // can recover the original from the committed response.
     withheldDraft,
     // If a compacted recovery has no surviving draft, the stream cannot
     // be distinguished from a replay until the decision is admitted.

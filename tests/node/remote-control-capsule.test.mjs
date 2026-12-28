@@ -42,6 +42,22 @@ function fixture(t, { strategy = "execute", mode = strategy, workspaceKey = "/pr
 }
 const update = (id, content, patch = {}) => ({ id, content, type: "agent", turnId: "turn", visibility: "assistant_update", ...patch });
 
+test("remote feedback history includes a held public update without promoting it or exposing replay metadata", t => {
+  const { state, run, key } = fixture(t);
+  const previous = state.runtimeV2Checkpoints.turn;
+  const visibleText = "I checked the available material and will write the summary.";
+  const aggregate = kernel.transition(previous.aggregate, {
+    schemaVersion: kernel.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: previous.aggregate.nextSequence, eventId: "evt-3", at: 4,
+    type: "provider.responded", run, idempotencyKey: key,
+    result: { visibleText, toolCalls: [], diagnostics: [], withheldReason: "awaiting_execution_evidence" },
+  });
+  state.runtimeV2Checkpoints.turn = kernel.createRuntimeV2Checkpoint({ aggregate, revision: aggregate.nextSequence, updatedAt: aggregate.updatedAt });
+  const capsule = project(state, "en");
+  assert.deepEqual(capsule.history.map(item => [item.content, item.unverified, item.historyOnly]), [[visibleText, true, true]]);
+  assert.equal(capsule.feedback, undefined);
+  assert.doesNotMatch(JSON.stringify(capsule), /private|idempotencyKey/i);
+});
+
 test("standalone interviews show clarification until a real decision or action takes priority", t => {
   const { state } = fixture(t, { strategy: "plan", planInterviewMode: "grill" });
   assert.equal(project(state, "en").status, "clarifying");

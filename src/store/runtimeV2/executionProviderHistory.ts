@@ -11,6 +11,7 @@ import { describeNetworkReadForPrompt } from "../../lib/networkRead";
 import { isChatContext, isReadOnlyContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import { renderKnowledgeContextAnchor } from "../../lib/knowledgeReferences";
 import { runtimeV2ClarificationMessage } from "./clarificationHistory";
+import { executionTextQuestions } from "../../lib/userQuestionHistory";
 import type {
   AgentMessage,
 } from "../../lib/agentMessages";
@@ -76,6 +77,7 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
   const pendingCallIds = new Set((aggregate.pendingToolCalls ?? []).map(call => call.id));
   const hasGuidance = aggregate.events.some(event => event.type === "guidance.admitted");
   const restoreChild = runtimeV2ChildHistoryRestorer(live, aggregate);
+  const textQuestions = executionTextQuestions(aggregate);
   for (const event of aggregate.events) {
     if (!approval || event.sequence >= approval.sequence) restoreChild(event);
     if (hasGuidance && event.type === "command.scheduled" && event.command.kind === "request_model") {
@@ -90,6 +92,11 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
         const content = results.get(call.id);
         if (content !== undefined) appendRuntimeV2ToolResultHistory(live, call.id, content);
       }
+      continue;
+    }
+    const question = textQuestions.get(event.sequence);
+    if (question) {
+      live.messages.push({ role: "assistant", content: question });
       continue;
     }
     if (!approval || event.sequence >= approval.sequence) {
