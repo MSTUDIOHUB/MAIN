@@ -46,7 +46,7 @@ import {
 } from "./realOmlxMdViewerPlanOracle";
 import { expectRuntimeV2ReadOnlyCollaboration } from "./runtimeV2StructuralAssertions";
 import { invokeRuntimeToolBridge } from "./runtimeToolBridge";
-import { exerciseSessionCollaboration } from "./sessionCollaborationFlow";
+import { exerciseAutomaticSubagents } from "./automaticSubagentFlow";
 import { comparisonCommandAllowed } from "../../scripts/runtime-comparison.mjs";
 import { runComparison, verifyComparisonTarget, type Span } from "./runtimeComparison";
 import { createCsvCreatorMappingOracle, csvRepairSeedFiles, prepareCsvDirectEditRepairFixture, useDefaultCsvBehaviorOracle, verifyCsvDirectEditRepairFixture } from "./realOmlxDirectEditFixture";
@@ -1469,9 +1469,14 @@ function assertFirstPlanWorkspaceTurnAdmission(snapshot: any, prompt = realOmlxR
 test.describe.configure({
   timeout: Math.max(1_200_000, realOmlxExecutionTimeoutMs + 180_000),
 });
-test.skip(!runRealOmlx, "Set MAIN_REAL_OMLX_E2E=1 to run real local OMLX plan-flow validation.");
+const scriptedSubagents = process.env.MAIN_WORKBENCH_E2E === "1" &&
+  process.env.MAIN_DETERMINISTIC_PAUSE_E2E === "1" && !process.env.REAL_OMLX_WORKSPACE;
+const automaticSubagentTitle = "MAIN automatic subagents ";
+test.skip(!runRealOmlx && !scriptedSubagents, "Enable a local provider or an isolated scripted workbench fixture.");
 
 test.beforeEach(async ({ page }, testInfo) => {
+  const simulated = testInfo.title.startsWith(automaticSubagentTitle);
+  test.skip(simulated ? !scriptedSubagents : !runRealOmlx);
   const breakoutColdRestore = breakoutResumeSessionId > 0 && testInfo.title.startsWith("real OMLX Breakout incident Plan");
   const coldSessionRestore = breakoutColdRestore || (multiballResumeSessionId > 0 && testInfo.title.startsWith("real OMLX TestCli multiball Plan benchmark"));
   const customWorkspace = process.env.REAL_OMLX_WORKSPACE;
@@ -1506,6 +1511,9 @@ test.beforeEach(async ({ page }, testInfo) => {
   (page as any).__comparisonWrites = comparisonWrites;
   (page as any).__comparisonSpans = spans;
   await page.exposeFunction("__MAIN_E2E_NATIVE_TOOL", async (cmd: string, args: any) => {
+    if (simulated && cmd === "get_system_memory") {
+      return { total_bytes: 32 * 2 ** 30, available_bytes: 24 * 2 ** 30, pressure_level: "normal" };
+    }
     await (page as any).__workbenchCommandCheck?.(cmd, args);
     if (!comparison) return invokeRuntimeToolBridge(workspace, cmd, args);
     if (cmd === "run_isolated_test" || cmd === "isolated_test_preflight") {
@@ -1785,11 +1793,11 @@ test.beforeEach(async ({ page }, testInfo) => {
 
   await page.exposeFunction("__MAIN_E2E_PROXY_REQUEST", async (args: Record<string, unknown>) => {
     const url = String(args.url || "");
-    if (testInfo.title.startsWith("MAIN collaborative session ")) {
+    if (simulated) {
       const path = new URL(url).pathname;
       if (path.endsWith("/models/status")) return JSON.stringify({ loaded_count: 0, models: [] });
       if (path.endsWith("/models")) return JSON.stringify({ data: [{id: models[0], object:"model"}] });
-      throw Error("No live requests in collaboration fixtures.");
+      throw Error("No live requests in automatic subagent fixtures.");
     }
     if (comparison) verifyComparisonTarget(url, omlxEndpoint, args.body, models[0]);
     const method = String(args.method || "POST").toUpperCase();
@@ -1815,6 +1823,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   });
 
   await page.exposeFunction("__MAIN_E2E_PROXY_REQUEST_DETAILED", async (args: Record<string, unknown>) => {
+    if (simulated) throw Error("No live proxy in automatic subagent fixtures.");
     const url = String(args.url || "");
     if (comparison) verifyComparisonTarget(url, omlxEndpoint, args.body, models[0]);
     const response = await fetch(url, {
@@ -1994,6 +2003,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     };
   };
   await page.exposeFunction("__MAIN_E2E_CHAT_STREAM_OPEN", async (args: Record<string, unknown>) => {
+    if (simulated) throw Error("No live stream in automatic subagent fixtures.");
     const streamId = String(args.streamId || args.stream_id || "");
     const url = String(args.url || "");
     if (comparison) verifyComparisonTarget(url, omlxEndpoint, args.body, models[0]);
@@ -2269,6 +2279,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     cancelChatStream(String(streamId), "runtime_v2_stream_canceled"));
 
   await page.exposeFunction("__MAIN_E2E_WEB_READ", async (cmd: string, args: Record<string, any>, metadata: any) => {
+    if (simulated) throw Error("No web access in automatic subagent fixtures.");
     if (comparison) throw Error("Web access is disabled in isolated local comparisons");
     const invocation: RealOmlxWebInvocation = { cmd, args: structuredClone(args), owner: metadata?.owner || null,
       commandKey: metadata?.commandKey || null, status: "pending", startedAt: Date.now() };
@@ -3274,16 +3285,18 @@ test.afterEach(async ({ page }, testInfo) => {
   await fs.rm(workspace, { recursive: true, force: true });
 });
 
-
-
-for (const scenario of ["handoff, capacity 2", "handoff, capacity 1", "stop while waiting", "stop in queue",
-  "stop after write", "stop temporary", "historical list", "blocked member", "text-only handoff", "coordinator only",
-  "replace interrupted member", "stale draft", "member preview", "cold resume", "delete drafts", "mid-run", "plan approval"] as const) {
-  test("MAIN collaborative session " + scenario, async ({ page }, testInfo) => {
-    test.skip(process.env.MAIN_WORKBENCH_E2E !== "1" || process.env.MAIN_DETERMINISTIC_PAUSE_E2E !== "1" ||
-      !!process.env.REAL_OMLX_WORKSPACE);
+for (const scenario of [
+  { name: "two concurrent helpers", capacity: 3, enabled: true },
+  { name: "open inspection with dependent changes", capacity: 3, enabled: true, inspection: true },
+  { name: "independent staged writers", capacity: 3, enabled: true, writers: true },
+  { name: "immediate parent replies", capacity: 3, enabled: true, immediate: true },
+  { name: "one available slot", capacity: 2, enabled: true },
+  { name: "serialized model", capacity: 1, enabled: true },
+  { name: "disabled", capacity: 3, enabled: false },
+]) {
+  test(automaticSubagentTitle + scenario.name, async ({ page }) => {
     test.setTimeout(60_000);
-    await exerciseSessionCollaboration(page, testInfo, (page as any).__realOmlxWorkspace, models[0], scenario);
+    await exerciseAutomaticSubagents(page, (page as any).__realOmlxWorkspace, models[0], scenario);
   });
 }
 

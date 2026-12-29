@@ -14,6 +14,7 @@ import {
   createDefaultToolPermissionPolicy,
 } from "./toolCapabilities";
 import { getDefaultBlackThemeConfig, getDefaultThemeVariantConfig } from "./themePresets";
+import { DEFAULT_SIDEBAR_FONT_SIZE } from "./sidebarLayout";
 import { createDefaultWebSearchAppConfig } from "./networkRead";
 
 export const CLOUD_EXPERIMENTAL_LOGIN_AVAILABLE = false;
@@ -49,6 +50,7 @@ export function createDefaultAppConfig(): AppConfig {
     activeProfile: "local",
     experimentalOmlxFirstResponse: false,
     chatFontSize: 13,
+    sidebarFontSize: DEFAULT_SIDEBAR_FONT_SIZE,
     chatWidth: "auto",
     sessionRecordingEnabled: true,
     debugRecordFullTurnProcess: false,

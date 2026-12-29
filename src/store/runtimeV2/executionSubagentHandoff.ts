@@ -1,14 +1,65 @@
 import {
   RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+  runtimeV2InheritedSubagentAdvice,
   runtimeV2SubagentFindingRef,
   runtimeV2SubagentHandoffRequiresChildCitations,
   runtimeV2SubagentModelHandle,
+  runtimeV2JobMatchesSchedule,
+  type RuntimeV2Command,
   type RuntimeV2Event,
+  type RuntimeV2SubagentJob,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { isRuntimeV2FileVersion } from "../../lib/runtime-v2/validationReceipt";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderAnchors";
 import type { RuntimeV2ChildResult, RuntimeV2LiveExecutionState } from "./executionTypes";
+
+export function startedSubagentReceipt(jobs: readonly RuntimeV2SubagentJob[]): string {
+  return [
+    "SUBAGENT_STARTED",
+    ...jobs.map(job => JSON.stringify({
+      subagent_ids: runtimeV2SubagentModelHandle(job),
+      access: job.accessMode === "write"
+        ? "staged edit, pending review at join" : "read-only report, parent handles file changes",
+    })),
+  ].join("\n");
+}
+
+export function deferredSubagentWaitReceipt(parentTask: unknown): string {
+  return [
+    "SUBAGENT_WAIT_DEFERRED",
+    `Child work continues. Consider ${JSON.stringify(parentTask)} if independent and in scope.`,
+    "Reuse evidence. Avoid duplicate reads and delegation. Finished reports are collected automatically.",
+    "If still blocked on active work, call wait_subagents again with the same IDs and dependency. No other action is required.",
+  ].join("\n");
+}
+
+/** Restore the call/result pair only for a completed scheduler command.
+ * The separate handoff event remains the sole source of child findings. */
+export function restoredSubagentReceipt(
+  aggregate: TurnAggregateV1,
+  command: RuntimeV2Command | undefined,
+): readonly [string, string] | undefined {
+  if (command?.kind !== "schedule_subagents" && command?.kind !== "join_subagents") return;
+  if (!aggregate.run || !isSameCanonicalRunIdentity(command.run, aggregate.run.identity)) return;
+  const { toolCallId, deferredJobIds, parentTask, jobIds } = command.payload;
+  if (typeof toolCallId !== "string" || !toolCallId) return;
+  if (command.kind === "schedule_subagents") {
+    const jobs = aggregate.subagents.filter(job => runtimeV2JobMatchesSchedule(job, command));
+    return jobs.length ? [toolCallId, startedSubagentReceipt(jobs)] : undefined;
+  }
+  if (Array.isArray(deferredJobIds) && deferredJobIds.length && parentTask) {
+    return [toolCallId, deferredSubagentWaitReceipt(parentTask)];
+  }
+  if (!Array.isArray(jobIds) || !jobIds.length) return;
+  const settled = aggregate.subagents.filter(job => job.parentRunId === command.run.runId &&
+    jobIds.includes(job.id) && job.status !== "queued" && job.status !== "running");
+  if (settled.length === jobIds.length) {
+    return [toolCallId, ["SUBAGENT_RESULTS", ...settled.map(job =>
+      `Handle: ${runtimeV2SubagentModelHandle(job)}\nStatus: ${job.status}`)].join("\n")];
+  }
+}
 
 /** Only evidence actually delivered by this child can back a short reference. */
 export function runtimeV2SubagentFindingLabel(
@@ -25,13 +76,16 @@ export function runtimeV2SubagentFindingLabel(
 /** Build both model views from the same evidence set and original report order. */
 export function recordRuntimeV2JoinedChildAnchor(
   live: RuntimeV2LiveExecutionState,
-  result: RuntimeV2ChildResult,
+  result: RuntimeV2ChildResult & { readonly sequence?: number },
   reportOnly = false,
   prefix?: string,
+  aggregate?: TurnAggregateV1 | null,
 ) {
   const { job } = result;
   const contextEntryId = `child:${job.id}`;
   const proposed = runtimeV2SubagentHandoffRequiresChildCitations(job);
+  const advice = proposed && aggregate && result.inheritedEvidence.length
+    ? runtimeV2InheritedSubagentAdvice(aggregate, job, result) : [];
   const automaticReview = job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
   const findings = result.status === "completed" ? result.report?.findings ?? [] : [];
   const cited = new Set(findings.flatMap(finding => finding.evidenceIds));
@@ -44,11 +98,15 @@ export function recordRuntimeV2JoinedChildAnchor(
     result.status === "completed" && !result.stagedMutations?.length
     ? result.evidence.filter(item => deliveredIds.has(item.id) && item.kind === "mutation" &&
       isRuntimeV2FileVersion(item.version)).map(item => item.target) : [];
-  const receipt = written.length
-    ? `Parent verified the workspace change at join (${job.implementationOperation}): ${JSON.stringify(written)}.`
-    : "";
+  const remaining = written.length ? job.allowedPaths.filter(path => !written.includes(path)) : [];
+  const receipt = written.length ? [
+    `Parent verified the workspace change at join (${job.implementationOperation}): ${JSON.stringify(written)}.`,
+    remaining.length
+      ? `No child commit for ${JSON.stringify(remaining)}. The parent must assess the remaining targets before concluding.`
+      : "",
+  ].filter(Boolean).join("\n") : "";
   const header = [`Handle: ${runtimeV2SubagentModelHandle(job)}`, status, receipt].filter(Boolean);
-  if (proposed && !evidenceIds.length) {
+  if (proposed && !evidenceIds.length && !advice.length) {
     return { contextEntryId, evidenceIds, delivered: false, citationPrefix: undefined, toolContent: header.join("\n") };
   }
 
@@ -78,6 +136,8 @@ export function recordRuntimeV2JoinedChildAnchor(
     ...(!proposed && !(reportOnly && citationPrefix)
       ? [`${receipt ? "Child report before join" : "Report"}: ${result.summary}`] : []),
     ...(lines.length ? ["Findings:", ...lines] : []),
+    ...(advice.length ? ["Advisory only, based on existing parent evidence. No new child evidence or validation.",
+      ...advice.map(item => `- ${item.statement}`)] : []),
     citation,
   ].filter(Boolean);
   const content = [
@@ -124,6 +184,7 @@ export function runtimeV2ChildHistoryRestorer(
       job, status: completion.status, summary: completion.summary, report: completion.report ?? null,
       inheritedEvidence: completion.inheritedEvidence ?? [],
       evidence: completion.evidence.filter(item => ids.has(item.id)),
-    }, aggregate.strategy === "analyze", event.citationPrefix);
+      sequence: completion.sequence,
+    }, aggregate.strategy === "analyze", event.citationPrefix, aggregate);
   };
 }

@@ -5,6 +5,7 @@ import type { RuntimeV2Event } from "./events";
 import type { RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 import { runtimeV2EvidenceVersion } from "./evidenceVersion";
 import { latestRuntimeV2Answer, runtimeV2ProviderAnswerText } from "./providerAnswer";
+import { deferredWaitResponses } from "./subagentProgress";
 
 export function normalizedEvidenceUrl(value: unknown): string {
   try {
@@ -77,6 +78,7 @@ export function deriveReadOnlyRecoveryWindow(state: TurnAggregateV1, policy: {
     }
   }
   const responses = state.events.filter((event) => event.type === "provider.responded");
+  const deferred = deferredWaitResponses(state.events);
   const nextResponseSequence = new Map(responses.map((event, index) => [event.sequence, responses[index + 1]?.sequence ?? Infinity]));
   const seen = new Set<string>();
   const providerCallIds = new Set(state.events.flatMap((event) => event.type === "provider.responded" ? event.result.toolCalls.map((call) => call.id) : []));
@@ -127,7 +129,7 @@ export function deriveReadOnlyRecoveryWindow(state: TurnAggregateV1, policy: {
       fail(event, "provider_request_failed");
       continue;
     }
-    if (event.type !== "provider.responded") continue;
+    if (event.type !== "provider.responded" || deferred.has(event.sequence)) continue;
     if (policy.finalTextIsProgress !== false && runtimeV2ProviderAnswerText(state, event)) {
       occurrence = 0;
       continue;
@@ -142,7 +144,7 @@ export function deriveReadOnlyRecoveryWindow(state: TurnAggregateV1, policy: {
       const receipt = completions.get(call.id)?.find((item) => item.sequence > event.sequence && item.sequence < nextResponseSequence.get(event.sequence)!);
       if (!receipt) continue;
       settledAt = Math.max(settledAt, receipt.at);
-      if (state.strategy === "plan" && call.name === TOOL_SEARCH_TOOL_NAME) continue;
+      if (call.name === TOOL_SEARCH_TOOL_NAME) continue;
       if (receipt.status !== "succeeded" || receipt.receiptOrigin === "replayed" || !receipt.evidence.length) continue;
       const web = webEvidenceVersions(call.name, receipt.modelContent);
       if (call.name === "web_search" && web?.length) searchCandidates = true;

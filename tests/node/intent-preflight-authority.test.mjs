@@ -67,6 +67,44 @@ const planContinuationCandidates = [
   { id: "collector:v1", title: "Unity collector", objective: "Prototype a collectible game", status: "review" },
 ];
 
+test("a repair described with a startup command is reclassified before granting tools, retaining limits", async () => {
+  for (const [input, objective] of [
+    ["我现在使用pnpm dev启动后黑屏，请结合终端的情况修复这个问题", "修复 pnpm dev 启动后黑屏问题"],
+    ["The editor freezes on launch. Fix the issue using the logs.", "Fix the editor freeze"],
+  ]) {
+    const first = candidate({ objective, workType: "investigate", requiredCapabilities: ["workspace_read", "command"],
+      forbiddenCapabilities: ["network"], approvalRequiredCapabilities: ["command"] });
+    let count = 0;
+    const preflight = loadPreflight(null, async (messages, _settings, _callbacks, _signal, tools) => {
+      assert.deepEqual(tools, []);
+      assert.ok(messages.at(-1).content.includes(input));
+      const wire = count++ ? candidate({ objective, workType: "implement",
+        requiredCapabilities: ["workspace_read", "workspace_write", "command"], forbiddenCapabilities: [] }) : first;
+      return { content: JSON.stringify(wire), finishReason: "stop", toolCalls: [] };
+    });
+    const result = await preflight({ ...params, input, hasWorkspace: true });
+    assert.equal(count, 2);
+    assert.equal(result.commandDirective.kind, "file_modify");
+    assert.deepEqual(result.semantic.approvalRequiredCapabilities, ["command"]);
+    assert.deepEqual(result.semantic.forbiddenCapabilities, ["network"]);
+    const unchanged = await loadPreflight(first)({ ...params, input, hasWorkspace: true });
+    assert.equal(unchanged.commandDirective.kind, "shell", "a title cannot grant edits");
+  }
+});
+
+test("explicit investigation limits cannot be reinterpreted by a repair title", async () => {
+  const first = candidate({ objective: "Fix stale assets", workType: "investigate",
+    requiredCapabilities: ["workspace_read", "command"], forbiddenCapabilities: ["workspace_write"] });
+  let requests = 0;
+  const result = await loadPreflight(null, async () => {
+    requests++;
+    return { content: JSON.stringify(first), finishReason: "stop", toolCalls: [] };
+  })({ ...params, input: "Diagnose the issue using tests. Do not edit files." });
+  assert.equal(requests, 1);
+  assert.equal(result.commandDirective.kind, "shell");
+  assert.deepEqual(result.semantic.forbiddenCapabilities, ["workspace_write"]);
+});
+
 test("documented thinking cloud endpoints request non-thinking or low reasoning and unknown thinking endpoints recover once on reasoning truncation", async () => {
   for (const [endpoint, apiFormat, model, reasoningRequest] of [
     ["https://api.deepseek.com/v1", "chat_completions", "deepseek-v4-pro", "off"],
@@ -245,13 +283,13 @@ test("delegating a workspace review uses the same permissions as doing the revie
   assert.equal(result.commandDirective.kind, "none");
 });
 
-test("session preflight describes the project work without subagent directions", async () => {
+test("stale legacy preference cannot replace subagent preflight or alter task authority", async () => {
   const wire = candidate({ workType: "implement", requiredCapabilities: ["workspace_read", "workspace_write"] });
   const preflight = loadPreflight(null, async messages => {
     const instructions = messages.filter(m => m.role === "system").map(m => m.content).join("\n");
-    assert.match(instructions, /\/协作/);
+    assert.doesNotMatch(instructions, /\/协作|coordinate_sessions/);
     assert.match(instructions, /firstReads/);
-    assert.doesNotMatch(instructions, /subagent/i);
+    assert.match(instructions, /subagent/i);
     return { content: JSON.stringify(wire), finishReason: "stop", toolCalls: [] };
   });
   const result = await preflight({ ...params, hasWorkspace: true, sessionCollaboration: true,
@@ -847,4 +885,23 @@ test("bound workers classify their own task and keep explicit limits, never re-r
   assert.deepEqual(result.semantic.requiredCapabilities, ["command"]);
   assert.deepEqual(result.semantic.approvalRequiredCapabilities, ["command"]);
   assert.deepEqual(result.semantic.forbiddenCapabilities, ["network"]);
+});
+
+test("a streamed header and a normal preflight share the bounded effect review and its limits", async () => {
+  const initial = candidate({ workType:"investigate",objective:"Repair the startup failure",
+    requiredCapabilities:["workspace_read","command"], forbiddenCapabilities:["network"], approvalRequiredCapabilities:["command"] });
+  const revised = candidate({ workType:"implement",objective:"Repair the startup failure",
+    requiredCapabilities:["workspace_read","workspace_write","command"], forbiddenCapabilities:[] });
+  let count = 0;
+  const run = loadPreflight(null, async (_messages, _settings, callbacks, _signal, tools) => {
+    assert.deepEqual(tools,[]);
+    const content = count++ ? JSON.stringify(revised) : "MAIN_INTENT "+JSON.stringify(initial)+"\n";
+    if (count===1) callbacks.onPublicText(content);
+    return {content,finishReason:"stop",toolCalls:[]};
+  },"intentFirstResponse");
+  const intent = await run({...firstResponseParams,input:"Repair the startup failure using terminal diagnostics."});
+  assert.equal(count,2);
+  assert.equal(intent.commandDirective.kind,"file_modify");
+  assert.deepEqual(intent.semantic.approvalRequiredCapabilities,["command"]);
+  assert.deepEqual(intent.semantic.forbiddenCapabilities,["network"]);
 });

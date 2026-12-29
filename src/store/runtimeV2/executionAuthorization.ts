@@ -1,5 +1,4 @@
 import { mainToolPolicy } from "./executionMainPolicy";
-import { sessionToolDecision, sessionWriteRejection } from "./sessionAuthorization";
 import { fullAccessCriticalShellDecision, resolveRuntimeV2FullAccessBuiltIn, resolveRuntimeV2ShellTarget } from "./executionFullAccess";
 import { isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import {
@@ -89,8 +88,6 @@ export function validateToolAgainstPhaseAndPlan(input: {
   readonly deferDirectDeleteSourceLease?: boolean;
 }): RuntimeV2PlanToolAuthorizationResult {
   const aggregate = aggregateForCurrentTurn(input.ports);
-  const session = sessionToolDecision(input);
-  if (session) return session;
   if (input.toolName === "run_isolated_test" && (aggregate?.strategy !== "execute" ||
       input.command.kind !== "execute_tool" || !input.ports.context.runWorkspace || runtimeV2CatalogToolSource(authorizationFor(input.ports), input.toolName) !== "built_in")) {
     return { allowed: false, reason: "An isolated check needs a direct execution workspace. It cannot replace a reviewed validator.",
@@ -241,8 +238,6 @@ export function validateToolAgainstPhaseAndPlan(input: {
       input.args,
       input.target,
     );
-    const conflict = sessionWriteRejection(input, requestedTargets);
-    if (conflict) return conflict;
     const childConflict = activeRuntimeV2ChildWriteConflict({
       live: input.ports.live,
       targets: requestedTargets,

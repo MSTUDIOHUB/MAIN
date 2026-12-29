@@ -21,6 +21,9 @@ import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { optionalImplementationTargets } from "./planSubagentAuthorization";
 import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
 import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle, runtimeV2SubagentsForCurrentRun } from "./subagents";
+import { needsImplementationScopeGuidance, nextAutomaticSubagent } from "./automaticSubagents";
+import { nextAutomaticReview } from "./automaticReview";
+import { independentParentTask } from "./subagentParentWork";
 import { deriveRuntimeV2PlanExecutionCoverage, resolveRuntimeV2PlanValidationScope, runtimeV2PlanValidationAuthority } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
 import { hasPendingDirectExecutionWork, isRuntimeV2ValidationToolCall, runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
@@ -100,6 +103,14 @@ function isSubagentSettledForJoin(
   );
 }
 
+// Before Plan approval the read-only planning protocol owns its investigations.
+// Explicit user delegation retains its original requirement and receipt checks.
+function automaticDelegation(state: TurnAggregateV1, input: RuntimeV2DecisionInput) {
+  return input.subagentPreference === "preferred" && state.subagentRequirement !== "required" &&
+    (state.strategy === "execute" || state.strategy === "analyze" ||
+      state.strategy === "plan");
+}
+
 export function runtimeV2CollaborationPayload(
   state: TurnAggregateV1,
   input: RuntimeV2DecisionInput,
@@ -117,16 +128,18 @@ export function runtimeV2CollaborationPayload(
   const maxChildRuns = admittedMaxChildRuns(state, currentCapacity);
   const maxActiveSubagents = currentCapacity;
   const runSubagents = runtimeV2SubagentsForCurrentRun(state);
-  const activeSubagents = runSubagents
-    .filter((job) => job.status === "queued" || job.status === "running")
-    .map((job) => ({
-      id: runtimeV2SubagentModelHandle(job),
-      name: job.name || job.id,
-      accessMode: job.accessMode || "read",
-      objective: job.objective,
-      allowedPaths: job.allowedPaths,
-      ...(isSubagentSettledForJoin(job, input) ? { readyToCollect: true } : {}),
-    }));
+  const activeJobs = runSubagents.filter((job) => job.status === "queued" || job.status === "running");
+  const activeSubagents = activeJobs.map((job) => ({
+    id: runtimeV2SubagentModelHandle(job),
+    name: job.name || job.id,
+    accessMode: job.accessMode || "read",
+    objective: job.objective,
+    allowedPaths: job.allowedPaths,
+    ...(isSubagentSettledForJoin(job, input) ? { readyToCollect: true } : {}),
+  }));
+  const parentTask = activeJobs.length && input.subagentRequestMode === "parallel" && state.pendingToolCalls?.length === 0 &&
+    !activeJobs.some(job => isSubagentSettledForJoin(job, input))
+    ? independentParentTask(state, activeJobs, activeJobs) : undefined;
   const failedSubagents = runSubagents
     .filter((job) =>
       job.status === "failed" || job.status === "degraded"
@@ -149,12 +162,20 @@ export function runtimeV2CollaborationPayload(
   const opportunity = input.proactiveCollaboration;
   // Absence of a recommendation is not a capability denial. Persist the
   // distinction so a restored provider call keeps its original permission.
-  const modelDelegationAllowed = requiresProposal && !!opportunity &&
+  const automatic = automaticDelegation(state, input);
+  const modelDelegationAllowed = !automatic && requiresProposal && !!opportunity &&
     currentCapacity > activeSubagents.length && input.subagentRequestMode !== "serialized" &&
     (!("reason" in opportunity) || opportunity.reason === "no_independent_scope");
   return {
     collaborationAllowed,
     collaborationRequiresProposal: requiresProposal,
+    ...(automatic ? {
+      automaticDelegation: true,
+      schedulingExplained: state.events.some(event => event.type === "command.scheduled" &&
+        event.run.runId === state.run?.identity.runId && event.run.attemptId === state.run.identity.attemptId &&
+        event.command.kind === "request_model" && event.command.payload.automaticDelegation === true &&
+        Number(event.command.payload.remainingSubagentCapacity) > 0),
+    } : {}),
     ...(collaborationAllowed && currentCapacity === 0 && input.subagentCapacityReason
       ? { subagentCapacityReason: input.subagentCapacityReason } : {}),
     ...(requiresProposal ? { modelDelegationAllowed } : {}),
@@ -171,14 +192,15 @@ export function runtimeV2CollaborationPayload(
     ...((!modelDelegationAllowed && opportunity && "reason" in opportunity)
       ? { proactiveSkipReason: opportunity.reason }
       : {}),
-    delegationHints: runtimeV2DelegationHints(input.proactiveCollaboration),
-    ...(input.proactiveCollaboration && "sourceTargets" in input.proactiveCollaboration
+    delegationHints: automatic ? [] : runtimeV2DelegationHints(input.proactiveCollaboration),
+    ...(!automatic && input.proactiveCollaboration && "sourceTargets" in input.proactiveCollaboration
       ? { delegationSourceTargets: [...input.proactiveCollaboration.sourceTargets].reverse()
           .sort((left, right) => Number(Boolean(left.parentOnly)) - Number(Boolean(right.parentOnly)))
           .map(({ path, id, parentOnly }) =>
           ({ path, id, ...(parentOnly ? { parentOnly } : {}) })) }
       : {}),
     activeSubagents,
+    ...(parentTask ? { parentTask } : {}),
     failedSubagents,
     settledSubagentCount,
     allSubagentsSettled,
@@ -284,6 +306,9 @@ function executeModelRequest(
     ? deriveRuntimeV2ProviderRecoveryPressure(state)
     : null;
   const web = recoveryPressure?.reason === "non_actionable_response" ? unresolvedRuntimeV2WebAnswer(state) : undefined;
+  const explainImplementationScope = mode === "execute" && !recoveryPressure &&
+    automaticDelegation(state, input) && input.subagentRequestMode === "parallel" &&
+    needsImplementationScopeGuidance(state, input.subagentCapacity ?? 0);
   return boundedCommand(state, "request_model", {
     mode,
     objective: state.objective.text,
@@ -291,6 +316,7 @@ function executeModelRequest(
     evidenceIds: state.evidence.map((item) => item.id),
     ...(effectPressure ? { effectPressure } : {}),
     ...(web?.needsCorrection ? { webReadGap: web.gap } : {}),
+    ...(explainImplementationScope ? { explainImplementationScope } : {}),
     ...(recoveryPressure ? { recoveryPressure } : {}),
     ...runtimeV2CollaborationPayload(state, input),
   });
@@ -480,13 +506,19 @@ function nextCommandCandidates(
       }
       const dependency = typeof toolCall.arguments.dependency === "string" && toolCall.arguments.dependency.trim();
       const requestedIds = requested.length > 0 ? resolution.jobIds : activeJobs.map(job => job.id);
-      const jobIds = activeJobs.filter(job => requestedIds.includes(job.id) &&
-        (!job.proactiveKey || requested.length > 0 && dependency)).map(job => job.id);
+      const joining = activeJobs.filter(job => requestedIds.includes(job.id) &&
+        (!job.proactiveKey || requested.length > 0 && dependency));
+      const jobIds = joining.map(job => job.id);
+      const parentTask = input.subagentRequestMode === "parallel" && (dependency || joining.some(job => job.accessMode === "write")) &&
+        !resolution.unresolved.length && toolCall.arguments.no_independent_work !== true &&
+        !joining.some(job => isSubagentSettledForJoin(job, input))
+        ? independentParentTask(state, activeJobs, joining) : undefined;
       return [boundedCommand(state, "join_subagents", {
         toolCallId: toolCall.id,
         arguments: toolCall.arguments,
         requestedJobIds: requested,
-        jobIds,
+        jobIds: parentTask ? [] : jobIds,
+        ...(parentTask ? { deferredJobIds: jobIds, parentTask, runtimeControlPlane: true } : {}),
         ...(alreadySettledJobIds.length > 0 ? { alreadySettledJobIds } : {}),
         optionalJoinRejected: requestedIds.length > 0 && jobIds.length === 0,
         unresolvedJobIds,
@@ -567,6 +599,15 @@ function nextCommandCandidates(
     jobIds: settled.map(job => job.id),
     automaticJoinReason: "child_settled",
   })];
+  const opportunity = input.proactiveCollaboration;
+  if (automaticDelegation(state, input) && input.subagentRequestMode === "parallel" &&
+      opportunity && (!("reason" in opportunity) || opportunity.reason === "no_independent_scope")) {
+    const capacity = input.subagentCapacity ?? 0;
+    const task = nextAutomaticSubagent(state, capacity) ?? nextAutomaticReview(state, capacity, opportunity);
+    if (task) return [boundedCommand(state, "schedule_subagents", {
+      ...task, maxActiveSubagents: capacity, collaborationRequestMode: input.subagentRequestMode,
+    })];
+  }
   const unityPlayMode = nextRuntimeV2UnityPlayModeValidation(state);
   if (unityPlayMode) return [boundedCommand(state, "execute_validation", { ...unityPlayMode })];
   const contracted = nextDirectContractValidation(state);

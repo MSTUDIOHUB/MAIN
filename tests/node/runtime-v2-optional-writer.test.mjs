@@ -9,7 +9,7 @@ const original = "export const saveReady = false;\n";
 const objective = "Implement independent save and settings modules";
 
 for (const strategy of ["execute", "plan"]) for (const truncated of [false, true]) {
-  test(`preferred ${strategy} delegates an authorized writer and commits only at parent join${truncated ? " after recovering a truncated decision" : ""}`, async () => {
+  test(`optional ${strategy} delegates an authorized writer and commits only at parent join${truncated ? " after recovering a truncated decision" : ""}`, async () => {
     const workspace = "/fixture";
     const turn = { workspaceKey: workspace, sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn" };
     const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run", parentRunId: null, attemptId: "attempt" };
@@ -73,7 +73,7 @@ for (const strategy of ["execute", "plan"]) for (const truncated of [false, true
         sequence, eventId: `event-${sequence}`, at: Date.now(), ...draft });
     };
     const schedule = command => apply({ type: "command.scheduled", run, command });
-    apply({ type: "turn.admitted", turn, strategy, objective, constraints: [], acceptanceCriteria: ["Both modules are present"] });
+    apply({ type: "turn.admitted", turn, strategy, objective, subagentRequirement: "optional", constraints: [], acceptanceCriteria: ["Both modules are present"] });
     apply({ type: "run.started", run, phase: strategy === "plan" ? "planning" : "acting" });
     if (strategy === "plan") {
       const review = load("src/store/runtimeV2/workPlanAdapter.ts");
@@ -94,7 +94,7 @@ for (const strategy of ["execute", "plan"]) for (const truncated of [false, true
     const live = createRuntimeV2LiveExecutionState();
     const ports = {
       live, context: { turnId: turn.turnId, runWorkspace: workspace, runSessionKey: turn.sessionKey, phaseLanguage: "en",
-        turnInputContextSignals: { subagentPreference: "preferred" } },
+        turnInputContextSignals: { subagentPreference: "allowed" } },
       get: () => ({ config: {}, currentTurnExecutionConsent: { turnId: turn.turnId, granted: true },
         runtimeV2Checkpoints: { [turn.turnId]: kernel.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt }) } }),
       now: Date.now, nextId: () => "writer", logStoreEvent() {},
@@ -103,8 +103,8 @@ for (const strategy of ["execute", "plan"]) for (const truncated of [false, true
     const toolPort = createRuntimeV2ToolPort(ports);
     const signal = new AbortController().signal;
     const next = () => kernel.decideNextCommands(state, {
-      subagentPreference: "preferred", subagentCapacity: 1, subagentRequestMode: "parallel",
-      proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "preferred", workspace, capacity: 1, requestMode: "parallel", now: Date.now() }),
+      subagentPreference: "allowed", subagentCapacity: 1, subagentRequestMode: "parallel",
+      proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "allowed", workspace, capacity: 1, requestMode: "parallel", now: Date.now() }),
     })[0];
     const dispatch = async (call, kind) => {
       const request = next();
@@ -152,7 +152,7 @@ for (const strategy of ["execute", "plan"]) for (const truncated of [false, true
       schedule(preContractReq);
       preContractTools = providerToolDefinitionsForCommand(ports, preContractReq);
       assert.ok(preContractTools.some(tool => tool.function.name === "record_execution_contract"),
-        "preferred execute exposes record_execution_contract directly without tool_search");
+        "explicitly allowed execute exposes record_execution_contract directly without tool_search");
       const spawnDef = preContractTools.find(tool => tool.function.name === "spawn_subagent");
       assert.match(spawnDef.function.description, /record_execution_contract/);
       apply({ type: "provider.responded", run, idempotencyKey: preContractReq.idempotencyKey,
@@ -231,18 +231,24 @@ for (const strategy of ["execute", "plan"]) for (const truncated of [false, true
   });
 }
 
-test("preferred execute proposes and runs two parallel write subagents across three independent files", async () => {
+for (const automatic of [false, true]) test(automatic
+  ? "preferred execute schedules two independent writers, one grouped, and joins both without a provider wait"
+  : "optional execute proposes and runs two parallel write subagents across three independent files", async () => {
+  const preference = automatic ? "preferred" : "allowed";
   const workspace = "/fixture";
   const turn = { workspaceKey: workspace, sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn-parallel" };
   const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run-parallel", parentRunId: null, attemptId: "attempt" };
   const pathA = "src/a.js";
   const pathB = "src/b.js";
   const pathC = "src/c.js";
+  const childA = automatic ? [pathA, "src/a2.js"] : [pathA];
+  const targets = [...childA, pathB, pathC];
   const changes = [
-    { operation: "create", targets: [pathA], change: "Create module A", expectedOutcome: "Export a" },
+    { operation: "create", targets: childA, change: "Create module A", expectedOutcome: "Export A" },
     { operation: "create", targets: [pathB], change: "Create module B", expectedOutcome: "Export b" },
     { operation: "create", targets: [pathC], change: "Create module C", expectedOutcome: "Export c" },
   ];
+  if (automatic) changes.unshift(changes.pop());
   const files = new Map();
   const writes = [];
   const ipc = {
@@ -270,16 +276,17 @@ test("preferred execute proposes and runs two parallel write subagents across th
     "../../lib/ipc": ipc, "./ipc": ipc,
     "./executionSubagentProvider": {
       async requestRuntimeV2ChildStep({ messages, job }) {
-        if (!messages.some(m => m.role === "tool" && String(m.content || "").includes("CHILD_MUTATION_STAGED"))) {
-          const target = job.allowedPaths[0];
-          const name = target === pathA ? "a" : "b";
+        const staged = messages.filter(m => m.role === "tool" && String(m.content || "").includes("CHILD_MUTATION_STAGED"));
+        const target = job.allowedPaths[staged.length];
+        if (target) {
+          const name = target.split("/").at(-1).split(".")[0];
           return { visibleText: "", diagnostics: [], toolCalls: [{
             id: `write-${name}`, name: "write_file",
             arguments: { path: target, content: `export const ${name} = 1;\n` },
           }] };
         }
-        const evidenceId = messages.findLast(m => m.role === "tool").content.match(/evidenceId: (\S+)/)?.[1];
-        return { visibleText: `Staged ${job.allowedPaths[0]} [${evidenceId}].`, diagnostics: [], toolCalls: [] };
+        const refs = staged.map(m => "[" + m.content.match(/evidenceId: (\S+)/)[1] + "]");
+        return { visibleText: `Staged ${job.allowedPaths.join(", ")} ${refs.join(" ")}.`, diagnostics: [], toolCalls: [] };
       },
     },
   });
@@ -298,23 +305,25 @@ test("preferred execute proposes and runs two parallel write subagents across th
       sequence, eventId: `event-${sequence}`, at: Date.now(), ...draft });
   };
   const schedule = command => apply({ type: "command.scheduled", run, command });
-  apply({ type: "turn.admitted", turn, strategy: "execute", objective: "Create A, B, and C", constraints: [], acceptanceCriteria: ["All three modules exist"] });
+  apply({ type: "turn.admitted", turn, strategy: "execute", ...(!automatic && { subagentRequirement: "optional" }),
+    objective: "Create A, B, and C", constraints: [], acceptanceCriteria: ["All three modules exist"] });
   apply({ type: "run.started", run, phase: "acting" });
 
   const live = createRuntimeV2LiveExecutionState();
   const ports = {
     live, context: { turnId: turn.turnId, runWorkspace: workspace, runSessionKey: turn.sessionKey, phaseLanguage: "en",
-      turnInputContextSignals: { subagentPreference: "preferred" } },
-    get: () => ({ config: {}, currentTurnExecutionConsent: { turnId: turn.turnId, granted: true },
+      turnInputContextSignals: { subagentPreference: preference } },
+    get: () => ({ config: { activeProfile: "cloud", cloudServers: [], cloud: { maxActiveRequests: 3 } },
+      currentTurnExecutionConsent: { turnId: turn.turnId, granted: true },
       runtimeV2Checkpoints: { [turn.turnId]: kernel.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt }) } }),
     now: Date.now, nextId: () => `writer-${++childSeq}`, logStoreEvent() {},
   };
   const scheduler = createRuntimeV2SchedulerPort(ports);
   const toolPort = createRuntimeV2ToolPort(ports);
   const signal = new AbortController().signal;
-  const next = () => kernel.decideNextCommands(state, {
-    subagentPreference: "preferred", subagentCapacity: 3, subagentRequestMode: "parallel",
-    proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "preferred", workspace, capacity: 3, requestMode: "parallel", now: Date.now() }),
+  const next = (settledSubagentJobIds = []) => kernel.decideNextCommands(state, {
+    subagentPreference: preference, subagentCapacity: 2, subagentRequestMode: "parallel", settledSubagentJobIds,
+    proactiveCollaboration: deriveProactiveCollaboration({ state, preference, workspace, capacity: 2, requestMode: "parallel", now: Date.now() }),
   })[0];
 
   const req0 = next();
@@ -328,7 +337,7 @@ test("preferred execute proposes and runs two parallel write subagents across th
         summary: "Create three independent modules",
         root_causes: ["All three modules are absent."],
         changes: changes.map(({ expectedOutcome, ...change }) => ({ ...change, expected_outcome: expectedOutcome })),
-        validations: [{ kind: "assertion", file_assertions: [pathA, pathB, pathC].map(path => ({ path, operator: "exists" })),
+        validations: [{ kind: "assertion", file_assertions: targets.map(path => ({ path, operator: "exists" })),
           expected_outcome: "All three modules exist" }],
       },
     }],
@@ -338,6 +347,51 @@ test("preferred execute proposes and runs two parallel write subagents across th
   const contractReceipt = await toolPort.execute({ command: contractCmd, signal });
   assert.equal(contractReceipt.status, "succeeded", contractReceipt.modelContent);
   apply(contractReceipt);
+
+  if (automatic) {
+    assert.ok(!tools0.some(tool => tool.function.name === "spawn_subagent"));
+    const submit = async command => {
+      schedule(command);
+      const events = await kernel.executeRuntimeV2SchedulerLifecycle({ command, scheduler, signal,
+        getScheduledSubagents: () => state.subagents, commitPrepared: async draft => apply(draft) });
+      events.forEach(apply);
+    };
+    for (const expected of [childA, [pathB]]) {
+      const command = next();
+      assert.equal(command.kind, "schedule_subagents");
+      assert.equal(command.payload.toolCallId, undefined);
+      assert.equal(command.payload.optionalImplementation, true);
+      assert.deepEqual(command.payload.arguments.required_paths.split("\n"), expected);
+      await submit(command);
+    }
+    const parent = next();
+    assert.equal(parent.kind, "request_model");
+    assert.deepEqual(parent.payload.parentTask, { id: pathC, title: "Create module C" });
+    assert.deepEqual(state.subagents.map(job => job.allowedPaths), [childA, [pathB]]);
+    assert.equal(live.childWriteScopes.size, 2);
+    schedule(parent);
+    apply({ type: "provider.responded", run, idempotencyKey: parent.idempotencyKey, result: {
+      visibleText: "", diagnostics: [], toolCalls: [{ id: "write-c", name: "write_file",
+        arguments: { path: pathC, content: "export const c = 1;\n" } }],
+    } });
+    const write = next();
+    assert.equal(write.kind, "execute_tool");
+    schedule(write);
+    apply(await toolPort.execute({ command: write, signal }));
+    const settled = await Promise.all([...live.childRuns.values()]);
+    assert.deepEqual(settled.map(child => child.status), ["completed", "completed"], settled.map(child => child.summary).join("\n"));
+    assert.deepEqual(writes.map(entry => entry.path), [pathC]);
+    const join = next(settled.map(child => child.job.id));
+    assert.equal(join.kind, "join_subagents");
+    assert.equal(join.payload.toolCallId, undefined);
+    await submit(join);
+    assert.deepEqual(state.subagents.map(job => job.status), ["completed", "completed"]);
+    assert.deepEqual(writes.map(entry => entry.path).sort(), [...targets].sort());
+    assert.equal(live.childWriteScopes.size, 0);
+    assert.equal(state.events.filter(e => e.type === "subagent.handoff_delivered").length, 2);
+    assert.notEqual(next().kind, "schedule_subagents");
+    return;
+  }
 
   const suggestion = implementationSuggestion(state, live.latestProviderRequestSourceCoverage, 3);
   assert.match(suggestion, /Possible parallel split/i);

@@ -324,7 +324,7 @@ test("a requested translation survives the default UI language without spending 
 });
 
 for (const surface of ["Chat", "workspace"]) {
-test(`${surface} only spends context on Canvas when requested`, async () => {
+test(`${surface} advertises inline previews on the wire and reserves full Canvas schemas for selected delivery`, async () => {
   for (const answerFormat of ["answer", "canvas"]) {
     await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
       fixture.live.messages = [];
@@ -334,7 +334,8 @@ test(`${surface} only spends context on Canvas when requested`, async () => {
       await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command(surface === "Chat" ? "chat" : "analyze"),
         tools: [], textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
       const prompt = calls[0].messages[0].content;
-      assert.equal(prompt.includes("present_canvas"), answerFormat === "canvas");
+      assert.ok(prompt.includes("present_visual"));
+      assert.equal(prompt.includes("[MAIN CANVAS"), answerFormat === "canvas");
       assert.equal(prompt.includes('"view":"structure"'), answerFormat === "canvas");
     });
   }

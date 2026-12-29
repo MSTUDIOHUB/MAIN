@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import {
   IconArrowRight, IconBook, IconCanvas, IconChevronDown, IconChevronRight, IconClose, IconEdit, IconEllipsis,
-  IconFolder, IconFolderOpen, IconFork, IconGitBranch, IconLogoM, IconPhone, IconPin, IconPlus,
+  IconFolder, IconFolderOpen, IconFork, IconGitBranch, IconPhone, IconPin, IconPlus,
   IconSearch, IconSettings, IconTrash,
 } from "../../src/components/Icons";
+import { SidebarSessionIcon } from "../../src/components/SidebarSessionIcon";
 import type { RemoteSnapshotPayload, RemoteWorkspaceInfo } from "./protocol";
 import type { SendAction } from "./useRemoteSession";
 import { DeleteGroupButton, MemberList } from "./SessionCollaboration";
@@ -16,7 +17,8 @@ export const sidebarTools = [
 ] as const;
 type SidebarTool = typeof sidebarTools[number][0];
 
-export function Sidebar({ snapshot, send, disabled, active, toggle, showConnections, showChat, close, hidden }: {
+export function Sidebar({ snapshot, send, disabled, active, toggle, showConnections, showChat, close, hidden, surfaceSwitcher }: {
+  surfaceSwitcher: ReactNode;
   snapshot: RemoteSnapshotPayload;
   send: SendAction;
   disabled: boolean;
@@ -72,7 +74,7 @@ export function Sidebar({ snapshot, send, disabled, active, toggle, showConnecti
       }}><IconPlus className="icon" /></button>;
   const recent = (w: RemoteWorkspaceInfo) => w.available && w.recentSessions?.map(s =>
     <div className="session-row" key={s.id}>
-      <button className="session-item" disabled={disabled} onClick={() => void switchTo(w.path, s.id)}>
+      <button className="session-item" title={s.title} disabled={disabled} onClick={() => void switchTo(w.path, s.id)}>
         <span>{s.title}</span>
       </button>
     </div>);
@@ -80,9 +82,9 @@ export function Sidebar({ snapshot, send, disabled, active, toggle, showConnecti
   const list = <div className="session-list">
     {sessions.map(s => <div key={s.id}>
       <div className="session-row" data-active={!!s.active}>
-        <button className="session-item" aria-current={s.active} disabled={disabled && !s.active}
+        <button className="session-item" title={s.title} aria-current={s.active} disabled={disabled && !s.active}
           onClick={() => s.active ? showChat() : void switchTo(workspace.path, s.id)}>
-          {s.active && snapshot.isGenerating && <i className="running-dot" />}
+          {s.active && <SidebarSessionIcon running={snapshot.isGenerating} zh={zh} />}
           {s.forkedFromId != null && <IconFork className="icon" />}
           <span>{s.title}</span>
         </button>
@@ -99,7 +101,7 @@ export function Sidebar({ snapshot, send, disabled, active, toggle, showConnecti
           if (title && title !== current.title) void send(commandId => ({ type: "rename_session", commandId, target, title }));
           setManage(false);
         }}><IconEdit className="icon" /></button>
-        {current.collaboration?.members.length || current.collaboration?.resume && !current.collaboration.resume.checklist
+        {current.collaboration?.members.length || current.collaboration?.archive
           ? <DeleteGroupButton zh={zh} disabled={disabled || snapshot.isGenerating || !!snapshot.activeActionRequest ||
             !!snapshot.pendingRunDecision} target={target} send={send}/> :
         <button disabled={disabled || snapshot.isGenerating || !!snapshot.activeActionRequest || !!snapshot.pendingRunDecision}
@@ -113,11 +115,7 @@ export function Sidebar({ snapshot, send, disabled, active, toggle, showConnecti
   </div>;
   return <nav className="sidebar pane" hidden={hidden} aria-label={zh ? "项目与会话" : "Projects and sessions"}>
     <div className="sidebar-head">
-      <div className="workbench-switch">
-        <span className="wordmark"><IconLogoM className="icon" style={{}} />AIN</span>
-        {!workspace.global && workspace.available && <button {...iconLabel("Canvas")} aria-pressed={active("canvas")}
-          onClick={() => toggle("canvas")}><IconCanvas className="icon" />Canvas<IconChevronDown className="icon" /></button>}
-      </div>
+      {surfaceSwitcher}
       <button {...iconLabel(zh ? "收起侧栏" : "Collapse sidebar")} onClick={close}><IconClose className="icon" /></button>
     </div>
     <div className="sidebar-scroll">

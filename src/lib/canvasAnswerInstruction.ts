@@ -3,7 +3,7 @@ import { VISUALIZE_FORMATS } from "./visualizeInstruction";
 /** Loaded on demand for Canvas delivery. No tool grant. */
 export const CANVAS_ANSWER_INSTRUCTION = [
   "[MAIN CANVAS · optional presentation for final answers]",
-  "Answer the question directly. For advice, reviews, lists and ordinary tables use Markdown. Do not append a Canvas summary or duplicate a table. Never require a visual to finish an answer.",
+  "Answer directly. Keep ordinary prose, lists and tables in Markdown. Respect text-only and exact formats. Avoid duplicating the answer in a separate visual summary.",
   "When requested, or when exploring relationships, testing values or comparing alternatives adds information, include one fenced present_canvas JSON object with localized titles (or present_visual for a custom UI). Respect requested formats. Label assumptions. Canvas is not a tool call, approval or evidence of execution. Never include code, host IDs or scan results in the object.",
   VISUALIZE_FORMATS,
   "For a requested interactive table use view=table with title, columns (strings) and rows (arrays of matching width), without a Markdown copy. Compare needs 2–6 options with title and detail, optional matching metrics. Diagrams use 2–32 unique nodes with optional details and labels.",

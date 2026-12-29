@@ -43,7 +43,7 @@ export interface RuntimeV2ProviderEffectFacts {
   readonly postMutationCheckToolCallIds?: ReadonlySet<string>;
   readonly inconclusiveInspectionIds?: ReadonlySet<string>;
   readonly failedToolCallIds?: ReadonlySet<string>;
-  /** Standard tool pairs closed without executing a canceled dependency.
+  /** Standard tool pairs closed without executing a canceled dependency or a deferred wait.
    * These are transport completions, never attempted semantic effects. */
   readonly unexecutedToolCallIds?: ReadonlySet<string>;
   /** Runtime-scoped provider tool-call id -> committed mutation targets.
@@ -263,7 +263,11 @@ export function deriveRuntimeV2ProviderEffectFacts(
     const skippedTool = isRuntimeV2UnexecutedToolReceipt(event);
     const skippedValidation = event.type === "validation.completed" &&
       !isRuntimeV2ValidationAttempt(event);
-    if (skippedTool || skippedValidation) {
+    const completed = event.type === "command.completed" && event.status === "succeeded"
+      ? commandsByIdempotencyKey.get(event.idempotencyKey) : undefined;
+    const deferredWait = event.type === "command.completed" && completed?.kind === "join_subagents" &&
+      Array.isArray(completed.payload.deferredJobIds);
+    if (skippedTool || skippedValidation || deferredWait) {
       const toolCallId = toolCallIdsByCommand.get(event.idempotencyKey);
       if (toolCallId) unexecutedToolCallIds.add(toolCallId);
     }

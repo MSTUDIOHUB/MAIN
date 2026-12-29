@@ -78,6 +78,11 @@ export function validateRuntimeV2TurnTasksSubmission(
     }
     const id = String(record.id ?? "").trim().slice(0, 80) || `task-${idx + 1}`;
     if (tasks.some(task => task.id === id)) return { ok: false, message: "Task IDs must be unique." };
+    const dependencies = record.depends_on;
+    if (dependencies !== undefined && (!Array.isArray(dependencies) ||
+        dependencies.some(key => !tasks.some(t => t.id === key)))) {
+      return { ok: false, message: "depends_on must reference earlier checklist IDs. List prerequisites first." };
+    }
     const kind = record.kind;
     if (kind !== undefined && kind !== "inspect" && kind !== "change" && kind !== "compile" && kind !== "verify") {
       return { ok: false, message: `Task at index ${idx} has an invalid kind.` };
@@ -126,6 +131,7 @@ export function validateRuntimeV2TurnTasksSubmission(
       title: rawTitle.slice(0, 180),
       status,
       ...(kind ? { kind } : {}),
+      ...(Array.isArray(dependencies) && dependencies.length ? { depends_on: [...new Set<string>(dependencies)] } : {}),
       ...(files.size ? { targets: [...files] } : {}),
       ...(scopes.size ? { directories: [...scopes] } : {}),
       ...(reason && ["blocked", "failed", "skipped", "no_change"].includes(status) ? { reason } : {}),

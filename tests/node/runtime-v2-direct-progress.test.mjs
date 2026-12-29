@@ -1632,6 +1632,44 @@ test("a different check, ambiguous directories and an uncommitted git action sta
   assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["needs_attention", "needs_attention", "needs_attention", "needs_attention"]);
 });
 
+test("a rejected checklist cannot poison a verified edit or hide its next complete visual reply", () => {
+  const f = start();
+  f.edit("src/theme.ts", hash("1"));
+  validationReceipt(f, "npm test");
+  const pending = [{ title: "Edit", kind: "change", status: "pending", targets: ["src/other.ts"] }];
+  f.execute("update_tasks", { tasks: pending }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: pending }) });
+  const invalid = [{ title: "Build", status: "completed", command: "npm test", evidence_ids: ["E1"] }];
+  assert.throws(() => runtime.executeUpdateTurnTasksReceiptJson({ tasks: invalid }), /evidence_ids/);
+  f.execute("update_tasks", { tasks: invalid }, { status: "blocked", failureKind: "protocol_invalid",
+    failureReasonCode: "turn_tasks_invalid", effectKind: undefined });
+  assert.equal(runtime.runtimeV2PostValidationActions(f.state).allSettled, true);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false, "rejection must preserve outstanding targets");
+  const tasks = [{ title: "Build", kind: "verify", status: "completed", command: "npm test" }];
+  f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), true);
+  const { canRuntimeV2RequestConcludeWithProse } = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
+  assert.equal(canRuntimeV2RequestConcludeWithProse({ aggregate: runtime.replayRuntimeV2Events(f.state.events), requestMode: "execute" }), true);
+  const visibleText = "Updated the theme list.\n\n```present_visual\n<div>Light</div>\n```";
+  f.emit("command.scheduled", { command: { run, phase: "acting", kind: "request_model", idempotencyKey: "answer", payload: { mode: "execute" } } });
+  f.emit("provider.responded", { idempotencyKey: "answer", result: { toolCalls: [], diagnostics: [], visibleText } });
+  assert.equal(runtime.latestRuntimeV2ProviderConclusionText(f.state), visibleText);
+  const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
+  assert.equal(runtimeV2ExecuteTerminalDecision({ aggregate: f.state, language: "en", signal: new AbortController().signal })?.resultKind, "success");
+  f.edit("src/theme.ts", hash("2"), hash("1"));
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false, "later changes require fresh validation");
+});
+
+test("a checklist grants no command evidence and cannot close an unrelated failed operation", () => {
+  const f = start(commandOperation);
+  const tasks = [{ title: "Build", status: "completed", command: "npm test" }];
+  const update = () => f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  update();
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false);
+  commandReceipt(f, "npm test", { status: "failed", failureKind: "execution_failed", evidence: [] });
+  update();
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false);
+});
+
 test("post-validation shell preflight rejections and failed isolated probes are superseded by corrected runs while real denials stay blocked", () => {
   const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
   const answer = (f, text = "Alignment benchmark complete.") => {

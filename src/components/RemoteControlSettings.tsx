@@ -37,11 +37,14 @@ export interface RemoteStateView {
   pairingRegistered?: boolean;
   pairingError?: string | null;
   onlinePhoneIds: string[];
+  missingPairingKeyIds?: string[];
   minimizeToTray: boolean;
   keepAwake: boolean;
   push: RemotePushConfig;
   pairedPhones: PairedPhoneMeta[];
   credentialStorageMode: string;
+  keychainAccessRequired?: boolean;
+  relayResumePending?: boolean;
   hasInviteCode: boolean;
   hasBarkUrl: boolean;
   hasNtfyUrl: boolean;
@@ -252,7 +255,6 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
   useEffect(() => {
     mounted.current = true;
     void loadState();
-    void loadAudit();
     let unlisten: (() => void) | null = null;
     let disposed = false;
     void listen<RemoteStateView>("remote-control-status", (event) => {
@@ -268,7 +270,12 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
       disposed = true;
       unlisten?.();
     };
-  }, [loadAudit, loadState]);
+  }, [loadState]);
+
+  const canReadAudit = !!state && !state.keychainAccessRequired;
+  useEffect(() => {
+    if (canReadAudit) void loadAudit();
+  }, [canReadAudit, loadAudit]);
 
   // Pairing is single use. A newly paired phone consumes the code before the countdown ends.
   const connected = state?.enabled && state.connectionStatus === "connected";
@@ -523,6 +530,56 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
     return <p className="settings-help remote-feedback" role={feedback.ok ? "status" : "alert"}>{feedback.text}</p>;
   }
 
+  if (state?.keychainAccessRequired) {
+    const resume = state.relayResumePending;
+    const requestAccess = () => runAction("connection", async () => {
+      try {
+        const next = await invoke<RemoteStateView>("remote_control_request_keychain_access");
+        if (!next || next.keychainAccessRequired) throw new Error();
+        setState(next);
+      } catch (error) {
+        if (errorText(error) === "remote_keychain_busy") {
+          throw new Error(isEn ? "A request is already in progress." : "正在等待上一次授权请求完成。");
+        }
+        throw new Error(isEn
+          ? "Couldn’t access remote credentials. Check Keychain access and try again."
+          : "未能读取远程凭据，请检查钥匙串访问权限后重试。");
+      }
+    });
+
+    return (
+      <div className="settings-page remote-settings" data-testid="remote-control-settings">
+        <section className="settings-card">
+          <div className="settings-block">
+            <div>
+              <h4 className="settings-label settings-actions">
+                <IconShield className="size-4" aria-hidden="true" />
+                {isEn ? "macOS Keychain" : "macOS 钥匙串"}
+              </h4>
+              <p className="settings-help" id="remote-keychain-purpose">{isEn
+                ? "MAIN uses Keychain to store and retrieve phone pairing keys, relay credentials and notification tokens. macOS may ask for your login password."
+                : "MAIN 通过钥匙串保存和读取手机配对密钥、中继凭据和推送令牌。点击授权后，macOS 可能会要求输入登录密码。"}</p>
+            </div>
+            <div className="settings-actions">
+              <button type="button" className="settings-button is-primary" data-testid="remote-keychain-authorize"
+                aria-describedby="remote-keychain-purpose remote-keychain-effect" aria-busy={busy}
+                disabled={busy} onClick={() => void requestAccess()}>
+                {busy ? (isEn ? "Waiting for macOS…" : "等待 macOS 授权…")
+                  : resume ? (isEn ? "Allow and reconnect" : "授权并恢复连接")
+                  : (isEn ? "Allow Keychain access" : "授权访问钥匙串")}
+              </button>
+              <span className="settings-help" id="remote-keychain-effect">
+                {resume ? (isEn ? "Your saved relay connection is paused." : "上次启用的云中继已暂停。")
+                  : (isEn ? "Remote control stays off until you connect." : "授权后仍需手动开启远程控制。")}
+              </span>
+            </div>
+            {notice("connection")}
+          </div>
+        </section>
+      </div>
+    );
+  }
+
   const disabled = busy || !!waitingFor || !state;
   const relay = relayDraft ?? state?.relayUrl ?? "";
   const status = STATUS_LABEL[state?.enabled ? state.connectionStatus : "disabled"] ?? STATUS_LABEL.disconnected;
@@ -531,6 +588,10 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
   const pending = state?.pairedPhones.filter((phone) => phone.revoked && phone.revocationConfirmed === false) ?? [];
   const removed = state?.pairedPhones.find((p) => p.phoneId === removing && p.revoked && p.revocationConfirmed);
   const onlinePhones = new Set(state?.enabled ? state.onlinePhoneIds : []);
+  const missingKeys = new Set(state?.missingPairingKeyIds);
+  const phonesHere = activePhones.filter(phone => !!phone.lanDirect === !!lan && phone.relayUrl === state?.relayUrl);
+  // After a successful rescan, keep the old row marked without prompting again.
+  const needsPairing = phonesHere.length > 0 && phonesHere.every(phone => missingKeys.has(phone.phoneId));
   const onlineCount = activePhones.filter((phone) => onlinePhones.has(phone.phoneId)).length;
   // Users who removed their last device still need notifications and audit history.
   const firstPair = !state?.pairedPhones.length;
@@ -704,6 +765,9 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
                   : firstPair && pairingActive ? (isEn ? "Scan with your phone’s camera" : "用手机相机扫码")
                   : (isEn ? "No paired phones" : "暂无已配对手机")}
               </div>
+              {needsPairing && !pairingActive && <p role="alert" className="settings-help remote-feedback">{isEn
+                ? "This computer is missing a pairing key. Scan a new QR code with the affected phone. You can keep the existing relay."
+                : "本机缺少配对密钥。请用标记为「需重新配对」的手机扫描新二维码，无需重新部署中继。"}</p>}
               <p className="settings-help">
                 {!connected ? (isEn ? "Enable remote control to generate a code." : "连接成功后才能生成二维码。")
                   : pairingActive && !lan ? (isEn ? "Open the link to start using MAIN." : "点开相机识别出的链接即可使用 MAIN。")
@@ -753,13 +817,15 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
           )}
           {activePhones.map((phone) => {
             const online = onlinePhones.has(phone.phoneId);
+            const missingKey = missingKeys.has(phone.phoneId);
             return (
               <div key={phone.phoneId} className="settings-row remote-wrap">
                 <div>
                   <div className="settings-actions">
                     <span className="settings-label">{phone.name}</span>
-                    <span className={`settings-status ${online ? "is-success" : ""}`}>
-                      {online ? (isEn ? "Online" : "在线") : (isEn ? "Offline" : "离线")}
+                    <span className={`settings-status ${missingKey ? "is-warning" : online ? "is-success" : ""}`}>
+                      {missingKey ? (isEn ? "Pair again" : "需重新配对")
+                        : online ? (isEn ? "Online" : "在线") : (isEn ? "Offline" : "离线")}
                     </span>
                     <span className="settings-help">{phone.platform}</span>
                   </div>

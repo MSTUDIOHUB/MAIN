@@ -7,7 +7,10 @@ import {
   type RuntimeV2SubagentHandoffApplicationSource,
   type RuntimeV2SubagentJob,
 } from "./contracts";
-import { explicitlyReferencesEvidenceId } from "./subagentReport";
+import { explicitlyReferencesEvidenceId, runtimeV2ParentEvidenceLabel, type RuntimeV2SubagentReportV1 } from "./subagentReport";
+import { runtimeV2JobMatchesSchedule } from "./subagents";
+import { taskSourceIndex } from "./turnTaskTargets";
+import { comparableMutationVersion } from "./validationReceipt";
 
 type HandoffDeliveredEvent = Extract<
   RuntimeV2Event,
@@ -20,7 +23,11 @@ type HandoffAppliedEvent = Extract<
 type HandoffAppliedDraft = Extract<RuntimeV2EventDraft, { type: "subagent.handoff_applied" }>;
 
 export function runtimeV2SubagentHandoffRequiresChildCitations(job: RuntimeV2SubagentJob): boolean {
-  return !!job.proactiveKey && (!!job.sourceToolCallId || job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN);
+  // Runtime-selected inspections have no provider call. Their versioned
+  // scope is distinct from the ledger key and works for every read role.
+  // Preserve replay of older unversioned handoffs without citations.
+  return !!job.proactiveKey && (!!job.sourceToolCallId || job.scopeKey === job.proactiveKey ||
+    job.scopeKey.startsWith("proactive-v2:") || job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN);
 }
 
 /** The append-only parent schedule fixes names before any child finishes.
@@ -92,6 +99,60 @@ function sameRun(
     left.runId === right.runId &&
     left.parentRunId === right.parentRunId &&
     left.attemptId === right.attemptId;
+}
+
+type ChildCompletion = Extract<RuntimeV2Event, { type: "subagent.completed" }>;
+
+/** A review may reason over the parent's delivered file windows. Retain only
+ * explicit citations to the exact source receipts visible before dispatch.
+ * On replay, the version boundary is the original completion, not later work. */
+export function runtimeV2InheritedSubagentAdvice(
+  state: TurnAggregateV1,
+  job: RuntimeV2SubagentJob,
+  result: Pick<ChildCompletion, "status" | "inheritedEvidence" | "evidence"> &
+    Partial<Pick<ChildCompletion, "sequence" | "run" | "jobId">> &
+    { readonly report?: RuntimeV2SubagentReportV1 | null },
+): Array<{ index: number; statement: string; evidenceIds: string[] }> {
+  const run = state.run?.identity;
+  if (!run || !job.proactiveKey || job.accessMode !== "read" || job.scheduleOrigin || job.sourceToolCallId ||
+      result.status !== "completed" || !result.report || !result.inheritedEvidence?.length ||
+      (result.run && !sameRun(result.run, run)) || (result.jobId && result.jobId !== job.id)) return [];
+  const schedule = state.events.find(event => event.type === "command.scheduled" &&
+    event.command.kind === "schedule_subagents" && sameRun(event.command.run, run) &&
+    (event.command.payload.automaticReviewKey || event.command.payload.automaticTaskKey) &&
+    runtimeV2JobMatchesSchedule(job, event.command));
+  if (schedule?.type !== "command.scheduled" || !state.subagents.some(owner =>
+    owner.id === job.id && sameRun(owner.run, job.run) && owner.scopeKey === job.scopeKey &&
+    owner.allowedPaths.length === job.allowedPaths.length && owner.allowedPaths.every(path => job.allowedPaths.includes(path)))) return [];
+
+  const boundary = result.sequence;
+  const snapshot = boundary === undefined ? state : { ...state, events: state.events.filter(e => e.sequence < boundary) };
+  const { currentRunReads, currentReads, readCalls } = taskSourceIndex(snapshot);
+  const reads = new Set(readCalls.values());
+  const inherited = new Map(result.inheritedEvidence.map(item => [item.id, item]));
+  const trusted = new Set<string>();
+  for (const event of snapshot.events) {
+    if (event.sequence >= schedule.sequence) break;
+    if (event.type !== "tool.completed" || !reads.has(event.sequence) || !sameRun(event.run, run)) continue;
+    for (const item of event.evidence) {
+      const original = inherited.get(item.id);
+      if (original?.kind !== "source" || item.kind !== original.kind || item.target !== original.target ||
+          item.version !== original.version || !job.allowedPaths.includes(item.target) ||
+          !state.evidence.some(known => known.id === item.id && known.kind === item.kind &&
+            known.target === item.target && known.version === item.version) ||
+          !currentRunReads.has(item.target) || currentReads.get(item.target) !== comparableMutationVersion(item.version) ||
+          result.evidence.some(child => child.id === item.id)) continue;
+      const versions = schedule.command.payload.reviewVersions;
+      if ((schedule.command.payload.automaticReviewKey || versions !== undefined) && (!Array.isArray(versions) ||
+          !versions.some(entry => entry?.path === item.target && entry.version === comparableMutationVersion(item.version)))) continue;
+      trusted.add(item.id);
+    }
+  }
+  return result.report.findings.flatMap((finding, index) => {
+    if (!finding.evidenceIds.length || !finding.evidenceIds.every(id => trusted.has(id) &&
+        explicitlyReferencesEvidenceId(finding.statement, runtimeV2ParentEvidenceLabel(id)))) return [];
+    return [{ index, statement: finding.statement.replace(/\[BLOCKING\]/gi, "[ADVISORY]"), evidenceIds: [...finding.evidenceIds] }];
+  });
 }
 
 function scalarStrings(
@@ -293,7 +354,11 @@ export function isValidRuntimeV2SubagentHandoffDelivery(input: {
     )) &&
     event.contextEntryId === `child:${event.jobId}` &&
     (runtimeV2SubagentHandoffRequiresChildCitations(job)
-      ? evidenceIds.length > 0 && evidenceIds.every(id => completionEvidenceIds.includes(id) && citedEvidenceIds.includes(id))
+      ? evidenceIds.length > 0
+        ? evidenceIds.every(id => completionEvidenceIds.includes(id) && citedEvidenceIds.includes(id))
+        : completion.type === "subagent.completed" && sameRun(event.run, completion.run) &&
+          !completionEvidenceIds.some(id => citedEvidenceIds.includes(id)) &&
+          runtimeV2InheritedSubagentAdvice(state, job, completion).length > 0
       : sameEvidenceIdSet(evidenceIds, completionEvidenceIds)) &&
     !state.events.some((candidate) =>
       candidate.type === "subagent.handoff_delivered" &&

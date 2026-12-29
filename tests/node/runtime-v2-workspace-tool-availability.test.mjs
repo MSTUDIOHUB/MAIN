@@ -310,6 +310,19 @@ test("a disposable directory never grants command or read authority", () => {
   }
 });
 
+test("an accepted repair or investigation owns completion even when older command hints disagree", () => {
+  const { resolveRuntimeV2ObjectiveAdmission } = load("src/store/runtimeV2/submissionContext.ts");
+  const inspect = ["workspace_read", "command"];
+  const fix = [...inspect, "workspace_write"];
+  const resolve = (workType, capabilities, stale, kind) => resolveRuntimeV2ObjectiveAdmission({
+    runtimeRunIntent: "execute", effectiveCommandDirective: { kind }, requiredCapabilities: stale,
+    semanticIntent: { workType, requiredCapabilities: capabilities },
+  }, "Check output from project startup").completionRequirement;
+  assert.equal(resolve("investigate", inspect, fix, "file_modify").investigationOnly, true);
+  assert.equal(resolve("implement", fix, inspect, "shell").kind, "workspace_change");
+  assert.equal(resolve("investigate", fix, inspect, "shell").kind, "workspace_change");
+});
+
 test("investigationOnly execute omits and blocks workspace writes while keeping run_command and run_isolated_test", async () => {
   const { resolveRuntimeV2ObjectiveAdmission } = load("src/store/runtimeV2/submissionContext.ts");
   const { optionalImplementationTargets, authorizeRuntimeV2WriteDelegation } = load("src/lib/runtime-v2/planSubagentAuthorization.ts");

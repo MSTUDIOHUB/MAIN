@@ -1,17 +1,14 @@
 import type { AppState, Session } from "./useAppStore";
 import type { RemoteCollaboration, RemoteMemberPreview } from "../lib/remoteControl/protocol";
-import { activeCollaboration, planningSessionTurn, remainingChangeTask, unreviewedSessionDrafts } from "../lib/sessionCollaboration";
+import { unreviewedSessionDrafts } from "../lib/sessionCollaboration";
 import { collaborationGroups, latestCollaborationBatches, findAssignment, memberState,
   type SessionWithAssignment } from "./sessionCollaborationView";
 import { getCapsuleLiveActivitySnapshot } from "../lib/capsuleLiveActivity";
 import { resolveSessionRuntimeKey } from "../lib/sessionTypes";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
-import { deriveRuntimeV2TurnTasks } from "../lib/runtime-v2/turnTasks";
 import { sanitizeAssistantDisplayContent } from "../lib/sanitize";
-import { memberApproval } from "./sessionCollaborationApproval";
 import { loadProjectSession } from "../lib/ipc";
 
-function resumeInfo(state: AppState): RemoteCollaboration["resume"] {
+function archivedBatch(state: AppState): RemoteCollaboration["archive"] {
   if (state.isGenerating || state.abortController || state.activeActionRequest || state.workspaceTurnQueue?.entries.length) return;
   const turns = state.conversationTurns ?? [];
   const latest = latestCollaborationBatches(turns);
@@ -20,21 +17,12 @@ function resumeInfo(state: AppState): RemoteCollaboration["resume"] {
     if (turn.workspaceInstructionSource === "managed_session") continue;
     const batch = turn.collaboration;
     if (batch && latest.get(batch.id) === batch && batch.state !== "active" && batch.state !== "completed") {
-      return { turnId: turn.id, checklist: false, drafts: unreviewedSessionDrafts(batch).length,
+      return { turnId: turn.id, drafts: unreviewedSessionDrafts(batch).length,
         state: batch.state, uncertain: batch.uncertain?.length ?? 0,
         remaining: batch.assignments.filter(a => a.phase !== "applied" && !a.stoppedByUser).length,
         applied: batch.assignments.filter(a => a.phase === "applied").length };
     }
   }
-  const turn = turns[turns.length - 1];
-  if (!turn || turn.collaboration || turn.workspaceInstructionSource === "managed_session") return;
-  const raw = state.runtimeV2Checkpoints?.[turn.id];
-  if (!raw) return;
-  const aggregate = normalizeRuntimeV2Checkpoint(raw, { turnId: turn.id, workspaceKey: state.currentWorkspace,
-    sessionKey: state.planLifecycle.sessionKey, sessionEpoch: state.planLifecycle.sessionEpoch })?.aggregate;
-  if (aggregate?.strategy !== "execute") return;
-  const remaining = deriveRuntimeV2TurnTasks(aggregate, state.config.language).filter(remainingChangeTask).length;
-  if (remaining) return { turnId: turn.id, checklist: true, remaining, applied: 0, drafts: 0 };
 }
 
 /** Only send navigation metadata with the frequent sidebar deltas. Retrieve
@@ -49,18 +37,8 @@ export function projectRemoteSessionList(store: AppState, workspace: string, sel
     const key = resolveSessionRuntimeKey(workspace, parent.id)!;
     const owner = foreground ?? store.runtimeBySessionKey[key] ?? parent.runtimeSnapshot;
     const batches = latestCollaborationBatches(owner?.conversationTurns);
-    const current = foreground ? activeCollaboration(foreground, foreground.currentTurnId ?? undefined) : undefined;
-    const approvals: NonNullable<RemoteCollaboration["approvals"]> = [];
-    if (foreground && current) for (const order of current.assignments) {
-      const req = memberApproval(foreground, order, current.id);
-      if (req && order.member) approvals.push({ memberId: order.member.sessionId, requestId: req.requestId,
-        tool: req.toolName, target: req.target });
-    }
     const collaboration: RemoteCollaboration = {
-      ...(foreground && { active: !!current, temporary: !!parent.recordingDisabled || !store.config.sessionRecordingEnabled,
-        ...((foreground.isGenerating || foreground.agentStatus === "running" || foreground.activeActionRequest) &&
-          planningSessionTurn(foreground, foreground.currentTurnId) && { planning: true }),
-        resume: resumeInfo(foreground), approvals }),
+      ...(foreground && { archive: archivedBatch(foreground) }),
       members: members.map(member => {
         const link = member.collaborationMember;
         const childKey = resolveSessionRuntimeKey(workspace, member.id)!;

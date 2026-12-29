@@ -279,16 +279,18 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
         tracker.reset();
       }
     };
-    const presence = await listen<{ onlinePhoneIds?: string[] }>("remote-control-presence", event => {
-      const online = new Set(event.payload?.onlinePhoneIds || []);
+    const syncPeers = (ids: string[]) => {
       if (enabled === false || disposed) return;
+      const online = new Set(ids);
       for (const id of online) getPeer(id).presence(true);
       peers.forEach((peer, id) => { if (!online.has(id)) peer.presence(false); });
       if (peers.size > 32) for (const [id, peer] of peers) {
         if (!peer.connected()) peers.delete(id);
         if (peers.size <= 32) break;
       }
-    });
+    };
+    const presence = await listen<{ onlinePhoneIds?: string[] }>("remote-control-presence",
+      event => syncPeers(event.payload?.onlinePhoneIds ?? []));
     if (disposed) return presence();
     unlisteners.push(presence);
     const command = await listen<{ phoneId: string; payload: RemoteAppPhoneToDesktop }>(
@@ -298,15 +300,21 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
       });
     if (disposed) return command();
     unlisteners.push(command);
-    const status = await listen<{ enabled: boolean }>("remote-control-status", event => {
-      if (!disposed && typeof event.payload.enabled === "boolean") setEnabled(event.payload.enabled);
-    });
+    type HostStatus = { enabled: boolean; onlinePhoneIds?: string[] };
+    const applyStatus = (value: HostStatus) => {
+      if (disposed || typeof value?.enabled !== "boolean") return;
+      setEnabled(value.enabled);
+      // An already-running host need not emit another peer_presence when a
+      // webview reattaches. Seed streams from its filtered device list too.
+      if (value.enabled && value.onlinePhoneIds) syncPeers(value.onlinePhoneIds);
+    };
+    const status = await listen<HostStatus>("remote-control-status", event => applyStatus(event.payload));
     if (disposed) return status();
     unlisteners.push(status);
     await invoke("remote_control_start_if_enabled");
     if (enabled === undefined && !disposed) {
-      const initial = await invoke<{ enabled: boolean }>("remote_control_get_state");
-      if (enabled === undefined && !disposed && typeof initial?.enabled === "boolean") setEnabled(initial.enabled);
+      const initial = await invoke<HostStatus>("remote_control_get_state");
+      if (enabled === undefined) applyStatus(initial);
     }
   })().catch(() => {});
   return () => {

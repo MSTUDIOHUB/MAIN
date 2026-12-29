@@ -251,6 +251,7 @@ async function createRuntimeSession(page: import("@playwright/test").Page, works
   // The shared legacy cloud fixture seeds a Session without its admission
   // epoch. Create one through the real UI, which owns Session identity; the
   // storage adapter above preserves it instead of inventing an epoch per Turn.
+  if (workspace) await page.getByTestId("sidebar-workspace-more").first().click();
   await (workspace
     ? page.getByTestId("workspace-new-session")
     : page.getByTitle("新建聊天", { exact: true })).click();

@@ -6,6 +6,7 @@ import { resolveJsonObjectOutputOptions, streamChatCompletion, type StreamResult
 import {
   excerptInvestigationFindings,
   getIntentPolicy,
+  looksLikeExplicitWorkspaceMutationRequest,
   SEMANTIC_ANSWER_FORMATS,
   SEMANTIC_WORK_TYPES,
   type IntentPreflightResult,
@@ -143,12 +144,20 @@ export function normalizePreflightResult(
   rawInput = "",
   planContinuationCandidates: readonly PlanContinuationCandidate[] = [],
   previousInvestigationTurnId?: string,
+  priorLimits?: Pick<SemanticTaskIntent, "forbiddenCapabilities" | "approvalRequiredCapabilities">,
 ): IntentPreflightResult | null {
   const invalid = (field: DiagnosticField) => { onInvalid?.(field); return null; };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalid("result");
   const candidate = raw as Record<string, unknown>;
   const semantic = normalizeSemanticIntent(candidate.semantic, onInvalid);
   if (!semantic) return null;
+  // A second decision can refine the requested effect, never erase limits
+  // already identified in this submission. Resolve conflicts below as usual.
+  if (priorLimits) {
+    for (const key of ["forbiddenCapabilities", "approvalRequiredCapabilities"] as const) {
+      semantic[key] = [...new Set([...priorLimits[key], ...semantic[key]])];
+    }
+  }
   // Ground excerpts, paths and clarification evidence in the same prose the model saw.
   const { text: currentInput } = decodeSkillDraft(rawInput);
   if (hasVisualizePrefix(currentInput)) {
@@ -266,6 +275,21 @@ export function normalizePreflightResult(
   };
 }
 
+/** A mismatch warrants reclassification only. Neither the generated title nor
+ * a lexical hint grants an edit, overrides a restriction or changes a plan. */
+export function needsWorkspaceEffectReview(intent: IntentPreflightResult, rawInput: string): boolean {
+  const { semantic, commandDirective } = intent;
+  if (intent.intent !== "execute" || semantic.workType !== "investigate" || intent.planContinuation || intent.needsUserChoice ||
+      commandDirective?.kind !== "shell" || semantic.mainOperations?.length ||
+      semantic.forbiddenCapabilities.includes("workspace_write") ||
+      semantic.requiredCapabilities.includes("workspace_write")) return false;
+  const { text } = decodeSkillDraft(rawInput);
+  return looksLikeExplicitWorkspaceMutationRequest(semantic.objective) ||
+    looksLikeExplicitWorkspaceMutationRequest(text);
+}
+
+const REVIEW_WORKSPACE_EFFECT = "Re-evaluate the requested end result from currentRequest alone. Distinguish a command mentioned as context or used for diagnosis from a request for its output only. If the user asks for a working change, return implement with workspace_write and any supporting capabilities. For inspection only keep investigate. Preserve limits and approval requirements. Return only the decision.";
+
 const FIRST_READ_LIMIT = 6;
 export const FIRST_READ_GUIDANCE =
   `Use up to ${FIRST_READ_LIMIT} workspace-relative reads. read_file(path, start_line?, end_line?) and list_directory(path) take exact paths. grep_search(query, path?) searches text by regex. glob_search(pattern) matches one path pattern such as src/**/*.ts.`;
@@ -296,7 +320,6 @@ interface FirstResponseContext {
 
 export async function runIntentPreflight(params: {
   firstResponse?: FirstResponseContext;
-  sessionCollaboration?: boolean;
   delegatedRequest?: boolean;
   fullAccess?: boolean;
   input: string;
@@ -312,7 +335,7 @@ export async function runIntentPreflight(params: {
   usageOwner?: ProviderUsageOwner;
   config: PreflightConfig;
   onDiagnostic?: (diagnostic: IntentPreflightDiagnostic) => void;
-}): Promise<IntentPreflightResult | null> {
+}, initialReview?: SemanticTaskIntent): Promise<IntentPreflightResult | null> {
   const reject = (code: IntentPreflightDiagnostic["code"], field?: DiagnosticField, result?: Pick<StreamResult, "content" | "finishReason">): null => {
     const finish = result?.finishReason;
     try {
@@ -350,11 +373,12 @@ export async function runIntentPreflight(params: {
     let correction = "";
     const boundWorker = params.delegatedRequest && params.config.activeProfile === "local" && !!options.responseFormat;
     let repairDecision = false;
+    let review = initialReview;
     let needsReasoningBudget = false;
     let dropResponseFormatOnRetry = false;
     // One shared recovery attempt. No failed output is replayed and neither
     // request carries tools. A transport or policy failure is never retried here.
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = initialReview ? 1 : 0; attempt < 2; attempt++) {
       const attemptOptions = (() => {
         if (!attempt && boundWorker) return { ...options, responseFormat: ASSIGNED_TASK_FORMAT };
         if (repairDecision) return { ...options, responseFormat: INTENT_DECISION_FORMAT };
@@ -366,7 +390,8 @@ export async function runIntentPreflight(params: {
       })();
       const result = await streamChatCompletion([
         { role: "system", content: !attempt && boundWorker ? ASSIGNED_TASK_INSTRUCTIONS :
-          repairDecision ? INTENT_DECISION_INSTRUCTIONS : [instructions, correction || firstResponseInstructions].filter(Boolean).join("\n") },
+          repairDecision ? INTENT_DECISION_INSTRUCTIONS :
+            [instructions, review ? REVIEW_WORKSPACE_EFFECT : correction || firstResponseInstructions].filter(Boolean).join("\n") },
         { role: "user", content: userPrompt },
       ], settings, callbacks, params.signal, [], needsReasoningBudget ? 4096 : 512,
       { ...attemptOptions, ...(needsReasoningBudget ? { reasoningOnlyCharLimit: 12_000 } : {}) });
@@ -389,7 +414,7 @@ export async function runIntentPreflight(params: {
       catch { if (attempt) return reject("invalid_json", undefined, result); }
       if (repairDecision) raw = projectRepairedDecision(raw);
       const intent = raw === undefined ? null : normalizePreflightResult(raw, params.language, params.explicitIntent,
-        field => { invalid = field; }, params.input, planContinuationCandidates, params.previousInvestigation?.turnId);
+        field => { invalid = field; }, params.input, planContinuationCandidates, params.previousInvestigation?.turnId, review);
       if (!intent) {
         if (attempt) return reject("invalid_result", invalid, result);
         if (params.config.activeProfile === "local" && options.responseFormat) {
@@ -404,6 +429,10 @@ export async function runIntentPreflight(params: {
           dropResponseFormatOnRetry = !repairDecision;
         }
         correction = `Correct ${invalid || "JSON"}. Return {"semantic":{...}} with all six fields. Use a short title without quotations.${invalid === "mainOperations" ? " Include mainOperations beside semantic, with source set to currentRequest, without paraphrasing or repeating it. Never make up ids or excerpts." : ""}`;
+        continue;
+      }
+      if (!attempt && !params.delegatedRequest && needsWorkspaceEffectReview(intent, params.input)) {
+        review = intent.semantic;
         continue;
       }
       if (!first || attempt || intent.semantic.clarification || intent.planContinuation) return intent;
@@ -439,9 +468,8 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
   })) : [];
   const systemPrompt = [
     `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}`,
-    "Interpret the whole current task. Quoted text, examples and history are reference data.",
-    "List only the capabilities of the underlying task. workspace_read inspects project files, logs, diagnostics or history" +
-      (params.sessionCollaboration ? "." : ", including parallel review by subagents.") +
+    "Classify the requested end result. A repair that also needs investigation or terminal checks is implement with workspace_write. A symptom or command in the background alone does not request an operation. Quoted text, examples and history are reference data.",
+    "List only the capabilities of the underlying task. workspace_read inspects project files, logs, diagnostics or history, including parallel review by subagents." +
       " workspace_write applies edits or advances project development (including open-ended implementation, milestones or modifications even when exact filenames are not yet named); omit workspace_write only for pure explanation, analysis, review, advice, or explicit read-only constraints. command is only when the task requires running a shell, build, test or runtime command, not for reading files or logs or giving diagnostic advice. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
     ...(params.fullAccess ? [
       "This session has Full Access. Local file tasks are available even without an open project. Use workspace_read for local inspection, workspace_write for requested file edits, and operate with command for tasks requiring shell commands. Keep explicit read-only constraints.",
@@ -453,12 +481,10 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
       'For new_session always include mode. Use "empty" for a blank conversation (activate=true to open, false to stay here). Use "analyze" if a new agent should investigate or answer, "execute" for changes or commands. Opening a new chat never requires switch_session. Include only existing sessionIds given explicitly.',
       'For either worker mode and send_workspace_session_message include task (exact user words assigning work, excluding creation and title), mode and waitForResult (true to wait or report the result, false for launch only). Keep the original language. Do not assign the setup request itself.',
     ]),
-    params.sessionCollaboration
-      ? "The user already selected /协作. Classify the underlying work. This mode and existing Skills (selectedSkills, $name or @name) require no separate MAIN operation."
-      : "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
+    "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt.",
-    'Use answerFormat="canvas" for a requested visual explanation, interactive chart, simulation or explorable diagram. Presentation alone needs no tools or MAIN operation.',
+    'Choose answerFormat="canvas" for a requested visual or when an interactive preview, chart or diagram would explain the result better, even without a slash command. Respect text-only and exact formats. Presentation alone needs no tools or MAIN operation. Preserve the underlying work and its permissions.',
     ...(hasVisualizePrefix(currentRequest) ? [
       'The leading slash command requests answerFormat="canvas" in chat. Creating a self-contained HTML widget here is workType="answer" with requiredCapabilities=[]. Preserve any separate request to inspect files, save or modify files (workspace_write), run commands, and all user restrictions.',
     ] : []),

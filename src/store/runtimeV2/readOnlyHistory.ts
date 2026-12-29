@@ -6,7 +6,7 @@ import { appendRuntimeV2AssistantToolCallHistory, appendRuntimeV2ProviderFeedbac
 import type { RuntimeV2LiveExecutionState } from "./executionTypes";
 import { runtimeV2ClarificationMessage } from "./clarificationHistory";
 import { projectPlanSkillGuidance } from "./planSkillGuidance";
-import { runtimeV2ChildHistoryRestorer } from "./executionSubagentHandoff";
+import { restoredSubagentReceipt, runtimeV2ChildHistoryRestorer } from "./executionSubagentHandoff";
 
 /** A replay adapter, not another history owner. No new evidence is minted. */
 export function restoreReadOnlyHistory(live: RuntimeV2LiveExecutionState, aggregate: TurnAggregateV1): void {
@@ -26,6 +26,9 @@ export function restoreReadOnlyHistory(live: RuntimeV2LiveExecutionState, aggreg
       else if (event.result.diagnostics.length) appendRuntimeV2ProviderFeedbackHistory(live, { visibleText: nativeAssistant ? undefined : event.result.visibleText, code: event.result.diagnostics.map((item) => item.code).join(","), feedback: event.result.diagnostics.map((item) => item.message).join("\n") });
       else if (!nativeAssistant && event.result.visibleText) live.messages.push({ role: "assistant", content: event.result.visibleText });
       live.latestProviderResult = event.result;
+    } else if (event.type === "command.completed" && event.status === "succeeded" && restoreChild) {
+      const pair = restoredSubagentReceipt(aggregate, commands.get(event.idempotencyKey));
+      if (pair) appendRuntimeV2ToolResultHistory(live, ...pair);
     } else if (event.type === "tool.completed") {
       const callId = String(commands.get(event.idempotencyKey)?.payload.toolCallId || "");
       appendRuntimeV2ToolResultHistory(live, callId, event.modelContent ?? JSON.stringify({ status: event.status, evidence: event.evidence, historicalContentUnavailable: true, instruction: "This old checkpoint did not retain the receipt body. Re-read if its content is needed; metadata alone does not support an answer." }));

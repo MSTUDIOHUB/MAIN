@@ -489,7 +489,7 @@ for (const viewportWidth of [1500, 1000]) {
 
     if (viewportWidth === 1500) {
       const toggle = page.locator('button[aria-label="集成终端"]');
-      await toggle.click();
+      await toggle.click({ modifiers: ["Shift"] });
       await expect(page.getByTestId("integrated-terminal")).toBeVisible();
       await expect.poll(width).toBeLessThan(target);
       const chat = page.locator('[data-workbench-panel="chat"]');
@@ -513,6 +513,21 @@ for (const viewportWidth of [1500, 1000]) {
   });
 }
 
+test("workspace tools switch within one pane unless Shift is pressed", async ({ page }) => {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  const tools = page.locator(".main-conversation-tools");
+  await tools.getByRole("button", { name: "文件", exact: true }).click();
+  await expect(page.getByTestId("file-panel")).toBeVisible();
+  await tools.getByRole("button", { name: "变更比对" }).click();
+  await expect(page.getByTestId("file-panel")).toBeHidden();
+  await expect(page.getByTestId("diff-panel")).toBeVisible();
+  await tools.getByRole("button", { name: "集成终端" }).click();
+  await expect(page.getByTestId("integrated-terminal")).toBeVisible();
+  await tools.getByRole("button", { name: "文件", exact: true }).click();
+  await expect(page.getByTestId("right-panel")).toBeHidden();
+  await expect(page.getByTestId("file-panel")).toBeVisible();
+});
+
 test("file panel stays open beside terminal", async ({ page }) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
 
@@ -520,7 +535,7 @@ test("file panel stays open beside terminal", async ({ page }) => {
   await expect(page.getByTestId("file-panel")).toBeVisible();
   await expect(page.getByText("README.md")).toBeVisible();
 
-  await page.locator('button[aria-label="集成终端"]').click();
+  await page.locator('button[aria-label="集成终端"]').click({ modifiers: ["Shift"] });
   await expect(page.getByTestId("file-panel")).toBeVisible();
   await expect(page.getByTestId("integrated-terminal")).toBeVisible();
 
@@ -535,16 +550,16 @@ test("file panel stays between chat and diff panel", async ({ page }) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
 
   await page.locator('button[aria-label="文件"]').click();
-  await page.locator('button[aria-label="变更比对"]').click();
+  await page.locator('button[aria-label="变更比对"]').click({ modifiers: ["Shift"] });
 
   await expect(page.getByTestId("file-panel")).toBeVisible();
   await expect(page.getByTestId("diff-panel")).toBeVisible();
 
   const fileBox = await page.getByTestId("file-panel").boundingBox();
-  const diffBox = await page.getByTestId("diff-panel").boundingBox();
+  const rightBox = await page.getByTestId("right-panel").boundingBox();
   expect(fileBox).not.toBeNull();
-  expect(diffBox).not.toBeNull();
-  expect(fileBox!.x + fileBox!.width).toBeLessThanOrEqual(diffBox!.x + 2);
+  expect(rightBox).not.toBeNull();
+  expect(fileBox!.x + fileBox!.width).toBeCloseTo(rightBox!.x, 0);
 });
 
 test("file tree refreshes automatically after files are created and deleted", async ({ page }) => {
@@ -709,20 +724,30 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
   await expect(panel.getByTestId("workspace-clear-plan-files-notice")).toHaveText("当前有正在执行的计划任务，对应计划文件已跳过清理。");
 });
 
-test("diff, terminal, and file panel headers align with the main header divider across themes", async ({ page }, testInfo) => {
+test("diff, terminal, and file panel headers align with chat without horizontal rules across themes", async ({ page }, testInfo) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
-  const measureHeader = async (headerSelector: string, closeSelector: string) =>
-    page.evaluate(({ headerSelector, closeSelector }) => {
+  await page.waitForFunction(() => (window as any).__CODELY_E2E__?.initialized);
+  const expectAlignedHeader = async (headerSelector: string, closeSelector: string) => {
+    await expect(page.locator(headerSelector)).toHaveCSS("border-bottom-width", "0px");
+    const metrics = await page.evaluate(({ headerSelector, closeSelector }) => {
       const bounds = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
       const center = (selector: string) => {
         const { top, height } = bounds(selector);
         return top + height / 2;
       };
+      const panel = document.querySelector(headerSelector)!.closest("[data-workbench-panel]")!;
       return {
+        divider: getComputedStyle(panel).borderLeftWidth,
+        gap: panel.getBoundingClientRect().left - bounds('[data-workbench-panel="chat"]').right,
         edge: bounds(".main-conversation-header").bottom - bounds(headerSelector).bottom,
         close: center('button[aria-label="集成终端"] svg') - center(closeSelector),
       };
     }, { headerSelector, closeSelector });
+    expect(metrics.divider).toBe("1px");
+    expect(metrics.gap).toBeCloseTo(0, 0);
+    expect(Math.abs(metrics.edge)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(metrics.close)).toBeLessThanOrEqual(0.5);
+  };
 
   for (const theme of ["light", "dark", "black"] as const) {
     await page.evaluate((mode) => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
@@ -750,12 +775,12 @@ test("diff, terminal, and file panel headers align with the main header divider 
       ).toBe("#EAECF0");
     }
 
-    // Diff panel header alignment
+    await expect(page.locator(".main-conversation-header")).toHaveCSS("border-bottom-width", "0px");
+
     await page.locator('button[aria-label="变更比对"]').click();
     await expect(page.getByTestId("diff-panel")).toBeVisible();
-    const diffMetrics = await measureHeader('[data-testid="right-panel-header"]', '[data-testid="right-panel-close"] svg');
-    expect(Math.abs(diffMetrics.edge)).toBeLessThanOrEqual(0.5);
-    expect(Math.abs(diffMetrics.close)).toBeLessThanOrEqual(0.5);
+    await expectAlignedHeader('[data-testid="right-panel-header"]', '[data-testid="right-panel-close"] svg');
+    await expect(page.getByTestId("diff-panel-title")).toHaveCSS("border-bottom-width", "1px");
     if (theme === "light") {
       await page.screenshot({ path: testInfo.outputPath("aligned-diff-catppuccin.png"), animations: "disabled", clip: { x: 860, y: 0, width: 640, height: 320 } });
     }
@@ -766,9 +791,7 @@ test("diff, terminal, and file panel headers align with the main header divider 
     const terminalPanel = page.getByTestId("right-panel");
     await expect(terminalPanel).not.toContainText("这里会同步显示当前线程中的终端输出。");
     await expect(terminalPanel).not.toContainText("终端输出");
-    const termMetrics = await measureHeader('[data-testid="right-panel-header"]', '[data-testid="right-panel-close"] svg');
-    expect(Math.abs(termMetrics.edge)).toBeLessThanOrEqual(0.5);
-    expect(Math.abs(termMetrics.close)).toBeLessThanOrEqual(0.5);
+    await expectAlignedHeader('[data-testid="right-panel-header"]', '[data-testid="right-panel-close"] svg');
     if (theme === "light") {
       await page.screenshot({ path: testInfo.outputPath("aligned-terminal-catppuccin.png"), animations: "disabled", clip: { x: 860, y: 0, width: 640, height: 240 } });
     }
@@ -779,15 +802,12 @@ test("diff, terminal, and file panel headers align with the main header divider 
     const filePanel = page.getByTestId("file-panel");
     await expect(filePanel).toBeVisible();
     await expect(filePanel).not.toContainText("查看当前工作区文件。");
-    const fileTreeMetrics = await measureHeader('[data-testid="file-panel-header"]', '[data-testid="file-panel-header"] button[aria-label="关闭文件面板"] svg');
-    expect(Math.abs(fileTreeMetrics.edge)).toBeLessThanOrEqual(0.5);
-    expect(Math.abs(fileTreeMetrics.close)).toBeLessThanOrEqual(0.5);
+    await expectAlignedHeader('[data-testid="file-panel-header"]', '[data-testid="file-panel-header"] button[aria-label="关闭文件面板"] svg');
 
     await filePanel.getByRole("button", { name: "README.md", exact: true }).click();
     await expect(filePanel).toContainText("Initial workspace note.");
-    const fileViewerMetrics = await measureHeader('[data-testid="file-panel-header"]', '[data-testid="file-panel-header"] button[aria-label="关闭文件面板"] svg');
-    expect(Math.abs(fileViewerMetrics.edge)).toBeLessThanOrEqual(0.5);
-    expect(Math.abs(fileViewerMetrics.close)).toBeLessThanOrEqual(0.5);
+    await expectAlignedHeader('[data-testid="file-panel-header"]', '[data-testid="file-panel-header"] button[aria-label="关闭文件面板"] svg');
+    await expect(filePanel.locator(".workbench-panel-subbar")).toHaveCSS("border-bottom-width", "1px");
     await filePanel.getByRole("button", { name: "返回", exact: true }).click();
     await filePanel.getByRole("button", { name: "关闭文件面板" }).click();
   }

@@ -4,8 +4,11 @@ import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "./executionContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
-import { latestRuntimeV2WorkspaceChange, resolveRuntimeV2DirectExecuteValidationAuthority, runtimeV2ValidationBoundaryMatchesCurrent } from "./validationReceipt";
+import { latestRuntimeV2WorkspaceChange, resolveRuntimeV2DirectExecuteValidationAuthority, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import { validationRunnerUnavailable } from "./validationRunnerUnavailable";
+import { diagnosticSourceHints } from "./validationDiagnostics";
+import { normalizeRuntimeV2FileIdentity } from "./fileIdentity";
+import { taskSourceIndex } from "./turnTaskTargets";
 
 type Attempt = Extract<RuntimeV2Event, { type: "validation.completed" }>;
 
@@ -58,10 +61,12 @@ export function validationKey(state: TurnAggregateV1, attempt: Attempt, commands
     typeof args?.command === "string" ? shellCommandIdentity(args.command) : attempt.presentation?.target]);
 }
 
-export function pendingValidationFailures(state: TurnAggregateV1): Attempt[] {
+export function validationFailureWindow(state: TurnAggregateV1) {
   const commands = scheduledCommandsByKey(state);
   const resolved = new Set<string>();
+  const failed = new Set<string>();
   const failures: Attempt[] = [];
+  let repeated = 0;
   for (let index = state.events.length - 1; index >= 0; index--) {
     const event = state.events[index]!;
     if (state.run && "run" in event && event.run?.runId !== state.run.identity.runId) continue;
@@ -72,12 +77,18 @@ export function pendingValidationFailures(state: TurnAggregateV1): Attempt[] {
     const key = validationKey(state, event, commands);
     if (event.passed) resolved.add(key);
     else if (!resolved.has(key) && (event.failureKind === "assertion_failed" || event.failureKind === "execution_failed")) {
-      // Only the latest outcome describes why this particular check failed.
-      resolved.add(key);
+      // Count actual retries of this check since its last pass. Distinct
+      // invocations can fail at the same boundary without repeating work.
+      if (failed.has(key)) { repeated++; continue; }
+      failed.add(key);
       failures.push(event);
     }
   }
-  return failures.reverse();
+  return { failures: failures.reverse(), repeated };
+}
+
+export function pendingValidationFailures(state: TurnAggregateV1): Attempt[] {
+  return validationFailureWindow(state).failures;
 }
 
 /** Direct, uncontracted validators that actually failed during this run.
@@ -85,7 +96,7 @@ export function pendingValidationFailures(state: TurnAggregateV1): Attempt[] {
  * Evidence is rebuilt from scheduled commands, never shell text in a log. */
 export function unresolvedDirectChecks(state: TurnAggregateV1) {
   const outstanding = new Map<string, { command: string; cwd: string; sequence: number;
-    manifestVersion?: string; manifestPath?: string; timeoutMs?: number }>();
+    manifestVersion?: string; manifestPath?: string; timeoutMs?: number; needsCoverage?: boolean }>();
   if (state.strategy !== "execute" || !state.run || state.workPlan || deriveRuntimeV2ExecutionContract(state)) return [];
   const mutation = latestRuntimeV2WorkspaceChange(state);
   if (!mutation) return [];
@@ -107,11 +118,15 @@ export function unresolvedDirectChecks(state: TurnAggregateV1) {
     if (!cwd || !command || !args || Object.keys(args).some(key => !["cwd", "workdir", "Cwd", "command", "description", "timeout_ms"].includes(key))) continue;
     const key = validationKey(state, event, commands);
     if (event.passed && authority) {
-      if (event.commandScope && !event.commandScope.targets.length) continue;
       if (event.sequence > mutation.sequence && event.evidence.some(item => item.kind === "validation") &&
           runtimeV2ValidationBoundaryMatchesCurrent({ aggregate: state, targetPaths: authority.targetPaths,
             mutationBoundarySequence: event.mutationBoundarySequence, validatedMutationVersions: event.validatedMutationVersions })) {
-        outstanding.delete(key);
+        // A zero exit without confirmed targets must neither erase the
+        // coverage requirement nor cause another identical automatic run.
+        const prior = outstanding.get(key);
+        if (prior && event.commandScope && !event.commandScope.targets.length) {
+          outstanding.set(key, { ...prior, needsCoverage: true });
+        } else outstanding.delete(key);
       }
       continue;
     }
@@ -130,6 +145,43 @@ export function unresolvedDirectChecks(state: TurnAggregateV1) {
   return [...outstanding.values()];
 }
 
+/** A partial repair can leave another already inspected diagnostic untouched.
+ * Give the parent that evidence before launching an automatic rerun. A
+ * provider can still recheck directly when a fix was indirect. */
+function pendingRepairs(state: TurnAggregateV1, checks: ReturnType<typeof unresolvedDirectChecks>) {
+  const pending = new Map<number, string[]>();
+  if (!checks.length) return pending;
+  const workspace = state.turn.workspaceKey;
+  const changes = runtimeV2WorkspaceChangeReceipts(state);
+  const diagnostics = new Map<number, Set<string>>();
+  let addressed = false;
+  for (const check of checks) {
+    if (check.needsCoverage) continue;
+    const event = state.events.find(e => e.sequence === check.sequence);
+    if (event?.type !== "validation.completed" || !event.presentation?.message) continue;
+    const untouched = new Set<string>();
+    for (const hint of diagnosticSourceHints(event.presentation.message, workspace, check.cwd)) {
+      const target = normalizeRuntimeV2FileIdentity(hint.target, workspace);
+      if (!target) continue;
+      if (changes.some(change => change.sequence > check.sequence && change.evidence.some(item =>
+          item.kind === "mutation" && normalizeRuntimeV2FileIdentity(item.target, workspace) === target))) addressed = true;
+      else untouched.add(target);
+    }
+    if (untouched.size) diagnostics.set(check.sequence, untouched);
+  }
+  if (!addressed || !diagnostics.size) return pending;
+  const { currentRunReads } = taskSourceIndex(state);
+  for (const [sequence, paths] of diagnostics) {
+    const known = [...paths].filter(path => currentRunReads.has(path));
+    if (known.length) pending.set(sequence, known);
+  }
+  return pending;
+}
+
+export function pendingRepairLocations(state: TurnAggregateV1, checks: ReturnType<typeof unresolvedDirectChecks>) {
+  return [...new Set([...pendingRepairs(state, checks).values()].flat())];
+}
+
 // Re-submit a single bounded, plain command through the normal authorization
 // and approval gates. Never replay shell pipelines, inline code or user input.
 export function nextDirectValidationRetry(state: TurnAggregateV1) {
@@ -138,7 +190,9 @@ export function nextDirectValidationRetry(state: TurnAggregateV1) {
   if (!mutation) return;
   const remaining = unresolvedDirectChecks(state);
   if (remaining.some(item => item.sequence > mutation.sequence)) return;
+  const pending = pendingRepairs(state, remaining);
   for (const item of remaining) {
+    if (item.needsCoverage || pending.has(item.sequence)) continue;
     if (!/^[\p{L}\p{M}\p{N}_./:@=+ "'-]+$/u.test(item.command) ||
         /(?:^|[ /'"])\.\.(?:[ /'"]|$)/.test(item.command)) continue;
     if (state.events.some(event => event.type === "command.scheduled" && event.sequence > mutation.sequence &&

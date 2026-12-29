@@ -90,7 +90,11 @@
 .timeline .user-context button.message-file .icon { display: none; }
 .timeline .agent-message { display: grid; grid-template-columns: var(--agent-offset) 1fr; align-items: start; }
 .timeline .agent-mark { width: 24px; height: 24px; margin-top: 4px; color: var(--accent-fg, var(--accent-light)); filter: drop-shadow(0 0 8px var(--accent-subtle, var(--accent-soft))); }
-.timeline .chat-agent-content { padding: 8px; }
+.timeline .chat-agent-content { min-width: 0; padding: 8px; }
+.timeline .vz-inline { --capsule-action: 40px; --capsule-hit: 40px; padding: 10px; }
+.timeline .vz-head > svg, .timeline .vz-head button svg, .timeline .vz-actions svg { width: 16px; height: 16px; }
+.timeline .vz-head button { min-width: 40px; justify-content: center; }
+.timeline .vz-calc input { min-height: 36px; }
 .timeline .message-actions { display: flex; margin: 2px -6px -6px; color: var(--muted); }
 .timeline .message-actions:empty { display: none; }
 .timeline .user-message .message-actions { justify-content: flex-end; }

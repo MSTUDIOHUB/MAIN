@@ -11,6 +11,8 @@ export const frameShell = `<!doctype html><html><head>
 <style>
 :root{font:14px/1.55 system-ui,sans-serif;color:var(--ink);accent-color:var(--accent);overflow-wrap:anywhere}
 body{margin:0}*{box-sizing:border-box}#main-content{display:flow-root;padding:12px}
+#main-content [hidden]{display:none!important}
+fieldset{min-width:0;margin-inline:0;border:1px solid var(--line);border-radius:10px}
 section,article,.card{background:var(--panel);border-radius:12px;padding:14px;margin-block:8px}
 label{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-block:8px}
 button,input,select{font:inherit;color:inherit;max-width:100%}

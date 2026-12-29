@@ -33,6 +33,7 @@ export async function executeRuntimeV2ToolWithDeadline<T>(input: {
   readonly task: (deadlineUnixMs?: number, permissionWatch?: ShellPermissionWatch) => Promise<T>;
   readonly activity?: Parameters<typeof beginCapsuleToolActivity>[0];
   readonly logStoreEvent?: RuntimeV2ExecutionPortsInput["logStoreEvent"];
+  readonly onPermissionWait?: (elapsedMs: number) => void;
   readonly lifecycleDeadlineAt?: number;
   readonly toolTimeoutMs?: number;
   readonly now?: () => number;
@@ -106,6 +107,8 @@ export async function executeRuntimeV2ToolWithDeadline<T>(input: {
   } finally {
     permission?.close();
     finishActivity?.();
+    const paused = permission?.elapsedPause();
+    if (paused) input.onPermissionWait?.(paused);
   }
 }
 

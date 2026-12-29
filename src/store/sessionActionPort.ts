@@ -127,12 +127,6 @@ export function bindSessionActions(input: {
     }
     return latest.launchWorkspaceSessionTask({ ...params, callerSessionKey: sessionKey, callerEpoch: sessionEpoch });
   };
-  actions.guideCollaborationMember = async params => {
-    const latest = input.get();
-    if (!valid(latest) || params.callerSessionKey !== sessionKey || params.workspace !== workspaceKey ||
-        params.callerEpoch !== sessionEpoch) return false;
-    return latest.guideCollaborationMember({ ...params, callerSessionKey: sessionKey, callerEpoch: sessionEpoch });
-  };
   actions.cancelWorkspaceSessionTask = async (params) => {
     const latest = input.get();
     if (!valid(latest)) {

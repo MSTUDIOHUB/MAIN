@@ -140,7 +140,7 @@ export function SessionMemberViewer({ selection, sidebarWidth, onClose }: {
       </div>
     </div>
     <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--surface-border)] p-4 text-xs">
-      <span className="text-[var(--surface-text-muted)]">{tr("由主会话统一指挥", "Directed by the main session")}</span>
+      <span className="text-[var(--surface-text-muted)]">{tr("历史协作记录", "Archived collaboration")}</span>
       <button type="button" className="inline-flex items-center gap-1 rounded-md border border-[var(--surface-border)] px-3 py-2 hover:bg-[var(--surface-3)]"
         data-testid={full ? "member-back" : "member-open"} onClick={() => {
           if (full) onClose();

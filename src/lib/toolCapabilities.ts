@@ -159,10 +159,6 @@ const READ_ONLY_BUILT_INS = new Set([
   "record_execution_contract",
   "resolve_review_finding",
   "update_tasks",
-  // No workspace effect. Dispatch has a separate ownership and persistence
-  // fence. Applying a proposal is authorized as the ordinary file tool.
-  "coordinate_sessions",
-  "prepare_session_change",
   "ask_user_questions",
   "load_skill",
   "tool_search",

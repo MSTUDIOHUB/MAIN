@@ -54,6 +54,17 @@
   text-align: center;
 }
 
+.agent-explanation-capsule:has(.approval-actions) {
+  box-shadow: 0 3px 16px rgb(0 0 0 / 7%);
+  border-color: color-mix(in srgb, var(--accent) 18%, var(--surface-border));
+}
+.agent-explanation-capsule:has(.approval-actions) .agent-explanation-scroll-container > .capsule-stack {
+  gap: 8px;
+}
+.agent-explanation-capsule:has(.approval-actions) .capsule-history {
+  border-radius: 8px;
+  border-color: transparent;
+}
 .agent-explanation-capsule::before {
   content: "";
   position: absolute;

@@ -119,8 +119,13 @@ export function runtimeV2ModelSelectedSubagentCandidate(
       "explore, review, and validate subagents must remain read-only.",
     );
   }
-  if (proactiveKey && (!sourceToolCallId || writeJob || !/^[a-f0-9]{64}$/.test(proactiveKey))) {
-    throw new Error("Optional delegation requires a scoped read-only proposal and a provider tool call.");
+  const automatic = command.payload.automaticTaskKey;
+  if (automatic !== undefined && (sourceToolCallId || automatic !== taskKey ||
+      (writeJob ? command.payload.optionalImplementation !== true : proactiveKey !== automatic))) {
+    throw new Error("Automatic delegation must match the scheduled scope and access mode.");
+  }
+  if (proactiveKey && ((!sourceToolCallId && automatic === undefined) || writeJob || !/^[a-f0-9]{64}$/.test(proactiveKey))) {
+    throw new Error("Optional delegation requires a scoped read-only proposal and a matching schedule.");
   }
   const explicitlyAllowedScope = commaSeparatedPaths(args.allowed_paths);
   const requiredScope = commaSeparatedPaths(args.required_paths);

@@ -89,8 +89,6 @@ export type RuntimeV2ProviderActionWindow =
   | "closed_recovery";
 
 export interface RuntimeV2LiveExecutionState {
-  sessionDraftsByCall?: Map<string, import("../../lib/sessionCollaboration").SessionDraft>;
-  memberTransportFailure?: { reason: string; finalMarkdown: string };
   /** Keep dispatched actions on their parent decision's budget, even if a
    * concurrent child starts a new decision with a larger context. */
   parentDecisionBudget?: import("../../lib/runtimeContextBudget").RuntimeContextBudget | null;
@@ -203,6 +201,10 @@ export interface RuntimeV2ExecutionPortsInput {
   readonly now: () => number;
   /** Optional caller-owned hard boundary. Ordinary Execute leaves it unset. */
   readonly lifecycleDeadlineAt?: number;
+  readonly planningReview?: {
+    readonly revisionTargetPaths?: readonly string[];
+    readonly planningHasExecutableChoice: boolean;
+  };
   readonly logStoreEvent: (event: string, data?: Record<string, unknown>) => void;
 }
 

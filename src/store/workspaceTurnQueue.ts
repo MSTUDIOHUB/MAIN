@@ -288,7 +288,7 @@ function normalizeReturnedDraft(value: unknown, preserveComposerMode: boolean): 
     explicitIntent: "plan",
     ...(hints.planPurpose === "rules" ? { planPurpose: "rules" } :
       isPlanInterviewMode(hints.planInterviewMode) ? { planInterviewMode: hints.planInterviewMode } : {}),
-  } : hints?.sessionCollaboration === true ? { sessionCollaboration: true } : undefined;
+  } : undefined;
   return normalizeInstructionPayload({ ...value, dispatchHints });
 }
 

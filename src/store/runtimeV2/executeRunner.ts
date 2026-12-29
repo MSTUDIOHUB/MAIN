@@ -1,5 +1,4 @@
 import { latestRuntimeV2Answer } from "../../lib/runtime-v2/providerAnswer";
-import { collaborationRole } from "./sessionCollaborationTools";
 import { inspectUnitySourceFragment } from "../../lib/ipc";
 import { cancelActiveRuntimeV2CommandJobs } from "./executionCommandJob";
 import { abortedAgentLoopOutcome } from "../../lib/runOutcome";
@@ -30,6 +29,7 @@ import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { approvedPlanExecutionRepair, retryableUnityEditorCheck, unresolvedUnityEditorCheck } from "../../lib/runtime-v2/unityCompilation";
 import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPlayMode";
 import { normalizeNetworkRead } from "../../lib/networkRead";
+import { subagentDispatchCapacity } from "../../lib/runtime-v2/automaticSubagents";
 import { resolveFreshSubagentCapacityPolicy } from "../../lib/subagents";
 import { watchRuntimeV2ExecutionCancellation } from "./executionCancellation";
 import {
@@ -595,8 +595,8 @@ export async function runSubmitRuntimeV2Execute(
       const subagentPolicy = await resolveFreshSubagentCapacityPolicy(
         input.get().config,
       );
-      const subagentPreference = collaborationRole(executionPorts)
-        ? "forbidden" : input.context.turnInputContextSignals.subagentPreference;
+      const subagentPreference = input.context.turnInputContextSignals.subagentPreference;
+      const capacity = subagentDispatchCapacity(subagentPolicy, subagentPreference, before.subagentRequirement);
       const tests = projectValidators.filter(option => option.capability === "test");
       const sameProject = new Set(projectValidators.map(check => check.manifestPath)).size === 1;
       const preferred = sameProject && tests.length === 1 ? tests[0] : projectValidators.length === 1 ? projectValidators[0] : undefined;
@@ -604,11 +604,11 @@ export async function runSubmitRuntimeV2Execute(
       const drove = await controller.driveOnce({
         projectValidationRecovery: preferred,
         subagentPreference,
-        subagentCapacity: subagentPolicy.maxActiveRequests,
+        subagentCapacity: capacity,
         subagentCapacityReason: subagentPolicy.subagentCapacityReason,
         subagentRequestMode: subagentPolicy.modelRequestMode,
         proactiveCollaboration: deriveProactiveCollaboration({ state: before, preference: subagentPreference,
-          capacity: subagentPolicy.maxActiveRequests, requestMode: subagentPolicy.modelRequestMode,
+          capacity, requestMode: subagentPolicy.modelRequestMode,
           baseline: input.context.projectBaselineContext, workspace: input.context.runWorkspace,
           language: input.context.phaseLanguage, now: Date.now() }),
         settledSubagentJobIds: settledJobIds,

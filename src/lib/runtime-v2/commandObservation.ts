@@ -7,6 +7,7 @@ import { runtimeV2ObservationDigest } from "./evidenceVersion";
 type Receipt = Extract<RuntimeV2EventDraft, { type: "tool.completed" }>;
 export interface CommandObservation {
   readonly kind: "inconclusive" | "empty" | "discovery" | "content";
+  readonly reason?: "empty_socket_probe";
   readonly digest?: string;
 }
 

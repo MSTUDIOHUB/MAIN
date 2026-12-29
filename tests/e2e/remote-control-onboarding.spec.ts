@@ -1,12 +1,12 @@
 import { test, expect, type Page } from "@playwright/test";
 import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
-async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light") {
+async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light", keychain?: "new" | "paused") {
   await installCapsuleFixtureStartup(page);
   await page.goto("/");
   const sidebar = page.getByTestId("workspace-sidebar");
   await expect(sidebar).toBeVisible();
-  await page.evaluate(async themeMode => {
+  await page.evaluate(async ({ themeMode, keychain }) => {
     const url = performance.getEntriesByType("resource")
       .find(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts")!.name;
     const { useAppStore } = await import(url);
@@ -17,7 +17,9 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light"
     const config = {
       enabled: false, relayUrl: "", roomId: "local-fixture", pairedPhones: [], connectionStatus: "disconnected",
       onlinePhoneIds: [], statusMessage: "", pairingRegistered: false, push: { webPushEnabled: true },
+      keychainAccessRequired: !!keychain, relayResumePending: keychain === "paused",
     };
+    host.accessRequests = 0;
     let listenerId = 0;
     host.registrations = 0;
     host.writes = [];
@@ -34,6 +36,17 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light"
       }
       if (cmd === "remote_control_read_audit_log") return [];
       if (cmd === "remote_control_get_state") return structuredClone(config);
+      if (cmd === "remote_control_request_keychain_access") {
+        host.accessRequests++;
+        await new Promise<void>((resolve, reject) => {
+          host.answerKeychain = (allow: boolean) => allow ? resolve() : reject(new Error("test-only-denial"));
+        });
+        if (config.relayResumePending) Object.assign(config, {
+          enabled: true, relayUrl: "https://relay.example.test", connectionStatus: "connecting",
+        });
+        config.keychainAccessRequired = config.relayResumePending = false;
+        return structuredClone(config);
+      }
       if (cmd === "remote_control_deploy_relay") {
         const usedSaved = !args.apiToken && config.hasCloudflareApiToken === true;
         host.deployments.push({
@@ -83,7 +96,7 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light"
       }
       return previous(cmd, args);
     };
-  }, themeMode);
+  }, { themeMode, keychain });
   await sidebar.getByRole("button", { name: "系统设置", exact: true }).click();
   await page.getByTestId("settings-tab-remote").click();
   const panel = page.getByTestId("remote-control-settings");
@@ -94,6 +107,50 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light"
     status: (patch: object) => page.evaluate(patch => (window as any).__TAURI_INTERNALS__.emitRemote(patch), patch),
   };
 }
+
+test("opening remote settings is passive and denied Keychain access can be retried", async ({ page }, info) => {
+  const { panel, address, writes } = await setup(page, "light", "new");
+  const authorize = panel.getByRole("button", { name: "授权访问钥匙串" });
+  const requests = () => page.evaluate(() => (window as any).__TAURI_INTERNALS__.accessRequests);
+  const reply = (allow: boolean) => page.evaluate(value => (window as any).__TAURI_INTERNALS__.answerKeychain(value), allow);
+  await expect(authorize).toBeVisible();
+  await expect(authorize).toHaveAccessibleDescription(/手机配对密钥.*中继凭据.*推送令牌.*手动开启/);
+  await expect(address).toHaveCount(0);
+  await page.getByTestId("settings-tab-data").click();
+  await page.getByTestId("settings-tab-remote").click();
+  await expect(authorize).toBeVisible();
+  expect(await requests()).toBe(0);
+  await page.getByTestId("settings-dialog").screenshot({ path: info.outputPath("keychain-request.png") });
+  await authorize.click();
+  await expect(panel.getByTestId("remote-keychain-authorize")).toBeDisabled();
+  await reply(false);
+  await expect(panel.getByRole("alert")).toContainText("重试");
+  await expect(panel).not.toContainText("test-only-denial");
+  await expect(authorize).toBeEnabled();
+  await expect(address).toHaveCount(0);
+  await authorize.click();
+  await reply(true);
+  await expect(address).toBeVisible();
+  await expect(authorize).toHaveCount(0);
+  await page.getByTestId("settings-tab-data").click();
+  await page.getByTestId("settings-tab-remote").click();
+  await expect(address).toBeVisible();
+  expect(await requests()).toBe(2);
+  expect(await writes()).toEqual([]);
+});
+
+test("a paused relay describes the reconnect before requesting Keychain access", async ({ page }, info) => {
+  const { panel, writes } = await setup(page, "dark", "paused");
+  await page.setViewportSize({ width: 430, height: 700 });
+  const resume = panel.getByRole("button", { name: "授权并恢复连接" });
+  await expect(resume).toHaveAccessibleDescription(/云中继已暂停/);
+  await page.getByTestId("settings-dialog").screenshot({ path: info.outputPath("keychain-resume.png") });
+  await resume.click();
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.answerKeychain(true));
+  await expect(panel.getByRole("status")).toContainText("连接中");
+  await expect(resume).toHaveCount(0);
+  expect(await writes()).toEqual([]);
+});
 
 for (const theme of ["light", "dark", "black"] as const) {
   test(`relay address starts blank and the Cloudflare guide preserves a draft (${theme})`, async ({ page }, info) => {

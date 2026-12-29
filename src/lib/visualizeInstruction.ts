@@ -1,5 +1,20 @@
-/** Only on a visual request. Keep the common case small enough for local endpoints. */
+const UI_PREVIEW = "For UI designs or branching flows, show a compact working preview in place of a text tree. Let users try the choices.";
+
+/** An initial format cannot anticipate what the model will discover while working. */
+export const AUTO_VISUALIZE_INSTRUCTION = [
+  "Choose the clearest final answer. Respect text-only or exact formats. Use prose when sufficient.",
+  UI_PREVIEW,
+  "If a visual helps, give a brief explanation then one complete Markdown fence like this. Use native controls, unique IDs and one final script. No URLs, libraries, inline handlers or innerHTML. A demo never proves execution.",
+  "```present_visual",
+  '<select id="mode"><option>A</option><option>B</option></select><label id="extra" hidden>Title<input id="title"></label>',
+  '<script>const m=document.getElementById("mode");m.addEventListener("change",()=>{document.getElementById("extra").hidden=m.value!=="B"})</script>',
+  "```",
+  'For data use a present_canvas fence with chart JSON like {"view":"chart","title":"…","type":"bar","labels":["A","B"],"values":[5,8]}.',
+].join("\n");
+
+/** Full examples are reserved for a visual delivery selected by the user or model. */
 export const VISUALIZE_FORMATS = [
+  UI_PREVIEW,
   'For a chart use one present_canvas JSON fence: {"view":"chart","title":"…","type":"bar","labels":["A","B"],"values":[5,8],"unit":"ms"}. type bar or line. For multiple series replace values by "series":[{"name":"…","values":[5,8]}]. Up to 64 labels, 6 series.',
   'For a custom interactive tool/UI only, use one fenced present_visual block containing a compact HTML fragment (not JSON). MAIN provides theme and controls. Use unique id on each control/result. Use <output id> for changing results. Inherit text color and available width. Use plain HTML, range, number, checkbox, select, button, output, small inline CSS, one final <script>. No URLs, forms, libraries, assets, storage, host or network. Isolated JS subset: Math, document.getElementById, .value, .checked, .textContent, .hidden, .style, addEventListener("click"/"input"/"change",fn). Set initial output. No inline event attributes, timers, innerHTML or DOM creation. Close script and fence. Example:',
   '```present_visual',

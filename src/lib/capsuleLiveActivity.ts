@@ -29,7 +29,8 @@ export type CapsuleLiveActivity = CapsuleActivityBase & (
       readonly canConcludeWithProse?: boolean;
     }
   | { readonly kind: "tool"; readonly toolName: string; readonly target: string; readonly validation: boolean;
-      readonly systemPermission?: SystemPermissionArea }
+      readonly systemPermission?: SystemPermissionArea;
+      readonly permissionTiming?: { readonly pausedMs: number; readonly updatedAt: number } }
 );
 
 interface ActivityEntry {
@@ -173,9 +174,12 @@ export function beginCapsuleToolActivity(owner: CapsuleActivityOwner & {
     validation: owner.validation === true,
   });
   return Object.assign(entry.close, {
-    systemPermission(area: SystemPermissionArea | null) {
+    systemPermission(area: SystemPermissionArea | null, pausedMs?: number) {
       entry.update(current => current.kind === "tool" && current.toolName === "run_command" &&
-        current.systemPermission !== (area ?? undefined) ? { ...current, systemPermission: area ?? undefined } : current);
+        (current.systemPermission !== (area ?? undefined) || pausedMs !== undefined)
+        ? { ...current, systemPermission: area ?? undefined,
+          ...(pausedMs !== undefined ? { permissionTiming: { pausedMs, updatedAt: Date.now() } } : {}) }
+        : current);
     },
   });
 }

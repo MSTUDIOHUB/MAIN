@@ -1,8 +1,8 @@
 import { runtimeV2SequentialBatchKind } from "./providerToolSurface";
 import type { RuntimeV2Command, RuntimeV2NormalizedToolCall, TurnAggregateV1 } from "../../lib/runtime-v2";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
-import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
-import { isReadOnlyShellInspectionToolCall } from "../../lib/repetitionGuard";
+import { PREPARED_WORKSPACE_READ_TOOLS, RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { isReadOnlyShellInspectionToolCall, isSocketInspection } from "../../lib/repetitionGuard";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { reusableRuntimeV2ContractValidation } from "../../lib/runtime-v2/executionContractCoverage";
 
@@ -58,6 +58,15 @@ export function runtimeV2SequentialShellBatchInterruption(
   const commandCalls = new Map<string, string>();
   const succeeded = new Map<string, boolean>();
   const shellDeniedBeforeDispatch = new Set<string>();
+  const independentFailures = new Set<string>();
+  const args = command.payload.arguments as Record<string, unknown> | undefined;
+  const name = String(command.payload.toolName || "");
+  const path = args?.path === undefined && name !== "read_file" ? "." : args?.path;
+  const freshSourceRead = command.kind === "execute_tool" && PREPARED_WORKSPACE_READ_TOOLS.has(name) &&
+    !command.payload.reusedReadReceiptDigest && !!args && typeof path === "string" && !!path.trim() &&
+    !!normalizeValidationWorkspaceCwd(path, aggregate.turn.workspaceKey);
+  const independentObservation = freshSourceRead || (name === "run_command" &&
+    command.kind === "execute_tool" && !!args && isSocketInspection(args));
   for (const event of aggregate.events.slice(batchIndex + 1)) {
     if (!("run" in event) || event.run.runId !== command.run.runId) continue;
     if (event.type === "command.scheduled") {
@@ -67,6 +76,24 @@ export function runtimeV2SequentialShellBatchInterruption(
       const id = commandCalls.get(event.idempotencyKey);
       if (!id) continue;
       const predecessor = callsById.get(id);
+      // Only independently authorized observations may cross a known exit.
+      // Scan every predecessor so a skipped observation cannot conceal an
+      // earlier denial, an unsettled process, or a dependent write.
+      if (independentObservation && predecessor?.name === "run_command" &&
+          event.failureKind === "execution_failed" && event.failureReasonCode === "command_exit_nonzero" &&
+          (event.type === "validation.completed" ? isRuntimeV2ValidationAttempt(event) && !event.passed
+            : event.status === "failed" && event.receiptOrigin !== "replayed")) independentFailures.add(id);
+      // A missing file (or an old checkpoint's skipped read) does not
+      // determine another file's contents. Its own predecessors remain in
+      // the scan, including any unsettled command or authorization refusal.
+      if (independentObservation && predecessor && event.type === "tool.completed") {
+        const source = PREPARED_WORKSPACE_READ_TOOLS.has(predecessor.name);
+        const skipped = event.status === "blocked" && event.failureReasonCode === "provider_batch_predecessor_failed";
+        if (source && event.status === "failed" && event.failureKind === "execution_failed" ||
+            skipped && (source || predecessor.name === "run_command" && isSocketInspection(predecessor.arguments))) {
+          independentFailures.add(id);
+        }
+      }
       const reused = event.type === "validation.completed" && event.reusedValidationEventId && predecessor
         ? reusableRuntimeV2ContractValidation(aggregate, predecessor.name, predecessor.arguments) : undefined;
       succeeded.set(id, event.type === "validation.completed"
@@ -79,6 +106,7 @@ export function runtimeV2SequentialShellBatchInterruption(
   }
   for (const predecessor of predecessors) {
     const { id } = predecessor;
+    if (independentFailures.has(id)) continue;
     // A fresh exact read of a previously observed file can stand on its own
     // after a non-mutating shell probe was denied before dispatch.
     if (sourceReadWithPriorVersion && shellDeniedBeforeDispatch.has(id) &&

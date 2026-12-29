@@ -213,6 +213,71 @@ test("search recovery keeps authorized source reads available until the answer i
   assert.equal(h.read().toolCalls, 4);
 });
 
+test("analyze defers a premature wait, does independent work, auto-joins once and finishes without polling", async () => {
+  const { deriveProactiveCollaboration } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/proactiveSubagents.ts"));
+  const { runtimeV2ModelSelectedSubagentCandidate } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionSubagentCandidate.ts"));
+  const { createRuntimeV2SchedulerPort } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionSchedulerPort.ts"));
+  const live = types.createRuntimeV2LiveExecutionState();
+  const logs = [];
+  const scheduler = createRuntimeV2SchedulerPort({ live, context: { readOnlyStrategy: "analyze", turnId: turn.turnId },
+    get: () => ({}), now: () => h.now(), logStoreEvent: name => logs.push(name) });
+  const calls = (...toolCalls) => ({ visibleText: "", toolCalls, diagnostics: [] });
+  const report = { id: "child:E1", kind: "source", target: "src/parser.ts", version: "v1" };
+  const summary = "The parser rejects missing headers [child:E1].";
+  const reads = [];
+  const h = harness([
+    calls({ id: "tasks", name: "update_tasks", arguments: { tasks: [
+      { title: "Investigate import failure", kind: "inspect", status: "pending", targets: ["src/parser.ts"] },
+      { title: "Assess error messages", kind: "inspect", status: "in_progress", targets: ["ui/errors.ts"] },
+    ] } }),
+    calls({ id: "wait", name: "wait_subagents", arguments: { subagent_ids: "parser", dependency: "Need the cause to evaluate errors" } }),
+    calls({ id: "read", name: "read_file", arguments: { path: "ui/errors.ts" } }),
+    { ...answer, visibleText: "The parser rejects missing headers [A.F1]. The UI only shows a generic message." },
+  ], {
+    toolExecute: ({ command }) => {
+      if (command.payload.toolName === "update_tasks") return receipt(command, command.payload.arguments, { evidence: [] });
+      reads.push(command.payload.arguments.path);
+      h.advance(800);
+      const job = h.read().aggregate.subagents[0];
+      live.childTelemetry.set(job.id, { closedAt: h.now(), firstTokenAt: null });
+      live.childRuns.set(job.id, Promise.resolve({ job, status: "completed", summary, evidence: [report],
+        report: runtime.compileRuntimeV2SubagentTextReport({ summary, evidence: [report] }), inheritedEvidence: [] }));
+      return receipt(command, {}, { modelContent: "showError('Import failed')",
+        evidence: [{ id: "E1", kind: "source", target: "ui/errors.ts", version: "v1" }] });
+    },
+    prepareSchedule: async ({ command }) => ({
+      type: "subagents.scheduled", run: command.run, maxActiveSubagents: 1,
+      jobs: runtime.scheduleRuntimeV2Subagents({ parentRun: command.run, maxActiveJobs: 1, requestedAt: h.now(),
+        nextId: () => "parser", candidates: [runtimeV2ModelSelectedSubagentCandidate(command)] }).jobs,
+    }),
+    schedulerExecute: async input => {
+      if (input.command.kind === "schedule_subagents") {
+        return [{ type: "subagent.telemetry", run, telemetry: { jobId: "parser", phase: "request_opened", at: h.now() } }];
+      }
+      if (h.read().schedulerCalls > 3) { h.abort.abort(); return []; }
+      return scheduler.execute(input);
+    },
+  });
+  const result = await runLoop(h, { strategy: "analyze", decisionInput: state => ({
+    subagentPreference: "preferred", subagentCapacity: 1, subagentRequestMode: "parallel",
+    settledSubagentJobIds: [...live.childTelemetry.keys()],
+    proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "preferred", capacity: 1,
+      requestMode: "parallel", workspace: turn.workspaceKey, now: h.now() }),
+  }) });
+  assert.equal(result.resultKind, "success");
+  assert.equal(h.requests.length, 4);
+  assert.equal(h.requests[0].payload.automaticDelegation, true);
+  assert.equal(h.requests[0].payload.modelDelegationAllowed, false);
+  assert.equal(h.requests[1].payload.parentTask.title, "Assess error messages");
+  assert.equal(h.requests[2].payload.recoveryPressure, undefined);
+  assert.deepEqual(reads, ["ui/errors.ts"]);
+  assert.deepEqual(logs.filter(name => ["runtime_v2_subagent_wait_deferred", "runtime_v2_subagent_auto_join"].includes(name)),
+    ["runtime_v2_subagent_wait_deferred", "runtime_v2_subagent_auto_join"]);
+  for (const type of ["subagents.scheduled", "subagent.completed", "subagent.handoff_delivered", "subagent.handoff_applied",
+    "run.completed", "turn.completed"]) assert.equal(result.aggregate.events.filter(e => e.type === type).length, 1, type);
+  assert.equal(result.aggregate.events.filter(e => e.type === "projection.published" && e.projection.kind === "final").length, 1);
+});
+
 test("analyze joins an active child after a valid parent draft and regenerates the answer from its handoff", async () => {
   let joined = false;
   let schedulerAttempts = 0;
@@ -311,9 +376,9 @@ test("analyze joins an active child after a valid parent draft and regenerates t
       return scheduler.execute({ command, run: command.run, signal: h.abort.signal, scheduledSubagents });
     },
   });
-  const result = await runLoop(h, { strategy: "analyze", decisionInput: (state) => ({
-    subagentPreference: "preferred", subagentCapacity: 1, subagentRequestMode: "parallel",
-    proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "preferred", capacity: 1,
+  const result = await runLoop(h, { strategy: "analyze", subagentRequirement: "optional", decisionInput: (state) => ({
+    subagentPreference: "allowed", subagentCapacity: 1, subagentRequestMode: "parallel",
+    proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "allowed", capacity: 1,
       requestMode: "parallel", workspace: turn.workspaceKey, now: h.now() }),
   }) });
   assert.equal(result.resultKind, "success");

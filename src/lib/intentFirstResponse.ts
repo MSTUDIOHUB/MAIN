@@ -1,6 +1,6 @@
 import type { AppConfig } from "./appTypes";
 import { normalizeLocalToolProtocol } from "./cloudProtocol";
-import { buildIntentPreflightPrompt, canPrepareChatAnswer, deriveIntentStreamSettings, FIRST_READ_GUIDANCE, firstReadProposals, normalizePreflightResult, runIntentPreflight } from "./intentPreflight";
+import { buildIntentPreflightPrompt, canPrepareChatAnswer, deriveIntentStreamSettings, FIRST_READ_GUIDANCE, firstReadProposals, needsWorkspaceEffectReview, normalizePreflightResult, runIntentPreflight } from "./intentPreflight";
 import { buildRuntimeLanguageDirective } from "./languageContract";
 import { endpointLooksOpenAiCompatible } from "./localProviderRouting";
 import { acquireModelLane } from "./modelLaneCoordinator";
@@ -178,6 +178,13 @@ export async function runIntentFirstResponse(params: Parameters<typeof runIntent
       const intent = normalizePreflightResult(decoded.intent, params.language, params.explicitIntent, undefined,
         params.input, planContinuationCandidates, params.previousInvestigation?.turnId);
       if (!intent || intent.semantic.clarification || intent.planContinuation?.kind === "ambiguous") return null;
+      // The header is the first decision. Reuse the one remaining attempt
+      // after releasing its lane, without dropping approval requirements.
+      if (!settled && !params.delegatedRequest && needsWorkspaceEffectReview(intent, params.input)) {
+        const reviewed = await runIntentPreflight(params, intent.semantic);
+        if (!controller.signal.aborted && params.isCurrent?.() !== false) finishAdmission(reviewed ?? intent);
+        return null;
+      }
       const proposals = firstReadProposals(decoded.intent);
       if (!proposals) return null;
       if (proposals.length) {

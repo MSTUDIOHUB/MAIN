@@ -166,8 +166,35 @@ function stripXmlProtocolBlock(text: string, tag: string): string {
 export function stripUserOptionsProtocol(text: string): string {
   if (!text) return "";
 
-  let out = stripXmlProtocolBlock(text, "user_options");
-  out = stripXmlProtocolBlock(out, "option");
+  const body = stripXmlProtocolBlock(text, "user_options");
+  if (!/<select\b/i.test(body) || !/<option\b/i.test(body)) return stripOptionMarkers(body);
+
+  // HTML selects own their <option> elements. Preserve them only in complete
+  // HTML/preview fences. All other protocol and reasoning filters still run.
+  let start = 0;
+  let result = "";
+  let fence: { marker: string; offset: number; html: boolean } | undefined;
+  for (const match of body.matchAll(/^ {0,3}(`{3,}|~{3,})([^\n]*)/gm)) {
+    const info = match[2].trim();
+    if (!fence) {
+      fence = { marker: match[1], offset: match.index, html: /^(?:present_visual|html)$/i.test(info) };
+    } else if (!info && match[1].startsWith(fence.marker)) {
+      if (fence.html) {
+        const end = match.index + match[0].length;
+        const block = body.slice(fence.offset, end);
+        if (/<select\b/i.test(block) && /<\/select>/i.test(block)) {
+          result += stripOptionMarkers(body.slice(start, fence.offset)) + block;
+          start = end;
+        }
+      }
+      fence = undefined;
+    }
+  }
+  return result + stripOptionMarkers(body.slice(start));
+}
+
+function stripOptionMarkers(text: string): string {
+  let out = stripXmlProtocolBlock(text, "option");
   out = out
     .split(/\r?\n/)
     .filter((line) => {

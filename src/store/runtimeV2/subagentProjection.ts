@@ -182,6 +182,8 @@ export function reconcileRuntimeV2SubagentEvents(
                 ? "返回带来源的只读调查证据"
                 : "Return sourced read-only investigation evidence"
           ),
+          sessionEpoch: job.run.sessionEpoch,
+          attemptId: job.run.attemptId,
           runId: job.run.runId,
           parentRunId: job.parentRunId,
           status: "queued",

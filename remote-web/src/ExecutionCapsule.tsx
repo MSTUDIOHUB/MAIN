@@ -128,7 +128,7 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
   return <section className="remote-capsule" ref={root}>
     {opened && capsule && <CapsuleActivityPopover
       dialogRef={dialog} closeRef={close} onClose={dismiss}
-      history={capsule.history} language={language} activity={details} />}
+      history={capsule.history} executionHistory={[]} language={language} activity={details} />}
     <div data-testid="agent-explanation-capsule" data-capsule-status={capsule?.status}
       data-session-key={sessionTarget?.sessionKey} data-system-permission={systemPermission || undefined} data-action-kind={request?.kind}
       data-turn-id={identity?.turnId ?? capsule?.turnId} data-run-id={identity?.runId ?? capsule?.runId}

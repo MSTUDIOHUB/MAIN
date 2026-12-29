@@ -135,6 +135,42 @@ export function formatRuntimeV2SubagentJoinResults(
   ].filter(Boolean).join("\n");
 }
 
+function invalidateUnconfirmedCommit(
+  ports: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  job: RuntimeV2SubagentJob,
+  targets: readonly string[],
+): void {
+  ports.live.mutationSourceCoverageByToolCallId.clear();
+  ports.live.latestProviderRequestSourceCoverage = [];
+  ports.logStoreEvent("runtime_v2_subagent_mutation_unconfirmed", {
+    turnId: command.run.turnId,
+    runId: command.run.runId,
+    jobId: job.id,
+    targets: [...new Set(targets)],
+  });
+}
+
+/** A recovered join has no process-local transaction. It may have changed disk
+ * before losing its receipt, so never replay it or certify unchanged files. */
+export function missingRuntimeV2ChildResult(
+  ports: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  job: RuntimeV2SubagentJob,
+): RuntimeV2ChildResult {
+  const writer = job.accessMode === "write";
+  if (writer) invalidateUnconfirmedCommit(ports, command, job, job.allowedPaths);
+  const english = ports.context.phaseLanguage === "en";
+  const summary = writer
+    ? english
+      ? `The interrupted child commit could not be confirmed. Check each file before continuing. Targets: ${JSON.stringify(job.allowedPaths)}`
+      : `子任务中断，无法确认提交结果。请先核对每个目标文件的当前内容，再继续处理。目标文件为 ${JSON.stringify(job.allowedPaths)}`
+    : english
+      ? "The child request was interrupted by a restart. Continue with the available parent evidence."
+      : "子智能体请求在进程重启后无法继续。已结束该子任务并保留父任务证据。";
+  return { job, status: "failed", summary, report: null, inheritedEvidence: [], evidence: [] };
+}
+
 /** Revalidate one child's staged changes without losing settled sibling receipts. */
 export async function commitCompletedRuntimeV2ChildTransaction(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -175,14 +211,7 @@ export async function commitCompletedRuntimeV2ChildTransaction(input: {
   } catch {
     // A write can throw after changing disk. Invalidate old source leases and
     // return a failed child so the join can still publish confirmed changes.
-    input.ports.live.mutationSourceCoverageByToolCallId.clear();
-    input.ports.live.latestProviderRequestSourceCoverage = [];
-    input.ports.logStoreEvent("runtime_v2_subagent_mutation_unconfirmed", {
-      turnId: input.command.run.turnId,
-      runId: input.command.run.runId,
-      jobId: input.result.job.id,
-      targets: [...new Set(staged.flatMap((item) => item.targets))],
-    });
+    invalidateUnconfirmedCommit(input.ports, input.command, input.result.job, staged.flatMap((item) => item.targets));
     return {
       ...input.result,
       status: "failed",

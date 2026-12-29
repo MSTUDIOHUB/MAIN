@@ -99,6 +99,7 @@ interface ActionCardProps {
   autoApproveTools?: boolean;
   onToggleAutoApprove?: (v: boolean) => void;
   autoCollapse?: boolean;
+  reviewPresentation?: "capsule" | "closed";
 }
 
 function TerminalResultDetails({ presentation, language }) {
@@ -152,7 +153,7 @@ function compactExplanation(text?: string, maxChars = 180) {
   return normalized.length <= maxChars ? normalized : `${normalized.slice(0, maxChars - 3).trim()}...`;
 }
 
-export default function ActionCard({ blockId, toolName, target, toolStatus, toolOutcome, diagnosticDetails, message, diff, shellPermissionDecision, permissionRisk, permissionApprovalRequiredCapability, intentSummary, why, evidence, observationSummary, onAllow, onAllowForSession, onReject, autoApproveTools, onToggleAutoApprove, autoCollapse }: ActionCardProps) {
+export default function ActionCard({ blockId, toolName, target, toolStatus, toolOutcome, diagnosticDetails, message, diff, shellPermissionDecision, permissionRisk, permissionApprovalRequiredCapability, intentSummary, why, evidence, observationSummary, onAllow, onAllowForSession, onReject, autoApproveTools, onToggleAutoApprove, autoCollapse, reviewPresentation }: ActionCardProps) {
   const language = useAppStore((s) => s.config.language);
   const activeProfile = useAppStore((s) => s.config.activeProfile);
   const setIsSettingsOpen = useAppStore((s) => s.setIsSettingsOpen);
@@ -182,15 +183,14 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
   const reviewExplanation = perCallToolPermissionExplanation(permissionRisk, permissionApprovalRequiredCapability, uiLanguage, autoApproveTools) ||
     shellPermissionDecision?.reviewReason;
 
-  // ── Collapsible state: expanded while pending/running, collapsed when done ──
-  const [expanded, setExpanded] = useState(!isDone);
+  // Keep one visible set of decisions when the dock already owns this request.
+  const compactReview = isPending && reviewPresentation === "capsule";
+  const [expanded, setExpanded] = useState(!isDone && !compactReview);
 
   // Auto-collapse when tool finishes executing
   useEffect(() => {
-    if (isDone) {
-      setExpanded(false);
-    }
-  }, [isDone]);
+    if (isDone || compactReview) setExpanded(false);
+  }, [isDone, compactReview]);
 
   // Auto-collapse when an agent conclusion follows (smart global awareness)
   useEffect(() => {
@@ -233,6 +233,33 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
       : [],
     [browserFailureSummary?.repeatCount, message],
   );
+
+  if (isPending && reviewPresentation === "closed") {
+    return (
+      <div className="flex min-w-0 items-center gap-2 py-1 text-xs text-[var(--surface-text-muted)]">
+        <IconComponent aria-hidden="true" className="size-4 shrink-0" />
+        <span className="shrink-0">{localizedVerb}</span>
+        <span className="truncate font-mono" title={displayTarget}>{displayTarget}</span>
+        <span data-testid="tool-status-label" className="shrink-0">{language === "zh" ? "审批已结束" : "Review closed"}</span>
+      </div>
+    );
+  }
+
+  if (compactReview && !expanded) {
+    return (
+      <button type="button" data-testid="action-card-show-review" aria-expanded={false}
+        title={language === "zh" ? "展开操作详情" : "Show action details"}
+        onClick={() => setExpanded(true)}
+        className="flex min-w-0 items-center gap-2 rounded-lg py-1 pr-2 text-xs text-[var(--surface-text-muted)] hover:bg-[var(--surface-1)]">
+        <span data-testid="action-card-pending-icon" className="grid size-7 shrink-0 place-items-center rounded-lg bg-[var(--surface-3)] text-[var(--surface-text-muted)]">
+          <IconComponent aria-hidden="true" className="size-4" />
+        </span>
+        <span className="truncate">{localizedVerb}</span>
+        <span data-testid="tool-status-label" className="shrink-0 text-[var(--surface-text-subtle)]">{feedbackCopy.label}</span>
+        <IconChevronRight className="size-3.5" aria-hidden="true" />
+      </button>
+    );
+  }
 
   // ── Collapsed summary row ──
   if (!expanded && isDone) {
@@ -375,8 +402,8 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
     <div className="w-full ml-9 mt-1 mb-2">
       <div className="bg-[#09090b] border border-[#27272a] rounded-lg p-4 shadow-sm">
         {/* Top row: icon + intent label + status badge + collapse toggle */}
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-3 [overflow-wrap:anywhere]">
             <div data-testid={isPending ? "action-card-pending-icon" : undefined} className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
               isExecuted ? "bg-[#059669]/15 text-[#10b981]" :
               isFailed ? "bg-[#f97316]/15 text-[#fb923c]" :
@@ -426,9 +453,9 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
               </button>
             )}
 
-            {/* Collapse toggle when done */}
-            {isDone && (
+            {(isDone || compactReview) && (
               <button
+                type="button" aria-expanded={true}
                 onClick={() => setExpanded(false)}
                 className="text-[#71717a] hover:text-white p-1 transition-colors"
                 title={language === "zh" ? "折叠" : "Collapse"}
@@ -438,7 +465,7 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
             )}
 
             {/* Action buttons — only when pending */}
-            {isPending && (
+            {isPending && onAllow && onReject && (
               <>
                 <button
                   onClick={onReject}

@@ -7,12 +7,19 @@ import type { SchedulerPort } from "./ports";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2JobMatchesSchedule } from "./subagents";
 
-/** A resumed owner may reopen its existing read-only job with the original identity. */
+/** Resume existing readers and retire interrupted automatic writers. A pending
+ * join owns its jobs, including recovery of any unconfirmed write effects. */
 export function runtimeV2ProactiveSchedulesToRestore(state: TurnAggregateV1): RuntimeV2Command[] {
   const scheduled = new Set(state.scheduledCommands.map(command => command.idempotencyKey));
+  const joining = new Set(state.scheduledCommands.flatMap(command =>
+    command.kind === "join_subagents" && Array.isArray(command.payload.jobIds) ? command.payload.jobIds : [],
+  ));
+  const interrupted = state.subagents.filter(job =>
+    (job.status === "queued" || job.status === "running") && !joining.has(job.id),
+  );
   return state.events.flatMap(event => event.type === "command.scheduled" && event.command.kind === "schedule_subagents" &&
-    typeof event.command.payload.proactiveKey === "string" && !scheduled.has(event.command.idempotencyKey) &&
-    state.subagents.some(job => (job.status === "queued" || job.status === "running") && runtimeV2JobMatchesSchedule(job, event.command))
+    (typeof event.command.payload.proactiveKey === "string" || typeof event.command.payload.automaticTaskKey === "string") &&
+    !scheduled.has(event.command.idempotencyKey) && interrupted.some(job => runtimeV2JobMatchesSchedule(job, event.command))
     ? [event.command] : []);
 }
 

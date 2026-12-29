@@ -1,5 +1,4 @@
 import { normalizeNetworkRead } from "../../lib/networkRead";
-import { collaborationRole } from "./sessionCollaborationTools";
 import { awaitCanceledTurnTerminalProjection, getPendingSessionCancellation } from "../sessionCancellationBarrier";
 import type { SubmitSessionPersistence } from "../persistSubmitRuntimeProjection";
 import { buildLoadSkillToolDefinition } from "../../lib/agentSkills";
@@ -16,6 +15,7 @@ import {
   type RuntimeV2RunIdentity,
   type RuntimeV2TurnIdentity,
 } from "../../lib/runtime-v2";
+import { subagentDispatchCapacity } from "../../lib/runtime-v2/automaticSubagents";
 import { resolveFreshSubagentCapacityPolicy } from "../../lib/subagents";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import { resolveRuntimeV2VisibleRunnerKind } from "../../lib/runtimeEngineSelection";
@@ -250,20 +250,20 @@ export async function runSubmitRuntimeV2ReadOnly(
       logEvent: input.logStoreEvent,
       now, deadlineMs: input.deadlineMs,
       initial: existing ? { aggregate: existing.aggregate, revision: existing.revision } : undefined,
-      blocked: () => live.permissionRejection ?? live.memberTransportFailure ?? null,
+      blocked: () => live.permissionRejection ?? null,
       decisionInput: async (state) => {
         if (strategy === "chat") return {};
         const policy = await resolveFreshSubagentCapacityPolicy(input.get().config);
-        const preference = collaborationRole(input)
-          ? "forbidden" : input.context.turnInputContextSignals.subagentPreference;
+        const preference = input.context.turnInputContextSignals.subagentPreference;
+        const capacity = subagentDispatchCapacity(policy, preference, state.subagentRequirement);
         const startedAt = state.events.find((event) => event.type === "run.started")?.at;
         const settledJobIds = [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id);
         return {
           subagentPreference: preference,
-          subagentCapacity: policy.maxActiveRequests, subagentRequestMode: policy.modelRequestMode,
+          subagentCapacity: capacity, subagentRequestMode: policy.modelRequestMode,
           subagentCapacityReason: policy.subagentCapacityReason,
           proactiveCollaboration: deriveProactiveCollaboration({
-            state, preference, capacity: policy.maxActiveRequests, requestMode: policy.modelRequestMode,
+            state, preference, capacity, requestMode: policy.modelRequestMode,
             baseline: input.context.projectBaselineContext, workspace, language: input.context.phaseLanguage, now: now(),
             lifecycleDeadlineAt: input.deadlineMs === undefined || startedAt === undefined ? undefined : startedAt + input.deadlineMs,
           }),

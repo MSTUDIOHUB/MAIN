@@ -12,7 +12,7 @@ const { planDelegationOffer } = load("src/store/runtimeV2/planDelegationOffer.ts
 const { createRuntimeV2SchedulerPort } = load("src/store/runtimeV2/executionSchedulerPort.ts");
 const run = { runId: "run", turnId: "turn" };
 
-test("ordinary execution reads keep the preferred split visible alongside the actual permitted read tool", () => {
+test("explicitly permitted read tools stay stable without a second assignment prompt", () => {
   const definition = { type: "function", function: { name: "spawn_subagent", description: "original",
     parameters: { type: "object", properties: { objective: { type: "string" }, required_paths: { type: "string" } } } } };
   const payload = { mode: "execute", collaborationPreferred: true, collaborationAllowed: true,
@@ -25,10 +25,8 @@ test("ordinary execution reads keep the preferred split visible alongside the ac
     materializedSourceCoverage: [{ target: "docs/design.md", windows: [], complete: true }],
   });
   const tool = patch => subagentSpawnTool(definition, true, { ...payload, ...patch }).function;
-  assert.match(instruction(), /prefers collaboration.*spawn_subagent alongside/i);
-  const prefetch = { recoveryPressure: { reason: "non_novel_evidence", occurrence: 1, stage: "reconsider" } };
-  assert.match(instruction(prefetch, "zh"), /优先协作.*spawn_subagent.*只读调查.*required_paths/);
-  assert.match(planDelegationOffer(null, "run", payload, "zh").guidance, /优先协作.*约束、模块或依赖/);
+  assert.doesNotMatch(instruction(), /prefers collaboration|call spawn_subagent/i);
+  assert.doesNotMatch(instruction({}, "zh"), /优先协作/);
   assert.match(tool().description, /multiple non-overlapping spawn_subagent calls/i);
   assert.deepEqual(Object.keys(tool().parameters.properties).sort(), ["objective", "required_paths"]);
   assert.equal(definition.function.description, "original");
@@ -41,49 +39,28 @@ test("ordinary execution reads keep the preferred split visible alongside the ac
     assert.doesNotMatch(instruction(change, "zh"), /优先协作/);
     assert.equal(tool(change).description, stableDescription);
   }
-  assert.match(instruction({ remainingSubagentCapacity: 3, activeSubagents: [{ id: "reader" }] }), /prefers collaboration.*spawn_subagent/i);
-  assert.match(instruction({ remainingSubagentCapacity: 3, activeSubagents: [{ id: "reader" }] }, "zh"), /优先协作.*2 个空槽/);
-  assert.match(instruction({ remainingSubagentCapacity: 2, allSubagentsSettled: true }), /prefers collaboration.*spawn_subagent/i);
-  assert.match(instruction({ remainingSubagentCapacity: 2, allSubagentsSettled: true }, "zh"), /优先协作.*2 个空槽/);
+  assert.match(instruction({ remainingSubagentCapacity: 3, activeSubagents: [{ id: "reader" }] }), /2 free child request slots/i);
 });
 
-test("preferred parallel work gives a usable first split even when the parent already sees every source", () => {
-  const targets = ["src/view.ts", "tests/timing.ts", "models/state.ts"].map((path, i) => ({ path, id: "own-id-" + i }));
-  const payload = { collaborationPreferred: true, collaborationAllowed: true, modelDelegationAllowed: true,
-    remainingSubagentCapacity: 1, collaborationRequestMode: "parallel", delegationSourceTargets: targets, mode: "execute" };
-  const prompt = (patch = {}, surface = {}) => providerModeInstruction({ payload: { ...payload, ...patch } }, "", {
-    hasSpawnSubagent: true, hasReadFile: true, hasMutation: true, materializedSourceCoverage: targets.map(t => ({
-      target: t.path, version: "v1", complete: true, windows: [],
-    })), ...surface });
+test("automatic scheduling hides manual proposals throughout execution and planning", () => {
+  const payload = { collaborationPreferred: true, collaborationAllowed: true, automaticDelegation: true,
+    modelDelegationAllowed: false, remainingSubagentCapacity: 3, collaborationRequestMode: "parallel", mode: "execute" };
+  const prompt = patch => providerModeInstruction({ payload: { ...payload, ...patch } }, "", {
+    hasSpawnSubagent: false, hasWaitSubagents: true, hasReadFile: true, hasMutation: true });
   for (const mode of ["execute", "analyze"]) {
     const guidance = prompt({ mode });
-    assert.match(guidance, /speed or quality.*call spawn_subagent/i);
-    assert.match(guidance, /objective.*required_paths/);
-    assert.match(guidance, /src\/view\.ts.*tests\/timing\.ts/);
-    assert.match(guidance, /continue.*independent/i);
-    assert.doesNotMatch(guidance, /own-id-|must delegate|implementation_plan/i);
+    assert.match(guidance, /MAIN schedules independent work.*targets and depends_on/);
+    assert.doesNotMatch(guidance, /spawn_subagent|free child request slots|must delegate/i);
   }
-  assert.match(prompt({ delegationSourceTargets: [] }), /before reading/i);
-  assert.match(prompt({}, { workspaceChange: "started" }), /independent read-only check/i);
-  assert.match(prompt({ mode: "validate" }), /while you verify/i);
-  assert.match(planDelegationOffer(null, "run", payload).guidance, /speed or quality.*spawn_subagent/i);
   for (const override of [
-    { collaborationPreferred: false }, { modelDelegationAllowed: false }, { collaborationAllowed: false },
-    { collaborationRequestMode: "serialized" }, { activeSubagents: [{ id: "reader" }] },
-    { remainingSubagentCapacity: 0 }, { mode: "conclude" },
-    { collaborationRequired: true }, { recoveryPressure: { reason: "repeated_action_rejected" } },
-  ]) assert.doesNotMatch(prompt(override), /speed or quality|independent read-only check/);
-  const midLoop = prompt({ remainingSubagentCapacity: 3, activeSubagents: [{ id: "reader" }] });
-  assert.match(midLoop, /speed or quality.*2 free slots.*spawn_subagent/i);
-  assert.match(midLoop, /Known paths for read-only delegation/);
-  const afterJoin = prompt({ remainingSubagentCapacity: 2, allSubagentsSettled: true });
-  assert.match(afterJoin, /speed or quality.*2 free slots.*spawn_subagent/i);
-  assert.match(afterJoin, /Known paths for read-only delegation/);
-  assert.doesNotMatch(prompt({}, { hasSpawnSubagent: false }), /spawn_subagent/);
-  assert.doesNotMatch(prompt({}, { validationOutcome: "publish" }), /spawn_subagent/);
-  assert.doesNotMatch(planDelegationOffer(null, "run", { ...payload, collaborationPreferred: false }).guidance,
-    /speed or quality/);
+    { schedulingExplained: true }, { remainingSubagentCapacity: 0 }, { mode: "validate" }, { mode: "conclude" },
+    { recoveryPressure: { reason: "non_novel_evidence" } }, { allSubagentsSettled: true },
+    { activeSubagents: [{ id: "reader" }] },
+  ]) assert.doesNotMatch(prompt(override), /MAIN schedules|spawn_subagent/);
+  assert.equal(planDelegationOffer(null, "run", payload).guidance, "");
+  assert.equal(planDelegationOffer(null, "run", { ...payload, modelDelegationAllowed: true }).spawnAllowed, false);
 });
+
 const first = {
   taskKind: "review", scopeKey: "ui", proactiveKey: "a".repeat(64),
   primaryEvidence: [{ path: "src/a.rs", id: "E1" }, { path: "src/b.rs", id: "E2" }],
@@ -202,7 +179,7 @@ test("parallel read spawns keep the second observed source target bindable while
     payload: {
       mode: "execute",
       collaborationAllowed: true,
-      collaborationPreferred: true,
+      collaborationPreferred: false,
       collaborationRequiresProposal: true,
       modelDelegationAllowed: true,
       remainingSubagentCapacity: 2,
@@ -260,7 +237,7 @@ test("parallel read spawns keep the second observed source target bindable while
   };
   const collab = deriveProactiveCollaboration({
     state,
-    preference: "preferred",
+    preference: "allowed",
     capacity: 2,
     requestMode: "parallel",
     workspace,

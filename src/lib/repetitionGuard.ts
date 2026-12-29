@@ -23,11 +23,35 @@ function normalizeShellInspectionSegment(segment: string): string {
     .trim();
 }
 
+/** A one-shot socket listing can observe the host independently of a
+ * workspace command. Do not accept repeat mode, cache options, paths,
+ * redirection, multiple stages or arbitrary shell arguments. This is not
+ * an approval rule and does not interpret a non-zero process exit. */
+export function isSocketInspection(args: Record<string, unknown>): boolean {
+  const command = getShellCommandArgument(args);
+  if (!command || typeof args.command !== "string" || args.background || args.cmd || args.input ||
+      /[\r\n\x60$<>;&|]/.test(command)) return false;
+  const [name, ...options] = tokenizeSimpleShellSegment(command) ?? [];
+  if (name !== "lsof" && name !== "/usr/sbin/lsof") return false;
+  let selected = false;
+  for (let index = 0; index < options.length; index++) {
+    const option = options[index]!;
+    if (/^-[nPat]+$/.test(option) || /^-sTCP:[A-Z_,]+$/.test(option)) continue;
+    if (!/^-i/.test(option)) return false;
+    const selector = option === "-i" && options[index + 1]?.startsWith(":")
+      ? options[++index]! : option.slice(2);
+    if (!/^[46]?(?:TCP|UDP)?(?::\d+(?:[-,]\d+)*)?$/i.test(selector)) return false;
+    selected = true;
+  }
+  return selected;
+}
+
 export function isReadOnlyShellInspectionToolCall(
   name: string,
   args: Record<string, unknown>,
 ): boolean {
   if (!READ_ONLY_SHELL_TOOL_NAMES.has(name)) return false;
+  if (isSocketInspection(args)) return true;
   // Mirror the native distinction between a file destination and output
   // that is merged or discarded. Check every remaining argument and stage.
   const command = getShellCommandArgument(args)

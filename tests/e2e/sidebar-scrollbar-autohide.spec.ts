@@ -129,6 +129,60 @@ async function scrollbarColor(locator: Locator): Promise<string> {
   return locator.evaluate((el) => getComputedStyle(el).scrollbarColor);
 }
 
+test("macOS keeps MAIN and the sidebar actions together below the window controls", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, "platform", { value: "MacIntel" }));
+  await seedOverflowingSidebar(page, "light");
+  await page.goto("/");
+  const brand = page.getByTestId("workbench-surface-menu-button");
+  await expect(brand).toBeVisible();
+  const mark = (await brand.boundingBox())!;
+  expect(mark.y).toBeCloseTo(40, 0);
+  expect(mark.x).toBeLessThan(24);
+  for (const id of ["sidebar-search-toggle", "collapse-sidebar"]) {
+    const action = (await page.getByTestId(id).boundingBox())!;
+    expect(action.x).toBeGreaterThan(mark.x + mark.width);
+    expect(action.y + action.height / 2).toBeCloseTo(mark.y + mark.height / 2, 0);
+  }
+  await page.getByTestId("collapse-sidebar").click();
+  await page.getByTestId("expand-sidebar").click();
+  await expect(brand).toBeVisible();
+  expect((await brand.boundingBox())!.y).toBeCloseTo(mark.y, 0);
+});
+
+test("search is an icon until opened and can find older sessions without expanding all history", async ({ page }) => {
+  await seedOverflowingSidebar(page, "light");
+  await page.goto("/");
+  const search = page.getByTestId("sidebar-search");
+  const toggle = page.getByTestId("sidebar-search-toggle");
+  const project = page.getByTestId("sidebar-workspace-list");
+  const history = project.getByTestId("sidebar-more-history");
+  await expect(toggle).toBeVisible();
+  await expect(search).toHaveCount(0);
+  await expect(history).toContainText("15");
+  await expect(project.getByTestId("session-item-1019")).toHaveCount(0);
+  await toggle.click();
+  await expect(search).toBeFocused();
+  await toggle.click();
+  await expect(search).toHaveCount(0);
+  await toggle.click();
+  await search.fill("session 20");
+  await expect(project.getByTestId("session-item-1019")).toBeVisible();
+  await expect(history).toHaveCount(0);
+  await search.fill("global chat 15");
+  await expect(page.getByTestId("session-item-2014")).toBeVisible();
+  await search.press("Escape");
+  await expect(toggle).toBeFocused();
+  await expect(search).toHaveCount(0);
+  await expect(history).toContainText("15");
+  await history.click();
+  await page.getByTestId("collapse-sidebar").click();
+  await expect(page.getByTestId("workspace-sidebar")).toBeHidden();
+  await page.getByTestId("expand-sidebar").click();
+  await expect(history).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator(".main-conversation-header").getByTestId("model-settings-button")).toBeVisible();
+  await expect(page.getByTestId("composer-input-toolbar").getByTestId("model-settings-button")).toHaveCount(0);
+});
+
 for (const themeMode of ["dark", "light"] as const) {
   test(`sidebar workspace and chat scrollbars auto-hide in ${themeMode} theme`, async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
@@ -140,6 +194,7 @@ for (const themeMode of ["dark", "light"] as const) {
     await expect(workspaceList).toBeVisible();
     await expect(chatList).toBeVisible();
 
+    await workspaceList.getByTestId("sidebar-more-history").click();
     // Ensure both lists genuinely overflow so scrollbars exist.
     await expect.poll(async () =>
       workspaceList.evaluate((el) => el.scrollHeight > el.clientHeight),

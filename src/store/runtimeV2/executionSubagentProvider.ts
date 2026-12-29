@@ -221,8 +221,10 @@ export async function requestRuntimeV2ChildStep(input: {
               agentKind: "subagent",
               subagentId: input.job.id,
               parentRunId: input.job.parentRunId,
-              ...(input.job.proactiveKey && !input.ports.live.childTelemetry.get(input.job.id)?.dependencyRequired
-                ? { optionalOverlap: true as const } : {}),
+              ...((input.job.proactiveKey || !input.job.sourceToolCallId && input.job.accessMode === "write") &&
+                !input.ports.live.childTelemetry.get(input.job.id)?.dependencyRequired
+                ? { optionalOverlap: !input.job.sourceToolCallId || input.messages.some(message => message.role === "assistant" || message.role === "tool")
+                    ? "reserved" as const : true as const } : {}),
               signal: requestController.signal,
               onDebugEvent: (event, data) => {
                 if (event === "model_lane_admission") {

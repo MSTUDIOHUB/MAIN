@@ -2,10 +2,8 @@ import { normalizeTurnCapabilityRestrictions, normalizeTurnApprovalCapabilities 
 import { admittedSessionRun, captureSessionCaller, managedCaller, isCompleteSessionBase, sameSessionRun, sessionControlFailure,
   sessionRequiresHydration, staleCaller, staleTarget, type ManagedSessionCaller, type MainControlRequest, type SessionRunTarget } from "./managedSessionControl";
 import { isStoredSessionRecord } from "../lib/sessionTypes";
-import { logCollaboration } from "../lib/sessionCollaborationLog";
-import { activeCollaboration, newSessionCollaboration, planningSessionTurn } from "../lib/sessionCollaboration";
 import { stopCollaborationForTurn } from "./sessionCollaborationStop";
-import { continueSessionCollaboration, restoredCollaboration, type CollaborationResume } from "./sessionCollaborationRecovery";
+import { restoredCollaboration } from "./sessionCollaborationRecovery";
 import { archiveEditedCancellation } from "./interruptedMessage";
 import { resolvePlanDocumentFromAggregate, resolvePlanDraftFromAggregate, resolveSessionPlanDocument } from "../lib/planDocumentRecords";
 import { normalizePlanDocumentRef, samePlanDocumentRef, type PlanDocumentRef } from "../lib/planDocuments";
@@ -207,6 +205,8 @@ import {
 import { createRuntimeV2CheckpointPort, withRuntimeV2SessionWriter } from "./runtimeV2/checkpointPort";
 import { RUNTIME_V2_EVENT_SCHEMA_VERSION } from "../lib/runtime-v2/contracts";
 import { recoverRuntimeV2TerminalCheckpoint, runtimeV2CompletedTurnElapsedSeconds, runtimeV2TerminalProjection } from "../lib/runtime-v2/terminal";
+import { pendingPermissionWait, turnPermissionWaitMs } from "../lib/runtime-v2/turnTiming";
+import { getCapsuleLiveActivitySnapshot } from "../lib/capsuleLiveActivity";
 import { localizedRuntimeV2FinalProjection } from "./runtimeV2/projectionTerminal";
 import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible, isWorkspaceGuidanceText } from "./workspaceGuidance";
 import { createRuntimeV2ProjectionPort } from "./runtimeV2/projectionPort";
@@ -215,7 +215,6 @@ import {
 } from "./runtimeV2/planHandoff";
 import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtimeV2/workPlanAdapter";
-import { notifySessionCoordinators } from "./runtimeV2/sessionCoordinator";
 import {
   normalizeSubagentClosureReceiptLedger,
   type SubagentClosureReceiptLedger,
@@ -479,8 +478,8 @@ import { runIntentPreflight } from "../lib/intentPreflight";
 import { runIntentFirstResponse, supportsOmlxFirstResponse } from "../lib/intentFirstResponse";
 import { hasExplicitSkillInvocation } from "../lib/agentSkills";
 import { scheduleRuntimeTask } from "../lib/runtimeScheduling";
+import { cancelSubagentRun } from "../lib/subagentControl";
 import {
-  cancelSubagentRun,
   isSubagentActiveStatus,
   isSubagentTerminalStatus,
   projectSubagentRuns,
@@ -739,8 +738,10 @@ export const translations = {
     themeDesc: "Choose your preferred editor highlight color.",
     chatFontSize: "Chat Font Size",
     chatFontSizeDesc: "Adjust the text size in the chat area (10–20 px).",
+    sidebarFontSize: "Sidebar Font Size",
+    sidebarFontSizeDesc: "Adjust project and conversation names independently of chat text.",
     chatWidth: "Conversation Width",
-    chatWidthDesc: "Adjust messages and input together (30–100%). Narrow panes use the full width.",
+    chatWidthDesc: "Set message width to 30–100%. Input and approval panels are capped at 736 px.",
     chatWidthAuto: "Auto",
     chatWidthFull: "Full width",
     themeMode: "Appearance",
@@ -824,8 +825,10 @@ export const translations = {
     themeDesc: "选择你偏好的代码编辑器高亮色彩风格。",
     chatFontSize: "聊天区域文字大小",
     chatFontSizeDesc: "调整聊天区域的文字显示大小（10–20 px）。",
+    sidebarFontSize: "侧栏文字大小",
+    sidebarFontSizeDesc: "调整左侧项目和会话名称的字号，不影响聊天正文。",
     chatWidth: "聊天区域宽度",
-    chatWidthDesc: "按聊天区宽度的 30%–100% 调整正文和输入框，窄栏自动铺满。",
+    chatWidthDesc: "正文宽度可选 30%–100%，输入框和审批面板最宽 736 px。",
     chatWidthAuto: "自适应",
     chatWidthFull: "全宽",
     themeMode: "外观模式",
@@ -1126,7 +1129,6 @@ export type AgentStatus = "idle" | "running" | "pending_review" | "error";
 
 export interface AcceptWorkspaceInstructionInput {
   text: string;
-  collaborationResume?: CollaborationResume;
   images?: string[];
   contextMentions?: string[];
   attachedFiles?: Array<AttachedFile | string>;
@@ -1187,8 +1189,6 @@ export interface AppState {
   abortController: AbortController | null;
   closeTurnAsCanceled: (turnId: string, options?: { reason?: string; message?: string; returnQueuedMessages?: boolean }) => boolean;
   stopGeneration: (options?: { returnQueuedMessages?: boolean }) => void;
-  enableSessionCollaboration: (sessionKey: string, turnId: string) => boolean;
-  continueSessionCollaboration: (turnId: string) => Promise<boolean>;
   recheckCollaborationStop: (turnId: string) => Promise<boolean>;
 
   // Layout panels
@@ -1411,7 +1411,7 @@ export interface AppState {
   deleteBrowserValidationArtifacts: () => Promise<void>;
   setPlanTasks: (tasks: PlanTask[]) => void;
   setNormalizedStreamState: (state: NormalizedStreamState) => void;
-  approvePlan: (approvalChoice?: string, expected?: PlanReviewResolutionIdentity, collaborate?: boolean) => Promise<boolean>;
+  approvePlan: (approvalChoice?: string, expected?: PlanReviewResolutionIdentity) => Promise<boolean>;
   requestPlanRevision: (request: PlanReviewActionRequest, text: string) => Promise<boolean>;
   isPlanReviewDecisionPending: (sessionKey: string) => boolean;
   resumePlanExecution: (instruction: string) => boolean;
@@ -1502,11 +1502,7 @@ export interface AppState {
     reason?: string;
   }) => boolean;
   setActiveGuidance: (text: string, target: CanonicalRunIdentity) => boolean;
-  guideWorkspaceRun: (input: { text?: string; receiptId?: string; queuedMessageId?: string; target: CanonicalRunIdentity;
-    coordinator?: typeof memberGuidanceAuthority }) => Promise<boolean>;
-  guideCollaborationMember: (input: ManagedSessionCaller & {
-    workspace: string; target: CanonicalRunIdentity; text: string;
-  }) => Promise<boolean>;
+  guideWorkspaceRun: (input: { text?: string; receiptId?: string; queuedMessageId?: string; target: CanonicalRunIdentity }) => Promise<boolean>;
   clearActiveGuidance: () => void;
   acceptWorkspaceInstruction: (
     input: AcceptWorkspaceInstructionInput,
@@ -1614,7 +1610,6 @@ export interface AppState {
   performMainControl: (input: MainControlRequest) => Promise<Record<string, unknown>>;
   launchWorkspaceSessionTask: (input: ManagedSessionCaller & {
     workspace: string;
-    collaborationMember?: import("../lib/sessionCollaboration").SessionMember;
     sessionId?: number;
     targetEpoch?: string;
     title?: string;
@@ -5120,8 +5115,7 @@ export function normalizeSessionRuntimeSnapshot(
       !markerHasTerminalBoundary;
     if (options?.coldRestore && inspection.owner?.turn.collaboration && !projectionConflict &&
         inspection.owner.turn.workspaceInstructionReceiptId === entry.receipt.receiptId) {
-      // A restored batch is resumed explicitly after reviewing prior receipts.
-      // Do not let a never-started queued /协作 race that manual decision.
+      // Do not auto-dispatch an archived multi-session batch on cold restore.
       restoredAdoptedOwners.push(ownerIdentity);
       continue;
     }
@@ -6414,8 +6408,8 @@ function getSessionRuntimeUiPatch(
   }
   const normalizedRuntime = {
     ...runtime,
-    lockedComposerCommand: runtime.lockedComposerIntent === "plan" && runtime.lockedComposerCommand?.mode === "collaborate"
-      ? null : runtime.lockedComposerCommand ?? null,
+    lockedComposerCommand: runtime.lockedComposerCommand?.mode === "rules" || runtime.lockedComposerCommand?.mode === "grill"
+      ? runtime.lockedComposerCommand : null,
     taskFlow: projectHistory(archiveConsumedReplyOptionsFromTaskFlow(runtime.taskFlow || [])),
     conversationTurns: projectHistory(runtime.conversationTurns),
     agentMessages: projectHistory(runtime.agentMessages),
@@ -8432,7 +8426,6 @@ function enqueueWorkspaceInstructionAdmission<T>(
 const pendingApprovedPlanFollowups = new Map<string, { sessionKey: string; turnId: string }>();
 const pendingPlanReviewDecisions = new Set<string>();
 const pendingQueueActions = new Set<string>();
-const memberGuidanceAuthority = Symbol("member-guidance");
 
 function isCurrentPlanReview(state: AppState, expected: PlanReviewResolutionIdentity): boolean {
   const request = state.activeActionRequest;
@@ -8686,10 +8679,13 @@ const createAppState = (
     });
 
     let memberStops: Promise<void> | undefined;
+    const canceledPermissionWait = pendingPermissionWait(sessionGet().runtimeV2Checkpoints?.[turnId]?.aggregate.run?.identity,
+      Date.now(), getCapsuleLiveActivitySnapshot());
     const cancellationStart = beginSessionCancellation(sessionKey, turnId, async () => {
       if (memberStops) await memberStops;
       if (pendingAdmissions) await pendingAdmissions;
       const result = await commitCanceledTurn({
+        canceledPermissionWait,
         sessionKey,
         scopeKey,
         sessionId: current.currentSessionId,
@@ -8812,7 +8808,6 @@ const createAppState = (
     });
     return true;
   },
-  continueSessionCollaboration: turnId => continueSessionCollaboration(get, turnId),
   recheckCollaborationStop: async turnId => {
     const state = get();
     const key = state.getCurrentSessionKey();
@@ -8821,22 +8816,6 @@ const createAppState = (
     if (!check) return false;
     await check;
     return get().conversationTurns.some(t => t.id === turnId && t.collaboration?.state === "stopped");
-  },
-  enableSessionCollaboration: (sessionKey, turnId) => {
-    const state = get();
-    if (!state.currentWorkspace || state.currentTurnId !== turnId || state.getCurrentSessionKey() !== sessionKey ||
-        state.planLifecycle.sessionKey !== sessionKey || managedCaller(state, sessionKey, turnId) ||
-        planningSessionTurn(state, turnId) ||
-        !state.conversationTurns.some(t => t.id === turnId && !t.runtimeOutcome?.resultKind) ||
-        (!state.isGenerating && state.agentStatus !== "running" && !state.activeActionRequest)) return false;
-    const existing = state.conversationTurns.find(turn => turn.id === turnId)?.collaboration;
-    if (existing && existing.state !== "active") return false;
-    if (!existing) {
-      const batch = newSessionCollaboration(turnId, Date.now());
-      state.updateConversationTurn(turnId, { collaboration: batch });
-      logCollaboration("enabled", { batch, origin: "running" });
-    }
-    return !!activeCollaboration(get(), turnId);
   },
 
   stopGeneration: (options) => {
@@ -9264,63 +9243,20 @@ const createAppState = (
   }),
   selectSubagent: (subagentId) => set({ selectedSubagentId: subagentId }),
   stopSubagent: (subagentId) => {
-    const canceled = cancelSubagentRun(subagentId);
+    const run = projectSubagentRuns(get().runtimeEvents).find(candidate => candidate.id === subagentId);
+    const canceled = !!run && isSubagentActiveStatus(run.status) && cancelSubagentRun(run);
     logStoreEvent("subagent_cancel_requested", { subagentId, controllerFound: canceled });
-    if (canceled) return true;
-    const run = projectSubagentRuns(get().runtimeEvents).find((candidate) => candidate.id === subagentId);
-    if (!run || !isSubagentActiveStatus(run.status)) return false;
-    const timestampMs = Date.now();
-    const error = "SUBAGENT_RUNTIME_CONTROLLER_MISSING: the live controller no longer exists; the stale record was closed.";
-    set((state) => ({
-      runtimeEvents: appendRuntimeEvent(
-        appendRuntimeEvent(state.runtimeEvents, withEventSchema({
-          type: "subagent.updated",
-          threadId: run.threadId,
-          turnId: run.parentTurnId,
-          timestampMs,
-          collaborationTaskId: run.collaborationTaskId,
-          subagentId,
-          runId: run.runId,
-          parentRunId: run.parentRunId,
-          patch: {
-            status: "canceled",
-            updatedAt: timestampMs,
-            completedAt: timestampMs,
-            error,
-            progress: {
-              phase: "done",
-              title: "Stale runtime record closed",
-              completedToolCalls: run.progress?.completedToolCalls || 0,
-            },
-          },
-        })),
-        withEventSchema({
-          type: "subagent.closed",
-          threadId: run.threadId,
-          turnId: run.parentTurnId,
-          timestampMs,
-          collaborationTaskId: run.collaborationTaskId,
-          subagentId,
-          runId: run.runId,
-          parentRunId: run.parentRunId,
-          closedAt: timestampMs,
-          reason: "runtime_controller_missing",
-        }),
-      ),
-    }));
-    logStoreEvent("subagent_cancel_result", {
-      subagentId,
-      result: "stale_record_reconciled",
-    });
-    return false;
+    // The scheduler owns the cancellation receipt and the parent handoff.
+    // A child may already be returning a result when the button is clicked.
+    return canceled;
   },
   stopAllSubagents: () => {
     const activeRuns = projectSubagentRuns(get().runtimeEvents).filter((run) =>
       isSubagentActiveStatus(run.status)
     );
-    activeRuns.forEach((run) => get().stopSubagent(run.id));
-    logStoreEvent("subagent_cancel_all_requested", { count: activeRuns.length });
-    return activeRuns.length;
+    const count = activeRuns.filter(run => get().stopSubagent(run.id)).length;
+    logStoreEvent("subagent_cancel_all_requested", { count });
+    return count;
   },
   dismissEndedSubagents: () => {
     const endedRuns = projectSubagentRuns(get().runtimeEvents).filter((run) =>
@@ -12075,16 +12011,9 @@ const createAppState = (
       pendingPlanReviewDecisions.delete(request.sessionKey);
     }
   },
-  approvePlan: async (approvalChoice, expectedIdentity, collaborate) => {
+  approvePlan: async (approvalChoice, expectedIdentity) => {
     const initial = get();
     const request = initial.activeActionRequest?.kind === "plan_review" ? initial.activeActionRequest : null;
-    if (collaborate !== undefined && (!expectedIdentity || !request || typeof collaborate !== "boolean")) return false;
-    const collaborationChoice = (turn: ConversationTurn) => {
-      if (collaborate === undefined || turn.id !== request?.turnId || turn.collaboration?.assignments.length) return {};
-      const collaboration = collaborate ? turn.collaboration ?? newSessionCollaboration(turn.id, Date.now()) : undefined;
-      if (collaboration) logCollaboration("enabled", { batch: collaboration, origin: "approval" });
-      return { collaboration };
-    };
     if (expectedIdentity && (!request || !isCurrentPlanReview(initial, expectedIdentity))) return false;
     if (request && (pendingPlanReviewDecisions.has(request.sessionKey) || hasQueuedPlanReviewRevision(initial, request) ||
         isPlanCleanupPending(initial.planFileAvailability, request.sessionKey))) return false;
@@ -12201,7 +12130,6 @@ const createAppState = (
                 turn.id === runtimeV2PlanTurnId
                   ? {
                       ...turn,
-                      ...collaborationChoice(turn),
                       status: "executing" as const,
                       summary: current.config.language === "en"
                         ? "The Runtime v2 WorkPlan is approved and sealed as the execution input."
@@ -12617,7 +12545,6 @@ const createAppState = (
               turn.id === approvedTurnId
                 ? {
                     ...turn,
-                    ...collaborationChoice(turn),
                     status: "paused" as const,
                     summary: language === "zh"
                       ? "计划已批准，正在接纳新的执行 Run。"
@@ -13232,32 +13159,13 @@ const createAppState = (
     });
     return true;
   },
-  guideCollaborationMember: async (input) => {
-    const { target, text, callerRun, workspace, callerSessionKey } = input;
-    const current = captureSessionCaller(get, workspace, input);
-    const state = get();
-    if (!callerRun || !current() || managedCaller(state, callerSessionKey, callerRun.turnId)) return false;
-    const parent = isSessionRuntimeActive(state, callerSessionKey) ? state : state.runtimeBySessionKey[callerSessionKey];
-    const batch = parent && activeCollaboration(parent, callerRun.turnId);
-    const order = batch?.assignments.find(a => a.phase === "running" && a.member?.sessionKey === target.sessionKey);
-    if (!order?.member || !sameSessionRun(order.member, target)) return false;
-    const child = state.sessionsByWorkspace[workspace]?.find(s => s.id === order.member?.sessionId);
-    const link = child?.collaborationMember;
-    if (!link || link.taskId !== order.taskId || link.attempt !== order.attempt || link.batchId !== batch?.id ||
-        child?.planLifecycleEpoch !== target.sessionEpoch || child.managedDispatch?.turnId !== target.turnId ||
-        link.parent.sessionKey !== callerSessionKey || !sameSessionRun(link.parent, callerRun)) return false;
-    const bound = bindSessionActions({ sessionKey: target.sessionKey, sessionEpoch: target.sessionEpoch,
-      get, set, pick: pickSessionRuntimePatch, createActions: createAppState });
-    return !!bound && current() && bound.guideWorkspaceRun({ text, target, coordinator: memberGuidanceAuthority });
-  },
-  guideWorkspaceRun: async ({ text, receiptId, queuedMessageId, target, coordinator }) => {
+  guideWorkspaceRun: async ({ text, receiptId, queuedMessageId, target }) => {
     const initial = get();
     const scopeKey = resolveSessionWorkspaceKey(initial.currentWorkspace);
     const sessionId = initial.currentSessionId;
     const sessionKey = resolveSessionRuntimeKey(scopeKey, sessionId);
     if (!sessionKey || sessionKey !== target.sessionKey || pendingQueueActions.has(sessionKey)) return false;
-    if (initial.sessionsByWorkspace[scopeKey]?.some(s => s.id === sessionId && s.collaborationMember) &&
-        coordinator !== memberGuidanceAuthority) return false;
+    if (initial.sessionsByWorkspace[scopeKey]?.some(s => s.id === sessionId && s.collaborationMember)) return false;
     const ingress = selectCurrentTurnIngress(initial);
     if (!ingress.runtimeV2Guidance || ingress.guidancePending || !ingress.guidanceTarget ||
       !isSameCanonicalRunIdentity(ingress.guidanceTarget, target)) return false;
@@ -13441,14 +13349,13 @@ const createAppState = (
       input: text,
       contextMentions,
       attachedFiles,
-      ...(restorePlan ? { lockedComposerIntent: "plan",
-        ...(state.lockedComposerCommand?.mode === "collaborate" && { lockedComposerCommand: null }) } : {}),
+      ...(restorePlan ? { lockedComposerIntent: "plan" } : {}),
     });
     return {
       text,
       images: drafts.flatMap(draft => draft.images ?? []),
       knowledgeReferences: drafts.flatMap(draft => draft.knowledgeReferences ?? []),
-      command: restoreRules ? "rules" : restoreGrill ? "grill" : hints?.sessionCollaboration === true ? "collaborate" : undefined,
+      command: restoreRules ? "rules" : restoreGrill ? "grill" : undefined,
     };
   },
   acceptWorkspaceInstruction: async (input) => {
@@ -14022,16 +13929,6 @@ const createAppState = (
         language,
         blockIds: [userBlockId],
       });
-      const resume = input.collaborationResume;
-      if (resume) {
-        const prior = state.conversationTurns.find(t => t.id === resume.sourceTurn.id);
-        if (!turn.collaboration || !prior || prior.collaboration !== resume.sourceTurn.collaboration ||
-            prior.workspaceInstructionReceiptId !== resume.sourceTurn.workspaceInstructionReceiptId ||
-            state.conversationTurns.some(t => t.collaboration?.previousTurnId === prior.id) ||
-            state.isGenerating || state.abortController || state.activeActionRequest || currentQueue.entries.length ||
-            resume.sessionKey !== sessionKey || resume.sessionEpoch !== admissionEpoch) return {};
-        turn.collaboration = resume.build(turnId, submittedAt);
-      }
       const editedTurnId = instructionSource === "composer" && input.dispatchHints?.fromHistory === true
         ? input.dispatchHints.editedTurnId : undefined;
       const conversationTurns = [...archiveEditedCancellation(state.conversationTurns, editedTurnId), turn];
@@ -14083,13 +13980,6 @@ const createAppState = (
       return { accepted: false, reason: "session_changed", retryable: true };
     }
     const admittedReceipt = receipt as WorkspaceInstructionReceipt;
-    if (input.dispatchHints?.sessionCollaboration === true) {
-      const latest = get();
-      const runtime = isSessionRuntimeActive(latest, sessionKey) ? latest : latest.runtimeBySessionKey[sessionKey];
-      const batch = runtime && activeCollaboration(runtime, admittedReceipt.turnId);
-      if (batch) logCollaboration("enabled", { batch, origin: input.collaborationResume ? "continuation" :
-        instructionSource === "remote_web" ? "mobile" : "composer" });
-    }
 
     const persistOwnerProjection = async (): Promise<"session" | "memory"> => {
       const latest = get();
@@ -15155,7 +15045,7 @@ const createAppState = (
         workspaceInstructionClaim: exactClaim,
         ...(hints.remoteWeb === true ? { remoteWebSubmission: true } : {}),
         ...(head.instruction.source === "managed_session" ||
-            activeCollaboration(state, head.receipt.turnId)?.previousTurnId ? {
+            state.conversationTurns.some(t => t.id === head.receipt.turnId && t.collaboration?.previousTurnId) ? {
           suppressFullAccess: true as const,
           managedLimits: {
             restrictions: normalizeTurnCapabilityRestrictions(hints.inheritedRestrictions),
@@ -16566,7 +16456,6 @@ const createAppState = (
             const intakeRequest = {
               ...request,
               ...(hadFullAccess ? { fullAccess: true } : {}),
-              sessionCollaboration: !!turnId && !!activeCollaboration(state, turnId),
             };
             const intake = previousInvestigation
               ? { ...intakeRequest, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
@@ -17079,6 +16968,8 @@ const createAppState = (
       sessionGet,
       sessionSet,
       initialElapsedSeconds,
+      getPermissionWaitMs: now => turnPermissionWaitMs(
+        sessionGet().runtimeV2Checkpoints?.[turnId]?.aggregate, now, getCapsuleLiveActivitySnapshot()),
     });
 
     void startSubmitAsyncWorkflowRun({
@@ -17207,21 +17098,6 @@ const createAppState = (
         message: "Managed workspace child sessions cannot spawn or message nested child sessions (max recursion depth is 1).",
       };
     }
-    const member = input.collaborationMember;
-    const caller = parseSessionRuntimeKey(cleanCallerKey);
-    const owner = source.sessionsByWorkspace[scopeKey]?.find(s => s.id === caller?.sessionId);
-    if (member) {
-      const runtime = isSessionRuntimeActive(source, cleanCallerKey) ? source : source.runtimeBySessionKey[cleanCallerKey];
-      const batch = runtime?.conversationTurns.find(turn => turn.id === member.parent.turnId)?.collaboration;
-      const order = batch?.assignments.find(item => item.taskId === member.taskId);
-      if (!input.callerRun || !sameSessionRun(input.callerRun, member.parent) || member.parent.sessionKey !== cleanCallerKey ||
-          !owner || owner.planLifecycleEpoch !== member.parent.sessionEpoch || !input.operationId ||
-          batch?.state !== "active" || batch.id !== member.batchId || order?.phase !== "queued" ||
-          order.attempt !== member.attempt || JSON.stringify(order.targets) !== JSON.stringify(member.targets) ||
-          mode !== "analyze" || sessionId != null) {
-        return sessionControlFailure("STALE_ASSIGNMENT", "This order is not active in the coordinating turn.");
-      }
-    }
 
     // A delegated execution has its own objective. The parent only requested
     // dispatch, so neither its acceptance channel nor its permission mode
@@ -17251,7 +17127,7 @@ const createAppState = (
     if (sessionId != null) {
       const numericId = Number(sessionId);
       if (source.sessionsByWorkspace[scopeKey]?.some(s => s.id === numericId && s.collaborationMember)) {
-        return sessionControlFailure("MEMBER_READ_ONLY", "Only the coordinator can assign collaborative work.");
+        return sessionControlFailure("MEMBER_READ_ONLY", "Archived collaboration members are read-only.");
       }
       if (!Number.isSafeInteger(numericId) || numericId <= 0) {
         return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${sessionId} was not found.` };
@@ -17442,11 +17318,10 @@ const createAppState = (
         updatedAtMs: now,
         active: false,
         managedByParentSessionKey: cleanCallerKey || null,
-        ...(member ? { collaborationMember: member } : {}),
         sessionModeAffinity: affinity,
         titleSource: "manual",
         storageStatus: "temporary",
-        recordingDisabled: !state.config.sessionRecordingEnabled || (!!member && owner?.recordingDisabled === true),
+        recordingDisabled: !state.config.sessionRecordingEnabled,
         messages: [],
         runtimeSnapshot: emptySnapshot,
       };
@@ -17572,6 +17447,8 @@ const createAppState = (
       sessionGet,
       sessionSet,
       initialElapsedSeconds: 0,
+      getPermissionWaitMs: now => turnPermissionWaitMs(
+        sessionGet().runtimeV2Checkpoints?.[turnId]?.aggregate, now, getCapsuleLiveActivitySnapshot()),
     });
     const registered = get();
     const sessionRegistered = (registered.sessionsByWorkspace[scopeKey] || []).some(
@@ -17711,19 +17588,15 @@ const createAppState = (
     });
 
     const finish = () => {
-      try {
-        if (admitted) return;
-        elapsedTimer.dispose();
-        if (hasSessionRuntimeOwnership() && sessionGet().currentTurnId === turnId && sessionGet().isGenerating) {
-          sessionSet({ isGenerating: false, agentStatus: "error", abortController: null });
-        }
-        settle(callerCurrent()
-          ? { ...sessionControlFailure("DISPATCH_OUTCOME_UNKNOWN", "Run admission was not confirmed. Inspect the target before retrying."),
-              sessionId: targetSessionId, sessionKey: targetSessionKey, turnId }
-          : staleCaller());
-      } finally {
-        if (member) notifySessionCoordinators();
+      if (admitted) return;
+      elapsedTimer.dispose();
+      if (hasSessionRuntimeOwnership() && sessionGet().currentTurnId === turnId && sessionGet().isGenerating) {
+        sessionSet({ isGenerating: false, agentStatus: "error", abortController: null });
       }
+      settle(callerCurrent()
+        ? { ...sessionControlFailure("DISPATCH_OUTCOME_UNKNOWN", "Run admission was not confirmed. Inspect the target before retrying."),
+            sessionId: targetSessionId, sessionKey: targetSessionKey, turnId }
+        : staleCaller());
     };
     void dispatch.then(finish, finish);
     return admission;
@@ -17871,9 +17744,12 @@ const createAppState = (
       logStoreEvent,
     });
     let memberStops: Promise<void> | undefined;
+    const canceledPermissionWait = pendingPermissionWait(sessionGet().runtimeV2Checkpoints?.[turnId]?.aggregate.run?.identity,
+      Date.now(), getCapsuleLiveActivitySnapshot());
     const cancellationStart = beginSessionCancellation(targetSessionKey, turnId, async () => {
       if (memberStops) await memberStops;
       const result = await commitCanceledTurn({
+        canceledPermissionWait,
         sessionKey: targetSessionKey,
         scopeKey,
         sessionId: numericId,

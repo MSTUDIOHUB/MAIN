@@ -33,7 +33,6 @@ import { RUNTIME_V2_CONTEXT_ANCHOR_PREFIX, hasSentProviderBoundary, upsertRuntim
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { approvedCrossFileUnityCorrectionVersion } from "./executionPlanAuthorization";
 import { resolveApprovedRuntimeV2WorkPlanFromAggregate } from "./workPlanAdapter";
-import { collaborationRole } from "./sessionCollaborationTools";
 import type {
   RuntimeV2ExecutionPortsInput,
 } from "./executionTypes";
@@ -166,8 +165,7 @@ export function recordApprovedPlanContext(
     !!coverage &&
     coverage.missingRequiredValidationIndexes.length === 0 &&
     approved.plan.draft.validations.some(validation => !validation.required);
-  const sessionCollaboration = !!collaborationRole(input);
-  const delegableReadySteps = frontier && !sessionCollaboration
+  const delegableReadySteps = frontier
     ? frontier.steps
         .filter((step) => step.status === "ready" && step.operation !== "preserve")
         .map((step) => ({
@@ -207,7 +205,7 @@ export function recordApprovedPlanContext(
           readyStepIndexes: frontier.readyStepIndexes,
           blockedStepIndexes: frontier.blockedStepIndexes,
           readyMutationTargets: frontier.readyMutationTargets,
-          ...(!sessionCollaboration && { delegableReadySteps }),
+          delegableReadySteps,
           ...(compilerRepairTargets.length > 0 ? { compilerRepairTargets } : {}),
           validationReady: frontier.validationReady && !compileFailed,
           passedChecks: coverage?.passedRequiredValidationIndexes.map(index => `V${index + 1}`),
@@ -227,8 +225,6 @@ export function recordApprovedPlanContext(
           interactionPending ? "Use the listed interaction tool with an in-scope action and observable post-action checks. A screenshot, file size or shell probe cannot substitute for its receipt." : "",
           "If verification is unavailable or the plan conflicts with the requested scope, explain the precise gap and request a decision. Do not repeat failed probes or expand scope.",
         ].filter(Boolean).join(" ") : "All required checks have current receipts."
-        : sessionCollaboration
-        ? "Follow the approved WorkPlan frontier and dependency order."
         : "Follow the approved WorkPlan frontier and dependency order; independent ready steps may execute directly or via bounded implement subagents with exact non-overlapping targets.",
     ].join(" "),
   };

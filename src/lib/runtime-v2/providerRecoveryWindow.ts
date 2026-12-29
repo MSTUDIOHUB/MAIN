@@ -9,6 +9,8 @@ import type {
   RuntimeV2ProviderRecoveryWindow,
 } from "./providerRecovery";
 import { deriveReadOnlyRecoveryWindow } from "./readOnlyProgress";
+import { turnPermissionWaitMs } from "./turnTiming";
+import { deferredWaitResponses } from "./subagentProgress";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
 import { hasRuntimeV2ValidationVerdict } from "./validationAttempt";
 
@@ -114,10 +116,12 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
   let startedAt = 0;
   const novelSequences = runtimeV2NovelExecutionObservationSequences(state);
   const toolCallProgress = providerToolCallProgress(state.events, novelSequences);
+  const deferred = deferredWaitResponses(state.events);
 
   for (let index = state.events.length - 1; index >= 0; index -= 1) {
     const event = state.events[index]!;
     if (event.type === "provider.responded") {
+      if (deferred.has(event.sequence)) continue;
       const requestMode = providerRequestModes.get(event.idempotencyKey) || "";
       const executableProgressRequired =
         requestMode === "execute" || requestMode === "validate";
@@ -184,7 +188,9 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
 
   if (!latestReason || occurrence === 0) return null;
   let waitStart: number | null = null;
-  let waited = 0;
+  // OS prompts occur during execution, after any in-app approval. They
+  // consume no recovery time and cannot reset the failed action count.
+  let waited = turnPermissionWaitMs(state, state.updatedAt, [], startedAt);
   for (const event of state.events) {
     if (event.at < startedAt) continue;
     if (event.type === "run.wait_started") waitStart ??= event.at;

@@ -108,7 +108,9 @@ async fn lan_browser_roundtrip() {
                                 "workspace":{"path":"/demo","name":"LAN-DEMO","available":true},
                                 "workspaces":[],"models":[],"sessionTarget":null,"stopTarget":null,"sessions":[],
                                 "activeSessionId":null,"activeSessionKey":null,"agentStatus":"idle","isGenerating":false,
-                                "canGuide":false,"guidanceTarget":null,"blocks":[],"activeActionRequest":null,
+                                "canGuide":false,"guidanceTarget":null,"activeActionRequest":null,
+                                "blocks":[{"id":1,"type":"agent","visibility":"assistant_final",
+                                    "content":"```present_visual\n<button id=\"go\">Test</button><output id=\"total\">1</output><script>document.getElementById('go').addEventListener('click',()=>{document.getElementById('total').textContent='2'})</script>\n```"}],
                                 "planArtifacts":[],"reasoningVisible":false,"pendingWarning":null,"language":"zh"});
                             assert_eq!(send_phone_payload(&mut inner,snapshot,Some(phone)).unwrap(),1);
                         }

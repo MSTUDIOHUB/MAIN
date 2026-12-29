@@ -152,8 +152,8 @@ test("Plan reading and Capsule review stay legible in light, dark, and black the
   await expect(capsule.getByTestId("plan-review-capsule-approve")).toHaveText("审阅计划");
   const approveBounds = (await capsule.getByTestId("plan-review-capsule-approve").boundingBox())!;
   const adjustBounds = (await capsule.getByTestId("plan-adjust-open").boundingBox())!;
-  expect(Math.abs(approveBounds.width - adjustBounds.width)).toBeLessThan(2);
-  expect(approveBounds.y + approveBounds.height).toBeLessThan(adjustBounds.y);
+  expect(Math.abs(approveBounds.y - adjustBounds.y)).toBeLessThan(2);
+  expect(adjustBounds.x + adjustBounds.width).toBeLessThan(approveBounds.x);
   await expect(page.getByRole("button", { name: "审阅计划", exact: true })).toHaveCount(1);
   await expect(panel.getByTestId("plan-approve-button")).toHaveCount(0);
   await expect(panel.getByTestId("plan-adjust-input")).toHaveCount(0);
@@ -173,6 +173,7 @@ test("Plan reading and Capsule review stay legible in light, dark, and black the
       .toBe(themeMode);
     await expect(panel).toBeVisible();
     await expect(page.getByTestId("plan-adjust-input")).toBeEditable();
+    await expect(panel.locator(".plan-panel-toolbar")).toHaveCSS("border-bottom-width", "0px");
     await expect(capsule.getByTestId("plan-review-capsule-approve")).toBeInViewport();
     await panel.screenshot({ path: testInfo.outputPath(`plan-panel-review-${themeMode}.png`) });
     await capsule.screenshot({ path: testInfo.outputPath(`plan-capsule-${themeMode}.png`) });
@@ -225,18 +226,16 @@ for (const viewportWidth of [900, 1100, 1120] as const) {
   });
 }
 
-test("collaboration is a one-review choice until the current plan is approved", async ({page}) => {
+test("plan review offers only the approved execution without a separate collaboration mode", async ({page}) => {
   await page.goto("/?e2eScenario=plan-flow");
   const open = page.getByTestId("plan-review-capsule-approve");
   const option = page.getByTestId("plan-collaboration-checkbox");
   await open.click();
-  await expect(option).not.toBeChecked();
-  await option.check();
+  await expect(option).toHaveCount(0);
   await page.getByRole("button", {name: "稍后审阅"}).click();
   await expect(page.getByTestId("plan-stage-badge")).toContainText("待审批");
   await open.click();
-  await expect(option).not.toBeChecked();
-  await option.check();
+  await expect(option).toHaveCount(0);
   await page.getByTestId("plan-approve-button").click();
   await expect(page.getByTestId("plan-approval-dialog")).toBeHidden();
 });
@@ -264,7 +263,7 @@ test("plan flow supports save then approve and finish", async ({ page }) => {
   await expect(page.getByTestId("execution-capsule-awaiting-choice")).toHaveCount(0);
   await expect(page.getByTestId("plan-approve-button")).toHaveCount(0);
   await expect(page.getByTestId("plan-reject-button")).toBeVisible();
-  await expect(page.getByTestId("plan-reject-button")).toHaveText("");
+  await expect(page.getByTestId("plan-reject-button")).toHaveText("保留计划并结束");
   await expect(page.getByTestId("plan-reject-delete-button")).toBeHidden();
   await page.getByTestId("plan-review-more").click();
   await expect(page.getByTestId("plan-reject-button")).toBeVisible();

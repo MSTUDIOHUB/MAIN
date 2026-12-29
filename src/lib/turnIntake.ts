@@ -147,16 +147,17 @@ export function buildSubagentDelegationGuidance(input: {
   ) {
     return "";
   }
+  if (input.preference === "preferred" && input.requirement !== "required") {
+    return input.language === "en"
+      ? "MAIN schedules independent subagents. Each checks one goal within its assigned files. The parent verifies external documentation and versions. Continue independent work, use returned evidence and wait only for dependencies." +
+        (input.scope === "execution" ? " Staged edits require an execution contract or approved plan." : " Planning is read-only.")
+      : "MAIN 自动调度独立子任务。每个子任务核对一个目标，范围限于指定文件，父线程核对外部文档和版本。继续推进独立工作，复用交接证据，仅在依赖结果时等待。" +
+        (input.scope === "execution" ? "暂存修改需要实施约定或已批准计划。" : "计划阶段只读。");
+  }
   const availability = input.requirement === "required"
     ? input.language === "en"
       ? "The user explicitly requires delegation for this turn."
       : "用户已明确要求本轮委派工作。"
-    : input.preference === "preferred"
-    ? input.language === "en"
-      ? input.scope === "execution"
-        ? "The user prefers parallel work. A child can investigate files you have not read."
-        : "The user prefers parallel work. Use spawn_subagent early for independent parts."
-      : "用户已开启协作。能并行的独立工作可用 spawn_subagent 委派，子任务可以从未读文件开始。"
     : input.language === "en"
       ? "Collaboration is available for this turn."
       : "本轮允许按需协作。";
@@ -306,16 +307,6 @@ export function buildTurnIntakeContextBlock(input: {
   lines.push("[/user_request]");
   lines.push("[/turn_intake]");
   return lines.join("\n");
-}
-
-/** A restored, not-yet-sent intake may predate the session batch. Project
- * only MAIN's generated header. Keep the request and all appended data. */
-export function withoutSubagentIntakeGuidance(text: string): string {
-  if (!text.startsWith("[turn_intake]\nworkflowMode: ")) return text;
-  const request = text.indexOf("\n[user_request]\n");
-  if (request < 0 || !text.includes("\n[/user_request]\n[/turn_intake]", request)) return text;
-  const header = text.slice(0, request).replace(/^(?:subagentPreference|subagentRequirement|delegation): .*\n/gm, "");
-  return header + text.slice(request);
 }
 
 export function extractPrimaryUserRequestText(text: string): string {

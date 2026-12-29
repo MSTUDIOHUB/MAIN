@@ -42,7 +42,9 @@ export function usePanels(owner: string, canOpenFiles: boolean) {
   const navOnly = nav && !navDocked;
   const files = !navOnly && filesOpen && (single ? focus === "files" : bothDocked || side === "files");
   const chat = single ? focus === "chat" : !nav || navDocked;
-  const tools = !navOnly && toolsOpen && (single ? focus === "tools" : bothDocked || side === "tools");
+  // A navigation drawer can temporarily cover the selected tool in a split layout.
+  const toolsSelected = toolsOpen && (single ? focus === "tools" : bothDocked || side === "tools");
+  const tools = !navOnly && toolsSelected;
   const edges: Edge[] = [];
   if (nav && chat) edges.push("nav");
   if (files && chat) edges.push("files");
@@ -139,7 +141,7 @@ export function usePanels(owner: string, canOpenFiles: boolean) {
     }
   }
   return {
-    root, columns, layout, setLayout, single, focus, choose, toggleNav, nav, navOnly, chat, files, filesOpen, tools,
+    root, columns, layout, setLayout, single, focus, choose, toggleNav, nav, navOnly, chat, files, filesOpen, tools, toolsSelected,
     focused, toggleFocus: () => layout === "focus" ? setLayout("auto") : setMaximized(!maximized),
     divider, reset: () => { setSizes({}); setCollapsed(false); },
     closeFiles: () => closePanel("files"),

@@ -1,5 +1,4 @@
 import type { TurnAggregateV1 } from "./aggregate";
-import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import { requiresUnityCorrection } from "./unityCompilation";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
@@ -10,6 +9,7 @@ import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { latestRuntimeV2WorkspaceChange } from "./validationReceipt";
 import {
   currentPhaseEvents,
+  directInterimCheckMutation,
   hasPendingDirectExecutionWork,
   runtimeV2DirectExecuteReadyForConclusion,
   isRuntimeV2ValidationToolCall,
@@ -64,8 +64,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
   // An interim check of delivered files is useful even with open checklist
   // items. It does not settle those targets or grant authority for the next
   // edit. Explicit contracts and approved plans retain their sequencing.
-  const interimCheck = state.strategy === "execute" && !state.workPlan && !state.sealedWorkPlan &&
-    !contract && !!committedMutation && isSameCanonicalRunIdentity(committedMutation.run, state.run.identity);
+  const interimCheck = directInterimCheckMutation(state, committedMutation, contract);
   const implementationPending = !interimCheck && hasPendingDirectExecutionWork(state);
 
   const pendingMutation = state.pendingToolCalls.some((call) =>
@@ -202,7 +201,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
   if (state.phase === "validating") {
     const validation = latestValidation(phaseEvents);
     if (interimCheck && validation?.passed && hasRuntimeV2ValidationVerdict(validation) &&
-        validation.sequence > committedMutation.sequence && hasPendingDirectExecutionWork(state)) {
+        validation.sequence > interimCheck.sequence && hasPendingDirectExecutionWork(state)) {
       return { from: "validating", to: "acting", reason: "checklist_targets_pending" };
     }
     if (validation && !validation.passed &&

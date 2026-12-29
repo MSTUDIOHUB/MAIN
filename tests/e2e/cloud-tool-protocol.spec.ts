@@ -401,6 +401,9 @@ test("cloud Responses falls back from native tools to the Runtime v2 text envelo
 
 test("Composer shows the latest owned Turn's reported usage separately from its context estimate", async ({ page }, testInfo) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
+  const model = page.locator(".main-conversation-header").getByTestId("model-settings-button");
+  await expect(model).toContainText("云端 · E2E Cloud");
+  await expect(model).toHaveAttribute("title", "e2e-cloud-model");
   const trigger = page.getByTestId("composer-cloud-usage-trigger");
   const tooltip = page.getByTestId("composer-cloud-usage-tooltip");
   const localUsage = page.getByTestId("composer-local-context-usage");
@@ -474,16 +477,41 @@ test("Composer shows the latest owned Turn's reported usage separately from its 
 
   await page.mouse.move(0, 0);
   await page.evaluate(() => (window as any).__CODELY_E2E__?.setActiveProfile?.("local"));
+  await expect(model).not.toHaveAttribute("title", "e2e-cloud-model");
+  await expect(model).toBeVisible();
   await expect(trigger).toHaveCount(0);
   await expect(tooltip).toHaveCount(0);
   await expect(localUsage).toBeVisible();
   await expect(localUsage).toHaveText("");
 
   await page.evaluate(() => (window as any).__CODELY_E2E__?.setActiveProfile?.("cloud"));
-  await page.getByTestId("workspace-new-session").first().click();
+  await expect(model).toHaveAttribute("title", "e2e-cloud-model");
+  await page.getByTestId("sidebar-workspace-more").first().click();
+  await page.getByTestId("workspace-new-session").click();
   await trigger.hover();
   await expect(tooltip).toBeVisible();
   await expect(api).toHaveText(/本轮 API\s*—/);
+});
+
+test("the composer controls cloud thinking without changing the model or draft", async ({ page }) => {
+  await page.goto("/?e2eScenario=cloud-tool-fallback");
+  const model = page.locator(".main-conversation-header").getByTestId("model-settings-button");
+  const input = page.getByTestId("composer-textarea");
+  const toolbar = page.getByTestId("composer-input-toolbar");
+  const trigger = toolbar.getByTestId("composer-reasoning-trigger");
+  await input.fill("保留这条草稿");
+  await trigger.click();
+  const panel = toolbar.getByTestId("composer-reasoning-panel");
+  await panel.getByTestId("composer-reasoning-effort-high").click();
+  await expect(trigger).toHaveText("High");
+  await panel.getByRole("button", { name: "关闭思考" }).click();
+  await expect(panel.getByRole("button", { name: "开启思考" })).toHaveAttribute("aria-pressed", "false");
+  await panel.getByRole("button", { name: "开启思考" }).click();
+  await page.keyboard.press("Escape");
+  await expect(trigger).toHaveText("High");
+  await expect(trigger).toBeFocused();
+  await expect(model).toHaveAttribute("title", "e2e-cloud-model");
+  await expect(input).toHaveValue("保留这条草稿");
 });
 
 test("Composer shows local context figures only when the ring is hovered or focused", async ({ page }, testInfo) => {
@@ -893,8 +921,8 @@ test("workspace-external local file reads request approval before ingesting and 
     });
 
   await page
-    .getByTestId("chat-scroll-container")
-    .getByRole("button", { name: "允许执行" })
+    .getByTestId("execution-capsule-tool-review")
+    .getByRole("button", { name: "批准此请求", exact: true })
     .click();
 
   await expect(
@@ -992,8 +1020,8 @@ test("workspace-external local file read rejection fails without ingesting or re
     });
 
   await page
-    .getByTestId("chat-scroll-container")
-    .getByRole("button", { name: "拒绝" })
+    .getByTestId("execution-capsule-tool-review")
+    .getByRole("button", { name: "拒绝", exact: true })
     .click();
   await expect(
     page

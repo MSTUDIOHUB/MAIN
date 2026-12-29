@@ -1,6 +1,4 @@
 import { mainOperationProgress } from "../../lib/runtime-v2/mainOperationProgress";
-import { COORDINATE_SESSIONS } from "../../lib/sessionCollaboration";
-import { canCoordinate, collaborationRole, memberToolAllowed } from "./sessionCollaborationTools";
 import { managedCaller } from "../managedSessionControl";
 import { MAIN_CONTROL_TOOLS, mainOperationTool } from "../../lib/mainOperations";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
@@ -112,8 +110,8 @@ export function subagentSpawnTool(
     description: [
       implementationSurface
         ? options?.canUnlockImplementation === true
-          ? 'Delegate an independent read or staged edit. You can issue multiple non-overlapping spawn_subagent calls in the same turn up to the free child slots. For a read-only question, pass objective and required_paths (no contract needed). For parallel staged edits on non-overlapping files, first call record_execution_contract to record parent changes and checks (unlisted files stay read-only and do not need preserve; parent-only edits do not need a contract), then pass task_kind="implement", access_mode="write", required_paths (one pending file), implementation_operation, implementation_plan, and parent_work (what you will do on a different file). Join before validation.'
-          : 'Delegate an independent read or staged edit. You can issue multiple non-overlapping spawn_subagent calls in the same turn up to the free child slots. For an edit include task_kind="implement", access_mode="write", required_paths (one pending file), implementation_operation, implementation_plan and parent_work (what you will do on a different file). Join before validation.'
+          ? 'Delegate an independent read or staged edit. You can issue multiple non-overlapping spawn_subagent calls in the same turn up to the free child slots. For a read-only question, pass objective and required_paths (no contract needed). For parallel staged edits on non-overlapping files, first call record_execution_contract to record parent changes and checks (unlisted files stay read-only and do not need preserve; parent-only edits do not need a contract), then pass task_kind="implement", access_mode="write", required_paths (pending files with the same operation), implementation_operation, implementation_plan, and parent_work (what you will do on a different file). Join before validation.'
+          : 'Delegate an independent read or staged edit. You can issue multiple non-overlapping spawn_subagent calls in the same turn up to the free child slots. For an edit include task_kind="implement", access_mode="write", required_paths (pending files with the same operation), implementation_operation, implementation_plan and parent_work (what you will do on a different file). Join before validation.'
         : readDescription,
       requiresProposal
         ? "Pass objective and required_paths, e.g. a dependency check on another component."
@@ -150,12 +148,12 @@ function runtimeV2CollaborationProviderToolNames(input: {
     return names;
   }
   if (input.command.payload.collaborationAllowed !== true) return names;
-  if (collaborationRole(input.ports)) {
-    if (active.length) names.add("wait_subagents");
-    return names;
-  }
   const hasWorkspace = !!String(input.ports.context.runWorkspace || "").trim();
   if (mode === "chat" || !hasWorkspace || isChatContext(input.ports)) {
+    return names;
+  }
+  if (input.command.payload.automaticDelegation === true) {
+    if (active.length || input.command.payload.settledSubagentCount) names.add("wait_subagents");
     return names;
   }
   const freshProposalDuringRecovery = input.actionWindow && input.command.payload.modelDelegationAllowed === true;
@@ -230,7 +228,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const hasContractCandidate = !investigationOnly && input.available.some(tool => tool.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME);
   const canDelegateDirectExecuteWrites =
     (mode === "execute" || mode === "validate") &&
-    collaboration.has("spawn_subagent") &&
+    (collaboration.has("spawn_subagent") || input.command.payload.automaticDelegation === true) &&
     hasWorkspace &&
     hasMutationCandidate &&
     hasContractCandidate &&
@@ -240,6 +238,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     (
       Boolean(contract) ||
       (!proposal && aggregate.subagentRequirement === "required") ||
+      (proposal && aggregate.subagentRequirement === "optional" && input.command.payload.collaborationAllowed === true) ||
       input.command.payload.collaborationPreferred === true
     );
   const canDelegateApprovedPlanWrites =
@@ -287,11 +286,11 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       collaboration.has("wait_subagents")
     );
   }
+  // The scheduler opens wait_subagents only after the first admission.
+  // Keep it out of the fixed core on both read and execution requests.
+  const autoWait = input.command.payload.automaticDelegation === true && collaboration.has("wait_subagents");
+  const coreCollaboration = autoWait ? [] : collaboration;
   if (mode === "analyze") {
-    if (collaborationRole(input.ports) === "member") {
-      return available.filter(tool => memberToolAllowed(tool.function.name) &&
-        input.capabilityRegistry?.tools[tool.function.name]?.source === "built_in");
-    }
     const readCandidates = !hasWorkspace
       ? input.available.filter((definition) => {
           const name = definition.function.name;
@@ -317,9 +316,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     return input.discovery ? readCandidates : filterToCoreAndUnlockedTools(readCandidates, {
       sessionKey,
       prompt: objectiveText,
+      appendAfterCore: autoWait ? ["wait_subagents"] : [],
       // Runtime admission already checked collaboration, capacity and runway.
       // Tool discovery must not hide that admitted capability from this request.
-      alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ...globalNetworkTools, ...activeKnowledgeTools, ...visibleObservations,
+      alwaysInclude: new Set([...coreCollaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ...globalNetworkTools, ...activeKnowledgeTools, ...visibleObservations,
         ...(hasWorkspace && !input.ports.context.turnInputContextSignals?.mentionedFilePaths?.length &&
             !input.ports.context.turnInputContextSignals?.attachedFilePaths?.length ? ["get_project_skeleton"] : [])]),
     });
@@ -353,8 +353,6 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const managed = sessionKey && aggregate && managedCaller(input.ports.get(), sessionKey, aggregate.turn.turnId);
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
-    if (name === COORDINATE_SESSIONS) return !managed && canCoordinate(input.ports);
-    if (WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name) && collaborationRole(input.ports)) return false;
     if (managed && MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(name)) return false;
     if (requestedControls.length && !supportsMainOperation(requestedControls, name, launched)) return false;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
@@ -422,7 +420,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ASK_USER_QUESTIONS, ...planTools,
+    alwaysInclude: new Set([...coreCollaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ASK_USER_QUESTIONS, ...planTools,
       ...(contract || canDelegateDirectExecuteWrites ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(!investigationOnly && requestedControls.length
         ? [...requestedControls.map(goal => mainOperationTool(goal.operation)), "list_workspace_sessions", "inspect_main",
@@ -434,11 +432,11 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ...(!deferMcpActivation && executeCandidates.some(tool => tool.function.name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) ? [ENABLE_UNITY_OFFICIAL_MCP_TOOL] : []),
       ...(unitySceneApproved ? [UNITY_CREATE_SCENE_TOOL] : [])]),
     appendAfterCore: new Set([
+      ...(autoWait ? ["wait_subagents"] : []),
       ...capabilityBrowserTools,
       ...(hasReadCommandOutput ? [READ_COMMAND_OUTPUT] : []),
       ...(hasWaitCommandJob ? [WAIT_COMMAND_JOB] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
-      COORDINATE_SESSIONS,
     ]),
   });
   // A pause creates a fresh live state on resume. Preserve the original
@@ -460,9 +458,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         tool => tool.function.name === name && !selected.includes(tool),
       );
       const hints = [
-        deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && (collaborationRole(input.ports)
-          ? "record_execution_contract defines expected changes and validation checks"
-          : "record_execution_contract defines checks and changes for staged delegation"),
+        deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && "record_execution_contract defines checks and changes for staged delegation",
         deferred("main_new_session") && "inspect_main and main_* control MAIN conversations, preferences, models, panels and installed tools",
         deferred("create_workspace_session") && "create_workspace_session/send_workspace_session_message/cancel_workspace_session/list_workspace_sessions create and manage independent parallel workspace sessions in MAIN",
         deferred(CREATE_SKILL_TOOL_NAME) && "create_skill saves a reusable MAIN skill",

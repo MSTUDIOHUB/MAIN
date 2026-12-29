@@ -29,7 +29,12 @@ function engineLogos(): Plugin {
 export default defineConfig({
   base: "./",
   plugins: [react(), engineLogos()],
-  resolve: { dedupe: ["react", "react-dom"] },
+  resolve: {
+    dedupe: ["react", "react-dom"],
+    // The phone can load a same-origin worker. Keep blob workers out of the LAN policy.
+    alias: { "./visualizeWorker?worker&inline": path.resolve(__dirname, "../src/components/canvas/visualizeWorker.ts") + "?worker" },
+  },
+  worker: { rollupOptions: { output: { inlineDynamicImports: true } } },
   server: { fs: { allow: [__dirname, path.resolve(__dirname, "../src")] } },
   build: {
     outDir: path.resolve(__dirname, "../cloud-gateway/remote-relay/public"),

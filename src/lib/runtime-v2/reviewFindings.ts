@@ -256,6 +256,11 @@ export function deriveRuntimeV2ReviewDispositionLedger(
     const reportedAtSequence = completedEvent?.sequence ?? 0;
     job.report.findings.forEach((rawFinding, index) => {
       const finding = rawFinding as FindingWithMetadata;
+      // A scheduler-selected reader may return suggestions based solely on
+      // inherited context. They have no independent child finding to settle.
+      if (job.proactiveKey && !job.sourceToolCallId && !job.scheduleOrigin &&
+          completedEvent?.inheritedEvidence?.length &&
+          !completedEvent.evidence.some(item => finding.evidenceIds.includes(item.id))) return;
       const findingId = finding.id?.trim() || `${job.id}:f${index + 1}`;
       const targetPaths = extractFindingTargets({
         finding,

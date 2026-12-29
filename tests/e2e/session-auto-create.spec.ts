@@ -248,7 +248,8 @@ test("manual project session starts as a top temporary row and never becomes Mis
     page.locator('[data-testid^="session-item-"]').first().locator(".sidebar-session-title"),
   ).toHaveText("Older Project Session");
 
-  await page.getByTestId("workspace-new-session").first().click();
+  await page.getByTestId("sidebar-workspace-more").first().click();
+  await page.getByTestId("workspace-new-session").click();
 
   const firstSessionTitle = page.locator('[data-testid^="session-item-"]').first().locator(".sidebar-session-title");
   await expect(firstSessionTitle).toHaveText("新聊天");

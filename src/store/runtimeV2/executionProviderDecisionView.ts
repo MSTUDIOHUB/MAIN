@@ -35,7 +35,10 @@ import {
   transcriptToolGroupMessages,
 } from "./executionProviderDecisionSources";
 
-export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions;
+export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions & {
+  readonly workspace?: string;
+  readonly pendingTargetPaths?: readonly string[];
+};
 
 const EXECUTE_COMPACTION_HYSTERESIS_MIN_BUDGET = 8_192;
 const EXECUTE_COMPACTION_RECLAIM_RATIO = 0.72;
@@ -334,11 +337,9 @@ function projectRuntimeV2Decision(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
   options: RuntimeV2DecisionViewOptions & {
-    workspace?: string;
     retainFrontierReplays?: boolean;
     retainEarlierSources?: boolean;
     retainKnowledge?: boolean;
-    pendingTargetPaths?: readonly string[];
     diagnosticSourceHints?: readonly { target: string; line: number }[];
   } = {},
 ) {

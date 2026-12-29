@@ -153,6 +153,28 @@
   background: color-mix(in srgb, var(--surface-2) 32%, transparent);
 }
 [data-theme="light"] .sa-detail { background: transparent; }
+.sa-guidance {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 10px;
+  align-items: center;
+  padding: 10px 14px;
+  border-top: 1px solid var(--surface-border-soft);
+}
+.sa-guidance textarea {
+  resize: vertical;
+  max-height: 8em;
+  padding: 6px 9px;
+  color: inherit;
+  background: var(--surface-2);
+  border: 1px solid var(--surface-border-soft);
+  border-radius: 8px;
+  font: inherit;
+}
+.sa-guidance textarea:focus-visible { outline: 1px solid var(--sa-accent); }
+.sa-guidance button { background: var(--sa-tint); color: var(--sa-accent); border-radius: 6px; padding: 6px 9px; }
+.sa-guidance button:disabled { opacity: .5; cursor: default; }
+.sa-guidance span { grid-column: 1 / -1; font-size: 12px; color: var(--surface-text-muted); }
 .sa-toolbar {
   flex: none;
   height: 45px;

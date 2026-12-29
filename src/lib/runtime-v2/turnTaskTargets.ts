@@ -4,7 +4,7 @@ import { scheduledCommandsByKey } from "./executionContract";
 import { normalizeRuntimeV2FileIdentity as identity } from "./fileIdentity";
 import type { RuntimeV2TurnTaskItem } from "./turnTaskTypes";
 import { comparableMutationVersion, isRuntimeV2FileVersion, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
-import { isRuntimeV2UnexecutedToolReceipt, runtimeV2ObservedWorkspaceVersions } from "./toolReceipt";
+import { isRuntimeV2UnexecutedToolReceipt, runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "./toolReceipt";
 
 const byState = new WeakMap<TurnAggregateV1, ReturnType<typeof buildSourceIndex>>();
 export function taskSourceIndex(state: TurnAggregateV1) {
@@ -26,10 +26,16 @@ function buildSourceIndex(state: TurnAggregateV1) {
   // Historical inspection remains true after an edit, but an unchanged
   // decision is valid only for the latest observed version of that file.
   const currentReads = new Map<string, string>();
+  // Narrower than historical inspection coverage. Only the current attempt's
+  // own, still current file reads can supply evidence for a subagent.
+  const currentRunReads = new Set<string>();
   const writes = new Set(runtimeV2WorkspaceChangeReceipts(state));
   const observe = (target: string, version: string | null) => {
     const path = identity(target, workspace);
-    if (path && currentReads.get(path) !== comparableMutationVersion(version)) currentReads.delete(path);
+    if (path && currentReads.get(path) !== comparableMutationVersion(version)) {
+      currentReads.delete(path);
+      currentRunReads.delete(path);
+    }
   };
   for (const event of state.events) {
     if (event.type === "observation.recorded" && event.evidence.kind === "source" &&
@@ -38,9 +44,16 @@ function buildSourceIndex(state: TurnAggregateV1) {
       for (const item of event.evidence) if (item.kind === "mutation") observe(item.target, item.version);
     }
     if (event.type !== "tool.completed" || event.receiptOrigin === "replayed" || isRuntimeV2UnexecutedToolReceipt(event)) continue;
+    const command = commands.get(event.idempotencyKey);
+    if (currentRunReads.size && runtimeV2ToolMayChangeWorkspace(command, event)) {
+      const unchanged = new Map(event.verifiedUnchangedWorkspaceVersions?.map(item =>
+        [identity(item.target, workspace), comparableMutationVersion(item.version)]));
+      for (const path of currentRunReads) {
+        if (unchanged.get(path) !== currentReads.get(path)) currentRunReads.delete(path);
+      }
+    }
     for (const item of runtimeV2ObservedWorkspaceVersions(event)) observe(item.target, item.version);
     if (event.status !== "succeeded") continue;
-    const command = commands.get(event.idempotencyKey);
     const payload = command?.payload;
     if (payload?.toolName !== "read_file" && payload?.toolName !== "list_directory") continue;
     const path = identity((payload.arguments as { path?: string } | undefined)?.path, workspace);
@@ -53,14 +66,13 @@ function buildSourceIndex(state: TurnAggregateV1) {
       identity(item.target, workspace) === path);
     const version = comparableMutationVersion(read?.version);
     if (!version) continue;
-    if (version === "deleted") {
-      currentReads.delete(path);
-      continue;
-    }
+    observe(path, version);
+    if (version === "deleted") continue;
     currentReads.set(path, version);
     if (state.run && command?.run && isSameCanonicalRunIdentity(event.run, state.run.identity) &&
         isSameCanonicalRunIdentity(command.run, event.run) && typeof payload.toolCallId === "string") {
       readCalls.set(payload.toolCallId, event.sequence);
+      if (command.kind === "execute_tool") currentRunReads.add(path);
     }
     if (sources.has(path)) continue;
     sources.add(path);
@@ -69,7 +81,7 @@ function buildSourceIndex(state: TurnAggregateV1) {
       directories.set(prefix, (directories.get(prefix) || 0) + 1);
     }
   }
-  return { sources, currentReads, directories, readCalls };
+  return { sources, currentReads, currentRunReads, directories, readCalls };
 }
 
 export type TaskSourceIndex = ReturnType<typeof taskSourceIndex>;
@@ -93,7 +105,7 @@ export function inspectionCoverage(task: RuntimeV2TurnTaskItem, index: TaskSourc
     }
   }
   return {
-    unread, openScopes, inspected: inspectedFiles.size,
+    fileTargets, unread, openScopes, inspected: inspectedFiles.size,
     complete: !!fileTargets.size && !unread.length && !openScopes.length,
   };
 }

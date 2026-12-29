@@ -1,34 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import ts from "typescript";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
-
-const load = createTsModuleLoader();
-
-function loadCollaboration(mocks) {
-  const fileName = path.resolve(
-    "src/store/runtimeV2/planCollaboration.ts",
-  );
-  const output = ts.transpileModule(fs.readFileSync(fileName, "utf8"), {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2020,
-    },
-    fileName,
-  }).outputText;
-  const module = { exports: {} };
-  new Function("exports", "module", "require", output)(
-    module.exports,
-    module,
-    (specifier) => {
-      assert.ok(mocks.has(specifier), `Unexpected dependency: ${specifier}`);
-      return mocks.get(specifier);
-    },
-  );
-  return module.exports;
-}
 
 function restoreCompletedChild() {
   const summary = `${"Summary context. ".repeat(450)}SUMMARY_TAIL`;
@@ -40,7 +12,7 @@ function restoreCompletedChild() {
     version: "child-observation-version",
   };
   const events = [{
-    type: "subagent.completed",
+    type: "subagent.completed", run: { runId: "parent-run" }, sequence: 1,
     status: "completed",
     jobId: "report-child",
     evidence: [childEvidence],
@@ -52,25 +24,16 @@ function restoreCompletedChild() {
     },
   }];
   const anchors = new Map();
-  const { createRuntimeV2PlanCollaboration } = loadCollaboration(new Map([
-    ["../../lib/runtime-v2", {}],
-    ["../../lib/subagents", {}],
-    ["./executionSubagentHandoff", load("src/store/runtimeV2/executionSubagentHandoff.ts")],
-    ["./executionSchedulerPort", {
-      createRuntimeV2SchedulerPort: () => ({}),
-    }],
-    ["./executionProviderHistory", {
-      upsertRuntimeV2ContextAnchor: (_live, anchor) => {
-        anchors.set(anchor.key, anchor.content);
-      },
-    }],
-    ["./executionTypes", {
-      createRuntimeV2LiveExecutionState: () => ({}),
-    }],
-    ["./proactiveSubagents", {}],
-    ["./sessionCollaborationTools", { collaborationRole: () => undefined }],
-    ["./planQuestionTool", {}],
-  ]));
+  const load = createTsModuleLoader({
+    "./executionSchedulerPort": { createRuntimeV2SchedulerPort: () => ({}) },
+    "./executionProviderHistory": {
+      upsertRuntimeV2ContextAnchor: (_live, anchor) => anchors.set(anchor.key, anchor.content),
+    },
+    "./executionTypes": { createRuntimeV2LiveExecutionState: () => ({}) },
+    "./proactiveSubagents": {},
+    "./planQuestionTool": {},
+  });
+  const { createRuntimeV2PlanCollaboration } = load("src/store/runtimeV2/planCollaboration.ts");
   const evidence = [];
   const evidenceContents = new Map();
   const collaboration = createRuntimeV2PlanCollaboration({
@@ -79,7 +42,7 @@ function restoreCompletedChild() {
       snapshot: () => ({
         events,
         subagents: [{
-          id: "report-child",
+          id: "report-child", parentRunId: "parent-run",
           scopeKey: "source-owner",
           allowedPaths: ["src/owner.ts"],
         }],

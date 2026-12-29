@@ -135,13 +135,11 @@ const MIN_CENTER_WIDTH = 368;
 const MIN_SIDEBAR_WIDTH = 220;
 const MIN_RIGHT_PANEL_WIDTH = 340;
 const MIN_FILE_PANEL_WIDTH = 260;
-const RIGHT_DIVIDER_WIDTH = 4;
 const DOCKED_PANELS_MIN_WIDTH = 1220;
 
 // Both dragging and window resize must allow the file panel to yield space down to its minimum.
-function availableSidePanelWidth(windowWidth: number, filesDocked: boolean, rightDocked: boolean) {
-  return windowWidth - MIN_CENTER_WIDTH - (filesDocked ? MIN_FILE_PANEL_WIDTH : 0)
-    - (rightDocked ? RIGHT_DIVIDER_WIDTH : 0);
+function availableSidePanelWidth(windowWidth: number, filesDocked: boolean) {
+  return windowWidth - MIN_CENTER_WIDTH - (filesDocked ? MIN_FILE_PANEL_WIDTH : 0);
 }
 
 function normalizeStoredRightPanelTab(value: unknown): RightPanelTab {
@@ -1523,7 +1521,14 @@ export default function App() {
   // ── Layout State ──────────────────────────────────────────────────────
   const rightPanelWidth = useAppStore((s) => s.rightPanelWidth);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
-  const activeSidebarWidth = canvasMode ? CANVAS_SIDEBAR_WIDTH : sidebarWidth;
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const activeSidebarWidth = canvasMode ? CANVAS_SIDEBAR_WIDTH : sidebarCollapsed ? 0 : sidebarWidth;
+  const toggleSidebar = () => {
+    setSidebarCollapsed(!sidebarCollapsed);
+    requestAnimationFrame(() => layoutRef.current?.querySelector<HTMLButtonElement>(
+      sidebarCollapsed ? '[data-testid="collapse-sidebar"]' : '[data-testid="expand-sidebar"]',
+    )?.focus({ preventScroll: true }));
+  };
   const isViewingFile = useAppStore((s) => !!s.fileViewerPath);
   const setRightPanelWidth = useAppStore((s) => s.setRightPanelWidth);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
@@ -4033,12 +4038,12 @@ export default function App() {
     // CSS may have constrained a saved width or chosen a wider initial code preview.
     const startWidth = Math.round(element.getBoundingClientRect().width);
     const docked = !canvasMode && window.innerWidth >= DOCKED_PANELS_MIN_WIDTH;
-    const panelSpace = availableSidePanelWidth(window.innerWidth, docked && isFilePanelVisible, docked && isRightPanelVisible);
+    const panelSpace = availableSidePanelWidth(window.innerWidth, docked && isFilePanelVisible);
     const minimum = panel === "sidebar" ? MIN_SIDEBAR_WIDTH
       : panel === "right" ? MIN_RIGHT_PANEL_WIDTH
       : canvasMode && !isViewingFile ? 230 : MIN_FILE_PANEL_WIDTH;
     const maximum = panel === "sidebar" ? Math.min(450, panelSpace - (docked && isRightPanelVisible ? state.rightPanelWidth : 0))
-      : panel === "right" ? panelSpace - state.sidebarWidth
+      : panel === "right" ? panelSpace - activeSidebarWidth
       : isViewingFile ? Infinity : 520;
     const startX = event.clientX;
     let pointerX = startX;
@@ -4084,7 +4089,7 @@ export default function App() {
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", finish);
     window.addEventListener("blur", finish);
-  }, [canvasMode, isFilePanelVisible, isRightPanelVisible, isViewingFile]);
+  }, [activeSidebarWidth, canvasMode, isFilePanelVisible, isRightPanelVisible, isViewingFile]);
   useEffect(() => () => cancelPanelResizeRef.current?.(), [activeSessionKey, canvasMode, isFilePanelVisible, isViewingFile, isRightPanelVisible]);
 
   const sidebarWidthRef = useRef(activeSidebarWidth);
@@ -4275,10 +4280,10 @@ export default function App() {
         if (nextSidebar !== sidebarWidth) setSidebarWidth(nextSidebar);
         return;
       }
-      const panelSpace = availableSidePanelWidth(totalWidth, isFilePanelVisible, isRightPanelVisible);
+      const panelSpace = availableSidePanelWidth(totalWidth, isFilePanelVisible);
       const nextSidebarMax = Math.max(MIN_SIDEBAR_WIDTH, panelSpace - (isRightPanelVisible ? MIN_RIGHT_PANEL_WIDTH : 0));
-      const nextSidebar = Math.min(sidebarWidth, nextSidebarMax);
-      if (nextSidebar !== sidebarWidth) {
+      const nextSidebar = Math.min(activeSidebarWidth, nextSidebarMax);
+      if (nextSidebar !== activeSidebarWidth) {
         setSidebarWidth(nextSidebar);
       }
 
@@ -4299,6 +4304,7 @@ export default function App() {
     setRightPanelWidth,
     setSidebarWidth,
     sidebarWidth,
+    activeSidebarWidth,
   ]);
 
   useEffect(() => {
@@ -4433,6 +4439,7 @@ export default function App() {
     <div
       ref={layoutRef}
       data-workbench-surface={canvasMode ? "canvas" : "main"}
+      data-os={navigator.platform.startsWith("Mac") ? "mac" : undefined}
       data-canvas-focused={focused || undefined}
       className="flex h-screen w-full bg-[#000000] text-[#e4e4e7] font-sans text-sm overflow-hidden md:flex-row flex-col relative"
       style={canvasMode ? {
@@ -4458,7 +4465,9 @@ export default function App() {
         globalSessions={globalSessions}
         currentSessionId={currentSessionId}
         activeSessionByWorkspace={activeSessionByWorkspace}
-        sidebarWidth={activeSidebarWidth}
+        sidebarWidth={canvasMode ? activeSidebarWidth : sidebarWidth}
+        collapsed={sidebarCollapsed}
+        onCollapse={toggleSidebar}
         canvasMode={canvasMode}
         canvasLibrary={canvasMode && <CanvasLibraryButton
           key={activeSessionScope} library={canvas.library} language={canvasLanguage}
@@ -4493,6 +4502,7 @@ export default function App() {
         isForkingSession={isForkingSession}
       />
       <ChatArea
+        onExpandSidebar={sidebarCollapsed && !canvasMode ? toggleSidebar : undefined}
         taskFlow={taskFlow}
         t={t}
         config={config}

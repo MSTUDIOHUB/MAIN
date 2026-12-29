@@ -130,12 +130,14 @@ export async function requestPlanModel(input: {
   const activeSubagents = Array.isArray(input.collaboration.activeSubagents) ? input.collaboration.activeSubagents : [];
   const remainingSubagentCapacity = Math.max(0, Math.floor(Number(input.collaboration.remainingSubagentCapacity) || 0));
   const collaborationAllowed = input.collaboration.collaborationAllowed === true;
-  const delegation = planDelegationOffer(input.ledger.snapshot(), input.run.runId, input.collaboration, input.context.phaseLanguage);
+  const delegation = planDelegationOffer(input.ledger.snapshot(), input.run.runId, input.collaboration);
   const planTools = selectPlanModelTools({
     submissionStage,
     submissionRepairPending: input.submissionRepairPending,
     collaborationAllowed,
     requiresProposal: input.collaboration.collaborationRequiresProposal === true,
+    automaticWait: input.collaboration.automaticDelegation === true &&
+      (activeSubagents.length > 0 || Number(input.collaboration.settledSubagentCount) > 0),
     spawnAllowed: delegation.spawnAllowed && !structuredResponse && !input.compactRecovery &&
       !input.submissionRepairPending && !input.validationRepair && !input.validationDiscoveryFocus,
     collaborationRequired,

@@ -1091,6 +1091,8 @@ async function runProductionPlanScenario(
       return streamCompletion(...args);
     } }],
     ["../../lib/modelLaneCoordinator", {
+      ensureFreshModelLaneMemorySnapshot: async () => undefined,
+      promoteModelLaneSubagentDependency() {},
       acquireModelLane: options.acquireModelLane || (async () => ({
         markFirstToken() {},
         reportFailure() {},
@@ -1111,7 +1113,7 @@ async function runProductionPlanScenario(
         },
     }],
     ["../../lib/toolExecutor", { executeTool: toolExecution }],
-    ["../../lib/ipc", { ...revision?.ipc, savePlanDocument: async input => {
+    ["../../lib/ipc", { readFileWindow: options.readFileWindow, ...revision?.ipc, savePlanDocument: async input => {
       savedDocuments.push(input);
       if (options.saveDocument) return options.saveDocument(input, savedDocuments.length);
       return { owner: input.owner, documentId: input.documentId, revision: 1,
@@ -1565,7 +1567,7 @@ test("Plan admission selects Runtime v2 and the production runner owns the Plan 
   assert.doesNotMatch(planRunner, /PLAN_MODEL_DEADLINE_MS/);
 });
 
-test("preferred Plan offers delegation without requiring the model to use it", async () => {
+test("preferred Plan keeps a single scope with the parent and never advertises manual dispatch", async () => {
   const requests = [];
   let round = 0;
   const result = await runProductionPlanScenario(
@@ -1646,9 +1648,9 @@ test("preferred Plan offers delegation without requiring the model to use it", a
   const firstToolNames = requests[0].tools.map((tool) => tool.function.name);
   assert.deepEqual(firstToolNames, [
     "read_file",
-    "spawn_subagent",
     "submit_runtime_v2_work_plan",
   ]);
+  assert.ok(requests.every(request => !request.tools.some(tool => tool.function.name === "spawn_subagent")));
   assert.equal(requests[0].requestOptions.toolChoice, "required");
   const opened = result.logs.find((entry) =>
     entry.eventName === "runtime_v2_plan_provider_request_opened"
@@ -2971,7 +2973,7 @@ test("Plan applies child handoff only from a sealed WorkPlan basis, not a reject
   assert.notEqual(applied[0].sourceEventId, rejectedProviderResult.eventId);
 });
 
-test("Plan withholds new spawn below the shared child runway while preserving active wait", async () => {
+test("allowed Plan withholds new spawn below the shared child runway while preserving active wait", async () => {
   const originalNow = Date.now;
   const firstRestored = planningCheckpointWithActiveChild(true);
   const runStartedAt = firstRestored.checkpoint.aggregate.events.find((entry) =>
@@ -3032,7 +3034,7 @@ test("Plan withholds new spawn below the shared child runway while preserving ac
       {
         initialCheckpoint: firstRestored.checkpoint,
         turnInputContextSignals: {
-          subagentPreference: "preferred",
+          subagentPreference: "allowed",
           subagentRequirement: "optional",
         },
         subagentCapacityPolicy: {
@@ -3122,7 +3124,7 @@ test("Plan withholds new spawn below the shared child runway while preserving ac
       {
         initialCheckpoint: secondRestored.checkpoint,
         turnInputContextSignals: {
-          subagentPreference: "preferred",
+          subagentPreference: "allowed",
           subagentRequirement: "optional",
         },
         subagentCapacityPolicy: {
@@ -6574,8 +6576,8 @@ test("Plan adjustment carries exact prior answers from a rejected review into a 
   assert.equal(unrelated.checkpoint.aggregate.events[0].planRevisionSource, undefined);
 });
 
-const preferredPlanningDelegation = {
-  turnInputContextSignals: { subagentPreference: "preferred" },
+const allowedPlanningDelegation = {
+  turnInputContextSignals: { subagentPreference: "allowed", subagentRequirement: "optional" },
   subagentCapacityPolicy: { maxActiveRequests: 1, modelRequestMode: "parallel" },
   projectBaselineContext: { kind: "project_baseline_context", workspace: { canonicalPath: turn.workspaceKey },
     fingerprints: { overall: "fixture" }, anchors: [{ path: "package.json", kind: "manifest" }],
@@ -6583,13 +6585,121 @@ const preferredPlanningDelegation = {
 };
 
 async function versionedPlanFixtureTool(name, args) {
-  const text = await planFixtureTool(name, args);
+  const text = name === "read_file" && args.path === "package.json"
+    ? JSON.stringify({ name: "plan-fixture", scripts: {} }, null, 2) : await planFixtureTool(name, args);
   if (name !== "read_file" || args.__raw) return text;
-  const { ensureVersionedReadFileResultForModel } = loadTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
-  return ensureVersionedReadFileResultForModel(args.path, text, `sha256-${createHash("sha256").update(text).digest("hex")}`);
+  const { formatReadFileWindowForModel, ensureVersionedReadFileResultForModel } = loadTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
+  const window = formatReadFileWindowForModel(args.path, text, args);
+  return ensureVersionedReadFileResultForModel(args.path, window, `sha256-${createHash("sha256").update(text).digest("hex")}`);
 }
 
-test("production Plan permits a model-selected investigation before any parent source receipt", { timeout: 30_000 }, async () => {
+for (const missingWindow of [false, true]) test(
+  "preferred Plan schedules after independent source receipts and seals one proposal with " +
+    (missingWindow ? "a new child observation" : "inherited advice only"), { timeout: 30_000 }, async () => {
+  const parents = [];
+  const children = [];
+  let release;
+  const parentContinued = new Promise(resolve => { release = resolve; });
+  const result = await runProductionPlanScenario(async (messages, _settings, callbacks, _signal, tools) => {
+    const transcript = messages.map(message => message.content).join("\n");
+    const names = tools.map(tool => tool.function.name);
+    if (transcript.includes("You are a read-only child")) {
+      children.push({ transcript, names, previousParentRequests: parents.length });
+      callbacks.onLifecycle?.({ phase: "model_progress", chunkCount: 1, byteCount: 10 });
+      await parentContinued;
+      if (missingWindow && children.length === 1) return planProviderReply("child-section", "read_file", {
+        path: "package.json", start_line: 3,
+      });
+      const citation = missingWindow ? transcript.match(/child:[0-9a-f]{32}:E\d+/)?.[0] : transcript.match(/parent:E\d+/)?.[0];
+      const content = `The package.json manifest lacks a test script [${citation}].`;
+      return { content, semanticContent: content, actionableContent: content, toolCalls: [], usage: {} };
+    }
+    parents.push({ transcript, names });
+    if (parents.length === 1) return planProviderReply("owner", "read_file", { path: "src/main.js" });
+    if (parents.length === 2) return planProviderReply("manifest", "read_file", {
+      path: "package.json", ...(missingWindow && { end_line: 2 }),
+    });
+    release();
+    if (parents.length === 3) return planProviderReply("parallel", "read_file", { path: "src/other.js" });
+    const plan = simplePlanSubmission();
+    const observation = transcript.match(/child:[0-9a-f]{32}:E\d+/)?.[0];
+    if (observation) plan.changes[0].basis = [observation];
+    return planProviderReply("finish", "submit_runtime_v2_work_plan", plan);
+  }, versionedPlanFixtureTool, {
+    ...allowedPlanningDelegation,
+    turnInputContextSignals: { subagentPreference: "preferred", subagentRequirement: "optional" },
+    initialCheckpoint: planningCheckpointWithRequirement("optional"),
+    readFileWindow: async path => {
+      const content = await versionedPlanFixtureTool("read_file", { path, __raw: true });
+      return { path, contentVersion: "sha256-" + createHash("sha256").update(content).digest("hex") };
+    },
+  });
+  const { events, subagents, phase } = result.checkpoint.aggregate;
+  const scheduled = events.filter(e => e.type === "command.scheduled" && e.command.kind === "schedule_subagents");
+  const calls = events.filter(e => e.type === "command.scheduled" && e.command.kind === "request_model");
+  assert.equal(scheduled.length, 1, JSON.stringify(result.logs.filter(entry => /subagent|collaboration/.test(entry.eventName))));
+  assert.ok(scheduled[0].sequence > calls[1].sequence && scheduled[0].sequence < calls[2].sequence);
+  assert.ok(parents.every(({ names, transcript }) => !names.includes("spawn_subagent") &&
+    !/spawn_subagent|Optional planning scopes/.test(transcript)));
+  assert.equal(children.length, missingWindow ? 2 : 1);
+  assert.equal(children[0].previousParentRequests, 2);
+  assert.ok(!children.flatMap(c => c.names).some(name =>
+    ["spawn_subagent", "write_file", "replace_in_file", "submit_runtime_v2_work_plan"].includes(name)));
+  assert.equal(subagents.length, 1);
+  assert.ok(subagents[0].proactiveKey);
+  assert.ok(!subagents[0].sourceToolCallId);
+  assert.deepEqual(subagents[0].allowedPaths, ["package.json"]);
+  assert.equal(subagents[0].accessMode, "read");
+  assert.equal(subagents[0].status, "completed");
+  const deliveries = events.filter(event => event.type === "subagent.handoff_delivered");
+  assert.equal(deliveries.length, 1);
+  if (missingWindow) {
+    assert.equal(deliveries[0].evidenceIds.length, 1);
+    assert.match(deliveries[0].evidenceIds[0], /^child:/);
+    assert.match(children[1].transcript, /CHILD_EVIDENCE_ID:/);
+    assert.equal(events.filter(event => event.type === "subagent.handoff_applied").length, 1);
+  } else {
+    assert.match(children[0].transcript, /parent:E\d+/);
+    assert.deepEqual(deliveries[0].evidenceIds, []);
+    assert.equal(deliveries[0].citationPrefix, undefined);
+    assert.match(parents.at(-1).transcript, /Advice from parent evidence \(parent:E\d+\)/);
+    assert.equal(events.some(event => event.type === "subagent.handoff_applied"), false);
+  }
+  assert.match(parents.at(-1).transcript, /package\.json manifest lacks a test script/);
+  assert.equal(parents.length, 4);
+  assert.equal(result.savedDocuments.length, 1);
+  assert.equal(phase, "reviewing");
+  assert.equal(result.settlement.outcome.status, "paused");
+});
+
+test("preferred Plan does not redispatch a changed manifest or block review on a stale child", async () => {
+  const calls = [];
+  const result = await runProductionPlanScenario(async messages => {
+    calls.push(messages.map(message => message.content).join("\n"));
+    if (calls.length === 1) return {
+      content: "", usage: {}, toolCalls: ["src/main.js", "package.json"].map((path, index) => ({
+        id: "plan-read-" + index, name: "read_file", arguments: JSON.stringify({ path }),
+      })),
+    };
+    return planProviderReply("finish", "submit_runtime_v2_work_plan", simplePlanSubmission());
+  }, versionedPlanFixtureTool, {
+    ...allowedPlanningDelegation,
+    turnInputContextSignals: { subagentPreference: "preferred", subagentRequirement: "optional" },
+    initialCheckpoint: planningCheckpointWithRequirement("optional"),
+    readFileWindow: async path => ({
+      path, contentVersion: "sha256-" + createHash("sha256").update("updated while dispatching").digest("hex"),
+    }),
+  });
+  const { events, phase } = result.checkpoint.aggregate;
+  assert.equal(calls.length, 2);
+  assert.equal(events.filter(e => e.type === "command.scheduled" && e.command.kind === "schedule_subagents").length, 1);
+  assert.ok(result.logs.some(e => e.eventName === "runtime_v2_subagent_schedule_rejected" && e.data.reason === "stale_source_evidence"));
+  assert.ok(!events.some(e => e.type === "subagent.handoff_delivered"));
+  assert.equal(result.savedDocuments.length, 1);
+  assert.equal(phase, "reviewing");
+});
+
+test("allowed Plan permits a model-selected investigation before any parent source receipt", { timeout: 30_000 }, async () => {
   let round = 0;
   let childStarted = false;
   const result = await runProductionPlanScenario(async (messages, _settings, callbacks, _signal, tools) => {
@@ -6609,7 +6719,7 @@ test("production Plan permits a model-selected investigation before any parent s
     }
     if (round === 2) return planProviderReply("read-parent", "read_file", { path: "src/main.js" });
     return planProviderReply("plan", "submit_runtime_v2_work_plan", simplePlanSubmission());
-  }, versionedPlanFixtureTool, { ...preferredPlanningDelegation, initialCheckpoint: planningCheckpointWithRequirement("optional") });
+  }, versionedPlanFixtureTool, { ...allowedPlanningDelegation, initialCheckpoint: planningCheckpointWithRequirement("optional") });
   assert.equal(childStarted, true);
   assert.equal(result.checkpoint.aggregate.subagents.length, 1);
   assert.equal(result.checkpoint.aggregate.subagents[0].sourceToolCallId, "model-split");
@@ -6617,7 +6727,7 @@ test("production Plan permits a model-selected investigation before any parent s
   assert.equal(result.checkpoint.aggregate.phase, "reviewing");
 });
 
-test("production Plan starts an independently evidenced child only after the parent proposes it", { timeout: 30_000 }, async () => {
+test("allowed Plan starts an independently evidenced child only after the parent proposes it", { timeout: 30_000 }, async () => {
   let parentRound = 0;
   let childStarted = false;
   let releaseChild;
@@ -6650,7 +6760,7 @@ test("production Plan starts an independently evidenced child only after the par
     }
     return planProviderReply("plan", "submit_runtime_v2_work_plan", simplePlanSubmission());
   }, versionedPlanFixtureTool, {
-    ...preferredPlanningDelegation,
+    ...allowedPlanningDelegation,
     initialCheckpoint: planningCheckpointWithRequirement("optional"),
   });
   assert.equal(result.settlement.outcome.status, "paused");
@@ -6683,7 +6793,7 @@ test("a Plan proposal outside the offered scope returns the work to the parent a
     assert.match(messages.find(message => message.tool_call_id === "mismatched-scope")?.content || "", /proposal_scope_mismatch/);
     return planProviderReply("parent-plan-after-rejection", "submit_runtime_v2_work_plan", simplePlanSubmission());
   }, versionedPlanFixtureTool, {
-    ...preferredPlanningDelegation,
+    ...allowedPlanningDelegation,
     initialCheckpoint: planningCheckpointWithRequirement("optional"),
   });
   assert.equal(round, 3);
@@ -6700,7 +6810,7 @@ test("a Plan proposal outside the offered scope returns the work to the parent a
     assert.ok(!tools.some(tool => tool.function.name === "spawn_subagent"));
     return planProviderReply("restored-parent-plan", "submit_runtime_v2_work_plan", simplePlanSubmission());
   }, versionedPlanFixtureTool, {
-    ...preferredPlanningDelegation,
+    ...allowedPlanningDelegation,
     initialCheckpoint: checkpointThrough(result.checkpoint, settled.sequence),
   });
   assert.equal(restored.checkpoint.aggregate.phase, "reviewing");
@@ -6782,7 +6892,7 @@ test("approved Plan revision admits a model proposal backed by the exact changed
       },
     },
     onAbortCtrl: value => { abort = value; },
-    turnInputContextSignals: { subagentPreference: "preferred" },
+    turnInputContextSignals: { subagentPreference: "allowed", subagentRequirement: "optional" },
     subagentCapacityPolicy: { maxActiveRequests: 1, modelRequestMode: "parallel" },
   });
   assert.deepEqual(observed, [target]);

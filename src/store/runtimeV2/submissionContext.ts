@@ -173,11 +173,14 @@ export function explicitlyRequestsDesktopControl(request: string): boolean {
 function executeCompletionRequirement(context: RuntimeV2SubmissionContext, request: string): RuntimeV2CompletionRequirement | undefined {
   if (context.runtimeRunIntent !== "execute") return;
   const directive = context.effectiveCommandDirective;
-  const required = context.requiredCapabilities || context.semanticIntent?.requiredCapabilities || [];
+  // The accepted semantic decision owns both the capability set and the
+  // effect. A secondary command hint cannot narrow a repair to its probe, or
+  // upgrade an investigation into an edit.
+  const required = context.semanticIntent?.requiredCapabilities ?? context.requiredCapabilities ?? [];
   const shellRequest = explicitShellRequest(request);
   const editorDiagnostics = isEditorDiagnosticRepairRequest(request);
   const selfControlOp = requestedRuntimeV2SelfControlOperation(context.semanticIntent?.mainOperations);
-  const workspaceChange = editorDiagnostics || directive?.kind === "file_modify" ||
+  const workspaceChange = editorDiagnostics || (!context.semanticIntent && directive?.kind === "file_modify") ||
     semanticOperationKind(context.semanticIntent?.workType, required) === "file_modify";
   const investigationOnly =
     context.semanticIntent?.workType === "investigate" &&

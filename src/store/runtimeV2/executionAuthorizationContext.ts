@@ -401,6 +401,11 @@ export function runtimeV2ToolCapabilityRestriction(
   });
 }
 
+export function canSuggestManagedBrowser(ports: RuntimeV2ExecutionPortsInput): boolean {
+  return authorizationFor(ports).capabilityRegistry.tools.browser_evaluate?.enabled === true &&
+    !runtimeV2ToolCapabilityRestriction(ports, "browser_evaluate");
+}
+
 export function runtimeV2ToolApprovalCapability(
   input: RuntimeV2ExecutionPortsInput, name: string, args: Record<string, unknown> = {},
 ) {

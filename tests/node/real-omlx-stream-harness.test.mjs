@@ -113,7 +113,7 @@ test("complete SSE stays complete while recording diagnostic capture truncation"
 async function actualStreamShim(fetch, directory, replayConfirmation = false) {
   const source = await fs.readFile("tests/e2e/real-omlx-plan-flow.spec.ts", "utf8");
   const fixture = source.slice(source.indexOf("const breakoutTask = "), source.indexOf("const realOmlxImagePath = "));
-  const code = fixture + "const breakoutColdRestore = false; let breakoutConfirmationReplayed = false;\n" +
+  const code = fixture + "const breakoutColdRestore = false, simulated = false; let breakoutConfirmationReplayed = false;\n" +
     source.slice(source.indexOf("  type RealOmlxChatStream = {"),
       source.indexOf('  await page.exposeFunction("__MAIN_E2E_WEB_READ"')) + "\nreturn breakoutTask;";
   const { default: ts } = await import("typescript");

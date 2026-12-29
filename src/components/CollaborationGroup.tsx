@@ -31,9 +31,9 @@ function MemberRow({ workspace, member, batch, zh, selection, onSelect }:
     selection.epoch === member.planLifecycleEpoch;
   const state = memberState(member, order, runtime, batch, waiting);
   const label = memberLabels[state][zh ? 0 : 1];
-  const reason = state === "approval" ? (zh ? "请在主会话确认操作" : "Review this action in the main session")
+  const reason = state === "approval" ? (zh ? "此操作未获确认" : "Action was unconfirmed")
     : state === "blocked" || state === "failed" ? runtime?.conversationTurns?.find(t => t.id === member.managedDispatch?.turnId)?.sessionWorkReport?.message ||
-      order?.message || (zh ? "等待主会话处理" : "Waiting for the coordinator") : undefined;
+      order?.message || (zh ? "未完成" : "Incomplete") : undefined;
   const color = reason ? "var(--collab-attention)" : state === "applied" ? "var(--collab-done)" :
     state === "running" || state === "review" ? "var(--collab-active)" : "var(--surface-text-muted)";
   const title = order?.title || member.title;
@@ -47,7 +47,7 @@ function MemberRow({ workspace, member, batch, zh, selection, onSelect }:
           <span className={"size-1.5 rounded-full " + (state === "running" ? "motion-safe:animate-pulse " : "") +
             (["waiting", "queued", "paused"].includes(state) ? "border border-current" : "bg-current")} />}
       </span>
-      <span className="min-w-0 flex-1 truncate text-[12.5px]">{title}</span>
+      <span className="min-w-0 flex-1 truncate">{title}</span>
       <span className="shrink-0 text-[11px]" style={{ color }}>{label}</span>
     </span>
     {reason && <span className="ml-5 block truncate text-[11px] text-[var(--surface-text-muted)]">{reason}</span>}

@@ -1,38 +1,33 @@
-# 多会话协作与调试日志
+# 子智能体调度与调试日志
 
-## 先试一批任务
+发送前开启「子智能体」。桌面和手机共用提交时的偏好。历史成员记录只用于查看、停止旧作业和清理。用户明确指定的跨会话操作仍按原始授权和会话身份执行。
 
-在项目工作区输入 `/协作 修复背包和音量保存问题，分别验证`。也可在执行中选择 `/协作`，或在未完成的任务清单下选择「用 /协作 继续这份清单」。
+## 派发
 
-`/计划` 和 `/协作` 互斥。选择后一种模式会替换前一种，同时输入两条指令会保留草稿并提示选择。需要先审阅时，先用 `/计划`，在审阅窗口勾选「批准后开启多会话协作」。只有批准成功、进入执行阶段后，主会话才能分派修改。
+[决策入口](../src/lib/runtime-v2/decision.ts)先处理待执行工具并收集已就绪报告，再检查工作范围和模型容量。每次登记后立即重新计算剩余名额，无需等待下一次主模型回复。
 
-- 当前主会话负责协调，检查和简单任务留在这里。模型按实际需要从清单或已批准的计划里选择独立修改。没有可分派的任务时不会为了凑数创建会话。
-- 协调人看到的可分派文件与实际分派使用[同一套范围判断](../src/lib/sessionCollaboration.ts)。进行中的修改仍可分派。已有写入回执或由其他成员占用的文件会被排除。没有明确目标时提示补充文件，部分文件被占用时需明确指定可分派的部分。
-- 同时派发的任务都涉及同一文件时，主会话保留该文件，成员处理其余部分。成员只能查看项目源码、汇报和提交草稿。写入、命令和 Unity 编辑器操作由主会话按原权限执行。
-- 成员只给出文字答复就结束时，修改任务仍显示「受阻」。主会话能从等待或查询结果中读到成员说明，并接回任务继续处理。交接说明最多保留 2000 个字符，完整答复可在二级会话中查看。
-- 工作区最多同时有 6 个忙碌的受管会话，包括其他已有任务。可用模型并发数较低时会排队。「待分派」表示还没有名额，「等待模型」表示已经创建成员，正在等模型资源。
-- 电脑和手机都能在工作区侧栏展开主会话。单击二级会话先预览，再选择「进入会话」查看只读记录。要改变要求，请告诉主会话。最近一批排在前面，之前的分工在「更早的协作」里。
-- 本批暂停新增子智能体，结束后恢复原偏好。协调人通过 `coordinate_sessions` 分派，成员通过 `prepare_session_change` 交稿。中途切换时保留已经发出的历史，最新指引说明当前的分派方式。点击主会话停止按钮会停止整批。已写入的项目文件保留，未核对的草稿可以在继续时检查。若仍有成员未确认停止，可点「重新确认停止」。
-- 常规会话重启后先恢复进度，点「继续剩余任务」才会继续。临时会话的草稿仅在内存里，退出前请留意提示。确认整组删除会删除关联会话和历史批次，放弃草稿需要单独勾选，已写入项目的文件保留。
+- [任务范围](../src/lib/runtime-v2/automaticSubagents.ts)取自当前运行的有效清单、实施约定或已批准计划中依赖已满足的步骤。`depends_on` 引用清单中排在前面的任务 ID。主会话保留独立工作，共享目标不分派。一次实现可以覆盖同一操作的多个获准文件。
+- [依赖判断](../src/lib/runtime-v2/turnTaskDependencies.ts)由进度、派发和等待共用。目录检查可以保持部分完成。分支范围内的目标文件都有本次尝试的有效读取回执后，该分支就能先做只读分析。其他前置修改和验证仍需对应回执。已开始的一组修改保留原有分工，直接执行在阶段性验证期间也能派发新解锁的独立工作。
+- [缺失目标](../src/lib/runtime-v2/subagentReadCandidates.ts)只能用本次运行仍有效的实际读取辅助定位。多个任务可能匹配同一文件时暂不补全。搜索、目录列表、缓存重放和过期版本不能证明当前读取。清单和推断都不能单独授权修改。
+- [只读审查](../src/store/runtimeV2/proactiveSubagents.ts)以来源和版本为依据。没有清单和实施约定时，分离的源码证据可以支持独立审查。计划批准前只允许调查。主会话收到的子任务范围、状态与报告来自已登记作业。
+- [请求通道](../src/lib/modelLaneCoordinator.ts)结合服务端限制、内存压力和并发观测决定实际请求数。登记的作业数可以高于当前探测中的并行请求数。子任务可以在主请求间隙运行，保留主请求名额。发生限流或内存压力时可以降并发或由主会话接手。
 
-## 从电脑上的日志定位问题
+## 等待与交接
 
-打开「设置 → 调试日志」，导出后搜索 `session.collaboration`。先用 `batchId` 找到一批，再用 `taskId`、`member` 和 `attempt` 区分同一任务的不同成员和接替次数。
+[子任务上下文](../src/store/runtimeV2/executionSubagentContext.ts)优先保留分配范围内仍然有效的源码片段。仅引用父级证据的报告可以作为建议交回，不计作新增验证。依赖已有读取而派发的分析任务在启动前和交接时核对目标版本。版本不符时由主会话接手，原范围不会循环重派。
 
-`enabled` 只表示协作已开启。即使清单包含可分派的文件，协调人也可以自行完成。若日志包含模型请求，可核对最新的 `[session_collaboration]` 和 `assignable_targets`，再查看是否调用了 `coordinate_sessions(action=assign)`。收到成员草稿后，主会话可复用仍在请求中且版本匹配的计划读取回执。
+主会话仍有独立工作且尚未推进时，对同一作业最多延后一次显式等待。确认依赖、已有结果或最终收尾时直接汇合。已完成的报告按子任务引用交付，交付与采纳分别记录。仅在已授权范围内暂存修改，汇合时核对文件、版本和权限。只完成部分目标时，剩余目标交回主会话。恢复时不重启可能产生副作用的写入。旧检查点中未确认的落盘结果需按实际版本重新核对。
 
-| 想确认的事 | 查看哪些事件 |
+## 如何查证
+
+按 `turnId`、`runId` 和 `jobId` 关联同一轮的日志与事件。事件名和检查点见[调度端口](../src/store/runtimeV2/executionSchedulerPort.ts)和[交接](../src/lib/runtime-v2/subagentHandoff.ts)。
+
+| 要核对的问题 | 证据 |
 | --- | --- |
-| 是否开启，为什么没有分派 | `enabled`、`assignment_plan`、`assignment_rejected`。查看任务数和共享文件数 |
-| 是否在排队 | `queued`、`member_started`、`model_wait`、`model_started`、`model_finished`。模型首次响应和结束的区间可用来判断是否重叠 |
-| 成员有没有收到指示 | `member_report`、`guidance_sent`、`guidance_received`、`guidance_rejected`、`member_ignored` |
-| 草稿是否真的写入 | `draft_prepared` 代表交稿，`draft_selected` 代表选中，`write_confirmed` 才表示拿到文件修改回执。遇到 `draft_rejected` 或 `write_blocked` 看 `reason` |
-| 停止、继续、删除 | `stop_requested`、`stop_unconfirmed`、`stop_completed`、`restore`、`resume_accepted`、`closed`、`deletion_review`、`deleted`。查看 `drafts` 和 `uncertain` |
+| 是否派发 | `schedule_subagents`、`subagents.scheduled` 与 `runtime_v2_subagent_batch_starting`。未启动时核对权限、剩余时间、目标冲突和 `runtime_v2_subagent_schedule_rejected` |
+| 是否真的并发 | `model_lane_admission` 的准入与排队原因、首个令牌、请求时段与 `model_lane_overlap_summary`。仅登记成功不能证明请求重叠 |
+| 是否等待过早 | 对照 `runtime_v2_subagent_wait_deferred`、主会话新增证据、`runtime_v2_subagent_wait_requested` 和 `runtime_v2_subagent_auto_join` |
+| 是否成功交接 | `subagent.completed`、`subagent.handoff_delivered` 和 `subagent.handoff_applied`。分别核对报告引用、实际提交的目标和最终验证 |
+| 是否重复收尾 | 检查活动作业、`finalize_turn`、`run.completed` 和 `turn.completed`。暂停、取消和失败需要分开判断 |
 
-协作事件记录标识、计数、耗时和状态码，不写入草稿正文、完整命令或项目路径。分享完整调试日志前仍要检查其他来源的敏感信息。
-
-## 代码和验证
-
-- [分工规则](../src/lib/sessionCollaboration.ts)、[派发与等待](../src/store/runtimeV2/sessionCoordinator.ts)、[成员草稿](../src/store/runtimeV2/sessionWork.ts)、[停止](../src/store/sessionCollaborationStop.ts)、[恢复](../src/store/sessionCollaborationRecovery.ts)、[删除](../src/store/sessionCollaborationDeletion.ts)。
-- [手机显示与权限](../src/store/remoteSessionCollaboration.ts)、[手机交互](../remote-web/src/SessionCollaboration.tsx)。电脑和手机网页需要配套版本。已有云端网页需正常更新后才会出现新入口。
-- [规则测试](../tests/node/session-collaboration.test.mjs)和[模拟工作流](../tests/e2e/sessionCollaborationFlow.ts)使用隔离数据。真实模型、真实手机连接和 Unity 工程需要另行验证。
+[调度规则](../tests/node/runtime-v2-automatic-subagents.test.mjs)、[写入与恢复](../tests/node/runtime-v2-grouped-writers.test.mjs)、[等待](../tests/node/runtime-v2-subagent-parent-work.test.mjs)和[界面模拟](../tests/e2e/automaticSubagentFlow.ts)使用隔离数据。真实服务的吞吐量与回答质量需要另行验证。

@@ -164,3 +164,69 @@ test("unavailable checks follow the normalized command, directory, launcher stat
   const changedDirectory = stateFor([{ message }, { cwd: "ui", passed: true, message: "passed" }]);
   assert.equal(retry.pendingValidationFailures(changedDirectory).length, 1);
 });
+
+test("nested script locations point to the files already observed across package boundaries", () => {
+  const root = { command: "pnpm run typecheck", message: [
+    "> studio@1.0.0 typecheck /work/Audio Suite", "> check-all",
+    "packages/video-template typecheck: src/audiogram/helpers.ts(44,26): error TS1804",
+    "packages/video-template typecheck: src/audiogram/helpers.ts(44,30): error TS1804",
+  ].join("\n") };
+  const local = { command: "pnpm --filter @demo/desktop typecheck", message: [
+    "> @demo/desktop@1.0.0 typecheck /work/Audio Suite/apps/desktop", "> tsc --noEmit",
+    "src/components/PreviewInspector.tsx(942,44): error TS2304",
+    "../../packages/video-template/src/audiogram/helpers.ts(44,26): error TS1804",
+    "../../../outside.ts(1,2): error", "../node_modules/pkg/lib.ts(1,2): error",
+    "> other@1.0.0 test /unrelated/path", "other.ts(5,4): error",
+  ].join("\n") };
+  const inspect = (...checks) => correction(stateFor(checks, "/work/Audio Suite"));
+  const video = "packages/video-template/src/audiogram/helpers.ts";
+  const desktop = "apps/desktop/src/components/PreviewInspector.tsx";
+  assert.deepEqual(inspect(root).diagnosticSourceHints.map(h=>h.target), [video]);
+  const latest = inspect(root,local);
+  assert.deepEqual(latest.diagnosticSourceHints.map(h=>[h.target,h.line]), [[desktop,942],[video,44]]);
+  assert.equal(latest.repeatedFailedValidations,0);
+  assert.equal(inspect(root,local,local).repeatedFailedValidations,1);
+  assert.equal(inspect(local,{...local,passed:true},local).repeatedFailedValidations,0);
+  assert.equal(inspect(root,{...root,cwd:"tools"}).repeatedFailedValidations,0);
+});
+
+test("an empty nonzero command exit carries no positive observation or validation verdict", () => {
+  const {commandFeedback} = load("src/store/runtimeV2/executionCommandEvidence.ts");
+  const command = {kind:"execute_tool",phase:"observing",payload:{toolName:"run_command",arguments:{command:"probe status"}}};
+  const receipt = {type:"tool.completed",status:"failed",failureKind:"execution_failed",failureReasonCode:"command_exit_nonzero"};
+  const ports = {context:{turnId:"turn"},get:()=>({})};
+  const empty = {exitCode:1,success:false,stdout:"",stderr:""};
+  assert.match(commandFeedback(ports,command,receipt,empty),/without diagnostic output/);
+  assert.doesNotMatch(commandFeedback(ports,command,receipt,{...empty,stderr:"permission denied"}),/without diagnostic output/);
+  assert.equal(receipt.status,"failed");
+});
+
+test("a silent socket exit is inconclusive, preserves the process failure and never masks a denial", async () => {
+  const { beginCommandObservation, commandFeedback } = load("src/store/runtimeV2/executionCommandEvidence.ts");
+  const { runtimeV2ToolOutcomePresentation } = load("src/store/runtimeV2/toolOutcomePresentation.ts");
+  const command = { kind: "execute_tool", phase: "observing",
+    payload: { toolName: "run_command", arguments: { command: "lsof -nP -i :1420" } } };
+  const ports = { context: { turnId: "turn", runWorkspace: "/sandbox" }, get: () => ({}) };
+  const receipt = { type: "tool.completed", status: "failed", failureKind: "execution_failed",
+    failureReasonCode: "command_exit_nonzero", evidence: [] };
+  const empty = { exitCode: 1, success: false, stdout: "", stderr: "" };
+  const finish = await beginCommandObservation(ports, command);
+  const result = await finish(receipt, empty);
+  assert.deepEqual(result.commandObservation, { kind: "inconclusive", reason: "empty_socket_probe" });
+  assert.equal(result.status, "failed");
+  assert.deepEqual(result.evidence, []);
+  assert.match(commandFeedback(ports, command, result, empty), /readiness is unknown/);
+  const card = runtimeV2ToolOutcomePresentation(result, "zh");
+  assert.equal(card.toolOutcome, "failed");
+  assert.match(card.message, /退出码为 1/);
+  for (const other of [{ stderr: "Operation not permitted" }, { timedOut: true }, { exitCode: 2 }, { truncated: true }]) {
+    assert.equal(await finish(receipt, { ...empty, ...other }), receipt);
+  }
+});
+
+test("an investigation never prompts for a repair or a write contract after a baseline failure", () => {
+  const instruction = providerModeInstruction({payload:{mode:"execute",automaticDelegation:true,
+    remainingSubagentCapacity:2}}, "", {investigationOnly:true,hasMutation:false,validationCorrectionActive:true});
+  assert.match(instruction,/permits no workspace edits/);
+  assert.doesNotMatch(instruction,/Re-verify after the correction|Staged edits require/);
+});

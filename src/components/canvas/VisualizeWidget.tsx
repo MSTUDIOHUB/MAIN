@@ -44,7 +44,7 @@ function InlineCalculation({ graph, language, update }: {
 }
 
 export function InlineVisual({ initial, language, onOpen, onQuote }: {
-  initial: CanvasAnswer; language: Language; onOpen: (answer: CanvasAnswer) => void; onQuote: (snapshot: string) => void;
+  initial: CanvasAnswer; language: Language; onOpen?: (answer: CanvasAnswer) => void; onQuote: (snapshot: string) => void;
 }) {
   const [answer, setAnswer] = useState(initial);
   const [revision, setRevision] = useState(0);
@@ -68,9 +68,9 @@ export function InlineVisual({ initial, language, onOpen, onQuote }: {
       <button type="button" data-testid="visualize-quote" onClick={() => onQuote(canvasAnswerMarkdown(answer, undefined, language))}>
         <IconConversation className="size-3.5" />{zh ? "引用当前结果" : "Quote result"}
       </button>
-      <button type="button" data-testid="open-canvas-answer" className="theme-plan-primary" onClick={() => onOpen(answer)}>
+      {onOpen && <button type="button" data-testid="open-canvas-answer" className="theme-plan-primary" onClick={() => onOpen(answer)}>
         {zh ? "在画布中打开" : "Open in Canvas"}
-      </button>
+      </button>}
     </div>
   </section>;
 }

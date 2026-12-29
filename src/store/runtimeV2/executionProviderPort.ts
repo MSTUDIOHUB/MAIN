@@ -1,8 +1,5 @@
 import { runtimeV2MaterializedSourceCoversMutation } from "./correctiveMutationPolicy";
 import { bindMainLaunch } from "./executionMainPolicy";
-import { bindSessionDraft, refreshSessionActions } from "./sessionWork";
-import { collaborationRole } from "./sessionCollaborationTools";
-import { activeCollaboration, COORDINATE_SESSIONS, hasOutstandingSessionWork } from "../../lib/sessionCollaboration";
 import { runtimeV2ProviderCachedPageAlreadyVisible, runtimeV2ProviderOmittedKnowledgeCanReplay } from "./providerReadReceipts";
 import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
 import { runtimeV2ContractSlotForCall, runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
@@ -77,7 +74,6 @@ export function createRuntimeV2ProviderPort(
 ): ProviderPort {
   let preparedChatAnswer = ports.context.preparedChatAnswer;
   let preparedWorkspaceRead = ports.context.preparedWorkspaceRead;
-  let consecutiveMemberFailures = 0;
   return {
     async request({ command, signal, deferPresentationCleanup }) {
       signal.throwIfAborted();
@@ -199,7 +195,6 @@ export function createRuntimeV2ProviderPort(
             },
           });
           signal.throwIfAborted();
-          consecutiveMemberFailures = 0;
           let result = {
             ...providerResult,
             toolCalls: normalizeRuntimeV2ProviderToolCalls(
@@ -249,19 +244,8 @@ export function createRuntimeV2ProviderPort(
               result,
             });
           if (argumentRejection) return argumentRejection;
-          if (!result.toolCalls.length && allowedToolNames.includes(COORDINATE_SESSIONS) &&
-              hasOutstandingSessionWork(activeCollaboration(input.get(), command.run.turnId))) {
-            // Preserve the provider's native replay. A prose answer cannot
-            // discharge a member, confirm a write, or silently drop a draft.
-            return recordLiveRuntimeV2ProviderResult(input, command, { ...result, visibleText: "",
-              diagnostics: [...result.diagnostics, { code: "session_work_outstanding", retryable: true,
-                message: "The batch still has outstanding work. Call coordinate_sessions to wait, review drafts, reassign a failed task or take it over. Verify before giving a final report." }] },
-              tools, attempt.variant, false, providerResult.visibleText?.length ?? 0);
-          }
           const owner = aggregateForCurrentTurn(input);
-          const sessionEdits = new Map<string, import("../../lib/sessionCollaboration").SessionDraft>();
-          if (result.toolCalls.length) result = { ...result, toolCalls: result.toolCalls.map(call =>
-            bindSessionDraft(input, bindMainLaunch(owner, call), sessionEdits)) };
+          if (result.toolCalls.length) result = { ...result, toolCalls: result.toolCalls.map(call => bindMainLaunch(owner, call)) };
           const providerEffectFacts = deriveRuntimeV2ProviderEffectFacts(owner);
           const correctiveSourceRejection =
             rejectRuntimeV2InvalidCorrectiveSourceRead({
@@ -385,7 +369,6 @@ export function createRuntimeV2ProviderPort(
               toolName: call.name, args: call.arguments, workspace: input.context.runWorkspace,
               sourceCoverage: input.live.latestProviderRequestSourceCoverage,
             })) rejectedIdentities.delete(identity);
-            if (call.name === COORDINATE_SESSIONS) refreshSessionActions(input, call, completedIdentities, rejectedIdentities);
             if (call.name === WAIT_COMMAND_JOB) {
               rejectedIdentities.delete(runtimeV2ProviderToolCallIdentity(call));
             }
@@ -477,10 +460,6 @@ export function createRuntimeV2ProviderPort(
             input.live.actionReasoningScope = reasoningActionScope;
           }
           const parallelReadCount = runtimeV2ParallelReadCount(scopedCalls);
-          scopedCalls.forEach((call, index) => {
-            const draft = sessionEdits.get(selectedCalls[index]!.id);
-            if (draft) (input.live.sessionDraftsByCall ??= new Map()).set(call.id, draft);
-          });
           scopedCalls.forEach((call) => { input.live.parallelReadCountByToolCallId.set(call.id, parallelReadCount); });
           const deferredReceipts = discardedCalls.length
             ? skippedReceipts(discardedCalls, "provider-deferred-tool-call")
@@ -526,15 +505,6 @@ export function createRuntimeV2ProviderPort(
       signal.throwIfAborted();
       if (isRuntimeV2LifecycleDeadlineError(lastError)) throw lastError;
       if (isRuntimeV2ProviderProtocolError(lastError)) throw lastError;
-      // An exhausted provider attempt is positive failure evidence. Queuing
-      // and slow responses never use this path. Let the coordinator recover
-      // after the normal retry, retaining any draft already handed in.
-      if (collaborationRole(input) === "member" && ++consecutiveMemberFailures >= 2) {
-        input.live.memberTransportFailure = { reason: "session_member_transport_failed",
-          finalMarkdown: input.context.phaseLanguage === "en"
-            ? "The model connection failed twice. I returned the task and saved drafts to the coordinator."
-            : "模型连接连续失败，任务和已有草稿已交回主会话。" };
-      }
       throw runtimeV2ProviderAttemptFailure(lastError);
     },
   };

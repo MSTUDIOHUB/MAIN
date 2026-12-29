@@ -1099,127 +1099,132 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
   const HeaderIcon = panelMeta.icon;
 
   return (
-    <>
-      <div data-testid="right-panel-resizer" className="right-panel-resizer w-1 cursor-col-resize z-20 transition-colors" onMouseDown={startResizing} />
+    <div
+      data-testid="right-panel"
+      data-workbench-panel="right"
+      data-panel-tab={rightPanelTab}
+      data-turn-lifecycle={rightPanelTab === "plan" ? planPresentation.lifecycle : undefined}
+      data-action-kind={rightPanelTab === "plan" ? planPresentation.actionKind : undefined}
+      className="right-panel-shell workbench-panel-shell flex min-w-0 flex-col shrink-0 border-l z-10"
+      style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
+    >
       <div
-        data-testid="right-panel"
-        data-workbench-panel="right"
-        data-panel-tab={rightPanelTab}
-        data-turn-lifecycle={rightPanelTab === "plan" ? planPresentation.lifecycle : undefined}
-        data-action-kind={rightPanelTab === "plan" ? planPresentation.actionKind : undefined}
-        className="right-panel-shell workbench-panel-shell flex min-w-0 flex-col shrink-0 border-l z-10"
-        style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
-      >
-        {rightPanelTab !== "plan" && rightPanelTab !== "subagents" && (
-          <header data-testid="right-panel-header" className="workbench-panel-header">
-            <HeaderIcon aria-hidden="true" className="workbench-panel-header-icon" />
-            <h2 className="workbench-panel-header-title">{panelMeta.title}</h2>
-            <div className="workbench-panel-header-actions">
-              <button
-                type="button"
-                data-testid="right-panel-close"
-                title={language === "zh" ? "关闭右侧面板" : "Close right panel"}
-                aria-label={language === "zh" ? "关闭右侧面板" : "Close right panel"}
-                onClick={handleCloseRightPanel}
-                className="workbench-panel-icon-button"
-              >
-                <IconClose aria-hidden="true" className="h-4 w-4" />
-              </button>
-            </div>
-          </header>
-        )}
-        {rightPanelTab === "plan" && !hasPlanPanelContent && <PlanPanelToolbar language={language} onClose={handleCloseRightPanel} />}
-
-        <div className="min-h-0 flex-1 overflow-hidden">
-          {rightPanelTab === "plan" && hasPlanPanelContent && (
-            !runtimeV2PlanReview && versionedPlanRef ? (
-              <VersionedPlanPanel key={planFileRevisionKey(versionedPlanRef)} onClose={handleCloseRightPanel}
-                reference={versionedPlanRef} draft={versionedDraft} language={language}
-                inlineMarkdown={versionedPlanDocument && samePlanDocumentRef(versionedPlanDocument.documentRef, versionedPlanRef) ? versionedPlanDocument.markdown : undefined}
-                continuationDisabled={cleanupPending || agentStatus !== "idle" || isGenerating || activeActionRequest?.status === "pending"}
-                onCompleteValidation={versionedDraft ? async (supplement) => (await continuePlanDraft({ get: useAppStore.getState, record: versionedDraft, supplement })).accepted : undefined} />
-            ) : (
-            <PlanPanel
-              presentation={planPresentation}
-              runtimeV2Review={runtimeV2PlanReview?.commit.panel || null}
-              runtimeV2Progress={runtimeV2PlanPanel?.progress}
-              artifacts={planArtifacts}
-              tasks={planTasks}
-              evidenceLedger={planExecutionEvidenceLedger}
-              stage={planStage}
-              isAwaitingApproval={isAwaitingApproval}
-              isAwaitingInput={isAwaitingInput}
-              canApproveExecution={canApproveExecution}
-              canContinuePlanning={canContinuePlanning}
-              canResumeExecution={canResumeExecution}
-              isTemporaryWorkspace={!currentWorkspace.trim()}
-              isApproved={isPlanApproved}
-              language={language}
-              turns={conversationTurns}
-              fallbackPreview={fallbackPlanPreview}
-              fallbackTitle={latestPlanTurn?.title}
-              onDeletePlanFiles={deletePersistedPlanFiles}
-              onDeleteBrowserValidationFiles={deleteBrowserValidationArtifacts}
-              onContinuePlanning={handleContinuePlanning}
-              onResumeExecution={handleResumeExecution}
-              onContinueApprovedWorkPlan={canContinueApprovedPlan && !approvedPlanRepair && latestPlanTurn && runtimeV2PlanReview
-                ? () => useAppStore.getState().continueApprovedWorkPlan(latestPlanTurn.id, runtimeV2PlanReview.commit.authority)
-                : undefined}
-              continuationIssues={approvedPlanContinuationIssues}
-              executionRepair={approvedPlanRepair}
-              onReviseApprovedWorkPlan={canActOnApprovedPlan && (approvedPlanContinuationIssues.length > 0 || approvedPlanRepair) && latestPlanTurn && runtimeV2PlanReview
-                ? () => useAppStore.getState().reviseApprovedWorkPlan(latestPlanTurn.id, runtimeV2PlanReview.commit.authority)
-                : undefined}
-              onSaveDocument={handleSavePlanDocument}
-              onClose={handleCloseRightPanel}
-            />)
-          )}
-
-          {rightPanelTab === "diff" && (
-            <DiffReviewPanel
-              taskFlow={taskFlow}
-              activeDiffTask={viewedDiffTask}
-              gitDiffEntries={gitDiffPreview?.entries || []}
-              gitDiffSourceLabel={gitDiffPreview?.sourceLabel}
-              language={language}
-              themeMode={effectiveThemeMode}
-            />
-          )}
-
-          {rightPanelTab === "terminal" && (
-            <div
-              className="flex h-full min-h-0 flex-col px-2.5 py-2"
-              style={{ backgroundColor: themePalette.terminalTheme.background }}
+        data-testid="right-panel-resizer"
+        className="right-panel-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={language === "zh" ? "调整右侧面板宽度" : "Resize right panel"}
+        onMouseDown={startResizing}
+      />
+      {rightPanelTab !== "plan" && rightPanelTab !== "subagents" && (
+        <header data-testid="right-panel-header" className="workbench-panel-header">
+          <HeaderIcon aria-hidden="true" className="workbench-panel-header-icon" />
+          <h2 className="workbench-panel-header-title">{panelMeta.title}</h2>
+          <div className="workbench-panel-header-actions">
+            <button
+              type="button"
+              data-testid="right-panel-close"
+              title={language === "zh" ? "关闭右侧面板" : "Close right panel"}
+              aria-label={language === "zh" ? "关闭右侧面板" : "Close right panel"}
+              onClick={handleCloseRightPanel}
+              className="workbench-panel-icon-button"
             >
-              <React.Suspense fallback={
-                <span role="status" className="text-xs" style={{ color: themePalette.terminalTheme.foreground }}>
-                  {language === "zh" ? "正在加载终端…" : "Loading terminal…"}
-                </span>
-              }>
-                <IntegratedTerminal
-                  terminalTheme={themePalette.terminalTheme}
-                  workspace={currentWorkspace}
-                  sessionKey={terminalSessionKey}
-                />
-              </React.Suspense>
-            </div>
-          )}
+              <IconClose aria-hidden="true" className="h-4 w-4" />
+            </button>
+          </div>
+        </header>
+      )}
+      {rightPanelTab === "plan" && !hasPlanPanelContent && <PlanPanelToolbar language={language} onClose={handleCloseRightPanel} />}
 
-          {rightPanelTab === "subagents" && (
-            <SubagentsPanel
-              runs={subagentRuns}
-              selectedId={selectedSubagentId}
-              onClose={handleCloseRightPanel}
-              disposition={subagentDisposition}
-              language={language}
-              onSelect={selectSubagent}
-              onStop={(id) => { stopSubagent(id); }}
-              onStopAll={() => { stopAllSubagents(); }}
-              onClearEnded={() => { dismissEndedSubagents(); }}
-            />
-          )}
-        </div>
+      <div className="min-h-0 flex-1 overflow-hidden">
+        {rightPanelTab === "plan" && hasPlanPanelContent && (
+          !runtimeV2PlanReview && versionedPlanRef ? (
+            <VersionedPlanPanel key={planFileRevisionKey(versionedPlanRef)} onClose={handleCloseRightPanel}
+              reference={versionedPlanRef} draft={versionedDraft} language={language}
+              inlineMarkdown={versionedPlanDocument && samePlanDocumentRef(versionedPlanDocument.documentRef, versionedPlanRef) ? versionedPlanDocument.markdown : undefined}
+              continuationDisabled={cleanupPending || agentStatus !== "idle" || isGenerating || activeActionRequest?.status === "pending"}
+              onCompleteValidation={versionedDraft ? async (supplement) => (await continuePlanDraft({ get: useAppStore.getState, record: versionedDraft, supplement })).accepted : undefined} />
+          ) : (
+          <PlanPanel
+            presentation={planPresentation}
+            runtimeV2Review={runtimeV2PlanReview?.commit.panel || null}
+            runtimeV2Progress={runtimeV2PlanPanel?.progress}
+            artifacts={planArtifacts}
+            tasks={planTasks}
+            evidenceLedger={planExecutionEvidenceLedger}
+            stage={planStage}
+            isAwaitingApproval={isAwaitingApproval}
+            isAwaitingInput={isAwaitingInput}
+            canApproveExecution={canApproveExecution}
+            canContinuePlanning={canContinuePlanning}
+            canResumeExecution={canResumeExecution}
+            isTemporaryWorkspace={!currentWorkspace.trim()}
+            isApproved={isPlanApproved}
+            language={language}
+            turns={conversationTurns}
+            fallbackPreview={fallbackPlanPreview}
+            fallbackTitle={latestPlanTurn?.title}
+            onDeletePlanFiles={deletePersistedPlanFiles}
+            onDeleteBrowserValidationFiles={deleteBrowserValidationArtifacts}
+            onContinuePlanning={handleContinuePlanning}
+            onResumeExecution={handleResumeExecution}
+            onContinueApprovedWorkPlan={canContinueApprovedPlan && !approvedPlanRepair && latestPlanTurn && runtimeV2PlanReview
+              ? () => useAppStore.getState().continueApprovedWorkPlan(latestPlanTurn.id, runtimeV2PlanReview.commit.authority)
+              : undefined}
+            continuationIssues={approvedPlanContinuationIssues}
+            executionRepair={approvedPlanRepair}
+            onReviseApprovedWorkPlan={canActOnApprovedPlan && (approvedPlanContinuationIssues.length > 0 || approvedPlanRepair) && latestPlanTurn && runtimeV2PlanReview
+              ? () => useAppStore.getState().reviseApprovedWorkPlan(latestPlanTurn.id, runtimeV2PlanReview.commit.authority)
+              : undefined}
+            onSaveDocument={handleSavePlanDocument}
+            onClose={handleCloseRightPanel}
+          />)
+        )}
+
+        {rightPanelTab === "diff" && (
+          <DiffReviewPanel
+            taskFlow={taskFlow}
+            activeDiffTask={viewedDiffTask}
+            gitDiffEntries={gitDiffPreview?.entries || []}
+            gitDiffSourceLabel={gitDiffPreview?.sourceLabel}
+            language={language}
+            themeMode={effectiveThemeMode}
+          />
+        )}
+
+        {rightPanelTab === "terminal" && (
+          <div
+            className="flex h-full min-h-0 flex-col px-2.5 py-2"
+            style={{ backgroundColor: themePalette.terminalTheme.background }}
+          >
+            <React.Suspense fallback={
+              <span role="status" className="text-xs" style={{ color: themePalette.terminalTheme.foreground }}>
+                {language === "zh" ? "正在加载终端…" : "Loading terminal…"}
+              </span>
+            }>
+              <IntegratedTerminal
+                terminalTheme={themePalette.terminalTheme}
+                workspace={currentWorkspace}
+                sessionKey={terminalSessionKey}
+              />
+            </React.Suspense>
+          </div>
+        )}
+
+        {rightPanelTab === "subagents" && (
+          <SubagentsPanel
+            runs={subagentRuns}
+            selectedId={selectedSubagentId}
+            onClose={handleCloseRightPanel}
+            disposition={subagentDisposition}
+            language={language}
+            onSelect={selectSubagent}
+            onStop={(id) => { stopSubagent(id); }}
+            onStopAll={() => { stopAllSubagents(); }}
+            onClearEnded={() => { dismissEndedSubagents(); }}
+          />
+        )}
       </div>
-    </>
+    </div>
   );
 }

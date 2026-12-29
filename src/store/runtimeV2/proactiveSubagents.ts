@@ -1,3 +1,5 @@
+import { latestTurnTaskReceipt } from "../../lib/runtime-v2/turnTaskReceipt";
+import { taskSourceIndex } from "../../lib/runtime-v2/turnTaskTargets";
 import type { ProjectBaselineContext } from "../../lib/projectBaseline";
 import { sha256Hex } from "../../lib/sha256";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
@@ -14,6 +16,8 @@ import {
   deriveRuntimeV2PlanExecutionCoverage,
   deriveRuntimeV2PlanExecutionFrontier,
   runtimeV2SubagentScopeFits,
+  runtimeV2JobMatchesSchedule,
+  type RuntimeV2Command,
   runtimeV2DelegationRequiresProposal,
   runtimeV2DirectContractReviews,
   runtimeV2SubagentStartHasRunway,
@@ -199,6 +203,7 @@ function currentDiagnosticBranches(state: TurnAggregateV1, sources: ReadonlyMap<
       hasFullReads: group.every(path => sources.get(path)?.fullRead),
       codes: [...new Set([...diagnostics, ...compilerRows].filter(item => item.path && group.includes(item.path)).map(item => item.code).filter(Boolean))].sort(),
       assemblyPaths: [...new Set(group.flatMap(path => csharp.get(path)?.owner ?? []))],
+      assemblyVersions: group.flatMap(path => [...(csharp.get(path)?.dependencies ?? [])]),
     }));
 }
 
@@ -214,6 +219,8 @@ export function deriveProactiveCollaboration(input: {
   /** Exact workspace targets from the verified approved Plan revision source. */
   readonly revisionTargetPaths?: readonly string[];
   readonly language?: "zh" | "en";
+  /** Revalidate the already admitted assignment without counting its own slot. */
+  readonly checkingSchedule?: RuntimeV2Command;
   readonly now: number;
 }): Decision | undefined {
   const { state } = input;
@@ -230,11 +237,14 @@ export function deriveProactiveCollaboration(input: {
   if (!runtimeV2SubagentStartHasRunway(input)) return { reason: "insufficient_runway" };
 
   const runId = state.run.identity.runId;
-  const jobs = state.subagents.filter(job => job.parentRunId === runId);
+  const checking = input.checkingSchedule;
+  const jobs = state.subagents.filter(job => job.parentRunId === runId &&
+    !(checking && runtimeV2JobMatchesSchedule(job, checking)));
   const activeJobs = jobs.filter(job => job.status === "queued" || job.status === "running");
   if (activeJobs.length >= input.capacity) return { reason: "slots_in_use" };
   const attempts = new Map(state.events.flatMap(event => event.type === "command.scheduled" &&
-    event.command.kind === "schedule_subagents" && event.run.runId === runId && typeof event.command.payload.proactiveKey === "string"
+    event.command.kind === "schedule_subagents" && event.run.runId === runId &&
+    event.command.idempotencyKey !== checking?.idempotencyKey && typeof event.command.payload.proactiveKey === "string"
     ? [[event.command.payload.proactiveKey, event] as const] : []));
   const approved = resolveApprovedRuntimeV2WorkPlanFromAggregate(state);
   const frontier = approved ? deriveRuntimeV2PlanExecutionFrontier(state) : null;
@@ -278,6 +288,7 @@ export function deriveProactiveCollaboration(input: {
     purpose: readonly unknown[],
     primaryPaths = paths,
     parentPaths: readonly string[] = [],
+    dependencyVersions: readonly [string, string][] = [],
   ) => {
     const allowedPaths = [...new Set(paths)].sort();
     if (!allowedPaths.length || !runtimeV2SubagentScopeFits(allowedPaths) ||
@@ -285,6 +296,15 @@ export function deriveProactiveCollaboration(input: {
     const primary = [...new Set(primaryPaths)].sort();
     if (!primary.length || primary.some(path => !allowedPaths.includes(path) || !files.has(path))) return;
     const scopeVersion = primary.map(path => [path, files.get(path)?.version]);
+    const versions = new Map<string, string>();
+    for (const path of [...allowedPaths, ...parentPaths]) {
+      const file = files.get(path);
+      if (file) versions.set(path, file.version);
+    }
+    for (const [path, version] of dependencyVersions) {
+      if (versions.has(path) && versions.get(path) !== version) return;
+      versions.set(path, version);
+    }
     const scopeKey = `proactive-v2:${taskKind}:${sha256Hex(JSON.stringify([purpose, scopeVersion]))}`;
     const proactiveKey = sha256Hex(JSON.stringify([runId, scopeKey]));
     if (attempts.has(proactiveKey) || jobs.some(job => job.scopeKey === scopeKey) ||
@@ -302,6 +322,7 @@ export function deriveProactiveCollaboration(input: {
     candidates.push({
       scopeKey, proactiveKey, taskKind, accessMode: "read", name, allowedPaths, objective,
       primaryEvidence: primary.map(path => ({ path, id: files.get(path)!.evidenceId })),
+      reviewVersions: Array.from(versions, ([path, version]) => ({ path, version })),
       parentPaths: [...new Set(parentPaths)].sort(),
       successCriteria: "Return only actionable findings tied to exact file evidence, with any uncertainty stated.",
     });
@@ -324,13 +345,14 @@ export function deriveProactiveCollaboration(input: {
         : input.language === "zh" ? "C# 报错调查" : "Investigate C# diagnostics";
       add("review", name, [...branch.group, ...branch.assemblyPaths],
         `Trace the reported ${shader ? "Shader import" : "C# compiler"} errors in ${branch.group.join(", ")}. Identify the exact cause and minimal compatible fix supported by the admitted source and project version. Return paths, symbols or includes, and the Editor check that should confirm the fix. The parent handles ${parent.group.join(", ")}.`,
-        ["editor_diagnostic", branch.kind, branch.codes], branch.group, [...parent.group, ...parent.assemblyPaths]);
+        ["editor_diagnostic", branch.kind, branch.codes], branch.group, [...parent.group, ...parent.assemblyPaths],
+        [...branch.assemblyVersions, ...parent.assemblyVersions]);
     }
   }
   if (input.workspace &&
       (directExecute && !isRuntimeV2EditorDiagnosticRepair(state) || state.strategy === "analyze" && state.phase === "observing")) {
-    // File evidence supports a bounded proposal. The model supplies the actual
-    // task split, which may be independent even when the code has shared dependencies.
+    // A checklist (including blocked dependencies) owns the assignment.
+    // Without one, a current read can support a file-local review only.
     const sourceTargets: RuntimeV2DelegationSourceTarget[] = [];
     for (const [path, file] of files) {
       if (!file.sourceRead || /[,\r\n`'"]/.test(path) || activeJobs.some(job => !scopesDisjoint(job.allowedPaths, [path]))) continue;
@@ -354,7 +376,18 @@ export function deriveProactiveCollaboration(input: {
       sourceTargets.push({ path, id: file.evidenceId, version: file.version, ...(assigned ? { parentOnly: true } : {}) });
     }
     if ((sourceTargets.length > 1 || (activeJobs.length > 0 && sourceTargets.length > 0)) && sourceTargets.some(target => !target.parentOnly)) {
-      return { sourceTargets };
+      if (input.preference !== "preferred") return { sourceTargets };
+      if (!latestTurnTaskReceipt(state) && !runtimeV2PendingGuidance(state) &&
+          !runtimeV2WorkspaceChangeReceipts(state).length) {
+        const { currentRunReads } = taskSourceIndex(state);
+        const [parent, ...remaining] = sourceTargets.filter(item => currentRunReads.has(item.path));
+        for (const target of remaining) {
+          if (target.parentOnly || !parent || !scopesDisjoint([parent.path], [target.path])) continue;
+          add("review", input.language === "zh" ? "文件审查" : "Source review", [target.path],
+            `Review ${target.path} against the requested goal. Use the existing source evidence. Report only file-local findings and their impact. The parent handles ${parent.path} and integration.`,
+            ["independent_read"], [target.path], [parent.path]);
+        }
+      }
     }
   }
   const baseline = input.baseline;

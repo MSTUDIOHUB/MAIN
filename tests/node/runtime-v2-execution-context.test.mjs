@@ -288,6 +288,18 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
   return options.definitions ? selected : selected.map((tool) => tool.function.name);
 }
 
+test("automatic wait is appended after the stable tool prefix and survives settlement", () => {
+  for (const mode of ["execute", "analyze"]) {
+    const payload = { automaticDelegation: true, modelDelegationAllowed: false, collaborationRequiresProposal: true };
+    const names = patch => collaborationSurfaceFixture(mode, { ...payload, ...patch }, { requirement: "optional" });
+    const first = names({});
+    assert.ok(!first.includes("spawn_subagent") && !first.includes("wait_subagents"));
+    const running = names({ activeSubagents: [{ id: "reader" }] });
+    assert.deepEqual(running, [...first, "wait_subagents"]);
+    assert.deepEqual(names({ settledSubagentCount: 1, allSubagentsSettled: true }), running);
+  }
+});
+
 test("explicit collaboration exposes the parent contract only where a direct staged edit can use it", () => {
   const contract = "record_execution_contract";
   const available = executionToolDefinitions.runtimeV2ToolDefinitions().filter(tool =>
@@ -308,9 +320,14 @@ test("explicit collaboration exposes the parent contract only where a direct sta
     });
     assert.ok(preferred[contract], "preferred collaboration exposes the contract to unlock parallel write delegation");
     assert.match(preferred.spawn_subagent.description, /record_execution_contract/);
-    assert.ok(!offered(mode, { requirement: "optional" }, {
+    assert.ok(offered(mode, { requirement: "optional" }, {
       collaborationPreferred: false, collaborationRequiresProposal: true, modelDelegationAllowed: true,
-    })[contract]);
+    })[contract], "the explicit optional path also keeps its prerequisite stable");
+    const automatic = offered(mode, { requirement: "optional" }, {
+      collaborationPreferred: true, collaborationRequiresProposal: true, automaticDelegation: true, modelDelegationAllowed: false,
+    });
+    assert.ok(automatic[contract]);
+    assert.ok(!automatic.spawn_subagent, "the scheduler owns the split");
     const restricted = offered(mode, { available: available.filter(tool => tool.function.name !== contract) });
     assert.ok(!restricted[contract]);
     assert.doesNotMatch(restricted.spawn_subagent.description, /record_execution_contract/);
@@ -7250,7 +7267,7 @@ test("preferred collaboration keeps the user's deliverable authoritative instead
   assert.match(prompt, /a\.ts.*b\.ts/);
   assert.doesNotMatch(prompt, /long-internal-ledger-id|other-internal-id/);
   assert.match(prompt, /required_paths.*matched by path/i);
-  assert.match(prompt, /independent work.*spawn_subagent.*alongside your own reads/i);
+  assert.doesNotMatch(prompt, /alongside your own reads|default to a split/i);
   assert.doesNotMatch(prompt, /Read-only children can investigate/, "the spawn tool already explains the read scope");
   assert.doesNotMatch(prompt, /prioritize issuing|up to 2 spawn_subagent calls|as many|must delegate/i);
 });
@@ -7275,8 +7292,8 @@ test("the assembled execution request describes optional delegation only through
   const prompt = (extra, available) => base + providerRequest.providerModeInstruction(
     { payload: { ...payload, ...extra } }, "", { ...surface, hasSpawnSubagent: available });
   assert.doesNotMatch(prompt({}, false), /prefers parallel|prefers collaboration|spawn_subagent|COLLABORATION METHOD/i);
-  assert.match(prompt({}, true), /prefers collaboration.*spawn_subagent alongside your own reads/i);
-  assert.match(prompt({ allSubagentsSettled: true }, true), /prefers collaboration.*spawn_subagent.*alongside your own reads/i);
+  assert.match(prompt({ automaticDelegation: true, modelDelegationAllowed: false }, false), /MAIN schedules independent work/i);
+  assert.doesNotMatch(prompt({ allSubagentsSettled: true, automaticDelegation: true }, false), /MAIN schedules|spawn_subagent/i);
   assert.match(system("forbidden"), /explicitly disabled subagents/i);
   assert.match(system("preferred", "required"), /explicitly requires delegation/i);
 });
@@ -7288,7 +7305,7 @@ test("after implementation starts, child capacity remains available without repe
         delegationSourceTargets: [{ path: "seen.ts", id: "seen" }, { path: "reserved.ts", id: "reserved", parentOnly: true }] },
     }, "", { workspaceChange: mode === "execute" ? "started" : undefined,
       hasReadFile: true, hasMutation: true, hasSpawnSubagent: true, hasWaitSubagents: false });
-    assert.match(prompt, /prefers collaboration/);
+    assert.doesNotMatch(prompt, /prefers collaboration/);
     assert.match(prompt, /1 free child request slot\b/);
     assert.match(prompt, /parentOnly.*reserved\.ts/);
     assert.doesNotMatch(prompt, /seen\.ts|delegate independent work early|overlap investigations/);
@@ -7310,7 +7327,7 @@ test("model-directed implementation guidance appears once on the admitted tool",
   for (const mode of ["execute", "validate"]) {
     const text = prompt(mode, true);
     assert.match(text, /task_kind="implement".*access_mode="write".*implementation_operation.*implementation_plan/);
-    assert.match(text, /one pending file/i);
+    assert.match(text, /pending files with the same operation/i);
     assert.match(text, /join.*before.*validation/i);
     assert.doesNotMatch(text, /optional children are read-only/i);
     assert.doesNotMatch(prompt(mode, false), /implementation_plan/);
@@ -7335,7 +7352,7 @@ test("a single available child slot runs in parallel with the parent", () => {
     remainingSubagentCapacity: 2, activeSubagents: [{ id: "source-review", objective: "Check an independent component" }],
   } }, "", surface);
   assert.match(overlap, /1 free child request slot\b/i);
-  assert.match(overlap, /prefers collaboration/i);
+  assert.doesNotMatch(overlap, /prefers collaboration/i);
 });
 
 test("execution prompt stops asking for the same source after versioned evidence exists", () => {
@@ -10847,12 +10864,15 @@ test("child handoff keeps complete canonical source windows when the run budget 
     contextBudget: { inputBudget },
   });
 
-  const { context: capsule, sourceTargets, inheritedEvidence } = build(100_000);
+  const { context: capsule, sourceTargets, inheritedEvidence, sourceCoverage } = build(100_000);
   assert.deepEqual(sourceTargets, ["src/main.js"]);
+  assert.equal(sourceCoverage.length, 1);
+  assert.equal(sourceCoverage[0].windows[0].content, completeContent);
   assert.deepEqual(inheritedEvidence.map(entry => entry.id), ["current"]);
   assert.deepEqual(JSON.parse(capsule).parentEvidenceCatalog, [{ ...inheritedEvidence[0], id: "parent:current" }]);
   const omitted = build(1_000);
   assert.deepEqual(omitted.sourceTargets, []);
+  assert.deepEqual(omitted.sourceCoverage, []);
   assert.deepEqual(omitted.inheritedEvidence, []);
   assert.doesNotMatch(omitted.context, /COMPLETE_PARENT_WINDOW_TAIL/);
   assert.match(capsule, /source:src\/main\.js:main-v1/);

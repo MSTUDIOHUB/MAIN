@@ -1,9 +1,8 @@
-import { logCollaboration } from "../../lib/sessionCollaborationLog";
-import { sessionMemberFor, activeCollaboration } from "../../lib/sessionCollaboration";
 import { commitProviderToolPrefix, projectProviderToolPrefix } from "./providerToolPrefix";
 import { markRuntimeV2AnchorSent } from "./executionProviderAnchors";
 import { RuntimeV2InputRebuild } from "./executionInputRecovery";
 import { immediateShellCorrection } from "./executionRecoveryContext";
+import { canSuggestManagedBrowser } from "./executionAuthorizationContext";
 import { executionReadPressure } from "../../lib/runtime-v2/executionReadPressure";
 import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
 import { isRuntimeContextBudgetExceededError, RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
@@ -15,7 +14,6 @@ import { runtimeV2CommandFailureForReport } from "../../lib/runtime-v2/completio
 import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
 import { boundReadOnlyHistory, createReadOnlyHistoryCompactionState } from "./readOnlyHistory";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
-import { collaborationInstruction } from "./sessionCoordinator";
 import { buildCapsuleModelActivityContext } from "../../lib/capsuleModelContext";
 import { visibleRuntimeV2CharacterReplays } from "./executionProviderSourceCoverage";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
@@ -336,13 +334,15 @@ async function performRuntimeV2ProviderRequest(
       };
   const omitMaxTokens = !budget && !isLocalProfile(requestSettings);
   const decisionContextBase = {
+    managedBrowserAvailable: executing && !readOnly && !approvedPlan && !executionContract &&
+      (toolNames.has("browser_evaluate") || toolNames.has("tool_search")) && canSuggestManagedBrowser(input.ports),
     fullAccess: runtimeV2FullAccess(input.ports, input.command),
     globalChatRoot: input.ports.context.globalChatRoot,
     aggregate,
     preferredValidation,
     hasBaselineTopology: Boolean(input.ports.context.projectBaselineContext?.topology.length),
     approvedPlan,
-    editorInstruction: [collaborationInstruction(input.ports), editorGuidance.instruction, runtimeV2UnityRouteGuidance(
+    editorInstruction: [editorGuidance.instruction, runtimeV2UnityRouteGuidance(
       aggregate, toolNames, runtimeV2WorkspaceMcpSnapshot(input.ports), input.ports.context.runWorkspace,
     )].filter(Boolean).join("\n"),
     editorDiagnosticRepair: editorRepair,
@@ -585,10 +585,6 @@ async function performRuntimeV2ProviderRequest(
   });
   activity.acquiringLane();
   const laneStartedAt = Date.now();
-  const link = sessionMemberFor(state, input.ports.context);
-  const batch = activeCollaboration(state, input.ports.context.turnId);
-  const collaboration = link || batch ? { link, batch, sessionId: link ? input.ports.context.runSessionId ?? undefined : undefined } : null;
-  if (collaboration) logCollaboration("model_wait", collaboration);
   logRequestTiming("lane_requested");
   const lane = await acquireModelLane({
     config: state.config,
@@ -637,9 +633,6 @@ async function performRuntimeV2ProviderRequest(
   const wireCallbacks = createRuntimeV2WireCallbacks({
     retryDisposition: getDisposition,
     onResponseStarted: () => {
-      if (!responseStarted && collaboration) logCollaboration("model_started", {
-        ...collaboration, elapsedMs: Date.now() - laneStartedAt,
-      });
       responseStarted = true;
     },
     onDispatch: () => {
@@ -750,8 +743,6 @@ async function performRuntimeV2ProviderRequest(
     });
   } finally {
     lane.release();
-    if (collaboration) logCollaboration("model_finished", { ...collaboration, elapsedMs: Date.now() - streamWallStartedAt,
-      reason: input.signal.aborted ? "aborted" : responseStarted ? "output" : "no_output" });
   }
   visualContext.record(result.visualTransportReceipt);
   const protocolContent = result.actionableContent || result.content || streamedText;

@@ -15307,6 +15307,7 @@ pub fn run() {
             delete_plan_files,
             apply_app_icon_variant,
             remote_control::remote_control_get_state,
+            remote_control::remote_control_request_keychain_access,
             remote_control::lan::remote_control_lan_addresses,
             remote_control::lan::remote_control_lan_start,
             remote_control::lan::remote_control_lan_stop,

@@ -146,8 +146,6 @@ export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown
   } else if (toolName === "unity_create_scene" && (result?.success !== true ||
     typeof result.version !== "string" || !/^sha256-[a-f\d]{64}$/.test(result.version))) {
     reason = "unity_scene_result_unverified";
-  } else if ((toolName === "coordinate_sessions" || toolName === "prepare_session_change") && result?.ok !== true) {
-    reason = "session_assignment_rejected";
   } else if (isMainSelfControlToolName(toolName) && (result?.ok === false || result?.success === false)) {
     reason = typeof result.errorCode === "string" && result.errorCode.trim()
       ? result.errorCode.trim().toLowerCase()

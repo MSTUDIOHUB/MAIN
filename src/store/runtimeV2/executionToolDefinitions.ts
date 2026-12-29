@@ -22,7 +22,6 @@ import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TO
 import { UNITY_GAME_VIEW_DEFINITION } from "./executionUnityGameView";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import { PLAN_QUESTION_TOOL } from "./planQuestionTool";
-import { sessionCollaborationTools } from "./sessionCollaborationTools";
 
 const COMMAND_OUTPUT_TOOL: ToolDefinition = {
   type: "function",
@@ -146,6 +145,8 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
               kind: { type: "string", enum: ["inspect", "change", "compile", "verify"], description: "For automatic progress, distinguish file reads, edits, compilation and validation." },
               targets: { type: "array", maxItems: 24, items: { type: "string", maxLength: 520 },
                 description: "Workspace-relative files for a read/edit, not directories. Link generated outputs to a command. Never grants permission." },
+              depends_on: { type: "array", items: { type: "string" },
+                description: "IDs of earlier checklist items that must finish first. Use exact targets for independent work." },
               directories: { type: "array", maxItems: 24, items: { type: "string", maxLength: 520 },
                 description: "Only for kind=inspect. Relative subdirectories, without . or .. entries. Reading a sample proves partial coverage only." },
               reason: { type: "string", maxLength: 360,
@@ -170,7 +171,6 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
 };
 
 const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
-  ...sessionCollaborationTools.map(tool => tool.function.name),
   "list_directory",
   "glob_search",
   "grep_search",
@@ -252,7 +252,6 @@ export function runtimeV2ToolDefinitions(
     EXECUTION_QUESTION_TOOL,
     COMMAND_OUTPUT_TOOL,
     WAIT_COMMAND_JOB_TOOL,
-    ...sessionCollaborationTools,
     ...(loadSkillDefinition ? [loadSkillDefinition] : []),
   ].filter((definition) => {
     const name = definition.function.name;

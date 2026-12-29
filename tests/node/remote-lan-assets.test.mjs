@@ -42,6 +42,7 @@ test("LAN and relay packaging isolate their mobile entries and public files with
   const contents = await Promise.all(names.map(name => readFile(path.join(dist, name))));
   assert.ok(contents.every(buffer => !buffer.includes(secret)));
   assert.ok(names.some(name => /^assets\/FileSyntax-.+\.js$/.test(name)), "include lazy imports");
+  assert.ok(names.some(name => /^assets\/visualizeWorker-[\w-]+\.js$/.test(name)), "include the same-origin preview worker");
   assert.ok(names.includes("engine-logos/NOTICE.txt"));
   assert.ok(!names.includes("sw.js"));
   assert.ok(contents.some(buffer => buffer.includes("mode-lan")));
@@ -56,6 +57,7 @@ test("LAN and relay packaging isolate their mobile entries and public files with
   assert.ok(assets["/index.html"] && assets["/sw.js"] && !assets["/private.js"]);
   assert.ok(Object.keys(assets).some(name => /^\/assets\/MarkdownParser-[\w-]+\.js$/.test(name)));
   assert.ok(Object.keys(assets).some(name => /^\/assets\/FileSyntax-[\w-]+\.js$/.test(name)));
+  assert.ok(Object.keys(assets).some(name => /^\/assets\/visualizeWorker-[\w-]+\.js$/.test(name)));
   let sawRelay = false;
   for (const [name, asset] of Object.entries(assets)) {
     const bytes = Buffer.from(asset.content, "base64");

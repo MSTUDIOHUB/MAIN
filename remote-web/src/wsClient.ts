@@ -448,6 +448,12 @@ export class RemoteWsClient {
       return;
     }
     if (frame.type === "error") {
+      if (frame.code === "pairing_required" && this.creds && !this.pairing) {
+        // The relay still knows this browser, but the desktop cannot open
+        // this pairing. Keep saved credentials until a new pairing succeeds.
+        this.pause("rescan", "电脑缺少这台设备的配对密钥，请在 MAIN 的「手机远程控制」中生成新二维码并扫码。");
+        return;
+      }
       if (frame.fatal === true || this.pairing) {
         this.pause(this.pairing ? "rescan" : "error", String(frame.message || frame.code || "连接错误"));
       }

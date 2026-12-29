@@ -1,5 +1,6 @@
 import { commandObservation } from "./commandObservation";
 import { READ_COMMAND_OUTPUT } from "../commandDiagnostics";
+import { TOOL_SEARCH_TOOL_NAME } from "../toolSearch";
 import { extractReadFileWindowMetadata, recordReadWindowCoverage } from "../readFileWindow";
 import { resolveWorkspaceMutationTargets } from "../workspaceMutationTools";
 import { normalizeRuntimeV2FileIdentity } from "./fileIdentity";
@@ -128,8 +129,13 @@ export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregate
   const observeWindow = sourceWindowProgress(state, commands);
   for (const event of state.events) {
     if ("run" in event && event.run.runId !== state.run?.identity.runId) continue;
-    if (event.type === "tool.completed" && (event.receiptOrigin === "replayed" ||
-        commands.get(event.idempotencyKey)?.payload.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME)) continue;
+    if (event.type === "tool.completed") {
+      const name = commands.get(event.idempotencyKey)?.payload.toolName ?? event.presentation?.toolName;
+      // Finding a tool changes the available actions, never the evidence for
+      // the task. Query text and newly advertised schemas cannot buy retries.
+      if (event.receiptOrigin === "replayed" || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME ||
+          name === TOOL_SEARCH_TOOL_NAME) continue;
+    }
     const windowProgress = observeWindow(event);
     if (windowProgress !== undefined) {
       if (windowProgress) {

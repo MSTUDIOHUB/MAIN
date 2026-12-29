@@ -520,6 +520,7 @@ export interface SubmitElapsedTimerInput<
   sessionGet: () => TState;
   sessionSet: (patch: { elapsedTime: number }) => void;
   initialElapsedSeconds?: number;
+  getPermissionWaitMs?: (now: number) => number;
   nowMs?: () => number;
   setTimer?: (callback: () => void, ms: number) => TTimerHandle;
   clearTimer?: (timer: TTimerHandle) => void;
@@ -543,7 +544,15 @@ export function startSubmitElapsedTimer<
   const clearTimer = params.clearTimer || ((timer) => clearInterval(timer as ReturnType<typeof setInterval>));
   const startTime = nowMs();
   const initialElapsedSeconds = Math.max(0, Math.round(Number(params.initialElapsedSeconds) || 0));
-  const getElapsedSeconds = () => initialElapsedSeconds + Math.round((nowMs() - startTime) / 1000);
+  const initialWait = params.getPermissionWaitMs?.(startTime) ?? 0;
+  let observedWait = 0;
+  const getElapsedSeconds = () => {
+    const now = nowMs();
+    // Keep the last confirmed value between capsule cleanup and receipt
+    // publication. A resumed timer already excludes its previous waits.
+    observedWait = Math.max(observedWait, (params.getPermissionWaitMs?.(now) ?? 0) - initialWait);
+    return initialElapsedSeconds + Math.round(Math.max(0, now - startTime - observedWait) / 1000);
+  };
   const updateElapsedTime = () => {
     params.sessionSet({ elapsedTime: getElapsedSeconds() });
   };

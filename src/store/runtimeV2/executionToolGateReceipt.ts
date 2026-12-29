@@ -1,8 +1,9 @@
 import { currentUnityEditorIssue } from "../../lib/runtime-v2/unityEditorIssue";
+import { FINITE_SHELL_ONLY, looksLongRunningShellCommand } from "../../lib/toolExecutionContract";
 import { executionQuestionPolicy } from "./executionQuestionPolicy";
 import { compactDebugString } from "../../lib/debugLog";
 import type { RuntimeV2Command, RuntimeV2EventDraft, RuntimeV2ExecutionValidationAuthority } from "../../lib/runtime-v2";
-import { authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
+import { authorizationFor, canSuggestManagedBrowser, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
 import { recordToolResultHistory, toolCompletionFor } from "./executionEvidence";
 import { interruptedRuntimeV2ShellBatchReceipt } from "./executionSequentialShellBatchReceipt";
 import type { RuntimeV2PlanToolAuthorizationResult } from "./executionPlanAuthorization";
@@ -178,6 +179,19 @@ export function runtimeV2ToolPreExecutionReceipt(input: {
     return receipt.type === "validation.completed"
       ? { ...receipt, evidence: [], failureKind: "not_executed", failureReasonCode: "turn_capability_restricted" }
       : receipt;
+  }
+  // The native runner rejects persistent commands before starting a process.
+  // Keep the same capability boundary before approval and effect dispatch.
+  if (toolName === "run_command" && looksLongRunningShellCommand(args.command)) {
+    const reason = "shell_requires_managed_service";
+    const content = "TOOL_NOT_EXECUTED: " + FINITE_SHELL_ONLY + (canSuggestManagedBrowser(ports)
+      ? " For a local web check, use browser_evaluate (via tool_search if needed) with a verified loopback url, start_command and start_cwd. Inspect package scripts first. If a desktop launcher wraps Vite, use the frontend package's Vite script directly. Headless results cover only the web UI."
+      : "");
+    recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
+    ports.logStoreEvent("runtime_v2_tool_execution_blocked", { turnId: command.run.turnId,
+      runId: command.run.runId, commandKey: command.idempotencyKey, toolName, reason });
+    return toolCompletionFor(ports, command, toolName, args, target, content, "blocked", "not_executed",
+      undefined, undefined, reason);
   }
   const contract = command.kind === "execute_validation" ? deriveRuntimeV2ExecutionContract(aggregate) : null;
   if (aggregate && contract) {

@@ -1,4 +1,5 @@
 import { commandReproductions } from "./commandReproduction";
+import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DocumentReadback, verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import { unresolvedDirectChecks } from "./validationRetry";
@@ -56,6 +57,15 @@ export function hasPendingDirectExecutionContractTargets(
     !state.workPlan &&
     Boolean(deriveRuntimeV2ExecutionContract(state)) &&
     deriveRuntimeV2ExecutionContractMutationCoverage(state).pendingTargets.length > 0;
+}
+
+/** Direct edits can be checked between batches without closing the remaining
+ * checklist. Plans and execution contracts keep their own validation gates. */
+export function directInterimCheckMutation(
+  state: TurnAggregateV1, mutation = latestRuntimeV2WorkspaceChange(state), contract = deriveRuntimeV2ExecutionContract(state),
+) {
+  return state.strategy === "execute" && !state.workPlan && !state.sealedWorkPlan && !contract &&
+    mutation && state.run && isSameCanonicalRunIdentity(mutation.run, state.run.identity) ? mutation : null;
 }
 
 export function hasPendingDirectExecutionWork(state: TurnAggregateV1): boolean {

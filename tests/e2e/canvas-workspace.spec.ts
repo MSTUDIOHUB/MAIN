@@ -550,6 +550,7 @@ test("the logo is the sole view switch and keeps keyboard navigation on both sur
   await expect(header.getByTestId("model-settings-button")).toBeVisible();
   await expect(trigger).toHaveAccessibleName(/Switch.*Canvas/);
   await expect(trigger).toHaveText("AIN");
+  await expect(trigger.locator(".canvas-surface-mark")).toHaveCSS("height", "34px");
   await expect(trigger.locator("svg")).toHaveCount(1);
   await trigger.focus();
   await page.keyboard.press("ArrowDown");
@@ -561,6 +562,7 @@ test("the logo is the sole view switch and keeps keyboard navigation on both sur
   await expect(header.locator(".main-surface-switch, [data-testid^=switch-to-]")).toHaveCount(0);
   await expect(trigger).toHaveAccessibleName(/Switch.*MAIN/);
   await expect(trigger).toHaveText("");
+  await expect(trigger.locator(".canvas-surface-mark")).toHaveCSS("height", "38px");
   await expect(trigger.locator("svg")).toHaveCount(1);
   await expect(trigger).toBeFocused();
   await page.keyboard.press("ArrowUp");
@@ -2677,6 +2679,35 @@ test.describe("Visualize custom controls", () => {
     expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
   });
 });
+test.describe("Visualize chosen by the model after analysis", () => {
+  test.use({ userPrompt: "Review the settings panel and suggest a simpler workflow.", answerText: [
+    "## Proposed settings", "Keep the format independent of the layout.", "```present_visual",
+    '<label>Layout <select id="layout"><option value="notes">Notes</option><option value="photo">Photo</option></select></label>',
+    '<fieldset><legend>Format</legend><label><input type="radio" name="size" id="square" value="Square" checked>Square</label>',
+    '<label><input type="radio" name="size" id="wide" value="Wide">Wide</label></fieldset><output id="current">Square</output>',
+    '<label id="caption" hidden>Caption <input id="text"></label>',
+    '<script>const layout=document.getElementById("layout");layout.addEventListener("change",()=>{document.getElementById("caption").hidden=layout.value!=="photo"});',
+    'document.querySelectorAll("input[name=size]").forEach(r=>r.addEventListener("change",()=>{document.getElementById("current").textContent=document.querySelector(\'input[name="size"]:checked\').value}))</script>',
+    "```",
+  ].join("\n") });
+  test("shows a live inline preview without a slash command or a second model call", async ({ page }) => {
+    const inline = page.getByTestId("visualize-inline");
+    await expect(inline.getByTestId("visualize-custom")).toHaveAttribute("data-ready", "true", { timeout: 12000 });
+    const preview = inline.frameLocator("iframe");
+    await expect(preview.locator("#caption")).toBeHidden();
+    await expect(preview.locator("#layout option")).toHaveCount(2);
+    await preview.getByRole("radio", { name: "Wide" }).check();
+    await expect(preview.locator("#current")).toHaveText("Wide");
+    await preview.locator("#layout").selectOption("photo");
+    await expect(preview.locator("#caption")).toBeVisible();
+    await expect(preview.locator("#wide")).toBeChecked();
+    await preview.locator("#layout").selectOption("notes");
+    await expect(preview.locator("#caption")).toBeHidden();
+    await expect(page.getByTestId("canvas-answer-view")).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+  });
+});
+
 test.describe("Visualize ordinary HTML", () => {
   test.use({ answerText: ["```html",visualHTML,"```"].join("\n") });
   test("keeps an ordinary HTML example as text", async ({ page }) => {
@@ -2684,7 +2715,40 @@ test.describe("Visualize ordinary HTML", () => {
     await expect(page.getByTestId("visualize-custom")).toHaveCount(0);
   });
 });
-for (const [kind, content] of [["timeout", "<script>while(true){}</script>"],["markup", '<img src="https://forbidden.invalid/demo" onerror="alert(1)">']]) {
+
+test.describe("Visualize grouped choices", () => {
+  test.use({ answerText: [
+    "```present_visual",
+    '<div id="group"><button data-mode="Photo">Photo</button><button data-mode="Audio">Audio</button></div>',
+    '<div id="preview"><span>Choose</span></div><div id="summary"></div>',
+    '<script>document.getElementById("group").addEventListener("click",function(event){',
+    'const btn=event.target.closest("button");this.querySelectorAll("button").forEach(b=>b.classList.remove("active"));',
+    'btn.classList.add("active");document.getElementById("preview").querySelector("span").textContent=btn.dataset.mode;',
+    'document.getElementById("summary").innerHTML="<strong>Mode</strong><br>"+btn.dataset.mode;})</script>',
+    "```",
+  ].join("\n") });
+  test("delegated buttons switch local preview state and quote only text", async ({ page }) => {
+    const inline = page.getByTestId("visualize-inline");
+    await expect(inline.getByTestId("visualize-custom")).toHaveAttribute("data-ready", "true", { timeout: 12000 });
+    const frame = inline.frameLocator("iframe");
+    for (const name of ["Photo", "Audio"]) {
+      await frame.getByRole("button", { name }).click();
+      await expect(frame.locator("button.active")).toHaveText(name);
+      await expect(frame.locator("#preview span")).toHaveText(name);
+      await expect(frame.locator("#summary strong")).toHaveText("Mode");
+    }
+    await inline.getByTestId("visualize-quote").click();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/summary = "[^"]*Audio"/);
+    await expect(page.getByTestId("composer-textarea")).not.toHaveValue(/<strong>|data-mode|@[0-9]/);
+  });
+});
+
+for (const [kind, content] of [
+  ["timeout", "<script>while(true){}</script>"],
+  ["markup", '<img src="https://forbidden.invalid/demo" onerror="alert(1)">'],
+  ["dynamic markup", `<div id="out"></div><script>document.getElementById("out").innerHTML='<img src="https://forbidden.invalid/demo">'</script>`],
+  ["dynamic handler", `<div id="out"></div><script>document.getElementById("out").innerHTML='<b onclick="alert(1)">Click</b>'</script>`],
+]) {
   test.describe("Visualize failure " + kind, () => {
     test.use({ answerText:["```present_visual","<div>Demo</div>",content,"```"].join("\n") });
     test("stops unsafe or stuck content and keeps source accessible", async ({page}) => {

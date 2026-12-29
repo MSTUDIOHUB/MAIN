@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import { IconFileText, IconChevronDown, IconChevronRight, IconEdit, IconEllipsis } from "./Icons";
+import { IconFileText, IconEdit, IconEllipsis } from "./Icons";
 import type { PlanReviewActionRequest } from "../lib/actionRequest";
 
 import { CapsuleDialog, CapsuleStop } from "./CapsuleControls";
@@ -57,7 +57,7 @@ export default function PlanReviewCapsule({
       data-request-id={request.requestId}
       data-plan-revision={request.planRevision}
       data-artifact-hash={request.artifactHash}
-      className="capsule-stack"
+      className="capsule-stack plan-decision"
       onKeyDown={(event) => {
         if (deleting || event.key !== "Escape" || !showMore) return;
         setShowMore(false);
@@ -65,10 +65,11 @@ export default function PlanReviewCapsule({
       }}
     >
       <div className="capsule-heading">
-        <span data-testid="capsule-status-label" className="capsule-title">
-          {zh ? "待审批" : "Awaiting approval"}
-        </span>
-        <span className="capsule-muted">{zh ? `修订 ${request.planRevision}` : `Revision ${request.planRevision}`}</span>
+        <div className="plan-decision-title">
+          <IconFileText aria-hidden="true" className="size-4" />
+          <span data-testid="capsule-status-label" className="capsule-title">{zh ? "计划待审批" : "Plan ready for review"}</span>
+          <span className="capsule-muted">{zh ? `修订 ${request.planRevision}` : `Revision ${request.planRevision}`}</span>
+        </div>
         {onViewPlan && <button type="button" className="capsule-link" onClick={onViewPlan}>{zh ? "查看计划" : "Open plan"}</button>}
         {onRejectAndDelete && <button ref={moreRef} type="button" data-testid="plan-review-more" disabled={pending} aria-expanded={showMore} aria-controls={moreId}
           aria-label={zh ? "更多计划操作" : "More plan actions"} title={zh ? "更多计划操作" : "More plan actions"}
@@ -78,25 +79,9 @@ export default function PlanReviewCapsule({
         </button>}
       </div>
       {!onOpenReview && <p className="capsule-error">{zh ? "未取得该版本完整正文，不能批准。" : "The full revision is unavailable. Approval is disabled."}</p>}
-      <div className="capsule-plan-options">
-        <button type="button" data-testid="plan-review-capsule-approve" disabled={pending || !onOpenReview || !!feedback.trim()} onClick={event => { event.currentTarget.focus({ preventScroll: true }); onOpenReview?.(); }}
-          className="capsule-option">
-          <IconFileText aria-hidden="true" className="size-4 shrink-0 text-[var(--accent)]" />
-          <span className="capsule-plan-label">{zh ? "审阅计划" : "Review plan"}</span>
-          <IconChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-[var(--surface-text-muted)]" />
-        </button>
-        <button type="button" data-testid="plan-adjust-open" aria-expanded={editing} aria-controls={formId} disabled={pending}
-          className="capsule-option"
-          onClick={() => { setShowMore(false); setEditing(value => !value); }}>
-          <IconEdit aria-hidden="true" className="size-4 shrink-0 text-[var(--surface-text-muted)]" />
-          <span className="capsule-plan-label">{zh ? "补充或修改" : "Request changes"}</span>
-          {!editing && feedback.trim() && <span className="capsule-muted">
-            {zh ? "有未提交的意见" : "Unsubmitted feedback"}
-          </span>}
-          {editing ? <IconChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-[var(--surface-text-muted)]" />
-            : <IconChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-[var(--surface-text-muted)]" />}
-        </button>
-      </div>
+      {!editing && !!feedback.trim() && <p className="capsule-muted">
+        {zh ? "请先提交或清空意见。" : "Submit or clear your feedback before reviewing."}
+      </p>}
       {onRejectAndDelete && <div id={moreId} className="capsule-actions" hidden={!showMore}>
         <button type="button" data-testid="plan-reject-delete-button" disabled={pending}
           data-action="reject" onClick={event => { event.currentTarget.focus({ preventScroll: true }); setDeleting(true); }}>
@@ -128,15 +113,27 @@ export default function PlanReviewCapsule({
         onSubmit={(event) => { event.preventDefault(); void submitFeedback(); }}>
         <textarea data-testid="plan-adjust-input" rows={2} autoFocus disabled={pending} value={feedback} onChange={(event) => setFeedback(event.target.value)}
           aria-label={zh ? "计划修改意见" : "Requested plan changes"}
-          placeholder={zh ? "补充要求或说明需要修改的内容，提交后重新审阅" : "Describe what to change in the plan"}
+          placeholder={zh ? "说明需要修改的内容" : "Describe what to change in the plan"}
           className="capsule-field" />
+        <button type="submit" data-testid="plan-adjust-submit" disabled={pending || !feedback.trim()}
+          className="capsule-link">{submitting ? zh ? "正在提交…" : "Submitting…" : zh ? "提交意见" : "Submit feedback"}</button>
       </form>}
-      <div className="capsule-actions">
-        <CapsuleStop language={language} testId="plan-reject-button" onStop={onReject} disabled={pending}
+      <div className="capsule-actions approval-actions">
+        <CapsuleStop showLabel language={language} testId="plan-reject-button" onStop={onReject} disabled={pending}
           label={zh ? "保留计划并结束" : "End turn and keep plan"}
           hint={zh ? "结束本轮，保留计划文件，不开始执行。" : "End this turn and keep the plan without running it."} />
-        {editing && <button type="submit" form={formId} data-testid="plan-adjust-submit" disabled={pending || !feedback.trim()}
-          className="theme-plan-primary">{submitting ? zh ? "正在提交…" : "Submitting…" : zh ? "提交意见" : "Submit feedback"}</button>}
+        <div className="capsule-pair">
+          <button type="button" data-testid="plan-adjust-open" aria-expanded={editing} aria-controls={editing ? formId : undefined} disabled={pending}
+            onClick={() => { setShowMore(false); setEditing(value => !value); }}>
+            <IconEdit aria-hidden="true" className="size-4" />
+            {editing ? (zh ? "收起意见" : "Hide feedback") : (zh ? "补充或修改" : "Request changes")}
+          </button>
+          <button type="button" data-testid="plan-review-capsule-approve" className="theme-plan-primary"
+            disabled={pending || !onOpenReview || !!feedback.trim()}
+            onClick={event => { event.currentTarget.focus({ preventScroll: true }); onOpenReview?.(); }}>
+            {zh ? "审阅计划" : "Review plan"}
+          </button>
+        </div>
       </div>
       {error && <p role="alert" className="capsule-error">{error}</p>}
     </div>

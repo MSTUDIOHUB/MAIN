@@ -1,4 +1,5 @@
 import type { AppConfig } from "./appTypes";
+import { hasLiveSubagentController } from "./subagentControl";
 import type { RuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
 import { projectSubagentFindings } from "./subagentFindings";
 import { subagentDisplayName } from "./subagentDisplayName";
@@ -101,7 +102,9 @@ export interface SubagentRunSnapshot {
   scope?: string;
   allowedPaths?: string[];
   expectedOutput?: string;
-  /** Fresh runtime identity; absent only on persisted pre-closure-contract records. */
+  /** Legacy snapshots without epoch and attempt remain display-only. */
+  sessionEpoch?: string;
+  attemptId?: string;
   runId?: string;
   parentRunId?: string | null;
   status: SubagentStatus;
@@ -407,7 +410,7 @@ export function resolveSubagentCapacityPolicy(
     maxActiveRequests: observed.maxActiveSubagents,
     ...(observed.subagentCapacityReason ? { subagentCapacityReason: observed.subagentCapacityReason } : {}),
     maxBurstActiveRequests: observed.maxActiveSubagents,
-    maxConcurrentChildren: observed.maxActiveSubagents,
+    maxConcurrentChildren: observed.maxScheduledSubagents ?? observed.maxActiveSubagents,
   };
 }
 
@@ -668,114 +671,13 @@ export function projectSubagentRuns(
   return [...records.values()].sort((a, b) => a.createdAt - b.createdAt);
 }
 
-interface SubagentRuntimeOwnership {
-  sessionEpoch: string;
-  generation: string;
-}
-
-interface OwnedSubagentAbortController extends SubagentRuntimeOwnership {
-  subagentId: string;
-  threadId: string;
-  parentTurnId: string;
-  controller: AbortController;
-}
-
-const childAbortControllers = new Map<string, OwnedSubagentAbortController>();
-
-export interface SubagentScopeLease {
-  threadId: string;
-  /** Session-instance fence. Runtime leases always normalize this value. */
-  sessionEpoch?: string;
-  parentTurnId: string;
-  subagentId: string;
-  /** Runtime-instance fence for same-owner replacement races. */
-  generation?: string;
-  scopeKey: string;
-  workspace: string;
-  allowedPaths: string[];
-  accessMode?: CollaborationAccessMode;
-  createdAt: number;
-}
-
-const scopeLeases = new Map<string, SubagentScopeLease>();
-// Reservations serialize child ownership without blocking the parent. They
-// become active leases only when a child begins a real source-tool operation.
-const scopeReservations = new Map<string, SubagentScopeLease>();
-const LEGACY_SUBAGENT_SESSION_EPOCH = "legacy-session-epoch";
-
-export function normalizeSubagentSessionEpoch(value: unknown): string {
-  return String(value || "").trim() || LEGACY_SUBAGENT_SESSION_EPOCH;
-}
-
-interface SubagentScopeOwnershipExpectation extends SubagentRuntimeOwnership {
-  threadId: string;
-  parentTurnId: string;
-}
-
-function matchesScopeOwnership(
-  lease: SubagentScopeLease,
-  subagentId: string,
-  expected?: SubagentScopeOwnershipExpectation,
-): boolean {
-  if (lease.subagentId !== subagentId) return false;
-  if (!expected) return true;
-  return lease.threadId === expected.threadId &&
-    lease.parentTurnId === expected.parentTurnId &&
-    normalizeSubagentSessionEpoch(lease.sessionEpoch) === expected.sessionEpoch &&
-    String(lease.generation || "").trim() === expected.generation;
-}
-
-export function releaseSubagentScopeLease(
-  subagentId: string,
-  expected?: SubagentScopeOwnershipExpectation,
-): void {
-  for (const [key, lease] of scopeLeases.entries()) {
-    if (matchesScopeOwnership(lease, subagentId, expected)) scopeLeases.delete(key);
-  }
-  for (const [key, reservation] of scopeReservations.entries()) {
-    if (matchesScopeOwnership(reservation, subagentId, expected)) scopeReservations.delete(key);
-  }
-}
-
-function matchingAbortControllerEntries(
-  id: string,
-  expected?: SubagentScopeOwnershipExpectation,
-): Array<[string, OwnedSubagentAbortController]> {
-  return [...childAbortControllers.entries()].filter(([, entry]) =>
-    entry.subagentId === id &&
-    (!expected || (
-      entry.threadId === expected.threadId &&
-      entry.parentTurnId === expected.parentTurnId &&
-      entry.sessionEpoch === expected.sessionEpoch &&
-      entry.generation === expected.generation
-    ))
-  );
-}
-
-export function cancelSubagentRun(
-  id: string,
-  expected?: SubagentScopeOwnershipExpectation,
-): boolean {
-  const entries = matchingAbortControllerEntries(id, expected);
-  for (const [, entry] of entries) entry.controller.abort();
-  return entries.length > 0;
-}
-
-export function hasLiveSubagentController(
-  id: string,
-  expected?: SubagentScopeOwnershipExpectation,
-): boolean {
-  return matchingAbortControllerEntries(id, expected).length > 0;
-}
-
 export function reconcileOrphanedSubagentEvents(
   events: readonly MainThreadEvent[],
   now = Date.now(),
 ): MainThreadEvent[] {
   let reconciled = [...events];
   for (const run of projectSubagentRuns(events)) {
-    if (!isSubagentActiveStatus(run.status) || hasLiveSubagentController(run.id)) continue;
-    releaseSubagentScopeLease(run.id);
+    if (!isSubagentActiveStatus(run.status) || hasLiveSubagentController(run)) continue;
     const error = "SUBAGENT_ORPHANED_AFTER_RESTART: the persisted run has no live runtime controller and was closed during session restore.";
     reconciled = appendRuntimeEvent(reconciled, withEventSchema({
       type: "subagent.updated",

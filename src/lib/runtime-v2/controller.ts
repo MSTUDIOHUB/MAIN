@@ -1,5 +1,7 @@
 import { EFFECT_OUTCOME_UNKNOWN, mayHaveDispatched, needsEffectDispatch, repeatsUncertainEffect, uncertainEffects, UNCERTAIN_EFFECT_NOTICE } from "./effectDispatch";
 import type { TurnAggregateV1 } from "./aggregate";
+import type { PendingPermissionWait } from "./turnTiming";
+import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import { parseRuntimeV2FinalizationPayload, runtimeV2TerminalProjection } from "./terminal";
 import { admissionDraft, observationDraft, type RuntimeV2Admission, type RuntimeV2Observation } from "./controllerEvents";
 export type { RuntimeV2Admission } from "./controllerEvents";
@@ -39,6 +41,7 @@ export interface RuntimeV2ControllerSnapshot {
   readonly revision: number;
 }
 interface RuntimeV2ControllerOptions {
+  readonly canceledPermissionWait?: PendingPermissionWait;
   readonly abortSignal?: AbortSignal;
   readonly isExternalCancellationPending?: () => boolean;
   readonly onUncertainEffect?: (command: RuntimeV2Command) => void;
@@ -581,12 +584,16 @@ export class RuntimeV2Controller {
     const state = this.requireAggregate();
     if (!state.run || !state.scheduledCommands.some((item) => item.idempotencyKey === command.idempotencyKey)) return;
     const eventBase = this.eventBase();
+    const wait = this.options?.canceledPermissionWait;
     await this.apply(asEvent({
       ...eventBase,
       type: "command.completed",
       run: state.run.identity,
       idempotencyKey: command.idempotencyKey,
       status,
+      ...(status === "canceled" && command.payload.toolName === "run_command" &&
+        wait?.commandKey === command.idempotencyKey && isSameCanonicalRunIdentity(wait.run, command.run)
+        ? { systemPermissionWaitMs: wait.pausedMs } : {}),
       ...(failureReasonCode ? { failureReasonCode } : {}),
       ...(providerRetryDelay !== undefined ? {
         providerRetryAt: eventBase.at + Math.min(providerRetryDelay, Number.MAX_SAFE_INTEGER - eventBase.at),

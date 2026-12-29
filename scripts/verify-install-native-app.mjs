@@ -94,9 +94,14 @@ async function tree(directory) {
 async function sourceFingerprint() {
   const list = (extra) => command("git", ["ls-files", "-z", ...extra, "--", ...SOURCE_PATHS]).stdout.split("\0").filter(Boolean).sort();
   const tracked = list(["--cached"]);
+  const deleted = new Set(list(["--deleted"]));
   const untracked = list(["--others", "--exclude-standard"]);
   const files = [];
-  for (const name of [...new Set([...tracked, ...untracked])].sort()) files.push(await entry(path.join(ROOT, name), name));
+  for (const name of [...new Set([...tracked, ...untracked])].sort()) {
+    // A tracked deletion is part of the worktree. Restoring the file while
+    // building must also change the fingerprint.
+    files.push(deleted.has(name) ? { path: name, type: "deleted" } : await entry(path.join(ROOT, name), name));
+  }
   return { sha256: sha256(JSON.stringify(files)), trackedSha256: sha256(JSON.stringify(files.filter((item) => tracked.includes(item.path)))),
     trackedPaths: tracked, untrackedPaths: untracked, files };
 }

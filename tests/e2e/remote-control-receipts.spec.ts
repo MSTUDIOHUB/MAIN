@@ -18,6 +18,7 @@ test("remote settings only report confirmed removal, pairing and push outcomes",
     let pushes = 0;
     const phone = {
       phoneId: "ph_device_a", name: "Studio Phone", platform: "iOS", pairedAt: Date.now(),
+      relayUrl: "https://relay.example.test",
       revoked: false, revocationConfirmed: false,
     };
     const state = {
@@ -32,7 +33,7 @@ test("remote settings only report confirmed removal, pairing and push outcomes",
     host.invoke = async (cmd: string, args: any = {}) => {
       if (cmd === "plugin:event|listen" && args.event === "remote-control-status") {
         host.emitRemoteState = (patch: object) => {
-          Object.assign(state, patch);
+          Object.assign(state, { pairedPhones: [phone] }, patch);
           callbacks.get(args.handler)?.({ payload: structuredClone(state) });
         };
         return args.handler;
@@ -63,6 +64,28 @@ test("remote settings only report confirmed removal, pairing and push outcomes",
   await sidebar.getByRole("button", { name: "系统设置", exact: true }).click();
   await page.getByTestId("settings-tab-remote").click();
   const panel = page.getByTestId("remote-control-settings");
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.emitRemoteState({
+    onlinePhoneIds: [], missingPairingKeyIds: ["ph_device_a"],
+  }));
+  await expect(panel.getByText("需重新配对", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("alert")).toContainText("扫描新二维码");
+  await expect(panel.getByRole("button", { name: "生成配对二维码" })).toBeEnabled();
+  await expect(panel.getByRole("img", { name: "配对二维码" })).toHaveCount(0);
+  await page.evaluate(async () => {
+    const host = (window as any).__TAURI_INTERNALS__;
+    const [old] = (await host.invoke("remote_control_get_state")).pairedPhones;
+    host.emitRemoteState({
+      onlinePhoneIds: ["ph_device_new"],
+      pairedPhones: [old, { ...old, phoneId: "ph_device_new" }],
+    });
+  });
+  await expect(panel.getByText("需重新配对", { exact: true })).toBeVisible();
+  await expect(panel.getByText("在线", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.emitRemoteState({
+    onlinePhoneIds: ["ph_device_a"], missingPairingKeyIds: [],
+  }));
+  await expect(panel.getByText("需重新配对", { exact: true })).toHaveCount(0);
   await panel.getByRole("button", { name: "移除设备" }).click();
   await expect(panel.getByText(/本机已禁用，等待中继确认移除/)).toBeVisible();
   await expect(panel.getByText("中继已确认移除设备。")).toHaveCount(0);

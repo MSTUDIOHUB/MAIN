@@ -47,6 +47,9 @@ export function runtimeV2ToolOutcomePresentation(completion: Completion, languag
       (language === "zh" ? "本操作被阻止，未执行。请根据权限或前置条件调整后续操作。" : "This operation was blocked before execution. Adjust the next action to its permissions and prerequisites.")
     : toolOutcome === "failed" && completion.type === "tool.completed"
     ? (() => {
+        if (completion.commandObservation?.reason === "empty_socket_probe") return language === "zh"
+          ? "端口查询退出码为 1，未返回匹配项或诊断信息，服务状态仍需确认。"
+          : "Socket query exited 1 with no matches or diagnostics. Service readiness is unknown.";
         const described = describeWorkspaceToolFailure(completion.failureReasonCode, language, presentation?.toolName);
         if (described) {
           return language === "zh" ? `执行失败：${described.cardMessage}` : `Execution failed: ${described.cardMessage}`;

@@ -1,6 +1,7 @@
 import { executionRecoveryContext } from "./executionRecoveryContext";
 import { projectProviderToolPrefix } from "./providerToolPrefix";
 import { runtimeV2CommandTaskReadyForConclusion } from "../../lib/runtime-v2/completion";
+import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
 import { mainOperationProgress } from "../../lib/runtime-v2/mainOperationProgress";
 import { mainOperationTool } from "../../lib/mainOperations";
 import { FILE_EDIT_TOOL_NAMES } from "../../lib/workspaceMutationTools";
@@ -22,7 +23,7 @@ import {
 } from "../../lib/runtime-v2";
 import { isNonExecutableDocumentPath, sourceValidationHints } from "../../lib/projectValidationOptions";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DirectExecuteMutationTargets } from "../../lib/runtime-v2/validationReceipt";
-import { unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
+import { pendingRepairLocations, unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import { isolatedTestReminder } from "../../lib/runtime-v2/isolatedTest";
 import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback";
@@ -36,7 +37,7 @@ import {
   extractProtectedNextRequestAnchors,
   type RuntimeV2NextRequestReadBudgetContext,
 } from "./executionBatchReadBudget";
-import { runtimeV2ExecutionContractMutationTargets, type deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME, runtimeV2ExecutionContractMutationTargets, type deriveRuntimeV2ExecutionContract } from "./executionContract";
 import type { RuntimeV2ExecutionContractAdvance } from "./executionContractAdvance";
 import {
   compactTextEnvelopeCatalog,
@@ -67,6 +68,7 @@ import type { runtimeV2GameViewRequestContext } from "./executionUnityGameView";
 import type { RuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 
 export interface RuntimeV2DecisionInstructionInput {
+  readonly managedBrowserAvailable?: boolean;
   readonly command: RuntimeV2Command;
   readonly aggregate: TurnAggregateV1 | null;
   readonly tools: readonly ToolDefinition[];
@@ -102,7 +104,7 @@ export type RuntimeV2DecisionInstructionBase = Omit<
 export function implementationSuggestion(
   state: TurnAggregateV1,
   coverage: readonly RuntimeV2MaterializedSourceCoverage[],
-  freeSlots = 1,
+  freeSlots?: number,
 ): string {
   const items = optionalImplementationTargets(state).filter(item => item.assignment && !/[,\r\n]/.test(item.target));
   const eligible = items.filter(item => item.operation === "create" || coverage.some(source =>
@@ -112,7 +114,8 @@ export function implementationSuggestion(
   const disjointItems = items.filter(item => areRuntimeV2SubagentWriteScopesDisjoint([firstChild.target], [item.target]));
   const parent = disjointItems.find(item => !eligible.includes(item)) ?? disjointItems[disjointItems.length - 1];
   if (!parent?.assignment) return "";
-  const maxChildren = Math.min(Math.max(1, Math.floor(freeSlots) || 1), 3);
+  const maxChildren = Math.floor(freeSlots ?? eligible.length);
+  if (maxChildren <= 0) return "";
   const children = [firstChild];
   for (const item of eligible) {
     if (children.length >= maxChildren) break;
@@ -136,7 +139,7 @@ export function implementationSuggestion(
     if (proposal.length > 1600) return "";
     return `One possible split, only if the tasks are independent. Keep ${parent.target} with the parent. If you choose it, call spawn_subagent once with all fields including implementation_operation and success_criteria from this proposal, refining the implementation_plan as needed. Do not delegate parent_work. ${proposal}`;
   }
-  return `Possible parallel split, only if the tasks are independent. Keep ${parent.target} with the parent. You may call spawn_subagent in parallel in the same turn (one non-overlapping file per call) with all fields including implementation_operation and success_criteria from these proposals, refining each implementation_plan as needed. Do not delegate parent_work. ${JSON.stringify(selected)}`;
+  return `Possible parallel split, only if the tasks are independent. Keep ${parent.target} with the parent. You may call spawn_subagent in parallel in the same turn (non-overlapping files with the same operation) with all fields including implementation_operation and success_criteria from these proposals, refining each implementation_plan as needed. Do not delegate parent_work. ${JSON.stringify(selected)}`;
 }
 
 /** Keep attribution visible after intervening source reads, including on
@@ -237,7 +240,10 @@ export function prepareRuntimeV2DecisionInstruction(
         })}.`
       : "";
   const needsChecks = direct && !checked && !canReportValidation && toolNames.has("run_command");
-  const retry = needsChecks ? unresolvedDirectChecks(aggregate) : [];
+  const outstanding = needsChecks ? unresolvedDirectChecks(aggregate) : [];
+  const retry = outstanding.filter(check => !check.needsCoverage);
+  const coverageGaps = outstanding.filter(check => check.needsCoverage);
+  const pendingLocations = aggregate ? pendingRepairLocations(aggregate, retry) : [];
   const compilation = deriveUnityCompilation(aggregate);
   const changed = needsChecks ? runtimeV2DirectExecuteMutationTargets(aggregate) : [];
   const hints = !input.projectValidationCommands.length && !compilation ? sourceValidationHints(changed) : [];
@@ -264,6 +270,12 @@ export function prepareRuntimeV2DecisionInstruction(
     ? executionRecoveryContext(aggregate, input.command) : "";
   const citations = childCitationInstruction(input);
   const localCheck = aggregate && toolNames.has("run_isolated_test") ? isolatedTestReminder(aggregate) : "";
+  const verification = verificationObstacleHandoff ? "" : runtimeV2SelfVerificationGuidance({
+    managedBrowserAvailable: input.managedBrowserAvailable,
+    aggregate, requestMode, toolNames, obstacle: verificationObstacle,
+    phaseLanguage: input.phaseLanguage,
+    canReportValidation: Boolean(canReportValidation),
+  });
   return coverage => ({
     role: "system" as const,
     runtimeSystemOrigin: "main_runtime_v2" as const,
@@ -329,6 +341,7 @@ export function prepareRuntimeV2DecisionInstruction(
         phaseLanguage: input.phaseLanguage,
         workspaceChange,
         commandOperation,
+        investigationOnly: isInvestigationOnlyExecute(aggregate),
         priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
           : latestResult?.type === "validation.completed" && !latestResult.passed,
         milestoneProgressDue: (requestMode === "execute" || requestMode === "validate") && !validationOutcome &&
@@ -341,6 +354,7 @@ export function prepareRuntimeV2DecisionInstruction(
         hasBaselineTopology: input.hasBaselineTopology,
         editorDiagnosticRepair: input.editorDiagnosticRepair,
         hasMutation: hasMutationTool,
+        hasContractTool: toolNames.has(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME),
         hasCreateFile: toolNames.has("write_file"),
         hasSpawnSubagent: toolNames.has("spawn_subagent"),
         hasWaitSubagents: toolNames.has("wait_subagents"),
@@ -368,6 +382,8 @@ export function prepareRuntimeV2DecisionInstruction(
         ? `Project validation commands from ${manifests.join(", ")}: ${input.projectValidationCommands.map((option) => JSON.stringify(option.command)).join(", ")}. Call run_command with a command that covers the outstanding check, then continue from its result.`
         : "",
       retry.length ? `Outstanding failed checks: ${JSON.stringify(retry.map(({ command, cwd }) => ({ command, cwd })))}. Recheck after addressing the cause. An unrelated pass cannot clear a failure.` : "",
+      coverageGaps.length ? `Checks exited zero without confirmed coverage: ${JSON.stringify(coverageGaps.map(({ command, cwd }) => ({ command, cwd })))}. Do not repeat them unchanged. Use a scoped required check or an execution contract that covers the affected inputs.` : "",
+      pendingLocations.length ? `Other diagnostics refer to unchanged sources already inspected: ${JSON.stringify(pendingLocations)}. Reuse their evidence. Correct remaining causes or run the check directly if an indirect fix addresses them.` : "",
       hints.length ? `Select finite checks for all changed languages. Prefer existing project commands. These are suggestions only: ${JSON.stringify(hints)}. Syntax checks cannot establish behavior. Correct actual failures and rerun affected checks.` : "",
       runtimeV2CurrentToolSurfaceInstruction(
         input.tools,
@@ -386,16 +402,7 @@ export function prepareRuntimeV2DecisionInstruction(
                 (Array.isArray(input.command.payload.activeSubagents) ? input.command.payload.activeSubagents.length : 0),
             ),
           ) : "",
-      verificationObstacleHandoff
-        ? ""
-        : runtimeV2SelfVerificationGuidance({
-            aggregate,
-            requestMode,
-            toolNames,
-            obstacle: verificationObstacle,
-            phaseLanguage: input.phaseLanguage,
-            canReportValidation: Boolean(canReportValidation),
-          }),
+      verification,
       input.gameViewInstruction(),
     ].filter(Boolean).join("\n") + citations,
   });

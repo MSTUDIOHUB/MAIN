@@ -75,6 +75,7 @@ export function runtimeV2StructuredActionMarkdown(
     case "schedule_subagents":
       return "正在启动范围明确的子智能体协作，主体会继续处理不依赖这些证据或暂存修改的工作。";
     case "join_subagents":
+      if (command.payload.deferredJobIds) return "子智能体继续运行，主会话正在核对可独立推进的工作。";
       return "正在汇合子智能体的调查结果，并把可信证据纳入当前判断。";
     case "publish_projection":
       return "正在同步最新任务状态。";

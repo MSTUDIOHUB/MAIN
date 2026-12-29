@@ -230,6 +230,32 @@ function runtimeCheckpoint(overrides = {}) {
   return runtimeV2.createRuntimeV2Checkpoint({ revision: 2, aggregate, updatedAt: 2, ...overrides });
 }
 
+test("Stop retains only the matching interrupted shell's Mac pause on its cancellation receipt", async () => {
+  for (const attemptId of ["attempt-1", "another-attempt"]) {
+    const checkpoint = runtimeCheckpoint();
+    const run = checkpoint.aggregate.run.identity;
+    const command = { idempotencyKey: "pending-shell", kind: "execute_tool", run, phase: "observing",
+      payload: { toolName: "run_command", toolCallId: "shell-1", arguments: { command: "tool check" } } };
+    const scheduled = runtimeV2.appendRuntimeV2Checkpoint({
+      checkpoint, owner: checkpoint.owner, expectedRevision: checkpoint.revision, event: {
+        schemaVersion: runtimeV2.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: checkpoint.aggregate.nextSequence,
+        eventId: "scheduled-shell", at: 3, type: "command.scheduled", run, command,
+      },
+    }).checkpoint;
+    assert.ok(scheduled);
+    const harness = createHarness({ state: { runtimeV2Checkpoints: { "turn-1": scheduled } },
+      input: { nowMs: () => 62_001, canceledPermissionWait: {
+        run: { ...run, attemptId }, commandKey: command.idempotencyKey, pausedMs: 60_000,
+      } } });
+    await commitCanceledTurn(harness.input);
+    const aggregate = harness.state.runtimeV2Checkpoints["turn-1"].aggregate;
+    const receipt = aggregate.events.find(e => e.type === "command.completed" && e.idempotencyKey === command.idempotencyKey);
+    assert.equal(receipt?.status, "canceled");
+    assert.equal(receipt.systemPermissionWaitMs, attemptId === run.attemptId ? 60_000 : undefined);
+    assert.equal(harness.state.conversationTurns[0].elapsedTime, attemptId === run.attemptId ? 2 : 62);
+  }
+});
+
 test("late Stop replays an existing successful v2 conclusion without cancellation events", async () => {
   let checkpoint = runtimeCheckpoint();
   const append = (type, fields) => {

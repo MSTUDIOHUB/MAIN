@@ -14,7 +14,7 @@ use std::{
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, TcpListener},
     path::Path,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::{
@@ -348,19 +348,42 @@ impl Endpoint {
         let Some((mime, asset)) = super::lan_asset(uri.path()) else {
             return deny(stream).await;
         };
+        let scripts = lan_script_policy(uri.path(), mime, &self.host);
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
              Connection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
              X-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n\
-             Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-             connect-src 'self' wss://{}; img-src 'self' data: blob:; object-src 'none'; \
+             Content-Security-Policy: default-src 'self'; {scripts}; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data: blob:; object-src 'none'; \
              base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\r\n",
-            asset.len(), self.host,
+            asset.len(),
         );
         stream.write_all(response.as_bytes()).await?;
         stream.write_all(asset).await?;
         stream.shutdown().await
     }
+}
+
+fn lan_script_policy(path: &str, mime: &str, host: &str) -> String {
+    // srcdoc inherits the page's CSP in addition to its own nonce. Permit only
+    // the bundled bridge, with the same newline normalization as the HTML parser.
+    static PAGE: LazyLock<String> = LazyLock::new(|| {
+        let bridge = include_str!("../../src/components/canvas/visualizeBridge.js")
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let hash = STANDARD.encode(Sha256::digest(bridge.as_bytes()));
+        format!("script-src 'self' 'sha256-{hash}'; worker-src 'self'")
+    });
+    if path.starts_with("/assets/visualizeWorker-") && path.ends_with(".js") {
+        // Only the embedded QuickJS worker compiles WASM. No network or nested workers.
+        return "script-src 'wasm-unsafe-eval'; connect-src 'none'; worker-src 'none'".into();
+    }
+    let scripts = if mime.starts_with("text/html") {
+        PAGE.as_str()
+    } else {
+        "script-src 'self'"
+    };
+    format!("{scripts}; connect-src 'self' wss://{host}")
 }
 
 fn single_header(request: &Request, name: &str, exact: &str) -> bool {

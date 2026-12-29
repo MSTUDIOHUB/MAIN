@@ -129,6 +129,8 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "command.completed";
+      /** Stop may close the foreground shell before its tool receipt arrives. */
+      readonly systemPermissionWaitMs?: number;
       readonly run: RuntimeV2RunIdentity;
       readonly idempotencyKey: string;
       readonly status: "succeeded" | "failed" | "canceled";
@@ -147,6 +149,8 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "tool.completed";
+      /** Native confirmation of time spent waiting for an OS permission prompt. */
+      readonly systemPermissionWaitMs?: number;
       readonly diagnostic?: import("../commandDiagnostics").CommandDiagnostic;
       /** Native content versions before/after the authorized foreground command. */
       readonly commandArtifact?: { readonly path: string; readonly previousVersion: string; readonly version: string };
@@ -214,6 +218,7 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "validation.completed";
+      readonly systemPermissionWaitMs?: number;
       readonly commandScope?: import("../validationContract").CommandValidationScope;
       readonly diagnostic?: import("../commandDiagnostics").CommandDiagnostic;
       readonly modelContent?: string;

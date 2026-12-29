@@ -174,8 +174,11 @@ function completedRuntimeV2ActionFacts(
       const command = event.command;
       if (command.kind !== "execute_tool" && command.kind !== "execute_validation") continue;
       const name = String(command.payload.toolName || "");
-      // User questions settle through their own pause and decision events.
-      if (name === ASK_USER_QUESTIONS) continue;
+      // Questions settle through pause/decision events. Checklist submissions
+      // have no project effect: a corrected list necessarily has different
+      // arguments, so an invalid list must never create an open action key.
+      // Pending change targets are checked from the last accepted list.
+      if (name === ASK_USER_QUESTIONS || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) continue;
       const key = actionKey(name, command.payload.arguments || {});
       const readOnly = isRuntimeV2ReadOnlyToolName(name);
       const args = (command.payload.arguments || {}) as Readonly<Record<string, unknown>>;
@@ -276,7 +279,6 @@ function completedRuntimeV2ActionFacts(
       operation: succeeded && matchesEffect && hasEffect &&
         command.name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
         command.name !== RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME &&
-        command.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
         (!readOnly || connectorRead || requirement?.channel === "command" || requirement?.channel === "network")
         ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined, aggregate.turn?.workspaceKey) : null,
     });

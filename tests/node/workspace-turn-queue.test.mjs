@@ -83,13 +83,18 @@ const { CANVAS_FILE_REFERENCE_ID_PREFIX } = loadTranspiledModuleSync(
 const sessionKey = "/repo::session-7";
 const sessionEpoch = "session-epoch-7";
 
-test("conflicting snapshots and restored queue hints never start a session batch in Plan", async () => {
-  const { conflictingPlanAndCollaboration } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/sessionCollaborationUI.ts"));
-  for (const text of ["/计划 /协作 修改两处", "/collab /plan fix both", "/PLAN\n/collaborate fix both"]) {
-    assert.equal(conflictingPlanAndCollaboration(text, false, false), true);
+test("composer treats retired slash aliases as text and ignores old session dispatch hints", async () => {
+  for (const text of ["/协作 修改两处", "/collab fix both", "/collaborate fix both"]) {
+    const request = await acceptWorkspaceComposerInstruction({
+      text, language: "en",
+      intentSnapshot: { mainModeKey: "main_mode", lockedComposerIntent: null, subagentPreference: "preferred" },
+      payloadSnapshot: { contextMentions: [], attachedFiles: [] },
+      acceptWorkspaceInstruction: async input => input,
+    });
+    assert.equal(request.text, text);
+    assert.equal(request.dispatchHints.sessionCollaboration, undefined);
+    assert.equal(request.dispatchHints.subagentPreference, "preferred");
   }
-  assert.equal(conflictingPlanAndCollaboration("解释 /计划 和 /协作", false, false), false);
-  assert.equal(conflictingPlanAndCollaboration("/协作 解释 /计划", false, false), false);
   const accepted = await acceptWorkspaceComposerInstruction({
     text: "Inspect the launch flow", language: "en",
     intentSnapshot: { mainModeKey: "main_mode", lockedComposerIntent: "plan",
@@ -99,13 +104,14 @@ test("conflicting snapshots and restored queue hints never start a session batch
   });
   assert.equal(accepted.dispatchHints.explicitIntent, "plan");
   assert.equal(accepted.dispatchHints.sessionCollaboration, undefined);
+  assert.equal(accepted.dispatchHints.subagentPreference, "preferred");
   for (const source of ["composer", "remote_web"]) {
     for (const hints of [{ explicitIntent: "plan" }, { resolvedIntent: "plan" }, { runtimeIntentOverride: "plan" }, { resolvedIntent: "execute" }]) {
       const queued = instruction("batch", 10, { source, payload: {
         text: accepted.text, dispatchHints: { ...hints, sessionCollaboration: true },
       } });
       const turn = buildWorkspaceInstructionConversationTurn({ instruction: queued, receipt: receipt("batch", 10), language: "en" });
-      assert.equal(turn.collaboration?.state, hints.resolvedIntent === "execute" ? "active" : undefined);
+      assert.equal(turn.collaboration, undefined);
       if (turn.intent === "plan") {
         const entry = { instruction: queued, receipt: receipt("batch", 10), status: "queued", claim: null,
           enqueuedAt: 10, persistedAt: 11, updatedAt: 11 };
@@ -113,7 +119,7 @@ test("conflicting snapshots and restored queue hints never start a session batch
         const restore = collaboration => reconcileWorkspaceInstructionProjection({
           entry, taskFlow: [], conversationTurns: [{ ...turn, collaboration }], language: "en",
         }).turn;
-        assert.equal(restore(old).collaboration, undefined);
+        assert.deepEqual(restore(old).collaboration, old);
         const resumed = { ...old, previousTurnId: "previous", delivered: ["index.js"] };
         assert.deepEqual(restore(resumed).collaboration, resumed);
       }
