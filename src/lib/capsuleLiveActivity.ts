@@ -1,4 +1,4 @@
-import type { RuntimeV2RunIdentity } from "./runtime-v2/contracts";
+import type { RuntimeV2NormalizedProviderResult, RuntimeV2RunIdentity } from "./runtime-v2/contracts";
 import type { CapsuleModelActivityContext, CapsulePromptProgress } from "./capsuleModelContext";
 import type { SystemPermissionArea } from "./systemPermission";
 
@@ -21,6 +21,7 @@ export type CapsuleLiveActivity = CapsuleActivityBase & (
   | {
       readonly kind: "model";
       readonly stage: CapsuleModelStage;
+      readonly retry?: RuntimeV2NormalizedProviderResult["retry"];
       readonly context?: CapsuleModelActivityContext;
       readonly promptProgress?: CapsulePromptProgress;
       readonly publicCommentary?: string;
@@ -109,6 +110,9 @@ export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey:
       ? current : { ...current, stage, startedAt: Date.now() }
   );
   return {
+    retrying(retry: NonNullable<RuntimeV2NormalizedProviderResult["retry"]>) {
+      entry.update(current => current.kind === "model" ? { ...current, retry } : current);
+    },
     setContext(context: CapsuleModelActivityContext | undefined): void {
       entry.update((current) =>
         current.kind !== "model" ? current : { ...current, context }

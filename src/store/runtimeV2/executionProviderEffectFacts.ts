@@ -24,15 +24,7 @@ import type { KnowledgeReference } from "../../lib/knowledgeReferences";
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { MUTATION_SOURCE_CHANGED_REASON } from "./executionMutationRejection";
 
-interface SourceVersionFact {
-  readonly target: string;
-  readonly version: string;
-  /** Compare a projected read with the actual receipt, even if only its
-   * body was shortened or replaced and the metadata stayed intact. */
-  readonly receipt?: string;
-  /** A later committed write supersedes this window, even if its call was compacted. */
-  readonly laterWriteVersion?: string;
-}
+import { revalidateSourceFragments, verifiedSourceEdit, type SourceVersionFact } from "./executionSourceRevalidation";
 
 export interface RuntimeV2ProviderEffectFacts {
   readonly workspaceMayHaveChanged: boolean;
@@ -213,6 +205,11 @@ export function deriveRuntimeV2ProviderEffectFacts(
       return;
     }
     replays.invalidate(keys);
+    keys.forEach((key, index) => {
+      const version = mutations[index]?.version;
+      if (version) latestSourceVersion.set(key, version);
+    });
+    let edit: ReturnType<typeof verifiedSourceEdit> | null = null;
     for (const [id, fact] of sourceReadVersionsByToolCallId) {
       const change = mutations.find(item => sameFile(item.target, fact.target));
       if (!change) continue;
@@ -220,7 +217,16 @@ export function deriveRuntimeV2ProviderEffectFacts(
       if (event.run?.runId !== aggregate?.run?.identity.runId || !version || !/^sha256-[a-f0-9]{64}$/.test(version)) {
         invalidatedSourceReadToolCallIds.add(id);
       } else {
-        sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version });
+        // A new read may be allowed, but a cached response must never
+        // purport to be a read at the new version. Keep the old receipt.
+        let revalidated: SourceVersionFact["revalidated"];
+        if (fact.receipt && version !== fact.version && event.type === "tool.completed" &&
+            !invalidatedSourceReadToolCallIds.has(id) && change.previousVersion === (fact.laterWriteVersion ?? fact.version)) {
+          if (edit === null) edit = verifiedSourceEdit(event, commandsByIdempotencyKey.get(event.idempotencyKey),
+            aggregate?.run?.identity, aggregate?.turn?.workspaceKey);
+          if (edit) revalidated = revalidateSourceFragments(fact, edit, aggregate?.turn?.workspaceKey);
+        }
+        sourceReadVersionsByToolCallId.set(id, { ...fact, laterWriteVersion: version, revalidated });
       }
     }
     for (const [id, target] of replayedSourceTargetsByToolCallId) {
@@ -497,7 +503,8 @@ export function deriveRuntimeV2ProviderEffectFacts(
           workspaceMayHaveChanged = true;
           for (const id of workspaceReads) {
             const prior = sourceReadVersionsByToolCallId.get(id) || replays.proofs.get(id);
-            if (prior && prior.version !== version && sameFile(prior.target, target)) {
+            if (prior && (sourceReadVersionsByToolCallId.get(id)?.laterWriteVersion ?? prior.version) !== version &&
+                sameFile(prior.target, target)) {
               invalidatedSourceReadToolCallIds.add(id);
               workspaceReads.delete(id);
             }
@@ -588,8 +595,6 @@ export function deriveRuntimeV2ProviderEffectFacts(
       ) {
         const mut = event.evidence.find((evidence) => evidence.kind === "mutation");
         if (mut?.target && mut.version && /^sha256-[a-f0-9]{64}$/.test(mut.version)) {
-          const key = normalizeRuntimeV2FileIdentity(mut.target, aggregate?.turn?.workspaceKey);
-          if (key) latestSourceVersion.set(key, mut.version);
           sourceReadVersionsByToolCallId.set(toolCallId, {
             target: String(mut.target).trim(),
             version: String(mut.version).trim(),
@@ -606,9 +611,10 @@ export function deriveRuntimeV2ProviderEffectFacts(
       replayedSourceReceiptCountSinceMutation = 0;
     }
   }
-  // Keep cached reads and the provider's editable ranges on the same version.
+  // A later write can restore the original whole-file digest. The transcript
+  // verifies the full body in that case. Fragment chains cannot restart.
   for (const [id, fact] of sourceReadVersionsByToolCallId) {
-    if (fact.laterWriteVersion && fact.laterWriteVersion !== fact.version) {
+    if (fact.laterWriteVersion && fact.laterWriteVersion !== fact.version && !fact.revalidated) {
       invalidatedSourceReadToolCallIds.add(id);
     }
   }

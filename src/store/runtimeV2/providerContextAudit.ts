@@ -35,7 +35,8 @@ export function runtimeV2MainProviderContextAudit(
   command: RuntimeV2Command,
   ports: Pick<RuntimeV2ExecutionPortsInput, "context" | "get" | "logStoreEvent">,
   catalog: ToolCatalog | undefined,
-  compacted: boolean,
+  disposition: string | null,
+  laneWaitMs: number,
 ): ProviderContextAudit {
   return runtimeV2ProviderContextAudit({
     runId: command.run.runId,
@@ -43,7 +44,10 @@ export function runtimeV2MainProviderContextAudit(
     parentRunId: command.run.parentRunId,
     commandKey: command.idempotencyKey,
     lane: "main",
-    compacted,
+    attemptId: command.run.attemptId,
+    disposition: disposition ?? undefined,
+    compacted: disposition?.startsWith("compacted_") === true,
+    laneWaitMs,
     log: ports.logStoreEvent,
   }, ports.context, catalog, mainSkillCatalogQuery(ports));
 }

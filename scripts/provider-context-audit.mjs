@@ -55,7 +55,8 @@ function mainContext(payload) {
       Array.isArray(payload.offeredToolNames) ? payload.offeredToolNames : null,
     schemaChars: count(payload.approximateToolSchemaChars),
     estimatedInputTokens: count(payload.estimatedInputTokens),
-    compacted: payload.compactRecovery === true || count(payload.removedDecisionMessages) > 0,
+    compacted: payload.compactRecovery === true || (payload.stickyCompactionStatus
+      ? rebuilt(payload.stickyCompactionStatus) : count(payload.removedDecisionMessages) > 0),
   };
 }
 
@@ -78,6 +79,20 @@ function legacyChanges(previous, current) {
   return changes;
 }
 
+function rebuilt(disposition) {
+  return disposition === "compacted_budget" || disposition === "compacted_recovery" ||
+    (typeof disposition === "string" && disposition.startsWith("compacted_invalidated:"));
+}
+
+function historyDelta(previous, row, comparable) {
+  if (row.historyChange) return row.historyChange;
+  if (!comparable || row.commonMessageCount === null || row.messageCount === null || previous.messageCount === null) return null;
+  const length = Math.min(previous.messageCount, row.messageCount);
+  if (row.commonMessageCount > length) return null;
+  if (row.commonMessageCount < length) return "rewrite";
+  return row.messageCount < previous.messageCount ? "trim" : row.messageCount === previous.messageCount ? "identical" : "append";
+}
+
 function summarizeRun(rows) {
   let previous;
   const steps = rows.map((row, index) => {
@@ -98,6 +113,9 @@ function summarizeRun(rows) {
     const estimateDeltas = Object.fromEntries(SECTIONS.map(section => [section,
       previous?.estimates[section] != null && row.estimates[section] != null
         ? row.estimates[section] - previous.estimates[section] : null]));
+    const historyChange = historyDelta(previous, row, comparable);
+    const replacedMessages = comparable && row.commonMessageCount !== null && previous.messageCount != null
+      ? count(previous.messageCount - row.commonMessageCount) : null;
     previous = row;
     return {
       step, source: row.source, lane: row.lane, commandKey: row.commandKey, streamId: row.streamId,
@@ -105,6 +123,10 @@ function summarizeRun(rows) {
       outputTokens: row.outputTokens, cacheHitRatio: row.cacheHitRatio, inputDelta, estimatedInputTokens: row.estimatedInputTokens,
       estimates: row.estimates, estimateDeltas, elapsedMs: row.elapsedMs, commonMessageCount: row.commonMessageCount,
       settled: row.settled,
+      ...(row.source === "dispatch" && {
+        disposition: row.disposition, attempt: row.attempt, historyChange, replacedMessages, ...row.timing,
+        firstChangedMessageIndex: ["trim", "rewrite"].includes(historyChange) ? row.commonMessageCount : null,
+      }),
       messageCount: row.messageCount, toolCount: row.toolCount, mcpSchemaCount: row.mcpSchemaCount,
       mcpSchemasWithoutCall: row.mcpSchemasWithoutCall, estimatedMcpTokensWithoutCall: row.estimatedMcpTokensWithoutCall,
       prefixChanges, cacheCliff, cacheComparability: configurationChanged ? "configuration_changed" : comparable ? "same_configuration" : "unknown",
@@ -144,6 +166,9 @@ export function analyzeProviderContextAudit(events, logText) {
   const streamIds = new Map();
   const modernCommands = new Set();
   const seen = new Set();
+  const prepared = new Map();
+  const timingFields = ["laneWaitMs", "firstChunkMs", "firstModelMs", "firstToolMs", "firstTextMs",
+    "reasoningBudgetMs", "requestTimeoutMs"];
   const rowsByRun = new Map();
   const settlements = new Map(events.filter(event => event?.event === AUDIT_SETTLED_EVENT && event.payload?.schemaVersion === 1)
     .map(event => [JSON.stringify([event.payload.processId, event.payload.dispatchSequence, event.payload.runId]), event.payload]));
@@ -153,12 +178,26 @@ export function analyzeProviderContextAudit(events, logText) {
   };
   for (const event of events) {
     const p = event?.payload;
+    const request = p?.commandKey && JSON.stringify([p.turnId, p.runId, p.commandKey]);
+    if (event?.event === "store.runtime_v2_context_prepared" && request) {
+      prepared.set(request, { disposition: p.stickyCompactionStatus, sent: false });
+    }
     if (event?.event !== AUDIT_EVENT || !p?.runId || p.schemaVersion !== 1 || !p.processId || count(p.dispatchSequence) === null) continue;
     const key = JSON.stringify([p.processId, p.dispatchSequence, p.runId]);
     if (seen.has(key)) continue;
     seen.add(key);
     modernCommands.add(JSON.stringify([p.runId, p.commandKey]));
     const settlement = settlements.get(key);
+    // Older traces tagged every shortened prefix as a new compaction.
+    // A preparation belongs to one dispatch. Later attempts can rebuild,
+    // but their own disposition was not recorded in those traces.
+    const context = request && prepared.get(request);
+    const disposition = p.disposition ?? (context?.sent ? "retry" : context?.disposition) ?? null;
+    const attempt = p.attempt ?? (context?.sent ? "retry" : context ? "initial" : null);
+    if (context) context.sent = true;
+    let changes = Array.isArray(p.prefixChanges) ? p.prefixChanges.filter(change => PREFIX_CHANGES.has(change)) : [];
+    if (disposition && !rebuilt(disposition)) changes = changes.filter(change => change !== "compaction");
+    if (rebuilt(disposition) && count(p.previousDispatchSequence) !== null && !changes.includes("compaction")) changes.push("compaction");
     add(p.runId, {
       source: "dispatch", parentRunId: p.parentRunId, commandKey: p.commandKey, streamId: p.streamId ?? null, lane: p.lane,
       processId: p.processId, dispatchSequence: p.dispatchSequence, at: count(p.dispatchedAt) ?? timestampMs(event.timestamp),
@@ -168,7 +207,9 @@ export function analyzeProviderContextAudit(events, logText) {
       mcpSchemasWithoutCall: count(settlement?.mcpSchemasWithoutCall), estimatedMcpTokensWithoutCall: count(settlement?.estimatedMcpTokensWithoutCall),
       settled: !!settlement,
       previousDispatchSequence: count(p.previousDispatchSequence),
-      prefixChanges: Array.isArray(p.prefixChanges) ? p.prefixChanges.filter(change => PREFIX_CHANGES.has(change)) : [],
+      prefixChanges: changes, disposition, attempt, historyChange: p.historyChange,
+      timing: { ...Object.fromEntries(timingFields.map(field => [field, count(settlement?.[field])])),
+        outcome: settlement?.outcome ?? null, stopReason: settlement?.stopReason ?? null },
     });
   }
   const seenLegacy = new Set();

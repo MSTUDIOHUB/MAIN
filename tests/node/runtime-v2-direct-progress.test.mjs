@@ -1870,6 +1870,44 @@ test("composite capability verification waits for every named check and stays co
   assert.deepEqual(statuses(sharedCap.state), ["pending", "pending"]);
 });
 
+test("a partial checklist allows an interim check, returns to open work and never relaxes a declared contract", () => {
+  const { directDecisionTargets } = load("src/store/runtimeV2/executionProviderRequestContext.ts");
+  const { pendingTurnTaskTargets } = load("src/lib/runtime-v2/turnTaskReceipt.ts");
+  const paths = ["src/actions.ts", "src/view.ts"];
+  const tasks = [{ id: "edit", title: "Deliver the change", kind: "change", targets: paths, status: "in_progress" }];
+  for (const contracted of [false, true]) {
+    const f = start();
+    if (contracted) f.contract(paths);
+    f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+    assert.equal(phase(f.state), null, "an empty checklist is not an edit");
+    f.edit(paths[0], hash("1"));
+    assert.deepEqual(pendingTurnTaskTargets(f.state), [paths[1]]);
+    if (contracted) {
+      assert.equal(phase(f.state), null);
+      continue;
+    }
+    assert.deepEqual(new Set(directDecisionTargets(f.state)), new Set(paths));
+    const mixed = { ...f.state, pendingToolCalls: [
+      { id: "more", name: "replace_in_file", arguments: { path: paths[1] } },
+      { id: "check", name: "run_command", arguments: { command: "npm test" } },
+    ] };
+    const input = { isMutationToolName: name => name === "replace_in_file" };
+    assert.equal(runtime.decideRuntimeV2ExecutePhaseTransition(mixed, input), null);
+    assert.equal(runtime.decideRuntimeV2ExecutePhaseTransition({ ...mixed, phase: "validating" }, input)?.to, "acting");
+    assert.equal(phase(f.state)?.to, "validating");
+    f.emit("phase.changed", { phase: "validating", reason: "mutation_committed" });
+    assert.equal(phase(f.state), null);
+    assert.equal(runtime.decideNextCommands(f.state)[0].payload.mode, "validate");
+    validationReceipt(f, "npm test");
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+    assert.equal(phase(f.state)?.to, "acting");
+    f.emit("phase.changed", { phase: "acting", reason: "checklist_targets_pending" });
+    assert.equal(phase(f.state), null, "the same write cannot bounce back into verification");
+    assert.deepEqual(pendingTurnTaskTargets(f.state), [paths[1]]);
+    assert.equal(runtime.decideNextCommands(f.state)[0].payload.mode, "execute");
+  }
+});
+
 test("unedited change targets report the missing file in the task anchor and settle once targets are trimmed", () => {
   const f = start();
   const edited = "apps/desktop/src/components/TranscriptEditor.tsx";

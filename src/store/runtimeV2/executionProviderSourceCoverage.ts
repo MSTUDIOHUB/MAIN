@@ -6,12 +6,19 @@ import { minimumSourceWindowCover } from "./executionProviderSourceCover";
 import {
   collectTranscriptToolGroups,
   transcriptSourceWindow,
+  transcriptSourceWindows,
   verifiedTranscriptReplay,
   type RuntimeV2TranscriptToolGroup,
 } from "./executionProviderSourceTranscript";
 import type {
   RuntimeV2MaterializedSourceCoverage,
 } from "./executionTypes";
+
+// Diagnostic provenance only. Keep it out of the lease, transcript and checkpoint.
+const fragmentWindows = new WeakSet<object>();
+export function isRevalidatedSourceWindow(window: object) {
+  return fragmentWindows.has(window);
+}
 
 /** Use the same event-ordered proof for prefix reuse and write coverage. */
 export function isVerifiedMaterializedReplayWindow(
@@ -90,15 +97,14 @@ export function materializedRuntimeV2SourceCoverage(
   const groups = collectTranscriptToolGroups(messages);
   // The full ledger determines freshness. Only the projected messages can
   // prove which exact bytes are visible in this request.
-  const projectedSources = minimumSourceWindowCover(
-    groups.flatMap((group) =>
-      group.calls.flatMap((call) => {
-        const source = transcriptSourceWindow(group, call, effects, workspace);
-        if (!source || (source.replayed && !effects?.verifiedSourceReplays?.has(call.id))) return [];
-        return [source];
-      })
-    ),
-  );
+  const visible = groups.flatMap(group => group.calls.flatMap(call =>
+    transcriptSourceWindows(group, call, effects, workspace)
+      .filter(source => !source.replayed || effects?.verifiedSourceReplays?.has(call.id))));
+  const projectedSources = minimumSourceWindowCover(visible);
+  // Local fragments support exact edits. Retain the existing stronger
+  // requirement for a whole-file overwrite, deletion, or move.
+  const partialTargets = new Set(visible.filter(source => source.revalidated)
+    .map(source => normalizeRuntimeV2FileIdentity(source.path, workspace)));
   for (const source of projectedSources) {
     const target = normalizeRuntimeV2FileIdentity(source.path, workspace);
     const version = source.version;
@@ -121,11 +127,13 @@ export function materializedRuntimeV2SourceCoverage(
       ambiguousTargets.add(target);
       continue;
     }
-    coverage.windows.push({
+    const window = {
       startLine: source.startLine,
       endLine: source.endLine,
       content: source.content,
-    });
+    };
+    if (source.revalidated) fragmentWindows.add(window);
+    coverage.windows.push(window);
     byTarget.set(target, coverage);
   }
   return [...byTarget.entries()].map(([target, coverage]) => ({
@@ -135,7 +143,10 @@ export function materializedRuntimeV2SourceCoverage(
     windows: coverage.windows,
     complete: completeSourceCoverage(
       coverage.totalLines,
-      coverage.windows,
+      partialTargets.has(target)
+        ? visible.filter(source => !source.revalidated && source.version === coverage.version &&
+          normalizeRuntimeV2FileIdentity(source.path, workspace) === target)
+        : coverage.windows,
     ),
   }));
 }

@@ -300,6 +300,12 @@ export interface RuntimeV2ProviderDiagnostic {
 
 export interface RuntimeV2NormalizedProviderResult {
   readonly visibleText?: string;
+  /** Transport fact recorded by the adapter. Not model content or execution evidence. */
+  readonly retry?: {
+    readonly reason: "reasoning_only_timeout" | "output_truncated";
+    readonly at: number;
+    readonly elapsedMs: number;
+  };
   readonly commentary?: string;
   /** Set by MAIN at admission for display only. Never contributes evidence. */
   readonly withheldReason?: "awaiting_verification" | "awaiting_execution_evidence";

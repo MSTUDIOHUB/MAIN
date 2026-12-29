@@ -101,7 +101,6 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
       ? {
           ...input.requestSettings,
           reasoningRequest: "off",
-          preserveAssistantReasoning: false,
         }
       : input.requestSettings,
     input.wireCallbacks("reasoning_retry"),

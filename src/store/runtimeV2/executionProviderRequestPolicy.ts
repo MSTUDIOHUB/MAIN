@@ -1,4 +1,7 @@
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
+import { advanceReasoningCost, hasProductiveAction, shouldReuseReasoningCost } from "./executionReasoningCost";
+import type { ExecutionReadPressure } from "../../lib/runtime-v2/executionReadPressure";
+import type { RuntimeV2NormalizedProviderResult } from "../../lib/runtime-v2/contracts";
 import { isStreamOutputLimited, type OpenAiToolChoice, type StreamResult, type StreamSettings } from "../../lib/streaming";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
@@ -43,6 +46,7 @@ export function stalledReasoningCharLimit(pressure: RuntimeV2ProviderRecoveryPre
 
 export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
   readonly baseTimeoutMs?: number;
+  readonly readPressure?: ExecutionReadPressure | null;
   readonly isLocal: boolean;
   readonly activeLaneRequests?: number;
   readonly estimatedInputTokens?: number;
@@ -50,10 +54,15 @@ export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
   readonly remainingDeadlineMs?: number;
 }): number {
   const rawBase = input.baseTimeoutMs;
-  const base =
+  const defaultBase =
     typeof rawBase === "number" && Number.isFinite(rawBase) && rawBase > 0
       ? rawBase
       : RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS;
+  // Scale only the local private-only wait. Never cut the output budget,
+  // change the available tools or interrupt a visible action.
+  const reads = input.readPressure;
+  const base = reads && input.isLocal && reads.repeated > 0
+    ? defaultBase * (1 - 0.5 * reads.repeated / (reads.repeated + reads.fresh)) : defaultBase;
   let derived: number;
   if (!input.isLocal) {
     derived = base;
@@ -118,8 +127,22 @@ export function runtimeV2ProviderWireShape(result: StreamResult, protocolContent
 export const RUNTIME_V2_EXECUTION_ACTIONLESS_CHAR_LIMIT = 16_000;
 export const RUNTIME_V2_EXECUTION_REQUIRED_ACTIONLESS_CHAR_LIMIT = 12_000;
 
+/** Assess utility on the next decision, after admission and actual receipts. */
+export function recordRuntimeV2ReasoningSample(
+  live: RuntimeV2LiveExecutionState, commandKey: string, startedAt: number,
+  retry: RuntimeV2NormalizedProviderResult["retry"], reused: boolean, endedAt = Date.now(),
+) {
+  live.reasoningSample = {
+    commandKey,
+    kind: retry?.reason === "reasoning_only_timeout" ? "retry" : reused ? "reuse" : "auto",
+    elapsedMs: Math.max(0, endedAt - startedAt - (retry?.elapsedMs ?? 0)),
+    interruptedMs: retry?.elapsedMs,
+  };
+}
+
 export function beginRuntimeV2ActionReasoningScope(input: {
   live: RuntimeV2LiveExecutionState;
+  aggregate?: TurnAggregateV1 | null;
   run: RuntimeV2Command["run"];
   mode: string;
   approvalKey?: string;
@@ -132,27 +155,42 @@ export function beginRuntimeV2ActionReasoningScope(input: {
 }) {
   const { live, run, mode, approvalKey, compilerKey, settings, eligible, textEnvelope } = input;
   const guardReasoningOnly = eligible && settings.reasoningRequest === "auto" &&
+    (!settings.localReasoningMode || settings.localReasoningMode === "auto") &&
     (mode === "execute" || mode === "validate" || mode === "analyze");
   const direct = !approvalKey && !compilerKey && !!input.directPhase;
   const boundary = approvalKey ? ["approved-plan", approvalKey, mode] : compilerKey ? ["compiler", compilerKey]
     : direct ? ["active-tools", input.directPhase, mode] : undefined;
   const scope = boundary && guardReasoningOnly ? JSON.stringify([
-    run.sessionKey, run.sessionEpoch, run.turnId, run.runId, run.attemptId, boundary,
+    run.sessionKey, run.sessionEpoch, run.turnId, run.runId, run.parentRunId, run.attemptId, boundary,
     input.guidanceSequence, settings.provider, settings.baseUrl, settings.model, settings.reasoningEffort,
-    settings.toolProtocol, textEnvelope,
+    settings.toolProtocol, settings.localReasoningMode, settings.localReasoningEffort, textEnvelope,
   ]) : undefined;
   if (!scope || live.reasoningObservationScope !== scope) {
     live.consecutiveReasoningTruncations = 0;
     live.reasoningObservationScope = scope;
+    delete live.reasoningCost;
+    delete live.reasoningSample;
+    delete live.actionReasoningScope;
   }
-  const reuseReasoningFallback = !!scope && live.actionReasoningScope === scope;
+  const measureActionCost = !!scope && direct && !!input.aggregate;
+  if (measureActionCost && live.reasoningSample) {
+    const sample = live.reasoningSample;
+    const productive = sample.kind === "auto" || hasProductiveAction(input.aggregate!, sample.commandKey);
+    live.reasoningCost = advanceReasoningCost(live.reasoningCost, sample, productive);
+    if (!productive) live.consecutiveReasoningTruncations = 0;
+    delete live.reasoningSample;
+    // A prior admission alone cannot extend a measured trial.
+    delete live.actionReasoningScope;
+  }
+  const reuseReasoningFallback = !!scope && (measureActionCost
+    ? shouldReuseReasoningCost(live.reasoningCost) : live.actionReasoningScope === scope);
   // A single timeout on an ordinary tool request is only a local retry.
   // Repeated stalls may carry the successful retry *after* tool admission.
   // Each next result must earn continuation again (including recovery).
   const reasoningActionScope = !direct || reuseReasoningFallback || live.consecutiveReasoningTruncations > 0
     ? scope : undefined;
   if (!compilerKey || !reuseReasoningFallback) delete live.actionReasoningScope;
-  return { guardReasoningOnly, reasoningActionScope, reuseReasoningFallback };
+  return { guardReasoningOnly, reasoningActionScope, reuseReasoningFallback, measureActionCost };
 }
 
 export function runtimeV2CurrentToolSurfaceInstruction(

@@ -1248,6 +1248,9 @@ test("repeated reasoning stalls can carry an admitted tool recovery only within 
     const input = { live: fixture.live, ports: fixture, tools: [tool], textEnvelope: false, signal: new AbortController().signal };
     const execute = phase => request.requestRuntimeV2ProviderOnce({ ...input, command: { ...command("execute"), phase } });
     const single = await execute("observing");
+    assert.equal(single.retry?.reason, "reasoning_only_timeout");
+    assert.ok(single.retry.at > 0 && single.retry.elapsedMs >= 0);
+    assert.equal(calls[1].settings.preserveAssistantReasoning, calls[0].settings.preserveAssistantReasoning);
     assert.equal(single.reasoningActionScope, undefined);
     const repeated = await execute("observing");
     assert.ok(repeated.reasoningActionScope);

@@ -1,6 +1,7 @@
 import { sha256Hex } from "../../lib/sha256";
 import type { WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
 import { parseApplyPatch } from "../../lib/applyPatchTool";
+import { exactSourceLineRecords } from "../../lib/readFileWindow";
 import {
   isWorkspaceMutationToolName,
   resolveWorkspaceMutationCreationTargets,
@@ -121,9 +122,23 @@ function joinedVisibleSourceWindows(
   }> = [];
   for (const window of ordered) {
     const previous = groups[groups.length - 1];
+    // A fresh postimage can overlap a surviving read. Join only when the
+    // common lines are byte-identical, including their line endings.
+    if (previous && window.startLine <= previous.endLine && window.endLine > previous.endLine) {
+      const left = exactSourceLineRecords(previous.content);
+      const right = exactSourceLineRecords(window.content);
+      const overlap = previous.endLine - window.startLine + 1;
+      if (left.length === previous.endLine - previous.startLine + 1 &&
+          right.length === window.endLine - window.startLine + 1 &&
+          left.slice(-overlap).join("") === right.slice(0, overlap).join("")) {
+        previous.content += right.slice(overlap).join("");
+        previous.endLine = window.endLine;
+        continue;
+      }
+    }
     if (previous && window.startLine === previous.endLine + 1) {
       previous.content += `${
-        previous.content.endsWith("\n") ? "" : "\n"
+        /[\r\n]$/.test(previous.content) ? "" : "\n"
       }${window.content}`;
       previous.endLine = window.endLine;
     } else {
@@ -140,9 +155,10 @@ function joinedVisibleSourceWindows(
 function visibleSourceContains(
   lease: RuntimeV2MutationLease,
   value: string,
+  patch = false,
 ): boolean {
   if (!value) return false;
-  const alternatives = value.endsWith("\n")
+  const alternatives = patch && value.endsWith("\n")
     ? [value, value.slice(0, -1)]
     : [value];
   return joinedVisibleSourceWindows(lease).some((source) =>
@@ -150,6 +166,21 @@ function visibleSourceContains(
       !!candidate && source.content.includes(candidate)
     )
   );
+}
+
+/** A partial lease cannot choose between identical occurrences. Check the
+ * actual matched bytes against both the version-checked preimage and the
+ * staged document, where a previous hunk may have introduced a duplicate. */
+export function acceptsRuntimeV2PatchMatch(
+  lease: RuntimeV2MutationLease, original: string | undefined, staged: string, text: string,
+): boolean {
+  if (lease.complete) return true;
+  const unique = (source: string) => {
+    const at = source.indexOf(text);
+    return at >= 0 && source.indexOf(text, at + 1) < 0;
+  };
+  return original !== undefined && visibleSourceContains(lease, text) &&
+    unique(original) && (original === staged || unique(staged));
 }
 
 function matchingTextAt(
@@ -501,7 +532,7 @@ function matchMutationSource(
       // Moving a file removes the original even when no hunk changes its bytes.
       if ((operation.kind === "delete" || operation.newPath) && !lease.complete) return false;
       if (operation.kind !== "update") continue;
-      const missing = operation.hunks.find(hunk => !visibleSourceContains(lease, hunk.oldText));
+      const missing = operation.hunks.find(hunk => !visibleSourceContains(lease, hunk.oldText, true));
       if (missing) return lease.complete && missing.oldText ? { unmatched: missing.oldText } : false;
     }
     return true;

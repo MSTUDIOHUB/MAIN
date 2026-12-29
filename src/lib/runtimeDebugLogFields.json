@@ -1,0 +1,12 @@
+{
+  "context": [
+    "allowedToolNames", "projectBaselineFingerprint", "effectPressureActionDecoding", "contextPolicy",
+    "structuredActionRequired", "visibleSkillGuidanceWindows", "priorConversationTurns", "actionOnlyCharLimit", "reasoningRequest"
+  ],
+  "wire": {
+    "textEnvelope": false, "protocolViolation": null, "mirrorKind": "none", "clientStopReason": null,
+    "envelopeOpenMarkers": 0, "envelopeCloseMarkers": 0, "firstSemanticVisibleElapsedMs": null,
+    "reasoningFallbackApplied": false, "actionableContentChars": 0, "semanticContentChars": 0, "rawContentChars": 0
+  },
+  "usage": ["inputTokens", "outputTokens", "cachedInputTokens", "uncachedInputTokens"]
+}

@@ -76,6 +76,7 @@ export async function executePlanProviderStream(input: {
       },
       task: async () => {
         input.activity.acquiringLane();
+        const laneStartedAt = Date.now();
         const lane = await acquireModelLane({
           config: input.config,
           contextLimit: input.contextLimit,
@@ -88,6 +89,7 @@ export async function executePlanProviderStream(input: {
             ...data,
           }),
         });
+        const laneWaitMs = Math.max(0, Date.now() - laneStartedAt);
         if (input.requestAbort.signal.aborted) {
           lane.release();
           throw new Error(lifecycleTimedOut
@@ -120,7 +122,9 @@ export async function executePlanProviderStream(input: {
                 requestMessages,
                 input.requestSettings,
                 {
-                  contextAudit: input.contextAudit,
+                  contextAudit: input.contextAudit && (dispatchCount
+                    ? { ...input.contextAudit, attempt: "transport_retry", disposition: "retry", compacted: false }
+                    : { ...input.contextAudit, laneWaitMs, attempt: "initial" }),
                   onToken: (token) => {
                     lane.markFirstToken();
                     streamedText += token;

@@ -20,6 +20,7 @@ import { reusableRuntimeV2ContractValidation, runtimeV2ContractSlotForCall, runt
 import { validateToolAgainstPhaseAndPlan } from "./executionAuthorization";
 import { resolveRuntimeV2ToolAuthorization } from "./executionExternalLocalRead";
 import { prepareRuntimeV2DirectDelete, prepareRuntimeV2Mutation } from "./executionMutationPreflight";
+import { sourceGateDiagnostic } from "./executionSourceDiagnostics";
 
 /** Resolve effect permissions in order. An exact delete can establish that
  * its target is already absent before requesting approval for a write. */
@@ -85,7 +86,7 @@ async function unavailableUnityEditorReceipt(input: Parameters<typeof resolveRun
     : `The Unity Editor for ${projectRoot} is ${closed ? "closed" : "unreachable"}. The live command was not executed. Continue independent checks. Use unity status without waiting to refresh after reconnecting.`;
   recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
   ports.logStoreEvent("runtime_v2_tool_execution_blocked", { turnId: command.run.turnId,
-    runId: command.run.runId, commandKind: command.kind, toolName, reasonCode: reason });
+    runId: command.run.runId, commandKey: command.idempotencyKey, commandKind: command.kind, toolName, reasonCode: reason });
   return toolCompletionFor(ports, command, toolName, args, target, content, "blocked",
     command.kind === "execute_validation" ? "not_executed" : "execution_failed", undefined, undefined, reason);
 }
@@ -211,7 +212,7 @@ export function runtimeV2ToolPreExecutionReceipt(input: {
     : "Use the bound Unity Console reader for this workspace's Editor connection and compilation state. The runtime performs bounded checks when the Editor is busy.";
   recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
   ports.logStoreEvent("runtime_v2_tool_execution_blocked", { turnId: command.run.turnId,
-    runId: command.run.runId, commandKind: command.kind, toolName, reasonCode: reason });
+    runId: command.run.runId, commandKey: command.idempotencyKey, commandKind: command.kind, toolName, reasonCode: reason });
   const receipt = toolCompletionFor(ports, command, toolName, args, target, content,
     "blocked", "not_executed", undefined, undefined, reason);
   return receipt.type === "validation.completed" ? { ...receipt, evidence: [] } : receipt;
@@ -310,10 +311,12 @@ export function runtimeV2ToolAuthorizationRejectionReceipt(input: {
   ports.logStoreEvent("runtime_v2_tool_execution_blocked", {
     turnId: command.run.turnId,
     runId: command.run.runId,
+    commandKey: command.idempotencyKey,
     commandKind: command.kind,
     toolName,
     target: target || null,
     reason: rejection.reasonCode,
+    ...(rejection.missingSourceTargets?.length ? sourceGateDiagnostic(input, rejection.missingSourceTargets) : {}),
     detail: compactDebugString(rejection.reason || "", 320),
     ...(argSummary ? { argSummary } : {}),
   });

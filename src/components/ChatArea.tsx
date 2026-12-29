@@ -53,7 +53,8 @@ import {
   normalizeThoughtSummaryForCompare,
 } from "../lib/thoughtDisplay";
 import { deriveTurnProgressItems } from "../lib/turnProgress";
-import { useAppStore } from "../store/useAppStore";
+import { logStoreEvent, useAppStore } from "../store/useAppStore";
+import { capsuleFeedbackDiagnostic } from "../lib/capsuleFeedbackDiagnostic";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
 import { turnValidationSummary as summarizeTurnChecks, type TurnValidationSummary } from "../lib/chat/turnValidationSummary";
@@ -127,6 +128,7 @@ import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { useSubagentDisposition } from "./useSubagentDisposition";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
+import { collectCapsuleExecutionHistory } from "../lib/capsuleExecutionHistory";
 import { SystemPermissionNotice } from "./SystemPermissionNotice";
 import { formatCapsuleModelDetailWithProgress } from "../lib/capsuleModelContext";
 import {
@@ -4852,6 +4854,11 @@ export default function ChatArea({
   const requestStage = currentModelRequest?.stage;
   const modelRun = currentModelRequest?.run;
   const modelCommandKey = currentModelRequest?.commandKey;
+  const modelRetry = currentModelRequest?.retry;
+  const capsuleExecutionHistory = useMemo(() => showProgressPopover
+    ? collectCapsuleExecutionHistory(capsuleAggregate, language, modelRun && modelCommandKey && modelRetry
+      ? { run: modelRun, commandKey: modelCommandKey, retry: modelRetry } : undefined)
+    : [], [showProgressPopover, capsuleAggregate, language, modelRun, modelCommandKey, modelRetry]);
   const commentaryPresentation = useMemo(() => {
     if (!modelRun || !modelCommandKey) return null;
     const events = capsuleAggregate?.events || [];
@@ -4963,6 +4970,22 @@ export default function ChatArea({
     baseActivityLine: capsuleActivityLine,
     statusLabel: capsuleStatusProjection.label,
   });
+  const lastFeedbackLog = useRef("");
+  const settledPrimary = Boolean(capsuleDisplay.primaryFeedback && !capsuleDisplay.primaryFeedback.streaming);
+  const historyOpen = showProgressPopover && !isCapsuleCollapsed;
+  useEffect(() => {
+    if (!shouldShowMainCapsule || (capsuleActivityRunId && capsuleAggregate?.run?.identity.runId !== capsuleActivityRunId)) return;
+    try {
+      const snapshot = capsuleFeedbackDiagnostic(capsuleAggregate, capsuleFeedbackHistory, capsuleActivityTurnId, activeSessionKey);
+      if (!snapshot) return;
+      const entry = { ...snapshot, primary: settledPrimary && !isCapsuleCollapsed, historyOpen };
+      const key = JSON.stringify(entry);
+      if (key === lastFeedbackLog.current) return;
+      lastFeedbackLog.current = key;
+      logStoreEvent("runtime_v2_capsule_delivery", entry);
+    } catch { /* Diagnostics must not disrupt the capsule. */ }
+  }, [shouldShowMainCapsule, capsuleAggregate, capsuleActivityTurnId, capsuleActivityRunId, activeSessionKey,
+    capsuleFeedbackHistory.length, settledPrimary, isCapsuleCollapsed, historyOpen]);
   const compactPlanActivity = (capsuleAggregate?.strategy === "plan" || isPlanConversationTurn(capsuleTurn)) &&
     !isPlanApproved && !approvedPlanExecution && !capsulePlanExecutionSnapshot && !hasBlockingCapsuleAction;
   const inlineCapsuleActivity = compactPlanActivity && requestStage
@@ -5447,11 +5470,13 @@ export default function ChatArea({
         >
           {showProgressPopover && !isCapsuleCollapsed && (
             <CapsuleActivityPopover
+              key={capsuleActivityTurnId}
               dialogRef={popoverRef}
               closeRef={runStatusCloseButtonRef}
               onClose={() => setShowProgressPopover(false)}
               language={language}
               history={capsuleFeedbackHistory}
+              executionHistory={capsuleExecutionHistory}
               activity={compactPlanActivity && requestStage ? capsuleActivityLine : undefined}
             />
           )}
@@ -5515,7 +5540,7 @@ export default function ChatArea({
                             aria-controls="run-status-popover"
                             aria-label={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
                             className="capsule-history shrink-0 mr-2.5 flex items-center justify-center rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
-                            title={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
+                            title={language === "zh" ? "查看模型反馈历史与执行记录" : "View model feedback history and execution log"}
                           >
                             <IconLogoM className="h-3.5 w-3.5 text-[var(--accent-light)] group-hover:text-[var(--accent-contrast)] pointer-events-none transition-colors" />
                           </button>

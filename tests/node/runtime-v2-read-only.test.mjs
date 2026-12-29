@@ -910,6 +910,7 @@ test("boundReadOnlyHistory with stickyState compacts once with hysteresis and st
   });
   assert.ok(measure(first) <= Math.floor(32_000 * 0.72), `expected hysteresis compaction <= 23040, got ${measure(first)}`);
   assert.ok(stickyState.droppedCallIds.size >= 4);
+  assert.equal(stickyState.lastDisposition, "compacted_budget");
 
   // Append a new read pair (c11): must stay on fast path with identical compacted prefix!
   transcript.push(...makePair("c11", "K"));
@@ -918,5 +919,6 @@ test("boundReadOnlyHistory with stickyState compacts once with hysteresis and st
     measureMessages: measure, stickyState,
   });
   assert.equal(second.length, first.length + 2);
+  assert.equal(stickyState.lastDisposition, "reused");
   assert.deepEqual(second.slice(0, first.length), first, "prefix must remain byte-for-byte identical while inside hysteresis runway");
 });

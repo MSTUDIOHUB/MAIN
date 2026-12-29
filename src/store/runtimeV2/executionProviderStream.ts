@@ -60,6 +60,7 @@ export function createRuntimeV2WireCallbacks(input: {
   onResponseStarted?: () => void;
   onDispatch?: () => void;
   contextAudit?: ProviderContextAudit;
+  retryDisposition?: () => string | null | undefined;
   allowPublicText?: boolean;
   withheldDraft?: string;
   phaseLanguage?: "zh" | "en";
@@ -82,8 +83,13 @@ export function createRuntimeV2WireCallbacks(input: {
         elapsedMs: dispatchAt ? Date.now() - dispatchAt : null,
       });
     };
+    const retryDisposition = attempt === "reasoning_retry" ? input.retryDisposition?.() : undefined;
     return {
-      contextAudit: input.contextAudit,
+      contextAudit: input.contextAudit && {
+        ...input.contextAudit, attempt,
+        ...(attempt === "reasoning_retry" && { laneWaitMs: undefined,
+          compacted: retryDisposition?.startsWith("compacted_") === true, disposition: retryDisposition ?? "retry" }),
+      },
       onToken: (token) => {
         onModelProgress();
         input.appendStreamedText(token);

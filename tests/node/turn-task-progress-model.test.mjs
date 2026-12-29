@@ -277,7 +277,7 @@ test("deriveRuntimeV2TurnTasks returns empty array for plain chat or simple turn
   assert.deepEqual(deriveRuntimeV2TurnTasks(null, "zh"), []);
 });
 
-test("hasPendingRuntimeV2ImplementationTasks holds phase in acting until explicit update_tasks implementation items finish and releases on no_tool_call", () => {
+test("advisory implementation items survive an interim check and release on a no-tool answer", () => {
   const {
     hasPendingRuntimeV2ImplementationTasks,
     decideRuntimeV2ExecutePhaseTransition,
@@ -341,7 +341,12 @@ test("hasPendingRuntimeV2ImplementationTasks holds phase in acting until explici
     evidence: [],
   });
 
-  // Commit first edit -> must stay in acting/execute because task-2 and task-3 are not completed
+  const policy = { isMutationToolName: (name) => name === "replace_in_file" };
+  assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), true);
+  assert.equal(decideRuntimeV2ExecutePhaseTransition(aggregate, policy), null);
+  assert.equal(decideNextCommands(aggregate)[0].payload.mode, "execute");
+
+  // The first durable edit is checkable, even while the checklist is open.
   append({
     type: "command.scheduled",
     run,
@@ -363,11 +368,15 @@ test("hasPendingRuntimeV2ImplementationTasks holds phase in acting until explici
   });
 
   assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), true);
-  assert.equal(
-    decideRuntimeV2ExecutePhaseTransition(aggregate, { isMutationToolName: (name) => name === "replace_in_file" }),
-    null,
-  );
-  assert.equal(decideNextCommands(aggregate)[0].payload.mode, "execute");
+  const interim = decideRuntimeV2ExecutePhaseTransition(aggregate, policy);
+  assert.deepEqual(interim, { from: "acting", to: "validating", reason: "mutation_committed" });
+  const checking = runtime.transition(aggregate, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: aggregate.nextSequence,
+    eventId: "interim-check", at: 2001 + ordinal, type: "phase.changed", run, phase: interim.to, reason: interim.reason,
+  });
+  assert.equal(decideNextCommands(checking)[0].payload.mode, "validate");
+  assert.equal(hasPendingRuntimeV2ImplementationTasks(checking), true);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(checking), false);
 
   // Mark all implementation tasks completed, leaving only verification task-4 pending -> transitions to validating!
   const doneImplTasks = {

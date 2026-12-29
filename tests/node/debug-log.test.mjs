@@ -67,6 +67,13 @@ test("oversized structured diagnostics remain parseable after the native UTF-8 b
   appendDebugLog("info", event, { ...owner, token: "secret-sentinel", elapsedMs: 3 });
   assert.deepEqual(JSON.parse(calls.at(-1).data.message), { ...owner, token: "[REDACTED]", elapsedMs: 3 });
   assert.doesNotMatch(getLocalDebugLogText(), /private-sentinel|secret-sentinel/);
+  const routine = { ...owner, stage: "first_model_progress", elapsedMs: 42, apiKey: "hidden" };
+  const count = calls.length;
+  appendDebugLog("info", "store.runtime_v2_provider_request_timing", routine);
+  assert.equal(calls.length, count);
+  appendDebugLog("info", "store.runtime_v2_provider_request_timing", routine, { detailed: true });
+  assert.equal(calls.length, count + 1);
+  assert.equal(JSON.parse(calls.at(-1).data.message).apiKey, "[REDACTED]");
 });
 
 test("a burst of routine diagnostics reads the browser ring once and flushes in order", t => {

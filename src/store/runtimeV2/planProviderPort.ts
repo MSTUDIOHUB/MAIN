@@ -264,6 +264,7 @@ export async function requestPlanModel(input: {
           stickyState: planCompaction,
         })
       : projectPlanSkillGuidance(referenceDuplicatePlanSourceReceipts(unboundedRequestMessages));
+    const disposition = input.compactRecovery ? "compacted_recovery" : budget ? planCompaction.lastDisposition : undefined;
     const requestMetrics = planRequestMetrics({ messages: requestMessages, tools: offeredTools, responseFormat });
     const requestTokenBudget = Math.max(2_048, requestMetrics.estimatedInputTokens + (maxOutputTokens || 4_096));
     activity.setContext(buildCapsuleModelActivityContext({
@@ -275,6 +276,7 @@ export async function requestPlanModel(input: {
     }));
     input.logStoreEvent("runtime_v2_plan_provider_request_opened", {
       ...requestTrace,
+      ...(disposition && { stickyCompactionStatus: disposition }),
       guidanceIds: requestMessages.flatMap(message => message.runtimeGuidanceId ? [message.runtimeGuidanceId] : []),
       evidenceCount: input.ledger.snapshot()?.evidence.length || 0,
       stage: input.stage,
@@ -331,11 +333,12 @@ export async function requestPlanModel(input: {
       offeredTools,
       contextAudit: runtimeV2ProviderContextAudit({
         runId: input.run.runId,
+        attemptId: input.run.attemptId,
         turnId: input.run.turnId,
         parentRunId: input.run.parentRunId,
         commandKey: command.idempotencyKey,
         lane: "plan",
-        compacted: !!input.compactRecovery || requestMessages.length < unboundedRequestMessages.length,
+        disposition, compacted: disposition?.startsWith("compacted_") === true,
         log: input.logStoreEvent,
       }, input.context, undefined, input.ledger.snapshot()?.objective.text),
       maxOutputTokens,

@@ -163,6 +163,8 @@ export interface RuntimeV2LiveExecutionState {
   /** A different owner, action phase, model, guidance or protocol starts
    * fresh. Never record endpoint identity in durable events. */
   reasoningObservationScope?: string;
+  reasoningCost?: import("./executionReasoningCost").ReasoningCost;
+  reasoningSample?: import("./executionReasoningCost").ReasoningSample;
   /** Consecutive reasoning-only output truncations in this scope. */
   consecutiveReasoningTruncations: number;
   /** Latest non-empty tool schema array sent during execute/validate so

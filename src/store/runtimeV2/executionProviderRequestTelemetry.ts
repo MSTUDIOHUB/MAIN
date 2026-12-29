@@ -1,9 +1,13 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import type { ExecutionReadPressure } from "../../lib/runtime-v2/executionReadPressure";
+import { sourceProjectionDiagnostic } from "./executionSourceDiagnostics";
+import { executionProgressDiagnostic } from "./executionProgressDiagnostic";
 import type { OpenAiToolChoice, StreamSettings } from "../../lib/streaming";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
   latestRuntimeV2ProactiveSkipReason,
   type RuntimeV2Command,
+  type RuntimeV2NormalizedProviderResult,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
@@ -15,6 +19,22 @@ import type {
   RuntimeV2LiveExecutionState,
   RuntimeV2ProviderActionWindow,
 } from "./executionTypes";
+
+export function logRuntimeV2NormalizedShape(
+  ports: Pick<RuntimeV2ExecutionPortsInput, "logStoreEvent">,
+  command: RuntimeV2Command,
+  providerResult: RuntimeV2NormalizedProviderResult,
+  protocolContent: string,
+) {
+  ports.logStoreEvent("runtime_v2_provider_normalized_shape", {
+    turnId: command.run.turnId, runId: command.run.runId,
+    mode: command.payload.mode,
+    toolNames: providerResult.toolCalls.map((call) => call.name),
+    diagnosticCodes: providerResult.diagnostics.map((item) => item.code),
+    explicitActionMarkers: [...new Set(protocolContent.match(/<\/?(?:runtime-v2-tools|tool_call|function_call|tool_use|tool_code)\b/gi) || [])],
+    visibleTextChars: providerResult.visibleText?.length || 0,
+  });
+}
 
 export function resolveRuntimeV2ConcludeWireTools(input: {
   readonly requestMode: string;
@@ -78,6 +98,9 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
   readonly recoveryPressure: Record<string, unknown> | null;
   readonly readOnly: boolean;
   readonly removedDecisionMessages: number;
+  readonly initialCoverage?: RuntimeV2LiveExecutionState["latestProviderRequestSourceCoverage"];
+  readonly repeatedReads?: ExecutionReadPressure | null;
+  readonly pendingTargetCount?: number;
 }): Record<string, unknown> {
   const {
     command, ports, live, aggregate, messages, standardConversation,
@@ -122,6 +145,15 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
     validationCorrection.failedValidationCommand != null;
   const visibleSkillGuidanceDocuments = new Set(live.latestProviderRequestSkillGuidanceWindows.map(window => window.documentKey)).size;
   const recoveryOccurrence = Number(recoveryPressure?.occurrence) || 0;
+  let diagnostics: Record<string, unknown> = {};
+  try {
+    if (input.initialCoverage) {
+      diagnostics = sourceProjectionDiagnostic(input.initialCoverage, live.latestProviderRequestSourceCoverage);
+    }
+    if ((input.repeatedReads || recoveryPressure) && aggregate) {
+      Object.assign(diagnostics, executionProgressDiagnostic(aggregate, input.pendingTargetCount, recoveryPressure?.reason, Date.now()));
+    }
+  } catch { diagnostics = { diagnosticsUnavailable: true }; }
 
   return {
     turnId: command.run.turnId,
@@ -196,5 +228,7 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
     visibleSkillGuidanceWindows: live.latestProviderRequestSkillGuidanceWindows.length,
     ...(visibleSkillGuidanceDocuments > 0 ? { visibleSkillGuidanceDocuments } : {}),
     removedDecisionMessages: input.removedDecisionMessages,
+    ...(input.repeatedReads && { repeatedReads: input.repeatedReads }),
+    ...diagnostics,
   };
 }

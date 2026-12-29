@@ -94,6 +94,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { setWorkspaceRoot as setWorkspaceRootIpc } from "../lib/ipc";
 import { appendDebugLog } from "../lib/debugLog";
 import { resolveStoreEventLogLevel, selectStoreLogData } from "../lib/storeLogLevel";
+import { createRuntimeDebugLogFilter } from "../lib/runtimeDebugLog";
 import {
   acquireHarnessRunMarker,
   consumePendingUncleanRestartDiagnostic,
@@ -602,12 +603,15 @@ export type {
   ToolDiffSnapshot,
 } from "../lib/taskTypes";
 
+const filterRuntimeLog = createRuntimeDebugLogFilter();
 export function logStoreEvent(event: string, data: Record<string, unknown> = {}) {
   try {
-    const entry = event.startsWith("runtime_v2_model_schedule_") || event === "runtime_v2_projection_published"
-      ? selectStoreLogData(event, data, useAppStore.getState().config.debugRecordFullTurnProcess === true)
-      : data;
-    if (entry) appendDebugLog(resolveStoreEventLogLevel(event, entry), `store.${event}`, entry);
+    const runtime = event.startsWith("runtime_v2_");
+    const detailed = runtime && useAppStore.getState()?.config?.debugRecordFullTurnProcess === true;
+    const selected = runtime ? selectStoreLogData(event, data, detailed) : data;
+    if (!selected) return;
+    const entry = runtime ? filterRuntimeLog(event, selected, detailed) : selected;
+    appendDebugLog(resolveStoreEventLogLevel(event, entry), `store.${event}`, entry, { detailed });
   } catch {
     // Diagnostics must never affect user workflows.
   }

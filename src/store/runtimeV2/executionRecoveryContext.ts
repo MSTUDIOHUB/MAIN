@@ -1,5 +1,6 @@
 import type { RuntimeV2Command, TurnAggregateV1 } from "../../lib/runtime-v2";
 import { commandObservation } from "../../lib/runtime-v2/commandObservation";
+import { executionReadPressure } from "../../lib/runtime-v2/executionReadPressure";
 import { scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
 import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
@@ -43,7 +44,12 @@ export function immediateShellCorrection(state: TurnAggregateV1 | null, request:
  * command arguments, file contents or provider reasoning in the system prompt. */
 export function executionRecoveryContext(state: TurnAggregateV1, request: RuntimeV2Command) {
   const pressure = request.payload.recoveryPressure as { reason?: string; stage?: string } | undefined;
-  if (!pressure || !state.run || !isSameCanonicalRunIdentity(request.run, state.run.identity) ||
+  if (!state.run || !isSameCanonicalRunIdentity(request.run, state.run.identity)) return "";
+  const reads = executionReadPressure(state);
+  if (reads && (!pressure || (pressure.reason === "non_novel_evidence" && pressure.stage === "reconsider"))) {
+    return `Recent file reads repeated known evidence ${reads.repeated} times across ${reads.batches} decisions. ${reads.fresh} reads added source. Use [editable_source_v1] to make a supported edit or check delivered changes against the remaining requirements. For a missing fact, request just the uncovered range.`;
+  }
+  if (!pressure ||
       !["non_novel_evidence", "repeated_action_rejected", "tool_execution_failed"].includes(pressure.reason || "")) return "";
   const scheduled = scheduledCommandsByKey(state);
   const boundary = latestRuntimeV2WorkspaceChange(state)?.sequence ?? -1;
@@ -84,6 +90,7 @@ export function executionRecoveryContext(state: TurnAggregateV1, request: Runtim
   if (!latest || (pressure.stage === "reconsider" && latest !== "masked_exit")) return "";
   const facts = {
     latest,
+    ...(reads ? { repeatedReads: reads } : {}),
     recentReadIds: [...sources],
     issues: [...issues],
     nonzeroExits,

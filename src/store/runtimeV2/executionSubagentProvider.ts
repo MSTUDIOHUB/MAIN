@@ -161,11 +161,16 @@ export async function requestRuntimeV2ChildStep(input: {
             reservedOutputTokens: maxOutputTokens + toolSchemaTokens,
           })
         : requestMessages;
+      // The unbounded fast path returns a shallow copy. A budget projection
+      // can trim a tool body without changing the number of messages.
+      let compacted = boundedRequestMessages.length !== requestMessages.length ||
+        boundedRequestMessages.some((message, index) => message !== requestMessages[index]);
       let estimatedInputTokens = estimateMessagesTokens(boundedRequestMessages) + toolSchemaTokens;
       if (inputBudget !== null && estimatedInputTokens > inputBudget) {
         // The recovery summary can itself overflow. Fit whole receipt pairs
         // from the original transcript before declaring the request too large.
         boundedRequestMessages = boundRuntimeMessageGroupsToInputBudget(requestMessages, inputBudget - toolSchemaTokens);
+        compacted = true;
         estimatedInputTokens = estimateMessagesTokens(boundedRequestMessages) + toolSchemaTokens;
       }
       let streamedText = "";
@@ -208,6 +213,7 @@ export async function requestRuntimeV2ChildStep(input: {
           },
           task: async () => {
             activity.acquiringLane();
+            const laneStartedAt = Date.now();
             lane = await acquireModelLane({
               config: state.config,
               contextLimit: budget?.contextLimit,
@@ -235,6 +241,7 @@ export async function requestRuntimeV2ChildStep(input: {
               },
             });
             const activeLane = lane;
+            const laneWaitMs = Math.max(0, Date.now() - laneStartedAt);
             activity.preparing();
             activeLane.setPressureHandler((error) =>
               requestController.abort(error)
@@ -270,11 +277,14 @@ export async function requestRuntimeV2ChildStep(input: {
                 {
                   contextAudit: runtimeV2ProviderContextAudit({
                     runId: input.job.run.runId,
+                    attemptId: input.job.run.attemptId,
+                    laneWaitMs,
+                    attempt: input.retryWithoutReasoning ? "reasoning_retry" : epoch.attempted.length > 1 ? "transport_retry" : "initial",
                     turnId: input.job.run.turnId,
                     parentRunId: input.job.parentRunId,
                     commandKey: epoch.actionKey,
                     lane: "child",
-                    compacted: boundedRequestMessages.length < requestMessages.length,
+                    compacted, disposition: compacted ? "compacted_budget" : budget ? "under_budget" : undefined,
                     log: input.ports.logStoreEvent,
                   }, input.ports.context, input.ports.live.authorization?.toolCatalog, input.job.objective),
                   onToken: (token) => {

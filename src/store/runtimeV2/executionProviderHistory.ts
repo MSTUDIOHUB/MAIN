@@ -4,6 +4,7 @@ import { EFFECT_OUTCOME_UNKNOWN, UNCERTAIN_EFFECT_NOTICE } from "../../lib/runti
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { isRuntimeV2ProviderAnswerHandoff } from "../../lib/runtime-v2/providerAnswer";
+import { runtimeV2PublicProgressCommentary } from "../../lib/runtime-v2/projection";
 import { CANVAS_ANSWER_INSTRUCTION } from "../../lib/canvasAnswerInstruction";
 import { hasVisualizePrefix } from "../../lib/visualizeCommand";
 import { VISUALIZE_INSTRUCTION } from "../../lib/visualizeInstruction";
@@ -241,11 +242,19 @@ export function recordLiveRuntimeV2ProviderResult(
   responseChars = result.visibleText?.length ?? 0,
 ): RuntimeV2NormalizedProviderResult {
   const withheldReason = rememberRuntimeV2ProviderResult(ports, result, command, tools, reporting);
+  const normalizedChars = result.visibleText?.length ?? 0;
+  const commentaryChars = runtimeV2PublicProgressCommentary(result).length;
   ports.logStoreEvent("runtime_v2_provider_result", {
     turnId: command.run.turnId, runId: command.run.runId,
     commandKey: command.idempotencyKey, transport,
     toolNames: result.toolCalls.map(call => call.name),
     responseChars, visibleChars: ports.live.latestVisibleText.length,
+    ...((responseChars || normalizedChars || commentaryChars || withheldReason) && {
+      normalizedChars, ...(commentaryChars && { commentaryChars }),
+      feedbackRoute: withheldReason ? "withheld" : result.toolCalls.length ?
+        commentaryChars ? "tool_commentary" : "filtered" :
+        ports.live.latestVisibleText ? "answer" : "filtered",
+    }),
     ...(withheldReason ? { withheldReason } : {}),
   });
   return withheldReason ? { ...result, withheldReason } : result;

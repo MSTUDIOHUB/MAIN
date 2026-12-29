@@ -85,6 +85,7 @@ test('context audit observes each native dispatch and settlement without exporti
   const { bodies } = await nativeRequest({
     contextAudit: {
       runId: 'audit-run', turnId: 'audit-turn', parentRunId: 'audit-parent', commandKey: 'audit-step', lane: 'child',
+      laneWaitMs: 25, attempt: 'initial',
       sections: () => sections, isMcpTool: name => name === mcpTool, log: (event, payload) => records.push({ event, payload }),
     },
     requestMessages: [{ role: 'system', content: Object.values(sections).join('\n') }, { role: 'user', content: 'private-user-statement' }],
@@ -99,6 +100,18 @@ test('context audit observes each native dispatch and settlement without exporti
     'runtime_v2_provider_context_audit', 'runtime_v2_provider_context_audit_settled',
   ]);
   const [first, rejected, retry, completed] = records.map(({ payload }) => payload);
+  assert.equal(first.historyChange, 'initial');
+  assert.equal(retry.historyChange, 'identical');
+  assert.equal(retry.attempt, 'transport_retry');
+  assert.equal(rejected.laneWaitMs, 25);
+  assert.equal(completed.laneWaitMs, undefined);
+  assert.equal(rejected.outcome, 'failed', 'the optional field was rejected before the compatibility retry');
+  assert.equal(rejected.firstChunkMs, undefined);
+  assert.equal(completed.outcome, 'returned');
+  for (const field of ['firstChunkMs', 'firstModelMs', 'firstTextMs']) {
+    assert.ok(completed[field] >= 0 && completed[field] <= completed.elapsedMs, field);
+  }
+  assert.equal(completed.firstToolMs, undefined);
   assert.equal(retry.dispatchSequence, first.dispatchSequence + 1);
   assert.equal(rejected.dispatchSequence, first.dispatchSequence);
   assert.equal(completed.dispatchSequence, retry.dispatchSequence);
@@ -178,8 +191,16 @@ test('optional thinking, assistant reasoning, and json_schema fallback matchers 
 });
 test('visible output, hidden output and cancellation all fence optional-format retries', async () => {
   for (const options of [{ afterOutput: true }, { afterOutput: true, hidden: true }, { abort: true }]) {
-    const r = await nativeRequest({ ...options, fail: () => 'HTTP 400: response_format is not supported', tolerateError: true });
+    const reports = [];
+    const contextAudit = { runId: 'error-run', turnId: 't', commandKey: 'cmd', lane: 'main',
+      log: (name, data) => { if (name.endsWith('_settled')) reports.push(data); } };
+    const r = await nativeRequest({ ...options, contextAudit, fail: () => 'HTTP 400: response_format is not supported', tolerateError: true });
     assert.equal(r.bodies.length, 1); assert.equal(r.errors.length, 1); assert.equal(r.done, 0); assert.equal(r.listeners.size, 0);
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].outcome, options.abort ? 'aborted' : 'failed');
+    if (options.afterOutput) assert.ok(reports[0].firstModelMs >= 0);
+    if (options.hidden) assert.equal(reports[0].firstTextMs, undefined);
+    assert.doesNotMatch(JSON.stringify(reports), /hidden progress/);
   }
 });
 test('a successful prose response is returned to the original strict validator without transport retry', async () => {

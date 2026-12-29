@@ -45,6 +45,7 @@ export interface RuntimeV2ExecutePhaseTransition {
     | "delegated_mutation_active"
     | "delegated_mutation_committed"
     | "contract_targets_pending"
+    | "checklist_targets_pending"
     | "contract_validation_pending";
 }
 

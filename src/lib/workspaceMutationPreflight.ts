@@ -77,6 +77,9 @@ export interface WorkspaceMutationPreflightInput {
   /** Confirmed by the caller from this workspace's project metadata. */
   unityProject?: boolean;
   readFile: (path: string) => Promise<string>;
+  /** Check the exact occurrence selected by the patch engine, including
+   * its end-of-file fallback and changes from preceding hunks. */
+  acceptPatchMatch?: (path: string, staged: string, matchedText: string) => boolean;
   /** Runtime v2 delivers source through an authorized read_file receipt. */
   includeRecoverySource?: boolean;
   readFileMetadata?: (
@@ -603,6 +606,7 @@ export async function preflightWorkspaceMutation(
       patch,
       input.readFile,
       input.probeFileAvailability,
+      input.acceptPatchMatch,
     );
     if (!preview.ok) {
       const recoveryTarget = preview.failurePath || preview.sourceMismatch?.target || patchTarget;

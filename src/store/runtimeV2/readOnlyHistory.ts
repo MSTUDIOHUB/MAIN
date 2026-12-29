@@ -81,6 +81,8 @@ export function referenceDuplicatePlanSourceReceipts(messages: readonly AgentMes
 export interface ReadOnlyHistoryCompactionState {
   readonly droppedCallIds: Set<string>;
   readonly truncatedBodies: Map<string, string>;
+  /** Last projection only. Never consulted when selecting or trimming messages. */
+  lastDisposition?: "under_budget" | "reused" | "compacted_budget";
 }
 
 export function createReadOnlyHistoryCompactionState(): ReadOnlyHistoryCompactionState {
@@ -112,6 +114,7 @@ export function boundReadOnlyHistory(messages: readonly AgentMessage[], input: {
   const budget = Math.max(0, input.contextLimit - input.reservedOutputTokens - estimateTokens(JSON.stringify(input.tools || [])));
   const measureMessages = input.measureMessages || estimateMessagesTokens;
   const stickyState = input.stickyState;
+  let reused = false;
   let result = messages.map((message) => ({ ...message }));
   if (stickyState) {
     if (stickyState.droppedCallIds.size > 0) {
@@ -123,12 +126,14 @@ export function boundReadOnlyHistory(messages: readonly AgentMessage[], input: {
         }
       }
       if (dropped.size > 0) {
+        reused = true;
         result = result.filter((item) => !dropped.has(item));
       }
     }
     if (stickyState.truncatedBodies.size > 0) {
       for (const item of result) {
         if (item.role === "tool" && item.tool_call_id && stickyState.truncatedBodies.has(item.tool_call_id)) {
+          reused = true;
           item.content = stickyState.truncatedBodies.get(item.tool_call_id)!;
         }
       }
@@ -139,7 +144,11 @@ export function boundReadOnlyHistory(messages: readonly AgentMessage[], input: {
     return input.compactSkillGuidance ? projectPlanSkillGuidance(receipts) : receipts;
   };
   const fits = () => measureMessages(projection()) <= budget;
-  if (fits()) return projection();
+  if (fits()) {
+    if (stickyState) stickyState.lastDisposition = reused ? "reused" : "under_budget";
+    return projection();
+  }
+  if (stickyState) stickyState.lastDisposition = "compacted_budget";
   const reclaimTarget = stickyState && budget >= 8_192 ? Math.floor(budget * 0.72) : budget;
   const fitsTarget = () => measureMessages(projection()) <= reclaimTarget;
   const dropGroup = (group: AgentMessage[]) => {
