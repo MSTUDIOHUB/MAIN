@@ -1112,3 +1112,29 @@ test("boundReadOnlyHistory with stickyState compacts once with hysteresis and st
   assert.equal(stickyState.lastDisposition, "reused");
   assert.deepEqual(second.slice(0, first.length), first, "prefix must remain byte-for-byte identical while inside hysteresis runway");
 });
+
+test("a preview failure reuses only its own draft, closes dispatch and publishes a single corrected answer", async () => {
+  const failed = { visibleText: "```present_visual\n<x-bad/>\n```", toolCalls: [],
+    diagnostics: [{code: "visual_preview_invalid", message: "Unsupported element", retryable: true}] };
+  const fixed = { ...answer, visibleText: "```present_visual\n<p>ok</p>\n```" };
+  for (const strategy of ["chat","analyze"]) {
+    const h = harness([failed, fixed]);
+    const {aggregate, resultKind} = await runLoop(h, { strategy });
+    assert.equal(resultKind, "success");
+    assert.equal(h.requests.length, 2);
+    assert.equal(h.requests[1].payload.visualRepair, true);
+    assert.deepEqual(h.requests[1].payload.allowedToolNames, []);
+    assert.equal(h.read().toolCalls, 0);
+    const finals = aggregate.events.filter(e => e.type === "projection.published" && e.audience === "final");
+    assert.deepEqual(finals.map(e => e.projection.markdown), [fixed.visibleText]);
+    const events = aggregate.events.slice(0,aggregate.events.findIndex(e => e.type === "provider.responded")+1);
+    const {pendingVisualRepair} = loadTs(path.join(workspaceRoot, "src/lib/runtime/visualRepair.ts"));
+    assert.equal(pendingVisualRepair({...aggregate, events}).draft,failed.visibleText);
+    assert.equal(pendingVisualRepair({...aggregate, events, run:{ identity:{...run, attemptId:"other"} }}),undefined);
+    assert.equal(pendingVisualRepair({...aggregate, events:[...events,{type:"guidance.admitted"}]}),undefined);
+    const live={messages:[]};
+    history.restoreReadOnlyHistory(live,{...aggregate,events});
+    assert.equal(live.messages[0].content,failed.visibleText);
+    assert.match(live.messages.at(-1).content,/visual_preview_invalid/);
+  }
+});

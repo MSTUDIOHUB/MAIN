@@ -8,6 +8,7 @@ type ModelReply = string | { output: { type: string; id: string; call_id: string
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(({ attachmentName, knowledgeName }) => {
+    if (window !== window.top) return;
     localStorage.clear();
     const requests: Array<{ body: string; finish: (text: ModelReply) => void }> = [];
     (window as any).__GLOBAL_CHAT_QUEUE_IO__ = {
@@ -267,6 +268,27 @@ test("Chat recalls attachments for editing and deleting a requeued message leave
   expect(await visibleTurns(page)).toHaveLength(1);
 });
 
+test("editing a queued visualize request restores the chip and editable body", async ({ page }) => {
+  const textarea = await startChatTurn(page);
+  const chip = page.getByTestId("composer-mode-chip-visualize");
+  const queue = page.getByTestId("composer-queued-message");
+  const body = "比较两个方案\n  保留缩进";
+  await textarea.fill(`/ViSuALiZe\n${body}`);
+  await expect(chip).toHaveText("可视化");
+  await expect(textarea).toHaveValue(body);
+  await textarea.press("Enter");
+  await expect(chip).toHaveCount(0);
+  await queue.getByTestId("composer-edit-queued-message").click();
+  await expect(chip).toHaveText("可视化");
+  await expect(textarea).toHaveValue(body);
+  await chip.click();
+  await expect(textarea).toHaveValue(body);
+  await finishModelCall(page, 0, "你好！");
+  await expect(page.getByTestId("composer-send-button")).toBeEnabled();
+  await expect(chip).toHaveCount(0);
+  await waitForModelCalls(page, 1);
+});
+
 test("stopping Chat restores the queued message alongside the current draft", async ({ page }) => {
   const textarea = await queueFollowUp(page);
   const draft = "草稿里还想补一句。";
@@ -411,4 +433,100 @@ test("Chat dispatches its queued message as a new Turn after natural completion"
   expect(await visibleTurns(page)).toHaveLength(2);
   await expect(page.getByTestId("composer-queued-message")).toHaveCount(0);
   await expect(textarea).toHaveValue(draft);
+});
+
+test("a preview interaction failure returns its script location to the same turn before publishing", async ({ page }) => {
+  const prompt = "/可视化 做一个可以切换单位的小组件。";
+  const broken = ['```present_visual', '<button id="unit">切换单位</button><output id="value">1</output>',
+    '<script>document.getElementById("unit").addEventListener("click", () => {',
+    'document.getElementById("missing").textContent = "2";', '});</script>', '```'].join("\n");
+  await page.getByTestId("composer-textarea").fill(prompt);
+  await page.getByTestId("composer-send-button").click();
+  await waitForModelCalls(page, 1);
+  await finishModelCall(page, 0, broken);
+  await waitForModelCalls(page, 2);
+  const feedback = await page.evaluate(() => (window as any).__GLOBAL_CHAT_QUEUE_IO__.requests[1].body);
+  expect(feedback).toContain("visual_preview_invalid");
+  expect(feedback).toContain("TypeError");
+  expect(feedback).toContain("line 2");
+  expect(feedback).toContain("missing");
+  expect(feedback).toContain(prompt);
+  await expect(page.getByTestId("assistant-final")).toHaveCount(0);
+  await finishModelCall(page, 1, broken.replace("missing", "value"));
+  await expect(page.getByTestId("visualize-custom")).toHaveAttribute("data-ready", "true");
+  const frame = page.getByTestId("visualize-inline").frameLocator("iframe");
+  await expect(frame.locator("#value")).toHaveText("1");
+  await frame.getByRole("button").click();
+  await expect(frame.locator("#value")).toHaveText("2");
+  await expect(page.getByTestId("turn-outputs")).toHaveCount(0);
+  await expect(page.getByTestId("assistant-final")).toHaveCount(1);
+  await expect(page.locator('iframe[sandbox="allow-scripts"][inert]')).toHaveCount(0);
+  expect(await visibleTurns(page)).toHaveLength(1);
+  await waitForModelCalls(page, 2);
+});
+
+test("an unchanged unsupported preview stops with a recoverable partial answer", async ({ page }) => {
+  const invalid = '```present_visual\n<div><video></video></div>\n```';
+  await page.getByTestId("composer-textarea").fill("/可视化 做一个展示页面");
+  await page.getByTestId("composer-send-button").click();
+  await waitForModelCalls(page, 1);
+  await finishModelCall(page, 0, invalid);
+  await waitForModelCalls(page, 2);
+  await finishModelCall(page, 1, "已重新生成预览。\n\n" + invalid);
+  await expect(page.getByTestId("assistant-final")).toContainText("预览未通过");
+  await expect(page.getByTestId("assistant-final")).toContainText("<video>");
+  await expect(page.getByTestId("composer-stop-button")).toHaveCount(0);
+  await waitForModelCalls(page, 2);
+});
+
+test("preview repair rejects actions and stays isolated through another provider response", async ({ page }) => {
+  await page.getByTestId("composer-textarea").fill("/visualize Make a unit converter");
+  await page.getByTestId("composer-send-button").click();
+  await waitForModelCalls(page, 1);
+  const broken = ["```present_visual", "<div><input type=password></div>", "```"].join("\n");
+  await finishModelCall(page, 0, broken);
+  await waitForModelCalls(page, 2);
+  await finishModelCall(page, 1, { output: [{ type: "function_call", id: "fc_fetch", call_id: "call_fetch",
+    name: "web_fetch", arguments: JSON.stringify({ url: "https://example.test/" }) }] });
+  await waitForModelCalls(page, 3);
+  await finishModelCall(page, 2, broken.replace("password", "number"));
+  await expect(page.getByTestId("visualize-custom")).toHaveAttribute("data-ready", "true");
+  const result = await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const s = useAppStore.getState();
+    const events = s.runtimeV2Checkpoints[s.currentTurnId].events;
+    return { commands: events.filter(e => e.type === "command.scheduled" && e.command.kind === "request_model")
+      .map(e => !!e.command.payload.visualRepair), effects: events.filter(e => e.type === "tool.completed").length };
+  });
+  expect(result).toEqual({ commands: [false, true, true], effects: 0 });
+  await expect(page.getByTestId("assistant-final")).toHaveCount(1);
+});
+
+test("preview validation catches return-path exceptions, blocks remote resources and disposes on cancellation", async ({page}) => {
+  const external: string[] = [];
+  await page.route("https://example.test/**", route => { external.push(route.request().url()); return route.abort(); });
+  const result = await page.evaluate(async () => {
+    const { verifyVisualHtml } = await import("/src/components/canvas/visualizeFrame.ts");
+    const checks = [];
+    for (const fragment of [
+      '<p style="background:url(https://example.test/x)">x</p>',
+      '<style>@import "https://example.test/x";</style><p>x</p>',
+      '<svg><rect fill="url(//example.test/x)"/></svg>',
+      '<svg><foreignObject></foreignObject></svg>',
+      '<button onclick="alert(1)">x</button>',
+      '<p id="one"></p><p id="one"></p>',
+      '<style>/* note */ @media (min-width:1px) { p{color:red} }</style><p>x</p>',
+      '<input type=checkbox id=x><script>const x=document.getElementById("x");x.onchange=()=>{if(!x.checked) missingOnReset()}</script>',
+      '<div id="text" style="display:flex"></div><script>const s=document.getElementById("text").style;if(s.display!=="flex")throw Error();s.removeProperty("display")</script>',
+    ]) checks.push(await verifyVisualHtml(fragment, new AbortController().signal));
+    const controller = new AbortController();
+    const pending = verifyVisualHtml("<p>Cancel</p>", controller.signal);
+    controller.abort();
+    return {checks, stopped: await pending.catch(err => err.name), frames: document.querySelectorAll("iframe[inert]").length};
+  });
+  expect(result.checks).toEqual(["css","rule:import","css","tag:foreignObject","attribute:button.onclick","id:one",
+    undefined, expect.stringMatching(/^script:ReferenceError:1:/), undefined]);
+  expect(result.stopped).toBe("AbortError");
+  expect(result.frames).toBe(0);
+  expect(external).toEqual([]);
 });

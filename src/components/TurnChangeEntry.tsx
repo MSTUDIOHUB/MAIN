@@ -1,15 +1,17 @@
 import { isImpactPath } from "../lib/canvasImpact";
 import type { ChangeEntry } from "../lib/workflowModels";
+import { SnapshotDownload } from "./SnapshotDownload";
 import { IconRelations } from "./Icons";
 
 interface Props {
   entry: Pick<ChangeEntry, "taskId" | "target" | "displayTarget" | "added" | "removed" | "editCount">;
+  snapshot?: string;
   language: "zh" | "en";
   onOpenDiff: (taskId: number) => void;
   onAnalyzeImpact?: (path: string) => void;
 }
 
-export default function TurnChangeEntry({ entry, language, onOpenDiff, onAnalyzeImpact }: Props) {
+export default function TurnChangeEntry({ entry, snapshot, language, onOpenDiff, onAnalyzeImpact }: Props) {
   const zh = language === "zh";
   const action = zh ? "在画布中分析依赖" : "Analyze dependencies in Canvas";
   return (
@@ -34,6 +36,8 @@ export default function TurnChangeEntry({ entry, language, onOpenDiff, onAnalyze
         <span className="shrink-0 text-[11px] font-medium text-[#10b981]">+{entry.added}</span>
         <span className="shrink-0 text-[11px] font-medium text-[#f87171]">-{entry.removed}</span>
       </button>
+      {typeof snapshot === "string" && <SnapshotDownload name={entry.displayTarget} language={language}
+        bytes={() => new TextEncoder().encode(snapshot)} />}
       {onAnalyzeImpact && isImpactPath(entry.target) && (
         <button
           type="button"

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { IconAt, IconBook, IconCanvas, IconCircleHelp, IconFile, IconFolder, IconNote } from "../../src/components/Icons";
-import { GRILL_ME_COMMAND, GRILL_ME_COMMAND_ALIASES } from "../../src/lib/grillMe";
+import { GRILL_ME_COMMAND, GRILL_ME_COMMAND_ALIASES, parseGrillMeCommand } from "../../src/lib/grillMe";
 import { applyKnowledgePickerSelection, getKnowledgePickerSession } from "../../src/lib/knowledgePicker";
 import { getMainIntentShortcuts } from "../../src/lib/runIntent";
-import { VISUALIZE_COMMAND } from "../../src/lib/visualizeCommand";
+import { getVisualizePrefix, VISUALIZE_COMMAND } from "../../src/lib/visualizeCommand";
 import type { RemoteSnapshotPayload, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./protocol";
 
 export type Request = (action: RemoteWorkbenchAction) => Promise<RemoteWorkbenchResult>;
@@ -15,6 +15,17 @@ type Selection =
   | { type: "knowledge"; kbId: string; indexRevision: string; name: string };
 type Choice = { label: string; detail?: string; action: Selection | { type: "folder"; path: string } };
 type Trigger = { token: "/" | "@" | "#"; start: number; end: number; query: string; atStart?: boolean };
+
+// The phone sends both commands as text. Keep a bare interview alias editable
+// until selection or a separator, since /grill also begins /grill-me.
+export function composerCommandPrefix(value: string, project: boolean): string {
+  const visualize = getVisualizePrefix(value);
+  if (visualize || !project) return visualize;
+  const interview = parseGrillMeCommand(value);
+  if (!interview) return "";
+  const end = value.search(/\S/) + interview.command.length;
+  return end < value.length ? value.slice(0, end + 1) : "";
+}
 
 function triggerAt(text: string, cursor: number): Trigger | undefined {
   const knowledge = getKnowledgePickerSession(text, cursor);
@@ -29,6 +40,7 @@ function triggerAt(text: string, cursor: number): Trigger | undefined {
 // Only fetch the directory or library the user opened. Filter typed queries locally.
 export function useComposerPicker(
   snapshot: RemoteSnapshotPayload, request: Request, input: RefObject<HTMLTextAreaElement | null>,
+  prefixSelected: boolean,
   onSelect: (selection: Choice["action"], text: string) => void,
 ) {
   const { language, workspace } = snapshot;
@@ -58,10 +70,10 @@ export function useComposerPicker(
     if (!workspace.global && plan && [plan.command.slice(1), ...plan.aliases].some(name => name.startsWith(query))) {
       choices.push({ label: plan.command, detail: plan.description, action: { type: "plan" } });
     }
-    if (trigger?.atStart && !workspace.global && GRILL_ME_COMMAND_ALIASES.some(name => name.slice(1).startsWith(query))) {
+    if (trigger?.atStart && !prefixSelected && !workspace.global && GRILL_ME_COMMAND_ALIASES.some(name => name.slice(1).startsWith(query))) {
       choices.push({ label: GRILL_ME_COMMAND[language], detail: zh ? "先提问，澄清需求" : "Clarify requirements first", action: { type: "interview" } });
     }
-    if (trigger?.atStart && Object.values(VISUALIZE_COMMAND).some(name => name.slice(1).startsWith(query))) {
+    if (trigger?.atStart && !prefixSelected && Object.values(VISUALIZE_COMMAND).some(name => name.slice(1).startsWith(query))) {
       choices.push({ label: VISUALIZE_COMMAND[language], detail: zh ? "在回复中生成交互图表或演示" : "Create an interactive chart or demo in chat",
         action: { type: "visualize" } });
     }
@@ -107,7 +119,11 @@ export function useComposerPicker(
 
   function update(textarea: HTMLTextAreaElement) {
     const { value, selectionStart, selectionEnd } = textarea;
-    const next = selectionStart === selectionEnd ? triggerAt(value, selectionStart) : undefined;
+    const hidden = composerCommandPrefix(value, !workspace.global).length;
+    const body = value.slice(hidden);
+    const caret = Math.max(0, selectionStart - hidden);
+    if (hidden) pendingCaret.current = { field: textarea, value: body, offset: caret };
+    const next = selectionStart === selectionEnd ? triggerAt(body, caret) : undefined;
     if (!next || (workspace.global && next.token !== "/")) return close();
     if (next.token !== token) setLoaded(undefined);
     if (next.start !== trigger?.start || next.token !== token) setDirectory(".");
@@ -134,7 +150,8 @@ export function useComposerPicker(
       ? applyKnowledgePickerSelection(field.value, end, { anchor: start, query: trigger.query })?.value
       : field.value.slice(0, start) + replacement + field.value.slice(end);
     if (nextValue === undefined) return;
-    pendingCaret.current = { field, value: nextValue, offset: caret };
+    const hidden = composerCommandPrefix(nextValue, !workspace.global).length;
+    pendingCaret.current = { field, value: nextValue.slice(hidden), offset: Math.max(0, caret - hidden) };
     onSelect(action, nextValue);
     field.focus();
   }

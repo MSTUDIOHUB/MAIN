@@ -13,9 +13,17 @@
   const classes = node => new Set(node.className.split(/\s+/).filter(Boolean))
   for (const data of elements) {
     const id = data.key
+    const styles = new Map(Object.entries(data.styles))
+    const attrs = new Map(Object.entries(data.attributes))
+    const cssName = k => k.startsWith("--") ? k : k.replace(/[A-Z]/g, c => "-" + c.toLowerCase())
     const style = new Proxy({
-      setProperty(k, v) { write(id, "style."+k, v) }
-    }, {set(target, k, v) { write(id, "style."+k, v); target[k]=v; return true }})
+      getPropertyValue(k) { return styles.get(k) ?? "" },
+      setProperty(k, v) { styles.set(k,String(v)); write(id, "style."+k, v) },
+      removeProperty(k) { const old=this.getPropertyValue(k); this.setProperty(k,""); return old }
+    }, {
+      get(target,k) { return typeof k !== "string" || k in target ? target[k] : target.getPropertyValue(cssName(k)) },
+      set(target,k,v) { target.setProperty(cssName(k),v); return true }
+    })
     const node = {
       id: data.id, dataset: data.dataset, style, tagName: data.tagName, type: data.type, name: data.name,
       min: data.min, max: data.max, step: data.step,
@@ -40,7 +48,13 @@
         remove(...names) {node.className = [...classes(node)].filter(c => !names.includes(c)).join(" ")},
         toggle(c, force = !this.contains(c)) {if(force) this.add(c); else this.remove(c); return !!force}
       },
-      setAttribute(key,v) { write(id, "attr."+key,v) },
+      getAttribute(key) { return attrs.get(key) ?? null },
+      hasAttribute(key) { return attrs.has(key) },
+      setAttribute(key,v) {
+        attrs.set(key,String(v))
+        if (key==="class") data.className=String(v)
+        write(id, "attr."+key,v)
+      },
       addEventListener(type, handler) {
         if (!["input","change","click"].includes(type)) throw Error("Unsupported event: "+type)
         const key=id+" "+type
@@ -48,11 +62,12 @@
         jobs.get(key).push(handler)
       }
     }
-    for(const key of ["value","textContent","className","checked","hidden","disabled"]) {
+    for(const key of ["value","textContent","className","checked","hidden","disabled","open","selected"]) {
       Object.defineProperty(node, key, {
         get(){return data[key]},
         set(v){
-          data[key]=["checked","hidden","disabled"].includes(key)?!!v:String(v)
+          data[key]=["checked","hidden","disabled","open","selected"].includes(key)?!!v:String(v)
+          if (key==="className") attrs.set("class",data[key])
           write(id,key,data[key])
         }
       })

@@ -32,7 +32,7 @@ function blockId(index: number, raw: string) {
 }
 
 /** Keep source ranges so inline readers can leave unsupported blocks in place. */
-export function parseCanvasBlocks(markdown: string, language: "zh" | "en", requested = false) {
+export function parseCanvasBlocks(markdown: string, language: "zh" | "en", requested = false, invalid?: (reason: string) => void) {
   const explicit: { answer: CanvasAnswer; start: number; end: number }[] = [];
   const automatic: CanvasAnswer[] = [];
   const tables: NonNullable<CanvasDocument["tables"]> = [];
@@ -51,10 +51,13 @@ export function parseCanvasBlocks(markdown: string, language: "zh" | "en", reque
       // Keep counting ordinary tables for stable references in replies saved before the split.
       const sourceIndex = explicit.length + automatic.length + tables.length;
       const custom = lang === "present_visual" || (requested && lang === "html");
+      const malformed = () => {
+        if (node.type === "code" && !node.meta && (custom || lang === "present_canvas")) invalid?.("fence");
+      };
       if (sourceIndex >= maxVisuals && lang !== "present_canvas" && !custom) continue;
       const start = node.position?.start.offset;
       const end = node.position?.end.offset;
-      if (start === undefined || end === undefined || end - start > maxBlock) continue;
+      if (start === undefined || end === undefined || end - start > maxBlock) { malformed(); continue; }
       const raw = markdown.slice(start, end);
       // Keep existing saved references keyed by source order, even when the Capsule leads with a later diagram.
       const id = blockId(sourceIndex, raw);
@@ -68,19 +71,19 @@ export function parseCanvasBlocks(markdown: string, language: "zh" | "en", reque
       const fence = raw.match(/^(`{3,}|~{3,})/)?.[1];
       const closing = raw.slice(raw.lastIndexOf("\n") + 1);
       if (!fence || !/^ {0,3}(?:`{3,}|~{3,})[ \t]*\r?$/.test(closing) ||
-          !closing.trim().startsWith(fence) || !node.value.trim() || node.meta) continue;
+          !closing.trim().startsWith(fence) || !node.value.trim() || node.meta) { malformed(); continue; }
       if (custom && node.value.trimStart().startsWith("<")) {
         const answer = readVisualFragment(node.value, id, heading, language);
-        if (!answer) continue;
+        if (!answer) { malformed(); continue; }
         explicit.push({ answer, start, end });
       } else if (lang === "mermaid") {
         automatic.push({ id, view: "mermaid", code: node.value,
           title: heading || (language === "zh" ? "关系图" : "Diagram") });
       } else if (lang === "present_canvas" || lang === "present_visual" || (requested && lang === "json")) {
         let decoded: unknown;
-        try { decoded = JSON.parse(node.value); } catch { continue; }
+        try { decoded = JSON.parse(node.value); } catch { malformed(); continue; }
         const answer = readCanvasAnswer(decoded, id, language);
-        if (!answer) continue;
+        if (!answer) { malformed(); continue; }
         explicit.push({ answer, start, end });
       }
     }
@@ -91,8 +94,8 @@ export function parseCanvasBlocks(markdown: string, language: "zh" | "en", reque
 }
 
 /** Project only top-level, complete Markdown blocks from a visible final. Leave ordinary Markdown intact. */
-export function parseCanvasDocument(markdown: string, language: "zh" | "en", requested = false): CanvasDocument {
-  const { explicit, automatic, tables } = parseCanvasBlocks(markdown, language, requested);
+export function parseCanvasDocument(markdown: string, language: "zh" | "en", requested = false, invalid?: (reason: string) => void): CanvasDocument {
+  const { explicit, automatic, tables } = parseCanvasBlocks(markdown, language, requested, invalid);
   for (let i = explicit.length - 1; i >= 0; i--) {
     const { start, end } = explicit[i];
     markdown = markdown.slice(0, start) + markdown.slice(end);

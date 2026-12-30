@@ -23,6 +23,7 @@ import type {
 } from "./executionTypes";
 import type { RuntimeV2PreparedChatAnswer } from "../../lib/submissionRuntimeContracts";
 import { readPreparedChatAnswer } from "./preparedReadOnlyResponse";
+import { checkVisualAnswer } from "./visualPreviewAdmission";
 import {
   scopeRuntimeV2ProviderToolCallIds,
 } from "./providerToolSurface";
@@ -104,5 +105,6 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
       () => input.ports.nextId("provider-tool-call"),
     ),
   };
+  result = await checkVisualAnswer(input.ports, input.command, result, input.signal);
   return recordLiveRuntimeV2ProviderResult(input.ports, input.command, result, [], null, reporting);
 }

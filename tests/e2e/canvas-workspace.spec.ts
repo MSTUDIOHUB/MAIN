@@ -3347,3 +3347,31 @@ test.describe("Canvas 3D multi-view", () => {
     expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
   });
 });
+
+test.describe("Local presentation features", () => {
+  test.use({ userPrompt: "/visualize orbit", appearance: "black", answerText: [
+    "```present_visual",
+    '<style>@keyframes spin { to { transform:rotate(1turn) } } .planet { animation: spin 5s linear infinite }</style>',
+    '<svg width="80" height="80" viewBox="0 0 80 80" xmlns="http://www.w3.org/2000/svg">',
+    '<defs><radialGradient id="ocean"><stop offset="0%" stop-color="skyblue"/><stop offset="100%" stop-color="blue"/></radialGradient>',
+    '<filter id="clouds"><feTurbulence type="fractalNoise" baseFrequency=".4" numOctaves="2"/></filter></defs>',
+    '<circle class="planet" r="38" cx="40" cy="40" stroke-linecap="round" fill="url(#ocean)"/>',
+    '<rect id="sky" width="80" height="80" filter="url(#clouds)"/></svg>',
+    '<button id="toggle">Toggle</button><script>document.getElementById("toggle").addEventListener("click", () => {',
+    'const sky=document.getElementById("sky"); sky.hidden=!sky.hidden; })</script>',
+    "```",
+  ].join("\n") });
+  test("loads animated SVG with local paint servers and updates it from isolated JS", async ({page}) => {
+    const card = page.getByTestId("visualize-custom");
+    await expect(card).toHaveAttribute("data-ready", "true");
+    const frame = card.frameLocator("iframe");
+    await expect(frame.locator(".planet")).toHaveCSS("animation-name","spin");
+    await expect(frame.locator(".planet")).toHaveCSS("fill", /#ocean/);
+    await expect(frame.locator("#sky")).toHaveCSS("filter", /#clouds/);
+    await frame.getByRole("button").click();
+    await expect(frame.locator("#sky")).toBeHidden();
+    await frame.getByRole("button").click();
+    await expect(frame.locator("#sky")).toBeVisible();
+    await expect(page.getByTestId("turn-outputs")).toHaveCount(0);
+  });
+});

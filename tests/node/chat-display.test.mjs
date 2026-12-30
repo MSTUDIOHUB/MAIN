@@ -58,8 +58,14 @@ function loadTranspiledModuleSync(sourcePath) {
 
 const {
   normalizeMarkdownForDisplay,
+  normalizeUserMarkdownForDisplay,
   markdownTableToTsv,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/markdownDisplay.ts"));
+
+const {
+  hasQuoteJumpMarker,
+  rehypeQuoteJumpAnchors,
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/chat/rehypeQuoteJump.ts"));
 
 const {
   classifyChatError,
@@ -626,4 +632,92 @@ test("markdown display preserves ordered list newlines after CJK lines while joi
 
   assert.match(normalized, /第一行第二行/);
   assert.match(normalized, /2\. \*\*对象池测试\*\*：验证流程正常工作\n3\. \*\*计时器测试\*\*：验证行为无泄漏\n4\. \*\*代码审查\*\*：确认所有/);
+});
+
+test("user markdown display preserves line breaks, dollar variables, literal HTML, tables and alerts", () => {
+  const input = [
+    "/可视化 绘制界面\r\n引用画布\r\n画面构成\r",
+    "保留 $HOME、$unity-pipeline、$a - $b 和 \\(x + 1\\)",
+    "保留 <button> 与 <script>alert(1)</script> 字面量",
+    "",
+    "- | 区域 | 内容 |",
+    "- | --- | --- |",
+    "- | 顶部 | 标题 |",
+    "",
+    "> [!WARNING]",
+    "> 注意检查",
+    "",
+    "```text",
+    "short line",
+    "```",
+    "",
+    "```md",
+    "> [!TIP]",
+    "```",
+  ].join("\n");
+
+  const normalized = normalizeUserMarkdownForDisplay(input);
+
+  assert.equal(normalizeUserMarkdownForDisplay(""), "");
+  assert.match(normalized, /^\/可视化 绘制界面\n引用画布\n画面构成\n/m);
+  assert.match(normalized, /保留 \$HOME、\$unity-pipeline、\$a - \$b 和 \\\(x \+ 1\\\)/);
+  assert.match(normalized, /<button> 与 <script>alert\(1\)<\/script>/);
+  assert.match(normalized, /\n\| 区域 \| 内容 \|\n\| --- \| --- \|\n\| 顶部 \| 标题 \|/);
+  assert.match(normalized, /> \*\*WARNING\*\*\n> 注意检查/);
+  assert.match(normalized, /```text\nshort line\n```/);
+  assert.match(normalized, /```md\n> \[!TIP\]\n```/);
+});
+
+test("rehypeQuoteJumpAnchors turns jumpable quote lines into anchors without touching code or unjumpable tags", async () => {
+  const { unified } = await import("unified");
+  const { default: remarkParse } = await import("remark-parse");
+  const { default: remarkGfm } = await import("remark-gfm");
+  const { default: remarkRehype } = await import("remark-rehype");
+
+  const compile = (markdown, allowedTags) => {
+    const processor = unified()
+      .use(remarkParse)
+      .use(remarkGfm)
+      .use(remarkRehype)
+      .use(rehypeQuoteJumpAnchors((tag) => allowedTags.has(tag)));
+    return processor.runSync(processor.parse(markdown));
+  };
+
+  assert.equal(hasQuoteJumpMarker("请继续\n\n> 引用 · #1234567890\n> 钢"), true);
+  assert.equal(hasQuoteJumpMarker("> Quote · #abcdef0123"), true);
+  assert.equal(hasQuoteJumpMarker("> 引用 · #12345"), false);
+
+  const allowed = new Set(["1234567890", "abcdef0123"]);
+
+  const singlePara = compile("请继续\n\n> 引用 · #1234567890\n> 钢", allowed);
+  const bq1 = singlePara.children.find((n) => n.type === "element" && n.tagName === "blockquote");
+  const p1 = bq1.children.find((n) => n.type === "element" && n.tagName === "p");
+  assert.equal(p1.children[0].tagName, "a");
+  assert.equal(p1.children[0].properties["data-quote-jump-tag"], "1234567890");
+  assert.equal(p1.children[1].value, "钢");
+
+  const multiBlock = compile("> Quote · #abcdef0123\n>\n> ## 小节\n> | A | B |\n> | - | - |\n> | 1 | 2 |", allowed);
+  const bq2 = multiBlock.children.find((n) => n.type === "element" && n.tagName === "blockquote");
+  const firstEl = bq2.children.find((n) => n.type === "element");
+  assert.equal(firstEl.tagName, "a");
+  assert.equal(firstEl.properties["data-quote-jump-tag"], "abcdef0123");
+  assert.ok(bq2.children.some((n) => n.type === "element" && n.tagName === "h2"));
+  assert.ok(bq2.children.some((n) => n.type === "element" && n.tagName === "table"));
+
+  const inlineAfter = compile("> 引用 · #1234567890\n> **加粗**和 `code`", allowed);
+  const bq3 = inlineAfter.children.find((n) => n.type === "element" && n.tagName === "blockquote");
+  const p3 = bq3.children.find((n) => n.type === "element" && n.tagName === "p");
+  assert.equal(p3.children[0].tagName, "a");
+  assert.equal(p3.children[1].tagName, "strong");
+
+  const unjumpable = compile("> 引用 · #9999999999\n> 钢", allowed);
+  const bq4 = unjumpable.children.find((n) => n.type === "element" && n.tagName === "blockquote");
+  const p4 = bq4.children.find((n) => n.type === "element" && n.tagName === "p");
+  assert.equal(p4.children[0].type, "text");
+  assert.match(p4.children[0].value, /引用 · #9999999999/);
+
+  const fenced = compile("```md\n> 引用 · #1234567890\n```", allowed);
+  const pre = fenced.children.find((n) => n.type === "element" && n.tagName === "pre");
+  assert.equal(pre.children[0].tagName, "code");
+  assert.match(pre.children[0].children[0].value, /> 引用 · #1234567890/);
 });

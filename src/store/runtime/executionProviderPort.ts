@@ -65,6 +65,7 @@ import {
   rejectRuntimeV2MixedQuestionBatch,
 } from "./executionProviderSurfaceRejection";
 import { providerAssistantHistory, withProviderToolCallIds } from "./providerChatHistory";
+import { checkVisualAnswer } from "./visualPreviewAdmission";
 
 export { runtimeV2RepeatedActionFeedback } from "./executionProviderFeedback";
 export { runtimeV2ExecutionProviderDeadlineAt };
@@ -94,7 +95,7 @@ export function createRuntimeV2ProviderPort(
         // and an ordinary no-tool response. Completion remains evidence-gated.
         requiredToolChoice: false,
       };
-      const tools = providerToolDefinitionsForCommand(input, command);
+      const tools = command.payload.visualRepair === true ? [] : providerToolDefinitionsForCommand(input, command);
       const preparedAnswer = preparedChatAnswer;
       preparedChatAnswer = undefined;
       const allowedToolNames = tools.map((tool) => tool.function.name);
@@ -476,7 +477,9 @@ export function createRuntimeV2ProviderPort(
             const covered = coveredReads[index];
             if (covered) input.live.coveredReadToolResults.set(call.id, covered);
           });
-          return recordLiveRuntimeV2ProviderResult(input, command, result, tools, attempt.variant,
+          const answer = canConcludeWithProse || command.payload.mode === "chat" || command.payload.mode === "analyze"
+            ? await checkVisualAnswer(input, command, result, signal) : result;
+          return recordLiveRuntimeV2ProviderResult(input, command, answer, tools, attempt.variant,
             canReportPartial ? "partial" : canConcludeWithProse, providerResult.visibleText?.length ?? 0);
         } catch (error) {
           if (isRuntimeV2LifecycleDeadlineError(error)) {

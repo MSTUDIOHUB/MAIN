@@ -1,4 +1,4 @@
-import { memo, useMemo, type ReactNode } from "react";
+import { memo, useMemo } from "react";
 import type { CanvasAnswer, CanvasAnswerTarget } from "../lib/canvasAnswer";
 import { artifactAnswer, CHAT_ATTACHMENT_PREFIX, snapshotBytes } from "../lib/chat/snapshot";
 import { isChatArtifact, type ChatArtifact } from "../lib/chatArtifact";
@@ -14,7 +14,6 @@ import "./TurnOutputs.css";
 type Lang = "zh" | "en";
 type Block = {
   type: string; id: number; turnId: string; toolStatus?: string; executionName?: string; artifact?: unknown;
-  diff?: { new: string; fullFile?: boolean };
 };
 function AttachmentRow({ artifact, language, onOpen }: {
   artifact: ChatArtifact; language: Lang; onOpen?: () => void;
@@ -40,10 +39,9 @@ function AttachmentRow({ artifact, language, onOpen }: {
 
 /** Outputs stay reachable even when the process history is collapsed. A mention of a
  * filename in an assistant reply is never a download or authority to read it. */
-export default memo(function TurnOutputs({ sessionKey, turnId, blocks, events, changes, children, language, onOpen, frames, answers, messageId }: {
+export default memo(function TurnOutputs({ sessionKey, turnId, blocks, events, language, onOpen, frames }: {
   sessionKey?: string; turnId: string; events?: readonly RuntimeV2Event[]; blocks: readonly Block[]; language: Lang; onOpen?: (target: CanvasAnswerTarget) => void;
-  frames: ValidationVisualFrame[]; changes: { taskId: number; displayTarget: string; workspaceEffect?: string }[];
-  answers?: CanvasAnswer[]; messageId?: string; children?: ReactNode;
+  frames: ValidationVisualFrame[];
 }) {
   const attachments = useMemo(() => blocks.flatMap(b => b.type === "tool" && b.turnId === turnId &&
     b.executionName === "create_artifact" && b.toolStatus === "executed" && isChatArtifact(b.artifact)
@@ -55,15 +53,11 @@ export default memo(function TurnOutputs({ sessionKey, turnId, blocks, events, c
   const open = (id: string, answer: CanvasAnswer) => {
     if (sessionKey && onOpen) onOpen({ source: { sessionKey, turnId, messageId: id }, answer });
   };
-  const snapshots = changes.flatMap(item => {
-    const block = blocks.find(b => b.id === item.taskId && b.turnId === turnId && b.type === "tool");
-    return item.workspaceEffect !== "partial" && block?.toolStatus === "executed" && block.diff?.fullFile === true &&
-      typeof block.diff.new === "string" ? [{ id: item.taskId, name: item.displayTarget, text: block.diff.new }] : [];
-  });
-  const total = attachments.length + queries.length + (answers?.length ?? 0) + (screenshots ? 1 : 0) + changes.length;
-  // Standalone inline tables/diagrams and the native change card already have actions.
-  if (!queries.length && !screenshots && !attachments.length && !snapshots.length && total <= Math.max(1, changes.length)) return <>{children}</>;
-  const more = (canOpen && (screenshots || answers?.length)) || snapshots.length || frames.some(f => f.previewDataUrl);
+  // Inline answers (including Markdown tables) and the Diff card own their
+  // actions. Only separately delivered results belong in this collection.
+  const more = screenshots && (canOpen || frames.some(f => f.previewDataUrl));
+  const total = attachments.length + queries.length + (more ? 1 : 0);
+  if (!total) return null;
   return <div data-testid="turn-outputs" className="turn-outputs">
     <div className="output-label">{zh ? "本轮产物" : "Turn outputs"} <span>{total}</span></div>
     {attachments.map(({ id, artifact }) => <div key={id} data-message-id={id}><AttachmentRow artifact={artifact} language={language}
@@ -78,8 +72,6 @@ export default memo(function TurnOutputs({ sessionKey, turnId, blocks, events, c
     </details>)}
     {!!more && <details className="output-list">
       <summary><IconChevronDown className="size-4" />{zh ? "查看预览与快照" : "Previews and snapshots"}</summary>
-      {canOpen && messageId && answers?.map(answer => <button key={answer.id} type="button" className="output-main"
-        onClick={() => open(messageId, answer)}><IconCanvas className="size-4" /><strong>{answer.title}</strong></button>)}
       {canOpen && screenshots && <button type="button" className="output-main"
         onClick={() => open(screenshots.messageId, screenshotAnswer(frames, screenshots.blockId, language))}>
         <IconImageIcon className="size-4" />{zh ? "验证截图" : "Validation screenshots"} · {frames.length}</button>}
@@ -90,9 +82,6 @@ export default memo(function TurnOutputs({ sessionKey, turnId, blocks, events, c
         return <div key={frame.id} className="output-row"><strong>{frame.evidence.title}</strong>
           <SnapshotDownload name={frame.evidence.title + "." + ext} bytes={() => snapshotBytes(url)} language={language} /></div>;
       })}
-      {snapshots.map(({ id, name, text }) => <div key={id} className="output-row"><strong>{name}</strong>
-        <SnapshotDownload name={name} language={language} bytes={() => new TextEncoder().encode(text)} /></div>)}
     </details>}
-    {children}
   </div>;
 });

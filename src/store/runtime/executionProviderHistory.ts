@@ -1,3 +1,5 @@
+import { VISUAL_PREVIEW_INVALID } from "../../lib/runtime/visualRepair";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { systemInstruction } from "./executionProviderSystemInstruction";
 import { EFFECT_OUTCOME_UNKNOWN, UNCERTAIN_EFFECT_NOTICE } from "../../lib/runtime/effectDispatch";
 import {
@@ -79,7 +81,14 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
     if (reply) live.messages.push(reply);
     if (event.type !== "provider.responded") continue;
     const currentRun = event.run?.runId && event.run.runId === aggregate.run?.identity.runId;
-    if (currentRun && appendRuntimeV2ProviderNativeHistory(live, event.result)) {
+    const native = currentRun && appendRuntimeV2ProviderNativeHistory(live, event.result);
+    const visual = currentRun && event.result.diagnostics?.find(d => d.code === VISUAL_PREVIEW_INVALID);
+    if (visual && aggregate.run && isSameCanonicalRunIdentity(event.run, aggregate.run.identity)) {
+      appendRuntimeV2ProviderFeedbackHistory(live, { code: visual.code, feedback: visual.message,
+        visibleText: native ? undefined : event.result.visibleText });
+      continue;
+    }
+    if (native) {
       for (const call of event.result.toolCalls) {
         const content = results.get(call.id);
         if (content !== undefined) appendRuntimeV2ToolResultHistory(live, call.id, content);

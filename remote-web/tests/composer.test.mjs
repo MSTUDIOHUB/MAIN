@@ -104,19 +104,29 @@ async function open(t, hasTouch = true) {
   return { page, input, button: name => page.getByRole("button", { name, exact: true }) };
 }
 
-test("Visualize keeps a localized editable prefix and leaves task mode and project access alone", async t => {
+test("Visualize uses a localized chip and leaves task mode and project access alone", async t => {
   const { page, input, button } = await open(t);
+  const chip = page.getByTestId("composer-mode-chip-visualize");
   await input.fill("示例 /vis");
   await expect(page.getByRole("option", { name: /可视化/ })).toHaveCount(0);
   await input.fill("/VIS");
   await page.getByRole("option", { name: /可视化/ }).tap();
-  await expect(input).toHaveValue("/可视化 ");
+  await expect(chip).toHaveText("可视化");
+  await expect(input).toHaveValue("");
+  await expect(button("发送")).toBeDisabled();
   await input.pressSequentially("A vs B");
+  await page.evaluate(() => { window.noAck = true; });
   await button("发送").tap();
-  const sent = await page.evaluate(() => window.commands.at(-1));
+  await expect(chip).toBeVisible();
+  await expect(input).toHaveValue("A vs B");
+  await page.evaluate(() => { window.noAck = false; });
+  await button("发送").tap();
+  const [attempt, sent] = await page.evaluate(() => window.commands);
+  assert.deepEqual(sent, attempt);
   assert.equal(sent.text, "/可视化 A vs B");
   assert.equal(sent.explicitIntent, undefined);
   assert.equal(sent.sessionCollaboration, undefined);
+  await expect(chip).toHaveCount(0);
   await page.evaluate(() => window.update({ language: "en", workspace: { path: "", global: true } }));
   await expect(input).toHaveAttribute("aria-label", "Message");
   await input.fill("/");
@@ -124,9 +134,65 @@ test("Visualize keeps a localized editable prefix and leaves task mode and proje
   await expect(page.getByRole("option")).toContainText("/visualize");
   await input.fill("/可视");
   await input.press("Enter");
-  await expect(input).toHaveValue("/visualize ");
+  await expect(input).toHaveValue("");
+  await expect(chip).toHaveText("Visualize");
+  await chip.tap();
   await input.fill("@");
   await expect(page.getByRole("listbox")).toHaveCount(0);
+});
+
+test("typed Visualize coexists with Plan, survives references and can be removed independently", async t => {
+  const { page, input, button } = await open(t);
+  const chip = page.getByTestId("composer-mode-chip-visualize");
+  await input.fill("/可视化");
+  await expect(chip).toHaveText("可视化");
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await expect(input).toHaveValue("");
+  await input.fill("/plan");
+  await input.press("Enter");
+  const plan = page.getByTestId("composer-mode-chip-plan");
+  await expect(plan).toBeVisible();
+  await input.fill("比较 #");
+  await page.getByRole("option", { name: "项目规范" }).tap();
+  await expect(chip).toBeVisible();
+  await expect(input).toHaveValue("比较 ");
+  await chip.tap();
+  await expect(chip).toHaveCount(0);
+  await expect(plan).toBeVisible();
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("比较 ");
+  await button("发送").tap();
+  const sent = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(sent.text, "比较");
+  assert.equal(sent.explicitIntent, "plan");
+  assert.equal(sent.knowledgeReferences.length, 1);
+});
+
+test("phone command chips match reasoning text, fit narrow screens and stay removable without hover", async t => {
+  const { page, input } = await open(t);
+  await page.evaluate(() => window.update({ reasoningControls: [{
+    modelId: "local", active: true, kind: "local", model: "Qwen4-35B-A3B-oQ4e-mtp", provider: "OMLX",
+    reasoningMode: "auto", reasoningEffort: "auto", advertisedLevels: ["off", "low", "high", "xhigh"],
+  }] }));
+  const shell = page.getByTestId("composer-input-shell");
+  const reasoning = shell.getByTestId("composer-reasoning-trigger");
+  await input.fill("/可视化 绘制出以下的界面\n引用画布\n画面构成");
+  const chip = shell.getByTestId("composer-mode-chip-visualize");
+  await expect(chip).toHaveText("可视化");
+  await expect(reasoning).toBeVisible();
+  await expect(chip).toHaveCSS("font-size", await reasoning.evaluate(node => getComputedStyle(node).fontSize));
+  await expect(chip.locator("svg")).toBeHidden();
+  assert.ok((await chip.boundingBox()).width <= 56);
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 720 });
+    await expect.poll(() => shell.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await shell.screenshot({
+      path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "visualize-" + width + ".png", animations: "disabled",
+    });
+  }
+  await chip.tap();
+  await expect(chip).toHaveCount(0);
+  await expect(input).toHaveValue("绘制出以下的界面\n引用画布\n画面构成");
 });
 
 test("accepting a reference does not move a new selection on the next frame", async t => {
@@ -323,18 +389,24 @@ test("Plan remains in task modes and Shift+Tab without a separate toolbar shortc
   await button("任务模式").click();
   await button("计划").click();
   await expect(plan).toBeVisible();
+  await expect(plan.locator("svg")).toBeHidden();
   await input.fill("检查构建");
   await button("发送").click();
   await expect(plan).toHaveCount(0);
   await input.fill("/grill-me 明确范围");
+  const ask = page.getByTestId("composer-mode-chip-grill");
+  await expect(ask).toHaveText("询问");
+  await expect(input).toHaveValue("明确范围");
   await button("发送").click();
+  await expect(ask).toHaveCount(0);
   await input.fill("/grill-me 先问再计划");
   await input.press("Shift+Tab");
   await expect(plan).toBeVisible();
   await button("发送").click();
   await input.fill("/询问");
   await page.getByRole("option", { name: /先提问/ }).click();
-  await expect(input).toHaveValue("/问我 ");
+  await expect(ask).toHaveText("询问");
+  await expect(input).toHaveValue("");
   await input.pressSequentially("Clarify");
   await button("发送").click();
   const commands = await page.evaluate(() => window.commands);

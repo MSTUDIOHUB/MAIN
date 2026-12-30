@@ -157,16 +157,13 @@ footer.composer {
 .composer-toolbar .composer-actions > .composer-queue[title][aria-label] { color: light-dark(#1e40af, #bfdbfe); }
 .composer-toolbar .composer-actions .composer-mode {
   min-height: 28px;
-  padding: 3px 8px;
+  padding-block: 3px;
   white-space: nowrap;
   border-radius: 20px;
   color: var(--accent-fg, var(--accent-light));
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent-light) 35%, transparent);
-  font-size: 10px;
-  font-weight: 600;
 }
-.composer-actions .composer-mode .icon { width: 11px; height: 11px; }
 @media (hover: hover) {
   .composer-toolbar .compose-controls button[title][aria-label]:not(.permission-full-trigger):enabled:hover { color: var(--accent-fg, var(--accent-light)); }
   .composer-toolbar .compose-controls button[title]:not(.permission-full-trigger):enabled:hover::before {
@@ -296,6 +293,7 @@ footer.composer {
     padding: 0 9px;
     font-size: 12px;
   }
+  .composer-actions { column-gap: 4px; }
   .composer-toolbar .composer-actions .composer-mode { min-height: 36px; }
   .composer-chips button { min-height: 36px; }
 }

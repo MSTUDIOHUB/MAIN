@@ -346,7 +346,9 @@ async function performRuntimeV2ProviderRequest(
     requestMode, readOnly, textEnvelope: input.textEnvelope, isRebuild: Boolean(rebuild),
     providerTools, recoveryPressure, lastExecutedProviderTools: input.live.lastExecutedProviderTools,
   });
-  if (nativeDecision) wireTools = projectProviderToolPrefix(input.live, input.command.run, wireTools);
+  if (nativeDecision || input.command.payload.visualRepair === true) {
+    wireTools = projectProviderToolPrefix(input.live, input.command.run, wireTools);
+  }
   let toolSchemaTokens = estimateTokens(JSON.stringify(wireTools));
   const pruneStaleExamplesForAlternativeRecovery = shouldPruneAlternativeRecoveryExamples({
     recoveryStage,

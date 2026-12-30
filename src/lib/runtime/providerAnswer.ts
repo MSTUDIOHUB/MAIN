@@ -1,4 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
+import { VISUAL_PREVIEW_INVALID } from "./visualRepair";
 import type { RuntimeV2Event } from "./events";
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 
@@ -113,7 +114,7 @@ export function runtimeV2ProviderAnswerText(
   isConclusion?: boolean,
 ): string {
   if (event.result.toolCalls.length) return "";
-  if (event.result.diagnostics.some((d) => d.code === "output_truncated")) return "";
+  if (event.result.diagnostics.some((d) => d.code === "output_truncated" || d.code === VISUAL_PREVIEW_INVALID)) return "";
   const request = state.events.find((item) =>
     item.type === "command.scheduled" && item.command.idempotencyKey === event.idempotencyKey
   );

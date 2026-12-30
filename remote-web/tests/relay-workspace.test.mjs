@@ -425,12 +425,17 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   await a.getByTestId("composer-permissions-auto").tap();
   await expect(shield(a)).toHaveAttribute("aria-pressed", "true");
   const field = a.getByTestId("composer-textarea");
-  await field.fill("/visualize");
+  await field.fill("/vis");
   await a.getByRole("option", { name: /可视化/ }).tap();
-  await expect(field).toHaveValue("/可视化 ");
+  await expect(a.getByTestId("composer-mode-chip-visualize")).toHaveText("可视化");
+  await expect(field).toHaveValue("");
   await field.pressSequentially("A vs B");
+  if (process.env.MAIN_WEB_SCREENSHOTS) await a.getByTestId("composer-input-shell").screenshot({
+    path: process.env.MAIN_WEB_SCREENSHOTS + "/phone-command.png",
+  });
   await a.getByTestId("composer-send-button").tap();
   await expect(field).toHaveValue("");
+  await expect(a.getByTestId("composer-mode-chip-visualize")).toHaveCount(0);
   await expect.poll(() => starts.length).toBe(1);
   assert.equal(starts[0].turnInputContextSignals.subagentPreference, "preferred");
   assert.equal(starts[0].sessionGet().conversationTurns.at(-1).userPrompt, "/可视化 A vs B");

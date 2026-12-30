@@ -6,10 +6,11 @@ import {
 import { CollaborationNotices } from "./SessionCollaboration";
 import { parseMainIntentShortcut } from "../../src/lib/runIntent";
 import { parseGrillMeCommand } from "../../src/lib/grillMe";
+import { hasVisualizePrefix, withVisualizePrefix } from "../../src/lib/visualizeCommand";
 import { useEngineManual } from "./EngineManual";
 import { AutoReviewButton } from "./AutoReviewButton";
 import { ComposerReasoningButton } from "./ComposerReasoningButton";
-import { useComposerPicker, type Request } from "./ComposerPicker";
+import { composerCommandPrefix, useComposerPicker, type Request } from "./ComposerPicker";
 import { ComposerUsage } from "./ComposerUsage";
 import { iconLabel } from "./iconLabel";
 import { randomCommandId } from "./crypto";
@@ -125,11 +126,17 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const shell = useRef<HTMLElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const compositionEnd = useRef(0);
+  const [composingCommand, setComposingCommand] = useState(false);
+  const commandPrefix = composingCommand ? "" : composerCommandPrefix(draft.text, project);
+  const visualize = hasVisualizePrefix(commandPrefix);
+  const editorInput = draft.text.slice(commandPrefix.length);
+  const withCommand = (body: string) => visualize ? withVisualizePrefix(commandPrefix, body) : commandPrefix + body;
   const imagePicker = useRef<HTMLInputElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const [uploading, setUploading] = useState(false);
   const [popup, setPopup] = useState<Popup>();
-  const picker = useComposerPicker(snapshot, request, input, (choice, text) => {
+  const picker = useComposerPicker(snapshot, request, input, !!commandPrefix, (choice, body) => {
+    const text = withCommand(body);
     if (choice.type === "file") values.reference(choice.path);
     if (choice.type === "knowledge") values.addKnowledge(choice.kbId, choice.indexRevision, choice.name);
     if (choice.type === "interview" && draft.intent !== "plan") edit({ text, intent: undefined });
@@ -161,7 +168,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
       document.removeEventListener("focusin", dismiss);
     };
   }, [popup, !!picker.popup, closePicker]);
-  useLayoutEffect(() => resizeTextarea(input.current!), [draft.text, owner, zh]);
+  useLayoutEffect(() => resizeTextarea(input.current!), [editorInput, owner, zh]);
   useLayoutEffect(() => {
     const field = input.current!;
     let width = field.clientWidth;
@@ -188,7 +195,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const intent = shortcut?.intent === "plan" ? "plan" : draft.intent;
   const text = (shortcut?.intent === "plan" ? shortcut.rest : draft.text).trim();
   const interview = project && parseGrillMeCommand(text);
-  const hasPayload = !!text || hasFiles;
+  const hasPayload = !!(visualize ? editorInput.trim() : text) || hasFiles;
   const shared = snapshot.composerPreferences;
   const preferences = shared === undefined ? draft.localPreferences : shared;
   const webSearchEnabled = preferences?.webSearchEnabled === true;
@@ -287,6 +294,21 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
     closePicker();
     input.current?.focus();
   };
+  const modeChips = [
+    draft.intent && !shortcut && {
+      id: draft.intent, label: modeLabel[draft.intent], remove: () => selectMode(undefined),
+    },
+    commandPrefix && {
+      id: visualize ? "visualize" : "grill",
+      label: visualize ? (zh ? "可视化" : "Visualize") : (zh ? "询问" : "Ask"),
+      remove: () => {
+        edit({ text: editorInput });
+        setPopup(undefined);
+        closePicker();
+        input.current?.focus();
+      },
+    },
+  ];
   const pickImage = () => {
     setPopup(undefined);
     imagePicker.current?.click();
@@ -332,14 +354,15 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
           aria-expanded={picker.popup ? true : undefined}
           aria-controls={picker.popup ? "composer-picker" : undefined}
           aria-activedescendant={picker.activeId}
-          value={draft.text} onPaste={paste}
+          value={editorInput} onPaste={paste}
           onPointerDown={() => { setPopup(undefined); closePicker(); }}
           onChange={e => {
             setPopup(undefined);
-            edit({ text: e.target.value });
+            edit({ text: withCommand(e.target.value) });
             picker.update(e.currentTarget);
           }}
-          onCompositionEnd={() => { compositionEnd.current = Date.now(); }}
+          onCompositionStart={() => setComposingCommand(!commandPrefix)}
+          onCompositionEnd={() => { setComposingCommand(false); compositionEnd.current = Date.now(); }}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing || e.keyCode === 229 || Date.now() - compositionEnd.current < 140) return;
             if (picker.keyDown(e)) return;
@@ -418,9 +441,9 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
               <IconCircleHelp className="icon" /></button>}
           </div>
           <div className="composer-actions" ref={actions}>
-            {draft.intent && !shortcut && <button className="composer-mode" data-testid={"composer-mode-chip-" + draft.intent}
-              aria-label={(zh ? "移除" : "Remove ") + modeLabel[draft.intent]} onClick={() => selectMode(undefined)}>
-              {modeLabel[draft.intent]}<IconClose className="icon" /></button>}
+            {modeChips.map(chip => chip && <button key={chip.id} className="composer-mode" data-testid={"composer-mode-chip-" + chip.id}
+              aria-label={(zh ? "移除" : "Remove ") + chip.label} onClick={chip.remove}>
+              {chip.label}<IconClose className="icon" /></button>)}
             <ComposerReasoningButton
               snapshot={snapshot}
               modelId={draft.modelId}

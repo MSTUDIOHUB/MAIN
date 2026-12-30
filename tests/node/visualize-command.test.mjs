@@ -22,7 +22,7 @@ const load = createTsModuleLoader({
   },
   "./modelLaneCoordinator": { acquireModelLane: async () => ({ markFirstToken() {}, release() {} }) },
 });
-const { hasVisualizePrefix } = load("src/lib/visualizeCommand.ts");
+const { getVisualizePrefix, hasVisualizePrefix, withVisualizePrefix } = load("src/lib/visualizeCommand.ts");
 const { buildIntentPreflightPrompt, normalizePreflightResult, runIntentPreflight } = load("src/lib/intentPreflight.ts");
 const { runIntentFirstResponse } = load("src/lib/intentFirstResponse.ts");
 const local = { activeProfile: "local", local: { provider: "OMLX", endpoint: "http://fixture.invalid/v1", model: "fixture" } };
@@ -35,6 +35,18 @@ test("visualize is a leading command in either language, never a code fragment, 
   for (const text of ["Explain /visualize", "See /可视化", "/visualizer", "/visualize/a", "/可视化工具", "`/visualize`"]) {
     assert.equal(hasVisualizePrefix(text), false, text);
   }
+});
+
+test("editing a visualize draft keeps the original command and only consumes its separator", () => {
+  for (const prefix of ["/可视化 ", "/可视化　", "  /ViSuALiZe\n", "/visualize\r\n"]) {
+    const draft = prefix + "  A\n  B";
+    assert.equal(getVisualizePrefix(draft), prefix);
+    assert.equal(withVisualizePrefix(prefix, "  A\n  B"), draft);
+  }
+  assert.equal(withVisualizePrefix("/可视化", "画图"), "/可视化 画图");
+  assert.equal(withVisualizePrefix("/可视化", " 画图"), "/可视化 画图");
+  assert.equal(withVisualizePrefix("/可视化 ", "/visualize A"), "/visualize A");
+  assert.equal(withVisualizePrefix("", "解释 /可视化"), "解释 /可视化");
 });
 
 test("visualize changes only presentation, retaining read-only ceilings, required work and approvals", () => {

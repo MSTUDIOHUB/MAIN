@@ -431,6 +431,38 @@ test("MAIN shortcut order, keyboard selection, and labels stay aligned", async (
   await expect(textarea).toHaveValue("");
 });
 
+test("typing visualize turns the leading command into a removable mode chip", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  const textarea = page.getByTestId("composer-textarea");
+  const chip = page.getByTestId("composer-mode-chip-visualize");
+  await textarea.fill("/可视化");
+  await expect(chip).toHaveText("可视化");
+  await expect(textarea).toHaveValue("");
+  await expect(page.locator("#main-slash-command-menu")).toHaveCount(0);
+  await expect(page.getByTestId("composer-send-button")).toBeDisabled();
+  await textarea.press("Enter");
+  await expect(chip).toBeVisible();
+  await page.keyboard.insertText(" 绘制出以下的界面\n引用画布");
+  await expect(textarea).toHaveValue("绘制出以下的界面\n引用画布");
+
+  await textarea.hover();
+  await expect(chip.locator("svg")).toBeHidden();
+  const bounds = await chip.boundingBox();
+  expect(bounds?.width).toBeLessThanOrEqual(56);
+  await page.getByTestId("composer-input-shell").screenshot({ path: testInfo.outputPath("visualize-draft.png") });
+  await chip.hover();
+  await expect(chip.locator("svg")).toBeVisible();
+  expect(await chip.boundingBox()).toEqual(bounds);
+  await chip.click();
+  await expect(chip).toHaveCount(0);
+  await expect(textarea).toBeFocused();
+  await expect(textarea).toHaveValue("绘制出以下的界面\n引用画布");
+  await textarea.press("Enter");
+  const sent = page.getByTestId("user-message-content").last();
+  await expect(sent).toContainText("绘制出以下的界面");
+  await expect(sent.getByTestId("user-command-pill")).toHaveCount(0);
+});
+
 test("visualize completes a project prompt in place and preserves its original submission", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-main-shortcuts");
   const textarea = page.getByTestId("composer-textarea");
@@ -440,12 +472,18 @@ test("visualize completes a project prompt in place and preserves its original s
   const option = page.getByTestId("main-shortcut-item-visualize");
   await expect(option.getByText("/可视化", { exact: true })).toBeVisible();
   await textarea.press("Tab");
-  await expect(textarea).toHaveValue("/可视化 解释抛物线");
+  const chip = page.getByTestId("composer-mode-chip-visualize");
+  await expect(chip).toHaveText("可视化");
+  await expect(textarea).toHaveValue("解释抛物线");
   await page.keyboard.insertText("用图形");
   const prompt = "/可视化 用图形解释抛物线";
-  await expect(textarea).toHaveValue(prompt);
+  await expect(textarea).toHaveValue("用图形解释抛物线");
   await expect(option).toHaveCount(0);
   await textarea.press("Enter");
+  const sent = page.getByTestId("user-message-content").last();
+  await expect(sent.getByTestId("user-command-pill")).toHaveText("可视化");
+  await expect(sent).toHaveText("可视化 用图形解释抛物线");
+  await expect(chip).toHaveCount(0);
   await expect.poll(() => page.evaluate(text => {
     const sessions = (window as any).__WORKSPACE_ADMISSION_E2E__.savedSessions;
     const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])
@@ -463,13 +501,29 @@ test("visualize also completes in global chat without selecting a workflow mode"
   await page.getByRole("button", { name: "Done", exact: true }).click();
   const textarea = page.getByTestId("composer-textarea");
   const option = page.getByTestId("main-shortcut-item-visualize");
-  await textarea.fill("Explain /可视化");
-  await expect(option).toHaveCount(0);
+  const chip = page.getByTestId("composer-mode-chip-visualize");
+  for (const example of ["Explain /可视化", "/可视化工具", "/visualize/a", "/visualizer"]) {
+    await textarea.fill(example);
+    await expect(option).toHaveCount(0);
+    await expect(chip).toHaveCount(0);
+    await expect(textarea).toHaveValue(example);
+  }
   await textarea.fill("/可视");
   await option.getByText("/visualize", { exact: true }).click();
-  await expect(textarea).toHaveValue("/visualize ");
+  await expect(textarea).toHaveValue("");
   await expect(textarea).toBeFocused();
-  await expect(page.locator("[data-testid^='composer-mode-chip-']")).toHaveCount(0);
+  await expect(chip).toHaveText("Visualize");
+  await expect(page.locator("[data-testid^='composer-mode-chip-']")).toHaveCount(1);
+  await chip.click();
+  await textarea.pressSequentially("/VISUALIZE Earth");
+  await expect(chip).toHaveText("Visualize");
+  await expect(textarea).toHaveValue("Earth");
+  await chip.click();
+  await textarea.press("Home");
+  await page.keyboard.insertText("/可视化 ");
+  await page.keyboard.insertText("Planet ");
+  await expect(chip).toHaveText("Visualize");
+  await expect(textarea).toHaveValue("Planet Earth");
 });
 
 for (const { language, query, command, alias, request } of [
@@ -553,14 +607,34 @@ test("Plan and Ask are independent compact chips and submit one interview before
   await expect(textarea).toHaveValue(`${request}\n`);
   await expect(plan).toBeVisible();
   await expect(ask).toHaveText("询问");
+  const reasoning = toolbar.getByTestId("composer-reasoning-trigger");
+  await expect(reasoning).toBeVisible();
+  const fontSize = await reasoning.evaluate(el => getComputedStyle(el).fontSize);
+  await textarea.hover();
+  for (const chip of [plan, ask]) {
+    await expect(chip).toHaveCSS("font-size", fontSize);
+    await expect(chip.locator("svg")).toBeHidden();
+  }
+  const askBounds = await ask.boundingBox();
+  await ask.hover();
+  await expect(ask.locator("svg")).toBeVisible();
+  await expect(plan.locator("svg")).toBeHidden();
+  expect(await ask.boundingBox()).toEqual(askBounds);
+  await toolbar.screenshot({ path: testInfo.outputPath("composer-modes-hover.png") });
   await ask.click();
   await expect(ask).toHaveCount(0);
   await expect(plan).toBeVisible();
 
   await textarea.fill("/问");
   await page.getByTestId("main-shortcut-item-grill-me").click();
-  await plan.click();
+  await textarea.hover();
+  await ask.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(plan).toBeFocused();
+  await expect(plan.locator("svg")).toBeVisible();
+  await page.keyboard.press("Enter");
   await expect(plan).toHaveCount(0);
+  await expect(textarea).toBeFocused();
   await expect(ask).toBeVisible();
   await textarea.fill("/");
   await textarea.press("Enter");
@@ -571,12 +645,27 @@ test("Plan and Ask are independent compact chips and submit one interview before
   expect((await plan.boundingBox())?.height).toBe(toolHeight);
   expect((await ask.boundingBox())?.height).toBe(toolHeight);
 
+  const visualize = toolbar.getByTestId("composer-mode-chip-visualize");
+  await textarea.fill("/");
+  await textarea.dispatchEvent("compositionstart", { data: "k" });
+  await page.keyboard.insertText("可视化");
+  await expect(textarea).toHaveValue("/可视化");
+  await expect(visualize).toHaveCount(0);
+  await textarea.dispatchEvent("compositionend", { data: "可视化" });
+  await expect(textarea).toHaveValue("");
+  await expect(visualize).toHaveText("可视化");
+  await expect(visualize).toHaveCSS("font-size", fontSize);
+  expect((await visualize.boundingBox())?.height).toBe(toolHeight);
+
   for (const theme of ["light", "dark", "black"] as const) {
     await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await toolbar.screenshot({ path: testInfo.outputPath(`composer-modes-${theme}.png`) });
   }
 
+  await visualize.click();
+  await expect(plan).toBeVisible();
+  await expect(ask).toBeVisible();
   await textarea.fill(request);
   await textarea.press("Enter");
   await expect.poll(() => page.evaluate(text => {
@@ -756,12 +845,20 @@ test("user message bubble preserves multiline composer input", async ({ page }) 
   const userMessage = page.getByTestId("user-message-content").last();
   await expect(userMessage).toBeVisible();
 
-  const rendered = await userMessage.evaluate((node) => ({
-    text: node.textContent,
-    whiteSpace: window.getComputedStyle(node).whiteSpace,
-  }));
-  expect(rendered.text).toBe(multilinePrompt);
-  expect(rendered.whiteSpace).toBe("pre-wrap");
+  const rendered = await userMessage.evaluate((node) => {
+    const paragraphs = Array.from(node.querySelectorAll("p"));
+    return {
+      paragraphTexts: paragraphs.map((p) => p.textContent),
+      firstWhiteSpace: paragraphs[0] ? window.getComputedStyle(paragraphs[0]).whiteSpace : null,
+      firstBottom: paragraphs[0] ? paragraphs[0].getBoundingClientRect().bottom : 0,
+      secondTop: paragraphs[1] ? paragraphs[1].getBoundingClientRect().top : 0,
+      innerText: (node as HTMLElement).innerText.trim(),
+    };
+  });
+  expect(rendered.paragraphTexts).toEqual(["第一行需求\n第二行补充", "第四行结尾"]);
+  expect(rendered.firstWhiteSpace).toBe("pre-wrap");
+  expect(rendered.secondTop).toBeGreaterThan(rendered.firstBottom);
+  expect(rendered.innerText).toBe(multilinePrompt);
 });
 
 test("MAIN shortcut intent survives transient empty Chinese IME composition", async ({ page }) => {

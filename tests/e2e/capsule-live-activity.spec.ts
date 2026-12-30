@@ -798,6 +798,10 @@ test("Canceled Plan callbacks cannot update a new chat and streamed chat conclus
   await page.evaluate((content) => (window as any).__CAPSULE_PLAN_IO__.delta(2, { content }), finalOpening);
   const chat = page.getByTestId("chat-scroll-container");
   await expect(chat.getByTestId("assistant-live-output")).toContainText(finalOpening);
+  const liveReply = chat.getByTestId("assistant-live-output").locator(".chat-agent-content");
+  const column = await chat.locator(".main-conversation-body").boundingBox();
+  await expect(liveReply).toBeVisible();
+  expect(await liveReply.boundingBox()).toMatchObject({ x: column!.x, width: column!.width });
   await expect(capsule).not.toContainText(finalOpening);
   await page.getByRole("button", { name: "查看模型反馈历史" }).click();
   await expect(page.getByTestId("capsule-feedback-empty")).toBeVisible();
@@ -806,6 +810,8 @@ test("Canceled Plan callbacks cannot update a new chat and streamed chat conclus
   const finalReply = chat.getByTestId("assistant-final").filter({ hasText: finalTail });
   await expect(finalReply).toHaveCount(1);
   await expect(finalReply).toContainText(finalOpening);
+  expect(await finalReply.locator(".chat-agent-content").boundingBox()).toMatchObject({ x: column!.x, width: column!.width });
+  expect(await finalReply.locator("xpath=ancestor::section").locator(".turn-footer-actions").boundingBox()).toMatchObject({ x: column!.x });
 });
 
 test("finishing a review with a Markdown table closes the live Capsule without a second Canvas answer", async ({ page }) => {

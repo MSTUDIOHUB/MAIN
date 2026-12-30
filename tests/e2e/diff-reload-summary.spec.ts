@@ -122,8 +122,12 @@ test("live file changes are reachable without opening turn activity", async ({ p
   await expect(activity).toHaveAttribute("aria-expanded", "false");
   const changes = page.getByTestId("turn-changes-toggle");
   await expect(changes).toContainText("3 个文件");
+  await expect(page.getByTestId("turn-outputs")).toHaveCount(0);
+  await expect(page.getByTestId("turn-output-download")).toHaveCount(0);
   await changes.click();
   const details = page.getByTestId("turn-changes-details");
+  await expect(details.getByTestId("turn-output-download")).toHaveCount(3);
+  await expect(details.getByRole("button", { name: "下载本轮快照 main.ts" })).toBeVisible();
   await expect(details.getByTestId("turn-change-impact")).toHaveCount(0);
   await expect(details.getByTestId("turn-change-entry").filter({ hasText: "helper.ts" })).toBeVisible();
   await expect(details.getByTestId("turn-change-entry").filter({ hasText: "generated.ts" })).toBeVisible();
@@ -548,4 +552,22 @@ test("partial compiler handoff keeps one expanded, attributable report across pe
   const copied = await page.evaluate(() => (window as any).__copiedReport);
   expect(copied).toMatch(/已部分完成[\s\S]*模型说明[\s\S]*队列改动说明/);
   expect(copied).not.toContain("PRIVATE_TEXT");
+});
+
+test("only a complete successful write offers a snapshot inside expanded changes", async ({ page }) => {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  await expect(page.getByTestId("turn-changes-toggle")).toBeVisible();
+  await page.evaluate(async () => {
+    const storeUrl = performance.getEntriesByType("resource")
+      .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
+    const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+    useAppStore.setState(state => ({ taskFlow: state.taskFlow.map(block => !block.diff ? block : {
+      ...block, workspaceEffect: block.diff.path?.endsWith("helper.ts") ? "partial" : "verified",
+      diff: { ...block.diff, fullFile: !block.diff.path?.endsWith("generated.ts") },
+    }) }));
+  });
+  await expect(page.getByTestId("turn-outputs")).toHaveCount(0);
+  await page.getByTestId("turn-changes-toggle").click();
+  await expect(page.getByTestId("turn-changes-details").getByTestId("turn-output-download")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "下载本轮快照 main.ts" })).toBeVisible();
 });

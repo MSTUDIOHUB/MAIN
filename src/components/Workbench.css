@@ -644,7 +644,6 @@
   [data-testid="composer-input-toolbar"] { gap: 4px; padding-inline: 9px; }
   [data-testid="composer-input-toolbar"] > div:first-child { gap: 4px; }
   .chat-agent-content { padding-inline: 0; }
-  .main-conversation-body [data-testid="assistant-final"] { gap: 7px; }
 }
 
 [data-workbench-panel="files"] button[draggable="true"] { cursor: grab; -webkit-user-drag: element; }
@@ -740,9 +739,6 @@ html[data-workspace-file-drag] .canvas-file-drop-hint ~ .canvas-empty { visibili
   margin-block: 0;
   padding: 8px 12px;
 }
-.turn-activity-body > [data-message-id] > .chat-agent-avatar {
-  display: none;
-}
 .turn-activity-body > [data-message-id] > .chat-agent-content {
   margin: 0;
   padding: 0;
@@ -774,4 +770,55 @@ html[data-workspace-file-drag] .canvas-file-drop-hint ~ .canvas-empty { visibili
 }
 .turn-action-icon-button[data-failed] {
   color: #f87171;
+}
+
+.user-message-markdown .markdown-body > :first-child {
+  margin-top: 0;
+}
+
+.user-message-markdown .markdown-body > :last-child {
+  margin-bottom: 0;
+}
+
+.user-message-markdown .markdown-body li:not(:has(> :is(p, ul, ol, blockquote, pre, table))) {
+  white-space: pre-wrap;
+}
+
+.user-markdown-table {
+  overscroll-behavior-x: contain;
+  border-color: var(--surface-border);
+  background: color-mix(in srgb, var(--reading-surface, var(--surface-1)) 58%, transparent);
+  color: var(--surface-text);
+}
+
+.user-markdown-table:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.user-markdown-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: color-mix(in srgb, var(--surface-3) 82%, var(--reading-surface, var(--surface-1)));
+  color: var(--surface-text-strong);
+}
+
+.user-markdown-table :is(th, td) {
+  min-width: 3.75rem;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--surface-border-soft);
+  vertical-align: top;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.user-markdown-table th {
+  border-bottom-color: var(--surface-border);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.user-markdown-table tbody tr:last-child td {
+  border-bottom: none;
 }

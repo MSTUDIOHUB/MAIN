@@ -469,14 +469,18 @@ function inspectExplicitTextToolEnvelope(
   if (!raw) return { calls: [] };
   // Parse explicit action blocks before presentation sanitization can erase
   // them. Quoted documentation is not an executable action surface.
-  const unquoted = raw.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, "");
+  const unquoted = raw.replace(/~~~[\s\S]*?(?:~~~|$)|```[\s\S]*?(?:```|$)|`[^`\n]*`/g, "");
+  // A language-labelled code fence is data. Only unlabelled/JSON
+  // fences can carry an entire compatibility call. Keep examples inert.
+  const jsonFence = /^```[ \t]*(?:json[ \t]*)?(?=\r?\n|[\[{])/i;
+  if (/^(?:```|~~~)/.test(raw) && !jsonFence.test(raw) && !unquoted.trim()) return { calls: [] };
   const xmlMarker = /<\/?(?:tool_call|function_call|tool_use|tool_code)\b/i;
   const maxScanChars = 262_144;
   const hasExplicitPrefix =
     /<runtime-v2-tools>/.test(raw) ||
     /<\|tool_call>/i.test(raw) ||
     xmlMarker.test(unquoted) ||
-    /^```(?:json)?\s*/i.test(raw) ||
+    jsonFence.test(raw) ||
     raw.startsWith("{");
   if (raw.length > maxScanChars) {
     return hasExplicitPrefix ? {
@@ -564,7 +568,7 @@ function inspectExplicitTextToolEnvelope(
     };
   }
   const hasMarker = /<\/?runtime-v2-tools>/.test(raw);
-  const fenced = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  const fenced = jsonFence.test(raw) ? raw.match(/^```[ \t]*(?:json)?\s*([\s\S]*?)\s*```$/i) : null;
   const exactJson = raw.startsWith("{");
   if (hasMarker && matches.length === 0) {
     return {

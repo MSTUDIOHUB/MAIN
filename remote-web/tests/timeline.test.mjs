@@ -192,6 +192,7 @@ test("phone Visualize renders final charts and calculations, quotes locally and 
   const blocks = [{ id: 1, type: "user", turnId: "v", content: "/visualize compare" },
     { id: 2, type: "agent", turnId: "v", visibility: "assistant_final", content }];
   await page.evaluate(b => window.renderChat(b, "", true, false, "en"), blocks);
+  await expect(page.getByTestId("user-command-pill")).toHaveText("visualize");
   const card = page.getByTestId("visualize-inline");
   await expect(card).toHaveCount(2);
   await expect(page.locator(".agent-message")).toHaveText(/Shown below.*Latency.*Cost.*Samples.*End of reply/s);
@@ -311,9 +312,12 @@ test("phone transcript folds reads, reveals search results and retains Markdown,
   await expect(page.locator(".activity-evidence")).toHaveCount(1);
   await show("", false);
   await expect(page.locator(".timeline .message-file")).toHaveCount(0);
+  const reply = page.locator(".agent-message");
+  await expect(reply.locator(":scope > svg")).toHaveCount(0);
   for (const width of [235, 320, 768]) {
     await page.setViewportSize({ width, height: 800 });
     assert.ok(await page.locator(".timeline").evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.equal((await reply.locator(".chat-agent-content").boundingBox()).width, (await reply.boundingBox()).width);
   }
   assert.deepEqual(errors, []);
 });
@@ -367,5 +371,49 @@ test("validation visual blocks group into one filmstrip card, match search, and 
   await expect(card.locator(".visual-title")).toHaveText("glossary-panel.png");
   await card.getByTestId("remote-visual-open-original").click();
   assert.equal(await page.evaluate(() => window.opened), "artifacts/glossary-panel.png");
+  assert.deepEqual(errors, []);
+});
+
+test("user messages render GFM Markdown safely, preserve newlines and dollar vars, and never overflow", async t => {
+  const { page, errors } = await mountTimeline(t);
+  const prompt = [
+    "/可视化 绘制界面",
+    "画面构成",
+    "",
+    "| 区域 | 内容 |",
+    "| --- | --- |",
+    "| 顶部 | **标题**与 `spring()` |",
+    "",
+    "检查 src/App.tsx，保留 $HOME、$skill-a 与 $skill-b",
+    "保留 <button> 与 <script>alert(1)</script> 字面文本",
+    "[危险](javascript:alert(1)) ![图片](https://invalid.example/pic.png)",
+  ].join("\n");
+  const blocks = [{ type: "user", id: 1, content: prompt }];
+  await page.evaluate(args => window.renderChat(...args), [blocks, "", true]);
+
+  const bubble = page.locator(".user-bubble");
+  await expect(bubble.locator(".md-user-table table thead th")).toHaveText(["区域", "内容"]);
+  await expect(bubble.locator(".md-user-table table tbody strong")).toHaveText("标题");
+  await expect(bubble.locator(".md-user-table table tbody code")).toHaveText("spring()");
+  await expect(bubble).toContainText("$HOME、$skill-a 与 $skill-b");
+  await expect(bubble).toContainText("<button> 与 <script>alert(1)</script>");
+  await expect(bubble.locator("script")).toHaveCount(0);
+  await expect(bubble.locator("img")).toHaveCount(0);
+  await expect(bubble.locator("a")).toHaveCount(0);
+
+  const firstPara = bubble.locator(".md-root.md-user > p").first();
+  await expect(firstPara.getByTestId("user-command-pill")).toHaveText("可视化");
+  await expect(firstPara).toHaveText("可视化 绘制界面\n画面构成");
+  assert.equal(await firstPara.evaluate(el => getComputedStyle(el).whiteSpace), "pre-wrap");
+
+  await bubble.getByRole("button", { name: "App.tsx" }).click();
+  await page.getByRole("button", { name: "将文字加入草稿" }).click();
+  assert.deepEqual(await page.evaluate(() => [window.opened, window.reuse]), ["src/App.tsx", prompt]);
+
+  for (const width of [235, 320, 768]) {
+    await page.setViewportSize({ width, height: 800 });
+    assert.ok(await page.locator(".timeline").evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.ok(await bubble.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  }
   assert.deepEqual(errors, []);
 });

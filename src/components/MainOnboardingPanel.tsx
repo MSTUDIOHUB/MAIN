@@ -71,7 +71,7 @@ export default function MainOnboardingPanel({
           {
             label: "Commands",
             title: "/ Slash commands",
-            description: "Start with /visualize and a space to request an interactive chart or demo. Use /plan to review a plan or /rules to draft AGENTS.md.",
+            description: "Type /visualize to add the Visualize tag, then describe your chart or demo. Use /plan to review a plan or /rules to draft AGENTS.md.",
           },
           {
             label: "Context",
@@ -108,7 +108,7 @@ export default function MainOnboardingPanel({
           {
             label: "命令",
             title: "/ 斜杠命令",
-            description: "用 /可视化 或 /visualize 加空格开头，请求交互图表或演示。用 /计划 调查并审阅计划，用 /规则 起草和审阅 AGENTS.md。",
+            description: "输入 /可视化 或 /visualize 添加「可视化」标签，再描述想要的图表或演示。用 /计划 调查并审阅计划，用 /规则 起草和审阅 AGENTS.md。",
           },
           {
             label: "上下文",

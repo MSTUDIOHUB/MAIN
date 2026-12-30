@@ -16,6 +16,27 @@
   align-items: center;
 }
 
+.composer-mode,
+.composer-reasoning-trigger {
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1;
+}
+
+.composer-mode {
+  gap: 2px;
+  padding-inline: 5px 2px;
+}
+
+.composer-mode > .icon {
+  width: 11px;
+  height: 11px;
+}
+
+/* Keep the same 20px around the text when the remove icon appears. */
+.composer-mode:not(:hover, :focus-visible, :active) { padding-inline: 10px; }
+.composer-mode:not(:hover, :focus-visible, :active) > .icon { display: none; }
+
 .composer-reasoning-trigger {
   display: inline-flex;
   align-items: center;
@@ -28,9 +49,6 @@
   border-radius: 8px;
   background: transparent;
   color: var(--surface-text-muted);
-  font-size: 11px;
-  font-weight: 550;
-  line-height: 1;
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 140ms, border-color 140ms, color 140ms, opacity 140ms;

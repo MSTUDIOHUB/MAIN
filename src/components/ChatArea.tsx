@@ -15,7 +15,7 @@ import { type ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
 import { TurnCopyButton } from "./TurnCopyButton";
 import { TurnActivityStep } from "./TurnActivityStep";
-import { renderChatFileReferences } from "./ChatFileLink";
+import { hasQuoteJumpMarker } from "../lib/chat/rehypeQuoteJump";
 import Composer from "./Composer";
 import InterruptedMessage from "./InterruptedMessage";
 import { isInterruptedMessage } from "../store/interruptedMessage";
@@ -35,6 +35,7 @@ import {
   isValidationVisualSystemBlock,
   type ValidationVisualFrame,
 } from "../lib/validationVisual";
+import { canvasReplyDocument } from "../lib/canvasReplyDocument";
 import { parseCanvasDocument, streamingAnswerText } from "../lib/canvasAnswerMarkdown";
 import KnowledgeEvidence from "./KnowledgeEvidence";
 import PlanDocumentCard from "./PlanDocumentCard";
@@ -770,7 +771,7 @@ function TurnActivityNotice({
   return (
     <div
       data-testid="turn-activity-notice"
-      className="ml-9 rounded-2xl border border-[rgba(96,165,250,0.2)] bg-[rgba(37,99,235,0.08)] px-4 py-3 text-[12px] text-[#bfdbfe]"
+      className="rounded-2xl border border-[rgba(96,165,250,0.2)] bg-[rgba(37,99,235,0.08)] px-4 py-3 text-[12px] text-[#bfdbfe]"
     >
       {resolvedThoughtSummaryText && (
         <div data-testid="turn-activity-thought-summary" className="max-h-[42vh] overflow-y-auto pr-1" style={{ fontSize: `${chatFontSize}px` }}>
@@ -836,7 +837,7 @@ function SubagentActivityNotice({
   ];
 
   return (
-    <div data-testid="subagent-activity-notice" className="ml-9 w-full max-w-[min(760px,calc(100%-2.25rem))] py-1">
+    <div data-testid="subagent-activity-notice" className="w-full max-w-[760px] py-1">
       <div className="space-y-0.5">
         {rows.map((row) => (
           <button
@@ -902,9 +903,6 @@ function ThoughtBlock({
   const statusLabel = language === "zh"
     ? isStreamingThought ? "摘要会持续更新" : "原始推理已折叠"
     : isStreamingThought ? "Summary updates live" : "Raw reasoning is folded";
-  const wrapperClass = compact
-    ? "mt-2 flex w-full min-w-0 items-start justify-start gap-3"
-    : "mt-4 flex w-full min-w-0 items-start justify-start gap-3";
 
   const hasMore = rawContent.length > renderLimit;
   const displayContent = hasMore
@@ -912,13 +910,10 @@ function ThoughtBlock({
     : rawContent;
 
   return (
-    <div data-testid="thought-block" className={wrapperClass}>
-      <div className="mt-1 flex-shrink-0">
-        <IconLogoM className={`theme-text drop-shadow-[0_0_8px_var(--accent-subtle)] ${compact ? "h-5 w-5" : "h-6 w-6"}`} />
-      </div>
+    <div data-testid="thought-block" className={`flow-root min-w-0 ${compact ? "mt-2" : "mt-4"}`}>
       <div
         data-testid="thought-summary-lines"
-        className={`${compact ? "my-0" : "my-1"} min-w-0 flex-1 rounded-xl border border-[#27272a] bg-[#07070a] px-3 py-2 text-[#e4e4e7]`}
+        className={`${compact ? "my-0" : "my-1"} min-w-0 rounded-xl border border-[#27272a] bg-[#07070a] px-3 py-2 text-[#e4e4e7]`}
         style={{ fontSize: `${chatFontSize}px` }}
       >
         <div className="mb-2 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-[#a1a1aa]">
@@ -991,7 +986,7 @@ function ThoughtBlock({
 
 function TurnPhaseDivider({ label }: { label: string }) {
   return (
-    <div data-testid="turn-phase-divider" className="ml-9 flex items-center gap-3 py-1">
+    <div data-testid="turn-phase-divider" className="flex items-center gap-3 py-1">
       <span className="shrink-0 rounded-full border border-[var(--surface-border-soft)] bg-[var(--surface-1)] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--surface-text-muted)]">
         {label}
       </span>
@@ -1038,7 +1033,7 @@ function TurnProcessDisclosure({
       data-process-collapsed={collapsed ? "true" : "false"}
       onClick={onToggle}
       title={summary || label}
-      className="turn-process-disclosure ml-9 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10.5px] font-medium transition-colors"
+      className="turn-process-disclosure inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10.5px] font-medium transition-colors"
       aria-expanded={!collapsed}
     >
       {collapsed ? <IconChevronRight className="h-3 w-3" /> : <IconChevronDown className="h-3 w-3" />}
@@ -1097,18 +1092,13 @@ function TurnChangesCard({
   totalExecutedEdits,
   language,
   onOpenDiff,
+  snapshotFor,
   onAnalyzeImpact,
   chatFontSize,
   validationSummary,
 }: {
-  entries: Array<{
-    taskId: number;
-    target: string;
-    displayTarget: string;
-    added: number;
-    removed: number;
-    editCount: number;
-  }>;
+  entries: ReturnType<typeof collectTurnChangeEntries>["entries"];
+  snapshotFor: (entry: ReturnType<typeof collectTurnChangeEntries>["entries"][number]) => string | undefined;
   totalExecutedEdits: number;
   language: "zh" | "en";
   onOpenDiff: (taskId: number) => void;
@@ -1206,7 +1196,7 @@ function TurnChangesCard({
       </div>
       {verification && <div className="mt-2 border-t border-[var(--surface-border-soft)] px-1.5 pt-2">{verification}</div>}
       {expanded && <div data-testid="turn-changes-details" className="mt-2.5 space-y-1.5 border-t border-[var(--surface-border-soft)] pt-2.5">
-        {entries.map(entry => <TurnChangeEntry key={entry.target + "-" + entry.taskId} entry={entry}
+        {entries.map(entry => <TurnChangeEntry key={entry.target + "-" + entry.taskId} entry={entry} snapshot={snapshotFor(entry)}
           language={language} onOpenDiff={onOpenDiff} onAnalyzeImpact={onAnalyzeImpact} />)}
       </div>}
     </div>
@@ -1752,18 +1742,6 @@ function TurnActivityDisclosure({
   );
 }
 
-function canvasReplyDocument(content: string, language: "zh" | "en", requested = false) {
-  // Use only the same public text segments as the transcript, never reasoning, plans or receipts.
-  if (!requested && !/present_canvas|present_visual|mermaid|\|/i.test(content)) return null;
-  const visible = stripLeakedReasoning(sanitizeAssistantDisplayContent(content));
-  const segments = parseMessageContent(visible);
-  if (segments.some(segment => segment.type === "plan")) return null;
-  const markdown = segments.filter(segment => segment.type === "text")
-    .map(segment => sanitizeVisibleAssistantText(segment.content)).filter(Boolean).join("\n\n");
-  const document = parseCanvasDocument(markdown, language, requested);
-  return document.blocks.length || document.tables?.length ? document : null;
-}
-
 function inlineAnswer(document: ReturnType<typeof canvasReplyDocument>, requested: boolean) {
   const answer = document?.blocks.length === 1 && document.blocks[0];
   return answer && canShowInline(answer) && (requested || answer.view !== "compute") ? answer : undefined;
@@ -1871,10 +1849,7 @@ function AgentContentBlock({
 
   if (isArchivedAfterChoice && !isArchivedExpanded) {
     return (
-      <div className="mt-4 flex w-full min-w-0 items-start justify-start gap-3">
-        <div className="mt-1 flex-shrink-0">
-          <IconLogoM className="theme-text h-6 w-6 drop-shadow-[0_0_8px_var(--accent-subtle)]" />
-        </div>
+      <div className="mt-4 flex w-full min-w-0">
         <button
           type="button"
           data-testid="archived-choice-feedback"
@@ -2053,20 +2028,11 @@ function AgentContentBlock({
       data-testid={blockTestId}
       data-message-id={String(block.id)}
       data-turn-id={block.turnId || undefined}
-      className={`${isAssistantUpdate ? "mt-3" : "mt-4"} w-full min-w-0 items-start gap-x-3 ${hasReplyCard ? "grid grid-cols-[auto_minmax(0,1fr)]" : "flex"}`}
+      className={`${isAssistantUpdate ? "mt-3" : "mt-4"} flex w-full min-w-0 flex-col`}
     >
-      {(!hasReplyCard || displaySourceContent.trim() || lastFailedAttempt) && <>
-        <div className="chat-agent-avatar mt-1 flex w-6 flex-shrink-0 items-center justify-center">
-          <IconLogoM
-            className={
-              isAssistantUpdate
-                ? "theme-text h-5 w-5 opacity-85"
-                : "theme-text h-6 w-6 drop-shadow-[0_0_8px_var(--accent-subtle)]"
-            }
-          />
-        </div>
+      {(!hasReplyCard || displaySourceContent.trim() || lastFailedAttempt) && (
         <div
-          className={`chat-agent-content min-w-0 flex-1 px-2 ${
+          className={`chat-agent-content min-w-0 px-2 ${
             isAssistantUpdate
               ? "my-0.5 py-0.5 text-[var(--surface-text-muted)]"
               : "my-1 py-1 text-[#e4e4e7]"
@@ -2096,8 +2062,8 @@ function AgentContentBlock({
               : (language === "en" ? "Add to canvas" : "加入画布")}
           </button>}
         </div>
-      </>}
-      {hasReplyCard && <div className="chat-canvas-card col-span-full">
+      )}
+      {hasReplyCard && <div className="chat-canvas-card">
         {inline && <div hidden={!!activeCanvasBlockId}>
           <InlineVisual key={JSON.stringify([sessionKey, turnId, messageId, inline.id])} initial={inline} language={language}
             onQuote={snapshot => onQuoteVisual?.(canvasSource, snapshot)}
@@ -2581,6 +2547,17 @@ export default function ChatArea({
   );
 
   const tags = useMemo(() => new Map(visibleConversationTurns.map(t => [turnTag(t.id), t.id])), [visibleConversationTurns]);
+  const handleJumpToQuote = useCallback(
+    (tag: string) => setJump({ session: activeSessionKey, tag }),
+    [activeSessionKey],
+  );
+  const canJumpToQuote = useCallback(
+    (tag: string, sourceTurnId?: string) => {
+      const target = tags.get(tag);
+      return Boolean((target || onLoadOlderSessionHistory) && target !== sourceTurnId);
+    },
+    [onLoadOlderSessionHistory, tags],
+  );
   const groupedTurns = useMemo(() => {
     if (visibleConversationTurns.length === 0) {
       return blocksByTurnId.legacyBlocks.length > 0
@@ -3245,6 +3222,8 @@ export default function ChatArea({
   ) => {
     if (block.type === "user") {
       const { text: userText, skills } = decodeSkillDraft(block.content || "");
+      const displayUserText = userText ? displaySkillMentions(userText) : "";
+      const hasQuote = displayUserText ? hasQuoteJumpMarker(displayUserText) : false;
       const existingContextItems = Array.isArray(block.contextItems) ? block.contextItems : [];
       const blockImages = Array.isArray(block.images)
         ? block.images.filter((dataUrl: unknown): dataUrl is string => typeof dataUrl === "string" && dataUrl.length > 0)
@@ -3318,24 +3297,26 @@ export default function ChatArea({
                 )}
               </div>
             )}
-            {userText && (
+            {displayUserText && (
               <div
                 data-testid="user-message-content"
-                className="whitespace-pre-wrap break-words leading-relaxed text-[#e4e4e7]"
+                className="user-message-markdown min-w-0 break-words leading-relaxed text-[var(--surface-text)]"
                 style={{
                   fontSize: `${resolvedChatFontSize}px`,
                   lineHeight: `${Math.max(22, Math.round(resolvedChatFontSize * 1.7))}px`,
                 }}
               >
-                {displaySkillMentions(userText).split(/(^> (?:引用|Quote) · #[a-f0-9]{10}$)/gm).map((part, i) => {
-                  const tag = i % 2 ? part.slice(-10) : "";
-                  const target = tag && tags.get(tag);
-                  return tag && (target || onLoadOlderSessionHistory) && target !== block.turnId
-                    ? <button key={i} type="button" className="text-[var(--accent-light)] hover:underline"
-                      data-testid="jump-to-quote" onClick={() => setJump({ session: activeSessionKey, tag })}>
-                      {language === "zh" ? "↖ 回到原回复" : "↖ Original reply"}</button>
-                    : <React.Fragment key={i}>{renderChatFileReferences(part, currentWorkspace)}</React.Fragment>;
-                })}
+                <MarkdownRenderer
+                  content={displayUserText}
+                  baseFontSize={resolvedChatFontSize}
+                  presentation="user_message"
+                  linkWorkspaceFiles
+                  renderImages={false}
+                  onJumpToQuote={hasQuote ? handleJumpToQuote : undefined}
+                  canJumpToQuote={hasQuote ? canJumpToQuote : undefined}
+                  quoteSourceTurnId={hasQuote ? block.turnId : undefined}
+                  quoteJumpLabel={hasQuote ? (language === "zh" ? "↖ 回到原回复" : "↖ Original reply") : undefined}
+                />
               </div>
             )}
             <UserContextPillRow
@@ -3427,21 +3408,17 @@ export default function ChatArea({
         // Preserve previously persisted local Game Studio output as read-only
         // markdown. It no longer activates a mode or carries live UI state.
         return (
-          <div key={`${block.id}-${index}`} className="mt-4 flex w-full min-w-0 items-start justify-start gap-3">
-            <div className="mt-1 flex-shrink-0">
-              <IconLogoM className="theme-text h-6 w-6 drop-shadow-[0_0_8px_var(--accent-subtle)]" />
-            </div>
-            <div
-              data-testid="game-studio-local-markdown"
-              className="min-w-0 flex-1 rounded-lg border border-[#1f1f23] bg-[#09090b] px-4 py-4 text-[#e4e4e7]"
-            >
-              <MarkdownRenderer
-                content={block.content}
-                baseFontSize={resolvedChatFontSize}
-                sourceId={`system-${block.id}`}
-                linkWorkspaceFiles
-              />
-            </div>
+          <div
+            key={`${block.id}-${index}`}
+            data-testid="game-studio-local-markdown"
+            className="mt-4 w-full min-w-0 rounded-lg border border-[#1f1f23] bg-[#09090b] px-4 py-4 text-[#e4e4e7]"
+          >
+            <MarkdownRenderer
+              content={block.content}
+              baseFontSize={resolvedChatFontSize}
+              sourceId={`system-${block.id}`}
+              linkWorkspaceFiles
+            />
           </div>
         );
       }
@@ -3708,9 +3685,6 @@ export default function ChatArea({
       turnStatus: turn.status,
       isPlanExecutionVisible,
     });
-    const outputBlock = canvasFinals.get(turn.id);
-    const outputDocument = !outputBlock ? null : outputBlock === lastCanvasBlock ? recentVisual
-      : documentFor(outputBlock, hasVisualizePrefix(turn.userPrompt || ""));
     const turnPresentation = buildTurnPresentationModel({
       turn,
       language,
@@ -4436,7 +4410,7 @@ export default function ChatArea({
             <details open
               key="verification-draft"
               data-testid="turn-verification-draft"
-              className="ml-9 min-w-0 text-[var(--surface-text-strong)]"
+              className="min-w-0 text-[var(--surface-text-strong)]"
             >
               <summary className="cursor-pointer font-medium" style={{ fontSize: resolvedChatFontSize }}>
                 {reportLabel}
@@ -4450,14 +4424,18 @@ export default function ChatArea({
           )}
 
           <TurnOutputs key="turn-outputs" sessionKey={activeSessionKey} turnId={turn.id} language={language}
-            blocks={blocks} events={turnCheckpointAggregate?.events} changes={turnChangeEntries} frames={turnValidationVisualEntries.map(item => item.frame)}
-            answers={outputDocument && [...outputDocument.blocks, ...(outputDocument.tables?.map(item => item.answer) ?? [])] || undefined}
-            messageId={outputBlock && String(outputBlock.id)}
-            onOpen={onOpenCanvasAnswer ? openVisual : undefined}>
+            blocks={blocks} events={turnCheckpointAggregate?.events} frames={turnValidationVisualEntries.map(item => item.frame)}
+            onOpen={onOpenCanvasAnswer ? openVisual : undefined} />
           {(shouldShowTurnChanges || !!turnValidationSummary?.stages.length) && (
             <TurnChangesCard
               key="turn-changes-card"
               entries={turnChangeEntries}
+              snapshotFor={entry => {
+                const block = blocks[entry.order];
+                return entry.workspaceEffect === "verified" && block?.id === entry.taskId && block.turnId === turn.id &&
+                  block.type === "tool" && block.toolStatus === "executed" && block.diff?.fullFile === true
+                  ? block.diff.new : undefined;
+              }}
               totalExecutedEdits={totalExecutedEdits}
               language={language}
               onOpenDiff={openDiffForTask}
@@ -4475,7 +4453,6 @@ export default function ChatArea({
               validationSummary={turnValidationSummary}
             />
           )}
-          </TurnOutputs>
           {isTurnExpanded && turnSubagentRuns.length > 0 && (
             <SubagentActivityNotice
               key="subagent-activity-notice"
@@ -4535,7 +4512,7 @@ export default function ChatArea({
           const canForkTurn = !!onForkFromTurn && isForkableCompletedTurn(turn, nonForkableTurnIds) && !isActiveRunningTurn;
           if (!canCopyTurn && !canForkTurn) return null;
           return (
-            <div data-testid={`turn-actions-${turn.id}`} className="turn-footer-actions mt-2 ml-9 flex items-center gap-1">
+            <div data-testid={`turn-actions-${turn.id}`} className="turn-footer-actions mt-2 flex items-center gap-1">
               {canCopyTurn && (
                 <TurnCopyButton
                   testId={`turn-copy-${turn.id}`}

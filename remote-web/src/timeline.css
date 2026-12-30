@@ -7,7 +7,6 @@
   overflow-anchor: none;
 }
 .timeline .transcript {
-  --agent-offset: 36px;
   position: relative;
   margin: 0 auto;
   width: calc(100% - 40px);
@@ -47,7 +46,7 @@
   white-space: nowrap;
 }
 .turn-header .icon, .turn-agents .icon { width: 15px; height: 15px; color: var(--accent-fg, var(--accent-light)); }
-.timeline .turn-agents { margin-inline-start: var(--agent-offset); color: var(--surface-text-muted); font-size: 12px; }
+.timeline .turn-agents { color: var(--surface-text-muted); font-size: 12px; }
 .turn-agents button {
   display: grid;
   width: 100%;
@@ -62,8 +61,9 @@
 .turn-agents button > span > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .turn-agents button:is(:hover,:focus-visible) { background: var(--accent-soft); }
 .timeline .history-button { align-self: center; color: var(--muted); font-size: 12px; }
-.timeline .user-message { max-width: 85%; align-self: flex-end; }
+.timeline .user-message { min-width: 0; max-width: 85%; align-self: flex-end; }
 .timeline .user-bubble {
+  min-width: 0;
   border-radius: 16px 4px 16px 16px;
   padding: 16px;
   background: var(--accent-subtle, var(--accent-soft));
@@ -88,8 +88,6 @@
 .timeline .user-context .icon { width: 14px; height: 14px; }
 .timeline .user-context button.message-file { padding: 0; border: none; font-size: inherit; }
 .timeline .user-context button.message-file .icon { display: none; }
-.timeline .agent-message { display: grid; grid-template-columns: var(--agent-offset) 1fr; align-items: start; }
-.timeline .agent-mark { width: 24px; height: 24px; margin-top: 4px; color: var(--accent-fg, var(--accent-light)); filter: drop-shadow(0 0 8px var(--accent-subtle, var(--accent-soft))); }
 .timeline .chat-agent-content { min-width: 0; padding: 8px; }
 .timeline .vz-inline { --capsule-action: 40px; --capsule-hit: 40px; padding: 10px; }
 .timeline .vz-head > svg, .timeline .vz-head button svg, .timeline .vz-actions svg { width: 16px; height: 16px; }
@@ -100,7 +98,6 @@
 .timeline .user-message .message-actions { justify-content: flex-end; }
 .timeline .system-message { align-self: center; color: var(--muted); font-size: 12px; background: var(--surface); border-radius: 12px; border: 1px solid var(--border); padding: 5px 12px; }
 .timeline .visual-card {
-  margin-inline-start: var(--agent-offset);
   display: grid;
   gap: 10px;
   padding: 12px;
@@ -288,9 +285,6 @@
 .visual-lightbox-close .icon { width: 15px; height: 15px; }
 .visual-lightbox-img { display: block; max-width: 100%; max-height: 75vh; object-fit: contain; border-radius: 8px; }
 .visual-lightbox-caption { margin: 0; font-size: 12px; color: var(--muted); text-align: center; }
-@media (max-width: 520px) {
-  .timeline .visual-card { margin-inline-start: 0; }
-}
 .timeline .activity-dot, .timeline .streaming-mark {
   display: inline-block;
   width: 6px;
@@ -361,9 +355,8 @@
   .timeline .user-message .message-actions { position: absolute; right: 100%; bottom: 0; margin: 0; }
 }
 @container (max-width: 500px) {
-  .timeline .transcript { --agent-offset: 27px; width: calc(100% - 24px); padding: 14px 0 22px; gap: 12px; font-size: 14px; }
+  .timeline .transcript { width: calc(100% - 24px); padding: 14px 0 22px; gap: 12px; font-size: 14px; }
   .timeline .user-bubble { padding: 10px 13px; }
-  .timeline .agent-mark { width: 21px; margin-top: 0; }
   .timeline .chat-agent-content { padding: 0; }
   .turn-activity .activity-toggle { padding: 9px; gap: 6px; }
   .turn-activity .activity-details { padding-left: 8px; margin-left: 6px; }

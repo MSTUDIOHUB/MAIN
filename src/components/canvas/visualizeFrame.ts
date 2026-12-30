@@ -12,6 +12,7 @@ export const frameShell = `<!doctype html><html><head>
 :root{font:14px/1.55 system-ui,sans-serif;color:var(--ink);accent-color:var(--accent);overflow-wrap:anywhere}
 body{margin:0}*{box-sizing:border-box}#main-content{display:flow-root;padding:12px}
 #main-content [hidden]{display:none!important}
+@media(prefers-reduced-motion: reduce){#main-content *{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}}
 fieldset{min-width:0;margin-inline:0;border:1px solid var(--line);border-radius:10px}
 section,article,.card{background:var(--panel);border-radius:12px;padding:14px;margin-block:8px}
 label{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-block:8px}
@@ -24,7 +25,8 @@ table{border-collapse:collapse}td,th{border-bottom:1px solid var(--line);padding
 </style></head><body><main id="main-content"></main><script nonce="${nonce}">${bridge}</script></body></html>`;
 
 export function mountVisualFrame(host: HTMLIFrameElement, html: string, saved: VisualState, theme: string, callbacks: {
-  update: (values: VisualState, interacted: boolean) => void;
+  verify?: boolean;
+  update: (values: VisualState, interacted: boolean, warning?: string) => void;
   error: (reason: string) => void;
   resize: (height: number) => void;
 }) {
@@ -59,18 +61,21 @@ export function mountVisualFrame(host: HTMLIFrameElement, html: string, saved: V
     if (disposed) return;
     switch (message.kind) {
       case "resize":
-        if (Number.isFinite(message.height)) callbacks.resize(Math.min(560, Math.max(96, message.height)));
+        if (Number.isFinite(message.height)) callbacks.resize(Math.min(960, Math.max(96, message.height)));
         break;
       case "snapshot":
         clearTimeout(timer);
-        callbacks.update(boundedVisualState(message.state), message.interacted === true);
+        callbacks.update(boundedVisualState(message.state), message.interacted === true, message.warning);
+        break;
+      case "error":
+        fail(typeof message.reason === "string" ? message.reason.slice(0, 160) : "markup");
         break;
       case "run":
         try {
           if (!worker) {
             if (message.data.kind !== "init") return fail("script");
             worker = new VisualWorker();
-            worker.onerror = () => fail("script");
+            worker.onerror = () => fail("unavailable");
             worker.onmessage = ({ data }) => {
               if (disposed) return;
               if (data.error) return fail(data.error);
@@ -82,12 +87,48 @@ export function mountVisualFrame(host: HTMLIFrameElement, html: string, saved: V
             timer = window.setTimeout(() => fail("timeout"), 1500);
           }
           worker.postMessage(message.data);
-        } catch { fail("script"); }
+        } catch { fail("unavailable"); }
         break;
       default: fail("markup");
     }
   };
   // Opaque origins require "*". Only the specific frame receives the port.
-  frame.postMessage({ kind: "visualize", html, saved: boundedVisualState(saved), palette }, "*", [port2]);
+  frame.postMessage({ kind: "visualize", html, saved: boundedVisualState(saved), palette, verify: callbacks.verify }, "*", [port2]);
   return dispose;
+}
+
+/** Same opaque frame, CSP, bridge, guest and limits as the visible preview.
+ * No React lifecycle, Canvas draft or tool authority is involved. */
+export function verifyVisualHtml(html: string, signal: AbortSignal): Promise<string | undefined> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const frame = document.createElement("iframe");
+    frame.sandbox.add("allow-scripts");
+    frame.referrerPolicy = "no-referrer";
+    frame.inert = true;
+    frame.setAttribute("aria-hidden", "true");
+    frame.style.cssText = "position:fixed;visibility:hidden;pointer-events:none;width:720px;height:480px;left:-10000px;top:0";
+    let dispose: (() => void) | undefined;
+    const timer = window.setTimeout(() => finish(dispose ? "timeout" : "unavailable"), 10_000);
+    const abort = () => finish();
+    function finish(reason?: string) {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      frame.onload = null;
+      dispose?.();
+      frame.remove();
+      if (signal.aborted) reject(signal.reason);
+      else resolve(reason);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    frame.onload = () => {
+      try {
+        dispose = mountVisualFrame(frame, html, {}, document.documentElement.dataset.theme || "dark", {
+          verify: true, update: (_, __, warning) => finish(warning), error: finish, resize() {},
+        });
+      } catch { finish("unavailable"); }
+    };
+    frame.srcdoc = frameShell;
+    document.body.appendChild(frame);
+  });
 }
