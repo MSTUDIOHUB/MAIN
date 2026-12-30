@@ -1,7 +1,7 @@
 import { mainToolPolicy } from "./executionMainPolicy";
-import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
+import { artifactScopeDenial } from "./executionArtifactScope";
 import { fullAccessCriticalShellDecision, resolveRuntimeV2FullAccessBuiltIn, resolveRuntimeV2ShellTarget } from "./executionFullAccess";
-import { artifactHasFileSource, isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
+import { isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import {
   getLocalFileReadPathForToolCall,
   isLocalFileReadApproved,
@@ -28,7 +28,6 @@ import {
 } from "../../lib/runtime-v2";
 import {
   ENABLE_UNITY_OFFICIAL_MCP_TOOL, CREATE_SKILL_TOOL_NAME,
-  CREATE_ARTIFACT_TOOL_NAME, supportsChatArtifact,
   isRuntimeV2ReadOnlyToolName,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { aggregateForCurrentTurn } from "./executionAggregate";
@@ -79,22 +78,6 @@ export {
   type RuntimeV2FiniteValidationRejection,
 } from "./executionValidationCommand";
 export { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
-
-function artifactScopeDenial(
-  ports: RuntimeV2ExecutionPortsInput, toolName: string, source: string | null, command?: RuntimeV2Command,
-): string | undefined {
-  const aggregate = aggregateForCurrentTurn(ports);
-  const requirement = aggregate?.objective.completionRequirement;
-  if (requirement?.kind === "requested_operation" && requirement.channel === "artifact" &&
-      (source !== "built_in" || !supportsChatArtifact(toolName, artifactHasFileSource(ports)))) {
-    if (toolName === "read_file") return "No local input files in this turn. Read Skill references with load_skill using skill_id and resource.";
-    return "A conversation attachment cannot perform project writes, run scripts or control external services.";
-  }
-  if (toolName === CREATE_ARTIFACT_TOOL_NAME && (source !== "built_in" || command?.kind !== "execute_tool" ||
-      aggregate?.strategy !== "execute" || aggregate.workPlan || aggregate.sealedWorkPlan || isInvestigationOnlyExecute(aggregate))) {
-    return "Creating an attachment requires a direct execution turn.";
-  }
-}
 
 export function validateToolAgainstPhaseAndPlan(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -437,10 +420,7 @@ export async function authorizeToolForCurrentTurn(
   }
   const shellCommand = risk === "shell" || getShellPermissionCommandForTool(exposedName, args);
   if (manualReview && !shellCommand) return manualReview;
-  if (risk === "read_only") {
-    return { allowed: true, reason: null, allowExternalLocalRead: false };
-  }
-  if (risk === "external_read") {
+  if (risk === "read_only" || risk === "external_read") {
     return { allowed: true, reason: null, allowExternalLocalRead: false };
   }
   if (risk === "local_file_read") {

@@ -5,6 +5,56 @@ import type { PlanLedger } from "./planLedger";
 import type { RuntimeV2PlanLog } from "./planEvidencePort";
 import type { PlanModelStage } from "./planModelProtocol";
 import type { RuntimeV2PlanProviderResult } from "./planProviderPort";
+import { formatRuntimeV2ToolSchemaHint, runtimeV2ProviderToolArgumentViolation } from "./executionProviderToolSchema";
+import { SUBMIT_WORK_PLAN_TOOL_NAME } from "./planSubmissionToolSchema";
+
+export function admitPlanToolBatch(
+  normalized: RuntimeV2NormalizedProviderResult,
+  planTools: readonly ToolDefinition[],
+  advertisedToolNames: readonly string[],
+) {
+  const unexpectedToolNames = [...new Set(
+    normalized.toolCalls
+      .map((call) => call.name)
+      .filter((name) => !advertisedToolNames.includes(name)),
+  )];
+  const argumentViolation = unexpectedToolNames.length === 0
+    ? runtimeV2ProviderToolArgumentViolation(
+        // Effect-free WorkPlan readiness belongs to assessment; preserve
+        // useful Markdown. Ordinary tools retain exact schema admission.
+        normalized.toolCalls.filter(call => !(call.name === SUBMIT_WORK_PLAN_TOOL_NAME &&
+          typeof call.arguments.planMarkdown === "string" && call.arguments.planMarkdown.trim())),
+        planTools,
+      )
+    : null;
+  const admittedResult = unexpectedToolNames.length === 0 && !argumentViolation
+    ? normalized
+    : {
+        ...normalized,
+        toolCalls: [],
+        diagnostics: [
+          ...normalized.diagnostics,
+          argumentViolation
+            ? {
+                code: "tool_arguments_rejected",
+                message: [`${argumentViolation.call.name} did not satisfy its exact advertised Plan schema: ${argumentViolation.reason}.`,
+                  formatRuntimeV2ToolSchemaHint(argumentViolation.call.name, planTools, argumentViolation.fieldPath), `Allowed tools: ${advertisedToolNames.join(", ")}.`,
+                  "The entire provider-selected batch was rejected; no tool was admitted or executed."].filter(Boolean).join(" "),
+                retryable: true,
+              }
+            : {
+                code: "tool_surface_rejected",
+                message: [
+                  `Provider returned tools outside the advertised Plan surface: ${unexpectedToolNames.join(", ")}.`,
+                  `Allowed tools: ${advertisedToolNames.join(", ")}.`,
+                  "No tool was admitted or executed.",
+                ].join(" "),
+                retryable: true,
+              },
+        ],
+      };
+  return { unexpectedToolNames, argumentViolation, admittedResult };
+}
 
 /** Retain only the latest complete causal rejection group when synthesis
  * builds a compact decision view. Canonical history remains in the shared

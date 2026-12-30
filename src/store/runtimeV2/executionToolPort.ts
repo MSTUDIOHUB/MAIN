@@ -8,7 +8,6 @@ import { executeBackgroundRunCommand, executeWaitCommandJob } from "./executionC
 import { handleRuntimeV2ToolExecutionFailure } from "./executionToolFailure";
 import { captureCommandFailure, commandReceiptLimit, executeCommandLookup } from "./executionCommandDiagnostics";
 import { executeIsolatedTest } from "./executionIsolatedTest";
-import { sha256Hex } from "../../lib/sha256";
 import { createChatArtifact, type ChatArtifact } from "../../lib/chatArtifact";
 import { CREATE_ARTIFACT_TOOL_NAME } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { withToolPresentation } from "./executionEvidence";
@@ -16,16 +15,14 @@ import { knowledgeSearchTraceFields } from "../../lib/knowledgeReferences";
 import {
   runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions, runtimeV2KnowledgeMayFetch,
 } from "./executionCapabilityRestrictions";
+import { canOverlapRead, replayReservedRead } from "./executionReadPort";
 import { withRuntimeV2ModelReceipt, runtimeV2ToolModelContent } from "./readOnlyToolReceipt";
 import { isReadOnlyContext, readOnlyNetworkPolicy, runtimeV2WebToolOptions } from "./readOnlyPolicy";
 import { getToolTarget } from "../../lib/toolTarget";
-import { authorizeToolForCurrentTurn, validateToolAgainstPhaseAndPlan } from "./executionAuthorization";
-import { PREPARED_WORKSPACE_READ_TOOLS } from "../../lib/runtime-v2/workspaceReadPolicy";
-import { ensureVersionedReadFileResultForModel, extractReadFileWindowMetadata } from "../../lib/readFileWindow";
+import { ensureVersionedReadFileResultForModel } from "../../lib/readFileWindow";
 import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
-import { isSourceNavigationResult, parseSourceNavigationReceipt, sourceReadIntent } from "../../lib/sourceNavigation";
+import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
-import { RESERVED_READ_RECEIPT_UNAVAILABLE } from "../../lib/runtime-v2/toolReceipt";
 import {
   executeUpdateTurnTasksReceiptJson,
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
@@ -42,7 +39,6 @@ import {
   RUNTIME_V2_VALIDATION_TOOL_NAMES,
   aggregateForCurrentTurn,
   authorizationFor,
-  deriveRuntimeV2ProviderEffectFacts,
   toolResultStatusForCompletion,
   nextEvidenceId,
   resolveRuntimeV2AdmittedReadWindowChars,
@@ -61,7 +57,6 @@ import {
   type RuntimeV2ToolDeadlineBoundary,
 } from "./executionToolDeadline";
 import { collectRuntimeV2WorkspaceObservation } from "./executionObservation";
-import { runtimeV2ProviderReusableReadReceipt, runtimeV2ProviderToolCallIdentity } from "./providerToolSurface";
 import { runtimeV2MutationFailureContextTarget } from "./correctiveMutationPolicy";
 import { applyRuntimeV2PostWriteSourceReceipt } from "./executionMutationRejection";
 import {
@@ -90,18 +85,7 @@ import { buildCommandLogDiagnostics } from "./executionCommandLog";
 export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
   const direct = createDirectToolPort(ports);
   return withRuntimeV2ModelReceipt(ports, {
-    async canOverlapRead(command) {
-      const toolName = String(command.payload.toolName);
-      if (!ports.context.runWorkspace || command.kind !== "execute_tool" ||
-          !PREPARED_WORKSPACE_READ_TOOLS.has(toolName) ||
-          runtimeV2CatalogToolSource(authorizationFor(ports), toolName) !== "built_in" ||
-          ports.live.coveredReadToolResults.has(String(command.payload.toolCallId))) return false;
-      const args = command.payload.arguments as Record<string, unknown>;
-      const target = getToolTarget(toolName, args);
-      if (!validateToolAgainstPhaseAndPlan({ ports, command, toolName, args, target }).allowed) return false;
-      const check = await authorizeToolForCurrentTurn(ports, toolName, args, { command, target });
-      return check.allowed && !check.allowExternalLocalRead && !check.approvalRequired;
-    },
+    canOverlapRead: command => canOverlapRead(ports, command),
     async execute(request) {
       if (!request.earlierRead) return direct.execute(request);
       const pendingReadHistory: Array<() => void> = [];
@@ -222,46 +206,10 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
       if (toolName === WAIT_COMMAND_JOB) {
         return executeWaitCommandJob({ input, command, args, parallelReadCount, admittedReadWindowChars, signal, activity, deadline });
       }
-      const receiptDigest = command.payload.reusedReadReceiptDigest;
-      const cachedSourceReceipt = cachedReceipt ?? (typeof receiptDigest === "string"
-        ? runtimeV2ProviderReusableReadReceipt(
-            { id: toolCallId, name: toolName, arguments: args },
-            input.live.messages,
-            deriveRuntimeV2ProviderEffectFacts(aggregateForCurrentTurn(input)),
-          )
-        : null);
-      if (typeof receiptDigest === "string" &&
-          (!cachedSourceReceipt || sha256Hex(cachedSourceReceipt) !== receiptDigest)) {
-        const message = "ACTION_NOT_EXECUTED: The reserved read receipt could not be restored. Request a focused read if this source is still needed.";
-        recordToolResultHistory({ ports: input, command, toolName, target, status: "blocked", content: message });
-        return toolCompletionFor(
-          input, command, toolName, args, target, message, "blocked", "not_executed",
-          undefined, undefined, RESERVED_READ_RECEIPT_UNAVAILABLE,
-        );
-      }
-      if (cachedSourceReceipt) {
-        const replayedActionIdentity = runtimeV2ProviderToolCallIdentity({ name: toolName, arguments: args });
-        const navigation = parseSourceNavigationReceipt(cachedSourceReceipt);
-        const replayed = navigation && !receiptDigest
-          ? runtimeV2ToolModelContent(input, toolName, navigation, { parallelReadCount, maxWindowChars: admittedReadWindowChars })
-          : cachedSourceReceipt;
-        recordToolResultHistory({ ports: input, command, toolName, target, status: "succeeded", content: replayed });
-        const replayedVersion = extractReadFileWindowMetadata(cachedSourceReceipt)?.contentVersion || null;
-        input.logStoreEvent("runtime_v2_source_receipt_replayed", {
-          turnId: command.run.turnId, runId: command.run.runId, toolName, target: target || null,
-          sourceVersion: replayedVersion, actionIdentity: replayedActionIdentity,
-        });
-        const replayCompletion = toolCompletionFor(
-          input, command, toolName, args, target, navigation ?? replayed, "succeeded", undefined, replayedVersion || undefined,
-        );
-        return replayCompletion.type === "tool.completed"
-          ? {
-              ...replayCompletion,
-              evidence: [],
-              receiptOrigin: "replayed",
-            }
-          : replayCompletion;
-      }
+      const replay = replayReservedRead({
+        input, command, toolName, toolCallId, args, target, cachedReceipt, parallelReadCount, admittedReadWindowChars,
+      });
+      if (replay) return replay;
       let systemPermissionWaitMs = 0;
       const timed = (receipt: RuntimeV2EventDraft): RuntimeV2EventDraft =>
         systemPermissionWaitMs && (receipt.type === "tool.completed" || receipt.type === "validation.completed")

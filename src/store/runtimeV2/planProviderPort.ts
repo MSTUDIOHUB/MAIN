@@ -49,10 +49,10 @@ import {
   type PlanProviderTransport,
 } from "./planModelProtocol";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
-import { formatRuntimeV2ToolSchemaHint, normalizeRuntimeV2ProviderToolCalls, runtimeV2ProviderToolArgumentViolation } from "./executionProviderTools";
+import { normalizeRuntimeV2ProviderToolCalls } from "./executionProviderTools";
 import { buildPlanProviderResponseShapeEvent, planRequestMetrics } from "./planRequestMetrics";
 import { adaptPlanBlockingQuestions, admittedPlanQuestionPurpose, ASK_PLAN_QUESTIONS } from "./planQuestionTool";
-import { buildPlanToolAdmissionRejectionMessages, replaceTrailingPlanAdmissionRejectionGroup } from "./planProviderAdmission";
+import { admitPlanToolBatch, buildPlanToolAdmissionRejectionMessages, replaceTrailingPlanAdmissionRejectionGroup } from "./planProviderAdmission";
 import { executePlanProviderStream, type PlanProviderStreamMetrics } from "./planProviderStream";
 import { runtimeV2ProviderContextAudit } from "./providerContextAudit";
 import { settleFailedPlanProviderRequest } from "./planProviderFailure";
@@ -451,46 +451,9 @@ export async function requestPlanModel(input: {
       canAskPlanQuestions && advertisedToolNames.includes(SUBMIT_WORK_PLAN_TOOL_NAME)
         ? adaptPlanBlockingQuestions(normalizedCalls, SUBMIT_WORK_PLAN_TOOL_NAME, input.context.phaseLanguage)
         : normalizedCalls };
-    const unexpectedToolNames = [...new Set(
-      normalized.toolCalls
-        .map((call) => call.name)
-        .filter((name) => !advertisedToolNames.includes(name)),
-    )];
-    const argumentViolation = unexpectedToolNames.length === 0
-      ? runtimeV2ProviderToolArgumentViolation(
-          // Effect-free WorkPlan readiness belongs to assessment; preserve
-          // useful Markdown. Ordinary tools retain exact schema admission.
-          normalized.toolCalls.filter(call => !(call.name === SUBMIT_WORK_PLAN_TOOL_NAME &&
-            typeof call.arguments.planMarkdown === "string" && call.arguments.planMarkdown.trim())),
-          planTools,
-        )
-      : null;
-    const admittedResult = unexpectedToolNames.length === 0 && !argumentViolation
-      ? normalized
-      : {
-          ...normalized,
-          toolCalls: [],
-          diagnostics: [
-            ...normalized.diagnostics,
-            argumentViolation
-              ? {
-                  code: "tool_arguments_rejected",
-                  message: [`${argumentViolation.call.name} did not satisfy its exact advertised Plan schema: ${argumentViolation.reason}.`,
-                    formatRuntimeV2ToolSchemaHint(argumentViolation.call.name, planTools, argumentViolation.fieldPath), `Allowed tools: ${advertisedToolNames.join(", ")}.`,
-                    "The entire provider-selected batch was rejected; no tool was admitted or executed."].filter(Boolean).join(" "),
-                  retryable: true,
-                }
-              : {
-                  code: "tool_surface_rejected",
-                  message: [
-                    `Provider returned tools outside the advertised Plan surface: ${unexpectedToolNames.join(", ")}.`,
-                    `Allowed tools: ${advertisedToolNames.join(", ")}.`,
-                    "No tool was admitted or executed.",
-                  ].join(" "),
-                  retryable: true,
-                },
-          ],
-        };
+    const { unexpectedToolNames, argumentViolation, admittedResult } = admitPlanToolBatch(
+      normalized, planTools, advertisedToolNames,
+    );
     const replay = !structuredResponse && !textEnvelope && !outputTruncated && !result.protocolViolation &&
       unexpectedToolNames.length === 0 && !argumentViolation ? result.providerAssistantReplay : undefined;
     const providerToolCallIds = mapProviderToolCallIds(replay, result.toolCalls, admittedResult.toolCalls);

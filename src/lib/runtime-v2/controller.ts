@@ -1,8 +1,9 @@
-import { EFFECT_OUTCOME_UNKNOWN, mayHaveDispatched, needsEffectDispatch, repeatsUncertainEffect, uncertainEffects, UNCERTAIN_EFFECT_NOTICE } from "./effectDispatch";
+import { EFFECT_OUTCOME_UNKNOWN, mayHaveDispatched, needsEffectDispatch, repeatsUncertainEffect, UNCERTAIN_EFFECT_NOTICE } from "./effectDispatch";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { PendingPermissionWait } from "./turnTiming";
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
-import { parseRuntimeV2FinalizationPayload, runtimeV2TerminalProjection } from "./terminal";
+import { parseRuntimeV2FinalizationPayload } from "./terminal";
+import { finishControllerRun, resumeControllerTerminal, type ControllerTerminalContext } from "./controllerTerminal";
 import { admissionDraft, observationDraft, type RuntimeV2Admission, type RuntimeV2Observation } from "./controllerEvents";
 export type { RuntimeV2Admission } from "./controllerEvents";
 import {
@@ -11,7 +12,6 @@ import {
   type RuntimeV2Projection,
   type RuntimeV2ResultKind,
   type RuntimeV2RunIdentity,
-  type RuntimeV2TerminalOutcome,
 } from "./contracts";
 import { concurrentReadPrefix, decideNextCommands, type RuntimeV2DecisionInput } from "./decision";
 import { PREPARED_WORKSPACE_READ_TOOLS } from "./workspaceReadPolicy";
@@ -21,7 +21,6 @@ import { bindRuntimeV2Cleanup } from "./lifecycle";
 import type { RuntimeV2Ports } from "./ports";
 import {
   buildRuntimeV2CapsuleProjection,
-  buildRuntimeV2FinalProjection,
   buildRuntimeV2MilestoneProjection,
   buildRuntimeV2TimelineProjection,
 } from "./projection";
@@ -35,7 +34,7 @@ import {
   shouldRecordRuntimeV2SoftSignal,
   waitForRuntimeV2ProviderDispatch,
 } from "./controllerRecovery";
-import { missingRequiredExecutionHandoff, runtimeV2SubagentHandoffApplicationDrafts } from "./subagentHandoff";
+import { runtimeV2SubagentHandoffApplicationDrafts } from "./subagentHandoff";
 import { executeRuntimeV2SchedulerLifecycle, restoreRuntimeV2ProactiveSchedules } from "./schedulerLifecycle";
 export interface RuntimeV2ControllerSnapshot {
   readonly aggregate: TurnAggregateV1 | null;
@@ -755,109 +754,27 @@ export class RuntimeV2Controller {
     await this.finishTerminal(resultKind, reason, finalMarkdown);
   }
 
-  async finishTerminal(
+  private terminalContext(): ControllerTerminalContext {
+    return {
+      clockId: this.ports.clockId,
+      projection: this.ports.projection,
+      language: this.options?.language,
+      state: () => this.requireAggregate(),
+      settle: (command, status) => this.settleScheduledCommand(command, status),
+      commit: event => this.apply(asEvent({ ...this.eventBase(), ...event })),
+      publish: projection => this.publish(projection),
+    };
+  }
+
+  finishTerminal(
     resultKind: RuntimeV2ResultKind,
     reason: string,
     finalMarkdown?: string,
   ): Promise<void> {
-    const state = this.requireAggregate();
-    if (state.terminalOutcome) { await this.resumeTerminalProjection(); return; }
-    const run = state.run;
-    if (!run) throw new Error("Runtime v2 Run is not active.");
-    for (const command of [...state.scheduledCommands]) {
-      await this.settleScheduledCommand(
-        command,
-        resultKind === "canceled" ? "canceled" : "failed",
-      );
-    }
-    if (
-      resultKind === "canceled" &&
-      !this.requireAggregate().events.some((event) => event.type === "run.aborted")
-    ) {
-      await this.apply(asEvent({
-        ...this.eventBase(),
-        type: "run.aborted",
-        run: run.identity,
-        reason,
-      }));
-    }
-    if (this.requireAggregate().phase !== "finalizing") {
-      await this.apply(asEvent({
-        ...this.eventBase(),
-        type: "phase.changed",
-        run: run.identity,
-        phase: "finalizing",
-        reason: "terminal_outcome_preparation",
-      }));
-    }
-    const latest = this.requireAggregate();
-    if (resultKind === "success" && missingRequiredExecutionHandoff(latest)) {
-      resultKind = "partial";
-      reason = this.options?.language === "en"
-        ? "The parent finished its work, but the requested subagent report was not delivered."
-        : "主任务已完成，但本轮未收到用户明确要求的子智能体报告。";
-      finalMarkdown = finalMarkdown ? `> ${reason}\n\n${finalMarkdown}` : reason;
-    }
-    const uncertain = uncertainEffects(latest);
-    if ((resultKind === "success" || resultKind === "partial") && uncertain.length) {
-      resultKind = latest.evidence.some(item => item.kind === "mutation") ? "partial" : "blocked";
-      const tools = [...new Set(uncertain.map(item => String(item.payload.toolName)))].slice(0, 8).join(", ");
-      reason = this.options?.language === "en"
-        ? "An interrupted operation has no saved result (" + tools + "). I did not repeat it. Check the outcome before retrying."
-        : "中断时有操作未保存结果（" + tools + "），可能已经执行。已避免重复操作，请先核对实际结果。";
-      finalMarkdown = reason;
-    }
-    const finalProjection = buildRuntimeV2FinalProjection(
-      latest,
-      this.ports.clockId.nextId("final"),
-      resultKind,
-      reason,
-      finalMarkdown,
-    );
-    const outcome: RuntimeV2TerminalOutcome = {
-      resultKind,
-      reason,
-      completedAt: this.ports.clockId.now(),
-      finalProjectionId: finalProjection.id,
-    };
-    await this.apply(asEvent({
-      ...this.eventBase(),
-      type: "run.completed",
-      run: run.identity,
-      outcome,
-      finalProjection,
-    }));
-    await this.resumeTerminalProjection();
+    return finishControllerRun(this.terminalContext(), resultKind, reason, finalMarkdown);
   }
 
-  /** Finish the durable terminal transaction after any interruption boundary.
-   * Replaying an existing projection does not append another final event. */
-  async resumeTerminalProjection(): Promise<boolean> {
-    const state = this.requireAggregate();
-    const run = state.run;
-    const outcome = state.terminalOutcome;
-    if (!run) return false;
-    if (!outcome) {
-      if (state.phase !== "finalizing") return false;
-      const pending = [...state.events].reverse().find((event) => event.type === "command.scheduled" && event.command.kind === "finalize_turn");
-      if (pending?.type !== "command.scheduled") return false;
-      await this.finishTerminal(pending.command.payload.resultKind as RuntimeV2ResultKind,
-        String(pending.command.payload.resultReason || ""), String(pending.command.payload.finalMarkdown || ""));
-      return true;
-    }
-    const published = state.events.find((event) => event.type === "projection.published" && event.projectionId === outcome.finalProjectionId);
-    const finalProjection = runtimeV2TerminalProjection(state)!;
-    if (published?.type === "projection.published") {
-      await this.ports.projection.publish({ aggregate: state, audience: finalProjection.audience, projection: finalProjection, event: published });
-    } else await this.publish(finalProjection);
-    if (state.events.some((event) => event.type === "turn.completed")) return true;
-    await this.apply(asEvent({
-      ...this.eventBase(),
-      type: "turn.completed",
-      turn: this.requireAggregate().turn,
-      runId: run.identity.runId,
-      outcome,
-    }));
-    return true;
+  resumeTerminalProjection(): Promise<boolean> {
+    return resumeControllerTerminal(this.terminalContext());
   }
 }

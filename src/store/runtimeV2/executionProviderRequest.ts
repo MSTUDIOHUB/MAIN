@@ -47,7 +47,6 @@ import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepair
 import { runtimeV2TurnVisualRequestContext } from "./executionValidationVisual";
 import { runtimeV2VerificationObstacleHandoffReady } from "./executionVerificationGuidance";
 import {
-  RuntimeV2ProviderProtocolError,
   RuntimeV2ProviderSetupError,
   type RuntimeV2NormalizedProviderResult,
   type RuntimeV2ProviderRecoveryPressure,
@@ -86,8 +85,6 @@ import {
   runtimeV2ExecutionEffectiveToolChoice,
   runtimeV2ExecutionProviderOutputTokenLimit,
   runtimeV2ExecutionReasoningRequest,
-  normalizeRuntimeV2ExecutionResponse,
-  runtimeV2ProviderWireShape,
   runtimeV2RecoveryRequiresStructuredAction,
   shouldRetryRuntimeV2WithoutReasoning,
 } from "./executionProviderRequestPolicy";
@@ -95,6 +92,7 @@ import {
   createRuntimeV2RetryMessageRebuilder,
   heldDraft, createRuntimeV2WireCallbacks,
 } from "./executionProviderStream";
+import { processExecutionProviderResponse, recordObservedDecodeThroughput } from "./executionProviderResponse";
 import { createRuntimeV2ExecuteRequestAssembler, directDecisionTargets } from "./executionProviderRequestContext";
 import { createExecuteHistoryCompactionState } from "./executionProviderDecisionView";
 import { isPrivateReasoningTruncation, runRuntimeV2ReasoningTruncationRetry } from "./executionProviderReasoningRetry";
@@ -582,26 +580,6 @@ async function performRuntimeV2ProviderRequest(
   let attemptStartedAt = 0;
   let attemptDecodeStartedAt = 0;
   let dispatchCount = 0;
-  const recordObservedDecodeThroughput = (sampleResult: Awaited<ReturnType<typeof streamChatCompletion>>, local: boolean) => {
-    if (!local || input.signal.aborted) return;
-    const decodeStart = attemptDecodeStartedAt || attemptStartedAt;
-    if (!decodeStart) return;
-    const decodeMs = Math.max(0, Date.now() - decodeStart);
-    const approxChars =
-      (sampleResult.streamDiagnostics?.reasoningChars ?? sampleResult.reasoningContent?.length ?? 0) +
-      (sampleResult.actionableContent?.length || sampleResult.content?.length || 0);
-    const measuredTokens =
-      typeof sampleResult.usage?.outputTokens === "number" &&
-      Number.isFinite(sampleResult.usage.outputTokens) &&
-      sampleResult.usage.outputTokens > 0
-        ? sampleResult.usage.outputTokens
-        : Math.round(approxChars / 4);
-    if (decodeMs >= 500 && (measuredTokens >= 64 || approxChars >= 256)) {
-      const sampleTokPerSec = Math.max(1, Math.min(1_000, measuredTokens / (decodeMs / 1_000)));
-      const prev = input.live.observedLocalDecodeTokensPerSec;
-      input.live.observedLocalDecodeTokensPerSec = prev ? prev * 0.6 + sampleTokPerSec * 0.4 : sampleTokPerSec;
-    }
-  };
   const withheldDraft = executing && !canReportValidation ? heldDraft(aggregate) : undefined;
   const wireCallbacks = createRuntimeV2WireCallbacks({
     retryDisposition: getDisposition,
@@ -685,7 +663,7 @@ async function performRuntimeV2ProviderRequest(
         ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
       },
     );
-    recordObservedDecodeThroughput(result, local);
+    recordObservedDecodeThroughput(input, result, local, attemptDecodeStartedAt || attemptStartedAt);
     const repeatedReasoning = result.clientStopReason === "reasoning_repetition";
     const reasoningOnly = isPrivateReasoningTruncation(result);
     const recoveryLimitMs = reasoningOnly ? reasoningBudget?.recoveryMs() : undefined;
@@ -741,7 +719,7 @@ async function performRuntimeV2ProviderRequest(
         structuredActionRequired, canConcludeWithProse, canReportPartial,
         rebuildRetryMessages, wireCallbacks,
       });
-      recordObservedDecodeThroughput(retry.result, local);
+      recordObservedDecodeThroughput(input, retry.result, local, attemptDecodeStartedAt || attemptStartedAt);
       streamedText = "";
       carryReasoningFallback = retry.carryReasoningFallback;
       result = retry.result;
@@ -773,45 +751,11 @@ async function performRuntimeV2ProviderRequest(
     lane.release();
   }
   visualContext.record(result.visualTransportReceipt);
-  const protocolContent = result.actionableContent || result.content || streamedText;
-  const visibleText = result.semanticContent || streamedText;
-  input.ports.logStoreEvent("runtime_v2_provider_wire_shape", {
-    turnId: input.command.run.turnId, runId: input.command.run.runId,
-    commandKey: input.command.idempotencyKey, phase: input.command.phase,
-    mode: String(input.command.payload.mode || ""), textEnvelope: input.textEnvelope,
-    ...runtimeV2ProviderWireShape(result, protocolContent, reasoningFallbackApplied),
+  const { protocolContent, providerResult } = processExecutionProviderResponse({
+    input, result, streamedText, reasoningFallbackApplied, repetitionScope, privateRecoveryExhausted,
+    preserveAssistantReasoning: requestSettings.preserveAssistantReasoning === true,
+    toolCount: providerTools.length,
   });
-  if (repetitionScope && result.clientStopReason === "reasoning_repetition") {
-    // A repetition on the retry itself also exhausts this boundary. Surface
-    // the reason through the command ledger without accepting a partial draft.
-    claimReasoningRecovery(repetitionScope);
-    input.signal.throwIfAborted();
-    throw new RuntimeV2ProviderProtocolError("provider_response_rejected",
-      "Repeated reasoning without an action after bounded recovery.", "reasoning_repetition");
-  }
-  if (repetitionScope && privateRecoveryExhausted && result.clientStopReason === "reasoning_only_timeout" &&
-      isPrivateReasoningTruncation(result)) {
-    claimReasoningRecovery(repetitionScope);
-    input.signal.throwIfAborted();
-    throw new RuntimeV2ProviderProtocolError("provider_response_rejected",
-      "Private reasoning exhausted the shared decision allowance without an action.", "reasoning_only_timeout");
-  }
-  const providerReasoning = String(result.reasoningContent || "").trim();
-  if (
-    !reasoningFallbackApplied &&
-    requestSettings.preserveAssistantReasoning === true &&
-    providerReasoning
-  ) {
-    input.live.latestProviderAssistantReasoning = {
-      content: providerReasoning,
-      field: result.reasoningField === "reasoning"
-        ? "reasoning"
-        : "reasoning_content",
-    };
-  }
-  const providerResult = normalizeRuntimeV2ExecutionResponse(
-    result, protocolContent, visibleText, providerTools.length,
-  );
   if (measureActionCost && !input.signal.aborted && (reasoningRequest === "auto" || reuseReasoningFallback)) {
     recordRuntimeV2ReasoningSample(input.live, input.command.idempotencyKey, streamWallStartedAt, retryFact, reuseReasoningFallback);
   }
