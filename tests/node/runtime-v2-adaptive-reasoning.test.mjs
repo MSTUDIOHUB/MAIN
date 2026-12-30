@@ -182,3 +182,125 @@ test("the retry cannot claim more time when the active lane grows or effort chan
   activeLaneRequests = 6;
   assert.equal(retry.options.resolveReasoningOnlyTimeoutMs(), 25000);
 });
+
+test("output-budget and decode-throughput scaling adapts local reasoning allowance without shrinking tight budgets", () => {
+  const baseline = timeout({ isLocal: true, effort: "auto", estimatedInputTokens: 80_000, contextLimit: 131_072 });
+  assert.equal(
+    timeout({ isLocal: true, effort: "auto", estimatedInputTokens: 80_000, contextLimit: 131_072, outputBudgetTokens: 8_192 }),
+    baseline,
+    "budgets <= 8192 preserve existing timeout policy",
+  );
+  // Before any throughput sample, larger authorized output budgets scale smoothly above the 90s ceiling.
+  const coldScaled = timeout({
+    isLocal: true, effort: "auto", estimatedInputTokens: 80_000, contextLimit: 131_072, outputBudgetTokens: 21_299,
+  });
+  assert.ok(coldScaled > 150_000 && coldScaled <= 300_000, `expected scaled cold allowance, got ${coldScaled}`);
+  // With measured 65 tok/s local decode, ~16k private token budget gets ~246s.
+  const measured = timeout({
+    isLocal: true, effort: "auto", estimatedInputTokens: 80_000, contextLimit: 131_072,
+    outputBudgetTokens: 21_299, observedDecodeTokensPerSec: 65,
+  });
+  assert.ok(measured >= 230_000 && measured <= 260_000, `expected throughput-derived timeout, got ${measured}`);
+  // Very slow hardware stays capped at half the stall window (300s), while fast hardware keeps baseline floor.
+  assert.equal(
+    timeout({ isLocal: true, effort: "auto", outputBudgetTokens: 21_299, observedDecodeTokensPerSec: 10 }),
+    300_000,
+  );
+  assert.equal(
+    timeout({
+      isLocal: true, effort: "auto", estimatedInputTokens: 80_000, contextLimit: 131_072,
+      outputBudgetTokens: 21_299, observedDecodeTokensPerSec: 500,
+    }),
+    baseline,
+  );
+  // Repeated-read pressure and delivery window limits still constrain the adaptive timeout.
+  assert.ok(
+    timeout({
+      isLocal: true, effort: "auto", outputBudgetTokens: 21_299, observedDecodeTokensPerSec: 65,
+      readPressure: { repeated: 3, fresh: 1 },
+    }) < baseline,
+  );
+  assert.equal(
+    timeout({
+      isLocal: true, effort: "auto", outputBudgetTokens: 21_299, observedDecodeTokensPerSec: 65,
+      deliveryModelMs: 500_000,
+    }),
+    100_000,
+  );
+});
+
+test("validate with mutation tools preserves reasoning and KV prefix on timeout while measuring local decode speed", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000 });
+  const rt = load("src/lib/runtime-v2/index.ts");
+  let state = null;
+  const append = (type, fields = {}) => {
+    const sequence = state?.nextSequence ?? 0;
+    state = rt.transition(state, {
+      schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type, sequence, run,
+      eventId: "e-" + sequence, at: 1_000 + sequence, ...fields,
+    });
+  };
+  const turn = { turnId: run.turnId, sessionKey: run.sessionKey, sessionEpoch: run.sessionEpoch, workspaceKey: "/fixture", clientSubmissionId: "sub" };
+  append("turn.admitted", {
+    turn, strategy: "execute", objective: "Fix helpers", constraints: [], acceptanceCriteria: [],
+    completionRequirement: { kind: "workspace_change" },
+  });
+  append("run.started", { phase: "acting" });
+  const addMutation = (id, ch) => {
+    append("command.scheduled", { command: { kind: "execute_tool", idempotencyKey: id, phase: state.phase, run,
+      payload: { toolName: "replace_in_file", toolCallId: id, arguments: { path: "a.ts" } } } });
+    append("tool.completed", { idempotencyKey: id, status: "succeeded", effectKind: "workspace_change",
+      evidence: [{ id, kind: "mutation", target: "a.ts", version: "sha256-" + ch.repeat(64) }] });
+  };
+  addMutation("m1", "1");
+  append("phase.changed", { phase: "validating", reason: "mutation_committed" });
+
+  const mutationTools = [
+    ...tools,
+    { type: "function", function: { name: "replace_in_file", description: "Edit", parameters: { type: "object", properties: {} } } },
+  ];
+  const f = fixture(t, [
+    () => {
+      t.mock.timers.tick(1_500);
+      return { ...timedOut, usage: { outputTokens: 90 }, streamDiagnostics: { reasoningChars: 360 } };
+    },
+    () => {
+      t.mock.timers.tick(1_000);
+      return { ...answer, usage: { outputTokens: 80 } };
+    },
+    () => {
+      t.mock.timers.tick(1_000);
+      return { content: "", reasoningContent: "loop", toolCalls: [], clientStopReason: "reasoning_repetition", reasoningRepetition: "within_request" };
+    },
+    answer,
+  ]);
+  f.config.local = { ...local, reasoningMode: "auto", reasoningEffort: "auto" };
+  f.ports.get = () => ({
+    config: f.config, agentMessages: [], conversationTurns: [],
+    runtimeV2Checkpoints: { [run.turnId]: rt.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt }) },
+  });
+  f.ports.context.runtimeContextBudget = { contextLimit: 131_072, inputBudget: 109_000, outputBudget: 21_299 };
+
+  await requestRuntimeV2ProviderOnce({
+    ports: f.ports, live: f.live, tools: mutationTools, textEnvelope: false, toolChoice: null,
+    signal: new AbortController().signal,
+    command: { kind: "request_model", phase: "validating", run, idempotencyKey: "cmd-1", payload: { mode: "validate" } },
+  });
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.calls.map(c => c.settings.reasoningRequest), ["auto", "auto"], "timeout in validate+mutation must keep thinking enabled");
+  assert.ok(f.calls[0].options.reasoningOnlyTimeoutMs > 100_000, "initial pass scales with output budget and reserves retry share");
+  assert.ok(f.calls[1].options.reasoningOnlyTimeoutMs > 0 && f.calls[1].options.reasoningOnlyTimeoutMs < f.calls[0].options.reasoningOnlyTimeoutMs);
+  assert.match(JSON.stringify(f.calls[1].messages), /Keep your next thought brief/);
+  assert.ok(f.live.observedLocalDecodeTokensPerSec > 50 && f.live.observedLocalDecodeTokensPerSec < 90);
+
+  // Advance the mutation boundary so repetition recovery has a fresh allowance, and verify repetition still toggles off.
+  addMutation("m2", "2");
+  await requestRuntimeV2ProviderOnce({
+    ports: f.ports, live: f.live, tools: mutationTools, textEnvelope: false, toolChoice: null,
+    signal: new AbortController().signal,
+    command: { kind: "request_model", phase: "validating", run, idempotencyKey: "cmd-2", payload: { mode: "validate" } },
+  });
+  assert.equal(f.calls.length, 4);
+  assert.equal(f.calls[2].settings.reasoningRequest, "auto");
+  assert.equal(f.calls[3].settings.reasoningRequest, "off");
+});

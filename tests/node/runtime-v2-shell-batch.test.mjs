@@ -687,3 +687,34 @@ test("pure independent reads retain their existing failure semantics", () => {
   const [next] = runtime.decideNextCommands(f.aggregate);
   assert.equal(interruption(f.aggregate, next), null);
 });
+
+test("blocked or failed update_tasks never cancels independent sibling file writes in the same batch", () => {
+  const { runtimeV2SequentialShellBatchInterruption: interruption } = loadTs("src/store/runtimeV2/executionSequentialShellBatch.ts");
+  const batch = [
+    { id: "tasks-1", name: "update_tasks", arguments: { tasks: [{ id: "t1", title: "Inspect", status: "completed" }] } },
+    { id: "write-1", name: "write_file", arguments: { path: "src/repro.mjs", content: "export const ok = true;\n" } },
+  ];
+  const f = ledger(batch);
+  const [tasksCmd] = runtime.decideNextCommands(f.aggregate);
+  assert.equal(tasksCmd.payload.toolName, "update_tasks");
+  f.apply("command.scheduled", { run: f.run, command: tasksCmd });
+  f.apply("tool.completed", {
+    run: f.run, idempotencyKey: tasksCmd.idempotencyKey, status: "blocked",
+    failureKind: "protocol_invalid", failureReasonCode: "turn_tasks_invalid", evidence: [],
+  });
+  const [writeCmd] = runtime.decideNextCommands(f.aggregate);
+  assert.equal(writeCmd.payload.toolName, "write_file");
+  assert.equal(interruption(f.aggregate, writeCmd), null);
+
+  // Genuine write predecessor failures still fence subsequent writes.
+  const writeBatch = [
+    { id: "w1", name: "write_file", arguments: { path: "src/a.ts", content: "a" } },
+    { id: "w2", name: "write_file", arguments: { path: "src/b.ts", content: "b" } },
+  ];
+  const g = ledger(writeBatch);
+  const [firstWrite] = runtime.decideNextCommands(g.aggregate);
+  g.apply("command.scheduled", { run: g.run, command: firstWrite });
+  g.apply("tool.completed", { run: g.run, idempotencyKey: firstWrite.idempotencyKey, status: "failed", evidence: [] });
+  const [secondWrite] = runtime.decideNextCommands(g.aggregate);
+  assert.equal(interruption(g.aggregate, secondWrite)?.reasonCode, "provider_batch_predecessor_failed");
+});

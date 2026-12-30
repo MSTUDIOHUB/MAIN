@@ -4,10 +4,36 @@ import type { ToolDiffPreview } from "../../lib/toolDiff";
 import { isRuntimeV2UnexecutedToolReceipt } from "../../lib/runtime-v2/toolReceipt";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { buildToolResultPresentation } from "../../lib/toolResultPresentation";
+import { isShellCommandTool } from "../../lib/toolPresentation";
 import { describeWorkspaceToolFailure } from "../../lib/workspaceToolFailure";
 import { UNITY_COMPILE_PROJECT_TOOL, unityEditorCheckSourceSummary, type UnityCompilationResult } from "../../lib/runtime-v2/unityCompilation";
 
 type Completion = Extract<RuntimeV2Event, { type: "tool.completed" | "validation.completed" }>;
+
+// Keep the original output behind the debug disclosure. Only read the exit
+// status from the diagnosticPreview header or the top-level command result.
+function commandExitCode(message: string): number | undefined {
+  const header = /^exitCode: (-?\d+)(?:\r?\n|$)/.exec(message);
+  if (header) return Number(header[1]);
+  if (message.trimStart().startsWith("{")) {
+    try { return JSON.parse(message).exitCode; } catch { /* truncated preview */ }
+  }
+}
+
+function toolIssueSummary(completion: Completion, language: "zh" | "en") {
+  const { presentation, failureReasonCode } = completion;
+  const zh = language === "zh";
+  if (failureReasonCode === "provider_batch_predecessor_failed") return zh ? "前序操作失败" : "A preceding operation failed";
+  if (failureReasonCode === "provider_batch_predecessor_unsettled") return zh ? "前序操作尚无结果" : "A preceding operation has no result yet";
+  if (failureReasonCode === "scope_denied") return zh ? "超出授权范围" : "Outside the allowed scope";
+  if (!presentation || !isShellCommandTool(presentation.toolName)) return;
+  if (failureReasonCode === "command_timed_out") return zh ? "运行超时" : "Timed out";
+  if (failureReasonCode === "command_exit_nonzero") {
+    const code = commandExitCode(presentation.message || "");
+    if (Number.isSafeInteger(code) && code !== 0) return zh ? `退出码 ${code}` : `Exit code ${code}`;
+    return zh ? "返回了非零退出码" : "Non-zero exit code";
+  }
+}
 
 function compilationSummary(completion: Completion, language: "zh" | "en") {
   if (completion.type !== "tool.completed" || completion.presentation?.toolName !== UNITY_COMPILE_PROJECT_TOOL ||
@@ -39,20 +65,23 @@ export function runtimeV2ToolOutcomePresentation(completion: Completion, languag
   const readPresentation = toolOutcome === "succeeded" && presentation
     ? buildToolResultPresentation({ toolName: presentation.toolName, message: readMessage || "", language }) : undefined;
   const readableRead = readPresentation?.kind === "text" && readPresentation.parsed ? readPresentation : undefined;
+  const failure = toolOutcome !== "succeeded"
+    ? describeWorkspaceToolFailure(completion.failureReasonCode, language, presentation?.toolName)?.cardMessage
+    : undefined;
+  const emptyProbe = completion.type === "tool.completed" && completion.commandObservation?.reason === "empty_socket_probe";
   const message = toolOutcome === "not_executed"
-    ? describeWorkspaceToolFailure(completion.failureReasonCode, language, presentation?.toolName)?.cardMessage ||
+    ? failure ||
       (language === "zh" ? "本操作未执行，没有产生成功或失败结果。" : "This operation was not executed and produced no success or failure result.")
     : toolOutcome === "blocked"
-    ? describeWorkspaceToolFailure(completion.failureReasonCode, language, presentation?.toolName)?.cardMessage ||
+    ? failure ||
       (language === "zh" ? "本操作被阻止，未执行。请根据权限或前置条件调整后续操作。" : "This operation was blocked before execution. Adjust the next action to its permissions and prerequisites.")
     : toolOutcome === "failed" && completion.type === "tool.completed"
     ? (() => {
-        if (completion.commandObservation?.reason === "empty_socket_probe") return language === "zh"
+        if (emptyProbe) return language === "zh"
           ? "端口查询退出码为 1，未返回匹配项或诊断信息，服务状态仍需确认。"
           : "Socket query exited 1 with no matches or diagnostics. Service readiness is unknown.";
-        const described = describeWorkspaceToolFailure(completion.failureReasonCode, language, presentation?.toolName);
-        if (described) {
-          return language === "zh" ? `执行失败：${described.cardMessage}` : `Execution failed: ${described.cardMessage}`;
+        if (failure) {
+          return language === "zh" ? `执行失败：${failure}` : `Execution failed: ${failure}`;
         }
         return language === "zh" ? "执行失败，原始输出已保留在调试详情中。" : "Execution failed. The original output is available in debug details.";
       })()
@@ -68,6 +97,7 @@ export function runtimeV2ToolOutcomePresentation(completion: Completion, languag
   ].filter((value, index, all) => value && all.indexOf(value) === index).join("\n");
   const receiptSummary = notExecuted || blocked ? undefined : compilationSummary(completion, language) || presentation?.receiptSummary;
   return { toolOutcome, message, diagnosticDetails, target: readableRead?.displayTarget,
+    toolIssueSummary: toolOutcome === "succeeded" ? undefined : emptyProbe ? message : failure || toolIssueSummary(completion, language),
     observationSummary: receiptSummary || (completion.type === "validation.completed" && !notExecuted
       ? presentation?.observationSummary || message : readableRead?.meta[0] || message) } as const;
 }

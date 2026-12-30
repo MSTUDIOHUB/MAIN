@@ -25,9 +25,7 @@ test("realistic plan prompt renders as narrative plus a folded process archive",
   const steps = page.getByTestId("turn-archive-step");
   await expect(steps).toHaveCount(2);
   await expect(steps.nth(0)).toContainText("项目骨架");
-  await steps.nth(0).getByTestId("turn-archive-step-toggle").click();
-
-  const readGroup = steps.nth(0).getByTestId("read-context-group");
+  const readGroup = steps.nth(0).getByTestId("turn-archive-step-toggle");
   await expect(readGroup).toContainText("已读取 4 项上下文");
   await expect(readGroup).toContainText("toolUiGrouping.ts");
   await expect(readGroup).toContainText("+1");

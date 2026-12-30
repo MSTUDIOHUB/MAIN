@@ -23,10 +23,7 @@ test("completed read tools and commentary stay available in the archived timelin
   // separate evidence/status groups rather than folding failure into success.
   await expect(steps).toHaveCount(4);
   await expect(steps.nth(0)).toContainText("BattleSceneConfigSO.cs");
-  await steps.nth(0).getByTestId("turn-archive-step-toggle").click();
-
-  const firstGroup = steps.nth(0).getByTestId("read-context-group");
-
+  const firstGroup = steps.nth(0).getByTestId("turn-archive-step-toggle");
   await expect(firstGroup).toBeVisible();
   await expect(firstGroup).toContainText("已读取 10 项上下文");
   await expect(firstGroup).toContainText("+7");
@@ -35,6 +32,7 @@ test("completed read tools and commentary stay available in the archived timelin
 
   await firstGroup.click();
 
+  await expect(firstGroup).not.toContainText("BattleSceneConfigSO.cs");
   const details = steps.nth(0).getByTestId("read-context-group-details");
   await expect(details).toBeVisible();
   await expect(steps.nth(0).getByTestId("read-context-item")).toHaveCount(10);
@@ -44,10 +42,11 @@ test("completed read tools and commentary stay available in the archived timelin
   await firstGroup.click();
   await expect(steps.nth(0).getByTestId("read-context-group-details")).toHaveCount(0);
 
-  await steps.nth(3).getByTestId("turn-archive-step-toggle").click();
-  const secondGroup = steps.nth(3).getByTestId("read-context-group");
+  const secondGroup = steps.nth(3).getByTestId("turn-archive-step-toggle");
   await expect(secondGroup).toContainText("已读取 1 项上下文");
   await expect(secondGroup).toContainText("README.md");
+  await secondGroup.click();
+  await expect(steps.nth(3).getByTestId("read-context-item")).toContainText("README.md");
   await expect(steps.nth(1).getByTestId("turn-archive-step-intent")).toContainText("MissingConfig.cs");
   await expect(steps.nth(1)).toHaveAttribute("data-status", "failed");
   await expect(steps.nth(2)).toContainText("GeneratedBattleUnit.cs");

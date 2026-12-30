@@ -3,6 +3,7 @@ import type { RuntimeV2Command, RuntimeV2NormalizedToolCall, TurnAggregateV1 } f
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { PREPARED_WORKSPACE_READ_TOOLS, RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { isReadOnlyShellInspectionToolCall, isSocketInspection } from "../../lib/repetitionGuard";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2/turnTaskReceipt";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { reusableRuntimeV2ContractValidation } from "../../lib/runtime-v2/executionContractCoverage";
 
@@ -48,8 +49,13 @@ export function runtimeV2SequentialShellBatchInterruption(
       return evidence.some(item => item.kind === "source" && item.version &&
         normalizeValidationWorkspaceCwd(item.target, workspace) === readPath);
     }));
+    // Display-only checklist updates have no workspace/process effect and must
+    // never fence independent sibling file edits, reads, or commands.
     predecessors = calls.slice(0, currentIndex)
-      .filter(call => !currentReadIsIndependent || call.name !== "run_command");
+      .filter(call =>
+        call.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
+        (!currentReadIsIndependent || call.name !== "run_command"),
+      );
     break;
   }
   if (batchIndex < 0) return null;

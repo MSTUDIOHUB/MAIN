@@ -106,6 +106,10 @@ const INSPECTION_TOOLS = new Set([
 ]);
 
 const EDIT_TOOLS = new Set(["replace_in_file", "write_file", "apply_patch", "delete_workspace_path", "create_skill"]);
+export function isShellCommandTool(name: string) {
+  return name === "run_command" || name === "execute_command" || name === "run_isolated_test";
+}
+
 const COMMAND_TOOLS = new Set([
   "execute_command",
   "run_command",

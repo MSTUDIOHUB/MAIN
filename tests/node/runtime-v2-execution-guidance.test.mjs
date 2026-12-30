@@ -480,7 +480,8 @@ test('the existing-file source lease remains mandatory and readonly authority ca
 
 for (const [command, hint] of [
   ["npm test | tail -20", /pipeline_exit_status_ambiguous.*管道/],
-  ["python3 check_output.py", /unbounded_command_segment.*python3 -c/],
+  ["python3 check_output.py", /unbounded_command_segment.*python3 check_output\.py.*python3 -c/],
+  ["node artifacts/_repro.mjs && node --test pkg/test/a.test.mjs", /unbounded_command_segment.*node artifacts\/_repro\.mjs.*node --test pkg\/test\/a\.test\.mjs/],
 ]) test(`an observation reports its real shell result and a usable validation alternative for ${command}`, async () => {
   const f = fixture({});
   try {

@@ -38,6 +38,8 @@ export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
   /** Settled parent decision time since direct execution last advanced. */
   readonly deliveryModelMs?: number;
   readonly contextLimit?: number | null;
+  readonly outputBudgetTokens?: number | null;
+  readonly observedDecodeTokensPerSec?: number | null;
   readonly remainingDeadlineMs?: number;
 }): number {
   const rawBase = input.baseTimeoutMs;
@@ -80,6 +82,21 @@ export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
         : 0;
     const scaleFactor = 1 + 0.75 * contextRatio;
     derived = Math.round(Math.min(3 * base, base * contentionFactor * scaleFactor));
+    if (!reads?.repeated && typeof input.outputBudgetTokens === "number" &&
+        Number.isFinite(input.outputBudgetTokens) && input.outputBudgetTokens > 8_192) {
+      // Scale local reasoning allowance with authorized output budget and measured
+      // decode speed so larger thinking budgets are not cut short on slower hardware.
+      const maxAdaptiveMs = Math.round(RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS / 2);
+      const targetPrivateTokens = Math.min(input.outputBudgetTokens * 0.75 * effortScale[input.effort ?? "auto"], 32_000);
+      if (typeof input.observedDecodeTokensPerSec === "number" &&
+          Number.isFinite(input.observedDecodeTokensPerSec) && input.observedDecodeTokensPerSec > 0) {
+        const throughputMs = Math.round((targetPrivateTokens / input.observedDecodeTokensPerSec) * 1_000 * contentionFactor);
+        derived = Math.max(derived, Math.min(maxAdaptiveMs, throughputMs));
+      } else {
+        const outputScale = Math.min(2.5, input.outputBudgetTokens / 8_192);
+        derived = Math.max(derived, Math.round(Math.min(maxAdaptiveMs, base * outputScale * contentionFactor * scaleFactor)));
+      }
+    }
     // Wind down only the contention and context allowance. Preserve the
     // ordinary single-request budget even after a long investigation.
     const elapsed = input.deliveryModelMs;

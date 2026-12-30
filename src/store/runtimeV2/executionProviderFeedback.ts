@@ -202,9 +202,10 @@ export function buildRuntimeV2UnexecutedActionReceipts(input: {
         const matchingCommand = commands.get(completedMatch.idempotencyKey);
         if (call.name === "run_command" && matchingCommand?.kind === "execute_tool") {
           const rawCmd = String(call.arguments.command || call.arguments.cmd || "");
-          const rejection = analyzeValidationCommand(rawCmd).rejectionReason;
+          const analysis = analyzeValidationCommand(rawCmd);
+          const rejection = analysis.rejectionReason;
           if (rejection && commandContainsFiniteValidator(rawCmd) && !completedDetail?.startsWith("Shell result only (")) {
-            shellOnlyValidationNote = `Shell result only (${rejection}). ${validationCommandFixHint(rejection)}`;
+            shellOnlyValidationNote = `Shell result only (${rejection}). ${validationCommandFixHint(rejection, analysis)}`;
           }
         }
       }

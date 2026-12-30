@@ -145,7 +145,10 @@ export function validateToolAgainstPhaseAndPlan(input: {
     return validateResolveReviewFindingToolAuthorization(aggregate, input.args);
   }
   if (input.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
-    return validateUpdateTurnTasksToolAuthorization(input.args);
+    return validateUpdateTurnTasksToolAuthorization(
+      input.args,
+      aggregate?.turn.workspaceKey || input.ports.context.runWorkspace || undefined,
+    );
   }
   if (input.toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) {
     return validateRecordExecutionContractToolAuthorization(aggregate, input.args);

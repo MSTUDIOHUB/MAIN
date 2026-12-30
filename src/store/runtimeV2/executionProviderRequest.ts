@@ -302,6 +302,7 @@ async function performRuntimeV2ProviderRequest(
     canReportValidation,
     canReportPartial,
     projectValidationCommands,
+    textEnvelope: input.textEnvelope,
     phaseLanguage: input.ports.context.phaseLanguage,
     gameViewInstruction: visualContext.instruction,
   };
@@ -467,6 +468,11 @@ async function performRuntimeV2ProviderRequest(
   );
   const approximateMessageChars = messages.reduce((total, message) => total + providerMessageChars(message), 0);
   const repeatedReads = executing && !canReportValidation && !readOnly ? executionReadPressure(aggregate) : null;
+  const preserveReasoningOnRepairTimeout =
+    requestMode === "validate" &&
+    hasMutationTool &&
+    isLocalProfile(requestSettings) &&
+    settings.localReasoningMode !== "on";
   // Measure lane contention again after acquiring a slot. Queue time is
   // neither provider latency nor evidence of a private reasoning stall.
   const budgetForLane = (queued: boolean, deadline: () => number | undefined, retry = false,
@@ -475,9 +481,12 @@ async function performRuntimeV2ProviderRequest(
       readPressure: measureActionCost || recovery.manual ? repeatedReads : null,
       deliveryModelMs: delivery?.modelMs,
       isLocal: isLocalProfile(requestSettings),
-      effort, reserveRetry: recovery.manual && !retry,
+      effort, reserveRetry: (recovery.manual || preserveReasoningOnRepairTimeout) && !retry,
       activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config) + Number(queued)),
-      estimatedInputTokens, contextLimit: budget?.contextLimit, remainingDeadlineMs: deadline(),
+      estimatedInputTokens, contextLimit: budget?.contextLimit,
+      outputBudgetTokens: budget?.outputBudget ? maxOutputTokens : undefined,
+      observedDecodeTokensPerSec: input.live.observedLocalDecodeTokensPerSec,
+      remainingDeadlineMs: deadline(),
     }), recoveryLimitMs) : undefined;
   const preAcquireReasoningOnlyTimeoutMs = budgetForLane(true, () => input.timeoutMs)?.options.reasoningOnlyTimeoutMs;
   if (rebuild) {
@@ -580,15 +589,40 @@ async function performRuntimeV2ProviderRequest(
     measureMessages,
   });
   let responseStarted = false;
+  let attemptStartedAt = 0;
+  let attemptDecodeStartedAt = 0;
   let dispatchCount = 0;
+  const recordObservedDecodeThroughput = (sampleResult: Awaited<ReturnType<typeof streamChatCompletion>>) => {
+    if (!isLocalProfile(requestSettings) || input.signal.aborted) return;
+    const decodeStart = attemptDecodeStartedAt || attemptStartedAt;
+    if (!decodeStart) return;
+    const decodeMs = Math.max(0, Date.now() - decodeStart);
+    const approxChars =
+      (sampleResult.streamDiagnostics?.reasoningChars ?? sampleResult.reasoningContent?.length ?? 0) +
+      (sampleResult.actionableContent?.length || sampleResult.content?.length || 0);
+    const measuredTokens =
+      typeof sampleResult.usage?.outputTokens === "number" &&
+      Number.isFinite(sampleResult.usage.outputTokens) &&
+      sampleResult.usage.outputTokens > 0
+        ? sampleResult.usage.outputTokens
+        : Math.round(approxChars / 4);
+    if (decodeMs >= 500 && (measuredTokens >= 64 || approxChars >= 256)) {
+      const sampleTokPerSec = Math.max(1, Math.min(1_000, measuredTokens / (decodeMs / 1_000)));
+      const prev = input.live.observedLocalDecodeTokensPerSec;
+      input.live.observedLocalDecodeTokensPerSec = prev ? prev * 0.6 + sampleTokPerSec * 0.4 : sampleTokPerSec;
+    }
+  };
   const withheldDraft = executing && !canReportValidation ? heldDraft(aggregate) : undefined;
   const wireCallbacks = createRuntimeV2WireCallbacks({
     retryDisposition: getDisposition,
     onResponseStarted: () => {
       responseStarted = true;
+      if (!attemptDecodeStartedAt) attemptDecodeStartedAt = Date.now();
     },
     onDispatch: () => {
       dispatchCount++;
+      attemptStartedAt = Date.now();
+      attemptDecodeStartedAt = 0;
       if (retryFact) activity.retrying(retryFact);
     },
     lane,
@@ -638,6 +672,7 @@ async function performRuntimeV2ProviderRequest(
         ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
       },
     );
+    recordObservedDecodeThroughput(result);
     const repeatedReasoning = result.clientStopReason === "reasoning_repetition";
     const reasoningOnly = isPrivateReasoningTruncation(result);
     const recoveryLimitMs = reasoningOnly ? reasoningBudget?.recoveryMs() : undefined;
@@ -672,22 +707,28 @@ async function performRuntimeV2ProviderRequest(
         at: Date.now(),
         elapsedMs: Math.max(0, Date.now() - streamWallStartedAt),
       };
+      const keepThinkingOnThisRetry =
+        preserveReasoningOnRepairTimeout &&
+        result.clientStopReason === "reasoning_only_timeout" &&
+        !repeatedReasoning;
       const retry = await runRuntimeV2ReasoningTruncationRetry({
         result, live: input.live, ports: input.ports, command: input.command,
         signal: input.signal, activity, requestSettings, wireTools, maxOutputTokens,
         effectiveToolChoice, visualOptions: visualContext.options, timeoutMs: remainingDeadlineMs(),
         repetitionScope,
-        ...(recovery.manual && guardReasoningOnly ? {
-          retryEffort: recovery.retryEffort,
+        ...((recovery.manual || keepThinkingOnThisRetry) && guardReasoningOnly ? {
+          ...(recovery.manual ? { retryEffort: recovery.retryEffort } : {}),
           retryReasoningBudget: (effort) => budgetForLane(false, remainingDeadlineMs, true, effort, recoveryLimitMs),
         } : {}),
         reasoningOnlyCharLimit, actionOnlyCharLimit, omitMaxTokens,
-        reasoningToggle: adapterCapabilities.reasoningToggle && settings.reasoningRequest !== "explicit" && settings.localReasoningMode !== "on" &&
+        reasoningToggle: !keepThinkingOnThisRetry &&
+          adapterCapabilities.reasoningToggle && settings.reasoningRequest !== "explicit" && settings.localReasoningMode !== "on" &&
           (!repeatedReasoning || recovery.enabled),
         compilerRecoveryScope, reasoningActionScope, streamedText, toolsClosed,
         structuredActionRequired, canConcludeWithProse, canReportPartial,
         rebuildRetryMessages, wireCallbacks,
       });
+      recordObservedDecodeThroughput(retry.result);
       streamedText = "";
       carryReasoningFallback = retry.carryReasoningFallback;
       result = retry.result;

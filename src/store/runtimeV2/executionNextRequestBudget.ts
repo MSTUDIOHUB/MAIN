@@ -16,6 +16,7 @@ import {
   deriveRuntimeV2TurnTasks,
   formatRuntimeV2TurnTasksAnchor,
   isRuntimeV2MilestoneCommentaryDue,
+  isRuntimeV2OpeningCommentaryDue,
   optionalImplementationTargets,
   runtimeV2DirectExecuteContractCoverage,
   runtimeV2DirectExecuteReadyForConclusion,
@@ -92,6 +93,7 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly validationCorrection: RuntimeV2ValidationCorrectionWindow;
   readonly projectValidationCommands: ReturnType<typeof projectFiniteValidationCommands>;
   readonly structuredActionRequired: boolean;
+  readonly textEnvelope?: boolean;
   readonly phaseLanguage: "zh" | "en";
   readonly gameViewInstruction: () => string;
   readonly canReportValidation?: boolean;
@@ -393,6 +395,8 @@ export function prepareRuntimeV2DecisionInstruction(
         investigationOnly: isInvestigationOnlyExecute(aggregate),
         priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
           : latestResult?.type === "validation.completed" && !latestResult.passed,
+        openingProgressDue: (requestMode === "execute" || requestMode === "analyze") && !validationOutcome &&
+          !input.textEnvelope && input.tools.length > 0 && isRuntimeV2OpeningCommentaryDue(aggregate),
         milestoneProgressDue: (requestMode === "execute" || requestMode === "validate") && !validationOutcome &&
           isRuntimeV2MilestoneCommentaryDue(aggregate),
         validationOutcome,

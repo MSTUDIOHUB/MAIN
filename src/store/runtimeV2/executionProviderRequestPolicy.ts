@@ -103,7 +103,9 @@ export function beginRuntimeV2ActionReasoningScope(input: {
   const boundary = approvalKey ? ["approved-plan", approvalKey, mode] : compilerKey ? ["compiler", compilerKey]
     : direct ? ["active-tools", input.directPhase, mode] : undefined;
   // Explicit reasoning gets a bounded wait, never a learned "off" mode.
-  const scope = boundary && guardReasoningOnly && settings.localReasoningMode !== "on" ? JSON.stringify([
+  // Validation/repair phases keep reasoning enabled across turns so an unverified
+  // mutation cannot lock later repairs into zero-thinking decoding.
+  const scope = boundary && guardReasoningOnly && settings.localReasoningMode !== "on" && mode !== "validate" ? JSON.stringify([
     run.sessionKey, run.sessionEpoch, run.turnId, run.runId, run.parentRunId, run.attemptId, boundary,
     input.guidanceSequence, settings.provider, settings.baseUrl, settings.model, settings.reasoningEffort,
     settings.toolProtocol, settings.localReasoningMode, settings.localReasoningEffort, textEnvelope,
@@ -451,8 +453,15 @@ export function buildRuntimeV2TruncationRecoveryFeedback(input: {
   readonly recoveryRequiresAction: boolean;
   readonly clientStopReason?: string | null;
   readonly toolsClosed: boolean;
+  readonly preserveReasoning?: boolean;
 }): string {
   if (input.recoveryRequiresAction) {
+    if (input.preserveReasoning && input.clientStopReason === "reasoning_only_timeout") {
+      return [
+        "CLIENT_OUTPUT_GUARD_REACHED: the client's reasoning_only_timeout guard ended the previous decision before a tool call.",
+        "Keep your next thought brief and submit one focused, minimal tool call (a single diagnostic check or targeted edit) instead of re-deriving the entire solution.",
+      ].join(" ");
+    }
     return [
       input.clientStopReason
         ? `CLIENT_OUTPUT_GUARD_REACHED: the client's ${input.clientStopReason} guard ended the previous decision before a tool call.`

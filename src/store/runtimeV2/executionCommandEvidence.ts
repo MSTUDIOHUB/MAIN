@@ -59,10 +59,11 @@ export function commandFeedback(ports: RuntimeV2ExecutionPortsInput, command: Ru
     return "The process exited without diagnostic output. Interpret the exit code using this command's semantics. If the observation is still needed, use an independent check.";
   }
   const text = String((command.payload.arguments as Record<string, unknown>)?.command || "");
-  const reason = analyzeValidationCommand(text).rejectionReason;
+  const analysis = analyzeValidationCommand(text);
+  const reason = analysis.rejectionReason;
   if (!reason) return "";
   const state = aggregateForCurrentTurn(ports);
   return command.phase === "validating" || reason === "inline_check_unscoped" ||
     state && latestRuntimeV2WorkspaceChange(state) && commandContainsFiniteValidator(text)
-    ? "Shell result only (" + reason + "). " + validationCommandFixHint(reason) : "";
+    ? "Shell result only (" + reason + "). " + validationCommandFixHint(reason, analysis) : "";
 }

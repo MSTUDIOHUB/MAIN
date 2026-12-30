@@ -309,6 +309,8 @@ export interface RuntimeV2NormalizedProviderResult {
   readonly commentary?: string;
   /** Set by MAIN at admission for display only. Never contributes evidence. */
   readonly withheldReason?: "awaiting_verification" | "awaiting_execution_evidence";
+  /** Set by MAIN when adopting intake firstReads without a live execution/analyze model call. */
+  readonly preparedWorkspaceRead?: true;
   readonly toolCalls: readonly RuntimeV2NormalizedToolCall[];
   readonly diagnostics: readonly RuntimeV2ProviderDiagnostic[];
   /** Provider-only continuation for this response's existing event owner. */

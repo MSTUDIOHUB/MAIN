@@ -1,4 +1,5 @@
 import { buildCommentaryLanguageAnchor, shouldPublishPublicCommentary } from "../../lib/languageContract";
+import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import type { AgentMessage } from "../../lib/agentMessages";
@@ -20,6 +21,7 @@ import { isStreamOutputLimited, omitsStructuredOutputResponseFormat } from "../.
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   hasRuntimeV2ToolMarkup,
+  isRuntimeV2OpeningCommentaryDue,
   normalizeProviderResponseV1,
   type RuntimeV2NormalizedProviderResult,
   type RuntimeV2RunIdentity,
@@ -245,6 +247,26 @@ export async function requestPlanModel(input: {
     if (!collaborationRequired && advertisedToolNames.includes("spawn_subagent") && delegation.guidance) {
       planRequestMessages.push({ role: "system", content: delegation.guidance });
     }
+    const openingProgressDue =
+      !structuredResponse &&
+      !textEnvelope &&
+      !requiredSpawn &&
+      !input.submissionRepairPending &&
+      !input.compactRecovery &&
+      !input.validationRepair &&
+      !input.validationDiscoveryFocus &&
+      !input.repetitionFallback &&
+      !input.explicitFallback &&
+      offeredTools.length > 0 &&
+      input.stage === "discovery" &&
+      isRuntimeV2OpeningCommentaryDue(input.ledger.snapshot());
+    if (openingProgressDue) {
+      planRequestMessages.push({
+        role: "system",
+        content:
+          "At the start of planning, briefly state in 1-2 sentences alongside your first native tool call your understanding of the goal, key scope or constraints, and what you will inspect or clarify first. Do not claim anything is already verified, and do not send a separate text-only reply without a tool call.",
+      });
+    }
     const maxOutputTokens = input.compactRecovery
       ? Math.min(budget?.outputBudget ?? PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS, PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS)
       : budget?.outputBudget ?? (submissionStage ? PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS : undefined);
@@ -385,7 +407,9 @@ export async function requestPlanModel(input: {
           }]
       : structuredResponse ? [] : result.toolCalls;
     const commentaryText = !structuredCandidate && actionableText
-      ? result.semanticContent || actionableText
+      ? (result.semanticContent !== undefined
+          ? result.semanticContent
+          : sanitizeAssistantDisplayContent(actionableText).trim())
       : "";
     const commentaryCheck = adaptedToolCalls.length > 0 && commentaryText.trim()
       ? shouldPublishPublicCommentary(commentaryText, input.context.phaseLanguage)
@@ -408,7 +432,7 @@ export async function requestPlanModel(input: {
     }
     const providerNormalized = normalizeProviderResponseV1({
       visibleText: structuredCandidate ? "" : actionableText,
-      ...(!structuredCandidate && !commentarySuppressed && actionableText && result.semanticContent ? { commentary: result.semanticContent } : {}),
+      ...(!structuredCandidate && !commentarySuppressed && commentaryText.trim() ? { commentary: commentaryText } : {}),
       toolCalls: adaptedToolCalls,
       usage: result.usage,
       diagnostics: planProviderResponseDiagnostics({

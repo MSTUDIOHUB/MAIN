@@ -727,6 +727,19 @@ html[data-workspace-file-drag] .canvas-file-drop-hint ~ .canvas-empty { visibili
   }
 }
 
+.turn-activity-body > [data-message-id] {
+  margin-block: 0;
+  padding: 8px 12px;
+}
+.turn-activity-body > [data-message-id] > .chat-agent-avatar {
+  display: none;
+}
+.turn-activity-body > [data-message-id] > .chat-agent-content {
+  margin: 0;
+  padding: 0;
+  font-size: var(--turn-process-font-size) !important;
+}
+
 .turn-action-icon-button {
   min-inline-size: 24px;
   min-block-size: 24px;

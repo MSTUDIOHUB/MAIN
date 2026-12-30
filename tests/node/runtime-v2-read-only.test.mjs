@@ -864,6 +864,131 @@ test("prepared Analyze accepts only currently advertised, schema-valid source pr
   } finally { streaming.streamChatCompletion = original; }
 });
 
+test("preparedWorkspaceRead marks synthetic read and lets the first live Analyze request include the tail opening guidance once", async () => {
+  const provider = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderPort.ts"));
+  const streaming = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
+  const analyzeTurn = { ...turn, turnId: "turn-analyze-opening" };
+  const analyzeRun = { ...run, turnId: analyzeTurn.turnId, runId: "run-analyze-opening", attemptId: "run-analyze-opening" };
+  let checkpoint = null;
+  for (const event of [
+    { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, eventId: "e1", sequence: 0, at: 100, type: "turn.admitted", turn: analyzeTurn, strategy: "analyze", objective: "分析模块边界，不修改任何文件", constraints: [], acceptanceCriteria: [] },
+    { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, eventId: "e2", sequence: 1, at: 101, type: "run.started", run: analyzeRun, phase: "observing" },
+  ]) {
+    const seeded = runtime.appendRuntimeV2Checkpoint({
+      checkpoint,
+      owner: analyzeTurn,
+      expectedRevision: checkpoint?.revision || 0,
+      event,
+    });
+    assert.equal(seeded.disposition, "committed");
+    checkpoint = seeded.checkpoint;
+  }
+  const state = {
+    config: { activeProfile: "local", local: { provider: "omlx", endpoint: "http://fixture.invalid", model: "fixture", toolProtocol: "native" } },
+    conversationTurns: [{ id: analyzeTurn.turnId, userPrompt: "分析模块边界，不修改任何文件" }],
+    runtimeV2Checkpoints: { [analyzeTurn.turnId]: checkpoint },
+  };
+  const live = types.createRuntimeV2LiveExecutionState();
+  const port = provider.createRuntimeV2ProviderPort({
+    get: () => state,
+    context: {
+      runtimeRunIntent: "analyze",
+      runWorkspace: "/fixture",
+      readOnlyStrategy: "analyze",
+      phaseLanguage: "zh",
+      turnId: analyzeTurn.turnId,
+      preparedWorkspaceRead: { toolCalls: [{ index: 0, id: "prepared-read", name: "read_file", arguments: JSON.stringify({ path: "src/example.cs" }) }] },
+    },
+    live,
+    nextId: () => `call-${Date.now()}`,
+    now: Date.now,
+    logStoreEvent() {},
+  });
+  const captured = [];
+  const original = streaming.streamChatCompletion;
+  streaming.streamChatCompletion = async (messages) => {
+    captured.push(messages.map(m => ({ role: m.role, content: String(m.content || "") })));
+    if (captured.length === 1) {
+      return {
+        content: "我会先核对核心模块边界，保持只读不改文件。",
+        semanticContent: "我会先核对核心模块边界，保持只读不改文件。",
+        toolCalls: [{ id: "live-read-1", name: "read_file", arguments: JSON.stringify({ path: "src/other.cs" }) }],
+        finishReason: "tool_calls",
+      };
+    }
+    return { content: "分析已完成。", semanticContent: "分析已完成。", toolCalls: [], finishReason: "stop" };
+  };
+  const appendResponded = (key, result) => {
+    const command = { kind: "request_model", idempotencyKey: key, run: analyzeRun, phase: "observing", payload: { mode: "analyze" } };
+    const seq1 = checkpoint.aggregate.nextSequence;
+    const scheduled = runtime.appendRuntimeV2Checkpoint({
+      checkpoint,
+      owner: analyzeTurn,
+      expectedRevision: checkpoint.revision,
+      event: {
+        schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+        eventId: `sched-${seq1}`,
+        sequence: seq1,
+        at: 102 + seq1,
+        type: "command.scheduled",
+        run: analyzeRun,
+        command,
+      },
+    });
+    assert.equal(scheduled.disposition, "committed");
+    checkpoint = scheduled.checkpoint;
+    const seq2 = checkpoint.aggregate.nextSequence;
+    const responded = runtime.appendRuntimeV2Checkpoint({
+      checkpoint,
+      owner: analyzeTurn,
+      expectedRevision: checkpoint.revision,
+      event: {
+        schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+        eventId: `resp-${seq2}`,
+        sequence: seq2,
+        at: 102 + seq2,
+        type: "provider.responded",
+        run: analyzeRun,
+        idempotencyKey: key,
+        result,
+      },
+    });
+    assert.equal(responded.disposition, "committed");
+    checkpoint = responded.checkpoint;
+    state.runtimeV2Checkpoints[analyzeTurn.turnId] = checkpoint;
+  };
+  try {
+    const prepared = await port.request({
+      run: analyzeRun,
+      signal: new AbortController().signal,
+      command: { kind: "request_model", idempotencyKey: "cmd-prepared", run: analyzeRun, phase: "observing", payload: { mode: "analyze" } },
+    });
+    assert.equal(prepared.preparedWorkspaceRead, true);
+    assert.equal(captured.length, 0);
+    appendResponded("cmd-prepared", prepared);
+
+    const live1 = await port.request({
+      run: analyzeRun,
+      signal: new AbortController().signal,
+      command: { kind: "request_model", idempotencyKey: "cmd-live-1", run: analyzeRun, phase: "observing", payload: { mode: "analyze" } },
+    });
+    assert.equal(captured.length, 1);
+    assert.match(captured[0][0].content, /随首次原生工具调用附带 1-2 句简短说明/);
+    assert.match(captured[0].at(-1).content, /If you need read-only tools before answering, include a brief 1-2 sentence opening alongside your first native tool call/);
+    appendResponded("cmd-live-1", live1);
+
+    await port.request({
+      run: analyzeRun,
+      signal: new AbortController().signal,
+      command: { kind: "request_model", idempotencyKey: "cmd-live-2", run: analyzeRun, phase: "observing", payload: { mode: "analyze" } },
+    });
+    assert.equal(captured.length, 2);
+    assert.doesNotMatch(captured[1].at(-1).content, /If you need read-only tools before answering/);
+  } finally {
+    streaming.streamChatCompletion = original;
+  }
+});
+
 test("enabled Chat and analyze require source checks for current facts without forcing ordinary chat to search", () => {
   const question = "请分析今天上午的股票和基金行情。";
   for (const workspace of ["", "/fixture"]) {

@@ -319,7 +319,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
             : toolName === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME
               ? executeResolveReviewFindingReceiptJson(aggregateForCurrentTurn(input), executionArgs)
               : toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME
-                ? executeUpdateTurnTasksReceiptJson(executionArgs)
+                ? executeUpdateTurnTasksReceiptJson(executionArgs, { workspaceRoot: input.context.runWorkspace || undefined })
                 : await executeRuntimeV2ToolWithDeadline({
                 toolName,
                 toolTimeoutMs: commandTimeout ? commandTimeout + 3_000 : undefined,

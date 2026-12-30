@@ -4,8 +4,12 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const loadTs = createTsModuleLoader();
 const { providerModeInstruction } = loadTs("src/store/runtimeV2/executionProviderInstruction.ts");
+const { prepareRuntimeV2DecisionInstruction } = loadTs("src/store/runtimeV2/executionNextRequestBudget.ts");
 const { deriveRuntimeV2ValidationCorrectionWindow } = loadTs("src/store/runtimeV2/executionValidationCorrection.ts");
-const { isRuntimeV2MilestoneCommentaryDue } = loadTs("src/lib/runtime-v2/progressCommentary.ts");
+const {
+  isRuntimeV2MilestoneCommentaryDue,
+  isRuntimeV2OpeningCommentaryDue,
+} = loadTs("src/lib/runtime-v2/progressCommentary.ts");
 const surface = { hasReadFile: true, hasMutation: true, hasSpawnSubagent: false, hasWaitSubagents: false };
 const command = (mode, reason) => ({ kind: "request_model", payload: { mode,
   recoveryPressure: { reason, occurrence: 3, stage: "alternative" } } });
@@ -246,4 +250,150 @@ test("validation correction follows the outstanding check across mutations and c
   assert.equal(deriveRuntimeV2ValidationCorrectionWindow({
     events: [mutation(1), validation(2, false), validation(3, true)],
   }).active, false);
+});
+
+test("isRuntimeV2OpeningCommentaryDue fires once per phase, ignores preparedWorkspaceRead and child runs, and resets after work_plan.approved", () => {
+  const run = { sessionKey: "/tmp/ws:1", sessionEpoch: "e1", turnId: "t-open", runId: "r-open", parentRunId: null, attemptId: "a1" };
+  const childRun = { ...run, runId: "r-child", parentRunId: run.runId };
+  const agg = (events, terminalOutcome = null) => ({
+    turn: { workspaceKey: "/tmp/ws", sessionKey: run.sessionKey, turnId: run.turnId },
+    run: { identity: run, status: "running" },
+    events,
+    terminalOutcome,
+  });
+  const responded = (sequence, extra = {}, owner = run) => ({
+    type: "provider.responded",
+    sequence,
+    run: owner,
+    idempotencyKey: `resp-${sequence}`,
+    result: { toolCalls: [{ id: `tc-${sequence}`, name: "read_file", arguments: { path: "src/a.ts" } }], diagnostics: [], ...extra },
+  });
+
+  assert.equal(isRuntimeV2OpeningCommentaryDue(null), false);
+  assert.equal(isRuntimeV2OpeningCommentaryDue(undefined), false);
+  assert.equal(isRuntimeV2OpeningCommentaryDue(agg([])), true);
+  assert.equal(isRuntimeV2OpeningCommentaryDue(agg([
+    { type: "phase.changed", sequence: 1, run, phase: "observing", reason: "start" },
+  ])), true);
+
+  // Synthetic preparedWorkspaceRead and child-run responses must not consume the parent's opening turn.
+  assert.equal(isRuntimeV2OpeningCommentaryDue(agg([
+    responded(1, { preparedWorkspaceRead: true }),
+    responded(2, {}, childRun),
+  ])), true);
+
+  // Any real parent response (even silent) consumes the opening turn.
+  assert.equal(isRuntimeV2OpeningCommentaryDue(agg([
+    responded(1, { preparedWorkspaceRead: true }),
+    responded(2),
+  ])), false);
+
+  // Any published commentary milestone also clears it.
+  assert.equal(isRuntimeV2OpeningCommentaryDue(agg([
+    { type: "projection.published", sequence: 2, run, audience: "chat_milestone", projection: { dedupeKey: `${run.turnId}:provider-commentary:k1`, markdown: "Opening" } },
+  ])), false);
+
+  // Terminal runs never request opening commentary.
+  assert.equal(isRuntimeV2OpeningCommentaryDue(agg([], { resultKind: "success", reason: "done" })), false);
+
+  // Approving a WorkPlan transitions Plan -> Execute on the same Run and opens one Execute opening turn.
+  assert.equal(isRuntimeV2OpeningCommentaryDue(agg([
+    responded(1),
+    { type: "projection.published", sequence: 2, run, audience: "chat_milestone", projection: { dedupeKey: `${run.turnId}:provider-commentary:k1`, markdown: "Plan opening" } },
+    { type: "work_plan.approved", sequence: 3, run, workPlan: { id: "wp1", version: 1, status: "approved" } },
+  ])), true);
+  assert.equal(isRuntimeV2OpeningCommentaryDue(agg([
+    responded(1),
+    { type: "work_plan.approved", sequence: 2, run, workPlan: { id: "wp1", version: 1, status: "approved" } },
+    responded(3),
+  ])), false);
+});
+
+test("openingProgressDue guides Execute and Analyze on first live turn while respecting blockers, validate, conclude, chat, and textEnvelope", () => {
+  const execCmd = { kind: "request_model", payload: { mode: "execute" } };
+  const execOpening = providerModeInstruction(execCmd, "", { ...surface, openingProgressDue: true });
+  assert.match(execOpening, /At the start of execution, briefly state in 1-2 sentences alongside your first native tool call/);
+  assert.match(execOpening, /Do not claim anything is already done, and do not send a separate progress-only reply/);
+
+  // Suppressed by blockers, validation correction, recovery pressure, or validationOutcome; never emitted in validate/conclude.
+  assert.doesNotMatch(
+    providerModeInstruction(execCmd, "", { ...surface, openingProgressDue: true, priorActionBlocked: true }),
+    /At the start of execution/,
+  );
+  assert.doesNotMatch(
+    providerModeInstruction(execCmd, "", { ...surface, openingProgressDue: true, validationCorrectionActive: true }),
+    /At the start of execution/,
+  );
+  assert.doesNotMatch(
+    providerModeInstruction(command("execute", "non_novel_evidence"), "", { ...surface, openingProgressDue: true }),
+    /At the start of execution/,
+  );
+  assert.doesNotMatch(
+    providerModeInstruction(execCmd, "", { ...surface, openingProgressDue: true, validationOutcome: "You can now report the result." }),
+    /At the start of execution/,
+  );
+  assert.doesNotMatch(
+    providerModeInstruction({ kind: "request_model", payload: { mode: "validate" } }, "", { ...surface, openingProgressDue: true }),
+    /At the start of execution/,
+  );
+  assert.doesNotMatch(
+    providerModeInstruction({ kind: "request_model", payload: { mode: "conclude" } }, "", { ...surface, openingProgressDue: true }),
+    /At the start of execution/,
+  );
+
+  const analyzeCmd = { kind: "request_model", payload: { mode: "analyze" } };
+  const analyzeOpening = providerModeInstruction(analyzeCmd, "", { ...surface, openingProgressDue: true });
+  assert.match(analyzeOpening, /If you need read-only tools before answering, include a brief 1-2 sentence opening alongside your first native tool call/);
+  assert.match(analyzeOpening, /If existing evidence already covers the full request, answer directly/);
+  assert.doesNotMatch(
+    providerModeInstruction(command("analyze", "non_novel_evidence"), "", { ...surface, openingProgressDue: true }),
+    /If you need read-only tools before answering/,
+  );
+  assert.doesNotMatch(
+    providerModeInstruction({ kind: "request_model", payload: { mode: "chat" } }, "", { ...surface, openingProgressDue: true }),
+    /If you need read-only tools before answering/,
+  );
+  assert.doesNotMatch(
+    providerModeInstruction({ kind: "request_model", payload: { mode: "conclude" } }, "", { ...surface, openingProgressDue: true }),
+    /If you need read-only tools before answering/,
+  );
+
+  // prepareRuntimeV2DecisionInstruction gates openingProgressDue on textEnvelope and tools.length.
+  const run = { sessionKey: "/tmp/ws:1", sessionEpoch: "e1", turnId: "t-budget", runId: "r-budget", parentRunId: null, attemptId: "a1" };
+  const freshAggregate = {
+    turn: { workspaceKey: "/tmp/ws", sessionKey: run.sessionKey, turnId: run.turnId },
+    run: { identity: run, status: "running" },
+    objective: { text: "Fix bug", completionRequirement: { kind: "workspace_change" } },
+    events: [],
+    evidence: [],
+    subagents: [],
+    scheduledCommands: [],
+    completedCommands: [],
+  };
+  const readTool = { type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: {} } } };
+  const baseDecision = {
+    command: { kind: "request_model", idempotencyKey: "k1", run, phase: "observing", payload: { mode: "execute" } },
+    aggregate: freshAggregate,
+    tools: [readTool],
+    sourceOnlyFrontier: false,
+    actionWindow: null,
+    preferredValidation: "",
+    approvedPlan: null,
+    editorInstruction: "",
+    editorDiagnosticRepair: false,
+    projectValidationReceipt: "",
+    executionContract: null,
+    executionContractAdvance: { required: false, pendingTargets: [] },
+    validationCorrection: { active: false },
+    projectValidationCommands: [],
+    structuredActionRequired: false,
+    phaseLanguage: "zh",
+    gameViewInstruction: () => "",
+  };
+  const nativeMsg = prepareRuntimeV2DecisionInstruction({ ...baseDecision, textEnvelope: false })([]);
+  assert.match(nativeMsg.content, /At the start of execution/);
+  const envelopeMsg = prepareRuntimeV2DecisionInstruction({ ...baseDecision, textEnvelope: true })([]);
+  assert.doesNotMatch(envelopeMsg.content, /At the start of execution/);
+  const emptyToolsMsg = prepareRuntimeV2DecisionInstruction({ ...baseDecision, tools: [], textEnvelope: false })([]);
+  assert.doesNotMatch(emptyToolsMsg.content, /At the start of execution/);
 });

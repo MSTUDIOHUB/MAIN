@@ -4,7 +4,7 @@ import type { TurnAggregateV1 } from "./aggregate";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets, scheduledCommandsByKey, normalizeContractTarget, RUNTIME_V2_CONTRACT_LIMITS } from "./executionContract";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "./fileIdentity";
-import { commandContainsFiniteValidator, normalizeValidationWorkspaceCwd } from "../validationContract";
+import { commandContainsFiniteValidator, normalizeValidationReceiptPath, normalizeValidationWorkspaceCwd } from "../validationContract";
 export const UPDATE_RUNTIME_V2_TASKS_TOOL_NAME = "update_tasks" as const;
 export const RUNTIME_V2_TURN_TASKS_RECEIPT_SCHEMA_VERSION = "runtime-v2-turn-tasks.v1" as const;
 
@@ -42,8 +42,50 @@ function normalizeTaskStatus(raw: unknown): RuntimeV2TurnTaskStatus | null {
   return null;
 }
 
+function normalizeChecklistPathEntries(
+  rawPaths: unknown,
+  options: { readonly kind: unknown; readonly workspaceRoot?: string },
+): { ok: true; paths: string[] } | { ok: false } {
+  if (!Array.isArray(rawPaths) || rawPaths.length > RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems) {
+    return { ok: false };
+  }
+  const paths: string[] = [];
+  for (const entry of rawPaths) {
+    if (typeof entry !== "string" || entry.length > RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars) {
+      return { ok: false };
+    }
+    const trimmed = entry.trim().replace(/\\/g, "/");
+    if (!trimmed || trimmed === "." || trimmed.split("/").includes("..")) {
+      return { ok: false };
+    }
+    const trailingSlash = /[\\/]\s*$/.test(entry);
+    const rel = normalizeContractTarget(trimmed);
+    if (rel) {
+      paths.push(trailingSlash ? `${rel}/` : rel);
+      continue;
+    }
+    if (/^(?:\/|[A-Za-z]:\/|\/\/)/.test(trimmed)) {
+      const workspaceRel = options.workspaceRoot
+        ? normalizeValidationWorkspaceCwd(trimmed, options.workspaceRoot)
+        : null;
+      if (workspaceRel && workspaceRel !== ".") {
+        paths.push(trailingSlash ? `${workspaceRel}/` : workspaceRel);
+        continue;
+      }
+      // Clean external absolute paths on non-change steps are outside workspace
+      // authority; omit them rather than blocking the checklist and batch siblings.
+      if (options.kind !== "change" && normalizeValidationReceiptPath(trimmed) !== null) {
+        continue;
+      }
+    }
+    return { ok: false };
+  }
+  return { ok: true, paths };
+}
+
 export function validateRuntimeV2TurnTasksSubmission(
   args: Readonly<Record<string, unknown>>,
+  options: { readonly workspaceRoot?: string } = {},
 ): { ok: true; tasks: RuntimeV2TurnTaskItem[] } | { ok: false; message: string } {
   const rawTasks = args?.tasks;
   if (!Array.isArray(rawTasks) || rawTasks.length < 1 || rawTasks.length > 10) {
@@ -88,16 +130,16 @@ export function validateRuntimeV2TurnTasksSubmission(
     if (kind !== undefined && kind !== "inspect" && kind !== "change" && kind !== "compile" && kind !== "verify") {
       return { ok: false, message: `Task at index ${idx} has an invalid kind.` };
     }
-    const validPaths = (paths: unknown): paths is string[] => Array.isArray(paths) &&
-      paths.length <= RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems &&
-      paths.every(path => typeof path === "string" && path.length <= RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars && !!normalizeContractTarget(path));
-    const targets = record.targets === undefined ? [] : record.targets;
-    const directories = record.directories === undefined ? [] : record.directories;
-    const validTargets = validPaths(targets);
-    if (!validTargets || !validPaths(directories)) {
-      const field = validTargets ? "directories" : "targets";
+    const rawTargets = record.targets === undefined ? [] : record.targets;
+    const rawDirectories = record.directories === undefined ? [] : record.directories;
+    const normalizedTargets = normalizeChecklistPathEntries(rawTargets, { kind, workspaceRoot: options.workspaceRoot });
+    const normalizedDirectories = normalizeChecklistPathEntries(rawDirectories, { kind, workspaceRoot: options.workspaceRoot });
+    if (!normalizedTargets.ok || !normalizedDirectories.ok) {
+      const field = normalizedTargets.ok ? "directories" : "targets";
       return { ok: false, message: `tasks[${idx}].${field} needs workspace-relative paths (no absolute paths, '.' or '..'). Omit paths for external work. Only kind=inspect accepts directories. For changes use exact files in targets.` };
     }
+    const targets = normalizedTargets.paths;
+    const directories = normalizedDirectories.paths;
     if (directories.length && kind !== "inspect") {
       return { ok: false, message: `tasks[${idx}].directories requires kind=inspect. Omit directories for this step and use targets for known workspace-relative files.` };
     }
@@ -153,8 +195,9 @@ export function validateRuntimeV2TurnTasksSubmission(
 
 export function executeUpdateTurnTasksReceiptJson(
   args: Readonly<Record<string, unknown>>,
+  options: { readonly workspaceRoot?: string } = {},
 ): string {
-  const res = validateRuntimeV2TurnTasksSubmission(args);
+  const res = validateRuntimeV2TurnTasksSubmission(args, options);
   if (!res.ok) throw new Error(res.message);
   return JSON.stringify({
     status: "tasks_updated",

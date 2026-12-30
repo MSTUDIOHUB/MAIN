@@ -4,13 +4,15 @@ import { normalizeChatWidth } from "../lib/chatLayout";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconSidebar, IconCode, IconCanvas, IconCopy, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconTerminal, IconGuide, IconQueue, IconRecall } from "./Icons";
+import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconSidebar, IconCode, IconCanvas, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconTerminal, IconGuide, IconQueue, IconRecall } from "./Icons";
 import { collectNonForkableTurnIds, isForkableCompletedTurn } from "../lib/sessionFork";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { SessionCollaborationActions } from "./SessionCollaborationActions";
-import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
+import { renderCompactMarkdownInline } from "./compactMarkdown";
 import { type ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
+import { TurnCopyButton } from "./TurnCopyButton";
+import { TurnActivityStep } from "./TurnActivityStep";
 import { renderChatFileReferences } from "./ChatFileLink";
 import Composer from "./Composer";
 import InterruptedMessage from "./InterruptedMessage";
@@ -71,7 +73,7 @@ import { buildPlanTaskEvidenceAudit, deriveRuntimeOutcomeVisibleStatus, deriveVi
 import { resolveConversationTurnIntent } from "../lib/runIntent";
 import { formatPlanExecutionProgressSnapshot, summarizePlanExecutionProgressSnapshot } from "../lib/planExecutionRecovery";
 import { type ChatOperationCluster } from "../lib/toolUiGrouping";
-import { buildLiveTurnProcessTimelineModel, buildTurnProcessArchiveModel, summarizeTurnActivityIssues, type TurnArchiveStep } from "../lib/turnProcessArchive";
+import { buildLiveTurnProcessTimelineModel, buildTurnProcessArchiveModel, summarizeTurnActivityIssues } from "../lib/turnProcessArchive";
 import { getChatFeedbackStatusCopy, normalizeChatFeedbackStatus } from "../lib/chatFeedback";
 import { getMentionPillLabel, type UserContextItem } from "../lib/userContextItems";
 import { AGENT_CONTENT_PREVIEW_CHARS, STREAMING_AGENT_CONTENT_PREVIEW_CHARS, formatTokenCount, getDisplayAgentContent } from "../lib/chat/chatContentPreview";
@@ -1120,7 +1122,7 @@ function TurnChangesCard({
     (validationSummary?.level === "pending" && !stages?.some(stage => stage.status === "unverified"));
   const font = chatFontSize ? getTurnProcessFontStyle(chatFontSize) : undefined;
   if (entries.length === 0) return verification && (
-    <div className="turn-process-font-scope ml-9" style={font}>{verification}</div>
+    <div className="turn-process-font-scope w-full min-w-0" style={font}>{verification}</div>
   );
 
   const headerText = language === "zh"
@@ -1133,7 +1135,8 @@ function TurnChangesCard({
 
   return (
     <div
-      className="turn-process-font-scope ml-9 rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)] px-3.5 py-2.5"
+      data-testid="turn-changes-card"
+      className="turn-process-font-scope w-full min-w-0 rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)] px-3.5 py-2.5"
       style={font}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1565,29 +1568,6 @@ function ChatOperationClusterBlock({
   );
 }
 
-function getArchiveStepLabel(step: TurnArchiveStep, language: "zh" | "en") {
-  if (step.activity?.label) return step.activity.label;
-  if (step.phase?.title) return step.phase.title;
-  if (language === "en") {
-    if (step.kind === "message") return "Model note";
-    if (step.kind === "discover") return "Scope";
-    if (step.kind === "inspect") return "Context";
-    if (step.kind === "edit") return "Edit";
-    if (step.kind === "verify") return "Verify";
-    if (step.kind === "command") return "Command";
-    if (step.kind === "blocked") return step.status === "rejected" ? "Rejected" : "Blocked";
-    return "Process";
-  }
-  if (step.kind === "message") return "模型说明";
-  if (step.kind === "discover") return "定位范围";
-  if (step.kind === "inspect") return "收集上下文";
-  if (step.kind === "edit") return "实施修改";
-  if (step.kind === "verify") return "运行验证";
-  if (step.kind === "command") return "执行命令";
-  if (step.kind === "blocked") return step.status === "rejected" ? "已拒绝" : "受阻";
-  return "过程记录";
-}
-
 function normalizeProcessTextForCompare(text: string): string {
   return normalizeThoughtSummaryForCompare(text).replace(/\s+/g, "");
 }
@@ -1609,148 +1589,6 @@ function liveTimelineContainsProcessText(model: ReturnType<typeof buildLiveTurnP
     if (processTextsOverlap(step.note, value)) return true;
     return step.items.some((item: any) => item?.type === "agent" && item?.hiddenProcess && processTextsOverlap(String(item.content || ""), value));
   });
-}
-
-function getArchiveStepStatusLabel(step: TurnArchiveStep, language: "zh" | "en") {
-  if (step.status === "not_executed") return language === "zh" ? "未执行" : "Not executed";
-  if (step.status === "blocked") return language === "zh" ? "被阻止" : "Blocked";
-  if (language === "en") {
-    if (step.status === "running") return "Running";
-    if (step.status === "failed") return "Execution failed";
-    if (step.status === "rejected") return "Rejected";
-    return "Done";
-  }
-  if (step.status === "running") return "进行中";
-  if (step.status === "failed") return "执行失败";
-  if (step.status === "rejected") return "拒绝";
-  return "完成";
-}
-
-function ArchiveStepIcon({ step }: { step: TurnArchiveStep }) {
-  const className = "h-3.5 w-3.5";
-  if (step.status === "failed" || step.status === "rejected" || step.kind === "blocked") {
-    return <IconClose className={`${className} text-[#f87171]`} />;
-  }
-  if (step.status === "running") {
-    return <span className="h-2 w-2 rounded-full bg-[#60a5fa] shadow-[0_0_8px_rgba(96,165,250,0.8)] animate-pulse" />;
-  }
-  if (step.kind === "edit") return <IconCode className={`${className} text-[#93c5fd]`} />;
-  if (step.kind === "verify" || step.kind === "command") return <IconTerminal className={`${className} text-[#c4b5fd]`} />;
-  if (step.kind === "discover") return <IconFolder className={`${className} text-[#fbbf24]`} />;
-  if (step.kind === "inspect") return <IconFileText className={`${className} text-[#34d399]`} />;
-  return <IconCheck className={`${className} text-[#10b981]`} />;
-}
-
-function TurnArchiveStepCard({
-  step,
-  language,
-  renderArchivedItem,
-  variant = "archive",
-}: {
-  step: TurnArchiveStep;
-  language: "zh" | "en";
-  renderArchivedItem: (item: any) => React.ReactNode;
-  variant?: "archive" | "live";
-}) {
-  const isLive = variant === "live";
-  const hasSettledDetailItems = step.items.some((item: any) =>
-    item?.status === "done" ||
-    item?.status === "error" ||
-    item?.status === "failed" ||
-    item?.toolStatus === "executed" ||
-    item?.toolStatus === "failed"
-  );
-  const runningWithDetail = isLive && step.status === "running" && hasSettledDetailItems;
-  const defaultExpanded = (!isLive && step.expandedByDefault) || runningWithDetail;
-  const [expanded, setExpanded] = useState(defaultExpanded);
-  useEffect(() => {
-    if (runningWithDetail) setExpanded(true);
-  }, [runningWithDetail]);
-  const detailItems = buildBlockRenderItems(step.items, false, false, language);
-  const canExpandDetails = detailItems.length > 0;
-  const toggleText = expanded
-    ? isLive
-      ? language === "zh" ? "收起操作" : "Hide actions"
-      : language === "zh" ? "收起证据" : "Hide evidence"
-    : isLive
-      ? language === "zh" ? "展开操作" : "Show actions"
-      : language === "zh" ? "查看证据" : "Show evidence";
-  const targetText = step.targets.slice(0, 3).join(language === "zh" ? "、" : ", ");
-  const hiddenTargetCount = Math.max(0, step.targets.length - 3);
-  const primaryText = step.activity?.title || step.intent;
-  const activitySummary = step.activity?.summary || "";
-  const shouldShowTargetSummary = targetText && !primaryText.includes(targetText) && !activitySummary.includes(targetText);
-  const summaryText = activitySummary || (step.summary
-    ? `${step.summary}${shouldShowTargetSummary ? ` · ${targetText}${hiddenTargetCount ? ` +${hiddenTargetCount}` : ""}` : ""}`
-    : "");
-  const latestEvidenceText = step.activity?.recoveryHint || "";
-  const headerContent = (
-    <>
-      <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center">
-        <ArchiveStepIcon step={step} />
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-[10px] font-medium text-[var(--surface-text-subtle)]">
-          <span data-testid="turn-archive-step-label" className="uppercase tracking-[0.12em]">
-            {getArchiveStepLabel(step, language)}
-          </span>
-          <span className="text-[var(--surface-text-subtle)]">·</span>
-          <span>
-            {getArchiveStepStatusLabel(step, language)}
-          </span>
-        </span>
-        <span data-testid="turn-archive-step-intent" className="mt-1 block whitespace-pre-wrap break-words text-[12.5px] font-medium leading-5 text-[var(--surface-text)]">
-          {renderCompactMarkdownText(primaryText)}
-        </span>
-        {!(step.kind === "message" && canExpandDetails && expanded) && (isLive || step.status === "failed" || step.status === "blocked" || step.status === "not_executed") && summaryText && summaryText !== primaryText && (
-          <span className="mt-0.5 block whitespace-pre-wrap break-words text-[11px] leading-4 text-[var(--surface-text-muted)]">
-            {renderCompactMarkdownText(summaryText)}
-          </span>
-        )}
-      </span>
-      {canExpandDetails && (
-        <span className="inline-flex max-w-full items-center gap-1.5 px-1 py-1 text-[10px] text-[var(--surface-text-muted)] transition-colors group-hover:text-[var(--surface-text)]">
-          {expanded ? <IconChevronDown className="h-3.5 w-3.5" /> : <IconChevronRight className="h-3.5 w-3.5" />}
-          {toggleText}
-        </span>
-      )}
-    </>
-  );
-
-  return (
-    <div
-      data-testid={isLive ? "live-turn-step" : "turn-archive-step"}
-      data-kind={step.kind}
-      data-status={step.status}
-      className="min-w-0 overflow-hidden border-t border-[var(--surface-border-soft)] py-2 first:border-t-0"
-    >
-      {canExpandDetails ? (
-        <button
-          type="button"
-          data-testid="turn-archive-step-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-          className="group flex w-full min-w-0 flex-wrap items-start gap-3 rounded-lg px-1 py-1 text-left transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_6%,transparent)]"
-        >
-          {headerContent}
-        </button>
-      ) : (
-        <div className="flex w-full min-w-0 flex-wrap items-start gap-3 rounded-lg px-1 py-1 text-left">
-          {headerContent}
-        </div>
-      )}
-
-      {canExpandDetails && expanded && (
-        <div data-testid="turn-archive-step-details" className="mt-2 min-w-0 max-w-full space-y-2 overflow-hidden pl-6 sm:pl-8">
-          {detailItems.map((item: any, index: number) => (
-            <React.Fragment key={`archived-step-${step.id}-${item.block?.id ?? item.blocks?.[0]?.id ?? index}-${index}`}>
-              {renderArchivedItem(item)}
-            </React.Fragment>
-          ))}
-        </div>
-      )}
-    </div>
-  );
 }
 
 function TurnActivityDisclosure({
@@ -1814,7 +1652,7 @@ function TurnActivityDisclosure({
         : "bg-[#10b981]";
   const archiveSummaryParts = [
     language === "zh"
-      ? `已执行 ${model.stepCount} 步`
+      ? isLive || issues ? `共 ${model.stepCount} 步` : `已执行 ${model.stepCount} 步`
       : `${model.stepCount} step${model.stepCount === 1 ? "" : "s"}`,
     changedFileCount > 0
       ? (language === "zh" ? `修改 ${changedFileCount} 个文件` : `${changedFileCount} file${changedFileCount === 1 ? "" : "s"} changed`)
@@ -1844,8 +1682,8 @@ function TurnActivityDisclosure({
           : <IconChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />}
         <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass}`} />
         <span className="shrink-0 font-medium text-[var(--surface-text)]">{label}</span>
-        <span className="min-w-0 flex-1 truncate" title={summary || archiveSummaryParts}>
-          {isLive && summary
+        <span className="min-w-0 flex-1 truncate" title={!expanded && summary ? summary : archiveSummaryParts}>
+          {isLive && !expanded && summary
             ? (
                 <>
                   {renderCompactMarkdownInline(summary, "turn-activity-summary")}
@@ -1866,7 +1704,7 @@ function TurnActivityDisclosure({
         {expanded && (
           <div
             data-testid={isLive ? "live-turn-process-details" : "turn-process-archive-details"}
-            className="ml-3 mt-1 min-w-0 space-y-1 border-l border-[var(--surface-border-soft)] pl-3"
+            className="mt-1 min-w-0 space-y-1"
           >
             {model.steps.filter((step) => step.kind === "thinking").map((step) => (
               <div key={step.id} data-testid="turn-archive-thought-step">
@@ -1878,9 +1716,9 @@ function TurnActivityDisclosure({
               </div>
             ))}
             {relevantSteps.length > 0 && (
-              <div data-testid={isLive ? undefined : "turn-archive-timeline"} className="space-y-1">
+              <div data-testid={isLive ? undefined : "turn-archive-timeline"} className="divide-y divide-[var(--surface-border-soft)]">
                 {relevantSteps.map((step) => (
-                  <TurnArchiveStepCard
+                  <TurnActivityStep
                     key={step.id}
                     step={step}
                     language={language}
@@ -2216,7 +2054,7 @@ function AgentContentBlock({
       className={`${isAssistantUpdate ? "mt-3" : "mt-4"} w-full min-w-0 items-start gap-x-3 ${hasReplyCard ? "grid grid-cols-[auto_minmax(0,1fr)]" : "flex"}`}
     >
       {(!hasReplyCard || displaySourceContent.trim() || lastFailedAttempt) && <>
-        <div className="mt-1 flex w-6 flex-shrink-0 items-center justify-center">
+        <div className="chat-agent-avatar mt-1 flex w-6 flex-shrink-0 items-center justify-center">
           <IconLogoM
             className={
               isAssistantUpdate
@@ -2293,108 +2131,6 @@ function resolveTurnConclusionCopyText(turn: any, finalVisibleAgentBlock: any): 
   if (durableAnswer) return durableAnswer;
   return String(turn?.summary || "").trim();
 }
-
-function legacyExecCopyText(text: string): boolean {
-  if (typeof document === "undefined") return false;
-  const previousFocus = document.activeElement as HTMLElement | null;
-  const field = document.createElement("textarea");
-  field.value = text;
-  field.setAttribute("readonly", "");
-  field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
-  document.body.append(field);
-  field.select();
-  try {
-    return document.execCommand("copy");
-  } finally {
-    field.remove();
-    previousFocus?.focus?.({ preventScroll: true });
-  }
-}
-
-const TurnCopyConclusionButton = memo(function TurnCopyConclusionButton({
-  turnId,
-  turnNumber,
-  text,
-  language,
-}: {
-  turnId: string;
-  turnNumber: number;
-  text: string;
-  language: "zh" | "en";
-}) {
-  const [feedback, setFeedback] = useState<"copied" | "failed" | null>(null);
-  const [statusMessage, setStatusMessage] = useState("");
-  const timerRef = useRef<number | null>(null);
-  const lastAnnouncedRef = useRef("");
-
-  useEffect(() => () => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-
-  const report = useCallback((ok: boolean) => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    const baseMessage = ok
-      ? (language === "en" ? "Copied" : "已复制")
-      : (language === "en" ? "Copy failed" : "复制失败");
-    // Append a no-break space when repeating the same announcement so VoiceOver re-announces it.
-    const nextMessage = baseMessage === lastAnnouncedRef.current ? `${baseMessage}\u00A0` : baseMessage;
-    lastAnnouncedRef.current = nextMessage;
-    setFeedback(ok ? "copied" : "failed");
-    setStatusMessage("");
-    window.requestAnimationFrame(() => setStatusMessage(nextMessage));
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      setFeedback(null);
-      setStatusMessage("");
-    }, 1800);
-  }, [language]);
-
-  const handleCopy = useCallback(async () => {
-    if (!text) return;
-    try {
-      if (navigator?.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        report(true);
-        return;
-      }
-      report(legacyExecCopyText(text));
-    } catch {
-      report(legacyExecCopyText(text));
-    }
-  }, [report, text]);
-
-  const idleLabel = language === "en" ? `Copy conclusion for turn ${turnNumber}` : `复制第 ${turnNumber} 轮结论`;
-  const tooltip = feedback === "copied"
-    ? (language === "en" ? "Copied" : "已复制")
-    : feedback === "failed"
-      ? (language === "en" ? "Copy failed" : "复制失败")
-      : (language === "en" ? "Copy conclusion" : "复制结论");
-  const Icon = feedback === "copied" ? IconCheck : feedback === "failed" ? IconInfo : IconCopy;
-
-  return (
-    <span className="inline-flex items-center">
-      <button
-        type="button"
-        data-testid={`turn-copy-${turnId}`}
-        data-copied={feedback === "copied" ? "" : undefined}
-        data-failed={feedback === "failed" ? "" : undefined}
-        title={tooltip}
-        aria-label={feedback ? tooltip : idleLabel}
-        onClick={() => void handleCopy()}
-        className="turn-action-icon-button inline-flex min-h-6 min-w-6 items-center justify-center rounded-md p-1"
-      >
-        <Icon aria-hidden="true" className="h-3.5 w-3.5" />
-      </button>
-      <span role="status" className="sr-only">{statusMessage}</span>
-    </span>
-  );
-});
 
 const TurnTimer = memo(function TurnTimer({
   turnId,
@@ -4732,9 +4468,10 @@ export default function ChatArea({
           return (
             <div data-testid={`turn-actions-${turn.id}`} className="turn-footer-actions mt-2 ml-9 flex items-center gap-1">
               {canCopyTurn && (
-                <TurnCopyConclusionButton
-                  turnId={turn.id}
-                  turnNumber={index + 1}
+                <TurnCopyButton
+                  testId={`turn-copy-${turn.id}`}
+                  title={language === "en" ? "Copy conclusion" : "复制结论"}
+                  label={language === "en" ? `Copy conclusion for turn ${index + 1}` : `复制第 ${index + 1} 轮结论`}
                   text={turnConclusionCopyText}
                   language={language}
                 />

@@ -112,6 +112,7 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
       recoveryRequiresAction,
       clientStopReason: result.clientStopReason,
       toolsClosed: input.toolsClosed,
+      preserveReasoning: !input.reasoningToggle,
     }),
   });
   const recoveryMessages = input.rebuildRetryMessages(recoveryHistoryStart);

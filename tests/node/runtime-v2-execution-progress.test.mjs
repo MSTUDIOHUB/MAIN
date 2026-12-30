@@ -85,6 +85,9 @@ test("a proposed action must earn a receipt in its own batch and attempt", () =>
   for (const extra of [{ failureKind: "not_executed" }, { failureKind: "protocol_invalid" }, { reusedValidationEventId: "pass" }]) {
     assert.equal(productive(state([...calls.slice(0, -1), { ...calls.at(-1), type: "validation.completed", passed: true, ...extra }]), "now"), false);
   }
+  const validatingWrite = state(calls);
+  validatingWrite.phase = "validating";
+  assert.equal(productive(validatingWrite, "now"), false, "unvalidated mutations in validating do not earn reasoning-off reuse");
 });
 
 test("interleaved discoveries do not hide repeated reads or consume the authorization for a real repair read", () => {

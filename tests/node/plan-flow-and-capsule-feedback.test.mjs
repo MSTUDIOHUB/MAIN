@@ -1094,3 +1094,231 @@ test("ordinary workspace Plan with advisory validations seals directly, repairs 
   assert.equal(state.runtimeV2Checkpoints["t-adapt"].aggregate.phase, "reviewing");
   assert.equal(state.activeActionRequest?.kind, "plan_review");
 });
+
+test("providerPlanMessages and requestPlanModel emit opening guidance once on discovery turn 1 without mutating input messages or toolChoice, and omit it under exclusions", async () => {
+  const protocol = load("src/store/runtimeV2/planModelProtocol.ts");
+  const baseMessages = protocol.providerPlanMessages({
+    turn: { userPrompt: "/计划 拆解执行模块重构方案，不改动现有接口" },
+    context: {
+      phaseLanguage: "zh",
+      runWorkspace: "/fixture",
+      turnInputContextSignals: {},
+    },
+    overview: "src/app.ts",
+  });
+  assert.match(
+    String(baseMessages[0]?.content || ""),
+    /At the start of planning \(and on major shifts in direction\), include a brief 1-2 sentence update alongside your native tool call/,
+  );
+
+  let state = {
+    currentTurnId: "t-plan-open",
+    currentSessionId: 1,
+    conversationTurns: [{ id: "t-plan-open", clientSubmissionId: "s-open", userPrompt: "/计划 拆解执行模块重构方案", blockIds: [] }],
+    config: { activeProfile: "local", local: { provider: "OMLX", endpoint: "http://fixture.invalid/v1", model: "fixture-model" }, cloud: {}, cloudServers: [] },
+    planLifecycle: { sessionKey: "/fixture:1", sessionEpoch: "e1" },
+    taskFlow: [],
+    runtimeEvents: [],
+    runtimeV2Checkpoints: {},
+    harnessRunMarker: { sessionKey: "/fixture:1", turnId: "t-plan-open", runId: "r-plan-open", status: "running", startedAt: 1, instanceId: "i1" },
+    _nextTaskId: () => state.taskFlow.length + 1,
+  };
+  const calls = [];
+  let nativeToolsEnabled = true;
+  let runtimeLib;
+  const customLoad = createTsModuleLoader({
+    "@tauri-apps/api/core": { invoke: async () => null },
+    "@tauri-apps/api/event": { listen: async () => () => {} },
+    "@tauri-apps/plugin-dialog": { open: async () => null },
+    "@tauri-apps/plugin-opener": { open: async () => null },
+    "@tauri-apps/plugin-process": { relaunch: async () => {}, exit: async () => {} },
+    "@tauri-apps/plugin-updater": { check: async () => null },
+    "../../lib/streaming": {
+      isStreamOutputLimited: () => false,
+      streamChatCompletion: async (messages, _settings, callbacks, _signal, tools, _maxTokens, options) => {
+        calls.push({
+          messages: messages.map(m => ({ role: m.role, content: String(m.content || "") })),
+          toolChoice: options?.toolChoice ?? null,
+          toolCount: Array.isArray(tools) ? tools.length : 0,
+        });
+        const opening = "我会先查看现有工作区结构与接口约束，再制定分步重构计划。";
+        if (calls.length === 1) {
+          callbacks.onPublicText?.(opening);
+          return {
+            content: opening,
+            toolCalls: [{ id: "read-1", name: "read_file", arguments: JSON.stringify({ path: "src/app.ts" }) }],
+            protocolViolation: null,
+          };
+        }
+        return {
+          content: "",
+          semanticContent: "",
+          toolCalls: [{ id: `read-${calls.length}`, name: "read_file", arguments: JSON.stringify({ path: "src/other.ts" }) }],
+          protocolViolation: null,
+        };
+      },
+    },
+    "../../lib/modelLaneCoordinator": {
+      acquireModelLane: async () => ({ release() {}, markFirstToken() {}, reportFailure() {}, setPressureHandler() {} }),
+    },
+    "../../lib/providerLaneSettings": {
+      deriveBudgetedStreamSettings: () => ({ provider: "fixture", toolProtocol: "auto" }),
+      deriveProviderAdapterCapabilities: () => ({ nativeToolRoundTrip: nativeToolsEnabled, reasoningToggle: false }),
+    },
+    "./checkpointPort": {
+      getRuntimeV2Checkpoint: (_s, owner) => state.runtimeV2Checkpoints[owner.turnId] || null,
+      getRuntimeV2EmergencyTerminalEnvelope: () => null,
+      createRuntimeV2CheckpointPort: () => ({
+        append: async (input) => {
+          const result = runtimeLib.appendRuntimeV2Checkpoint({
+            checkpoint: state.runtimeV2Checkpoints[input.owner.turnId] || null,
+            owner: input.owner,
+            expectedRevision: input.expectedRevision,
+            event: input.event,
+          });
+          state = { ...state, runtimeV2Checkpoints: { ...state.runtimeV2Checkpoints, [input.owner.turnId]: result.checkpoint } };
+          return result;
+        },
+      }),
+    },
+  });
+  runtimeLib = customLoad("src/lib/runtime-v2/index.ts");
+  const { PlanLedger } = customLoad("src/store/runtimeV2/planLedger.ts");
+  const { requestPlanModel } = customLoad("src/store/runtimeV2/planProviderPort.ts");
+  const { createRuntimeV2ProjectionPort } = customLoad("src/store/runtimeV2/projectionPort.ts");
+  const { collectTurnModelFeedbackHistory, buildCapsuleDisplayProjection } = load("src/lib/capsuleModelFeedback.ts");
+
+  const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "e1", clientSubmissionId: "s-open", turnId: "t-plan-open" };
+  const run = { sessionKey: "/fixture:1", sessionEpoch: "e1", turnId: "t-plan-open", runId: "r-plan-open", parentRunId: null, attemptId: "r-plan-open" };
+  const makeLedger = async (seedFreshEvents = true) => {
+    state.runtimeV2Checkpoints[turn.turnId] = null;
+    const checkpointPort = {
+      append: async (input) => {
+        const result = runtimeLib.appendRuntimeV2Checkpoint({
+          checkpoint: state.runtimeV2Checkpoints[input.owner.turnId] || null,
+          owner: input.owner,
+          expectedRevision: input.expectedRevision,
+          event: input.event,
+        });
+        state = { ...state, runtimeV2Checkpoints: { ...state.runtimeV2Checkpoints, [input.owner.turnId]: result.checkpoint } };
+        return result;
+      },
+    };
+    const ledger = new PlanLedger(
+      turn,
+      checkpointPort,
+      createRuntimeV2ProjectionPort({
+        get: () => state,
+        set: (patch) => { state = { ...state, ...(typeof patch === "function" ? patch(state) : patch) }; },
+        nextTaskId: () => state.taskFlow.length + 1,
+        language: "zh",
+        logStoreEvent: () => {},
+      }),
+      null,
+      () => {},
+    );
+    if (seedFreshEvents) {
+      await ledger.append({ type: "turn.admitted", turn, strategy: "plan", objective: "/计划 拆解执行模块重构方案", constraints: [], acceptanceCriteria: [] });
+      await ledger.append({ type: "run.started", run, phase: "planning" });
+    }
+    return ledger;
+  };
+  const context = {
+    turnId: turn.turnId,
+    uiDisplayTurnId: turn.turnId,
+    runWorkspace: "/fixture",
+    runScopeKey: "/fixture",
+    runSessionKey: turn.sessionKey,
+    runSessionEpoch: turn.sessionEpoch,
+    runSessionId: 1,
+    harnessRunId: run.runId,
+    phaseLanguage: "zh",
+    abortCtrl: new AbortController(),
+    turnInputContextSignals: { subagentPreference: "unspecified", subagentRequirement: "optional", attachedFilePaths: [] },
+    runtimeContextBudget: { contextLimit: 32768, outputBudget: 4096, inputBudget: 28672, readWindowChars: 16000 },
+  };
+  const commonRequest = (ledger, overrides = {}) => requestPlanModel({
+    get: () => state,
+    context,
+    ledger,
+    run,
+    messages: [...baseMessages],
+    deadlineAt: Date.now() + 60_000,
+    stage: "discovery",
+    evidence: [],
+    evidenceContents: new Map(),
+    collaboration: { collaborationAllowed: false, remainingSubagentCapacity: 0, activeSubagents: [] },
+    submissionRepairPending: false,
+    logStoreEvent: () => {},
+    ...overrides,
+  });
+
+  // Round 1 discovery: appends tail opening prompt without mutating input messages with the ephemeral system note or flipping toolChoice.
+  const ledger = await makeLedger();
+  const discoveryMessages = [...baseMessages];
+  const initialLength = discoveryMessages.length;
+  const res1 = await commonRequest(ledger, { messages: discoveryMessages });
+  assert.equal(discoveryMessages.length, initialLength + 1);
+  assert.equal(discoveryMessages.at(-1).role, "assistant");
+  assert.equal(
+    discoveryMessages.some(m => m.role === "system" && String(m.content).includes("At the start of planning, briefly state in 1-2 sentences")),
+    false,
+    "ephemeral opening prompt must not mutate canonical messages",
+  );
+  assert.equal(calls[0].toolChoice, "required");
+  assert.match(calls[0].messages.at(-1).content, /At the start of planning, briefly state in 1-2 sentences alongside your first native tool call/);
+  assert.equal(res1.commentary, "我会先查看现有工作区结构与接口约束，再制定分步重构计划。");
+
+  // Verify Capsule surfaces the Plan opening commentary as primary feedback during turn 1 and preserves it in feedbackHistory after silent turn 2.
+  const feedbackAfterTurn1 = collectTurnModelFeedbackHistory({
+    blocks: state.taskFlow,
+    displayTurnId: turn.turnId,
+    logicalTurnId: turn.turnId,
+    sessionKey: turn.sessionKey,
+    aggregate: ledger.snapshot(),
+  });
+  assert.equal(feedbackAfterTurn1.length, 1);
+  assert.equal(feedbackAfterTurn1[0].content, "我会先查看现有工作区结构与接口约束，再制定分步重构计划。");
+  assert.equal(
+    buildCapsuleDisplayProjection({
+      feedbackHistory: feedbackAfterTurn1,
+      hasActionKind: false,
+      hasRunningTool: true,
+      baseActivityLine: { title: "正在读取", target: "src/app.ts" },
+      statusLabel: "规划中",
+    }).primaryFeedback?.content,
+    "我会先查看现有工作区结构与接口约束，再制定分步重构计划。",
+  );
+
+  // Round 2 discovery: opening prompt is omitted after round 1 settled.
+  await commonRequest(ledger, { messages: discoveryMessages });
+  assert.doesNotMatch(calls[1].messages.at(-1).content, /At the start of planning, briefly state in 1-2 sentences/);
+  const feedbackAfterTurn2 = collectTurnModelFeedbackHistory({
+    blocks: state.taskFlow,
+    displayTurnId: turn.turnId,
+    logicalTurnId: turn.turnId,
+    sessionKey: turn.sessionKey,
+    aggregate: ledger.snapshot(),
+  });
+  assert.equal(feedbackAfterTurn2.length, 1);
+  assert.equal(feedbackAfterTurn2[0].historyOnly, true);
+
+  // Exclusions on fresh ledgers: structuredResponse, textEnvelope, submissionRepairPending, compactRecovery, validationRepair, requiredSpawn.
+  const hasOpeningPrompt = (msgs) => msgs.some(m => m.content.includes("At the start of planning, briefly state in 1-2 sentences"));
+  for (const [label, setup] of [
+    ["structuredResponse", { stage: "synthesis", transport: "structured_response" }],
+    ["submissionRepairPending", { submissionRepairPending: true }],
+    ["compactRecovery", { stage: "synthesis", compactRecovery: true }],
+    ["validationRepair", { validationRepair: { candidate: {}, feedback: "fix", rejectedCommands: [] } }],
+    ["requiredSpawn", { collaboration: { collaborationRequired: true, collaborationRequirementMet: false, collaborationAllowed: true, remainingSubagentCapacity: 1, activeSubagents: [] } }],
+    ["textEnvelope", { customBefore: () => { nativeToolsEnabled = false; }, customAfter: () => { nativeToolsEnabled = true; } }],
+  ]) {
+    const freshLedger = await makeLedger();
+    setup.customBefore?.();
+    const beforeCalls = calls.length;
+    await commonRequest(freshLedger, setup).catch(() => {});
+    setup.customAfter?.();
+    assert.equal(calls.length, beforeCalls + 1, `${label} should invoke streamChatCompletion`);
+    assert.equal(hasOpeningPrompt(calls[beforeCalls].messages), false, `${label} must omit opening prompt`);
+  }
+});

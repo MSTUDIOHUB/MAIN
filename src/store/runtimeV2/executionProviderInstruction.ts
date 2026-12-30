@@ -72,6 +72,7 @@ export function providerModeInstruction(
     readonly checklistGuidance?: string;
     readonly commandOperation?: boolean;
     readonly priorActionBlocked?: boolean;
+    readonly openingProgressDue?: boolean;
     readonly milestoneProgressDue?: boolean;
     readonly validationOutcome?: string;
     readonly documentReadbackTargets?: readonly string[];
@@ -315,6 +316,9 @@ export function providerModeInstruction(
       mode === "analyze" && toolSurface.hasProjectSkeleton
         ? "For a broad review, use get_project_skeleton with detail:symbols to locate modules, then read the relevant symbols or line ranges to substantiate findings."
         : "",
+      mode === "analyze" && toolSurface.openingProgressDue && !recoveryGuidance
+        ? "If you need read-only tools before answering, include a brief 1-2 sentence opening alongside your first native tool call stating your understanding of the goal, key scope or constraints, and what you will inspect first. If existing evidence already covers the full request, answer directly; do not send a separate progress-only reply."
+        : "",
       recoveryGuidance,
       mode === "analyze" ? toolSurface.turnTasksAnchor : "",
       mode === "analyze" ? collaborationStatus : "",
@@ -417,6 +421,8 @@ export function providerModeInstruction(
     (mode === "execute" || mode === "validate") && !toolSurface.validationOutcome
       ? toolSurface.priorActionBlocked || toolSurface.validationCorrectionActive || recoveryStage === "alternative"
         ? "For a significant blocker or change of approach, briefly explain the observed issue and next step to the user alongside your next native tool call. Share only new facts; do not repeat earlier updates, narrate simple reads or commands, or send separate progress-only replies."
+        : mode === "execute" && toolSurface.openingProgressDue && !recoveryPressure
+          ? "At the start of execution, briefly state in 1-2 sentences alongside your first native tool call your understanding of the goal, key boundaries or exclusions, and your immediate first step and plan. Do not claim anything is already done, and do not send a separate progress-only reply."
         : toolSurface.milestoneProgressDue
           ? "At this phase transition or milestone, briefly state in 1-2 sentences what was completed or found and what comes next alongside your next native tool call. Do not narrate simple reads or commands, do not repeat earlier updates, and do not send separate progress-only replies."
           : ""

@@ -34,7 +34,8 @@ export function hasProductiveAction(state: TurnAggregateV1, commandKey: string):
         e.result.toolCalls.some(call => calls.has(call.id));
     }
     if ((e.type === "tool.completed" && e.receiptOrigin !== "replayed" && e.status === "succeeded" &&
-        !isRuntimeV2UnexecutedToolReceipt(e)) ||
+        !isRuntimeV2UnexecutedToolReceipt(e) &&
+        !(state.phase === "validating" && e.effectKind === "workspace_change")) ||
         (e.type === "validation.completed" && hasRuntimeV2ValidationVerdict(e) && e.passed && !e.failureKind)) {
       receipts.set(e.idempotencyKey, e.sequence);
     }

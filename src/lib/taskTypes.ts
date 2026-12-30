@@ -117,6 +117,8 @@ export type TaskBlock =
       toolStatus: "pending" | "executed" | "rejected" | "running" | "failed";
       /** Canonical outcome, distinct from compatibility lifecycle status. */
       toolOutcome?: "not_executed" | "blocked" | "failed" | "succeeded";
+      /** Display-safe reason, without the status or raw diagnostic payload. */
+      toolIssueSummary?: string;
       /** Original receipt details; visible only after an explicit debug disclosure. */
       diagnosticDetails?: string;
       toolCallId?: string;

@@ -163,6 +163,8 @@ export interface RuntimeV2LiveExecutionState {
   reasoningObservationScope?: string;
   reasoningCost?: import("./executionReasoningCost").ReasoningCost;
   reasoningSample?: import("./executionReasoningCost").ReasoningSample;
+  /** Process-local exponential moving average of observed local decode speed (tokens/s). */
+  observedLocalDecodeTokensPerSec?: number;
   /** Consecutive reasoning-only output truncations in this scope. */
   consecutiveReasoningTruncations: number;
   /** Latest non-empty tool schema array sent during execute/validate so

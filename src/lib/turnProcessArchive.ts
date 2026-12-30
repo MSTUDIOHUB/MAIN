@@ -3,6 +3,7 @@ import {
   deriveToolIntentSummary,
   deriveToolPhase,
   getToolPresentationLabel,
+  isShellCommandTool,
   type ToolPresentationLanguage,
 } from "./toolPresentation";
 import type { ProgressNarrationPhase } from "./progressNarration";
@@ -475,6 +476,8 @@ function makeTargetSummary(targets: string[], language: ToolPresentationLanguage
 }
 
 function compactActivityTargetForTitle(target: string, toolName = ""): string {
+  // A command is not a path. Its last slash may be in a redirect or a script.
+  if (isShellCommandTool(toolName)) return compactLine(target, 80);
   const normalized = String(target || "").replace(/[\\/]+$/g, "").trim();
   if (!normalized) return "";
   if (toolName === "grep_search" || toolName === "glob_search" || toolName.startsWith("repo_map_")) {
@@ -662,7 +665,7 @@ function classifyToolActivityKind(
     if (isExploringToolName(toolName)) return "exploring";
     if (status === "failed") {
       if (toolName === "browser_evaluate") return "browser";
-      if (toolName === "computer_use" || toolName === "execute_command" || toolName === "run_command" || toolName === "send_pty_input" || TERMINAL_READ_TOOL_NAMES.has(toolName)) {
+      if (toolName === "computer_use" || isShellCommandTool(toolName) || toolName === "send_pty_input" || TERMINAL_READ_TOOL_NAMES.has(toolName)) {
         return "command";
       }
       return "message";
@@ -673,7 +676,7 @@ function classifyToolActivityKind(
   if (toolName === "browser_evaluate") return "browser";
   if (toolName === "computer_use") return "command";
   if (EDIT_ACTIVITY_TOOL_NAMES.has(toolName)) return "edit";
-  if (toolName === "execute_command" || toolName === "run_command" || toolName === "send_pty_input" || TERMINAL_READ_TOOL_NAMES.has(toolName)) {
+  if (isShellCommandTool(toolName) || toolName === "send_pty_input" || TERMINAL_READ_TOOL_NAMES.has(toolName)) {
     return "command";
   }
   return "message";
@@ -996,9 +999,28 @@ function makeActivitySummary(activity: Pick<ActivityCell, "kind" | "targets" | "
   return targetSummary;
 }
 
+export function commandActivityLabel(status: TurnArchiveStepStatus, count: number, language: ToolPresentationLanguage) {
+  const zh = language === "zh";
+  if (status === "failed") return zh ? "命令执行失败" : "Command failed";
+  if (status === "blocked") return zh ? "命令被阻止" : "Command blocked";
+  if (status === "rejected") return zh ? "命令已拒绝" : "Command rejected";
+  if (status === "not_executed") return zh ? "命令未执行" : "Command not executed";
+  const verb = activityVerb("command", status, language);
+  if (count === 1) return status === "running" ? verb : zh ? "已运行命令" : "Ran command";
+  if (status === "running") return zh ? `正在运行命令（共 ${count} 条）` : `Running commands (${count} total)`;
+  return zh ? `已运行 ${count} 条命令` : `Ran ${count} commands`;
+}
+
 function makeActivityTitle(activity: Pick<ActivityCell, "kind" | "status" | "metrics"> & { items?: any[] }, language: ToolPresentationLanguage): string {
   const verb = activityVerb(activity.kind, activity.status, language);
   const metrics = activity.metrics;
+  if (activity.kind === "command") {
+    const tools = activity.items?.filter(isToolBlock);
+    if (tools?.length && tools.every(tool => isShellCommandTool(getSemanticToolName(tool)))) {
+      const label = commandActivityLabel(activity.status, tools.length, language);
+      return tools.length === 1 && tools[0].target ? `${label} · ${compactLine(tools[0].target, 80)}` : label;
+    }
+  }
   const actionSummary = activity.items ? makeActivityActionSummary(activity.items, language) : "";
   if (actionSummary) {
     if (activity.kind === "exploring") {

@@ -779,3 +779,61 @@ test("a focused task cannot erase a blocker or inflate the completion bar", () =
   assert.equal(allApplied.progressPercent, 0);
   assert.equal(allApplied.overallStatus, "applied");
 });
+
+test("validateRuntimeV2TurnTasksSubmission omits clean external absolute paths on non-change steps while keeping change and traversal boundaries strict", () => {
+  const mixedInspect = validateRuntimeV2TurnTasksSubmission({
+    tasks: [{
+      id: "t1",
+      title: "Inspect workspace and external timeline",
+      kind: "inspect",
+      status: "completed",
+      targets: ["src/helpers.ts", "/Users/someone/PodCraftProjects/proj/project.timeline.json"],
+    }],
+  }, { workspaceRoot: "/workspace/repo" });
+  assert.equal(mixedInspect.ok, true);
+  assert.deepEqual(mixedInspect.tasks[0].targets, ["src/helpers.ts"]);
+
+  const externalOnlyInspect = validateRuntimeV2TurnTasksSubmission({
+    tasks: [{
+      id: "t1",
+      title: "Inspect external artifact",
+      kind: "inspect",
+      status: "completed",
+      targets: ["/Users/someone/PodCraftProjects/proj/project.timeline.json"],
+    }],
+  }, { workspaceRoot: "/workspace/repo" });
+  assert.equal(externalOnlyInspect.ok, true);
+  assert.equal(externalOnlyInspect.tasks[0].targets, undefined);
+
+  const inWorkspaceAbs = validateRuntimeV2TurnTasksSubmission({
+    tasks: [{
+      id: "t1",
+      title: "Edit file",
+      kind: "change",
+      status: "in_progress",
+      targets: ["/workspace/repo/src/helpers.ts"],
+    }],
+  }, { workspaceRoot: "/workspace/repo" });
+  assert.equal(inWorkspaceAbs.ok, true);
+  assert.deepEqual(inWorkspaceAbs.tasks[0].targets, ["src/helpers.ts"]);
+
+  assert.equal(validateRuntimeV2TurnTasksSubmission({
+    tasks: [{
+      id: "t1",
+      title: "Edit external",
+      kind: "change",
+      status: "in_progress",
+      targets: ["/Users/someone/external.ts"],
+    }],
+  }, { workspaceRoot: "/workspace/repo" }).ok, false);
+
+  assert.equal(validateRuntimeV2TurnTasksSubmission({
+    tasks: [{
+      id: "t1",
+      title: "Traversal",
+      kind: "inspect",
+      status: "completed",
+      targets: ["/Users/someone/../secret.json"],
+    }],
+  }, { workspaceRoot: "/workspace/repo" }).ok, false);
+});

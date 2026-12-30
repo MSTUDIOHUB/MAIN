@@ -281,6 +281,7 @@ export function providerPlanMessages(input: {
         `Respond in: ${language}`,
         buildRuntimeLanguageDirective(input.context.phaseLanguage),
         "You are in Plan Mode. Read the request, inspect the relevant project facts, settle material choices, and then draft a reviewable plan.",
+        "At the start of planning (and on major shifts in direction), include a brief 1-2 sentence update alongside your native tool call stating your understanding of the goal, key scope/constraints, and what you will inspect or clarify first; never narrate routine reads or send a separate text-only progress reply.",
         input.context.planInterviewMode === "grill_then_plan" ? REQUIRED_PLAN_INTERVIEW_GUIDANCE : "",
         (input.context.planPurpose || input.context.sourcePlanDraft || input.context.planInterviewMode === "grill_then_plan" ||
           input.context.allowVoluntaryPlanQuestions) && PLAN_CLARIFICATION_GUIDANCE,
