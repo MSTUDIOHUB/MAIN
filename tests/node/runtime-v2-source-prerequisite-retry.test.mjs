@@ -15,7 +15,16 @@ function fixture() {
   const files = new Map([["target.txt", "before\n"], ["other.txt", "unrelated\n"]]);
   const effects = [];
   const load = createTsModuleLoader({
-    "../../lib/streaming": { isStreamOutputLimited: () => false, streamChatCompletion: async () => ({ content: "", toolCalls: [{ id: "wire-call", name: reply.name, arguments: JSON.stringify(reply.arguments) }], usage: {}, protocolViolation: null }) },
+    "../../lib/streaming": {
+      isLocalProfile: () => true,
+      isStreamOutputLimited: () => false,
+      streamChatCompletion: async () => ({
+        content: "",
+        toolCalls: [{ id: "wire-call", name: reply.name, arguments: JSON.stringify(reply.arguments) }],
+        usage: {},
+        protocolViolation: null,
+      }),
+    },
     "../../lib/providerLaneSettings": {
       deriveBudgetedStreamSettings: () => ({ provider: "OMLX", apiProtocol: "openai", toolProtocol: "native", model: "fixture", contextLimit: 32768 }),
       deriveProviderAdapterCapabilities: () => ({ nativeToolRoundTrip: true, reasoningToggle: false }),
