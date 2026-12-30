@@ -188,7 +188,7 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin main -- eval
 
 ### 仅在核查 macOS 安装版时使用
 
-`node scripts/verify-install-native-app.mjs` **会替换已安装的 MAIN.app**。仅在安装属于本次任务时执行，并先退出 MAIN。脚本构建本机测试包，验证前端及 Brotli 资产已嵌入可执行文件，执行 ad-hoc 签名并验签。旧包备份至 `~/Library/Application Support/MAIN/App Backups/<timestamp>/`，新包经暂存后整包替换。脚本不调整版本、不启动应用。
+`node scripts/verify-install-native-app.mjs` **会替换已安装的 MAIN.app**。仅在安装属于本次任务时执行，并先退出 MAIN。脚本构建本机测试包，验证前端及 Brotli 资产已嵌入可执行文件，执行 ad-hoc 签名并验签。默认将旧包备份至 `~/Library/Application Support/MAIN/App Backups/<timestamp>/`。传入 `--no-backup` 可跳过备份，替换时仅临时移走旧包用于失败回滚，验证成功后清除。脚本不调整版本、不启动应用。
 
 已有成功 manifest 时，可用 `node scripts/verify-install-native-app.mjs --verify-only` 只读核对源码指纹、嵌入资产、签名和构建包与安装包的文件树哈希。默认 manifest 为 `test-results/native-app-install/build-manifest.json`，可用 `--manifest` 指定另一个路径。构建时若源文件变更，安装会中止。
 
