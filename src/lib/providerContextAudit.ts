@@ -11,6 +11,10 @@ export interface ProviderContextAudit {
   readonly commandKey: string;
   readonly lane: "main" | "plan" | "child";
   readonly compacted?: boolean;
+  readonly disposition?: string;
+  readonly attempt?: "initial" | "reasoning_retry" | "input_retry" | "transport_retry";
+  readonly laneWaitMs?: number;
+  readonly attemptId?: string;
   readonly sections?: () => ContextSections;
   readonly isMcpTool?: (name: string) => boolean;
   readonly log: (event: string, data: Record<string, unknown>) => void;
@@ -31,6 +35,29 @@ interface RequestShape {
   readonly messages: readonly string[];
   readonly tools: readonly string[];
   readonly options: string;
+}
+
+export interface ProviderDispatchTiming {
+  firstModelMs?: number;
+  firstChunkMs?: number;
+  firstToolMs?: number;
+  firstTextMs?: number;
+  reasoningBudgetMs?: number;
+  requestTimeoutMs?: number;
+  outcome?: "returned" | "retry" | "failed" | "aborted" | "client_stop";
+  stopReason?: "reasoning_char_limit" | "reasoning_only_timeout" | "reasoning_repetition" | "action_char_limit";
+}
+
+function dispatchTimingFields(timing?: ProviderDispatchTiming) {
+  if (!timing) return {};
+  const { firstModelMs, firstChunkMs, firstToolMs, firstTextMs, reasoningBudgetMs, requestTimeoutMs } = timing;
+  const durations = { firstModelMs, firstChunkMs, firstToolMs, firstTextMs, reasoningBudgetMs, requestTimeoutMs };
+  const { outcome, stopReason } = timing;
+  return {
+    ...Object.fromEntries(Object.entries(durations).filter(([, value]) => value != null && Number.isFinite(value) && value >= 0)),
+    ...(outcome && ["returned", "retry", "failed", "aborted", "client_stop"].includes(outcome) && { outcome }),
+    ...(stopReason && ["reasoning_char_limit", "reasoning_only_timeout", "reasoning_repetition", "action_char_limit"].includes(stopReason) && { stopReason }),
+  };
 }
 
 const previousRequests = new Map<string, RequestShape>();
@@ -142,9 +169,9 @@ export function beginProviderContextAudit(
   url: string,
   protocol: ProviderContextAuditProtocol,
   streamId?: string,
-): (usage?: ProviderTokenUsage, result?: { toolCalls: readonly { name: string }[] }) => void {
+  dispatchedAt = Date.now(),
+): (usage?: ProviderTokenUsage, result?: { toolCalls: readonly { name: string }[] }, timing?: ProviderDispatchTiming) => void {
   const dispatchSequence = ++sequence;
-  const dispatchedAt = Date.now();
   const promptBody = protocol === "gemini" && "request" in body ? record(body.request) : body;
   const { messages, input, contents, system, instructions, systemInstruction, tools, ...settings } = promptBody;
   const history = array(messages ?? input ?? contents);
@@ -171,9 +198,10 @@ export function beginProviderContextAudit(
     messages: history.map(digest), tools: schemaEntries.map(([, schema]) => digest(schema)),
     options: digest(settings),
   };
-  const previous = previousRequests.get(audit.runId);
-  previousRequests.delete(audit.runId);
-  previousRequests.set(audit.runId, shape);
+  const scope = JSON.stringify([audit.turnId, audit.runId, audit.attemptId]);
+  const previous = previousRequests.get(scope);
+  previousRequests.delete(scope);
+  previousRequests.set(scope, shape);
   if (previousRequests.size > 64) previousRequests.delete(previousRequests.keys().next().value!);
 
   const prefixChanges: PrefixChange[] = [];
@@ -185,14 +213,21 @@ export function beginProviderContextAudit(
     if (!sameItems(previous.tools, shape.tools)) {
       prefixChanges.push(sameItems([...previous.tools].sort(), [...shape.tools].sort()) ? "tool_order" : "tool_schema");
     }
-    if (audit.compacted || shape.messages.length < previous.messages.length) prefixChanges.push("compaction");
+    // A shorter wire history or an already shortened sticky prefix does
+    // not imply that the decision workset was rebuilt on this dispatch.
+    if (audit.compacted) prefixChanges.push("compaction");
     if (previous.system !== shape.system) prefixChanges.push("system_context");
     commonMessageCount = 0;
     while (commonMessageCount < Math.min(previous.messages.length, shape.messages.length) &&
         previous.messages[commonMessageCount] === shape.messages[commonMessageCount]) commonMessageCount++;
+    // A pure trim has no changed message inside the shared span.
     if (commonMessageCount < Math.min(previous.messages.length, shape.messages.length)) prefixChanges.push("message_history");
     if (previous.options !== shape.options) prefixChanges.push("request_options");
   }
+  const historyChange = !previous ? "initial" :
+    commonMessageCount! < Math.min(previous.messages.length, shape.messages.length) ? "rewrite" :
+    shape.messages.length > previous.messages.length ? "append" :
+    shape.messages.length < previous.messages.length ? "trim" : "identical";
 
   const estimatedInputTokens = estimatePromptTokens({ messages, input, contents, system, instructions, systemInstruction, tools });
   const sections = audit.sections?.();
@@ -211,10 +246,14 @@ export function beginProviderContextAudit(
     schemaVersion: 1, ...identity, dispatchedAt, streamId: streamId ?? null,
     parentRunId: audit.parentRunId ?? null, commandKey: audit.commandKey, lane: audit.lane, protocol,
     previousDispatchSequence: previous?.dispatchSequence ?? null, prefixChanges, commonMessageCount,
+    historyChange,
+    ...(historyChange === "rewrite" || historyChange === "trim" ? { firstChangedMessageIndex: commonMessageCount } : {}),
+    ...(audit.disposition && { disposition: audit.disposition }),
+    ...(audit.attempt && { attempt: audit.attempt }),
     messageCount: history.length, toolCount: toolEntries.length, estimatedInputTokens, estimates,
     mcpSchemaCount: textCatalog.incomplete ? null : mcpSchemas.length,
   });
-  return (usage, result) => {
+  return (usage, result, timing) => {
     const inputTokens = tokenCount(usage?.inputTokens) ?? null;
     const cached = tokenCount(usage?.cachedInputTokens);
     const cachedInputTokens = inputTokens !== null && cached !== undefined && cached <= inputTokens ? cached : null;
@@ -226,7 +265,9 @@ export function beginProviderContextAudit(
       estimatedMcpTokensWithoutCall: textCatalog.incomplete ? null : schemasWithoutCall?.reduce((sum, schema) => sum + schema.estimatedTokens, 0) ?? null,
       inputTokens, cachedInputTokens, outputTokens: tokenCount(usage?.outputTokens) ?? null,
       uncachedInputTokens: inputTokens !== null && cachedInputTokens !== null ? inputTokens - cachedInputTokens : null,
-      elapsedMs: Date.now() - dispatchedAt, responseObserved: !!result,
+      elapsedMs: Math.max(0, Date.now() - dispatchedAt), responseObserved: !!result,
+      ...(audit.laneWaitMs !== undefined && { laneWaitMs: audit.laneWaitMs }),
+      ...dispatchTimingFields(timing),
     });
   };
 }

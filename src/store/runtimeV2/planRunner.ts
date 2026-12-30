@@ -83,6 +83,7 @@ export async function runSubmitRuntimeV2Plan(
     let stage: PlanModelStage = initialLifecycle.submissionRepairPending || priorPayload.stage === "synthesis" ||
       restoreBoundedOutput || (focusedRevision && !priorRequest) ? "synthesis" : "discovery";
     let compactRecoveryStarted = priorPayload.compactRecovery === true || restoreBoundedOutput;
+    let retryAfterReasoningTimeout = false;
     let synthesisRecoveryCount = compactRecoveryStarted ? 1 : 0;
     let { transport: synthesisTransport, explicitFallback } =
       restorePlanSynthesisTransport(priorEvents, priorRequest, compactRecoveryStarted, restoreBoundedOutput);
@@ -231,6 +232,10 @@ export async function runSubmitRuntimeV2Plan(
         if (!recoveredResponse && !await waitForPlanProviderRetry({ aggregate: ledger.snapshot()!, deadlineAt,
           recoveryStartedAt: recovery?.startedAt, signal: input.context.abortCtrl.signal })) continue;
         if (!recoveredResponse) input = withRuntimeV2BudgetSnapshot(input);
+        // A compact transcript can remain in use for multiple requests.
+        // Only the immediate live timeout recovery may adjust effort.
+        const timeoutRetry = retryAfterReasoningTimeout;
+        retryAfterReasoningTimeout = false;
         response = recoveredResponse ? { ...recoveredResponse,
           advertisedToolNames: recoveredResponse.toolCalls.map(call => call.name), transport: effectiveTransport,
         } : await requestPlanModel({
@@ -247,6 +252,7 @@ export async function runSubmitRuntimeV2Plan(
           focusedRevision,
           submissionRepairPending,
           compactRecovery,
+          retryAfterReasoningTimeout: timeoutRetry,
           transport: effectiveTransport,
           explicitFallback,
           repetitionFallback: !validationRepair && repetition?.kind === "alternate",
@@ -403,6 +409,7 @@ export async function runSubmitRuntimeV2Plan(
           // keeping authorized reads and submission on the normal tool lane.
           stage = "synthesis";
           compactRecoveryStarted = true;
+          retryAfterReasoningTimeout = response.reasoningTimedOut === true;
           synthesisTransport = "native_tool";
           continue;
         }

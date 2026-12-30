@@ -61,6 +61,7 @@ export const INTENT_DECISION_INSTRUCTIONS = [
   "第二步判断是否要求立即操作工作台本身。询问用法、讨论、引用、举例、禁止操作、要求修改项目源代码、一般工作都必须返回 mainOperations=[]。只有明确指令才列出 mainOperations，每项选择一个 operation，可以是 " + MAIN_OPERATION_INTENTS.join(", ") + "。",
   "新建会话只用 new_session。先判断用户是否交给新会话具体工作。如果有，读文件、检查、回答问题用 mode=analyze，修改或执行命令用 mode=execute，要求结果或汇报则 waitForResult=true。同样适用于 send_workspace_session_message。若只是新建、命名或切过去，mode=empty。与新会话或分派无关的操作 mode=none。无关的布尔值均为 false。仅引用当前请求 source=currentRequest。",
   "用户没有明确禁止时 forbiddenCapabilities=[]。没有明确要求先问时 approvalRequiredCapabilities=[]。禁止或要求确认的能力必须由原文支持。",
+  '仅在对话内制作可下载的像素精灵、SVG、文本或数据文件，用 answerFormat="artifact"、workType="implement"、requiredCapabilities=[]。修改项目、保存到本机路径仍需 workspace_write。',
 ].join("\n");
 
 // A child with a bound request has no workbench controls. Only its own

@@ -1,23 +1,26 @@
 // @ts-nocheck
 import { useUnityEditorReconnect } from "./useUnityEditorReconnect";
-import { AUTO_CHAT_WIDTH_PERCENT, normalizeChatWidth } from "../lib/chatLayout";
+import TurnOutputs from "./TurnOutputs";
+import { BookmarkList, ReplyActions, TurnTiming, turnTag, useTurnBookmarks } from "./TurnActions";
+import { normalizeChatWidth } from "../lib/chatLayout";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconCopy, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconTerminal, IconGuide, IconQueue, IconRecall } from "./Icons";
+import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconSidebar, IconCode, IconCanvas, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconTerminal, IconGuide, IconQueue, IconRecall } from "./Icons";
 import { collectNonForkableTurnIds, isForkableCompletedTurn } from "../lib/sessionFork";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { SessionCollaborationActions } from "./SessionCollaborationActions";
-import { remainingChangeTask } from "../lib/sessionCollaboration";
-import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
+import { renderCompactMarkdownInline } from "./compactMarkdown";
 import { type ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
+import { TurnCopyButton } from "./TurnCopyButton";
+import { TurnActivityStep } from "./TurnActivityStep";
 import { renderChatFileReferences } from "./ChatFileLink";
 import Composer from "./Composer";
 import InterruptedMessage from "./InterruptedMessage";
 import { isInterruptedMessage } from "../store/interruptedMessage";
 import JobListCard from "./JobListCard";
-import MarkdownRenderer from "./MarkdownRenderer";
+import MarkdownRenderer, { SqlDraftContext } from "./MarkdownRenderer";
 import StreamingCursor from "./StreamingCursor";
 import ExecutionCapsule from "./ExecutionCapsule";
 import TurnChangeEntry from "./TurnChangeEntry";
@@ -53,7 +56,8 @@ import {
   normalizeThoughtSummaryForCompare,
 } from "../lib/thoughtDisplay";
 import { deriveTurnProgressItems } from "../lib/turnProgress";
-import { useAppStore } from "../store/useAppStore";
+import { logStoreEvent, useAppStore } from "../store/useAppStore";
+import { capsuleFeedbackDiagnostic } from "../lib/capsuleFeedbackDiagnostic";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
 import { turnValidationSummary as summarizeTurnChecks, type TurnValidationSummary } from "../lib/chat/turnValidationSummary";
@@ -62,6 +66,7 @@ import { deriveRuntimeV2TurnTasks, normalizeRuntimeV2Checkpoint } from "../lib/r
 import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../lib/runtime-v2/interimCommentary";
 import { hasRuntimeV2UnityProjectFragment } from "../lib/runtime-v2/unityCompilation";
 import { runtimeV2CompletedTurnElapsedSeconds } from "../lib/runtime-v2/terminal";
+import { turnPermissionWaitMs } from "../lib/runtime-v2/turnTiming";
 import {
   deriveTurnElapsedSeconds,
   resolveTurnRunTimeWindow,
@@ -70,7 +75,7 @@ import { buildPlanTaskEvidenceAudit, deriveRuntimeOutcomeVisibleStatus, deriveVi
 import { resolveConversationTurnIntent } from "../lib/runIntent";
 import { formatPlanExecutionProgressSnapshot, summarizePlanExecutionProgressSnapshot } from "../lib/planExecutionRecovery";
 import { type ChatOperationCluster } from "../lib/toolUiGrouping";
-import { buildLiveTurnProcessTimelineModel, buildTurnProcessArchiveModel, summarizeTurnActivityIssues, type TurnArchiveStep } from "../lib/turnProcessArchive";
+import { buildLiveTurnProcessTimelineModel, buildTurnProcessArchiveModel, summarizeTurnActivityIssues } from "../lib/turnProcessArchive";
 import { getChatFeedbackStatusCopy, normalizeChatFeedbackStatus } from "../lib/chatFeedback";
 import { getMentionPillLabel, type UserContextItem } from "../lib/userContextItems";
 import { AGENT_CONTENT_PREVIEW_CHARS, STREAMING_AGENT_CONTENT_PREVIEW_CHARS, formatTokenCount, getDisplayAgentContent } from "../lib/chat/chatContentPreview";
@@ -140,6 +145,8 @@ import {
 } from "../lib/capsuleModelFeedback";
 import { describeCapsuleToolActivity } from "../lib/capsuleToolActivity";
 import CapsuleActivityPopover, { CapsuleActivityText } from "./CapsuleActivityPopover";
+import { CapsuleReasoningStatus, LocalReasoningDetails } from "./CapsuleReasoning";
+import { capsuleReasoningSources } from "./capsuleReasoningSources";
 import { resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import UserQuestionAnswerHistory, { UserQuestionAnswerCard } from "./UserQuestionAnswerHistory";
 import { buildUserQuestionHistory, collectPausedQuestionnaireRequestIds } from "../lib/userQuestionHistory";
@@ -1117,7 +1124,7 @@ function TurnChangesCard({
     (validationSummary?.level === "pending" && !stages?.some(stage => stage.status === "unverified"));
   const font = chatFontSize ? getTurnProcessFontStyle(chatFontSize) : undefined;
   if (entries.length === 0) return verification && (
-    <div className="turn-process-font-scope ml-9" style={font}>{verification}</div>
+    <div className="turn-process-font-scope w-full min-w-0" style={font}>{verification}</div>
   );
 
   const headerText = language === "zh"
@@ -1130,7 +1137,8 @@ function TurnChangesCard({
 
   return (
     <div
-      className="turn-process-font-scope ml-9 rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)] px-3.5 py-2.5"
+      data-testid="turn-changes-card"
+      className="turn-process-font-scope w-full min-w-0 rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)] px-3.5 py-2.5"
       style={font}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1562,29 +1570,6 @@ function ChatOperationClusterBlock({
   );
 }
 
-function getArchiveStepLabel(step: TurnArchiveStep, language: "zh" | "en") {
-  if (step.activity?.label) return step.activity.label;
-  if (step.phase?.title) return step.phase.title;
-  if (language === "en") {
-    if (step.kind === "message") return "Model note";
-    if (step.kind === "discover") return "Scope";
-    if (step.kind === "inspect") return "Context";
-    if (step.kind === "edit") return "Edit";
-    if (step.kind === "verify") return "Verify";
-    if (step.kind === "command") return "Command";
-    if (step.kind === "blocked") return step.status === "rejected" ? "Rejected" : "Blocked";
-    return "Process";
-  }
-  if (step.kind === "message") return "模型说明";
-  if (step.kind === "discover") return "定位范围";
-  if (step.kind === "inspect") return "收集上下文";
-  if (step.kind === "edit") return "实施修改";
-  if (step.kind === "verify") return "运行验证";
-  if (step.kind === "command") return "执行命令";
-  if (step.kind === "blocked") return step.status === "rejected" ? "已拒绝" : "受阻";
-  return "过程记录";
-}
-
 function normalizeProcessTextForCompare(text: string): string {
   return normalizeThoughtSummaryForCompare(text).replace(/\s+/g, "");
 }
@@ -1606,148 +1591,6 @@ function liveTimelineContainsProcessText(model: ReturnType<typeof buildLiveTurnP
     if (processTextsOverlap(step.note, value)) return true;
     return step.items.some((item: any) => item?.type === "agent" && item?.hiddenProcess && processTextsOverlap(String(item.content || ""), value));
   });
-}
-
-function getArchiveStepStatusLabel(step: TurnArchiveStep, language: "zh" | "en") {
-  if (step.status === "not_executed") return language === "zh" ? "未执行" : "Not executed";
-  if (step.status === "blocked") return language === "zh" ? "被阻止" : "Blocked";
-  if (language === "en") {
-    if (step.status === "running") return "Running";
-    if (step.status === "failed") return "Execution failed";
-    if (step.status === "rejected") return "Rejected";
-    return "Done";
-  }
-  if (step.status === "running") return "进行中";
-  if (step.status === "failed") return "执行失败";
-  if (step.status === "rejected") return "拒绝";
-  return "完成";
-}
-
-function ArchiveStepIcon({ step }: { step: TurnArchiveStep }) {
-  const className = "h-3.5 w-3.5";
-  if (step.status === "failed" || step.status === "rejected" || step.kind === "blocked") {
-    return <IconClose className={`${className} text-[#f87171]`} />;
-  }
-  if (step.status === "running") {
-    return <span className="h-2 w-2 rounded-full bg-[#60a5fa] shadow-[0_0_8px_rgba(96,165,250,0.8)] animate-pulse" />;
-  }
-  if (step.kind === "edit") return <IconCode className={`${className} text-[#93c5fd]`} />;
-  if (step.kind === "verify" || step.kind === "command") return <IconTerminal className={`${className} text-[#c4b5fd]`} />;
-  if (step.kind === "discover") return <IconFolder className={`${className} text-[#fbbf24]`} />;
-  if (step.kind === "inspect") return <IconFileText className={`${className} text-[#34d399]`} />;
-  return <IconCheck className={`${className} text-[#10b981]`} />;
-}
-
-function TurnArchiveStepCard({
-  step,
-  language,
-  renderArchivedItem,
-  variant = "archive",
-}: {
-  step: TurnArchiveStep;
-  language: "zh" | "en";
-  renderArchivedItem: (item: any) => React.ReactNode;
-  variant?: "archive" | "live";
-}) {
-  const isLive = variant === "live";
-  const hasSettledDetailItems = step.items.some((item: any) =>
-    item?.status === "done" ||
-    item?.status === "error" ||
-    item?.status === "failed" ||
-    item?.toolStatus === "executed" ||
-    item?.toolStatus === "failed"
-  );
-  const runningWithDetail = isLive && step.status === "running" && hasSettledDetailItems;
-  const defaultExpanded = (!isLive && step.expandedByDefault) || runningWithDetail;
-  const [expanded, setExpanded] = useState(defaultExpanded);
-  useEffect(() => {
-    if (runningWithDetail) setExpanded(true);
-  }, [runningWithDetail]);
-  const detailItems = buildBlockRenderItems(step.items, false, false, language);
-  const canExpandDetails = detailItems.length > 0;
-  const toggleText = expanded
-    ? isLive
-      ? language === "zh" ? "收起操作" : "Hide actions"
-      : language === "zh" ? "收起证据" : "Hide evidence"
-    : isLive
-      ? language === "zh" ? "展开操作" : "Show actions"
-      : language === "zh" ? "查看证据" : "Show evidence";
-  const targetText = step.targets.slice(0, 3).join(language === "zh" ? "、" : ", ");
-  const hiddenTargetCount = Math.max(0, step.targets.length - 3);
-  const primaryText = step.activity?.title || step.intent;
-  const activitySummary = step.activity?.summary || "";
-  const shouldShowTargetSummary = targetText && !primaryText.includes(targetText) && !activitySummary.includes(targetText);
-  const summaryText = activitySummary || (step.summary
-    ? `${step.summary}${shouldShowTargetSummary ? ` · ${targetText}${hiddenTargetCount ? ` +${hiddenTargetCount}` : ""}` : ""}`
-    : "");
-  const latestEvidenceText = step.activity?.recoveryHint || "";
-  const headerContent = (
-    <>
-      <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center">
-        <ArchiveStepIcon step={step} />
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-[10px] font-medium text-[var(--surface-text-subtle)]">
-          <span data-testid="turn-archive-step-label" className="uppercase tracking-[0.12em]">
-            {getArchiveStepLabel(step, language)}
-          </span>
-          <span className="text-[var(--surface-text-subtle)]">·</span>
-          <span>
-            {getArchiveStepStatusLabel(step, language)}
-          </span>
-        </span>
-        <span data-testid="turn-archive-step-intent" className="mt-1 block whitespace-pre-wrap break-words text-[12.5px] font-medium leading-5 text-[var(--surface-text)]">
-          {renderCompactMarkdownText(primaryText)}
-        </span>
-        {!(step.kind === "message" && canExpandDetails && expanded) && (isLive || step.status === "failed" || step.status === "blocked" || step.status === "not_executed") && summaryText && summaryText !== primaryText && (
-          <span className="mt-0.5 block whitespace-pre-wrap break-words text-[11px] leading-4 text-[var(--surface-text-muted)]">
-            {renderCompactMarkdownText(summaryText)}
-          </span>
-        )}
-      </span>
-      {canExpandDetails && (
-        <span className="inline-flex max-w-full items-center gap-1.5 px-1 py-1 text-[10px] text-[var(--surface-text-muted)] transition-colors group-hover:text-[var(--surface-text)]">
-          {expanded ? <IconChevronDown className="h-3.5 w-3.5" /> : <IconChevronRight className="h-3.5 w-3.5" />}
-          {toggleText}
-        </span>
-      )}
-    </>
-  );
-
-  return (
-    <div
-      data-testid={isLive ? "live-turn-step" : "turn-archive-step"}
-      data-kind={step.kind}
-      data-status={step.status}
-      className="min-w-0 overflow-hidden border-t border-[var(--surface-border-soft)] py-2 first:border-t-0"
-    >
-      {canExpandDetails ? (
-        <button
-          type="button"
-          data-testid="turn-archive-step-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-          className="group flex w-full min-w-0 flex-wrap items-start gap-3 rounded-lg px-1 py-1 text-left transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_6%,transparent)]"
-        >
-          {headerContent}
-        </button>
-      ) : (
-        <div className="flex w-full min-w-0 flex-wrap items-start gap-3 rounded-lg px-1 py-1 text-left">
-          {headerContent}
-        </div>
-      )}
-
-      {canExpandDetails && expanded && (
-        <div data-testid="turn-archive-step-details" className="mt-2 min-w-0 max-w-full space-y-2 overflow-hidden pl-6 sm:pl-8">
-          {detailItems.map((item: any, index: number) => (
-            <React.Fragment key={`archived-step-${step.id}-${item.block?.id ?? item.blocks?.[0]?.id ?? index}-${index}`}>
-              {renderArchivedItem(item)}
-            </React.Fragment>
-          ))}
-        </div>
-      )}
-    </div>
-  );
 }
 
 function TurnActivityDisclosure({
@@ -1780,7 +1623,8 @@ function TurnActivityDisclosure({
     ? [...relevantSteps].reverse().find((step) => step.status === "running") ?? relevantSteps[relevantSteps.length - 1]
     : null;
   const summary = (currentStep?.activity?.title || currentStep?.intent)?.replace(/\s+/g, " ").trim();
-  const { failed: failedCount, blocked: blockedCount, label: issues } = summarizeTurnActivityIssues(relevantSteps, language);
+  const { failed: failedCount, unresolvedFailed: unresolvedFailedCount, recoveredFailed: recoveredFailedCount, blocked: blockedCount, label: issues } =
+    summarizeTurnActivityIssues(relevantSteps, language, { validationPassed: validationSummary?.level === "passed" });
   const roundedElapsed = Math.max(0, Math.round(Number(elapsedSeconds) || 0));
   const elapsedText = roundedElapsed >= 60
     ? `${Math.floor(roundedElapsed / 60)}m ${roundedElapsed % 60}s`
@@ -1792,7 +1636,7 @@ function TurnActivityDisclosure({
     currentStep?.status === "running" ||
     (isLive && (turnStatus === "executing" || turnStatus === "planning"));
   const hasFailedState =
-    failedCount > 0 ||
+    unresolvedFailedCount > 0 ||
     validationSummary?.level === "failed" ||
     turnStatus === "error" ||
     turnStatus === "failed";
@@ -1810,7 +1654,7 @@ function TurnActivityDisclosure({
         : "bg-[#10b981]";
   const archiveSummaryParts = [
     language === "zh"
-      ? `已执行 ${model.stepCount} 步`
+      ? isLive || issues ? `共 ${model.stepCount} 步` : `已执行 ${model.stepCount} 步`
       : `${model.stepCount} step${model.stepCount === 1 ? "" : "s"}`,
     changedFileCount > 0
       ? (language === "zh" ? `修改 ${changedFileCount} 个文件` : `${changedFileCount} file${changedFileCount === 1 ? "" : "s"} changed`)
@@ -1823,7 +1667,7 @@ function TurnActivityDisclosure({
   return (
     <div
       data-testid={isLive ? "live-turn-process-timeline" : "turn-activity-archive"}
-      className="turn-process-font-scope ml-9 min-w-0 max-w-[calc(100%-2.25rem)]"
+      className="turn-process-font-scope w-full min-w-0"
       style={getTurnProcessFontStyle(chatFontSize)}
     >
       <button
@@ -1840,8 +1684,8 @@ function TurnActivityDisclosure({
           : <IconChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />}
         <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass}`} />
         <span className="shrink-0 font-medium text-[var(--surface-text)]">{label}</span>
-        <span className="min-w-0 flex-1 truncate" title={summary || archiveSummaryParts}>
-          {isLive && summary
+        <span className="min-w-0 flex-1 truncate" title={!expanded && summary ? summary : archiveSummaryParts}>
+          {isLive && !expanded && summary
             ? (
                 <>
                   {renderCompactMarkdownInline(summary, "turn-activity-summary")}
@@ -1853,7 +1697,7 @@ function TurnActivityDisclosure({
         {issues && (
           <span className="min-w-0 max-w-[55%] shrink-0 truncate font-medium text-[var(--surface-text-strong)]"
             title={language === "zh" ? `历次尝试累计，含重试前的记录 · ${issues}` : `All attempts, including earlier retries · ${issues}`}>
-            <span className="text-[var(--surface-text-muted)]">{language === "zh" ? "累计 " : "All attempts · "}</span>
+            <span className="text-[var(--surface-text-muted)]">{recoveredFailedCount > 0 && unresolvedFailedCount === 0 && blockedCount === 0 ? "" : language === "zh" ? "累计 " : "All attempts · "}</span>
             <span data-testid="turn-activity-issues">{issues}</span>
           </span>
         )}
@@ -1862,7 +1706,7 @@ function TurnActivityDisclosure({
         {expanded && (
           <div
             data-testid={isLive ? "live-turn-process-details" : "turn-process-archive-details"}
-            className="ml-3 mt-1 min-w-0 space-y-1 border-l border-[var(--surface-border-soft)] pl-3"
+            className="mt-1 min-w-0 space-y-1"
           >
             {model.steps.filter((step) => step.kind === "thinking").map((step) => (
               <div key={step.id} data-testid="turn-archive-thought-step">
@@ -1874,9 +1718,9 @@ function TurnActivityDisclosure({
               </div>
             ))}
             {relevantSteps.length > 0 && (
-              <div data-testid={isLive ? undefined : "turn-archive-timeline"} className="space-y-1">
+              <div data-testid={isLive ? undefined : "turn-archive-timeline"} className="divide-y divide-[var(--surface-border-soft)]">
                 {relevantSteps.map((step) => (
-                  <TurnArchiveStepCard
+                  <TurnActivityStep
                     key={step.id}
                     step={step}
                     language={language}
@@ -2212,7 +2056,7 @@ function AgentContentBlock({
       className={`${isAssistantUpdate ? "mt-3" : "mt-4"} w-full min-w-0 items-start gap-x-3 ${hasReplyCard ? "grid grid-cols-[auto_minmax(0,1fr)]" : "flex"}`}
     >
       {(!hasReplyCard || displaySourceContent.trim() || lastFailedAttempt) && <>
-        <div className="mt-1 flex w-6 flex-shrink-0 items-center justify-center">
+        <div className="chat-agent-avatar mt-1 flex w-6 flex-shrink-0 items-center justify-center">
           <IconLogoM
             className={
               isAssistantUpdate
@@ -2290,110 +2134,9 @@ function resolveTurnConclusionCopyText(turn: any, finalVisibleAgentBlock: any): 
   return String(turn?.summary || "").trim();
 }
 
-function legacyExecCopyText(text: string): boolean {
-  if (typeof document === "undefined") return false;
-  const previousFocus = document.activeElement as HTMLElement | null;
-  const field = document.createElement("textarea");
-  field.value = text;
-  field.setAttribute("readonly", "");
-  field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
-  document.body.append(field);
-  field.select();
-  try {
-    return document.execCommand("copy");
-  } finally {
-    field.remove();
-    previousFocus?.focus?.({ preventScroll: true });
-  }
-}
-
-const TurnCopyConclusionButton = memo(function TurnCopyConclusionButton({
-  turnId,
-  turnNumber,
-  text,
-  language,
-}: {
-  turnId: string;
-  turnNumber: number;
-  text: string;
-  language: "zh" | "en";
-}) {
-  const [feedback, setFeedback] = useState<"copied" | "failed" | null>(null);
-  const [statusMessage, setStatusMessage] = useState("");
-  const timerRef = useRef<number | null>(null);
-  const lastAnnouncedRef = useRef("");
-
-  useEffect(() => () => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-
-  const report = useCallback((ok: boolean) => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    const baseMessage = ok
-      ? (language === "en" ? "Copied" : "已复制")
-      : (language === "en" ? "Copy failed" : "复制失败");
-    // Append a no-break space when repeating the same announcement so VoiceOver re-announces it.
-    const nextMessage = baseMessage === lastAnnouncedRef.current ? `${baseMessage}\u00A0` : baseMessage;
-    lastAnnouncedRef.current = nextMessage;
-    setFeedback(ok ? "copied" : "failed");
-    setStatusMessage("");
-    window.requestAnimationFrame(() => setStatusMessage(nextMessage));
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      setFeedback(null);
-      setStatusMessage("");
-    }, 1800);
-  }, [language]);
-
-  const handleCopy = useCallback(async () => {
-    if (!text) return;
-    try {
-      if (navigator?.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        report(true);
-        return;
-      }
-      report(legacyExecCopyText(text));
-    } catch {
-      report(legacyExecCopyText(text));
-    }
-  }, [report, text]);
-
-  const idleLabel = language === "en" ? `Copy conclusion for turn ${turnNumber}` : `复制第 ${turnNumber} 轮结论`;
-  const tooltip = feedback === "copied"
-    ? (language === "en" ? "Copied" : "已复制")
-    : feedback === "failed"
-      ? (language === "en" ? "Copy failed" : "复制失败")
-      : (language === "en" ? "Copy conclusion" : "复制结论");
-  const Icon = feedback === "copied" ? IconCheck : feedback === "failed" ? IconInfo : IconCopy;
-
-  return (
-    <span className="inline-flex items-center">
-      <button
-        type="button"
-        data-testid={`turn-copy-${turnId}`}
-        data-copied={feedback === "copied" ? "" : undefined}
-        data-failed={feedback === "failed" ? "" : undefined}
-        title={tooltip}
-        aria-label={feedback ? tooltip : idleLabel}
-        onClick={() => void handleCopy()}
-        className="turn-action-icon-button inline-flex min-h-6 min-w-6 items-center justify-center rounded-md p-1"
-      >
-        <Icon aria-hidden="true" className="h-3.5 w-3.5" />
-      </button>
-      <span role="status" className="sr-only">{statusMessage}</span>
-    </span>
-  );
-});
-
 const TurnTimer = memo(function TurnTimer({
   turnId,
+  aggregate,
   status,
   isStreaming,
   currentTurnId,
@@ -2407,6 +2150,7 @@ const TurnTimer = memo(function TurnTimer({
   currentTurnId: string | null;
   activeSessionKey?: string | null;
   savedElapsedTime?: number;
+  aggregate?: Parameters<typeof turnPermissionWaitMs>[0];
   isLightThemeMode: boolean;
 }) {
   const storeElapsedTime = useAppStore((s) => {
@@ -2431,17 +2175,27 @@ const TurnTimer = memo(function TurnTimer({
     [turnRuntimeEvents, turnId],
   );
   const isActive = turnId === currentTurnId && (isStreaming || status === "executing" || status === "planning");
-  const [currentTime, setCurrentTime] = useState(Date.now());
+  const [clock, setClock] = useState(() => ({ now: Date.now(), turnId, startedAt: runTimeWindow.startedAt, waitMs: 0 }));
   useEffect(() => {
     if (!isActive || !runTimeWindow.startedAt) return;
-    const update = () => setCurrentTime(Date.now());
+    const update = () => {
+      const now = Date.now();
+      const startedAt = runTimeWindow.startedAt;
+      const waitMs = turnPermissionWaitMs(aggregate, now, getCapsuleLiveActivitySnapshot());
+      // The IPC activity closes before the receipt is published. Do not
+      // briefly add the entire pause back while native evidence is saved.
+      setClock(previous => ({ now, turnId, startedAt, waitMs:
+        previous.turnId === turnId && previous.startedAt === startedAt ? Math.max(previous.waitMs, waitMs) : waitMs }));
+    };
     update();
     const timerId = window.setInterval(update, 250);
     return () => window.clearInterval(timerId);
-  }, [isActive, runTimeWindow.startedAt]);
-  const timeToShow = deriveTurnElapsedSeconds({
+  }, [aggregate, turnId, isActive, runTimeWindow.startedAt]);
+  const timeToShow = runtimeV2CompletedTurnElapsedSeconds(aggregate) ?? deriveTurnElapsedSeconds({
     window: runTimeWindow,
-    nowMs: currentTime,
+    nowMs: clock.now,
+    permissionWaitMs: isActive && clock.turnId === turnId && clock.startedAt === runTimeWindow.startedAt
+      ? clock.waitMs : turnPermissionWaitMs(aggregate, clock.now, getCapsuleLiveActivitySnapshot()),
     isActive,
     savedElapsedSeconds: savedElapsedTime,
     sessionElapsedSeconds: storeElapsedTime,
@@ -2466,6 +2220,7 @@ const TurnTimer = memo(function TurnTimer({
 });
 
 export default function ChatArea({
+  onExpandSidebar,
   taskFlow,
   t,
   config,
@@ -2709,6 +2464,12 @@ export default function ChatArea({
 
   const chatAreaRef = useRef<HTMLDivElement>(null);
   const restoreComposerDraft = useRef<((text: string) => void) | null>(null);
+  const appendSql = useCallback((sql: string) => {
+    let length = 3;
+    for (const match of sql.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
+    const fence = "`".repeat(length);
+    restoreComposerDraft.current?.(fence + "sql\n" + sql + "\n" + fence);
+  }, []);
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const chatHistoryRef = useRef<HTMLDivElement>(null);
   const liveOutputRef = useRef<HTMLDivElement>(null);
@@ -2725,6 +2486,9 @@ export default function ChatArea({
   const [isAutoScroll, setIsAutoScroll] = useState(true);
   const [activeVisibleTurnId, setActiveVisibleTurnId] = useState<string | null>(null);
   const [olderHistoryLoading, setOlderHistoryLoading] = useState(false);
+  const bookmarks = useTurnBookmarks(activeSessionKey);
+  const [jump, setJump] = useState<{ session: string; id?: string; tag?: string; first?: string }>();
+  const jumpToTurn = (id: string) => setJump({ session: activeSessionKey, id });
   // region: 输入区上方执行胶囊状态
   const [previewImageItem, setPreviewImageItem] = useState<UserContextItem | null>(null);
   const [approvalDialogRequest, setApprovalDialogRequest] = useState<PlanReviewActionRequest | null>(null);
@@ -2815,6 +2579,7 @@ export default function ChatArea({
     [conversationTurns],
   );
 
+  const tags = useMemo(() => new Map(visibleConversationTurns.map(t => [turnTag(t.id), t.id])), [visibleConversationTurns]);
   const groupedTurns = useMemo(() => {
     if (visibleConversationTurns.length === 0) {
       return blocksByTurnId.legacyBlocks.length > 0
@@ -2852,6 +2617,30 @@ export default function ChatArea({
     });
     return () => window.cancelAnimationFrame(rafId);
   }, [activeSessionKey, visibleConversationTurns]);
+
+  useEffect(() => {
+    if (!jump || olderHistoryLoading) return;
+    if (jump.session !== activeSessionKey) { setJump(undefined); return; }
+    const id = jump.id ?? (jump.tag && tags.get(jump.tag));
+    const turn = id ? turnRefs.current[id] : null;
+    if (turn) {
+      pauseAutoScrollUntilRef.current = performance.now() + 450;
+      setIsAutoScroll(false);
+      const container = chatContainerRef.current;
+      if (container) container.scrollTop += turn.getBoundingClientRect().top - container.getBoundingClientRect().top - 16;
+      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        turn.animate?.([{ backgroundColor: "var(--accent-subtle)" }, { backgroundColor: "transparent" }], { duration: 1100 });
+      }
+      setJump(undefined);
+      return;
+    }
+    const first = visibleConversationTurns[0]?.id;
+    if (!onLoadOlderSessionHistory || jump.first === first) { setJump(undefined); return; }
+    setJump({ ...jump, first });
+    setOlderHistoryLoading(true);
+    setIsAutoScroll(false);
+    Promise.resolve(onLoadOlderSessionHistory()).catch(() => setJump(undefined)).finally(() => setOlderHistoryLoading(false));
+  }, [activeSessionKey, jump, olderHistoryLoading, onLoadOlderSessionHistory, tags, visibleConversationTurns]);
 
   const activeTurn = useMemo(() => {
     return resolveActiveConversationTurn(visibleConversationTurns, activeVisibleTurnId, isAutoScroll);
@@ -3254,6 +3043,19 @@ export default function ChatArea({
     onChatNeedsAttention?.(Boolean(shouldShowMainCapsule || pendingRunDecision));
   }, [onChatNeedsAttention, shouldShowMainCapsule, pendingRunDecision]);
   const lastGroup = groupedTurns[groupedTurns.length - 1];
+  // Share the parsed document between the inline message and its output list.
+  // Only live block objects keep a cache entry, so changing sessions releases it.
+  const documentCache = useMemo(() => new WeakMap<object, {
+    content: string; requested: boolean; document: ReturnType<typeof canvasReplyDocument>;
+  }>(), [activeSessionKey, language]);
+  const documentFor = useCallback((block: { content?: string }, requested: boolean) => {
+    const content = String(block.content || "");
+    const cached = documentCache.get(block);
+    if (cached && cached.content === content && cached.requested === requested) return cached.document;
+    const document = canvasReplyDocument(content, language, requested);
+    documentCache.set(block, { content, requested, document });
+    return document;
+  }, [language, documentCache]);
   const canvasFinals = useMemo(() => {
     const finals = new Map();
     if (!onOpenCanvasAnswer || !activeSessionKey) return finals;
@@ -3275,8 +3077,7 @@ export default function ChatArea({
   }, [activeSessionKey, groupedTurns, onOpenCanvasAnswer]);
   const lastCanvasBlock = canvasFinals.get(lastGroup?.turn?.id);
   const latestRequested = hasVisualizePrefix(lastGroup?.turn?.userPrompt || "");
-  const recentVisual = useMemo(() => lastCanvasBlock
-    ? canvasReplyDocument(String(lastCanvasBlock.content || ""), language, latestRequested) : null, [lastCanvasBlock, language, latestRequested]);
+  const recentVisual = lastCanvasBlock ? documentFor(lastCanvasBlock, latestRequested) : null;
   const [dismissedVisual, setDismissedVisual] = useState("");
   const visualKey = lastCanvasBlock && JSON.stringify([activeSessionKey, lastCanvasBlock.turnId, String(lastCanvasBlock.id)]);
   // Preserve the chosen page when the card is opened or moved back to the reply.
@@ -3309,6 +3110,7 @@ export default function ChatArea({
       const compare = canvasReturn.answer.view === "validation_visual" && canvasReturn.answer.initialMode === "compare"
         ? target.querySelector<HTMLButtonElement>("[data-testid=compare-validation-visual-canvas]") : null;
       const trigger = table ?? compare
+        ?? target.querySelector<HTMLButtonElement>("[data-testid=attachment-canvas]")
         ?? target.querySelector<HTMLButtonElement>("[data-testid=open-canvas-answer]")
         ?? target.querySelector<HTMLButtonElement>("[data-testid=open-validation-visual-canvas]")
         ?? target.querySelector<HTMLButtonElement>("[data-testid=turn-change-impact]");
@@ -3400,7 +3202,7 @@ export default function ChatArea({
     if (event?.currentTarget.matches(":focus-visible")) el.focus({ preventScroll: true });
   };
 
-  const togglePanelTab = useCallback((tab: "plan" | "diff" | "terminal" | "subagents" | "file") => {
+  const togglePanelTab = useCallback((tab: "plan" | "diff" | "terminal" | "subagents" | "file", split = false) => {
     const isCurrentlyOpen =
       (tab === "plan" && showPlanPanel && rightPanelTab === "plan") ||
       (tab === "diff" && showDiff && rightPanelTab === "diff") ||
@@ -3419,11 +3221,11 @@ export default function ChatArea({
 
     if (tab === "file") {
       if (!currentWorkspace) return;
-      if (canvasMode) closeRightPanel();
+      if (canvasMode || (!split && (showDiff || showTerminal))) closeRightPanel();
       openFileTreePanel();
       return;
     }
-    if (canvasMode && showFilePanel) closeFilePanel();
+    if (showFilePanel && (canvasMode || (!split && (tab === "terminal" || tab === "diff")))) closeFilePanel();
     if (tab === "subagents") {
       openSubagentsPanel();
       return;
@@ -3481,7 +3283,7 @@ export default function ChatArea({
       const queued = ownerTurn && queuedTurnIds.has(ownerTurn.id);
       const bubble = (
           <div data-testid={queued ? "turn-state-anchor" : undefined}
-            className={queued ? "queued-user-message" : "theme-subtle-bg theme-subtle-border min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border p-4"}>
+            className={queued ? "queued-user-message" : "chat-user-bubble min-w-0 max-w-[85%] rounded-2xl px-4 py-2.5"}>
             {queued && (
               <span className="queued-user-status">
                 <IconQueue className="size-3.5" aria-hidden="true" />
@@ -3524,7 +3326,15 @@ export default function ChatArea({
                   lineHeight: `${Math.max(22, Math.round(resolvedChatFontSize * 1.7))}px`,
                 }}
               >
-                {renderChatFileReferences(displaySkillMentions(userText), currentWorkspace)}
+                {displaySkillMentions(userText).split(/(^> (?:引用|Quote) · #[a-f0-9]{10}$)/gm).map((part, i) => {
+                  const tag = i % 2 ? part.slice(-10) : "";
+                  const target = tag && tags.get(tag);
+                  return tag && (target || onLoadOlderSessionHistory) && target !== block.turnId
+                    ? <button key={i} type="button" className="text-[var(--accent-light)] hover:underline"
+                      data-testid="jump-to-quote" onClick={() => setJump({ session: activeSessionKey, tag })}>
+                      {language === "zh" ? "↖ 回到原回复" : "↖ Original reply"}</button>
+                    : <React.Fragment key={i}>{renderChatFileReferences(part, currentWorkspace)}</React.Fragment>;
+                })}
               </div>
             )}
             <UserContextPillRow
@@ -3687,10 +3497,14 @@ export default function ChatArea({
         })
         ? permissionResolutionIdentity
         : null;
+      // A historical tool can retain its last pending snapshot after its turn has ended.
+      const closedReview = block.toolStatus === "pending" && !blockPermissionIdentity &&
+        isConversationTurnRuntimeClosed((ownerTurn ?? conversationTurns.find(turn => turn.id === block.turnId))?.runtimeOutcome);
       return (
         <div key={`${block.id}-${index}`} className="flex w-full justify-start">
           <ActionCard
             blockId={block.id}
+            reviewPresentation={closedReview ? "closed" : blockPermissionIdentity && hasExecutionCapsule ? "capsule" : undefined}
             toolName={block.toolName}
             target={block.target}
             toolStatus={block.toolStatus}
@@ -3762,30 +3576,32 @@ export default function ChatArea({
           !item.streaming && !item.hiddenProcess && hasRenderableAgentBlock(item)) === block;
       const canSaveCanvasReply = onSaveCanvasReply && activeSessionKey && !block.streaming &&
         (block.visibility === "assistant_final" || legacyFinal) && hasRenderableAgentBlock(block);
+      const requested = block === lastCanvasBlock ? latestRequested : !!canvasFinals.get(block.turnId) &&
+        hasVisualizePrefix(conversationTurns.find(turn => turn.id === block.turnId)?.userPrompt || "");
       return (
-        <AgentContentBlock
-          key={`${block.id}-${index}`}
-          block={finalDraft ? { ...block, content: formatSavedPlanDraftForDisplay(block.content, finalDraft) } : block}
-          language={language}
-          chatFontSize={resolvedChatFontSize}
-          canvasSource={!finalDraft && canvasFinals.get(block.turnId) === block
-            ? { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) }
-            : undefined}
-          onOpenCanvasAnswer={onOpenCanvasAnswer ? openVisual : undefined}
-          onQuoteVisual={onQuoteVisual}
-          visualizeRequested={block === lastCanvasBlock ? latestRequested : !!canvasFinals.get(block.turnId) &&
-            hasVisualizePrefix(conversationTurns.find(turn => turn.id === block.turnId)?.userPrompt || "")}
-          dockedCanvas={dockedCanvas && block === lastCanvasBlock}
-          canvasDocument={block === lastCanvasBlock ? recentVisual : undefined}
-          canvasPage={block === lastCanvasBlock ? currentVisualId : undefined}
-          onCanvasPage={block === lastCanvasBlock ? selectVisualPage : undefined}
-          activeCanvasBlockId={activeCanvasAnswer?.source.turnId === block.turnId &&
-            activeCanvasAnswer?.source.messageId === String(block.id) ? activeCanvasAnswer.answer.id : undefined}
-          onSaveToCanvas={canSaveCanvasReply ? markdown => onSaveCanvasReply({
-            markdown,
-            source: { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) },
-          }) : undefined}
-        />
+        <SqlDraftContext.Provider key={`${block.id}-${index}`} value={block.streaming ? undefined : appendSql}>
+          <AgentContentBlock
+            block={finalDraft ? { ...block, content: formatSavedPlanDraftForDisplay(block.content, finalDraft) } : block}
+            language={language}
+            chatFontSize={resolvedChatFontSize}
+            canvasSource={!finalDraft && canvasFinals.get(block.turnId) === block
+              ? { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) }
+              : undefined}
+            onOpenCanvasAnswer={onOpenCanvasAnswer ? openVisual : undefined}
+            onQuoteVisual={onQuoteVisual}
+            visualizeRequested={requested}
+            dockedCanvas={dockedCanvas && block === lastCanvasBlock}
+            canvasDocument={canvasFinals.get(block.turnId) === block ? documentFor(block, requested) : undefined}
+            canvasPage={block === lastCanvasBlock ? currentVisualId : undefined}
+            onCanvasPage={block === lastCanvasBlock ? selectVisualPage : undefined}
+            activeCanvasBlockId={activeCanvasAnswer?.source.turnId === block.turnId &&
+              activeCanvasAnswer?.source.messageId === String(block.id) ? activeCanvasAnswer.answer.id : undefined}
+            onSaveToCanvas={canSaveCanvasReply ? markdown => onSaveCanvasReply({
+              markdown,
+              source: { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) },
+            }) : undefined}
+          />
+        </SqlDraftContext.Provider>
       );
     }
 
@@ -3891,6 +3707,9 @@ export default function ChatArea({
       turnStatus: turn.status,
       isPlanExecutionVisible,
     });
+    const outputBlock = canvasFinals.get(turn.id);
+    const outputDocument = !outputBlock ? null : outputBlock === lastCanvasBlock ? recentVisual
+      : documentFor(outputBlock, hasVisualizePrefix(turn.userPrompt || ""));
     const turnPresentation = buildTurnPresentationModel({
       turn,
       language,
@@ -4157,8 +3976,6 @@ export default function ChatArea({
       turnPresentation.lifecycle !== "active" ||
       isPausedWithFinalConclusion;
     const projectedTasks = deriveRuntimeV2TurnTasks(turnCheckpointAggregate, language);
-    const historicalCollaboration = !turn.collaboration && !isActiveRunningTurn && turn.workspaceInstructionSource !== "managed_session" &&
-      turnCheckpointAggregate?.strategy === "execute" && projectedTasks.some(remainingChangeTask);
     const turnTasks: ExplicitTurnTaskInput[] = (() => {
       if (isPlanTurn && (isPlanExecutionVisible || (pinnedPlanTurn?.id === turn.id && shouldShowPinnedPlanTasks)) && auditedPlanTasks.length > 0) {
         return auditedPlanTasks.map((task) => ({
@@ -4455,6 +4272,7 @@ export default function ChatArea({
     const turnElapsedSeconds = runtimeV2CompletedTurnElapsedSeconds(turnCheckpointAggregate) ?? deriveTurnElapsedSeconds({
       window: turnRunWindow,
       nowMs: Date.now(),
+      permissionWaitMs: turnPermissionWaitMs(turnCheckpointAggregate, Date.now(), getCapsuleLiveActivitySnapshot()),
       isActive: turn.id === currentTurnId && (isStreaming || turn.status === "executing" || turn.status === "planning"),
       savedElapsedSeconds: turn.elapsedTime,
       sessionElapsedSeconds: 0,
@@ -4499,6 +4317,7 @@ export default function ChatArea({
               {!isPlanHeader && !turnIsQueued && (
                 <TurnTimer
                   turnId={turn.id}
+                  aggregate={turnCheckpointAggregate}
                   status={turnPresentation.status}
                   isStreaming={isStreaming}
                   currentTurnId={currentTurnId}
@@ -4527,7 +4346,7 @@ export default function ChatArea({
               count={processItemCount}
               toolCount={turnToolCount}
               changedFileCount={turnChangeEntries.length}
-              elapsedSeconds={Math.max(0, Number(turn.elapsedTime) || 0)}
+              elapsedSeconds={turnElapsedSeconds}
               summary={toolExecutionSummary}
               language={language}
               onToggle={() => toggleConversationTurnCollapsed(turn.id)}
@@ -4582,9 +4401,8 @@ export default function ChatArea({
               isLive={isActiveRunningTurn}
             />
           )}
-          {!isGlobalChat && (turn.collaboration || historicalCollaboration) &&
-            <SessionCollaborationActions turnId={turn.id} batch={turn.collaboration} zh={language === "zh"}
-              historical={historicalCollaboration} />}
+          {!isGlobalChat && turn.collaboration &&
+            <SessionCollaborationActions turnId={turn.id} batch={turn.collaboration} zh={language === "zh"} />}
           {(!isTurnExpanded || shouldArchiveCompletedProcess) ? (
             <>
               {!isTurnExpanded && additionalVisibleUserBlocks.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
@@ -4630,6 +4448,11 @@ export default function ChatArea({
             </details>
           )}
 
+          <TurnOutputs key="turn-outputs" sessionKey={activeSessionKey} turnId={turn.id} language={language}
+            blocks={blocks} events={turnCheckpointAggregate?.events} changes={turnChangeEntries} frames={turnValidationVisualEntries.map(item => item.frame)}
+            answers={outputDocument && [...outputDocument.blocks, ...(outputDocument.tables?.map(item => item.answer) ?? [])] || undefined}
+            messageId={outputBlock && String(outputBlock.id)}
+            onOpen={onOpenCanvasAnswer ? openVisual : undefined}>
           {(shouldShowTurnChanges || !!turnValidationSummary?.stages.length) && (
             <TurnChangesCard
               key="turn-changes-card"
@@ -4651,6 +4474,7 @@ export default function ChatArea({
               validationSummary={turnValidationSummary}
             />
           )}
+          </TurnOutputs>
           {isTurnExpanded && turnSubagentRuns.length > 0 && (
             <SubagentActivityNotice
               key="subagent-activity-notice"
@@ -4712,13 +4536,18 @@ export default function ChatArea({
           return (
             <div data-testid={`turn-actions-${turn.id}`} className="turn-footer-actions mt-2 ml-9 flex items-center gap-1">
               {canCopyTurn && (
-                <TurnCopyConclusionButton
-                  turnId={turn.id}
-                  turnNumber={index + 1}
+                <TurnCopyButton
+                  testId={`turn-copy-${turn.id}`}
+                  title={language === "en" ? "Copy conclusion" : "复制结论"}
+                  label={language === "en" ? `Copy conclusion for turn ${index + 1}` : `复制第 ${index + 1} 轮结论`}
                   text={turnConclusionCopyText}
                   language={language}
                 />
               )}
+              {canCopyTurn && activeSessionKey && <ReplyActions turnId={turn.id} text={turnConclusionCopyText}
+                language={language} saved={bookmarks.ids.includes(turn.id)} onSave={() => bookmarks.toggle(turn.id)}
+                getTurn={() => turnRefs.current[turn.id]} append={text => restoreComposerDraft.current?.(text)} />}
+              <TurnTiming events={turnCheckpointAggregate?.events} runs={turnSubagentRuns} language={language} />
               {canForkTurn && (
                 <button
                   type="button"
@@ -4849,6 +4678,11 @@ export default function ChatArea({
   // Stop showing that command's draft as soon as the decision is committed.
   const modelActivity = currentActivities.find(activity => activity.kind === "model");
   const currentModelRequest = modelActivity?.commandKey === pendingReply?.commandKey ? undefined : modelActivity;
+  const reasoningSources = capsuleIsRunActive && !hasBlockingCapsuleAction && !systemPermission &&
+    activityOwner && runtimeRun?.status === "running"
+    ? capsuleReasoningSources(activityOwner, currentModelRequest, capsuleAggregate.subagents, capsuleActivities, language)
+    : [];
+  const thinking = reasoningSources.find(({ activity }) => activity.reasoning && activity.reasoning.finishedAt === undefined);
   const requestStage = currentModelRequest?.stage;
   const modelRun = currentModelRequest?.run;
   const modelCommandKey = currentModelRequest?.commandKey;
@@ -4956,18 +4790,38 @@ export default function ChatArea({
     feedbackHistory: capsuleFeedbackHistory,
     hasActionKind: hasBlockingCapsuleAction,
     hasRunningTool: Boolean(currentTool || legacyTool),
-    showActivityAsPrimary: approvedPlanExecution,
+    showActivityAsPrimary: approvedPlanExecution || (!!thinking && !liveAssistantCommentary),
     pendingReplyStatus: liveAssistantCommentary ? undefined : pendingReply?.statusTitle,
     toolResultStatus: capsuleIsRunActive && activityOwner && !liveAssistantCommentary && !pendingReply
       ? capsuleToolResultStatus(capsuleAggregate, language) : undefined,
     baseActivityLine: capsuleActivityLine,
     statusLabel: capsuleStatusProjection.label,
   });
+  const lastFeedbackLog = useRef("");
+  const settledPrimary = Boolean(capsuleDisplay.primaryFeedback && !capsuleDisplay.primaryFeedback.streaming);
+  const historyOpen = showProgressPopover && !isCapsuleCollapsed;
+  useEffect(() => {
+    if (!shouldShowMainCapsule || (capsuleActivityRunId && capsuleAggregate?.run?.identity.runId !== capsuleActivityRunId)) return;
+    try {
+      const snapshot = capsuleFeedbackDiagnostic(capsuleAggregate, capsuleFeedbackHistory, capsuleActivityTurnId, activeSessionKey);
+      if (!snapshot) return;
+      const entry = { ...snapshot, primary: settledPrimary && !isCapsuleCollapsed, historyOpen };
+      const key = JSON.stringify(entry);
+      if (key === lastFeedbackLog.current) return;
+      lastFeedbackLog.current = key;
+      logStoreEvent("runtime_v2_capsule_delivery", entry);
+    } catch { /* Diagnostics must not disrupt the capsule. */ }
+  }, [shouldShowMainCapsule, capsuleAggregate, capsuleActivityTurnId, capsuleActivityRunId, activeSessionKey,
+    capsuleFeedbackHistory.length, settledPrimary, isCapsuleCollapsed, historyOpen]);
   const compactPlanActivity = (capsuleAggregate?.strategy === "plan" || isPlanConversationTurn(capsuleTurn)) &&
     !isPlanApproved && !approvedPlanExecution && !capsulePlanExecutionSnapshot && !hasBlockingCapsuleAction;
   const inlineCapsuleActivity = compactPlanActivity && requestStage
     ? { ...capsuleDisplay.activityLine, detail: undefined, waitingSince: undefined }
     : capsuleDisplay.activityLine;
+  const reasoningStatus = thinking && <CapsuleReasoningStatus key={thinking.activity.key}
+    source={thinking} language={language} expanded={showProgressPopover} onToggle={() => setShowProgressPopover(!showProgressPopover)} />;
+  const replaceReceiving = reasoningStatus && thinking.activity === currentModelRequest &&
+    !currentTool && !legacyTool && !capsuleDisplay.primaryFeedback;
 
   useEffect(() => {
     setIsCapsuleCollapsed(false);
@@ -5027,6 +4881,28 @@ export default function ChatArea({
     />
   ) : null;
 
+  const historyLabel = language === "zh" ? "查看模型反馈历史" : "View model feedback history";
+  const historyButton = (
+    <button
+      ref={mButtonRef}
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        setShowProgressPopover(!showProgressPopover);
+      }}
+      aria-expanded={showProgressPopover}
+      aria-haspopup="dialog"
+      aria-controls="run-status-popover"
+      aria-label={historyLabel}
+      className="capsule-history shrink-0 mr-2.5 flex items-center justify-center rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
+      title={historyLabel}
+    >
+      <IconLogoM className="h-3.5 w-3.5 text-[var(--accent-light)] group-hover:text-[var(--accent-contrast)] pointer-events-none transition-colors" />
+    </button>
+  );
+  const inlineReviewHeader = !!(shouldShowExecutionCapsule && capsuleControlTurn && pendingToolReviewForExecutionCapsule &&
+    permissionResolutionIdentity && !systemPermission && !showUnityFragmentNotice && !capsuleDisplay.primaryFeedback);
+
   const executionCapsuleControls = shouldShowExecutionCapsule && capsuleControlTurn ? (
     <ExecutionCapsule
       key={JSON.stringify([activeSessionEpoch, permissionResolutionIdentity])}
@@ -5036,6 +4912,10 @@ export default function ChatArea({
       turnId={permissionActionRequest?.turnId || capsuleControlTurn?.id}
       runId={permissionActionRequest?.runId || capsuleHarnessIdentity?.runId || undefined}
       requestId={permissionActionRequest?.requestId || undefined}
+      reviewHistory={inlineReviewHeader ? <>
+        {historyButton}
+        <span className="sr-only" role="status" data-testid="capsule-status-label">{capsuleStatusProjection.label}</span>
+      </> : undefined}
       permissionIdentity={permissionResolutionIdentity || undefined}
       permissionRisk={permissionActionRequest?.risk}
       permissionApprovalRequiredCapability={permissionActionRequest?.approvalRequiredCapability}
@@ -5090,7 +4970,7 @@ export default function ChatArea({
   const capsuleAvailableHeight = `max(0px, calc(var(--chat-visible-height, 100dvh) - ${capsuleBottom} - 48px))`;
 
   // Fixed drawers can appear after the chat mounts, including when crossing the
-  // dock breakpoint. Keep the Capsule and composer in the unobstructed space.
+  // dock breakpoint. Keep the chat, Capsule and composer in the unobstructed space.
   useLayoutEffect(() => {
     const area = chatAreaRef.current;
     const workbench = area?.parentElement;
@@ -5158,6 +5038,8 @@ export default function ChatArea({
       const previousViewport = chatViewportSizeRef.current;
       const viewportChanged = viewport.width !== previousViewport?.width || viewport.height !== previousViewport?.height;
       chatViewportSizeRef.current = viewport;
+      // A non-overlay scrollbar takes space out of the transcript, but not the composer.
+      container.style.setProperty("--chat-scrollbar-width", `${container.offsetWidth - viewport.width}px`);
       area.style.setProperty("--chat-visible-height", `${viewport.height}px`);
       const composerInset = Math.max(0, bottom - composerTop);
       area.style.setProperty("--chat-composer-inset", `${composerInset}px`);
@@ -5212,17 +5094,25 @@ export default function ChatArea({
   }, [hasIntentDecisionCapsule, hasTranscript, isAutoScroll, shouldShowMainCapsule, dockedCanvas,
     readingLiveTurn, activeSessionKey, capsuleActivityRunId, chatWidth]);
 
+  const splitHint = canvasMode ? "" : language === "zh" ? " · Shift 点击并排打开" : " · Shift-click to open alongside files";
+
   return (
     <div
       ref={chatAreaRef}
       data-workbench-panel="chat"
-      className="relative flex min-w-0 flex-1 flex-col bg-[#000000]"
+      className="relative flex min-w-0 flex-1 flex-col main-chat-pane"
       style={{ "--chat-content-width": chatWidth === "auto"
-        ? `clamp(860px, ${AUTO_CHAT_WIDTH_PERCENT}cqi, 1680px)`
+        ? "var(--chat-column-width)"
         : `max(560px, ${chatWidth}cqi)` } as React.CSSProperties}
     >
-      <div className="main-conversation-header h-[48px] shrink-0 border-b border-[#27272a] bg-[#000000] px-4 flex items-center justify-between select-none" data-tauri-drag-region>
-        <button data-testid="model-settings-button"
+      <div className="main-conversation-header h-[48px] shrink-0 px-4 flex items-center justify-between select-none" data-tauri-drag-region>
+        {onExpandSidebar && <button type="button" className="panel-tab-icon-button expand-sidebar"
+          onClick={onExpandSidebar} data-testid="expand-sidebar"
+          aria-label={language === "zh" ? "展开侧边栏" : "Expand sidebar"}
+          title={language === "zh" ? "展开侧边栏" : "Expand sidebar"}>
+          <IconSidebar className="size-4" aria-hidden="true" />
+        </button>}
+        <button type="button" data-testid="model-settings-button"
           title={config.activeProfile === "local" ? config.local.model || copy.modelUnselected : activeCloudModel || copy.modelUnselected}
           onClick={() => {
             setSettingsTab(config.activeProfile === "cloud" ? "cloud" : "local");
@@ -5246,19 +5136,20 @@ export default function ChatArea({
         </button>
 
         <div className="main-conversation-tools flex min-w-0 items-center gap-2 overflow-x-auto">
+          <BookmarkList key={activeSessionKey} ids={bookmarks.ids} turns={visibleConversationTurns}
+            toggle={bookmarks.toggle} language={language} jump={jumpToTurn} />
 
           {hasLivePlanWorkspaceContent && (
             <button
               type="button"
               data-testid="top-plan-panel-button"
               onClick={() => togglePanelTab("plan")}
-              className={`panel-tab-icon-button flex h-[30px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 text-[12px] font-medium transition-all duration-150 ${showPlanPanel && rightPanelTab === "plan" ? "is-active" : ""}`}
+              className={`panel-tab-icon-button relative flex size-[30px] shrink-0 items-center justify-center rounded-[7px] transition-all duration-150 ${showPlanPanel && rightPanelTab === "plan" ? "is-active" : ""}`}
               title={copy.planLabel}
               aria-label={copy.planLabel}
             >
               <IconFileText className="h-3.5 w-3.5" />
-              {copy.planLabel}
-              {!showPlanPanel && <span className="theme-bg theme-glow ml-0.5 h-1.5 w-1.5 rounded-full" />}
+              {!showPlanPanel && <span className="theme-bg absolute right-1 top-1 size-1.5 rounded-full" />}
             </button>
           )}
 
@@ -5275,33 +5166,21 @@ export default function ChatArea({
             </button>
           )}
 
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              onClick={() => togglePanelTab("terminal")}
-              className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] transition-all duration-150 ${showTerminal && rightPanelTab === "terminal" ? "is-active" : ""}`}
-              title={t.terminal}
-              aria-label={t.terminal}
-            >
-              <IconTerminal className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={() => togglePanelTab("file")}
-              disabled={!currentWorkspace}
-              className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${showFilePanel ? "is-active" : ""}`}
-              title={language === "zh" ? "文件" : "Files"}
-              aria-label={language === "zh" ? "文件" : "Files"}
-            >
-              <IconFolder className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={() => togglePanelTab("diff")}
-              className={`panel-tab-icon-button relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] transition-all duration-150 ${showDiff && rightPanelTab === "diff" ? "is-active" : ""}`}
-              title={t.diff}
-              aria-label={t.diff}
-            >
-              <IconDiff className="h-3.5 w-3.5" />
-              {activeDiffTask && !showDiff && <span className="theme-bg absolute right-1 top-1 h-1.5 w-1.5 rounded-full" />}
-            </button>
+          <div className="workspace-tools" role="group" aria-label={language === "zh" ? "工作区" : "Workspace"}>
+            {([
+              ["file", language === "zh" ? "文件" : "Files", IconFolder, showFilePanel],
+              ["diff", t.diff, IconDiff, showDiff && rightPanelTab === "diff"],
+              ["terminal", t.terminal, IconTerminal, showTerminal && rightPanelTab === "terminal"],
+            ] as const).map(([tab, label, Icon, active]) => (
+              <button key={tab} type="button" onClick={event => togglePanelTab(tab, event.shiftKey)}
+                disabled={tab === "file" && !currentWorkspace}
+                className={`panel-tab-icon-button relative flex items-center justify-center gap-1.5 rounded-md disabled:opacity-40 ${active ? "is-active" : ""}`}
+                title={label + (!active && (tab === "file" ? (showDiff || showTerminal) : showFilePanel) ? splitHint : "")}
+                aria-label={label} aria-pressed={active}>
+                <Icon className="size-4" aria-hidden="true" />
+                {tab === "diff" && activeDiffTask && !showDiff && <span className="theme-bg absolute right-1 top-1 size-1.5 rounded-full" />}
+              </button>
+            ))}
           </div>
         </div>
       </div>
@@ -5420,7 +5299,10 @@ export default function ChatArea({
           title={copy.jumpToLatest}
           onClick={jumpToLatest}
           className="absolute right-3 z-20 grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--surface-border)] bg-[var(--surface-elevated)] text-[var(--surface-text-muted)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-3)] hover:text-[var(--surface-text-strong)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
-          style={{ bottom: "min(var(--chat-bottom-inset, 0px), calc(var(--chat-visible-height, 100dvh) - 40px))" }}
+          style={{
+            marginInlineEnd: "var(--chat-drawer-inset, 0px)",
+            bottom: "min(var(--chat-bottom-inset, 0px), calc(var(--chat-visible-height, 100dvh) - 40px))",
+          }}
         >
           <IconArrowUp aria-hidden="true" className="size-4 rotate-180" />
         </button>
@@ -5447,12 +5329,15 @@ export default function ChatArea({
         >
           {showProgressPopover && !isCapsuleCollapsed && (
             <CapsuleActivityPopover
+              key={capsuleActivityTurnId}
               dialogRef={popoverRef}
               closeRef={runStatusCloseButtonRef}
               onClose={() => setShowProgressPopover(false)}
               language={language}
               history={capsuleFeedbackHistory}
               activity={compactPlanActivity && requestStage ? capsuleActivityLine : undefined}
+              liveDetails={reasoningSources.some(({ activity }) => activity.localReasoning)
+                ? <LocalReasoningDetails sources={reasoningSources} language={language} /> : undefined}
             />
           )}
           {(() => {
@@ -5501,30 +5386,19 @@ export default function ChatArea({
                 ) : (
                   <div className="agent-explanation-scroll-container">
                     <div className="capsule-stack">
-                      {planReviewCapsuleControls || <div className="capsule-heading">
+                      {planReviewCapsuleControls || (!inlineReviewHeader && <div className="capsule-heading">
                         <div className="flex items-center min-w-0 flex-1">
-                          <button
-                            ref={mButtonRef}
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setShowProgressPopover(!showProgressPopover);
-                            }}
-                            aria-expanded={showProgressPopover}
-                            aria-haspopup="dialog"
-                            aria-controls="run-status-popover"
-                            aria-label={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
-                            className="capsule-history shrink-0 mr-2.5 flex items-center justify-center rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
-                            title={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
-                          >
-                            <IconLogoM className="h-3.5 w-3.5 text-[var(--accent-light)] group-hover:text-[var(--accent-contrast)] pointer-events-none transition-colors" />
-                          </button>
+                          {historyButton}
                           <div className="min-w-0 flex-1 text-left">
                             <div data-testid={!capsuleDisplay.primaryFeedback && ["action", "status"].includes(capsuleActivityKind) ? "capsule-status-label" : "capsule-guidance-label"}
                               className="min-w-0 text-[var(--surface-text-strong)]">
                               {systemPermission
                                 ? <SystemPermissionNotice area={systemPermission} language={language} />
-                                : <CapsuleActivityText line={inlineCapsuleActivity} feedback={capsuleDisplay.primaryFeedback} language={language} announce compact={compactPlanActivity} />}
+                                : <>
+                                  {!replaceReceiving && reasoningStatus}
+                                  <CapsuleActivityText line={inlineCapsuleActivity} feedback={capsuleDisplay.primaryFeedback}
+                                    activityTitle={replaceReceiving ? reasoningStatus : undefined} language={language} announce compact={compactPlanActivity} />
+                                </>}
                             </div>
                             {showUnityFragmentNotice && (
                               <p role="status" data-testid="capsule-unity-fragment" className="mt-1 text-[11px] text-[var(--surface-text-muted)]">
@@ -5551,7 +5425,7 @@ export default function ChatArea({
                             </svg>
                           </button>
                         )}
-                      </div>}
+                      </div>)}
 
                       {(preparingCanvas || (capsuleIsRunActive && publicCommentary !== rawCommentary)) && !hasTypedCapsuleControls && <div className="canvas-live-hint" role="status">
                         <IconCanvas className="size-4" />{language === "zh" ? "正在准备画布…" : "Preparing Canvas…"}
@@ -5606,9 +5480,8 @@ export default function ChatArea({
         <PlanApprovalDialog request={approvalDialogRequest} markdown={reviewDialogBinding.markdown} language={language}
           key={JSON.stringify([approvalDialogRequest.sessionKey, approvalDialogRequest.turnId, approvalDialogRequest.requestId,
             approvalDialogRequest.planRevision, approvalDialogRequest.artifactHash])}
-          initiallyCollaborating={conversationTurns.find(t => t.id === approvalDialogRequest.turnId)?.collaboration?.state === "active"}
           onClose={() => setApprovalDialogRequest(null)}
-          onApprove={(request, collaborate) => approvePlan(undefined, request, collaborate)}>
+          onApprove={request => approvePlan(undefined, request)}>
           <MarkdownRenderer content={reviewDialogBinding.markdown} sourceId={`plan-review:${approvalDialogRequest.requestId}`} />
         </PlanApprovalDialog>
       )}

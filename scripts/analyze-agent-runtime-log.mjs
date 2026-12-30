@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { analyzeProviderContextAudit } from "./provider-context-audit.mjs";
+import { restoreRuntimeLog } from "./restore-runtime-log.mjs";
 
 export const READ_FILE_TOOL_NAMES = new Set([
   "read_file",
@@ -111,10 +112,10 @@ export function parseAgentRuntimeLogLine(line) {
 }
 
 export function parseAgentRuntimeLog(logText) {
-  return String(logText)
+  return restoreRuntimeLog(String(logText)
     .split(/\r?\n/)
     .map(parseAgentRuntimeLogLine)
-    .filter(Boolean);
+    .filter(Boolean));
 }
 
 function createRun(event, runIndex) {
@@ -171,6 +172,10 @@ function createRun(event, runIndex) {
     noActionStops: 0,
     providerCompatibilityRetries: 0,
     contextPacks: 0,
+    budgetCompactions: 0,
+    invalidatedCompactions: 0,
+    stickyReuses: 0,
+    underBudget: 0,
     forcedContextPacks: 0,
     actualDroppedMessages: 0,
     subagentRequests: 0,
@@ -502,7 +507,40 @@ function applyEventToRun(run, event) {
     "store.runtime_v2_projection_published"].includes(event.event)) {
     recordContractCoverage(run, payload);
   }
+  if (event.event === "store.runtime_v2_provider_result") {
+    // Historical responseChars includes protocol output. Only a newer explicit
+    // commentary route (or checkpoint replay) establishes public prose.
+    const feedback = run.feedback ??= { results: 0, answers: 0, commentary: 0, withheld: 0,
+      filtered: 0, toolOnly: 0, unclassifiedText: 0 };
+    feedback.results++;
+    if (payload.visibleChars > 0) feedback.answers++;
+    else if (payload.feedbackRoute === "tool_commentary") feedback.commentary++;
+    else if (payload.withheldReason) feedback.withheld++;
+    else if (payload.feedbackRoute === "filtered") feedback.filtered++;
+    else if (payload.responseChars > 0) feedback.unclassifiedText++;
+    else if (payload.responseChars === 0 && extractToolNames(payload).length > 0) feedback.toolOnly++;
+  }
+  if (event.event === "store.runtime_v2_context_prepared" || event.event === "store.runtime_v2_plan_provider_request_opened") {
+    const disposition = asString(payload.stickyCompactionStatus);
+    if (disposition === "compacted_budget") {
+      run.contextPacks++;
+      run.budgetCompactions++;
+    } else if (disposition?.startsWith("compacted_invalidated:")) {
+      run.contextPacks++;
+      run.invalidatedCompactions++;
+      run.forcedContextPacks++;
+      incrementCounter(run.forcedContextReasons, disposition.slice("compacted_invalidated:".length));
+    } else if (disposition === "compacted_recovery") {
+      run.contextPacks++;
+      run.forcedContextPacks++;
+      incrementCounter(run.forcedContextReasons, "plan_recovery");
+    } else if (disposition === "reused") run.stickyReuses++;
+    else if (disposition === "under_budget") run.underBudget++;
+  }
   if (event.event === "store.runtime_v2_context_prepared") {
+    if (Number.isFinite(payload.progress?.sinceEvidenceMs)) {
+      run.maxSinceEvidenceMs = Math.max(run.maxSinceEvidenceMs ?? 0, asNonNegativeInteger(payload.progress.sinceEvidenceMs));
+    }
     if (payload.sourceOnlyFrontier === true) {
       run.sourceOnlyFrontierContexts += 1;
     }
@@ -952,6 +990,10 @@ function buildAggregate(runs) {
     noActionStops: 0,
     providerCompatibilityRetries: 0,
     contextPacks: 0,
+    budgetCompactions: 0,
+    invalidatedCompactions: 0,
+    stickyReuses: 0,
+    underBudget: 0,
     forcedContextPacks: 0,
     actualDroppedMessages: 0,
     providerRequests: 0,
@@ -1045,6 +1087,7 @@ function buildAggregate(runs) {
       "noActionStops",
       "providerCompatibilityRetries",
       "contextPacks",
+      "budgetCompactions", "invalidatedCompactions", "stickyReuses", "underBudget",
       "forcedContextPacks",
       "actualDroppedMessages",
       "providerRequests",
@@ -1178,6 +1221,15 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
       const runId = asString(payload?.runId);
       if (!runId) continue;
       let entry = runtimeV2Runs.get(runId);
+      // UI snapshots can also occur after a session is restored. Never open
+      // a run or extend its elapsed time because someone opened the history.
+      if (event.event === "store.runtime_v2_capsule_delivery") {
+        if (entry && entry.run.turnId === payload.turnId) {
+          const { historyItems, retained, commentary, historyOnly, projectedMissing, unpublished } = payload;
+          entry.run.capsule = { historyItems, retained, commentary, historyOnly, projectedMissing, unpublished };
+        }
+        continue;
+      }
       if (!entry) {
         entry = { run: createRun(event, runs.length + 1) };
         runtimeV2Runs.set(runId, entry);

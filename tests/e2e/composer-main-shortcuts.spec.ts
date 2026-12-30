@@ -313,7 +313,7 @@ test("composer follows viewport height and wrapping without a resize loop", asyn
   const input = page.getByTestId("composer-textarea");
   await input.fill("Long wrapped paragraph 多行检查 ".repeat(130));
   const measurements = () => input.evaluate(node => ({
-    height: node.clientHeight, cap: Math.round(parseFloat(getComputedStyle(node).maxHeight)),
+    width: node.clientWidth, height: node.clientHeight, cap: Math.round(parseFloat(getComputedStyle(node).maxHeight)),
   }));
   const short = await measurements();
   expect(short.height).toBe(short.cap);
@@ -321,9 +321,13 @@ test("composer follows viewport height and wrapping without a resize loop", asyn
   await expect.poll(async () => (await measurements()).height).toBeGreaterThan(short.height);
   const tall = await measurements();
   expect(tall.height).toBe(tall.cap);
-  await input.fill("Reflow with width 宽度 ".repeat(42));
+  await input.fill("Reflow with width 宽度 ".repeat(30));
   const wide = await measurements();
+  // Both wide viewports fit the capped column. Wrapping starts below its limit.
   await page.setViewportSize({ width: 1180, height: 900 });
+  await expect.poll(measurements).toEqual(wide);
+  await page.setViewportSize({ width: 850, height: 900 });
+  await expect.poll(async () => (await measurements()).width).toBeLessThan(wide.width);
   await expect.poll(async () => (await measurements()).height).toBeGreaterThan(wide.height);
   await page.setViewportSize({ width: 1800, height: 900 });
   await expect.poll(measurements).toEqual(wide);
@@ -415,7 +419,7 @@ test("MAIN shortcut order, keyboard selection, and labels stay aligned", async (
     .locator("[data-testid^='main-shortcut-item-']")
     .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-testid")));
   expect(shortcutIds).toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules",
-    "main-shortcut-item-collaborate", "main-shortcut-item-visualize"]);
+    "main-shortcut-item-visualize"]);
 
   await page.keyboard.press("Enter");
 
@@ -915,9 +919,12 @@ test("composer reasoning menu combines thinking mode and effort beside send butt
     }));
   });
 
-  const trigger = page.getByTestId("composer-reasoning-trigger");
+  const toolbar = page.getByTestId("composer-input-toolbar");
+  const trigger = toolbar.getByTestId("composer-reasoning-trigger");
   const send = page.getByTestId("composer-send-button");
-  const panel = page.getByTestId("composer-reasoning-panel");
+  const panel = toolbar.getByTestId("composer-reasoning-panel");
+  await expect(page.locator(".main-conversation-header").getByTestId("model-settings-button")).toContainText("Muse-Glimmer-1.5-30B-oQ4e");
+  await expect(page.getByTestId("composer-reasoning-trigger")).toHaveCount(1);
   const readLocalReasoning = () => page.evaluate(async () => {
     const { useAppStore } = await import("/src/store/useAppStore.ts");
     const { reasoningMode, reasoningEffort } = useAppStore.getState().config.local;
@@ -931,7 +938,8 @@ test("composer reasoning menu combines thinking mode and effort beside send butt
   expect(sendBox).not.toBeNull();
   expect(triggerBox!.x + triggerBox!.width).toBeLessThanOrEqual(sendBox!.x);
 
-  await expect(trigger).toHaveText("思考");
+  await expect(trigger).toHaveText("默认");
+  await expect(trigger).toHaveClass(/\bis-active\b/);
   await trigger.click();
   await expect(panel).toBeVisible();
   const panelBox = await panel.boundingBox();
@@ -962,6 +970,7 @@ test("composer reasoning menu combines thinking mode and effort beside send butt
 
   await page.getByTestId("composer-reasoning-mode-off").click();
   await expect(trigger).toHaveText("关闭");
+  await expect(trigger).toHaveClass(/\bis-off\b/);
   await expect(page.getByTestId("composer-reasoning-mode-off")).toHaveAttribute("aria-pressed", "false");
   expect(await readLocalReasoning()).toEqual({ reasoningMode: "off", reasoningEffort: "medium" });
 
@@ -1035,14 +1044,22 @@ test("composer reasoning menu combines thinking mode and effort beside send butt
 
   await trigger.click();
   await page.getByTestId("composer-reasoning-mode-auto").click();
-  await expect(trigger).toHaveText("思考");
+  await expect(trigger).toHaveText("默认");
+  await expect(trigger).toHaveClass(/\bis-active\b/);
   expect(await readLocalReasoning()).toEqual({ reasoningMode: "auto", reasoningEffort: "auto" });
 
   await page.getByTestId("composer-reasoning-effort-high").click();
   await expect(trigger).toHaveText("High");
   await autoCircle.click();
-  await expect(trigger).toHaveText("思考");
+  await expect(trigger).toHaveText("默认");
+  await expect(trigger).toHaveClass(/\bis-active\b/);
   await expect(page.getByTestId("composer-reasoning-active-label")).toHaveText("默认");
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  await expect(trigger).toHaveText("默认");
+  await expect(trigger).toHaveClass(/\bis-active\b/);
+  await trigger.click();
+  await expect(autoCircle).toHaveAttribute("aria-pressed", "true");
   expect(await readLocalReasoning()).toEqual({ reasoningMode: "auto", reasoningEffort: "auto" });
 
   await page.evaluate(async () => {

@@ -482,6 +482,11 @@ test("an auto-reviewed destructive command adapts to the pane and discloses the 
   };
   await expect(detail).toHaveText(command);
   await capture("wide-approval");
+  const bar = (await page.getByTestId("composer-shell").boundingBox())!;
+  const wide = (await capsule.boundingBox())!;
+  expect(bar.width).toBeCloseTo(736, 0);
+  expect(wide.width).toBeCloseTo(bar.width, 0);
+  expect(wide.x).toBeCloseTo(bar.x, 0);
   await expect(review.getByTestId("execution-capsule-tool-review-reason")).toContainText("自动审查已开启");
   await expect(risk).toContainText("破坏性操作");
   await expect(review.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);
@@ -547,7 +552,7 @@ for (const width of [1440, 640]) {
         return {
           fillsPane: Math.abs(card.left - shell.left) <= 1 && Math.abs(card.right - shell.right) <= 1,
           // The breakpoint is measured on the Capsule before its content padding.
-          readableTarget: target.width >= card.width * (element.closest(".agent-explanation-capsule")!.clientWidth >= 880 ? 0.6 : 0.85),
+          readableTarget: target.width >= card.width * (element.closest(".agent-explanation-capsule")!.clientWidth >= 720 ? 0.6 : 0.85),
           withinViewport: card.left >= 0 && card.right <= window.innerWidth,
           noHorizontalOverflow: element.scrollWidth <= element.clientWidth,
         };
@@ -657,6 +662,10 @@ for (const review of ["shell", "file", "restored shell", "desktop"] as const) {
       nativeExecutions: [], finalCount: 1, conclusionCount: 1,
     });
     await expect(card).toHaveCount(0);
+    const history = page.getByTestId("chat-scroll-container");
+    await expect(history.getByTestId("action-card-pending-icon")).toHaveCount(0);
+    await expect(history.getByRole("button", { name: /^(拒绝|允许一次|允许执行|仅批准这次操作)$/ })).toHaveCount(0);
+    if (review === "shell") await expect(history.getByText("审批已结束", { exact: true })).toBeVisible();
   });
 }
 
@@ -798,6 +807,7 @@ for (const risk of ["destructive", "explicit-command"] as const) {
     await expect(card).toBeVisible();
     if (risk === "destructive") {
       await expect(card.getByTestId("execution-capsule-tool-review-reason")).toContainText("需要单独批准");
+      await page.getByTestId("action-card-show-review").click();
       await expect(page.getByTestId("action-card-review-reason")).toContainText("需要单独批准");
     }
     await toggle.click();
@@ -829,6 +839,7 @@ test("an eligible action-card toggle explicitly approves its own pending request
         ? { ...block, toolName, target, shellPermissionDecision: undefined } : block),
     });
   });
+  await page.getByTestId("action-card-show-review").click();
   await page.getByTestId("action-card-auto-approve").getByRole("switch").click();
   await expect(page.getByTestId("composer-auto-review-toggle")).toHaveAttribute("aria-pressed", "true");
   await expect.poll(() => page.evaluate(() => (window as any).__CODELY_E2E__.events
@@ -935,7 +946,12 @@ test("Capsule keeps review and end controls separate from chat task progress", a
   await expect(page.getByTestId("execution-capsule-current-plan-task")).toHaveCount(0);
   await expect(page.getByTestId("execution-capsule-plan-badge")).toHaveCount(0);
   const stop = page.getByTestId("execution-capsule-tool-cancel-turn");
-  await expect(stop).toHaveText("");
+  await expect(stop).toHaveText("结束本轮");
+  await expect(page.getByRole("button", { name: "拒绝", exact: true })).toHaveCount(1);
+  await expect(page.getByTestId("action-card-show-review")).toBeVisible();
+  await expect(stop).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  const endColor = await stop.evaluate(el => getComputedStyle(el).color);
+  expect(["rgb(176, 31, 50)", "rgb(255, 155, 165)"]).toContain(endColor);
   await expect(stop).toHaveAccessibleName("结束本轮");
   await stop.hover();
   const tooltip = page.getByRole("tooltip");
@@ -972,7 +988,8 @@ test("review actions wrap in the reading pane without clipping long English cons
   const capsule = page.getByTestId("agent-explanation-capsule");
   const stop = page.getByTestId("execution-capsule-tool-cancel-turn");
   await expect(stop).toHaveAccessibleName("End Turn");
-  await expect(stop).toHaveCSS("border-radius", "50%");
+  await expect(stop).toHaveCSS("border-radius", "8px");
+  await expect(stop).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await page.getByTestId("capsule-auto-review").check();
   await page.addStyleTag({ content: `
     .agent-explanation-capsule { width: var(--test-pane) !important; max-width: none !important; transition: none; }
@@ -987,15 +1004,15 @@ test("review actions wrap in the reading pane without clipping long English cons
       const box = el.getBoundingClientRect();
       return {
         width: box.width,
-        size: [bounds[0].width, bounds[0].height],
+        labeledHitArea: bounds[0].width > 72 && bounds[0].height >= 36,
         overflow: [scroll, ...buttons].some(node => node.scrollWidth > node.clientWidth + 1),
         fits: bounds.every(r => r.left >= box.left && r.right <= box.right),
         distinct: bounds.every((a, i) => bounds.slice(i + 1).every(b =>
           a.right <= b.left || a.bottom <= b.top || b.right <= a.left || b.bottom <= a.top)),
       };
     }, width);
-    expect(metrics).toEqual({ width, size: [36, 36], overflow: false, fits: true, distinct: true });
-    await expect(stop).toHaveText("");
+    expect(metrics).toEqual({ width, labeledHitArea: true, overflow: false, fits: true, distinct: true });
+    await expect(stop).toHaveText("End Turn");
     await expect(page.getByTestId("execution-capsule-tool-approve-session")).toHaveText("Enable Auto Review and approve");
   }
 });
@@ -1459,7 +1476,7 @@ test("plan UI accents follow a non-purple theme across appearance modes", async 
 
     const styles = await page.evaluate(() => {
       const planSurface = document.querySelector<HTMLElement>("[data-testid='plan-review-panel']");
-      const primaryIcon = document.querySelector<HTMLElement>("[data-testid='plan-review-capsule-approve'] svg");
+      const primaryIcon = document.querySelector<HTMLElement>("[data-testid='plan-review-capsule'] .plan-decision-title svg");
       const rootStyle = getComputedStyle(document.documentElement);
       return {
         accent: rootStyle?.getPropertyValue("--accent").trim() || "",

@@ -1,8 +1,6 @@
 // @ts-nocheck
 import ComposerQueue, { type QueuedInstruction, type QueueAction } from "./ComposerQueue";
-import { parseCollaborationCommand, resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
-import { activeCollaboration, planningSessionTurn } from "../lib/sessionCollaboration";
-import { conflictingPlanAndCollaboration, planCollaborationConflict } from "../lib/sessionCollaborationUI";
+import { resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
 import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconGuide, IconQueue, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
 import ComposerEngineManual from "./ComposerEngineManual";
@@ -329,14 +327,6 @@ export default function Composer({
   // An open owner includes a paused review owner. Only composerCanStop means
   // that a live process can be canceled from this surface.
   const composerRunActive = resolvedTurnIngressMode !== "submit";
-  const currentCollaboration = useAppStore(s => activeCollaboration(s, s.currentTurnId ?? undefined));
-  const planning = useAppStore(s => composerRunActive && planningSessionTurn(s, s.currentTurnId));
-  const collaborationRunning = !!currentCollaboration && composerRunActive && !isChatComposer;
-  const collaborationSelected = !isChatComposer && (selectedCommand?.mode === "collaborate" ||
-    parseCollaborationCommand(draftInput) !== null);
-  const modeConflict = !!currentWorkspace && conflictingPlanAndCollaboration(
-    draftInput, lockedComposerIntent === "plan" || planning, selectedCommand?.mode === "collaborate",
-  );
   const composerGuidanceAvailable = resolvedTurnIngressMode === "guidance_or_queue" &&
     !!(guidanceTarget as CanonicalRunIdentity | null | undefined);
   const isComposerSubmitting = isSubmitPending;
@@ -372,11 +362,11 @@ export default function Composer({
       ? "Subagents enabled. MAIN can delegate independent research, reviews and authorized edits in this session."
       : "Enable subagents for independent research, reviews and authorized edits in this session."
     : preferSubagents
-      ? "已开启子智能体。独立调查、复核和已授权的独立修改优先分工，主智能体负责整合与验证。简单任务可以单独完成。"
+      ? "已开启子智能体。MAIN 按任务范围和可用容量分派独立工作，主智能体负责整合与验证。"
       : "开启子智能体。当前会话中的独立调查、复核与获准的独立代码修改可并行分工。";
   const subagentPreferenceLockedTitle = language === "en"
-    ? "Subagent collaboration is captured for the current run and can be changed after it stops."
-    : "本轮已捕获子智能体协作设置，执行停止后才能更改。";
+    ? "You can change the subagent setting after this run stops."
+    : "本轮执行结束后可以更改子智能体设置。";
   const hasDraftPayload =
     draftInput.trim().length > 0 ||
     skillChips.length > 0 ||
@@ -403,7 +393,6 @@ export default function Composer({
   const hasGuidanceUnsupportedPayload =
     contextMentions.length > 0 || attachedFiles.length > 0 || pendingImages.length > 0 || skillChips.length > 0 || knowledgeReferences.length > 0;
   const draftHasExplicitTurnIntent = Boolean(
-    collaborationSelected ||
     parseProjectInitCommand(draftInput) ||
     parseGrillMeCommand(draftInput) ||
     selectedCommand ||
@@ -434,10 +423,8 @@ export default function Composer({
         : draftHasExplicitTurnIntent
           ? "计划等显式意图必须排队为独立回合。"
           : "在下一次模型请求中引导当前回合。";
-  const subagentPreferenceToggleDisabled = Boolean(composerRunActive || collaborationSelected);
-  const subagentPreferenceButtonTitle = collaborationSelected || collaborationRunning
-    ? (language === "en" ? "Subagents are paused for this batch. Your preference is saved." : "本批多会话协作期间暂停子智能体，结束后恢复原设置。")
-    : subagentPreferenceToggleDisabled
+  const subagentPreferenceToggleDisabled = composerRunActive;
+  const subagentPreferenceButtonTitle = subagentPreferenceToggleDisabled
     ? subagentPreferenceLockedTitle
     : subagentPreferenceTitle;
   const normalizedWebSearchConfig = useMemo(
@@ -629,7 +616,7 @@ export default function Composer({
     },
     selectedCommand && {
       id: selectedCommand.mode,
-      label: selectedCommand.mode === "collaborate" ? (language === "en" ? "Collaborate" : "协作") : selectedCommand.mode === "grill"
+      label: selectedCommand.mode === "grill"
         ? (language === "en" ? "Ask" : "询问")
         : (language === "en" ? "Rules" : "规则"),
       remove: () => setLockedComposerCommand(null),
@@ -1025,18 +1012,6 @@ export default function Composer({
         aliases: ["rules", "agents", "规则", "约束"],
         disabled: !currentWorkspace || composerRunActive,
       },
-      ...(currentWorkspace ? [{
-        kind: "workspace_command" as const,
-        key: "workspace:collaborate",
-        optionId: "collaborate",
-        command: language === "en" ? "/collaborate" : "/协作",
-        label: language === "en" ? "Parallel sessions" : "多会话协作",
-        description: planning ? planCollaborationConflict[language === "en" ? "en" : "zh"]
-          : language === "en" ? "This session assigns work, reviews drafts and brings the results together."
-          : "由当前会话分配任务，多个会话并行执行，完成后统一汇总。",
-        aliases: ["collaborate", "collab", "协作", "多会话"],
-        disabled: collaborationRunning || planning,
-      }] : []),
       ...(prefixSlash ? [{
         kind: "workspace_command" as const,
         key: "presentation:visualize",
@@ -1058,7 +1033,7 @@ export default function Composer({
         .toLowerCase();
       return haystack.includes(query);
     });
-  }, [composerRunActive, currentWorkspace, language, slashQuery, collaborationRunning, planning, prefixSlash]);
+  }, [composerRunActive, currentWorkspace, language, slashQuery, prefixSlash]);
 
   const mainIntentSlashGroups = useMemo(() => {
     if (filteredSlashItems.length === 0) return [];
@@ -1537,12 +1512,7 @@ export default function Composer({
       nextInput = nextInput.slice(0, slashAnchor) + prefix + suffix;
       caret += entry.command.length + 1;
     } else if (entry.kind === "workspace_command") {
-      if (entry.optionId === "collaborate") {
-        const state = useAppStore.getState();
-        if (!composerRunActive || !state.enableSessionCollaboration(activeSessionKey, state.currentTurnId)) {
-          setLockedComposerCommand("collaborate");
-        }
-      } else setLockedComposerCommand(entry.optionId === "rules" ? "rules" : "grill");
+      setLockedComposerCommand(entry.optionId === "rules" ? "rules" : "grill");
     } else {
       setLockedComposerIntent(entry.item.intent);
     }
@@ -1616,48 +1586,16 @@ export default function Composer({
     const knowledgeOwnerToSend = knowledgeOwnerKey;
     const lockedIntentToConsume = lockedComposerIntent;
     const commandToConsume = selectedCommand;
-    const request = currentWorkspace ? parseCollaborationCommand(draftInput) : null;
-    if (modeConflict) {
-      closeSlashMenu();
-      textareaRef.current?.focus();
-      return;
-    }
-    if (request !== null && (!request || composerRunActive) && !skillChips.length && !imagesToSend.length && !attachedFilesToSend.length &&
-        !contextMentionsToSend.length && !knowledgeToSend.length) {
-      const live = useAppStore.getState();
-      if (composerRunActive && live.enableSessionCollaboration(activeSessionKey, live.currentTurnId)) {
-        if (request && (!guidanceTarget || !await live.guideWorkspaceRun({ text: request, target: guidanceTarget }))) {
-          setDraftInput(request);
-          setStoreInput(request);
-          return;
-        }
-        closeSlashMenu();
-        setDraftInput("");
-        setStoreInput("", { preserveLockedComposerIntent: true });
-        return;
-      } else if (!request) {
-        setLockedComposerCommand("collaborate");
-        closeSlashMenu();
-        setDraftInput("");
-        setStoreInput("", { preserveLockedComposerIntent: true });
-        return;
-      }
-    }
     const composerIntent = {
       mainModeKey: "main_mode",
       lockedComposerIntent: lockedIntentToConsume,
       ...(commandToConsume?.mode === "grill" ? { lockedComposerGrill: true } : {}),
       ...(commandToConsume?.mode === "rules" ? { lockedComposerRules: true } : {}),
-      ...(commandToConsume?.mode === "collaborate" || request !== null ? { sessionCollaboration: true } : {}),
       subagentPreference: preferSubagents ? "preferred" : "unspecified",
     };
     const textToSend = skillChips.length
-      ? encodeSkillDraft(resolveComposerSubmissionText(request ?? draftInput, composerIntent, language), skillChips)
-      : request ?? draftInput;
-    if (composerIntent.sessionCollaboration && !textToSend.trim()) {
-      textareaRef.current?.focus();
-      return;
-    }
+      ? encodeSkillDraft(resolveComposerSubmissionText(draftInput, composerIntent, language), skillChips)
+      : draftInput;
     if (!currentWorkspace && (commandToConsume?.mode === "rules" || parseProjectInitCommand(draftInput))) {
       setAttachmentNotice(language === "en" ? "Open a project to write AGENTS.md rules." : "请先打开项目，再编写 AGENTS.md 规则。");
       return;
@@ -1768,7 +1706,7 @@ export default function Composer({
       submitPendingRef.current = false;
       setIsSubmitPending(false);
     }
-  }, [activeSessionKey, attachedFiles, closeSlashMenu, closeSkillMenu, composerRunActive, contextMentions, currentWorkspace, draftInput, draftOwnerKey, encodedDraft, guidanceTarget, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, modeConflict, onSendMessage, pendingImages, preferSubagents, selectedCommand, setLockedComposerCommand, setLockedComposerIntent, setStoreInput, skillChips]);
+  }, [activeSessionKey, attachedFiles, closeSlashMenu, closeSkillMenu, contextMentions, currentWorkspace, draftInput, draftOwnerKey, encodedDraft, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, onSendMessage, pendingImages, preferSubagents, selectedCommand, setLockedComposerCommand, setLockedComposerIntent, setStoreInput, skillChips]);
 
   const handleGuideCurrentRun = useCallback(async () => {
     const guidanceText = draftInput.trim();
@@ -2093,8 +2031,7 @@ export default function Composer({
 
   // ── Helper: extract display name from path ──
   const displayName = (path: any) => normalizeAttachedFile(path).displayName || String(path).split("/").pop() || String(path);
-  const stopLabel = collaborationRunning ? (language === "en" ? "Stop entire batch" : "停止整批协作")
-    : (language === "en" ? "Stop current run" : "停止当前执行");
+  const stopLabel = language === "en" ? "Stop current run" : "停止当前执行";
   const composerPlaceholder = activeDiffTask
     ? "..."
     : composerRunActive
@@ -2219,11 +2156,6 @@ export default function Composer({
                 textareaRef.current?.focus();
               }}
             />
-          )}
-          {modeConflict && !showSlashMenu && (
-            <div data-testid="composer-mode-conflict" role="alert" className="px-4 pt-3 text-[11px] text-[#fbbf24]">
-              {planCollaborationConflict[language === "en" ? "en" : "zh"]}
-            </div>
           )}
           {attachmentNotice && (
             <div className="flex items-center justify-between gap-3 px-4 pt-3 text-[11px] text-[#fbbf24]">
@@ -2810,11 +2742,7 @@ export default function Composer({
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-2">
-              {collaborationRunning && <span data-testid="composer-collaboration-active"
-                className="inline-flex h-7 items-center whitespace-nowrap rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] px-2 text-[11px] font-medium text-[var(--accent-light)]">
-                {language === "en" ? "Collaborating" : "协作中"}
-              </span>}
+            <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2">
               {!activeDiffTask && composerModeChips.map(({ id, label, remove }) => (
                 <button
                   key={id}
@@ -2834,23 +2762,21 @@ export default function Composer({
                 </button>
               ))}
 
-              {/* Reasoning mode & effort menu */}
-              {!activeDiffTask && (
-                <ComposerReasoningMenu
-                  language={language === "en" ? "en" : "zh"}
-                  open={showReasoningMenu}
-                  disabled={composerRunActive}
-                  onOpenChange={(next) => {
-                    if (next) handleOpenToolbarPanel();
-                    setShowReasoningMenu(next);
-                  }}
-                  onOpenSettings={(tab) => {
-                    setShowReasoningMenu(false);
-                    setSettingsTab(tab);
-                    setIsSettingsOpen(true);
-                  }}
-                />
-              )}
+              {/* Keep the selected effort visible when approval replaces the send controls. */}
+              <ComposerReasoningMenu
+                language={language === "en" ? "en" : "zh"}
+                open={showReasoningMenu}
+                disabled={composerRunActive || !!activeDiffTask}
+                onOpenChange={(next) => {
+                  if (next) handleOpenToolbarPanel();
+                  setShowReasoningMenu(next);
+                }}
+                onOpenSettings={(tab) => {
+                  setShowReasoningMenu(false);
+                  setSettingsTab(tab);
+                  setIsSettingsOpen(true);
+                }}
+              />
 
               {/* Send / Stop button */}
               {!activeDiffTask && (

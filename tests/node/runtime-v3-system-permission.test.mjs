@@ -6,6 +6,10 @@ const load = createTsModuleLoader();
 const { executeRuntimeV2ToolWithDeadline: execute } = load("src/store/runtimeV2/executionToolDeadline.ts");
 const { getCapsuleLiveActivitySnapshot: activities } = load("src/lib/capsuleLiveActivity.ts");
 const { isRuntimeV2LifecycleDeadlineError } = load("src/lib/runtime-v2/index.ts");
+const { turnPermissionWaitMs } = load("src/lib/runtime-v2/turnTiming.ts");
+const { runtimeV2CompletedTurnElapsedSeconds } = load("src/lib/runtime-v2/terminal.ts");
+const { startSubmitElapsedTimer } = load("src/store/submitRuntimeFacade.ts");
+const { deriveTurnElapsedSeconds } = load("src/lib/turnElapsedTime.ts");
 
 const run = { sessionKey: "project:1", sessionEpoch: "epoch", runId: "run", turnId: "turn", attemptId: "a", parentRunId: null };
 
@@ -71,12 +75,14 @@ async function fixture(t, lifecycleMs) {
   const events = [], timeouts = [];
   const answer = Promise.withResolvers();
   let watch;
+  let waitMs = 0;
   let calls = 0;
   const result = execute({
     toolName: "run_command", activity: { toolName: "run_command", target: "private-command", commandKey: "key",
       run, signal: controller.signal },
     lifecycleDeadlineAt: lifecycleMs ? Date.now() + lifecycleMs : undefined,
     onTimeout: (_, source) => timeouts.push(source),
+    onPermissionWait: ms => { waitMs = ms; },
     logStoreEvent: (event, fields) => events.push({ event, ...fields }),
     async task(deadline, current) {
       calls++;
@@ -87,12 +93,63 @@ async function fixture(t, lifecycleMs) {
   });
   await Promise.resolve();
   assert.ok(watch);
-  return { events, watch, timeouts, controller, result, calls: () => calls, answer,
+  return { events, watch, timeouts, controller, result, calls: () => calls, answer, waitMs: () => waitMs,
     advance: (ms, waitingFor, pausedMs) => {
       t.mock.timers.tick(ms);
       if (waitingFor !== undefined) watch.update({ waitingFor, pausedMs });
     } };
 }
+
+test("Mac prompt pauses the live turn, then the receipt preserves exactly that pause after reload", async t => {
+  const f = await fixture(t);
+  const at = Date.now();
+  const turn = { ...run, workspaceKey: "repo", clientSubmissionId: "request" };
+  const command = { run, idempotencyKey: "key", kind: "execute_tool", payload: { toolName: "run_command" } };
+  const state = { turn, run: { identity: run, status: "running" },
+    events: [{ type: "turn.admitted", at, turn }, { type: "command.scheduled", at, run, command }] };
+  const timerOptions = { setTimer: () => 0, clearTimer() {}, sessionGet: () => ({ agentStatus: "running" }),
+    sessionSet() {}, getPermissionWaitMs: now => turnPermissionWaitMs(state, now, activities()) };
+  const timer = startSubmitElapsedTimer(timerOptions);
+  const elapsed = () => deriveTurnElapsedSeconds({ window: { startedAt: at }, nowMs: Date.now(), isActive: true,
+    sessionElapsedSeconds: timer.getElapsedSeconds(), permissionWaitMs: timerOptions.getPermissionWaitMs(Date.now()) });
+  f.advance(5_000, "documents", 0);
+  const pause = 1_511_998;
+  let waited = 0;
+  while (waited + 4_000 < pause) {
+    f.advance(2_000);
+    assert.equal(elapsed(), 5);
+    waited += 4_000;
+    f.advance(2_000, "documents", waited);
+    assert.equal(timer.getElapsedSeconds(), 5);
+  }
+  const foreign = { ...activities()[0], run: { ...run, attemptId: "other" } };
+  assert.equal(turnPermissionWaitMs(state, Date.now(), [foreign]), 0);
+  f.advance(pause - waited, null, pause);
+  f.advance(2_000);
+  assert.equal(elapsed(), 7);
+  f.answer.resolve("done");
+  await f.result;
+  assert.equal(f.waitMs(), pause);
+  assert.equal(timer.getElapsedSeconds(), 7);
+  const receipt = { type: "tool.completed", at: Date.now(), run, status: "succeeded",
+    idempotencyKey: "key", systemPermissionWaitMs: f.waitMs() };
+  state.events.push(receipt);
+  assert.equal(elapsed(), 7);
+  const completed = { ...structuredClone(state), terminalOutcome: { completedAt: Date.now() } };
+  assert.equal(runtimeV2CompletedTurnElapsedSeconds(completed), 7);
+  const resumed = startSubmitElapsedTimer({ ...timerOptions, initialElapsedSeconds: 7 });
+  f.advance(1_000);
+  assert.equal(resumed.getElapsedSeconds(), 8);
+  state.events.push(receipt);
+  assert.equal(timerOptions.getPermissionWaitMs(Date.now()), pause);
+  for (const extra of [{ receiptOrigin: "replayed" }, { systemPermissionWaitMs: pause * 2 },
+    { run: { ...run, attemptId: "other" } }, { type: "validation.completed", reusedValidationEventId: "old" }]) {
+    state.events.splice(2, 2, { ...receipt, ...extra });
+    assert.equal(timerOptions.getPermissionWaitMs(Date.now()), 0);
+  }
+  resumed.dispose();
+  timer.dispose();
+});
 
 test("12 minutes of prompt heartbeats permit one successful receipt with no repeated command", async t => {
   const f = await fixture(t);

@@ -24,6 +24,45 @@
 - 核对同一 Run 的持久化事件、实际发给模型的上下文、工具回执和界面投影。模型提到某一步、清单勾选、一次文件写入都不能证明验收已过。复现停滞时，分别检查新证据、有效修复、剩余目标和不可执行的前提。检查已结束的 Turn 只有一条归属正确的可见结论。
 - 旧故障可使用最小化的事件记录验证恢复，另用不同路径、文件名或输入做对照。把问题修在负责决策、授权、工具执行或展示的对应位置。特定项目的样本留在夹具中。
 
+### 调试日志的统计口径与精简验证
+
+默认日志保留事件、运行和命令标识、预算、工具定义长度、拒绝与错误。相同配置只记录变化，每 32 次准备重新记录一次完整配置。正常工具响应可省略已知默认值，只有同一派发已收到响应且四个用量字段逐项相等时才复用结算数据。开启“记录详细调度日志”可在后续请求中保留重复字段和逐阶段记录。两种模式都执行脱敏和单条 8,000 字节限制。
+
+按时间顺序用 `parseAgentRuntimeLog` 读取，解析器按 Turn 和 Run 恢复 `configDelta`、`sameTools` 标记的字段，按进程、派发序号及命令恢复 `usageFromAudit`。单独读一行只能得到存储形式。轮转后缺基准或结算时，引用保持未解析。默认字段定义在[日志字段表](../src/lib/runtimeDebugLogFields.json)，修改旧版默认值时须区分 `wireDefaults` 版本。
+
+| 要查的问题 | 核对方法 |
+| --- | --- |
+| 源码在哪里失去可编辑资格 | 对比累计 `sourceEvidenceCount` 与本次准备后 `editable` 中的文件数、窗口数、未保留行数和跨版本复核窗口数。拒绝时查 `source` 的请求标识、可见行、未投影行、已失效行、复核行和版本摘要。旧行号 `priorMatchedLines` 仅供定位。多目标拒绝解释首个缺失目标。 |
+| 前缀为什么变了 | `contextPacks` 统计重新压缩的准备次数，`stickyReuses` 单列沿用。按 `contextAudit.steps` 查看实际派发，区分预算压缩、失效原因、历史追加、截短和改写。首个变化消息的索引从 0 开始。旧记录中同一准备的后续重试无法确定是否另行压缩。 |
+| 连续多少轮没有新证据 | `recoveryOccurrence`、`recoveryStage` 沿用调度判断。恢复或重复读取时，`progress` 记录原因、距上次新证据的墙钟时间、待处理目标数、上次决策的新读、重复读和缓存回放次数。无上次新证据时耗时为空。 |
+| 时间花在哪里 | 逻辑请求按命令计数，物理派发按进程和序号配对。排队与请求耗时分开，首次数据、模型输出、公开文字、工具、动态推理预算和结束原因均按次记录。缺少观测时留空。并发耗时不能直接相加推算用户等待。 |
+| 反馈少在哪个环节 | `provider_result` 分列响应长度、归一化文字、公开说明和可用答复长度 `visibleChars`。结合 `projection_published` 的处理结果及 `capsule_delivery` 的收录、仅历史、草稿、缺失与面板展开状态。界面记录是快照，不代表用户已经阅读。 |
+
+可给执行证据回放追加 `--verify-log`。脚本只在内存中精简匹配 Run 的日志，逐事件比较还原后的全部字段和分析结果。与 `--verify-progress`、`--verify-source-reuse` 联用会在精简副本上重跑相同断言。报告的字节差只计算已记录字段的去重收益。旧数据不能补测新增的流式计时，检查点重建的反馈历史也无法证明当时面板是否展开。
+
+### 长时间执行与 Capsule 记录
+
+桌面开发模式会在工作流执行及终态落盘期间延迟 Vite 模块热更新。最后一个前台或后台工作流结束后恢复传播。开发服务器重启、原生程序重启和手动刷新不受此保护。保留会话版本冲突检查，不能用覆盖写入修复旧实例的保存失败。见[热更新并发测试](../tests/node/development-run-activity.test.mjs)。
+
+验证通过但无法确认目标范围时，检查 `validation.completed.commandScope` 和当前写入版本。可选脚本或无法证明覆盖目标的包装命令需要补充有效验收，重复同样的调用不会补足证据。见[覆盖缺口测试](../tests/node/runtime-v2-validation-scope-guidance.test.mjs)。
+
+直接修改工作区时，按请求关联 `runtime_v2_context_prepared.deliveryProgress` 的调查阶段 `stage`、阶段首次事件 `stageSequence`、交付计时起点 `boundarySequence` 和累计主请求耗时 `modelMs`。用 `clientStopReason=reasoning_repetition` 和 `reasoningRepetition` 区分单请求循环与跨请求重复。调试不需要思考原文。检查点可以重放阶段、交接与停止回执，无法还原内存中的流式检测过程。分别运行[进度回放](../tests/node/runtime-v2-delivery-progress.test.mjs)、[流式检测](../tests/node/runtime-v2-reasoning-repetition.test.mjs)和[主子请求恢复](../tests/node/runtime-v2-execution-reasoning-repetition.test.mjs)。
+
+`node scripts/replay-reasoning-activity.mjs --run RUN_ID --log FILE` 将可匹配的主请求最终计数送入实际的 Capsule 回调，按单通道、思考持续增长的假设分别估算 Auto 和 xhigh 的超时机会。原始日志不提供逐片段时间，无法确定思考是否一直增长，或中途是否在缓冲工具参数。
+
+在已加载本地模型的环境里，用 `REAL_OMLX_SOURCE_BENCH=pair REAL_OMLX_SOURCE_BENCH_XHIGH=1 REAL_OMLX_PREFER_SUBAGENTS=1 REAL_OMLX_TEST_GREP="source navigation benchmark" npm run test:e2e:real-omlx-plan` 验证两份临时源码的只读分析。核对报告中的 xhigh 请求数、子任务完成数、报告送达与引用事件、最终答案质量。加 `REAL_OMLX_SOURCE_BENCH_REQUIRE_HANDOFF=1` 会要求独立审查并检查带源码版本的派发及送达。再加 `REAL_OMLX_SOURCE_BENCH_STOP=1` 可单独验证子任务运行时点击停止，期望只有一次取消终态。
+
+`node scripts/replay-execution-evidence.mjs --run RUN_ID --progress` 按命令和实际派发序号关联日志与检查点。可用 `--log FILE --db FILE` 指定只读副本。加 `--verify-progress` 会检查包含多次推理超时、混合重读、部分已写入清单及上下文压缩的直接执行案例。其他类型回合只需使用 `--progress`。
+
+- [推理开销](../src/store/runtimeV2/executionReasoningCost.ts)用原请求与重试的耗时、同次尝试的动作回执核对短时复用条件。[混合读取](../src/lib/runtime-v2/executionReadPressure.ts)单独观察重复占比。新窗口仍可用于修复和补读，重复信号不触发强制写入或停止。
+- 每个检查点都从原历史出发。进入验证后先核对未解决目标，再用清单已有的检查命令模拟一次提议，检查调度分类与授权。脚本不会运行这条命令。多个可进入验证的时点不能相加为实际检查次数。
+- 工具对话由回执还原。在相同估算预算下，对照启用与关闭目标提示时的文件数和源码窗口数，并核对调用配对。日志未保存的完整请求无法逐字还原。
+- 回放脚本分别统计模型反馈和执行记录。界面上，Capsule 的 M 按钮可回看模型反馈，执行步骤在聊天区的「本轮活动」中展开。旧检查点缺少的重试事实由日志匹配后只在内存里补充，脚本核对原反馈、验收证据与终态保持一致。固定历史上的策略差异无法证明实际节省时间或项目验收通过。
+
+策略回归可运行 `node --test tests/node/runtime-v2-execution-progress.test.mjs tests/node/runtime-v2-direct-progress.test.mjs`。
+
+对有单文件补丁或局部替换被源码校验拦截的记录，可运行 `node scripts/replay-execution-evidence.mjs --run RUN_ID --verify-source-reuse`。脚本用调试日志核对拒绝，用检查点恢复原提议和此前的工具回执。按日志估算预算逐轮重建上下文，分别启用、关闭片段复核，并在相同请求上单独撤销片段资格。检查先前成功修改的源码覆盖和原提议的只读预检，再移除读页正文或改动目标行，核对两种情况都被拦截。脚本需要至少一个可复现的受阻案例，不调用模型、不读写目标工程，也不执行语法检查或验收。独立边界测试见[源码回放测试](../tests/node/runtime-v2-source-replay.test.mjs)。
+
 下文的 Trace、Golden 和 Eval 用于 Rust 测试设施。排查桌面应用的 TypeScript 回合时先看上述生产证据，无需先生成 Rust Trace。
 
 ## Rust Harness 的职责
@@ -149,7 +188,7 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin main -- eval
 
 ### 仅在核查 macOS 安装版时使用
 
-`node scripts/verify-install-native-app.mjs` **会替换已安装的 MAIN.app**。仅在安装属于本次任务时执行，并先退出 MAIN。脚本构建本机测试包，验证前端及 Brotli 资产已嵌入可执行文件，执行 ad-hoc 签名并验签。旧包备份至 `~/Library/Application Support/MAIN/App Backups/<timestamp>/`，新包经暂存后整包替换。脚本不调整版本、不启动应用。
+`node scripts/verify-install-native-app.mjs` **会替换已安装的 MAIN.app**。仅在安装属于本次任务时执行，并先退出 MAIN。脚本构建本机测试包，验证前端及 Brotli 资产已嵌入可执行文件，执行 ad-hoc 签名并验签。默认将旧包备份至 `~/Library/Application Support/MAIN/App Backups/<timestamp>/`。传入 `--no-backup` 可跳过备份，替换时仅临时移走旧包用于失败回滚，验证成功后清除。脚本不调整版本、不启动应用。
 
 已有成功 manifest 时，可用 `node scripts/verify-install-native-app.mjs --verify-only` 只读核对源码指纹、嵌入资产、签名和构建包与安装包的文件树哈希。默认 manifest 为 `test-results/native-app-install/build-manifest.json`，可用 `--manifest` 指定另一个路径。构建时若源文件变更，安装会中止。
 

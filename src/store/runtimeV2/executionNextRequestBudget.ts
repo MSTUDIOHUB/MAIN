@@ -1,6 +1,11 @@
+import { buildCommentaryLanguageAnchor } from "../../lib/languageContract";
 import { executionRecoveryContext } from "./executionRecoveryContext";
 import { projectProviderToolPrefix } from "./providerToolPrefix";
 import { runtimeV2CommandTaskReadyForConclusion } from "../../lib/runtime-v2/completion";
+import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
+import { taskSourceIndex } from "../../lib/runtime-v2/turnTaskTargets";
+import { executionDeliveryProgress } from "../../lib/runtime-v2/executionDeliveryProgress";
 import { mainOperationProgress } from "../../lib/runtime-v2/mainOperationProgress";
 import { mainOperationTool } from "../../lib/mainOperations";
 import { FILE_EDIT_TOOL_NAMES } from "../../lib/workspaceMutationTools";
@@ -12,6 +17,7 @@ import {
   deriveRuntimeV2TurnTasks,
   formatRuntimeV2TurnTasksAnchor,
   isRuntimeV2MilestoneCommentaryDue,
+  isRuntimeV2OpeningCommentaryDue,
   optionalImplementationTargets,
   runtimeV2DirectExecuteContractCoverage,
   runtimeV2DirectExecuteReadyForConclusion,
@@ -22,9 +28,10 @@ import {
 } from "../../lib/runtime-v2";
 import { isNonExecutableDocumentPath, sourceValidationHints } from "../../lib/projectValidationOptions";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DirectExecuteMutationTargets } from "../../lib/runtime-v2/validationReceipt";
-import { unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
+import { pendingRepairLocations, unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import { isolatedTestReminder } from "../../lib/runtime-v2/isolatedTest";
+import { outstandingScopeGuidance } from "./executionValidationScopeGuidance";
 import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback";
 import { runtimeV2DeclaredUnityPlayModeInstruction } from "../../lib/runtime-v2/unityPlayMode";
 import type { ToolDefinition } from "../../lib/toolSchemas";
@@ -36,7 +43,7 @@ import {
   extractProtectedNextRequestAnchors,
   type RuntimeV2NextRequestReadBudgetContext,
 } from "./executionBatchReadBudget";
-import { runtimeV2ExecutionContractMutationTargets, type deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME, runtimeV2ExecutionContractMutationTargets, type deriveRuntimeV2ExecutionContract } from "./executionContract";
 import type { RuntimeV2ExecutionContractAdvance } from "./executionContractAdvance";
 import {
   compactTextEnvelopeCatalog,
@@ -67,6 +74,7 @@ import type { runtimeV2GameViewRequestContext } from "./executionUnityGameView";
 import type { RuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 
 export interface RuntimeV2DecisionInstructionInput {
+  readonly managedBrowserAvailable?: boolean;
   readonly command: RuntimeV2Command;
   readonly aggregate: TurnAggregateV1 | null;
   readonly tools: readonly ToolDefinition[];
@@ -86,7 +94,9 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly validationCorrection: RuntimeV2ValidationCorrectionWindow;
   readonly projectValidationCommands: ReturnType<typeof projectFiniteValidationCommands>;
   readonly structuredActionRequired: boolean;
+  readonly textEnvelope?: boolean;
   readonly phaseLanguage: "zh" | "en";
+  readonly commentaryLanguageReminder?: boolean;
   readonly gameViewInstruction: () => string;
   readonly canReportValidation?: boolean;
   readonly canReportPartial?: boolean;
@@ -102,7 +112,7 @@ export type RuntimeV2DecisionInstructionBase = Omit<
 export function implementationSuggestion(
   state: TurnAggregateV1,
   coverage: readonly RuntimeV2MaterializedSourceCoverage[],
-  freeSlots = 1,
+  freeSlots?: number,
 ): string {
   const items = optionalImplementationTargets(state).filter(item => item.assignment && !/[,\r\n]/.test(item.target));
   const eligible = items.filter(item => item.operation === "create" || coverage.some(source =>
@@ -112,7 +122,8 @@ export function implementationSuggestion(
   const disjointItems = items.filter(item => areRuntimeV2SubagentWriteScopesDisjoint([firstChild.target], [item.target]));
   const parent = disjointItems.find(item => !eligible.includes(item)) ?? disjointItems[disjointItems.length - 1];
   if (!parent?.assignment) return "";
-  const maxChildren = Math.min(Math.max(1, Math.floor(freeSlots) || 1), 3);
+  const maxChildren = Math.floor(freeSlots ?? eligible.length);
+  if (maxChildren <= 0) return "";
   const children = [firstChild];
   for (const item of eligible) {
     if (children.length >= maxChildren) break;
@@ -136,7 +147,7 @@ export function implementationSuggestion(
     if (proposal.length > 1600) return "";
     return `One possible split, only if the tasks are independent. Keep ${parent.target} with the parent. If you choose it, call spawn_subagent once with all fields including implementation_operation and success_criteria from this proposal, refining the implementation_plan as needed. Do not delegate parent_work. ${proposal}`;
   }
-  return `Possible parallel split, only if the tasks are independent. Keep ${parent.target} with the parent. You may call spawn_subagent in parallel in the same turn (one non-overlapping file per call) with all fields including implementation_operation and success_criteria from these proposals, refining each implementation_plan as needed. Do not delegate parent_work. ${JSON.stringify(selected)}`;
+  return `Possible parallel split, only if the tasks are independent. Keep ${parent.target} with the parent. You may call spawn_subagent in parallel in the same turn (non-overlapping files with the same operation) with all fields including implementation_operation and success_criteria from these proposals, refining each implementation_plan as needed. Do not delegate parent_work. ${JSON.stringify(selected)}`;
 }
 
 /** Keep attribution visible after intervening source reads, including on
@@ -159,6 +170,49 @@ export function buildRuntimeV2DecisionInstruction(
   return prepareRuntimeV2DecisionInstruction(input)(input.coverage);
 }
 
+/** Use the existing model requests. Never require a discovery round trip,
+ * a checklist call or another read just to satisfy a progress reminder. */
+function checklistGuidance(state: TurnAggregateV1, zh: boolean, suggestChecklist: boolean) {
+  const run = state.run?.identity;
+  if (!run) return "";
+  const lastResponse = [...state.events].reverse().find(event =>
+    event.type === "provider.responded" && isSameCanonicalRunIdentity(event.run, run));
+  const progress = executionDeliveryProgress(state);
+  // A checkpoint already contains the decision that consumed this milestone.
+  // Rendering another candidate context must not consume or repeat it.
+  if (progress && progress.stage !== "discovering") {
+    if (lastResponse && lastResponse.sequence > progress.stageSequence) return "";
+    if (progress.stage === "stalled") {
+      const target = progress.hasChanges
+        ? zh ? "核对尚未满足的验收项，处理剩余改动或验证已有成果。" : "Check outstanding criteria, finish remaining edits or validate the changes."
+        : zh ? "调查持续推进，但还没有实际修改。优先完成证据支持的最小改动并验证。" : "Investigation has continued without an edit. Prioritize the smallest supported change and verify it.";
+      return [target, zh ? "仅为会改变下一步决定的具体缺口补查。已有阻塞时说明依据。" :
+        "Only investigate a specific missing fact that changes the next decision. Identify any concrete blocker.",
+        suggestChecklist && (zh ? "多步骤工作可用 update_tasks 记录目标与验收项。" :
+          "For multi-step work, record targets and checks in update_tasks.")].filter(Boolean).join(" ");
+    }
+    if (!suggestChecklist) return "";
+    if (progress.stage === "diagnosed") return zh
+      ? "已有失败的验证回执。用它确定下一步修复和复验范围。多步骤工作可用 update_tasks 关联已确认的文件与检查，复用已读内容。"
+      : "Use the failed check to identify the repair and retest scope. For multi-step work, link confirmed targets and checks in update_tasks. Reuse existing reads.";
+    if (progress.stage === "handoff") return zh
+      ? "结合已交接的证据确认剩余改动。多步骤工作可用 update_tasks 记录独立目标和验证，直接推进已明确的部分。"
+      : "Use the delivered findings to identify remaining edits. For multi-step work, record independent targets and checks in update_tasks and proceed with the confirmed work.";
+  } else if (!suggestChecklist || progress && lastResponse) return "";
+  if (!lastResponse && (progress?.stage === "discovering" || !taskSourceIndex(state).currentRunReads.size)) {
+    return zh
+      ? "先明确用户要的结果和验收条件。范围不明时，复用现有证据，做必要的简短调查再列清单。简单任务直接处理。"
+      : "Identify the requested outcome and acceptance criteria. If scope is uncertain, reuse existing evidence and investigate briefly before making a checklist. Handle simple work directly.";
+  }
+  if (!progress) {
+    const sources = taskSourceIndex(state);
+    if (!sources.currentRunReads.size || lastResponse && [...sources.readCalls.values()].some(sequence => sequence < lastResponse.sequence)) return "";
+  }
+  return zh
+    ? "多步骤工作在范围明确后可用 update_tasks 列出可执行的改动和验证，只填已确认的目标与必要依赖。复用已读内容，按新证据调整清单。"
+    : "Once scope is clear for multi-step work, use update_tasks for actionable outcomes and checks with confirmed targets and necessary dependencies. Reuse prior reads and revise the list as evidence changes.";
+}
+
 /** Compaction tries many sets of source pairs against one immutable decision.
  * Derive validation and task status once, then render each proposed coverage. */
 export function prepareRuntimeV2DecisionInstruction(
@@ -179,6 +233,8 @@ export function prepareRuntimeV2DecisionInstruction(
   const uncertain = uncertainEffects(aggregate);
   const checked = direct && !uncertain.length && runtimeV2DirectExecuteReadyForConclusion(aggregate);
   const lastChange = aggregate && latestRuntimeV2WorkspaceChange(aggregate);
+  const attachment = direct && aggregate.objective.completionRequirement?.kind === "requested_operation" &&
+    aggregate.objective.completionRequirement.channel === "artifact";
   // A single successful shell receipt can be only a prerequisite. Without
   // edits, validation mode still serves the user's full operation request.
   const commandOperation = direct && !lastChange &&
@@ -237,7 +293,10 @@ export function prepareRuntimeV2DecisionInstruction(
         })}.`
       : "";
   const needsChecks = direct && !checked && !canReportValidation && toolNames.has("run_command");
-  const retry = needsChecks ? unresolvedDirectChecks(aggregate) : [];
+  const outstanding = needsChecks ? unresolvedDirectChecks(aggregate) : [];
+  const retry = outstanding.filter(check => !check.needsCoverage);
+  const coverageGaps = outstanding.filter(check => check.needsCoverage);
+  const pendingLocations = aggregate ? pendingRepairLocations(aggregate, retry) : [];
   const compilation = deriveUnityCompilation(aggregate);
   const changed = needsChecks ? runtimeV2DirectExecuteMutationTargets(aggregate) : [];
   const hints = !input.projectValidationCommands.length && !compilation ? sourceValidationHints(changed) : [];
@@ -248,6 +307,9 @@ export function prepareRuntimeV2DecisionInstruction(
   const lastCheck = needsChecks && requestMode === "validate" && [...aggregate.events].reverse().find(event =>
     event.type === "validation.completed" && !event.reusedValidationEventId);
   const manifests = [...new Set(input.projectValidationCommands.map(item => item.manifestPath))];
+  const limitedScope = needsChecks && !retry.length && !coverageGaps.length && !validationCorrection.active &&
+    !controls.length && !commandReceiptReady && !input.canReportPartial && !compilation
+    ? outstandingScopeGuidance(aggregate, input.phaseLanguage === "zh") : "";
   const workspaceChange = requestMode === "execute" && aggregate?.objective.completionRequirement?.kind === "workspace_change"
     ? lastChange ? "started" : "pending" : undefined;
   const latestResult = aggregate && [...aggregate.events].reverse().find(event =>
@@ -256,6 +318,9 @@ export function prepareRuntimeV2DecisionInstruction(
   const turnTasksAnchor = formatRuntimeV2TurnTasksAnchor(aggregate);
   const suggestChecklist = !controls.length && !commandReceiptReady && (requestMode === "analyze" || requestMode === "execute") &&
     toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) && !turnTasksAnchor && !executionContract && !lastChange;
+  const checklist = aggregate && (suggestChecklist || requestMode === "execute" && !controls.length &&
+      hasMutationTool && !checked && !uncertain.length)
+    ? checklistGuidance(aggregate, input.phaseLanguage === "zh", suggestChecklist) : "";
   const contractCoverage = aggregate?.strategy === "execute" && executionContract
     ? runtimeV2DirectExecuteContractCoverage(aggregate) : null;
   const playMode = requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "";
@@ -264,13 +329,95 @@ export function prepareRuntimeV2DecisionInstruction(
     ? executionRecoveryContext(aggregate, input.command) : "";
   const citations = childCitationInstruction(input);
   const localCheck = aggregate && toolNames.has("run_isolated_test") ? isolatedTestReminder(aggregate) : "";
-  return coverage => ({
+  const verification = verificationObstacleHandoff ? "" : runtimeV2SelfVerificationGuidance({
+    managedBrowserAvailable: input.managedBrowserAvailable,
+    aggregate, requestMode, toolNames, obstacle: verificationObstacle,
+    phaseLanguage: input.phaseLanguage,
+    canReportValidation: Boolean(canReportValidation),
+  });
+  const needsChecklistReminder = Boolean(
+    aggregate?.run && aggregate.turn?.workspaceKey &&
+    !checklist &&
+    !turnTasksAnchor &&
+    !executionContract &&
+    toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) &&
+    taskSourceIndex(aggregate).currentRunReads.size >= 2,
+  );
+  const canRecordParallelContract =
+    needsChecklistReminder &&
+    input.command.payload.automaticDelegation === true &&
+    Number(input.command.payload.remainingSubagentCapacity) > 0 &&
+    input.command.payload.collaborationRequestMode !== "serialized" &&
+    toolNames.has(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME);
+  const commentaryLanguageHint = input.phaseLanguage
+    ? buildCommentaryLanguageAnchor(input.phaseLanguage)
+    : "";
+  return coverage => {
+    const modeInstruction = controls.length ? [
+      "MAIN control receipts: " + JSON.stringify(controlStatus),
+      controls.some(item => !item.receipt && !item.rejection) ? "Use the requested tool for each pending goal. Do not repeat an accepted call." : "",
+      controls.some(item => item.receipt && item.goal.waitForResult && !item.result)
+        ? "Call monitor_workspace_sessions with session_ids and a positive wait_ms to collect outstanding results. Surface any approval or blocker."
+        : controls.every(item => !!item.receipt)
+          ? "Report verified outcomes directly. Distinguish accepted work from completed results. For requested command output, use the matching lastCommand receipt to check the worker summary." : "",
+      turnTasksAnchor,
+    ].filter(Boolean).join("\n") : providerModeInstruction(input.command, input.preferredValidation, {
+      phaseLanguage: input.phaseLanguage,
+      workspaceChange,
+      commandOperation,
+      investigationOnly: isInvestigationOnlyExecute(aggregate),
+      priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
+        : latestResult?.type === "validation.completed" && !latestResult.passed,
+      openingProgressDue: (requestMode === "execute" || requestMode === "analyze") && !validationOutcome &&
+        !input.textEnvelope && input.tools.length > 0 && isRuntimeV2OpeningCommentaryDue(aggregate),
+      milestoneProgressDue: (requestMode === "execute" || requestMode === "validate") && !validationOutcome &&
+        isRuntimeV2MilestoneCommentaryDue(aggregate),
+      validationOutcome,
+      missingDocuments: documentReadback?.missingTargets,
+      documentReadbackTargets: toolNames.has("read_file") ? documentReadback?.pendingTargets : undefined,
+      hasReadFile: toolNames.has("read_file"),
+      hasProjectSkeleton: toolNames.has("get_project_skeleton"),
+      hasBaselineTopology: input.hasBaselineTopology,
+      editorDiagnosticRepair: input.editorDiagnosticRepair,
+      hasMutation: hasMutationTool,
+      hasContractTool: toolNames.has(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME),
+      hasChecklistTool: toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME),
+      checklistGuidance: checklist,
+      hasCreateFile: toolNames.has("write_file"),
+      hasSpawnSubagent: toolNames.has("spawn_subagent"),
+      hasWaitSubagents: toolNames.has("wait_subagents"),
+      hasMaterializedSourceEvidence: coverage.length > 0,
+      sourceOnlyFrontier: input.sourceOnlyFrontier && coverage.length > 0,
+      materializedSourceCoverage: [...coverage],
+      workspaceKey: aggregate?.turn?.workspaceKey,
+      actionWindow: input.actionWindow,
+      executionContract: validationCorrection.active ? null : executionContract,
+      executionContractAdvanceRequired: executionContractAdvance.required,
+      executionContractPendingTargets: executionContractAdvance.pendingTargets,
+      validationCorrectionActive: validationCorrection.active && !(input.canReportPartial && commandOperation),
+      validationDependencyMissing: validationCorrection.validationDependencyMissing,
+      automaticDiagnostic: validationCorrection.automaticDiagnostic,
+      diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
+      validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
+      failedValidationCommand: validationCorrection.failedValidationCommand,
+      failedValidationCwd: validationCorrection.failedValidationCwd,
+      turnTasksAnchor,
+      unityProjectFragment:
+        compilation?.receipt?.result.status === "project_fragment" &&
+        input.projectValidationCommands.length === 0,
+    });
+    return {
     role: "system" as const,
     runtimeSystemOrigin: "main_runtime_v2" as const,
     content: [
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
-      input.fullAccess ? [
+      attachment && toolNames.has("create_artifact")
+        ? runtimeV2CommandTaskReadyForConclusion(aggregate)
+          ? "Verified conversation attachment available. Refer to it by filename. Mention any code-drawn image is rendered locally without an image model. Finish when all requested outputs are attached."
+          : "Deliver the attachment using create_artifact. No project writes, shell or Python. Read Skill references via load_skill(skill_id, resource). For pixel art send one static PixelSpec JSON string in content and a .png name. Omit optional fields unless needed. Correct errors from the renderer. A text block alone cannot deliver a file."
+        : "",
+      input.fullAccess && !attachment ? [
         input.globalChatRoot
           ? "Full Access is on in Global Chat. There is no project. Use absolute local paths for files on this computer. Relative paths and the default command cwd refer to this session's temporary folder " + JSON.stringify(input.globalChatRoot) + "."
           : "Full Access is on for this session. Available file tools accept literal absolute local paths outside the workspace. Relative paths and apply_patch stay workspace-scoped.",
@@ -279,11 +426,6 @@ export function prepareRuntimeV2DecisionInstruction(
       localCheck,
       playMode,
       recovery,
-      suggestChecklist
-        ? input.phaseLanguage === "zh"
-          ? "对于多步骤工作，首次行动时一并调用 update_tasks，向用户展示简短清单并随进展更新。"
-          : "For multi-step work, share a short checklist with update_tasks alongside the first substantive action and keep it current."
-        : "",
       input.projectValidationReceipt,
       suggestContentCheck
         ? "For a prose deliverable, a finite command can assert expected file contents and exit nonzero on mismatch. File statistics alone cannot establish correctness. Keep any other requested work and checks in scope."
@@ -312,63 +454,29 @@ export function prepareRuntimeV2DecisionInstruction(
       uncertain.length
         ? "Interrupted: " + JSON.stringify(uncertain.slice(-4).map(item => item.payload.toolName)) + ". " + UNCERTAIN_EFFECT_NOTICE
         : "",
-      !uncertain.length && workspaceChange === "pending"
-        ? input.phaseLanguage === "zh"
-          ? "用户要求的修改还未落地。已有信息足以确定下一步改动时，就动手实施并验证。"
-          : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."
+      !uncertain.length && workspaceChange === "pending" && !input.command.payload.explainImplementationScope &&
+        input.command.payload.contractRejectionRepair !== "read_unread_then_retry" &&
+        !(checklist && aggregate && executionDeliveryProgress(aggregate)?.stage === "stalled")
+        ? canRecordParallelContract
+          ? input.phaseLanguage === "zh"
+            ? "用户要求的修改还未落地。已有信息足以确定改动时，若涉及多步骤或多文件，先用 update_tasks 列出目标与验收项（需并行修改多个独立文件时先调用 record_execution_contract），再动手实施并验证；单一简单改动可直接修改。"
+            : "The requested workspace change is still pending. Once you have enough evidence, for multi-step or multi-file work record targets and checks with update_tasks first (and call record_execution_contract before editing independent files in parallel), then implement and verify; for a single simple edit, proceed directly."
+          : needsChecklistReminder
+            ? input.phaseLanguage === "zh"
+              ? "用户要求的修改还未落地。已有信息足以确定改动时，若涉及多步骤或多文件，先用 update_tasks 列出目标与验收项再动手实施并验证；单一简单改动可直接修改。"
+              : "The requested workspace change is still pending. Once you have enough evidence, for multi-step or multi-file work record targets and checks with update_tasks first, then implement and verify; for a single simple edit, proceed directly."
+            : input.phaseLanguage === "zh"
+              ? "用户要求的修改还未落地。已有信息足以确定下一步改动时，就动手实施并验证。"
+              : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."
         : "",
-      controls.length ? [
-        "MAIN control receipts: " + JSON.stringify(controlStatus),
-        controls.some(item => !item.receipt && !item.rejection) ? "Use the requested tool for each pending goal. Do not repeat an accepted call." : "",
-        controls.some(item => item.receipt && item.goal.waitForResult && !item.result)
-          ? "Call monitor_workspace_sessions with session_ids and a positive wait_ms to collect outstanding results. Surface any approval or blocker."
-          : controls.every(item => !!item.receipt)
-            ? "Report verified outcomes directly. Distinguish accepted work from completed results. For requested command output, use the matching lastCommand receipt to check the worker summary." : "",
-        turnTasksAnchor,
-      ].filter(Boolean).join("\n") : providerModeInstruction(input.command, input.preferredValidation, {
-        phaseLanguage: input.phaseLanguage,
-        workspaceChange,
-        commandOperation,
-        priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
-          : latestResult?.type === "validation.completed" && !latestResult.passed,
-        milestoneProgressDue: (requestMode === "execute" || requestMode === "validate") && !validationOutcome &&
-          isRuntimeV2MilestoneCommentaryDue(aggregate),
-        validationOutcome,
-        missingDocuments: documentReadback?.missingTargets,
-        documentReadbackTargets: toolNames.has("read_file") ? documentReadback?.pendingTargets : undefined,
-        hasReadFile: toolNames.has("read_file"),
-        hasProjectSkeleton: toolNames.has("get_project_skeleton"),
-        hasBaselineTopology: input.hasBaselineTopology,
-        editorDiagnosticRepair: input.editorDiagnosticRepair,
-        hasMutation: hasMutationTool,
-        hasCreateFile: toolNames.has("write_file"),
-        hasSpawnSubagent: toolNames.has("spawn_subagent"),
-        hasWaitSubagents: toolNames.has("wait_subagents"),
-        hasMaterializedSourceEvidence: coverage.length > 0,
-        sourceOnlyFrontier: input.sourceOnlyFrontier && coverage.length > 0,
-        materializedSourceCoverage: [...coverage],
-        workspaceKey: aggregate?.turn?.workspaceKey,
-        actionWindow: input.actionWindow,
-        executionContract: validationCorrection.active ? null : executionContract,
-        executionContractAdvanceRequired: executionContractAdvance.required,
-        executionContractPendingTargets: executionContractAdvance.pendingTargets,
-        validationCorrectionActive: validationCorrection.active && !(input.canReportPartial && commandOperation),
-        validationDependencyMissing: validationCorrection.validationDependencyMissing,
-        automaticDiagnostic: validationCorrection.automaticDiagnostic,
-        diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
-        validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
-        failedValidationCommand: validationCorrection.failedValidationCommand,
-        failedValidationCwd: validationCorrection.failedValidationCwd,
-        turnTasksAnchor,
-        unityProjectFragment:
-          compilation?.receipt?.result.status === "project_fragment" &&
-          input.projectValidationCommands.length === 0,
-      }),
-      !controls.length && !commandReceiptReady && !canReportValidation && !checked && input.projectValidationCommands.length
+      modeInstruction,
+      !attachment && !controls.length && !commandReceiptReady && !canReportValidation && !checked && input.projectValidationCommands.length
         ? `Project validation commands from ${manifests.join(", ")}: ${input.projectValidationCommands.map((option) => JSON.stringify(option.command)).join(", ")}. Call run_command with a command that covers the outstanding check, then continue from its result.`
         : "",
       retry.length ? `Outstanding failed checks: ${JSON.stringify(retry.map(({ command, cwd }) => ({ command, cwd })))}. Recheck after addressing the cause. An unrelated pass cannot clear a failure.` : "",
-      hints.length ? `Select finite checks for all changed languages. Prefer existing project commands. These are suggestions only: ${JSON.stringify(hints)}. Syntax checks cannot establish behavior. Correct actual failures and rerun affected checks.` : "",
+      coverageGaps.length ? `Checks exited zero without confirmed coverage: ${JSON.stringify(coverageGaps.map(({ command, cwd }) => ({ command, cwd })))}. Do not repeat them unchanged. Use a scoped required check or an execution contract that covers the affected inputs.` : "",
+      pendingLocations.length ? `Other diagnostics refer to unchanged sources already inspected: ${JSON.stringify(pendingLocations)}. Reuse their evidence. Correct remaining causes or run the check directly if an indirect fix addresses them.` : "",
+      limitedScope || (hints.length ? `Select finite checks for all changed languages. Use required checks that actually cover the changes. If scripts can silently skip work or only launch a probe, use direct inline assertions that exit nonzero on mismatch. These are suggestions only: ${JSON.stringify(hints)}. Syntax checks cannot establish behavior. Correct actual failures and rerun affected checks.` : ""),
       runtimeV2CurrentToolSurfaceInstruction(
         input.tools,
         input.structuredActionRequired,
@@ -386,19 +494,18 @@ export function prepareRuntimeV2DecisionInstruction(
                 (Array.isArray(input.command.payload.activeSubagents) ? input.command.payload.activeSubagents.length : 0),
             ),
           ) : "",
-      verificationObstacleHandoff
-        ? ""
-        : runtimeV2SelfVerificationGuidance({
-            aggregate,
-            requestMode,
-            toolNames,
-            obstacle: verificationObstacle,
-            phaseLanguage: input.phaseLanguage,
-            canReportValidation: Boolean(canReportValidation),
-          }),
+      verification,
       input.gameViewInstruction(),
+      input.commentaryLanguageReminder &&
+        !canReportValidation &&
+        (requestMode === "execute" || requestMode === "validate") &&
+        commentaryLanguageHint &&
+        !modeInstruction.includes(commentaryLanguageHint)
+        ? commentaryLanguageHint
+        : "",
     ].filter(Boolean).join("\n") + citations,
-  });
+    };
+  };
 }
 
 function resolveWorstCaseNextToolDefinitions(input: {

@@ -29,6 +29,7 @@ test("sidebar remove last workspace clears ChatArea and shows global empty state
   page,
 }) => {
   await page.goto("/?e2eScenario=sidebar-remove-last-workspace");
+  await page.waitForFunction(() => (window as any).__CODELY_E2E__?.initialized);
 
   // Verify initial state: workspace is active, session has content
   const snapshot = await page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.());

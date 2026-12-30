@@ -42,7 +42,7 @@ export function subscribeSubagentLiveProgress(listener: () => void): () => void 
 
 export function subagentLiveProgressFor(
   items: readonly SubagentLiveProgress[],
-  child: Pick<SubagentRunSnapshot, "id" | "threadId" | "parentTurnId" | "parentRunId" | "runId" | "status">,
+  child: Pick<SubagentRunSnapshot, "id" | "threadId" | "sessionEpoch" | "parentTurnId" | "parentRunId" | "runId" | "attemptId" | "status">,
 ): SubagentLiveProgress | undefined {
   if (!child.runId || !child.parentRunId || !["queued", "starting", "running", "summarizing"].includes(child.status)) return;
   // Historical panel records do not contain epoch or attempt. Never pick a
@@ -51,7 +51,9 @@ export function subagentLiveProgressFor(
   for (const item of items) {
     const { run } = item;
     if (item.jobId !== child.id || run.sessionKey !== child.threadId || run.turnId !== child.parentTurnId ||
-        run.parentRunId !== child.parentRunId || run.runId !== child.runId) continue;
+        run.parentRunId !== child.parentRunId || run.runId !== child.runId ||
+        (child.sessionEpoch !== undefined && child.sessionEpoch !== run.sessionEpoch) ||
+        (child.attemptId !== undefined && child.attemptId !== run.attemptId)) continue;
     if (match) return;
     match = item;
   }

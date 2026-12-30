@@ -1,4 +1,4 @@
-import type { RuntimeV2SubagentJob } from "../../lib/runtime-v2";
+import { areRuntimeV2SubagentWriteScopesDisjoint, type RuntimeV2SubagentJob } from "../../lib/runtime-v2";
 import type { RuntimeV2LiveExecutionState } from "./executionTypes";
 
 export function normalizedRuntimeV2SubagentPath(value: unknown): string {
@@ -14,10 +14,7 @@ export function runtimeV2SubagentPathsOverlap(
   left: unknown,
   right: unknown,
 ): boolean {
-  const a = normalizedRuntimeV2SubagentPath(left);
-  const b = normalizedRuntimeV2SubagentPath(right);
-  if (!a || !b || a === "." || b === ".") return true;
-  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  return !areRuntimeV2SubagentWriteScopesDisjoint([String(left || "")], [String(right || "")]);
 }
 
 export function runtimeV2JobOwnsMutationTargets(input: {

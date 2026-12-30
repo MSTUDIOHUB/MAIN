@@ -280,6 +280,7 @@ test.describe("subagent activity and right panel", () => {
       await expect(page.getByTestId("subagent-section-done")).toBeVisible();
       await expect(page.getByTestId("subagent-detail")).toHaveAccessibleName("Mendel");
 
+      await expect(panel.locator(".sa-header")).toHaveCSS("border-bottom-width", "0px");
       const baseline = await page.evaluate(() => {
         const bounds = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
         const center = (selector: string) => { const { top, height } = bounds(selector); return top + height / 2; };
@@ -331,6 +332,39 @@ test.describe("subagent activity and right panel", () => {
       await expect(detail).toContainText("新证据 6 · 返回 1 · 交付 0 · 采用 0");
     });
   }
+
+  test("guidance and stop reach only the selected live attempt", async ({ page }) => {
+    await page.goto("/?e2eScenario=subagents-panel");
+    await page.getByTestId("subagent-activity-subagent-mendel").click();
+    const field = page.getByTestId("subagent-guidance-input");
+    await expect(field).toHaveCount(0);
+    await page.evaluate(async () => {
+      const resource = (path: string) => performance.getEntriesByType("resource")
+        .filter(entry => new URL(entry.name).pathname === path).at(-1)?.name ?? path;
+      const { useAppStore } = await import(resource("/src/store/useAppStore.ts")) as typeof import("/src/store/useAppStore.ts");
+      const { beginSubagentLiveProgress } = await import(resource("/src/lib/subagentLiveProgress.ts"));
+      const { bindSubagentControl } = await import(resource("/src/lib/subagentControl.ts"));
+      const id = "subagent-mendel";
+      const run = { sessionKey: "/tmp/e2e-subagents-panel:999702", sessionEpoch: "test", turnId: "e2e-subagents-panel-turn",
+        runId: "mendel", parentRunId: "parent", attemptId: "attempt-1" };
+      useAppStore.setState(state => ({
+        runtimeEvents: state.runtimeEvents.map(event => event.type === "subagent.created" && event.subagent.id === id
+          ? { ...event, subagent: { ...event.subagent, runId: run.runId, parentRunId: run.parentRunId,
+            sessionEpoch: run.sessionEpoch, attemptId: run.attemptId } } : event),
+      }));
+      const controller = new AbortController();
+      const control = bindSubagentControl(run, id, controller);
+      beginSubagentLiveProgress(run, id, controller.signal);
+      Object.assign(window, { fixtureChild: { controller, control } });
+    });
+    await field.fill("Check the empty state.");
+    await page.getByTestId("subagent-guidance-send").click();
+    await expect(field).toHaveValue("");
+    expect(await page.evaluate(() => (window as any).fixtureChild.control.takeGuidance())).toEqual(["Check the empty state."]);
+    await page.getByTestId("stop-subagent-button").click();
+    expect(await page.evaluate(() => (window as any).fixtureChild.controller.signal.aborted)).toBe(true);
+    await expect(field).toHaveCount(0);
+  });
 
   test("shows per-child model output, observations and pending collection without exposing the stream", async ({ page }, testInfo) => {
     await page.goto("/?e2eScenario=subagents-panel&theme=dark");

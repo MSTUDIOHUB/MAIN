@@ -1,7 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { VisualState } from "../../lib/visualize";
 import { frameShell, mountVisualFrame } from "./visualizeFrame";
-import { useEffectiveThemeMode } from "../useThemePalette";
+
+// Both clients publish the resolved theme here. The phone has no desktop store.
+function watchTheme(update: () => void) {
+  const observer = new MutationObserver(update);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  return () => observer.disconnect();
+}
+const readTheme = () => document.documentElement.dataset.theme || "dark";
 
 interface Props {
   html: string;
@@ -13,7 +20,7 @@ interface Props {
 
 export default function VisualizeHtml(props: Props) {
   const { html, language, title } = props;
-  const theme = useEffectiveThemeMode();
+  const theme = useSyncExternalStore(watchTheme, readTheme);
   const latest = useRef(props);
   latest.current = props;
   const frame = useRef<HTMLIFrameElement>(null);

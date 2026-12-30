@@ -104,6 +104,31 @@ async function open(t, hasTouch = true) {
   return { page, input, button: name => page.getByRole("button", { name, exact: true }) };
 }
 
+test("Visualize keeps a localized editable prefix and leaves task mode and project access alone", async t => {
+  const { page, input, button } = await open(t);
+  await input.fill("示例 /vis");
+  await expect(page.getByRole("option", { name: /可视化/ })).toHaveCount(0);
+  await input.fill("/VIS");
+  await page.getByRole("option", { name: /可视化/ }).tap();
+  await expect(input).toHaveValue("/可视化 ");
+  await input.pressSequentially("A vs B");
+  await button("发送").tap();
+  const sent = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(sent.text, "/可视化 A vs B");
+  assert.equal(sent.explicitIntent, undefined);
+  assert.equal(sent.sessionCollaboration, undefined);
+  await page.evaluate(() => window.update({ language: "en", workspace: { path: "", global: true } }));
+  await expect(input).toHaveAttribute("aria-label", "Message");
+  await input.fill("/");
+  await expect(page.getByRole("option")).toHaveCount(1);
+  await expect(page.getByRole("option")).toContainText("/visualize");
+  await input.fill("/可视");
+  await input.press("Enter");
+  await expect(input).toHaveValue("/visualize ");
+  await input.fill("@");
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+});
+
 test("accepting a reference does not move a new selection on the next frame", async t => {
   const { page, input, button } = await open(t);
   await input.fill("参考 #");
@@ -561,6 +586,8 @@ test("reasoning capsule popover matches desktop Codex design across themes, touc
   }, [localQwen4, cloudResponses, cloudKimi]);
 
   await expect(trigger).toBeVisible();
+  await expect(trigger).toHaveText("默认");
+  await expect(trigger).toHaveClass(/\bis-active\b/);
   // Trigger lives in composer-actions beside Send, not inside compose-controls.
   assert.equal(await trigger.evaluate(el => Boolean(el.closest(".composer-actions"))), true);
   assert.equal(await trigger.evaluate(el => Boolean(el.closest(".compose-controls"))), false);
@@ -653,6 +680,8 @@ test("reasoning capsule popover matches desktop Codex design across themes, touc
   // Clicking Auto sparkle button resets to auto mode.
   await autoBtn.click();
   await expect(activeLabel).toHaveText("默认");
+  await expect(trigger).toHaveText("默认");
+  await expect(trigger).toHaveClass(/\bis-active\b/);
   assert.equal(await page.evaluate(() => window.commands.at(-1).reasoningMode), "auto");
   await page.evaluate((controls) => window.update({ reasoningControls: controls }), [
     localQwen4, cloudResponses, cloudKimi,
@@ -699,62 +728,37 @@ test("reasoning capsule popover matches desktop Codex design across themes, touc
   await expect(button("停止运行")).toBeVisible();
 });
 
-test("mobile Plan and Collaborate replace one another and pasted conflicts stay in the draft", async t => {
-  const {page, input, button} = await open(t);
-  await page.evaluate(() => window.update({ sessions: [{ id:1, active:true, collaboration: { members:[] } }] }));
-  const plan = page.getByTestId("composer-mode-chip-plan");
-  const collaboration = page.getByTestId("composer-mode-chip-collaborate");
-  for (const name of ["计划", "协作", "计划"]) {
-    await input.fill("/" + name);
-    await page.getByRole("option", {name:new RegExp(name)}).click();
-    await expect(name === "计划" ? plan : collaboration).toBeVisible();
-    await expect(name === "计划" ? collaboration : plan).toHaveCount(0);
-  }
-  await plan.click();
-  for (const text of ["/计划 /协作 改颜色", "/collab /plan change colors"]) {
-    await input.fill(text);
-    await button("发送").click();
-    await expect(input).toHaveValue(text);
-    assert.equal(await page.evaluate(() => window.commands.length), 0);
-  }
-});
-
-test("mobile collaboration sends one batch, preserves delegation and can join the exact running turn", async t => {
+test("mobile plans respect the subagent switch and retired shortcuts stay plain text", async t => {
   const {page, input, button} = await open(t);
   await page.evaluate(() => window.update({ sessions: [{ id:1, active:true, collaboration: { members:[] } }],
     composerPreferences:{webSearchEnabled:true,preferSubagents:true} }));
   await input.fill("/");
-  await page.getByRole("option", {name:/协作/}).click();
-  await expect(page.getByTestId("composer-mode-chip-collaborate")).toBeVisible();
-  await expect(button("子智能体偏好")).toBeDisabled();
+  await expect(page.getByRole("option", { name: /计划/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /协作/ })).toHaveCount(0);
+  await page.getByRole("option", { name: /计划/ }).click();
+  const plan = page.getByTestId("composer-mode-chip-plan");
+  await expect(plan).toBeVisible();
+  await expect(button("子智能体偏好")).toBeEnabled();
   await input.fill("修复保存问题");
   await button("发送").click();
   const submission = await page.evaluate(() => window.commands.at(-1));
-  assert.equal(submission.sessionCollaboration,true);
-  assert.equal(submission.preferSubagents,false);
-  assert.equal(submission.text,"修复保存问题");
+  assert.equal(submission.sessionCollaboration, undefined);
+  assert.equal(submission.preferSubagents, true);
+  assert.equal(submission.explicitIntent, "plan");
+  assert.equal(submission.text, "修复保存问题");
   await expect(button("子智能体偏好")).toHaveAttribute("aria-pressed","true");
   await page.evaluate(() => window.update({isGenerating:true,agentStatus:"running",
     stopTarget:{sessionKey:"s",sessionEpoch:"current",turnId:"t",runId:"r",attemptId:"a",parentRunId:null}}));
-  await input.fill("/协作");
-  await page.getByRole("option",{name:/协作/}).click();
-  const cmd = await page.evaluate(() => window.commands.at(-1));
-  assert.equal(cmd.action,"enable");
-  assert.equal(cmd.run.runId,"r");
-  assert.equal(cmd.target.sessionEpoch,"current");
-  await expect(input).toHaveValue("");
-  await page.evaluate(() => window.update({sessions:[{id:1, active:true,collaboration:{active:true,members:[]}}]}));
-  await expect(page.getByText("协作中")).toBeVisible();
-  await page.evaluate(() => window.update({ canGuide:true,
-    guidanceTarget:{sessionKey:"s",sessionEpoch:"current",turnId:"t",runId:"r",attemptId:"a",parentRunId:null} }));
+  await expect(button("子智能体偏好")).toBeDisabled();
   await input.fill("/协作 新玩家默认用中画质");
-  await page.getByTestId("enable-collaboration-now").click();
-  const guidance = await page.evaluate(() => window.commands.at(-1));
-  assert.equal(guidance.type,"guide_run");
-  assert.equal(guidance.text,"新玩家默认用中画质");
-  assert.equal(guidance.target.runId,"r");
-  await expect(input).toHaveValue("");
-  await expect(page.getByTestId("composer-stop-button")).toHaveAttribute("aria-label","停止整批协作");
+  await expect(page.getByTestId("enable-collaboration-now")).toHaveCount(0);
+  await page.getByTestId("composer-queue-button").click();
+  const queued = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(queued.type,"send_instruction");
+  assert.equal(queued.text,"/协作 新玩家默认用中画质");
+  assert.equal(queued.preferSubagents, true);
+  assert.equal(queued.sessionCollaboration, undefined);
+  await expect(page.getByTestId("composer-stop-button")).toHaveAttribute("aria-label","停止运行");
   await page.getByTestId("composer-stop-button").click();
   assert.equal(await page.evaluate(() => window.commands.at(-1).type),"stop_generation");
 });

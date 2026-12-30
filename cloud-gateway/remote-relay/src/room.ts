@@ -752,6 +752,20 @@ export class RemoteRoom extends DurableObject<Env> {
       return;
     }
 
+    if (type === "pairing_required") {
+      // Only the authenticated desktop can report this. Forward a fixed
+      // status to that phone without changing authorization or stored data.
+      for (const phone of this.getOnlinePhones()) {
+        if (phone.phoneId === frame.phoneId) {
+          this.safeSend(phone.ws, {
+            type: "error", code: "pairing_required", fatal: true,
+            message: "电脑缺少这台设备的配对密钥，请在 MAIN 的「手机远程控制」中生成新二维码并扫码。",
+          });
+        }
+      }
+      return;
+    }
+
     if (type === "rotate_room_epoch") {
       const epoch = Number(frame.epoch);
       if (Number.isSafeInteger(epoch) && epoch > meta.room_epoch) {

@@ -4,6 +4,7 @@ import {
   getSubagentLiveProgressSnapshot, subagentLiveProgressFor, subscribeSubagentLiveProgress,
 } from "../lib/subagentLiveProgress";
 import { isSubagentActiveStatus, type SubagentDisposition } from "../lib/subagentPresentation";
+import { guideSubagentRun, hasLiveSubagentController } from "../lib/subagentControl";
 import type { SubagentRunRecord } from "../lib/subagents";
 import MarkdownRenderer from "./MarkdownRenderer";
 import SubagentsPanelView, { type SubagentPanelLiveProgress } from "./SubagentsPanelView";
@@ -35,6 +36,8 @@ export default function SubagentsPanel(props: SubagentsPanelProps) {
       }
       const request = requests.find(item => item.kind === "model" && item.run.runId === run.runId &&
         item.run.sessionKey === run.threadId && item.run.parentRunId === run.parentRunId && item.run.turnId === run.parentTurnId &&
+        (!run.sessionEpoch || item.run.sessionEpoch === run.sessionEpoch) &&
+        (!run.attemptId || item.run.attemptId === run.attemptId) &&
         (!live || (item.run.sessionEpoch === live.run.sessionEpoch && item.run.attemptId === live.run.attemptId)));
       if (request?.kind === "model") stageMap[run.id] = request.stage;
     }
@@ -44,6 +47,11 @@ export default function SubagentsPanel(props: SubagentsPanelProps) {
   return (
     <SubagentsPanelView
       {...props}
+      onGuide={guideSubagentRun}
+      onStop={id => {
+        const selected = props.runs.find(run => run.id === id);
+        if (selected && hasLiveSubagentController(selected)) props.onStop(id);
+      }}
       liveById={liveById}
       stageById={stageById}
       renderMarkdown={(content, size) => (

@@ -1,6 +1,9 @@
-import { EFFECT_OUTCOME_UNKNOWN, mayHaveDispatched, needsEffectDispatch, repeatsUncertainEffect, uncertainEffects, UNCERTAIN_EFFECT_NOTICE } from "./effectDispatch";
+import { EFFECT_OUTCOME_UNKNOWN, mayHaveDispatched, needsEffectDispatch, repeatsUncertainEffect, UNCERTAIN_EFFECT_NOTICE } from "./effectDispatch";
 import type { TurnAggregateV1 } from "./aggregate";
-import { parseRuntimeV2FinalizationPayload, runtimeV2TerminalProjection } from "./terminal";
+import type { PendingPermissionWait } from "./turnTiming";
+import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
+import { parseRuntimeV2FinalizationPayload } from "./terminal";
+import { finishControllerRun, resumeControllerTerminal, type ControllerTerminalContext } from "./controllerTerminal";
 import { admissionDraft, observationDraft, type RuntimeV2Admission, type RuntimeV2Observation } from "./controllerEvents";
 export type { RuntimeV2Admission } from "./controllerEvents";
 import {
@@ -9,16 +12,15 @@ import {
   type RuntimeV2Projection,
   type RuntimeV2ResultKind,
   type RuntimeV2RunIdentity,
-  type RuntimeV2TerminalOutcome,
 } from "./contracts";
-import { decideNextCommands, type RuntimeV2DecisionInput } from "./decision";
+import { concurrentReadPrefix, decideNextCommands, type RuntimeV2DecisionInput } from "./decision";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./workspaceReadPolicy";
 import type { RuntimeV2Event, RuntimeV2EventDraft } from "./events";
 import { RuntimeV2GuidancePendingError, runtimeV2PendingGuidance } from "./guidance";
 import { bindRuntimeV2Cleanup } from "./lifecycle";
 import type { RuntimeV2Ports } from "./ports";
 import {
   buildRuntimeV2CapsuleProjection,
-  buildRuntimeV2FinalProjection,
   buildRuntimeV2MilestoneProjection,
   buildRuntimeV2TimelineProjection,
 } from "./projection";
@@ -39,6 +41,7 @@ export interface RuntimeV2ControllerSnapshot {
   readonly revision: number;
 }
 interface RuntimeV2ControllerOptions {
+  readonly canceledPermissionWait?: PendingPermissionWait;
   readonly abortSignal?: AbortSignal;
   readonly isExternalCancellationPending?: () => boolean;
   readonly onUncertainEffect?: (command: RuntimeV2Command) => void;
@@ -289,6 +292,20 @@ export class RuntimeV2Controller {
     const state = this.requireAggregate();
     const next = decideNextCommands(state, input)[0];
     if (!next) return false;
+    const reads: RuntimeV2Command[] = [];
+    if (next.kind === "execute_tool" && this.ports.tool?.canOverlapRead) {
+      for (const command of concurrentReadPrefix(state, input, next)) {
+        if (needsEffectDispatch(command) || repeatsUncertainEffect(state, command)) break;
+        try {
+          if (!await this.ports.tool.canOverlapRead(command)) break;
+        } catch {
+          // Preflight is only an optimization. The ordinary gate must handle
+          // this call in isolation, with its own durable failure or approval.
+          break;
+        }
+        reads.push(command);
+      }
+    }
     const retry = next.kind === "request_model" ? runtimeV2ProviderRetryState(state) : null;
     if (retry) {
       const readiness = await waitForRuntimeV2ProviderDispatch({ aggregate: state, command: next, retry,
@@ -321,11 +338,44 @@ export class RuntimeV2Controller {
       await this.handleCommandFailure(next, error);
       return true;
     }
-    await this.execute(next);
+    if (reads.length < 2) await this.execute(next);
+    else await this.executeReadBatch(reads);
     return true;
   }
 
-  private async execute(command: RuntimeV2Command): Promise<void> {
+  private async executeReadBatch(commands: readonly RuntimeV2Command[]): Promise<void> {
+    // The first command is already durable. No native work is started until
+    // each additional command has its own checkpoint and timeline identity.
+    const signal = this.abortSignal ?? new AbortController().signal;
+    const scheduled = [commands[0]];
+    for (const command of commands.slice(1)) {
+      if (signal.aborted || runtimeV2PendingGuidance(this.requireAggregate())) break;
+      await this.schedule(command);
+      scheduled.push(command);
+    }
+    let previous: Promise<void> | undefined;
+    const results = await Promise.allSettled(scheduled.map(command => {
+      const earlierRead = previous;
+      const pending = Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return this.ports.tool.execute({ run: command.run, command, signal, earlierRead });
+      });
+      previous = pending.then(() => {}, () => {});
+      return pending;
+    }));
+    for (const [index, command] of scheduled.entries()) {
+      if (this.requireAggregate().terminalOutcome) break;
+      await this.execute(command, results[index]);
+    }
+    this.options?.logEvent?.("runtime_v2_parallel_reads_completed", {
+      turnId: commands[0].run.turnId, runId: commands[0].run.runId,
+      count: scheduled.length, aborted: signal.aborted,
+      failedCount: results.filter(r => r.status === "rejected" ||
+        (r.value.type === "tool.completed" && r.value.status !== "succeeded")).length,
+    });
+  }
+
+  private async execute(command: RuntimeV2Command, read?: PromiseSettledResult<RuntimeV2EventDraft>): Promise<void> {
     let cleanupProviderPresentation: (() => void) | undefined;
     try {
       const signal = this.abortSignal || new AbortController().signal;
@@ -391,7 +441,8 @@ export class RuntimeV2Controller {
         return;
       }
       case "execute_tool": {
-        const event = await this.ports.tool.execute({ run: command.run, command, signal });
+        if (read?.status === "rejected") throw read.reason;
+        const event = read ? read.value : await this.ports.tool.execute({ run: command.run, command, signal });
         const rebased = this.rebasePortEvent(event);
         const repeatedSourceEvidence =
           (
@@ -493,7 +544,8 @@ export class RuntimeV2Controller {
     }
   }
 
-  /** Resume one durable in-flight command without inventing a new decision. */
+  /** Resume a durable command or the unfinished suffix of a local read batch.
+   * Restore sequentially, rechecking current authority for every remaining read. */
   async resumeScheduled(): Promise<boolean> {
     if (this.abortSignal?.aborted && this.options?.isExternalCancellationPending?.()) {
       throw new Error("RUNTIME_V2_EXTERNAL_CANCELLATION_PENDING");
@@ -512,6 +564,13 @@ export class RuntimeV2Controller {
       return true;
     }
     await this.execute(command);
+    if (command.kind === "execute_tool" && PREPARED_WORKSPACE_READ_TOOLS.has(String(command.payload.toolName))) {
+      for (const remaining of state.scheduledCommands.slice(1)) {
+        if (remaining.kind !== "execute_tool" || !PREPARED_WORKSPACE_READ_TOOLS.has(String(remaining.payload.toolName)) ||
+            needsEffectDispatch(remaining) || this.requireAggregate().terminalOutcome) break;
+        await this.execute(remaining);
+      }
+    }
     return true;
   }
 
@@ -581,12 +640,16 @@ export class RuntimeV2Controller {
     const state = this.requireAggregate();
     if (!state.run || !state.scheduledCommands.some((item) => item.idempotencyKey === command.idempotencyKey)) return;
     const eventBase = this.eventBase();
+    const wait = this.options?.canceledPermissionWait;
     await this.apply(asEvent({
       ...eventBase,
       type: "command.completed",
       run: state.run.identity,
       idempotencyKey: command.idempotencyKey,
       status,
+      ...(status === "canceled" && command.payload.toolName === "run_command" &&
+        wait?.commandKey === command.idempotencyKey && isSameCanonicalRunIdentity(wait.run, command.run)
+        ? { systemPermissionWaitMs: wait.pausedMs } : {}),
       ...(failureReasonCode ? { failureReasonCode } : {}),
       ...(providerRetryDelay !== undefined ? {
         providerRetryAt: eventBase.at + Math.min(providerRetryDelay, Number.MAX_SAFE_INTEGER - eventBase.at),
@@ -691,102 +754,27 @@ export class RuntimeV2Controller {
     await this.finishTerminal(resultKind, reason, finalMarkdown);
   }
 
-  async finishTerminal(
+  private terminalContext(): ControllerTerminalContext {
+    return {
+      clockId: this.ports.clockId,
+      projection: this.ports.projection,
+      language: this.options?.language,
+      state: () => this.requireAggregate(),
+      settle: (command, status) => this.settleScheduledCommand(command, status),
+      commit: event => this.apply(asEvent({ ...this.eventBase(), ...event })),
+      publish: projection => this.publish(projection),
+    };
+  }
+
+  finishTerminal(
     resultKind: RuntimeV2ResultKind,
     reason: string,
     finalMarkdown?: string,
   ): Promise<void> {
-    const state = this.requireAggregate();
-    if (state.terminalOutcome) { await this.resumeTerminalProjection(); return; }
-    const run = state.run;
-    if (!run) throw new Error("Runtime v2 Run is not active.");
-    for (const command of [...state.scheduledCommands]) {
-      await this.settleScheduledCommand(
-        command,
-        resultKind === "canceled" ? "canceled" : "failed",
-      );
-    }
-    if (
-      resultKind === "canceled" &&
-      !this.requireAggregate().events.some((event) => event.type === "run.aborted")
-    ) {
-      await this.apply(asEvent({
-        ...this.eventBase(),
-        type: "run.aborted",
-        run: run.identity,
-        reason,
-      }));
-    }
-    if (this.requireAggregate().phase !== "finalizing") {
-      await this.apply(asEvent({
-        ...this.eventBase(),
-        type: "phase.changed",
-        run: run.identity,
-        phase: "finalizing",
-        reason: "terminal_outcome_preparation",
-      }));
-    }
-    const latest = this.requireAggregate();
-    const uncertain = uncertainEffects(latest);
-    if ((resultKind === "success" || resultKind === "partial") && uncertain.length) {
-      resultKind = latest.evidence.some(item => item.kind === "mutation") ? "partial" : "blocked";
-      const tools = [...new Set(uncertain.map(item => String(item.payload.toolName)))].slice(0, 8).join(", ");
-      reason = this.options?.language === "en"
-        ? "An interrupted operation has no saved result (" + tools + "). I did not repeat it. Check the outcome before retrying."
-        : "中断时有操作未保存结果（" + tools + "），可能已经执行。已避免重复操作，请先核对实际结果。";
-      finalMarkdown = reason;
-    }
-    const finalProjection = buildRuntimeV2FinalProjection(
-      latest,
-      this.ports.clockId.nextId("final"),
-      resultKind,
-      reason,
-      finalMarkdown,
-    );
-    const outcome: RuntimeV2TerminalOutcome = {
-      resultKind,
-      reason,
-      completedAt: this.ports.clockId.now(),
-      finalProjectionId: finalProjection.id,
-    };
-    await this.apply(asEvent({
-      ...this.eventBase(),
-      type: "run.completed",
-      run: run.identity,
-      outcome,
-      finalProjection,
-    }));
-    await this.resumeTerminalProjection();
+    return finishControllerRun(this.terminalContext(), resultKind, reason, finalMarkdown);
   }
 
-  /** Finish the durable terminal transaction after any interruption boundary.
-   * Replaying an existing projection does not append another final event. */
-  async resumeTerminalProjection(): Promise<boolean> {
-    const state = this.requireAggregate();
-    const run = state.run;
-    const outcome = state.terminalOutcome;
-    if (!run) return false;
-    if (!outcome) {
-      if (state.phase !== "finalizing") return false;
-      const pending = [...state.events].reverse().find((event) => event.type === "command.scheduled" && event.command.kind === "finalize_turn");
-      if (pending?.type !== "command.scheduled") return false;
-      await this.finishTerminal(pending.command.payload.resultKind as RuntimeV2ResultKind,
-        String(pending.command.payload.resultReason || ""), String(pending.command.payload.finalMarkdown || ""));
-      return true;
-    }
-    const published = state.events.find((event) => event.type === "projection.published" && event.projectionId === outcome.finalProjectionId);
-    const finalProjection = runtimeV2TerminalProjection(state)!;
-    if (published?.type === "projection.published") {
-      await this.ports.projection.publish({ aggregate: state, audience: finalProjection.audience, projection: finalProjection, event: published });
-    } else await this.publish(finalProjection);
-    if (state.events.some((event) => event.type === "turn.completed")) return true;
-    await this.apply(asEvent({
-      ...this.eventBase(),
-      type: "turn.completed",
-      turn: this.requireAggregate().turn,
-      runId: run.identity.runId,
-      outcome,
-    }));
-    return true;
+  resumeTerminalProjection(): Promise<boolean> {
+    return resumeControllerTerminal(this.terminalContext());
   }
 }

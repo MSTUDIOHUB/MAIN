@@ -15,15 +15,28 @@ test("conversation width follows the chat pane and remembers the reader's choice
   };
   await expect(history).toBeVisible();
   const initialWidth = await width(history);
-  expect(initialWidth).toBeGreaterThan((await width(chat)) * 0.65);
-  expect(await width(composer)).toBeCloseTo(initialWidth, 0);
+  expect(initialWidth).toBeCloseTo(736, 0);
+  expect(await width(composer)).toBeCloseTo(736, 0);
+  const centered = async () => {
+    const pane = (await chat.boundingBox())!;
+    const box = (await composer.boundingBox())!;
+    return Math.abs((box.x + box.width / 2) - (pane.x + pane.width / 2));
+  };
+  expect(await centered()).toBeLessThan(1);
+  await page.getByTestId("composer-help-button").click();
+  const guide = page.getByTestId("main-onboarding-panel");
+  await expect(guide).toBeVisible();
+  expect(await width(guide)).toBeLessThanOrEqual(736);
+  await page.getByTestId("main-onboarding-dismiss").click();
 
   await openSettings();
   const slider = page.getByTestId("chat-width-slider");
+  await slider.fill("30");
+  await expect.poll(() => width(composer)).toBeCloseTo((await width(chat)) * .30, 0);
   await slider.fill("57");
   const customWidth = (await width(chat)) * 0.57;
   await expect.poll(() => width(history)).toBeCloseTo(customWidth, 0);
-  await expect.poll(() => width(composer)).toBeCloseTo(customWidth, 0);
+  await expect.poll(() => width(composer)).toBeCloseTo(736, 0);
   await page.getByTestId("settings-close").click();
   await page.reload();
   await expect(history).toBeVisible();
@@ -43,9 +56,43 @@ test("conversation width follows the chat pane and remembers the reader's choice
   await expect(slider).toHaveValue("57");
   await page.getByTestId("chat-width-full").click();
   await expect.poll(() => width(history)).toBeGreaterThan((await width(chat)) - 60);
-  await expect.poll(() => width(composer)).toBeGreaterThan((await width(chat)) - 60);
+  await expect.poll(() => width(composer)).toBeCloseTo(736, 0);
   await page.getByTestId("chat-width-auto").click();
   await expect.poll(() => width(history)).toBeCloseTo(initialWidth, 0);
+});
+
+test("a file drawer leaves the title, conversation and approval aligned with the composer", async ({ page }) => {
+  await installCapsuleFixtureStartup(page);
+  await page.setViewportSize({ width: 1360, height: 830 });
+  await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+  await page.waitForFunction(() => (window as any).__CODELY_E2E__?.initialized);
+  await page.evaluate(() => (window as any).__CODELY_E2E__.showPendingToolReviewPrompt());
+  const header = page.locator(".main-conversation-header");
+  const thinking = page.getByTestId("composer-input-toolbar").getByTestId("composer-reasoning-trigger");
+  await expect(thinking).toBeVisible();
+  await expect(thinking).toBeDisabled();
+  await header.getByRole("button", { name: "文件", exact: true }).click();
+  const files = page.getByTestId("file-panel");
+  await expect(files).toBeVisible();
+  await page.setViewportSize({ width: 1120, height: 720 });
+  await expect(files).toHaveCSS("position", "fixed");
+  const drawerLeft = (await files.boundingBox())!.x;
+  const composer = page.getByTestId("composer-shell");
+  await expect.poll(async () => {
+    const rect = (await header.boundingBox())!;
+    return rect.x + rect.width;
+  }).toBeCloseTo(drawerLeft, 0);
+  const input = (await composer.boundingBox())!;
+  await expect(thinking).toBeInViewport();
+  expect(input.x + input.width).toBeLessThan(drawerLeft);
+  for (const element of [page.locator(".main-conversation-body"), page.getByTestId("agent-explanation-capsule")]) {
+    await expect.poll(async () => (await element.boundingBox())?.width).toBeCloseTo(input.width, 0);
+    const rect = (await element.boundingBox())!;
+    expect(rect.x).toBeCloseTo(input.x, 0);
+  }
+  await header.getByRole("button", { name: "文件", exact: true }).click();
+  await expect(files).toHaveCount(0);
+  await expect.poll(async () => (await composer.boundingBox())!.width).toBeCloseTo(736, 0);
 });
 
 test("panel dragging and transient execution updates avoid rewriting workbench preferences", async ({ page }) => {
@@ -73,6 +120,11 @@ test("panel dragging and transient execution updates avoid rewriting workbench p
 
   const panel = page.getByTestId("right-panel");
   const divider = (await page.getByTestId("right-panel-resizer").boundingBox())!;
+  const edge = (await panel.boundingBox())!.x;
+  expect(divider.x).toBeLessThan(edge);
+  expect(divider.x + divider.width).toBeGreaterThan(edge);
+  await expect(panel).toHaveCSS("border-left-width", "1px");
+  await expect(panel).toHaveCSS("box-shadow", "none");
   await page.mouse.move(divider.x + divider.width / 2, divider.y + 100);
   await page.mouse.down();
   await page.mouse.move(divider.x - 45, divider.y + 100, { steps: 8 });

@@ -27,6 +27,7 @@ export interface SubagentsPanelViewProps {
   showCloseButton?: boolean;
   onClose: () => void;
   onSelect: (id: string) => void;
+  onGuide?: (run: SubagentRunRecord, text: string) => boolean;
   onStop: (id: string) => void;
   onStopAll: () => void;
   onClearEnded: () => void;
@@ -129,6 +130,7 @@ export default function SubagentsPanelView({
   language,
   showCloseButton = true,
   onSelect,
+  onGuide,
   onStop,
   onStopAll,
   onClearEnded,
@@ -211,7 +213,8 @@ export default function SubagentsPanelView({
             selected={run === selected} onSelect={() => onSelect(run.id)} />)}
           {reason}
         </div>}
-        <TaskDetail key={selected.id} job={jobFor(selected)} onStop={() => onStop(selected.id)} renderMarkdown={renderMarkdown} />
+        <TaskDetail key={JSON.stringify([selected.id, selected.sessionEpoch, selected.runId, selected.attemptId])}
+          job={jobFor(selected)} onGuide={onGuide} onStop={() => onStop(selected.id)} renderMarkdown={renderMarkdown} />
       </>}
     </div>
   );
@@ -219,9 +222,10 @@ export default function SubagentsPanelView({
 
 type DetailTab = "overview" | "files" | "history";
 
-function TaskDetail({ job, onStop, renderMarkdown }: {
+function TaskDetail({ job, onStop, onGuide, renderMarkdown }: {
   job: Job;
   onStop: () => void;
+  onGuide: SubagentsPanelViewProps["onGuide"];
   renderMarkdown: (content: string, baseFontSize: number) => ReactNode;
 }) {
   const { run, zh, live } = job;
@@ -265,7 +269,7 @@ function TaskDetail({ job, onStop, renderMarkdown }: {
       ) : <>
         <div className="sa-toolbar">
           {tabs}
-          {active && (
+          {active && !live?.awaitingJoin && (
             <button type="button" className="workbench-stop-button" aria-label={stop} title={stop}
               data-testid="stop-subagent-button" onClick={onStop}>
               <IconStop className="h-3.5 w-3.5" fill="currentColor" stroke="none" aria-hidden="true" />
@@ -302,8 +306,34 @@ function TaskDetail({ job, onStop, renderMarkdown }: {
             </ol>
           </>}
         </div>
+        {active && live && !live.awaitingJoin && run.sessionEpoch && run.attemptId && onGuide &&
+          <GuidanceForm zh={zh} onGuide={text => onGuide(run, text)} />}
       </>}
     </section>
+  );
+}
+
+function GuidanceForm({ zh, onGuide }: { zh: boolean; onGuide: (text: string) => boolean }) {
+  const [text, setText] = useState("");
+  const [accepted, setAccepted] = useState<boolean>();
+  const label = zh ? "在当前任务范围内补充指导" : "Clarify this assignment";
+  return (
+    <form className="sa-guidance" onSubmit={event => {
+      event.preventDefault();
+      if (!text.trim()) return;
+      const queued = onGuide(text.trim());
+      setAccepted(queued);
+      if (queued) setText("");
+    }}>
+      <textarea rows={2} aria-label={label} placeholder={label} data-testid="subagent-guidance-input"
+        value={text} onChange={event => { setAccepted(undefined); setText(event.target.value); }} />
+      <button type="submit" disabled={!text.trim()} data-testid="subagent-guidance-send">
+        {zh ? "发送指导" : "Send guidance"}
+      </button>
+      {accepted !== undefined && <span role="status">{accepted
+        ? zh ? "已排入下一次决策" : "Queued for the next decision"
+        : zh ? "任务已变化，指导未发送" : "Task changed. Guidance was not sent."}</span>}
+    </form>
   );
 }
 

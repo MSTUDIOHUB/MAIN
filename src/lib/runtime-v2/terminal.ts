@@ -1,4 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
+import { turnPermissionWaitMs } from "./turnTiming";
 import { appendRuntimeV2Checkpoint, type RuntimeV2CheckpointV3 } from "./checkpoint";
 import {
   RUNTIME_V2_EVENT_SCHEMA_VERSION,
@@ -33,7 +34,7 @@ export function runtimeV2CompletedTurnElapsedSeconds(state: TurnAggregateV1 | nu
     event.turn.workspaceKey === state.turn.workspaceKey &&
     event.turn.clientSubmissionId === state.turn.clientSubmissionId);
   if (admission && Number.isFinite(completedAt) && Number.isFinite(admission.at) && completedAt >= admission.at) {
-    return Math.floor((completedAt - admission.at) / 1_000);
+    return Math.floor(Math.max(0, completedAt - admission.at - turnPermissionWaitMs(state, completedAt)) / 1_000);
   }
 }
 

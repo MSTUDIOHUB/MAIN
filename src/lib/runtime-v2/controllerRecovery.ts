@@ -10,6 +10,7 @@ import type { RuntimeV2Event, RuntimeV2EventDraft } from "./events";
 import {
   isRuntimeV2ProviderProtocolError,
   isRuntimeV2ProviderTransportsUnavailableError,
+  RuntimeV2ProviderSetupError,
 } from "./providerLane";
 import { isRuntimeV2LifecycleDeadlineError, RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS } from "./lifecycle";
 import { deriveRuntimeV2ProviderRecoveryWindow } from "./decision";
@@ -195,6 +196,7 @@ export type RuntimeV2FailureRecoveryDecision =
       readonly fingerprint: string;
       readonly reason:
         | "provider_transports_unavailable"
+        | "provider_request_setup_failed"
         | typeof PROVIDER_REQUEST_REJECTED
         | typeof RUNTIME_CONTEXT_BUDGET_EXCEEDED
         | typeof RUNTIME_MEMORY_BUDGET_INSUFFICIENT;
@@ -257,6 +259,15 @@ export function decideRuntimeV2CommandFailureRecovery(input: {
     return {
       kind: "signal",
       signal: "protocol_drift",
+      publish: true,
+    };
+  }
+  if (input.command.kind === "request_model" && input.error instanceof RuntimeV2ProviderSetupError) {
+    return {
+      kind: "hard_stop",
+      scope: "transport",
+      fingerprint: `transport:${runtimeV2ActionFingerprint(input.command)}`,
+      reason: input.error.failureReasonCode,
       publish: true,
     };
   }

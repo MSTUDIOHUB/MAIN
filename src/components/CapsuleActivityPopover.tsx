@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import type { CapsuleActivityLine, CapsuleModelFeedbackItem } from "../lib/capsuleModelFeedback";
 import { IconClose } from "./Icons";
 import { renderCompactMarkdownText } from "./compactMarkdown";
@@ -18,12 +18,14 @@ function WaitingTime({ since, language }: { since: number; language: Language })
 
 export function CapsuleActivityText({
   line,
+  activityTitle,
   feedback,
   language,
   announce,
   compact,
 }: {
   line: CapsuleActivityLine;
+  activityTitle?: ReactNode;
   feedback?: CapsuleModelFeedbackItem;
   language: Language;
   announce?: boolean;
@@ -31,7 +33,7 @@ export function CapsuleActivityText({
 }) {
   const action = (
     <>
-      {line.title}
+      {activityTitle ?? line.title}
       {line.target && (
         <>
           {" "}
@@ -46,7 +48,7 @@ export function CapsuleActivityText({
     <div className="flex min-w-0 flex-col text-left">
       <div
         data-testid={feedback ? "capsule-primary-feedback" : "capsule-primary-status"}
-        aria-live={announce ? "polite" : undefined}
+        aria-live={announce && (!activityTitle || showActionBelow) ? "polite" : undefined}
         aria-atomic={announce || undefined}
         className={`min-w-0 whitespace-pre-wrap font-medium [overflow-wrap:anywhere] ${compact && feedback ? "line-clamp-2" : ""}`}
       >
@@ -78,6 +80,7 @@ export default function CapsuleActivityPopover({
   language,
   history,
   activity,
+  liveDetails,
 }: {
   dialogRef: Ref<HTMLDivElement>;
   closeRef: Ref<HTMLButtonElement>;
@@ -85,13 +88,29 @@ export default function CapsuleActivityPopover({
   language: Language;
   history: readonly CapsuleModelFeedbackItem[];
   activity?: CapsuleActivityLine;
+  liveDetails?: ReactNode;
 }) {
   const listRef = useRef<HTMLOListElement>(null);
+  const feedbackTitle = language === "zh" ? "模型反馈历史" : "Model feedback history";
   const latestFeedback = history[history.length - 1];
+  const hasLiveDetails = Boolean(liveDetails);
   useLayoutEffect(() => {
     const list = listRef.current;
     if (list) list.scrollTop = list.scrollHeight;
   }, [history.length, latestFeedback?.key, latestFeedback?.content, latestFeedback?.streaming]);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!hasLiveDetails || !list) return;
+    // Expanding the live view reduces the space for history. Keep the last
+    // public update in view unless the reader has scrolled away from it.
+    let height = list.clientHeight;
+    const resize = new ResizeObserver(() => {
+      if (list.scrollHeight - list.scrollTop - height <= 3) list.scrollTop = list.scrollHeight;
+      height = list.clientHeight;
+    });
+    resize.observe(list);
+    return () => resize.disconnect();
+  }, [hasLiveDetails, !!latestFeedback]);
 
   const timeFormat = new Intl.DateTimeFormat(language === "zh" ? "zh-CN" : "en", {
     hour: "numeric",
@@ -104,6 +123,7 @@ export default function CapsuleActivityPopover({
       ref={dialogRef}
       id="run-status-popover"
       data-testid="effective-progress-popover"
+      data-live-details={hasLiveDetails ? "true" : undefined}
       data-runtime-surface="run-status"
       role="dialog"
       aria-modal="false"
@@ -111,8 +131,11 @@ export default function CapsuleActivityPopover({
       className="pointer-events-auto mb-3 flex w-full min-w-0 max-w-xl shrink-0 flex-col rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-2)] p-3.5 text-left text-xs text-[var(--surface-text)] shadow-xl"
     >
       <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
-        <h2 id="run-status-popover-title" className="capsule-title">
-          {language === "zh" ? "模型反馈历史" : "Model feedback history"}
+        <h2 id="run-status-popover-title" className="capsule-title flex min-w-0 items-center gap-2 px-1">
+          {feedbackTitle}
+          <span aria-hidden="true" className="text-[11px] font-normal tabular-nums text-[var(--surface-text-muted)]">
+            {history.length}
+          </span>
         </h2>
         <button
           ref={closeRef}
@@ -127,6 +150,7 @@ export default function CapsuleActivityPopover({
       {activity && <div data-testid="capsule-plan-activity-details" className="mb-3 border-b border-[var(--surface-border-soft)] pb-2">
         <CapsuleActivityText line={activity} language={language} />
       </div>}
+      {liveDetails}
       {history.length ? (
         <ol
           ref={listRef}

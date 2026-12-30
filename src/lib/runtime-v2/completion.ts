@@ -1,4 +1,6 @@
 import { mainOperationProgress } from "./mainOperationProgress";
+import { isChatArtifact } from "../chatArtifact";
+import { sha256Hex } from "../sha256";
 import type { TurnAggregateV1 } from "./aggregate";
 import { verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import type { RuntimeV2CompletionRequirement, RuntimeV2ResultKind } from "./contracts";
@@ -19,7 +21,7 @@ import { hasExecutableLanguageValidationRule } from "../projectValidationOptions
 import { hasPendingRuntimeV2ImplementationTasks, pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { unresolvedDirectChecks } from "./validationRetry";
 import {
-  isRuntimeV2ReadOnlyToolName,
+  CREATE_ARTIFACT_TOOL_NAME, isRuntimeV2ReadOnlyToolName,
   MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
   RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES,
   RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES,
@@ -59,6 +61,7 @@ type RequestedOperation = Extract<RuntimeV2CompletionRequirement, { kind: "reque
 
 function matchedRequestedOperation(requirement: RequestedOperation | undefined, name: string, args: Readonly<Record<string, unknown>>, operationName?: string, workspace?: string): string | null {
   if (!requirement || (requirement.toolName && requirement.toolName !== name && requirement.toolName !== operationName)) return null;
+  if (requirement.channel === "artifact") return name === CREATE_ARTIFACT_TOOL_NAME ? "requested" : null;
   if (requirement.channel === "network") {
     if (requirement.toolName && name !== requirement.toolName) return null;
     if (!requirement.targetUrls?.length) return "requested";
@@ -174,8 +177,11 @@ function completedRuntimeV2ActionFacts(
       const command = event.command;
       if (command.kind !== "execute_tool" && command.kind !== "execute_validation") continue;
       const name = String(command.payload.toolName || "");
-      // User questions settle through their own pause and decision events.
-      if (name === ASK_USER_QUESTIONS) continue;
+      // Questions settle through pause/decision events. Checklist submissions
+      // have no project effect: a corrected list necessarily has different
+      // arguments, so an invalid list must never create an open action key.
+      // Pending change targets are checked from the last accepted list.
+      if (name === ASK_USER_QUESTIONS || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) continue;
       const key = actionKey(name, command.payload.arguments || {});
       const readOnly = isRuntimeV2ReadOnlyToolName(name);
       const args = (command.payload.arguments || {}) as Readonly<Record<string, unknown>>;
@@ -218,7 +224,12 @@ function completedRuntimeV2ActionFacts(
       event.effectKind === "observation" && !!event.operationName && !MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(event.operationName) &&
       !!event.modelContent?.trim() &&
       event.evidence.some(item => item.kind === "tool" && !!item.version);
-    const matchesEffect = requirement?.channel === "network"
+    const attachment = requirement?.channel === "artifact" && command.name === CREATE_ARTIFACT_TOOL_NAME &&
+      event.type === "tool.completed" && event.effectKind === "observation" && event.status === "succeeded" &&
+      event.presentation?.toolName === CREATE_ARTIFACT_TOOL_NAME && isChatArtifact(event.presentation.artifact) &&
+      event.presentation.artifact.name === command.args.name && event.evidence.some(evidence => evidence.kind === "tool" &&
+        evidence.target === command.args.name && evidence.version === "sha256-" + sha256Hex(event.presentation!.artifact!.dataUrl));
+    const matchesEffect = requirement?.channel === "artifact" ? attachment : requirement?.channel === "network"
       ? !!aggregate.networkRead?.enabled && hasNetworkResult
       : requirement?.channel !== "external" || connectorRead || (event.type === "tool.completed" && event.effectKind === "external_operation");
     const recoverableCommandFailure =
@@ -276,8 +287,7 @@ function completedRuntimeV2ActionFacts(
       operation: succeeded && matchesEffect && hasEffect &&
         command.name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
         command.name !== RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME &&
-        command.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
-        (!readOnly || connectorRead || requirement?.channel === "command" || requirement?.channel === "network")
+        (!readOnly || connectorRead || attachment || requirement?.channel === "command" || requirement?.channel === "network")
         ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined, aggregate.turn?.workspaceKey) : null,
     });
   }
@@ -293,6 +303,16 @@ function completedRuntimeV2ActionFacts(
   const attempts = [...results.values()];
   const unsettled = attempts.find(result => !result.settled)?.receipt;
   const allSettled = closed && !unsettled;
+  if (requirement?.channel === "artifact" && closed && hasOperation && !allSettled) {
+    // A corrected payload necessarily changes the tool arguments. Supersede
+    // only failed local renders for the same delivered filename.
+    const recovered = attempts.every(attempt => attempt.settled ||
+      (attempt.commandName === CREATE_ARTIFACT_TOOL_NAME && attempt.receipt.type === "tool.completed" &&
+       attempt.receipt.failureReasonCode === "chat_artifact_invalid" &&
+       attempts.some(next => next.operation && next.sequence > attempt.sequence &&
+         next.receipt.presentation?.target === attempt.receipt.presentation?.target)));
+    if (recovered) return { hasOperation, allSettled: true };
+  }
   if (allSettled && requirement?.channel === "network" && !webRequest) {
     return { hasOperation: false, allSettled: false, webGap: "disabled" };
   }

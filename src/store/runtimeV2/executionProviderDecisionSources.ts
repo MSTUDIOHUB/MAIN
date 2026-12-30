@@ -1,10 +1,10 @@
 import type { AgentMessage } from "../../lib/agentMessages";
-import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
+import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import {
   collectTranscriptToolGroups,
   sourceTargetsOverlap,
-  transcriptSourceWindow,
+  transcriptSourceWindows,
   verifiedTranscriptReplay,
   type RuntimeV2TranscriptSourceWindow,
   type RuntimeV2TranscriptToolGroup,
@@ -212,10 +212,7 @@ export function activeSourceWindows(
         );
       }
     }
-    const batch = group.calls.flatMap((call) => {
-      const source = transcriptSourceWindow(group, call, effects, workspace);
-      return source?.path && source.version ? [source] : [];
-    });
+    const batch = group.calls.flatMap(call => transcriptSourceWindows(group, call, effects, workspace));
     if (batch.length === 0) continue;
 
     const next = deduplicatedSourceWindows(batch);
@@ -373,7 +370,7 @@ export function correctiveRecoverySourceWindows(
       }
     }
     const eligible = sourceWindows.filter((source) =>
-      source.order > latestTargetMutationOrder &&
+      (source.order > latestTargetMutationOrder || source.revalidated) &&
       sourceTargetsOverlap(source.path, target)
     );
     const newest = eligible.reduce<RuntimeV2TranscriptSourceWindow | null>(
@@ -521,10 +518,7 @@ export function missingFrontierReplay(
 ): boolean {
   if (!omitted.length) return false;
   const visible = collectTranscriptToolGroups(messages).flatMap(group =>
-    group.calls.flatMap(call => {
-      const source = transcriptSourceWindow(group, call, effects, workspace);
-      return source ? [source] : [];
-    })
+    group.calls.flatMap(call => transcriptSourceWindows(group, call, effects, workspace))
   );
   return omitted.some(replayed => !coversReplayedSourceWindow(visible, replayed));
 }
@@ -544,10 +538,7 @@ export function hasUnmaterializedReplayInTail(
     .map((message) => message.tool_call_id!);
   if (replayedCallIds.length === 0) return false;
   const visiblePrefixSources = collectTranscriptToolGroups(prefixMessages).flatMap((group) =>
-    group.calls.flatMap((call) => {
-      const source = transcriptSourceWindow(group, call, effects, workspace);
-      return source && !source.replayed ? [source] : [];
-    })
+    group.calls.flatMap(call => transcriptSourceWindows(group, call, effects, workspace).filter(s => !s.replayed))
   );
   const tailCallById = new Map<string, {
     group: RuntimeV2TranscriptToolGroup;
@@ -579,4 +570,57 @@ export function hasUnmaterializedReplayInTail(
     if (!covered) return true;
   }
   return false;
+}
+
+/** Rank only verified current windows at an actual compaction boundary.
+ * A missing target or diagnostic cannot manufacture source visibility. */
+export function decisionSourcePriorities(input: {
+  options: {
+    workspace?: string;
+    retainEarlierSources?: boolean;
+    pendingTargetPaths?: readonly string[];
+    diagnosticSourceHints?: readonly { target: string; line: number }[];
+  };
+  effects?: RuntimeV2ProviderEffectFacts;
+  sourceWindows: readonly RuntimeV2TranscriptSourceWindow[];
+  activeSources: readonly RuntimeV2TranscriptSourceWindow[];
+  latestCommittedCallIdByTarget: ReadonlyMap<string, { callId: string; order: number }>;
+}) {
+  const { effects, options, activeSources, sourceWindows, latestCommittedCallIdByTarget: changes } = input;
+  const spareIds = new Set<string>();
+  const pendingTargetCallIds = new Set<string>();
+  const diagnosticIds = new Set<string>();
+  const latestFocus = new Map<string, { callId: string; order: number; pending: boolean }>();
+  const continuationIds = new Set<string>();
+  if (effects) {
+    const key = (path: string) => normalizeRuntimeV2FileIdentity(path, options.workspace ?? effects.workspaceKey);
+    const latest = new Map([...effects.sourceReadVersionsByToolCallId.values()]
+      .map(item => [key(item.target), item.laterWriteVersion ?? item.version]));
+    const active = new Set(activeSources.map(source => source.path));
+    const changed = [...changes.keys()];
+    const latestEdit = Math.max(-1, ...Array.from(changes.values(), write => write.order));
+    const writes = new Map([...changes].map(([path, write]) => [key(path), write]));
+    const matches = (path: string, target: string) => sameRuntimeV2File(path, target, options.workspace ?? effects.workspaceKey);
+    const focused = (path: string) => options.pendingTargetPaths?.some(target => matches(path, target));
+    const candidates = sourceWindows.filter(source => !source.replayed && latest.get(key(source.path)) === source.version);
+    for (const source of minimumSourceWindowCover(candidates)) {
+      const diagnostic = options.diagnosticSourceHints?.some(hint =>
+        hint.line >= source.startLine && hint.line <= source.endLine && matches(source.path, hint.target));
+      if (diagnostic || focused(source.path)) {
+        pendingTargetCallIds.add(source.callId);
+        const write = writes.get(key(source.path));
+        latestFocus.set(source.path, { callId: source.callId, order: source.order, pending: !write });
+        // The last page alone can leave a hole in a read sequence. Within
+        // the soft budget prefer pages of unresolved targets and the
+        // latest edit with its follow-up reads over older edited files.
+        if (!write || (write.order === latestEdit && source.order >= latestEdit)) continuationIds.add(source.callId);
+        if (diagnostic) diagnosticIds.add(source.callId);
+      } else if (options.retainEarlierSources && !active.has(source.path) &&
+          !changed.some(path => sourceTargetsOverlap(source.path, path))) {
+        spareIds.add(source.callId);
+      }
+    }
+    for (const [target, write] of changes) if (focused(target)) pendingTargetCallIds.add(write.callId);
+  }
+  return { pendingTargetCallIds, spareIds, diagnosticIds, continuationIds, focusedSources: latestFocus.values() };
 }

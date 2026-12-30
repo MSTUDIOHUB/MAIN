@@ -4,6 +4,7 @@ import {
   IconClose, IconColumns, IconDiff, IconFolder, IconFocusView, IconLogoM, IconNote,
   IconPhone, IconPlus, IconSearch, IconShield, IconSubagent,
 } from "../../src/components/Icons";
+import { WorkbenchSurfaceSwitcher } from "../../src/components/WorkbenchSurfaceSwitcher";
 import { Sidebar, sidebarTools } from "./Sidebar";
 import { useTheme, type MobileThemeController } from "./useTheme";
 import { MobileThemeSettings, ThemeModeSelect } from "./MobileThemeSettings";
@@ -21,8 +22,9 @@ import { usePanels, type Layout } from "./usePanels";
 import { isIosSafariWithoutStandalone, registerWebPush, type ConnectionState } from "./wsClient";
 import type { RemoteSnapshotPayload, RemoteTaskBlock } from "./protocol";
 
-const states: Record<ConnectionState, [string, string]> = {
+const states: Record<ConnectionState | "syncing", [string, string]> = {
   connected: ["已加密连接", "Encrypted"],
+  syncing: ["等待电脑同步", "Waiting for desktop"],
   connecting: ["正在连接…", "Connecting…"],
   pairing: ["正在配对…", "Pairing…"],
   reconnecting: ["断线重连中…", "Reconnecting…"],
@@ -115,6 +117,7 @@ function Workspace({ remote, snapshot, panels, preference, showConnections }: { 
   const zh = snapshot.language === "zh";
   const disabled = !connected || sending;
   const [tab, setTab] = useState<Tab>(req?.kind === "plan_review" ? "plan" : "diff");
+  const surfaceTrigger = useRef<HTMLButtonElement>(null);
   const globalChat = !!workspace.global;
   const [selectedDiff, setSelectedDiff] = useState<{ owner: string; id: number }>();
   const [reverting, setReverting] = useState(false);
@@ -186,6 +189,15 @@ function Workspace({ remote, snapshot, panels, preference, showConnections }: { 
     else if (id !== "files" && active(id)) panels.closeTools();
     else open(id);
   };
+  const canvasMode = tab === "canvas" && panels.toolsSelected;
+  // Selecting an already active view must leave it open.
+  const surfaceSwitcher = <WorkbenchSurfaceSwitcher key={workspace.path} triggerRef={surfaceTrigger}
+    zh={zh} canvas={canvasMode}
+    onSelect={!globalChat && workspace.available ? canvas => {
+      if (canvas) open("canvas");
+      else if (canvasMode) panels.closeTools();
+      else panels.choose("chat");
+    } : undefined} />;
   const toggleSearch = () => setSearch(searching ? undefined : { key, text: "" });
   const title = [...tools, ...sidebarTools].find(t => t[0] === tab)?.[zh ? 1 : 2];
   const selectDiff = (id: number) => { setDiff(id); open("diff"); };
@@ -219,12 +231,14 @@ function Workspace({ remote, snapshot, panels, preference, showConnections }: { 
   return (
     <div className="panes" ref={panels.root} style={{ gridTemplateColumns: panels.columns }}>
       <Sidebar snapshot={snapshot} hidden={!panels.nav} {...{ send, disabled, active, toggle, showConnections }}
+        surfaceSwitcher={panels.nav && surfaceSwitcher}
         close={panels.toggleNav} showChat={() => panels.choose("chat")} />
       {panels.divider("nav", zh ? "项目栏宽度" : "Sidebar width")}
       <main className="chat pane" hidden={!panels.chat}
         onFocusCapture={() => panels.choose("chat")} onPointerDownCapture={() => panels.choose("chat")}>
         <header className="chat-head">
-          {!panels.nav && <button {...iconLabel(zh ? "项目" : "Projects")} onClick={panels.toggleNav}><IconColumns className="icon" /></button>}
+          {!panels.nav && <button ref={active("canvas") ? undefined : surfaceTrigger}
+            {...iconLabel(zh ? "项目" : "Projects")} onClick={panels.toggleNav}><IconColumns className="icon" /></button>}
           <div className="model-control">
             <span className={"status-dot " + remote.state} title={states[remote.state][zh ? 0 : 1]} />
             {models.length ? <select aria-label={zh ? "模型" : "Model"} value={selectedModelId}
@@ -277,7 +291,6 @@ function Workspace({ remote, snapshot, panels, preference, showConnections }: { 
         <ExecutionCapsule snapshot={snapshot} active={panels.chat} request={req}>
           {req?.status === "pending" && <ApprovalDock key={JSON.stringify(req.identity)}
             req={req} blocks={snapshot.blocks} send={send} language={snapshot.language} disabled={disabled || !panels.chat}
-            collaboration={snapshot.sessions.find(s => s.active)?.collaboration}
             stopTarget={snapshot.stopTarget} openDiff={req.kind === "tool_permission" ? () => selectDiff(req.identity.taskId) : undefined}
             openPlan={() => open("plan")} />}
         </ExecutionCapsule>
@@ -299,6 +312,7 @@ function Workspace({ remote, snapshot, panels, preference, showConnections }: { 
       <aside className="tools-pane pane" hidden={!panels.tools}
         onPointerDownCapture={() => panels.choose("tools")} onFocusCapture={() => panels.choose("tools")}>
         <div className="pane-heading">
+          {!panels.nav && active("canvas") && surfaceSwitcher}
           <strong>{title}</strong>
           {pendingButton}
           {focusButton}
@@ -357,7 +371,7 @@ export default function App() {
     return () => viewport.removeEventListener("resize", fit);
   }, []);
   const retry = state === "pair_retry" || state === "replaced" || (state === "error" && !!remote.creds) ||
-    (state === "connected" && !!message);
+    (state === "syncing" && !!message);
   return (
     <div className="app-shell">
       {!snapshot && <header className="topbar">
@@ -378,7 +392,7 @@ export default function App() {
         : <main className="empty-state">
             <IconLogoM className="hero-logo" style={{}} />
             <h1>MAIN 网页工作台</h1>
-            <p>{state === "connected" ? "正在同步桌面端状态…" : status}</p>
+            <p>{state === "syncing" && !message ? "正在同步桌面端状态…" : status}</p>
             {state === "error" && !remote.creds && <button className="btn" onClick={() => location.reload()}>刷新页面</button>}
           </main>}
       {settings && remote.creds && <ConnectionDialog preference={preference} remote={remote} panels={panels} close={() => setSettings(false)} />}

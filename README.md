@@ -37,7 +37,7 @@
 </div>
 
 - **[本地模型](https://main.mstudiohub.com/#models)**　用滑块调节思考深度，可选档位随模型和服务而变。
-- **[并行协作](docs/main-manual/agent-loop.md#什么时候会协作)**　让子智能体分头排查，或用 `/协作` 将独立改动分给多个会话。
+- **[子智能体](docs/main-manual/agent-loop.md#什么时候用子智能体)**　MAIN 按任务依赖和可用名额自动分派独立调查、审查和获准的修改，由主会话整合与验证。
 - **[手机远控](docs/REMOTE_CONTROL.md)**　电脑继续跑任务，手机通过局域网或云中继查看进度、处理审批。
 - **[Unity 开发](docs/main-manual/canvas.md#浏览-c-框架结构)**　沿着 C# 调用关系找到源码，运行关联的 EditMode 测试。
 

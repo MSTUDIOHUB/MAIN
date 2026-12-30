@@ -4,9 +4,10 @@ import { isTransparentToolNarrationBlock, shouldSuppressAgentToolEcho } from "..
 import { sanitizeAssistantDisplayContent, stripPlanBlocks } from "../../src/lib/sanitize";
 import { deriveTurnProgressItems } from "../../src/lib/turnProgress";
 import { buildTurnTaskProgressModel } from "../../src/lib/chat/turnTaskProgressModel";
+import { hasVisualizePrefix } from "../../src/lib/visualizeCommand";
 import type { RemoteTaskBlock, RemoteTurnDisplay, RemoteTurnTaskProgress } from "./protocol";
 
-export type MessageRow = { kind: "message"; block: RemoteTaskBlock };
+export type MessageRow = { kind: "message"; block: RemoteTaskBlock; visualizeRequested?: boolean };
 export type ActivityRow = { kind: "activity"; blocks: RemoteTaskBlock[]; turnId?: string };
 export type VisualsRow = { kind: "visuals"; blocks: RemoteTaskBlock[]; turnId?: string };
 export type TasksRow = { kind: "tasks"; progress: RemoteTurnTaskProgress };
@@ -68,6 +69,9 @@ export function transcriptRows(blocks: RemoteTaskBlock[], filter = "", globalCha
   const projected = new Set<string>();
   const displays = new Map<string, RemoteTaskBlock>();
   const headers = new Set<string>();
+  // Match before filtering. Guidance can split a turn, and a page can start mid-turn.
+  const visualTurns = new Set(blocks.filter(block => block.type === "user" && !block.isGuidance &&
+    block.turnId && hasVisualizePrefix(block.content || "")).map(block => block.turnId));
   if (!globalChat) for (const block of blocks) {
     if (block.turnId && block.turnDisplay?.turnId === block.turnId) displays.set(block.turnId, block);
   }
@@ -76,6 +80,8 @@ export function transcriptRows(blocks: RemoteTaskBlock[], filter = "", globalCha
 
   function flush() {
     if (!turn.length) return;
+    const visualizeRequested = turnId ? visualTurns.has(turnId) :
+      turn[0].type === "user" && !turn[0].isGuidance && hasVisualizePrefix(turn[0].content || "");
     const anchor = turnId ? displays.get(turnId) : undefined;
     const display = anchor?.turnDisplay;
     if (display && !headers.has(display.turnId) && (!query ||
@@ -114,7 +120,7 @@ export function transcriptRows(blocks: RemoteTaskBlock[], filter = "", globalCha
       if (query && !matching(block, query)) return;
       if (!process) {
         if (block.type === "agent" && (block.visibility === "assistant_final" || !finals.size)) beforeReply = rows.length;
-        rows.push({ kind: "message", block });
+        rows.push({ kind: "message", block, ...(visualizeRequested && block.type === "agent" ? { visualizeRequested } : {}) });
       } else {
         if (!group) {
           group = { kind: "activity", blocks: [], turnId };

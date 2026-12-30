@@ -54,6 +54,17 @@
   text-align: center;
 }
 
+.agent-explanation-capsule:has(.approval-actions) {
+  box-shadow: 0 3px 16px rgb(0 0 0 / 7%);
+  border-color: color-mix(in srgb, var(--accent) 18%, var(--surface-border));
+}
+.agent-explanation-capsule:has(.approval-actions) .agent-explanation-scroll-container > .capsule-stack {
+  gap: 8px;
+}
+.agent-explanation-capsule:has(.approval-actions) .capsule-history {
+  border-radius: 8px;
+  border-color: transparent;
+}
 .agent-explanation-capsule::before {
   content: "";
   position: absolute;
@@ -210,7 +221,7 @@ html[data-theme="black"] .agent-explanation-capsule {
 @container capsule (width < 480px) {
   .agent-explanation-scroll-container > .capsule-stack { padding: 12px; }
 }
-.agent-explanation-capsule :is(.capsule-history, .capsule-collapse), #run-status-popover button {
+.agent-explanation-capsule :is(.capsule-history, .capsule-collapse), #run-status-popover button:not(.main-toggle-switch) {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -225,6 +236,14 @@ html[data-theme="black"] .agent-explanation-capsule {
   color: var(--surface-text);
   background: var(--surface-2);
   overflow-wrap: anywhere;
+}
+#run-status-popover[data-live-details] {
+  max-height: calc(var(--capsule-available-height) * 0.68);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+#run-status-popover[data-live-details] > ol {
+  min-height: min(5rem, calc(var(--capsule-available-height) * 0.18));
 }
 @media (pointer: coarse) {
   .agent-explanation-capsule.collapsed-ring:has(button) {

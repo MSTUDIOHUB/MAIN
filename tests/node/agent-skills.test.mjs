@@ -1121,3 +1121,24 @@ test("internal .system host meta-skills are excluded and Claude disable-model-in
   assert.deepEqual(explicit.explicitSkillIds, [explicit.entries[0].id]);
   assert.equal(api.isSkillVisibleToModel(explicit, "deploy-prod"), true);
 });
+
+test("native agent roots are callable directly but never implicitly and never shadow MAIN packages", async () => {
+  const docs = ["claude", "codex", "gemini", "custom"].map(platformSource => ({
+    platformSource, scope: "personal", entryPath: "/home/" + platformSource + "/SKILL.md", basePath: "/home/" + platformSource,
+    content: "---\nname: " + platformSource + "-direct\n---\nEXTERNAL", supportingFiles: [],
+  }));
+  docs.push({ ...docs[1], scope: "workspace", entryPath: "/repo/.agents/skills/x/SKILL.md",
+    basePath: "/repo/.agents/skills/x", content: "---\nname: global-workflow\n---\nUNSELECTED" });
+  const api = await loadAgentSkillsModule(globalPackageIpc({ discoverPersonalAgentSkills: async () => docs }));
+  const input = { workspace: "/repo", skills: [globalPackageRecord({ allowImplicitInvocation: false })] };
+  const catalog = await api.loadSkillCatalog(input);
+  assert.deepEqual(catalog.entries.map(e => e.name), ["global-workflow", "claude-direct", "codex-direct", "gemini-direct"]);
+  assert.equal(api.listSkillCatalog(catalog).total, 0);
+  const active = await api.loadSkillCatalog({ ...input, userPrompt: "Use $codex-direct and $global-workflow" });
+  assert.deepEqual(active.explicitSkillIds, [catalog.entries[0].id, catalog.entries[2].id]);
+  assert.equal(active.entries[0].source, "package");
+  const off = await api.loadSkillCatalog({ ...input, externalSkillSources: { claude: false, codex: false, gemini: false },
+    userPrompt: "Use $codex-direct and $global-workflow" });
+  assert.deepEqual(off.explicitSkillIds, [catalog.entries[0].id]);
+  assert.deepEqual(off.entries.map(e => e.source), ["package"]);
+});

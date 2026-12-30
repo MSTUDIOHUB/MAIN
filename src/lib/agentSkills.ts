@@ -11,7 +11,7 @@ import {
   readAgentSkillResource,
 } from "./ipc";
 import type { ToolDefinition } from "./toolSchemas";
-import { resolveExternalSkillMode, type ExternalSkillSelection } from "./externalSkillSelections";
+import { directInvocationMode, resolveExternalSkillMode, type ExternalSkillSelection } from "./externalSkillSelections";
 import { isExternalSkillSourceEnabled, normalizeExternalSkillSources, type ExternalSkillSources } from "./externalSkillSources";
 import {
   getApplicableProtocolPackagesForWorkspace,
@@ -608,6 +608,7 @@ export async function loadSkillCatalog(input: {
     entries.push(freezeEntry(builtinEntry));
   }
 
+  const directEntryIds = new Set<string>();
   const personalDocuments = typeof discoverPersonalAgentSkills === "function"
     ? await discoverPersonalAgentSkills(workspace || undefined, Object.keys(externalSkillSources).filter((source) => isExternalSkillSourceEnabled(externalSkillSources, source))).catch(() => [])
     : [];
@@ -616,7 +617,8 @@ export async function loadSkillCatalog(input: {
     const entryPath = String(document.entryPath || "").trim();
     const basePath = String(document.basePath || "").trim();
     if (!entryPath || !basePath || isInternalSystemSkillPath(entryPath)) continue;
-    const mode = resolveExternalSkillMode(document.scope === "workspace" ? projectExternalSkillSelections : input.externalSkillSelections, entryPath, workspace);
+    const savedMode = resolveExternalSkillMode(document.scope === "workspace" ? projectExternalSkillSelections : input.externalSkillSelections, entryPath, workspace);
+    const mode = savedMode ?? directInvocationMode(document, workspace);
     if (!mode || mode === "disabled") continue;
     const fallbackName = normalizeSlashPath(basePath).split("/").pop() || "personal-skill";
     const parsed = parseSkillDocument(document.content, fallbackName, "");
@@ -624,8 +626,10 @@ export async function loadSkillCatalog(input: {
     const name = validEntryName(parsed.name, fallbackName);
     const admittedBody = admissibleSkillBody(parsed.body, name, warnings);
     if (!admittedBody) continue;
+    const id = `${document.scope === "workspace" ? "workspace" : "personal"}:${stableContentVersion(entryPath)}`;
+    if (!savedMode) directEntryIds.add(id);
     entries.push(freezeEntry({
-      id: `${document.scope === "workspace" ? "workspace" : "personal"}:${stableContentVersion(entryPath)}`,
+      id,
       name,
       description: validEntryDescription(parsed.description, name),
       source: document.scope === "workspace" ? "workspace" : "personal",
@@ -749,9 +753,13 @@ export async function loadSkillCatalog(input: {
 
   // A workspace override wins over an installed copy. Same-priority entries
   // remain distinct, so two different packages never alias by display name.
-  const priority = (entry: SkillCatalogEntry): number => entry.source === "workspace" || entry.source === "panel" ? 0
-    : entry.source === "package" ? 1 : entry.platformSource === "codex" ? 2
-      : entry.platformSource === "claude" ? 3 : entry.platformSource === "gemini" ? 4 : 5;
+  const priority = (entry: SkillCatalogEntry): number => {
+    const rank = entry.source === "workspace" || entry.source === "panel" ? 0
+      : entry.source === "package" ? 1 : entry.platformSource === "codex" ? 2
+        : entry.platformSource === "claude" ? 3 : entry.platformSource === "gemini" ? 4 : 5;
+    // Discovery alone must never shadow an installed or explicitly configured Skill.
+    return directEntryIds.has(entry.id) ? 10 + rank : rank;
+  };
   const preferred = new Map<string, number>();
   for (const entry of entries) {
     const key = entry.name.toLocaleLowerCase();

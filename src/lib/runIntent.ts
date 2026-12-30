@@ -108,7 +108,7 @@ export interface RunIntentResolution {
 }
 
 export const SEMANTIC_WORK_TYPES = ["answer", "investigate", "operate", "implement", "plan"] as const;
-export const SEMANTIC_ANSWER_FORMATS = ["answer", "analysis", "summary", "report", "plan", "canvas"] as const;
+export const SEMANTIC_ANSWER_FORMATS = ["answer", "analysis", "summary", "report", "plan", "canvas", "artifact"] as const;
 
 /** Task semantics describe the current request, never permission or completion. */
 export interface SemanticTaskIntent {
@@ -125,6 +125,13 @@ export interface SemanticTaskIntent {
   forbiddenCapabilities: readonly SemanticCapability[];
   /** Current request requires human approval for each matching invocation. */
   approvalRequiredCapabilities: readonly SemanticCapability[];
+}
+
+/** An attachment is a conversation deliverable. It cannot replace a separate
+ * file edit, command, service request or workspace operation. */
+export function isStandaloneChatArtifact(intent?: SemanticTaskIntent) {
+  return intent?.answerFormat === "artifact" && intent.workType !== "plan" &&
+    !intent.mainOperations?.length && intent.requiredCapabilities.every(cap => cap === "workspace_read");
 }
 
 /** Use the actual requested effect for both routing and its receipt.

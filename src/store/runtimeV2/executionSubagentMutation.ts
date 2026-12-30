@@ -5,7 +5,6 @@ import {
 import { getToolTarget } from "../../lib/toolTarget";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { preflightWorkspaceMutation, type WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
-import { sha256Hex } from "../../lib/sha256";
 import { isWorkspaceUnityProject } from "../../lib/unityAssemblyReferences";
 import type {
   RuntimeV2Command,
@@ -55,7 +54,7 @@ async function mutationPreflight(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly toolName: string;
   readonly args: Record<string, unknown>;
-  readonly baseVersions: Record<string, string | null>;
+  readonly checkedSources: ReadonlyMap<string, string>;
 }): Promise<{ readonly ok: boolean; readonly message: string; readonly writeFileTarget?: WorkspaceWriteFileTargetFact }> {
   const workspace = input.ports.context.runWorkspace || "";
   const preflight = await preflightWorkspaceMutation({
@@ -64,12 +63,9 @@ async function mutationPreflight(input: {
     language: input.ports.context.phaseLanguage,
     workspaceRoot: workspace,
     unityProject: isWorkspaceUnityProject(input.ports.context.projectBaselineContext, workspace),
-    readFile: async (path) => {
-      const content = await readRawSubagentWorkspaceFile(input.ports, path);
-      input.baseVersions[normalizedRuntimeV2SubagentPath(path)] =
-        sha256Hex(content);
-      return content;
-    },
+    // Preview exactly the bytes whose version was checked at this boundary.
+    readFile: async (path) => input.checkedSources.get(normalizedRuntimeV2SubagentPath(path)) ??
+      readRawSubagentWorkspaceFile(input.ports, path),
     probeFileAvailability: (path) => probeSubagentDiskAvailability(input.ports, path),
     checkSyntax: checkSourceSyntax,
     findReferences: (symbol) => findSymbolReferences({
@@ -93,7 +89,7 @@ export async function stageRuntimeV2ChildMutation(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly job: RuntimeV2SubagentJob;
   readonly call: RuntimeV2NormalizedToolCall;
-  readonly observedTargets: ReadonlySet<string>;
+  readonly observedVersions: ReadonlyMap<string, string>;
   readonly evidenceId: string;
 }): Promise<RuntimeV2ChildMutationStageResult> {
   if (
@@ -139,17 +135,16 @@ export async function stageRuntimeV2ChildMutation(input: {
   const captured = await captureStagedTargetBaseVersions({
     ports: input.ports,
     requests: reqCheck.requests,
-    observedTargets: input.observedTargets,
+    observedVersions: input.observedVersions,
   });
   if (!captured.ok) {
     return { allowed: false, message: captured.message };
   }
-  const baseVersions = { ...captured.baseVersions };
   const preflight = await mutationPreflight({
     ports: input.ports,
     toolName: input.call.name,
     args: { ...input.call.arguments },
-    baseVersions,
+    checkedSources: captured.checkedSources,
   });
   if (!preflight.ok) return { allowed: false, message: preflight.message };
   return {
@@ -168,7 +163,7 @@ export async function stageRuntimeV2ChildMutation(input: {
       toolName: input.call.name as RuntimeV2StagedChildMutation["toolName"],
       arguments: { ...input.call.arguments },
       targets,
-      baseVersions,
+      baseVersions: captured.baseVersions,
     },
   };
 }

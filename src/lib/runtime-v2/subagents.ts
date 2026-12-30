@@ -17,6 +17,22 @@ export function runtimeV2SubagentsForCurrentRun(state: TurnAggregateV1): Runtime
 
 export function runtimeV2JobMatchesSchedule(job: RuntimeV2SubagentJob, command: RuntimeV2Command): boolean {
   if (job.parentRunId !== command.run.runId) return false;
+  // The runtime can prepare several commands before their children open.
+  // No provider call ID exists for these jobs. Match the durable scope,
+  // never another live child of the same parent.
+  const { automaticReviewKey, automaticTaskKey } = command.payload;
+  if (automaticReviewKey !== undefined || automaticTaskKey !== undefined) {
+    const scopeKey = automaticReviewKey ?? automaticTaskKey;
+    if (typeof scopeKey !== "string" || !scopeKey || job.scopeKey !== scopeKey ||
+        command.payload.toolCallId || job.sourceToolCallId || job.scheduleOrigin ||
+        job.run.sessionKey !== command.run.sessionKey || job.run.sessionEpoch !== command.run.sessionEpoch ||
+        job.run.turnId !== command.run.turnId || job.run.attemptId !== command.run.attemptId + ":child:" + job.id) return false;
+    if (automaticReviewKey !== undefined) return automaticTaskKey === undefined && job.accessMode === "read" &&
+      !!job.proactiveKey && job.proactiveKey === command.payload.proactiveKey;
+    return job.accessMode === "write"
+      ? command.payload.optionalImplementation === true && !command.payload.proactiveKey && !job.proactiveKey
+      : command.payload.proactiveKey === scopeKey && job.proactiveKey === scopeKey;
+  }
   if (typeof command.payload.proactiveKey === "string") return job.proactiveKey === command.payload.proactiveKey &&
     job.sourceToolCallId === (command.payload.toolCallId || undefined) && job.scheduleOrigin === command.payload.scheduleOrigin;
   if (job.proactiveKey || job.scheduleOrigin) return false;
@@ -225,14 +241,17 @@ export function runtimeV2SubagentFailureSummary(input: {
   if (input.canceled) {
     return `子任务已因父任务取消而停止；未形成带来源的可核验结论。${retained}`;
   }
-  if (input.reasonCode === "reasoning_timeout") {
+  if (input.reasonCode === "reasoning_timeout" || input.reasonCode === "reasoning_repetition") {
+    const repeated = input.reasonCode === "reasoning_repetition";
     if (input.language === "en") {
       const count = input.evidence.length;
       const kept = count
         ? `MAIN retained ${count} ${count === 1 ? "piece" : "pieces"} of evidence${targets.length ? ` from ${targets.join(", ")}` : ""}.`
         : "No evidence was retained.";
+      if (repeated) return `The subagent repeated its reasoning without returning an action or conclusion. ${kept}`;
       return `The subagent timed out during internal reasoning before returning an action or conclusion. ${kept}`;
     }
+    if (repeated) return `子任务重复推理，未能提交有效动作或结论，已停止重试。${retained}`;
     return `子任务在给出有效动作或结论前思考超时，请求已被中止。${retained}`;
   }
   if (input.reasonCode === "output_truncated") {
@@ -264,11 +283,19 @@ function pathsOverlap(left: string, right: string): boolean {
   // conservative cross-platform identity; treating case-only variants as
   // disjoint could authorize two writers for one physical file on Windows or
   // a default macOS volume.
-  const a = normalizedPath(left).toLocaleLowerCase("en-US");
-  const b = normalizedPath(right).toLocaleLowerCase("en-US");
+  const a = normalizedPath(left).normalize("NFC").toLocaleLowerCase("en-US");
+  const b = normalizedPath(right).normalize("NFC").toLocaleLowerCase("en-US");
   if (!a || !b) return true;
   if (a === "." || b === ".") return true;
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/** Write targets are exact files. Aliases or parent/child pairs would let
+ * a single mutation claim two distinct entries of a staged batch. */
+export function runtimeV2DistinctWriteTargets(paths: readonly string[]): boolean {
+  return runtimeV2SubagentScopeFits(paths, true) && paths.length > 0 &&
+    paths.every((path, i) => !!path && path !== "." &&
+      paths.slice(0, i).every(other => !pathsOverlap(path, other)));
 }
 
 export function areRuntimeV2SubagentWriteScopesDisjoint(
@@ -353,7 +380,7 @@ export function scheduleRuntimeV2Subagents(input: {
           candidate.taskKind !== "implement" ||
           !candidate.implementationOperation ||
           !text(candidate.implementationPlan) ||
-          allowedPaths.includes(".")
+          !runtimeV2DistinctWriteTargets(allowedPaths)
         )
       ) ||
       (

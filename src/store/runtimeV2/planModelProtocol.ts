@@ -124,6 +124,7 @@ export function selectPlanModelTools(input: {
   readonly submissionRepairPending?: boolean;
   readonly collaborationAllowed: boolean;
   readonly spawnAllowed?: boolean;
+  readonly automaticWait?: boolean;
   readonly requiresProposal?: boolean;
   readonly collaborationRequired?: boolean;
   readonly collaborationRequirementMet?: boolean;
@@ -151,7 +152,9 @@ export function selectPlanModelTools(input: {
   ) {
     tools.splice(tools.length - 1, 0, spawn);
   }
-  if (input.activeSubagentCount > 0 && PLAN_WAIT_SUBAGENTS_TOOL) {
+  if (input.automaticWait && PLAN_WAIT_SUBAGENTS_TOOL) {
+    tools.push(PLAN_WAIT_SUBAGENTS_TOOL);
+  } else if (input.activeSubagentCount > 0 && PLAN_WAIT_SUBAGENTS_TOOL) {
     tools.splice(tools.length - 1, 0, PLAN_WAIT_SUBAGENTS_TOOL);
   }
   return tools;
@@ -247,13 +250,12 @@ export function providerPlanMessages(input: {
   readonly subagentRequirement?: "optional" | "required";
 }): AgentMessage[] {
   const language = input.context.phaseLanguage === "en" ? "English" : "简体中文";
-  const sessionCollaboration = input.turn.collaboration?.state === "active";
-  const collaborationRequired = !sessionCollaboration && (
+  const collaborationRequired = (
     input.subagentRequirement ??
     input.context.turnInputContextSignals?.subagentRequirement ??
     "optional"
   ) === "required";
-  const collaborationGuidance = sessionCollaboration || collaborationRequired
+  const collaborationGuidance = collaborationRequired
     ? ""
     : buildSubagentDelegationGuidance({
         preference:
@@ -279,12 +281,12 @@ export function providerPlanMessages(input: {
         `Respond in: ${language}`,
         buildRuntimeLanguageDirective(input.context.phaseLanguage),
         "You are in Plan Mode. Read the request, inspect the relevant project facts, settle material choices, and then draft a reviewable plan.",
+        "At the start of planning (and on major shifts in direction), include a brief 1-2 sentence update alongside your native tool call stating your understanding of the goal, key scope/constraints, and what you will inspect or clarify first; never narrate routine reads or send a separate text-only progress reply.",
         input.context.planInterviewMode === "grill_then_plan" ? REQUIRED_PLAN_INTERVIEW_GUIDANCE : "",
         (input.context.planPurpose || input.context.sourcePlanDraft || input.context.planInterviewMode === "grill_then_plan" ||
           input.context.allowVoluntaryPlanQuestions) && PLAN_CLARIFICATION_GUIDANCE,
         PLAN_ASSUMPTION_GUIDANCE,
         "Do not invent file paths or modify project files during planning. Never guess unverified filenames from a folder name; list the subdirectory or search first when its files are not yet in workspace overview.",
-        sessionCollaboration ? "" : "When spawn_subagent is available, a child can inspect one component while you resolve dependencies and check external references. Reuse returned evidence before reading the same files again.",
         "Reuse prior read receipts. Inspect the smallest missing fact before expanding scope.",
         input.context.runWorkspace ? "If get_project_skeleton is available, use detail:symbols to locate relevant modules, and read their exact symbols or line ranges before citing source evidence." : "",
         ...(input.context.projectBaselineContext?.facts.runtimes.some(runtime => ["unity", "tuanjie"].includes(runtime.name)) ? [

@@ -10,7 +10,7 @@
 // ─────────────────────────────────────────────────────────────────
 
 import { normalizeToolDefinitions, type ToolDefinition } from "./toolSchemas";
-import { beginProviderContextAudit, type ProviderContextAudit, type ProviderContextAuditProtocol } from "./providerContextAudit";
+import { beginProviderContextAudit, type ProviderContextAudit, type ProviderContextAuditProtocol, type ProviderDispatchTiming } from "./providerContextAudit";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -70,6 +70,7 @@ import { beginProviderUsageAttempt, tokenCount, type ProviderTokenUsage, type Pr
 import { isNativeToolCompatibilityErrorMessage, isProviderCompatibilityErrorMessage, isRequiredToolChoiceCompatibilityErrorMessage, normalizeOpenAiNativeToolPreambles, PROVIDER_COMPATIBILITY_TAG } from "./providerCompatibility";
 import { sanitizeAssistantDisplayContent } from "./sanitize";
 import { createNativeToolRepetitionGuard } from "./nativeToolRepetition";
+import { createReasoningRepetitionGuard, type ReasoningRepetition, type ReasoningRepetitionScope } from "./reasoningRepetition";
 import {
   detectVisibleTextRepetition,
   type VisibleTextRepetitionMatch,
@@ -213,8 +214,16 @@ export interface StreamRequestOptions {
    * from current lane concurrency and the remaining deadline, so a request
    * admitted alone is not judged by a solo budget after siblings join. */
   resolveReasoningOnlyTimeoutMs?: () => number | undefined;
-  /** Cancel a decision that emits excessive visible/hidden prose before any
-   * structured action. Tool arguments are unaffected once a call begins. */
+  /** Charge only observed private decoding, in incremental milliseconds.
+   * Queueing, prefill and subsequent tool argument generation are excluded. */
+  onReasoningOnlyElapsedMs?: (elapsedMs: number) => void;
+  /** Overall wait for a buffered native call when the transport has a
+   * shorter, renewable inactivity deadline (Plan). */
+  bufferedToolTimeoutMs?: number;
+  /** Opt into private-channel repetition checks for this decision lane. */
+  reasoningRepetitionScope?: ReasoningRepetitionScope;
+  /** Bound visible prose before a structured action. Private reasoning
+   * and tool arguments have independent guards. */
   actionOnlyCharLimit?: number;
   /** The caller already projected and budgeted the exact decision context.
    * Provider adapters must preserve those messages byte-for-byte and must not
@@ -239,8 +248,9 @@ export interface StreamResult {
   semanticContent?: string;
   toolCalls: StreamedToolCall[];
   finishReason: "stop" | "length" | "tool_calls" | null;
-  /** A client character guard is distinct from a provider finish_reason. */
-  clientStopReason?: "reasoning_char_limit" | "reasoning_only_timeout" | "action_char_limit";
+  /** A client guard is distinct from a provider finish_reason. */
+  clientStopReason?: "reasoning_char_limit" | "reasoning_only_timeout" | "reasoning_repetition" | "action_char_limit";
+  reasoningRepetition?: ReasoningRepetition;
   reasoningContent?: string;
   reasoningField?: "reasoning_content" | "reasoning";
   /** Opaque Chat Completions history from a completed thinking response. */
@@ -491,6 +501,7 @@ export function isStreamOutputLimited(input: {
   return input.finishReason === "length" ||
     input.clientStopReason === "reasoning_char_limit" ||
     input.clientStopReason === "reasoning_only_timeout" ||
+    input.clientStopReason === "reasoning_repetition" ||
     input.clientStopReason === "action_char_limit";
 }
 
@@ -503,6 +514,7 @@ export function createReasoningOnlyTimer(
   onTimeout: () => void,
   options: {
     readonly resolveTimeoutMs?: () => number | undefined;
+    readonly onElapsedMs?: (elapsedMs: number) => void;
     /** With native tools, the next delta can contain an entire buffered call.
      * Silence is bounded separately from observed reasoning. */
     readonly bufferedToolTimeoutMs?: number;
@@ -538,6 +550,7 @@ export function createReasoningOnlyTimer(
   };
   const charge = (now: number, budgetMs: number) => {
     const elapsed = Math.max(0, now - lastUpdatedAt);
+    if (elapsed > 0) options.onElapsedMs?.(elapsed);
     consumedFraction += elapsed / Math.max(scheduledBudgetMs ?? budgetMs, budgetMs);
     lastUpdatedAt = Math.max(lastUpdatedAt, now);
   };
@@ -675,10 +688,15 @@ interface StreamCallbacks {
   onPublicText?: (text: string) => void;
   /** Decoded channel lengths only. No content, arguments or protocol payload. */
   onOutputCounts?: (counts: { reasoningChars: number; answerChars: number }) => void;
+  /** Local desktop only. The decoder owns this buffer until dispatch cleanup. */
+  onLocalReasoningSource?: (read: () => string) => void;
+  onToolStarted?: () => void;
   /** Presentation observer for a transport attempt. The returned callback
    * observes decoded model output, separate from connection bytes or pings. */
   onRequestDispatched?: (body: Record<string, unknown>, url: string, streamId?: string) => (() => void);
   readonly contextAudit?: ProviderContextAudit;
+  /** Per-attempt diagnostics. Never consulted for stream control. */
+  readonly auditClock?: { start: number; timing: ProviderDispatchTiming };
   /** Adapter-internal observer for the current wire response's usage. */
   onUsageReceipt?: (usage: ProviderTokenUsage) => void;
   onLifecycle?: (event: {
@@ -2245,6 +2263,7 @@ function createUnifiedStreamSession(params: {
   let clientStopReason: StreamResult["clientStopReason"];
   const toolCallsMap = new Map<number, StreamedToolCall>();
   const observeTool = createNativeToolRepetitionGuard();
+  const repetition = options.reasoningRepetitionScope && createReasoningRepetitionGuard(options.reasoningRepetitionScope);
 
   let sseBuffer = "";
   let reasoningActive = false;
@@ -2267,6 +2286,7 @@ function createUnifiedStreamSession(params: {
     });
     if (semanticProgress.semanticVisibleChars > 0 && firstSemanticVisibleAt === null) {
       firstSemanticVisibleAt = Date.now();
+      if (callbacks.auditClock) callbacks.auditClock.timing.firstTextMs ??= Math.max(0, firstSemanticVisibleAt - callbacks.auditClock.start);
     }
     reportOutputCounts(callbacks, semanticProgress);
     if (callbacks.onPublicText && semanticProgress.semanticContent !== lastPublicText) {
@@ -2288,11 +2308,17 @@ function createUnifiedStreamSession(params: {
     : null;
 
   const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, onReasoningTimeout, {
-    resolveTimeoutMs: options.resolveReasoningOnlyTimeoutMs,
+    now: options.onReasoningOnlyElapsedMs && (() => performance.now()),
+    onElapsedMs: options.onReasoningOnlyElapsedMs,
+    resolveTimeoutMs: options.resolveReasoningOnlyTimeoutMs && (() => {
+      const ms = options.resolveReasoningOnlyTimeoutMs!();
+      if (callbacks.auditClock && ms && Number.isFinite(ms) && ms > 0) callbacks.auditClock.timing.reasoningBudgetMs = ms;
+      return ms;
+    }),
     // Match the native transport's default stream phase deadline. Decide from
     // the actual outgoing request, including tool-free compatibility retries.
     bufferedToolTimeoutMs: Array.isArray(body.tools) && body.tools.length
-      ? (options.timeoutMs && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 600_000)
+      ? options.bufferedToolTimeoutMs ?? (options.timeoutMs && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 600_000)
       : undefined,
   });
 
@@ -2348,8 +2374,9 @@ function createUnifiedStreamSession(params: {
       : {}),
   }, messages, body, visualProtocol, options.visualTransportBinding);
 
-  const buildResult = (): StreamResult => anthropicProcessor
-    ? attachVisualTransportReceipt(
+  const buildResult = (): StreamResult => {
+    const result = anthropicProcessor
+      ? attachVisualTransportReceipt(
         {
           ...anthropicProcessor.getResult(),
           ...(clientStopReason ? { toolCalls: [], finishReason: null, clientStopReason } : {}),
@@ -2359,7 +2386,10 @@ function createUnifiedStreamSession(params: {
         visualProtocol,
         options.visualTransportBinding,
       )
-    : buildCurrentOpenAiCompatibleResult();
+      : buildCurrentOpenAiCompatibleResult();
+    repetition?.settle(result.reasoningContent ?? "");
+    return result;
+  };
 
   const triggerReasoningOnlyTimeout = (): StreamResult | null => {
     if (isStopped() || providerTerminalSeen) return null;
@@ -2423,8 +2453,13 @@ function createUnifiedStreamSession(params: {
     emittedOpenAiCompatibleReasoning = resolvedReasoning.emittedText;
     const reasoningDelta = resolvedReasoning.delta;
     if (reasoningDelta && !reasoningGarbled) {
+      const firstReasoning = !providerReasoningContent;
       providerReasoningContent += reasoningDelta;
       providerReasoningField = providerReasoningField ?? extracted.reasoningField;
+      if (firstReasoning && callbacks.onLocalReasoningSource && isLocalProfile(settings)) {
+        try { callbacks.onLocalReasoningSource(() => providerReasoningContent); }
+        catch { /* Optional desktop rendering does not affect decoding. */ }
+      }
       refreshSemanticProgress();
       if (checkGuards) {
         if (reasoningEmitted) {
@@ -2502,7 +2537,11 @@ function createUnifiedStreamSession(params: {
             arguments: tc.function?.arguments ?? "",
           });
         }
-        if (firstToolAt === null) firstToolAt = Date.now();
+        if (firstToolAt === null) {
+          firstToolAt = Date.now();
+          try { callbacks.onToolStarted?.(); } catch { /* Presentation only. */ }
+          if (callbacks.auditClock) callbacks.auditClock.timing.firstToolMs ??= Math.max(0, firstToolAt - callbacks.auditClock.start);
+        }
         const cycle = checkGuards && observeTool(toolCallsMap.get(idx)!, !existing);
         if (cycle) {
           // No prefix of this canceled batch is executable. Do not include
@@ -2548,7 +2587,7 @@ function createUnifiedStreamSession(params: {
         "warn",
         `Action-oriented stream exceeded ${dynamicLimit} chars without a tool call; cancelling stream.`,
       );
-      return { kind: "complete", result: buildCurrentOpenAiCompatibleResult(), lifecycleStatus: "action_guard" };
+      return { kind: "complete", result: buildResult(), lifecycleStatus: "action_guard" };
     }
 
     if (!isStopped() && !providerTerminalSeen && finishReason === null && shouldStopReasoningOnlyStream({
@@ -2561,7 +2600,7 @@ function createUnifiedStreamSession(params: {
       clientStopReason = "reasoning_char_limit";
       closeReasoningBlock();
       reasoningBuffer = "";
-      const result = buildCurrentOpenAiCompatibleResult();
+      const result = buildResult();
       emitStreamingConsole(
         "streaming",
         "warn",
@@ -2570,13 +2609,6 @@ function createUnifiedStreamSession(params: {
       );
       return { kind: "complete", result, lifecycleStatus: "reasoning_guard" };
     }
-
-    reasoningOnlyTimer.observe({
-      reasoningChars: providerReasoningContent.length,
-      visibleChars: semanticProgress.semanticVisibleChars,
-      toolCalls: toolCallsMap.values(),
-      finished: providerTerminalSeen || isStopped(),
-    });
 
     const elapsedMs = Date.now() - streamStartedAt;
     if (
@@ -2611,20 +2643,67 @@ function createUnifiedStreamSession(params: {
     return { kind: "continue" };
   };
 
+  // Inspect after decoding the whole transport chunk. If a subsequent frame
+  // is incomplete, give that frame a chance to supply an action first.
+  let pendingMatch: ReasoningRepetition | undefined;
+  const inspectReasoning = (): UnifiedStreamGuardAction => {
+    if (!repetition || isStopped() || providerTerminalSeen || finishReason || clientStopReason ||
+        toolCallsMap.size || fullContent.trim()) return { kind: "continue" };
+    const progress = anthropicProcessor?.getProgress();
+    if (progress && (progress.finished || progress.toolCalls[Symbol.iterator]().next().done === false)) {
+      return { kind: "continue" };
+    }
+    const text = anthropicProcessor?.getResult().reasoningContent ?? providerReasoningContent;
+    const match = pendingMatch ?? repetition.inspect(text);
+    if (!match) return { kind: "continue" };
+    if (!pendingMatch && sseBuffer.trim()) {
+      pendingMatch = match;
+      return { kind: "continue" };
+    }
+    clientStopReason = "reasoning_repetition";
+    reasoningOnlyTimer.clear();
+    closeReasoningBlock();
+    repetition.settle(text);
+    providerReasoningContent = emittedOpenAiCompatibleReasoning = reasoningBuffer = "";
+    // A recovery attempt receives only the reason and counters. Never turn
+    // the repeated private trace into assistant history or a log sample.
+    const result = attachVisualTransportReceipt({
+      content: "", toolCalls: [], finishReason: null, clientStopReason, reasoningRepetition: match,
+      ...(providerTokenUsage ? { usage: providerTokenUsage } : {}),
+      streamDiagnostics: {
+        ...buildSemanticDiagnostics(), reasoningChars: text.length, reasoningHash: null, normalizedReasoningHash: null,
+      },
+    }, messages, body, visualProtocol, options.visualTransportBinding);
+    return { kind: "complete", result, lifecycleStatus: "reasoning_guard" };
+  };
+
   const processChunk = (rawChunk: string): UnifiedStreamGuardAction => {
     if (anthropicProcessor) {
       anthropicProcessor.processChunk(rawChunk);
+      if (callbacks.auditClock && callbacks.auditClock.timing.firstToolMs == null &&
+          !anthropicProcessor.getProgress().toolCalls[Symbol.iterator]().next().done) {
+        callbacks.auditClock.timing.firstToolMs = Math.max(0, Date.now() - callbacks.auditClock.start);
+      }
       if (options.reasoningOnlyTimeoutMs || options.resolveReasoningOnlyTimeoutMs) reasoningOnlyTimer.observe(anthropicProcessor.getProgress());
-      return { kind: "continue" };
+      return inspectReasoning();
     }
     sseBuffer += rawChunk;
     const lines = sseBuffer.split("\n");
     sseBuffer = lines.pop() ?? "";
+    if (!lines.length) return { kind: "continue" };
     for (const line of lines) {
       const action = processSseLine(line, true);
       if (action.kind !== "continue") return action;
     }
-    return { kind: "continue" };
+    // A single transport chunk can end private decoding and start a buffered
+    // write. Let the complete chunk establish progress before timing it out.
+    reasoningOnlyTimer.observe({
+      reasoningChars: providerReasoningContent.length,
+      visibleChars: semanticProgress.semanticVisibleChars,
+      toolCalls: toolCallsMap.values(),
+      finished: providerTerminalSeen || isStopped(),
+    });
+    return inspectReasoning();
   };
 
   const flush = (checkGuards: boolean): UnifiedStreamGuardAction => {
@@ -3075,6 +3154,10 @@ function requestSendsAssistantReasoningReplay(
   );
 }
 
+function retryContextAudit(audit: ProviderContextAudit): ProviderContextAudit {
+  return { ...audit, attempt: "transport_retry", disposition: "retry", compacted: false, laneWaitMs: undefined };
+}
+
 // ── Main streaming function ─────────────────────────────────────────
 export async function streamChatCompletion(
   messages: ChatMessage[], settings: StreamSettings, callbacks: StreamCallbacks,
@@ -3142,6 +3225,8 @@ export async function streamChatCompletion(
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     const requestFailure = classifyProviderRequestFailure(error);
+    const retryCallbacks = callbacks.contextAudit
+      ? { ...callbacks, contextAudit: retryContextAudit(callbacks.contextAudit) } : callbacks;
     const canDowngradePreOutput = !signal?.aborted && !outputStarted && requestFailure?.kind !== "transient" &&
       (requestFailure?.status === undefined || requestFailure.status === 400 || requestFailure.status === 422);
     if (canDowngradePreOutput && needsMaxTokensGuard) {
@@ -3149,44 +3234,44 @@ export async function streamChatCompletion(
       if (clampedMaxTokens !== null && clampedMaxTokens < maxTok) {
         emitStreamingConsole("streaming", "info", `max_tokens ${maxTok} exceeded provider limit; retrying with ${clampedMaxTokens}`);
         callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "max_tokens_clamped" });
-        return streamChatCompletion(messages, settings, callbacks, signal, tools, clampedMaxTokens, options);
+        return streamChatCompletion(messages, settings, retryCallbacks, signal, tools, clampedMaxTokens, options);
       }
     }
     if (canDowngradePreOutput && options.responseFormat && isUnsupportedStreamResponseFormat(errorMessage)) {
       emitStreamingConsole("streaming", "info", "optional response format unsupported; retrying the same request without that field");
       callbacks.onLifecycle?.({ phase: "response_format_downgraded", status: "unsupported_response_format" });
       const { responseFormat: _format, ...remaining } = options;
-      return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, remaining);
+      return streamChatCompletion(messages, settings, retryCallbacks, signal, tools, maxTokensOverride, remaining);
     }
     if (canDowngradePreOutput && needsStreamUsageGuard && isUnsupportedStreamUsageOption(errorMessage)) {
       emitStreamingConsole("streaming", "info", "stream_options.include_usage unsupported; retrying the same request without that field");
       callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "stream_usage" });
-      return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, includeStreamUsage: false });
+      return streamChatCompletion(messages, settings, retryCallbacks, signal, tools, maxTokensOverride, { ...options, includeStreamUsage: false });
     }
     if (canDowngradePreOutput && needsPromptProgressGuard && isUnsupportedPromptProgressOption(errorMessage)) {
       emitStreamingConsole("streaming", "info", "return_progress unsupported; retrying the same request without that field");
       callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "prompt_progress" });
-      return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, includePromptProgress: false });
+      return streamChatCompletion(messages, settings, retryCallbacks, signal, tools, maxTokensOverride, { ...options, includePromptProgress: false });
     }
     if (canDowngradePreOutput && needsThinkingControlGuard && isUnsupportedThinkingOption(errorMessage)) {
       emitStreamingConsole("streaming", "info", "thinking option unsupported; retrying the same request without that field");
       callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "thinking_control" });
-      return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, includeThinkingControl: false });
+      return streamChatCompletion(messages, settings, retryCallbacks, signal, tools, maxTokensOverride, { ...options, includeThinkingControl: false });
     }
     if (canDowngradePreOutput && needsReasoningReplayGuard && isUnsupportedAssistantReasoningOption(errorMessage)) {
       emitStreamingConsole("streaming", "info", "assistant reasoning replay unsupported; retrying the same request without reasoning_content");
       callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "assistant_reasoning_replay" });
-      return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, includeAssistantReasoningReplay: false });
+      return streamChatCompletion(messages, settings, retryCallbacks, signal, tools, maxTokensOverride, { ...options, includeAssistantReasoningReplay: false });
     }
     if (canDowngradePreOutput && needsForcedToolChoiceGuard && /^http\s+(?:400|422)\b/i.test(errorMessage.trim()) && isRequiredToolChoiceCompatibilityErrorMessage(errorMessage)) {
       emitStreamingConsole("streaming", "info", "forced tool_choice unsupported; retrying the same request with tool_choice=auto");
       callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "forced_tool_choice" });
-      return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, toolChoice: "auto" });
+      return streamChatCompletion(messages, settings, retryCallbacks, signal, tools, maxTokensOverride, { ...options, toolChoice: "auto" });
     }
     if (canDowngradePreOutput && needsAnthropicPromptCacheGuard && isUnsupportedAnthropicPromptCacheOption(errorMessage)) {
       emitStreamingConsole("streaming", "info", "Anthropic cache_control unsupported; retrying the same request without explicit cache breakpoints");
       callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "anthropic_prompt_cache" });
-      return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, includeAnthropicPromptCache: false });
+      return streamChatCompletion(messages, settings, retryCallbacks, signal, tools, maxTokensOverride, { ...options, includeAnthropicPromptCache: false });
     }
     terminalLifecycle.forEach((event) => callbacks.onLifecycle?.(event));
     callbacks.onError(error instanceof Error ? error : toError(error, "Structured output request failed."));
@@ -3210,28 +3295,62 @@ async function streamChatCompletionWithUsage(
   let settleAudit: ReturnType<typeof beginProviderContextAudit> | undefined;
   let reportedUsage: ProviderTokenUsage | undefined;
   let finalResult: StreamResult | undefined;
-  const finishAttempt = (result?: StreamResult) => {
+  const clock = audit ? { start: 0, timing: {} as ProviderDispatchTiming } : undefined;
+  let dispatched = false;
+  const finishAttempt = (result?: StreamResult, retry = false) => {
     settleAttempt?.(reportedUsage);
-    try { settleAudit?.(reportedUsage, result); }
+    try {
+      if (!settleAudit || !clock) return;
+      const timing = clock.timing;
+      timing.outcome = retry ? "retry" : signal?.aborted ? "aborted" :
+        result?.clientStopReason ? "client_stop" : result ? "returned" : "failed";
+      if (result?.clientStopReason) timing.stopReason = result.clientStopReason;
+      const diagnostics = result?.streamDiagnostics;
+      if (diagnostics?.firstToolElapsedMs != null) timing.firstToolMs ??= diagnostics.firstToolElapsedMs;
+      if (diagnostics?.firstSemanticVisibleElapsedMs != null) timing.firstTextMs ??= diagnostics.firstSemanticVisibleElapsedMs;
+      settleAudit(reportedUsage, result, timing);
+    }
     catch { /* Diagnostics cannot affect a provider request. */ }
   };
   const tracked: StreamCallbacks = {
     ...callbacks,
+    auditClock: clock,
+    onToken(token) {
+      if (clock && token) clock.timing.firstModelMs ??= Math.max(0, Date.now() - clock.start);
+      callbacks.onToken(token);
+    },
+    onLifecycle(event) {
+      if (clock && event.phase === "first_chunk") clock.timing.firstChunkMs ??= Math.max(0, Date.now() - clock.start);
+      if (clock && event.phase === "model_progress") clock.timing.firstModelMs ??= Math.max(0, Date.now() - clock.start);
+      callbacks.onLifecycle?.(event);
+    },
     onRequestDispatched(body, url, streamId) {
-      finishAttempt();
+      finishAttempt(undefined, true);
       reportedUsage = undefined;
       settleAttempt = owner ? beginProviderUsageAttempt(owner) : undefined;
       settleAudit = undefined;
       try {
-        if (audit) {
+        if (audit && clock) {
+          clock.start = Date.now();
+          clock.timing = {
+            requestTimeoutMs: options.timeoutMs, reasoningBudgetMs: options.reasoningOnlyTimeoutMs,
+          };
           const protocol: ProviderContextAuditProtocol = isOllamaProvider(settings) ? "ollama" :
             isGeminiProvider(settings) ? "gemini" : isAnthropicProvider(settings) ? "anthropic" :
               "input" in body ? "openai_responses" : "openai_chat";
-          settleAudit = beginProviderContextAudit(audit, body, settings.model, url, protocol, streamId);
+          const current = dispatched ? retryContextAudit(audit) : audit;
+          dispatched = true;
+          settleAudit = beginProviderContextAudit(current, body, settings.model, url, protocol, streamId, clock.start);
         }
       }
       catch { /* Diagnostics cannot affect a provider request. */ }
-      return callbacks.onRequestDispatched?.(body, url, streamId) ?? (() => {});
+      const onOutput = callbacks.onRequestDispatched?.(body, url, streamId) ?? (() => {});
+      if (!clock) return onOutput;
+      const { timing, start } = clock;
+      return () => {
+        timing.firstModelMs ??= Math.max(0, Date.now() - start);
+        onOutput();
+      };
     },
     onUsageReceipt(usage) { reportedUsage = usage; },
   };

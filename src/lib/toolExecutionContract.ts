@@ -42,6 +42,8 @@ export function validateShellToolCwd(cwd: string | null): string | null {
   return null;
 }
 
+export const FINITE_SHELL_ONLY = "Tool 'run_command' is for finite commands. This looks like a persistent server or watcher. If a one-shot check meets the goal, use the project's non-watch test or build. Otherwise use an available authorized service tool or report the missing capability.";
+
 export function validateShellToolContract(name: string, args: Record<string, unknown>): string | null {
   if (!SHELL_EXECUTION_TOOLS.has(name)) return null;
 
@@ -58,7 +60,7 @@ export function validateShellToolContract(name: string, args: Record<string, unk
   }
 
   if (name === "run_command" && looksLongRunningShellCommand(args.command)) {
-    return "Tool 'run_command' is for finite commands. This looks like a persistent server or watcher. If a one-shot check meets the goal, use the project's non-watch test or build. Otherwise use an available authorized service tool or report the missing capability.";
+    return FINITE_SHELL_ONLY;
   }
 
   return null;

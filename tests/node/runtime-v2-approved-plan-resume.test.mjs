@@ -53,6 +53,7 @@ async function runBreakoutContinuation(t, { drift = false, driftDuringRun = fals
       acquireModelLane: async () => ({ markFirstToken() {}, reportFailure() {}, release() {}, setPressureHandler() {} }),
     },
     "../../lib/streaming": {
+      isLocalProfile: () => true,
       isStreamOutputLimited: () => false,
       streamChatCompletion: async (messages, settings, callbacks, signal, tools) => {
         requests.push({ messages: structuredClone(messages), tools, phase: state.runtimeV2Checkpoints.next.aggregate.phase });

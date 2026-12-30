@@ -13,7 +13,7 @@ import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
 import { nextRuntimeV2UnityPlayModeValidation } from "./unityPlayMode";
 import { analyzeValidationCommand } from "../validationContract";
 import { deriveReadOnlyRecoveryWindow } from "./readOnlyProgress";
-import { exhaustedRuntimeV2ResultKind, unresolvedRuntimeV2WebAnswer } from "./completion";
+import { exhaustedRuntimeV2ResultKind, runtimeV2NaturalConclusionReady, unresolvedRuntimeV2WebAnswer } from "./completion";
 import { RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT, type RuntimeV2Command, type RuntimeV2ExecutionValidationAuthority, type RuntimeV2ResultKind } from "./contracts";
 import { boundedCommand, makeCommand } from "./decisionCommand";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
@@ -21,11 +21,21 @@ import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { optionalImplementationTargets } from "./planSubagentAuthorization";
 import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
 import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle, runtimeV2SubagentsForCurrentRun } from "./subagents";
+import {
+  implementationScopeGuidance,
+  latestRejectedExecutionContract,
+  nextAutomaticSubagent,
+} from "./automaticSubagents";
+import { nextAutomaticReview } from "./automaticReview";
+import { shouldJoinVerifiedExecuteReads } from "./verifiedExecuteJoin";
+import { exhaustedReasoningStop } from "./executionDeliveryProgress";
+import { independentParentTask, newReviewPaths } from "./subagentParentWork";
 import { deriveRuntimeV2PlanExecutionCoverage, resolveRuntimeV2PlanValidationScope, runtimeV2PlanValidationAuthority } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
 import { hasPendingDirectExecutionWork, isRuntimeV2ValidationToolCall, runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
 import { deriveRuntimeV2ValidationBoundary, latestRuntimeV2WorkspaceChange, resolveRuntimeV2DirectExecuteValidationAuthority } from "./validationReceipt";
 import { PROVIDER_REQUEST_REJECTED } from "../providerRequestFailure";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./workspaceReadPolicy";
 
 export interface RuntimeV2DecisionInput {
   /**
@@ -55,6 +65,8 @@ export interface RuntimeV2DecisionInput {
   readonly unityProjectDetected?: boolean;
   readonly joinBeforeUserInput?: boolean;
   readonly projectValidationRecovery?: { readonly command: string; readonly manifestVersion: string; readonly manifestPath?: string };
+  /** Supplied by the runner when verified work stalls only on checklist bookkeeping. */
+  readonly forceConclude?: boolean;
 }
 
 function commaSeparatedValues(value: unknown): string[] {
@@ -100,6 +112,31 @@ function isSubagentSettledForJoin(
   );
 }
 
+// Before Plan approval the read-only planning protocol owns its investigations.
+// Explicit user delegation retains its original requirement and receipt checks.
+function automaticDelegation(state: TurnAggregateV1, input: RuntimeV2DecisionInput) {
+  return input.subagentPreference === "preferred" && state.subagentRequirement !== "required" &&
+    (state.strategy === "execute" || state.strategy === "analyze" ||
+      state.strategy === "plan");
+}
+
+// An intake read can satisfy a scheduled model command locally. It cannot
+// consume the first opportunity to explain delegation to the actual model.
+function hasSeenCollaborationOffer(state: TurnAggregateV1): boolean {
+  const offered = new Set<string>();
+  for (const event of state.events) {
+    if (!("run" in event) || event.run.runId !== state.run?.identity.runId ||
+        event.run.attemptId !== state.run.identity.attemptId) continue;
+    if (event.type === "command.scheduled" && event.command.kind === "request_model" &&
+        event.command.payload.modelDelegationAllowed === true &&
+        event.command.payload.mode !== "conclude") offered.add(event.command.idempotencyKey);
+    if (event.type === "provider.responded" && !event.result.preparedWorkspaceRead &&
+        event.result.delegationToolOffered !== false &&
+        offered.has(event.idempotencyKey)) return true;
+  }
+  return false;
+}
+
 export function runtimeV2CollaborationPayload(
   state: TurnAggregateV1,
   input: RuntimeV2DecisionInput,
@@ -117,16 +154,18 @@ export function runtimeV2CollaborationPayload(
   const maxChildRuns = admittedMaxChildRuns(state, currentCapacity);
   const maxActiveSubagents = currentCapacity;
   const runSubagents = runtimeV2SubagentsForCurrentRun(state);
-  const activeSubagents = runSubagents
-    .filter((job) => job.status === "queued" || job.status === "running")
-    .map((job) => ({
-      id: runtimeV2SubagentModelHandle(job),
-      name: job.name || job.id,
-      accessMode: job.accessMode || "read",
-      objective: job.objective,
-      allowedPaths: job.allowedPaths,
-      ...(isSubagentSettledForJoin(job, input) ? { readyToCollect: true } : {}),
-    }));
+  const activeJobs = runSubagents.filter((job) => job.status === "queued" || job.status === "running");
+  const activeSubagents = activeJobs.map((job) => ({
+    id: runtimeV2SubagentModelHandle(job),
+    name: job.name || job.id,
+    accessMode: job.accessMode || "read",
+    objective: job.objective,
+    allowedPaths: job.allowedPaths,
+    ...(isSubagentSettledForJoin(job, input) ? { readyToCollect: true } : {}),
+  }));
+  const parentTask = activeJobs.length && input.subagentRequestMode === "parallel" && state.pendingToolCalls?.length === 0 &&
+    !activeJobs.some(job => isSubagentSettledForJoin(job, input))
+    ? independentParentTask(state, activeJobs, activeJobs) : undefined;
   const failedSubagents = runSubagents
     .filter((job) =>
       job.status === "failed" || job.status === "degraded"
@@ -149,12 +188,24 @@ export function runtimeV2CollaborationPayload(
   const opportunity = input.proactiveCollaboration;
   // Absence of a recommendation is not a capability denial. Persist the
   // distinction so a restored provider call keeps its original permission.
+  const automatic = automaticDelegation(state, input);
+  const deliveredReviews = automatic && activeJobs.length && settledSubagentCount && !state.pendingToolCalls?.length
+    ? newReviewPaths(state, runSubagents) : [];
+  // An automatic assignment and a model proposal share the same scheduler.
+  // Keep version-bound automatic offers private, but absence of a runtime
+  // candidate is exactly when the model can contribute a better split.
   const modelDelegationAllowed = requiresProposal && !!opportunity &&
+    (!automatic || !("candidate" in opportunity)) &&
     currentCapacity > activeSubagents.length && input.subagentRequestMode !== "serialized" &&
     (!("reason" in opportunity) || opportunity.reason === "no_independent_scope");
   return {
     collaborationAllowed,
+    collaborationRequired: state.subagentRequirement === "required",
     collaborationRequiresProposal: requiresProposal,
+    ...(automatic ? {
+      automaticDelegation: true,
+      schedulingExplained: hasSeenCollaborationOffer(state),
+    } : {}),
     ...(collaborationAllowed && currentCapacity === 0 && input.subagentCapacityReason
       ? { subagentCapacityReason: input.subagentCapacityReason } : {}),
     ...(requiresProposal ? { modelDelegationAllowed } : {}),
@@ -171,7 +222,7 @@ export function runtimeV2CollaborationPayload(
     ...((!modelDelegationAllowed && opportunity && "reason" in opportunity)
       ? { proactiveSkipReason: opportunity.reason }
       : {}),
-    delegationHints: runtimeV2DelegationHints(input.proactiveCollaboration),
+    delegationHints: automatic ? [] : runtimeV2DelegationHints(input.proactiveCollaboration),
     ...(input.proactiveCollaboration && "sourceTargets" in input.proactiveCollaboration
       ? { delegationSourceTargets: [...input.proactiveCollaboration.sourceTargets].reverse()
           .sort((left, right) => Number(Boolean(left.parentOnly)) - Number(Boolean(right.parentOnly)))
@@ -179,6 +230,8 @@ export function runtimeV2CollaborationPayload(
           ({ path, id, ...(parentOnly ? { parentOnly } : {}) })) }
       : {}),
     activeSubagents,
+    ...(parentTask ? { parentTask } : {}),
+    ...(deliveredReviews.length ? { deliveredReviewPaths: deliveredReviews } : {}),
     failedSubagents,
     settledSubagentCount,
     allSubagentsSettled,
@@ -272,7 +325,14 @@ function executeModelRequest(
   const correction = requiresUnityCorrection(state);
   const ready = !pendingContractTargets && !contractedFragment && !correction &&
     !runtimeV2PendingGuidance(state) && executeReadyForConclusion(state);
-  const mode = ready && !canReviewStaticUnityChanges(state)
+  const forcedConclude = input.forceConclude === true && !pendingContractTargets && !contractedFragment &&
+    !correction && !runtimeV2PendingGuidance(state) && runtimeV2NaturalConclusionReady(state);
+  // Keep the already-authorized tools available for an explicit, still
+  // missing assignment while there is useful validation work to delegate.
+  const pendingDelegation = state.strategy === "execute" && state.subagentRequirement === "required" &&
+    !runtimeV2SubagentsForCurrentRun(state).length && (input.subagentCapacity ?? 0) > 0 &&
+    input.subagentRequestMode !== "serialized" && !forcedConclude;
+  const mode = (ready || forcedConclude) && !pendingDelegation && !canReviewStaticUnityChanges(state)
     ? "conclude"
     : !ready && state.phase === "validating" && !correction && !directUnityFailureForReport(state)
       ? "validate"
@@ -284,6 +344,35 @@ function executeModelRequest(
     ? deriveRuntimeV2ProviderRecoveryPressure(state)
     : null;
   const web = recoveryPressure?.reason === "non_actionable_response" ? unresolvedRuntimeV2WebAnswer(state) : undefined;
+  const autoParallel = automaticDelegation(state, input) &&
+    input.subagentRequestMode === "parallel" &&
+    (input.subagentCapacity ?? 0) > 0;
+  const rejectedContract = mode === "execute" ? latestRejectedExecutionContract(state) : null;
+  const candidateScopeStage = mode === "execute" && autoParallel
+    ? implementationScopeGuidance(state, input.subagentCapacity ?? 0)
+    : undefined;
+  const implementationScopeStage = !recoveryPressure
+    ? candidateScopeStage
+    : recoveryPressure.reason === "tool_execution_failed" &&
+        recoveryPressure.occurrence === 1 &&
+        rejectedContract?.isImmediateFailure &&
+        candidateScopeStage === "contract_retry"
+      ? "contract_retry"
+      : undefined;
+  const contractRejectionRepair =
+    mode === "execute" &&
+    recoveryPressure?.reason === "tool_execution_failed" &&
+    rejectedContract?.isImmediateFailure
+      ? autoParallel && rejectedContract.multiScope
+        ? rejectedContract.unreadTargets.length > 0
+          ? "read_unread_then_retry"
+          : implementationScopeStage === "contract_retry"
+            ? "fix_and_resubmit"
+            : undefined
+        : !rejectedContract.multiScope
+          ? "single_scope_optional"
+          : undefined
+      : undefined;
   return boundedCommand(state, "request_model", {
     mode,
     objective: state.objective.text,
@@ -291,6 +380,8 @@ function executeModelRequest(
     evidenceIds: state.evidence.map((item) => item.id),
     ...(effectPressure ? { effectPressure } : {}),
     ...(web?.needsCorrection ? { webReadGap: web.gap } : {}),
+    ...(implementationScopeStage ? { explainImplementationScope: true, implementationScopeStage } : {}),
+    ...(contractRejectionRepair ? { contractRejectionRepair } : {}),
     ...(recoveryPressure ? { recoveryPressure } : {}),
     ...runtimeV2CollaborationPayload(state, input),
   });
@@ -322,12 +413,13 @@ function projectValidationRecoveryCommand(state: TurnAggregateV1, option: Runtim
   });
 }
 
-function finalJoinActiveSubagentsCommand(state: TurnAggregateV1): RuntimeV2Command | null {
+function finalJoinActiveSubagentsCommand(state: TurnAggregateV1, finishActiveReviews = false): RuntimeV2Command | null {
   const activeJobIds = runtimeV2SubagentsForCurrentRun(state)
     .filter((job) => job.status === "queued" || job.status === "running")
     .map((job) => job.id);
   return activeJobIds.length > 0
-    ? boundedCommand(state, "join_subagents", { mode: "read_only", jobIds: activeJobIds, finalJoin: true })
+    ? boundedCommand(state, "join_subagents", { mode: "read_only", jobIds: activeJobIds, finalJoin: true,
+        ...(finishActiveReviews && { finishActiveReviews: true }) })
     : null;
 }
 
@@ -341,6 +433,33 @@ function runtimeV2UnityEditorCheckCommand(state: TurnAggregateV1, flush = false)
     mutationSequence: compilation.sequence,
     target: compilation.targets.join(", "),
   }) : null;
+}
+
+const MAX_PARALLEL_WORKSPACE_READS = 4;
+
+/** Only a contiguous prefix of one provider response is independent.
+ * Keep the single-command API for replay, Plan, and sequential ports. */
+export function concurrentReadPrefix(
+  state: TurnAggregateV1, input: RuntimeV2DecisionInput, first: RuntimeV2Command,
+): RuntimeV2Command[] {
+  const commands: RuntimeV2Command[] = [];
+  if (state.pendingToolCalls.length < 2 || state.recovery.exhausted || runtimeV2PendingGuidance(state) ||
+      state.objective.capabilityRestrictions?.includes("workspace_read") ||
+      state.objective.approvalRequiredCapabilities?.includes("workspace_read")) return commands;
+  const ids = new Set<string>();
+  for (const call of state.pendingToolCalls.slice(0, MAX_PARALLEL_WORKSPACE_READS)) {
+    if (!PREPARED_WORKSPACE_READ_TOOLS.has(call.name) || !call.id || ids.has(call.id) ||
+        call.boundEditorObservation || call.reusedReadReceiptDigest) break;
+    const command = commands.length === 0 ? first : decideNextCommands({
+      ...state, pendingToolCalls: state.pendingToolCalls.slice(commands.length),
+    }, input)[0];
+    if (command?.kind !== "execute_tool" || command.payload.toolCallId !== call.id ||
+        command.payload.toolName !== call.name ||
+        commands.some(other => other.idempotencyKey === command.idempotencyKey)) break;
+    commands.push(command);
+    ids.add(call.id);
+  }
+  return commands.length > 1 ? commands : [];
 }
 
 /**
@@ -389,7 +508,7 @@ function nextCommandCandidates(
         })];
       }
     }
-    const finalJoin = finalJoinActiveSubagentsCommand(state);
+    const finalJoin = finalJoinActiveSubagentsCommand(state, state.strategy === "analyze" && input.resultKind === "success");
     if (finalJoin) return [finalJoin];
     if (input.resultKind === "success" || input.resultKind === "partial") {
       const check = runtimeV2UnityEditorCheckCommand(state, true);
@@ -480,13 +599,19 @@ function nextCommandCandidates(
       }
       const dependency = typeof toolCall.arguments.dependency === "string" && toolCall.arguments.dependency.trim();
       const requestedIds = requested.length > 0 ? resolution.jobIds : activeJobs.map(job => job.id);
-      const jobIds = activeJobs.filter(job => requestedIds.includes(job.id) &&
-        (!job.proactiveKey || requested.length > 0 && dependency)).map(job => job.id);
+      const joining = activeJobs.filter(job => requestedIds.includes(job.id) &&
+        (!job.proactiveKey || requested.length > 0 && dependency));
+      const jobIds = joining.map(job => job.id);
+      const parentTask = input.subagentRequestMode === "parallel" && (dependency || joining.some(job => job.accessMode === "write")) &&
+        !resolution.unresolved.length && toolCall.arguments.no_independent_work !== true &&
+        !joining.some(job => isSubagentSettledForJoin(job, input))
+        ? independentParentTask(state, activeJobs, joining) : undefined;
       return [boundedCommand(state, "join_subagents", {
         toolCallId: toolCall.id,
         arguments: toolCall.arguments,
         requestedJobIds: requested,
-        jobIds,
+        jobIds: parentTask ? [] : jobIds,
+        ...(parentTask ? { deferredJobIds: jobIds, parentTask, runtimeControlPlane: true } : {}),
         ...(alreadySettledJobIds.length > 0 ? { alreadySettledJobIds } : {}),
         optionalJoinRejected: requestedIds.length > 0 && jobIds.length === 0,
         unresolvedJobIds,
@@ -560,13 +685,35 @@ function nextCommandCandidates(
     return [command];
   }
 
-  const settled = runtimeV2SubagentsForCurrentRun(state).filter(job =>
-    (job.status === "queued" || job.status === "running") &&
-    isSubagentSettledForJoin(job, input));
+  const active = runtimeV2SubagentsForCurrentRun(state).filter(job => job.status === "queued" || job.status === "running");
+  const settled = active.filter(job => isSubagentSettledForJoin(job, input));
   if (settled.length) return [boundedCommand(state, "join_subagents", {
     jobIds: settled.map(job => job.id),
     automaticJoinReason: "child_settled",
   })];
+  if (shouldJoinVerifiedExecuteReads(state, active)) {
+    const join = finalJoinActiveSubagentsCommand(state);
+    if (join) return [join];
+  }
+  // A parent that exhausted its own retry can still use work in flight.
+  // Collect it under the original deadlines, including staged writebacks.
+  if (exhaustedReasoningStop(state) && !runtimeV2PendingGuidance(state)) {
+    // The runner owns the pause. A standalone controller or checkpoint
+    // replay must not schedule a replacement request in the meantime.
+    if (!active.length) return [];
+    return [boundedCommand(state, "join_subagents", {
+      jobIds: active.map(job => job.id), automaticJoinReason: "reasoning_recovery",
+    })];
+  }
+  const opportunity = input.proactiveCollaboration;
+  if (automaticDelegation(state, input) && input.subagentRequestMode === "parallel" &&
+      opportunity && (!("reason" in opportunity) || opportunity.reason === "no_independent_scope")) {
+    const capacity = input.subagentCapacity ?? 0;
+    const task = nextAutomaticSubagent(state, capacity) ?? nextAutomaticReview(state, capacity, opportunity);
+    if (task) return [boundedCommand(state, "schedule_subagents", {
+      ...task, maxActiveSubagents: capacity, collaborationRequestMode: input.subagentRequestMode,
+    })];
+  }
   const unityPlayMode = nextRuntimeV2UnityPlayModeValidation(state);
   if (unityPlayMode) return [boundedCommand(state, "execute_validation", { ...unityPlayMode })];
   const contracted = nextDirectContractValidation(state);

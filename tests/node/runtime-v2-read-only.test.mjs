@@ -213,6 +213,71 @@ test("search recovery keeps authorized source reads available until the answer i
   assert.equal(h.read().toolCalls, 4);
 });
 
+test("analyze defers a premature wait, does independent work, auto-joins once and finishes without polling", async () => {
+  const { deriveProactiveCollaboration } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/proactiveSubagents.ts"));
+  const { runtimeV2ModelSelectedSubagentCandidate } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionSubagentCandidate.ts"));
+  const { createRuntimeV2SchedulerPort } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionSchedulerPort.ts"));
+  const live = types.createRuntimeV2LiveExecutionState();
+  const logs = [];
+  const scheduler = createRuntimeV2SchedulerPort({ live, context: { readOnlyStrategy: "analyze", turnId: turn.turnId },
+    get: () => ({}), now: () => h.now(), logStoreEvent: name => logs.push(name) });
+  const calls = (...toolCalls) => ({ visibleText: "", toolCalls, diagnostics: [] });
+  const report = { id: "child:E1", kind: "source", target: "src/parser.ts", version: "v1" };
+  const summary = "The parser rejects missing headers [child:E1].";
+  const reads = [];
+  const h = harness([
+    calls({ id: "tasks", name: "update_tasks", arguments: { tasks: [
+      { title: "Investigate import failure", kind: "inspect", status: "pending", targets: ["src/parser.ts"] },
+      { title: "Assess error messages", kind: "inspect", status: "in_progress", targets: ["ui/errors.ts"] },
+    ] } }),
+    calls({ id: "wait", name: "wait_subagents", arguments: { subagent_ids: "parser", dependency: "Need the cause to evaluate errors" } }),
+    calls({ id: "read", name: "read_file", arguments: { path: "ui/errors.ts" } }),
+    { ...answer, visibleText: "The parser rejects missing headers [A.F1]. The UI only shows a generic message." },
+  ], {
+    toolExecute: ({ command }) => {
+      if (command.payload.toolName === "update_tasks") return receipt(command, command.payload.arguments, { evidence: [] });
+      reads.push(command.payload.arguments.path);
+      h.advance(800);
+      const job = h.read().aggregate.subagents[0];
+      live.childTelemetry.set(job.id, { closedAt: h.now(), firstTokenAt: null });
+      live.childRuns.set(job.id, Promise.resolve({ job, status: "completed", summary, evidence: [report],
+        report: runtime.compileRuntimeV2SubagentTextReport({ summary, evidence: [report] }), inheritedEvidence: [] }));
+      return receipt(command, {}, { modelContent: "showError('Import failed')",
+        evidence: [{ id: "E1", kind: "source", target: "ui/errors.ts", version: "v1" }] });
+    },
+    prepareSchedule: async ({ command }) => ({
+      type: "subagents.scheduled", run: command.run, maxActiveSubagents: 1,
+      jobs: runtime.scheduleRuntimeV2Subagents({ parentRun: command.run, maxActiveJobs: 1, requestedAt: h.now(),
+        nextId: () => "parser", candidates: [runtimeV2ModelSelectedSubagentCandidate(command)] }).jobs,
+    }),
+    schedulerExecute: async input => {
+      if (input.command.kind === "schedule_subagents") {
+        return [{ type: "subagent.telemetry", run, telemetry: { jobId: "parser", phase: "request_opened", at: h.now() } }];
+      }
+      if (h.read().schedulerCalls > 3) { h.abort.abort(); return []; }
+      return scheduler.execute(input);
+    },
+  });
+  const result = await runLoop(h, { strategy: "analyze", decisionInput: state => ({
+    subagentPreference: "preferred", subagentCapacity: 1, subagentRequestMode: "parallel",
+    settledSubagentJobIds: [...live.childTelemetry.keys()],
+    proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "preferred", capacity: 1,
+      requestMode: "parallel", workspace: turn.workspaceKey, now: h.now() }),
+  }) });
+  assert.equal(result.resultKind, "success");
+  assert.equal(h.requests.length, 4);
+  assert.equal(h.requests[0].payload.automaticDelegation, true);
+  assert.equal(h.requests[0].payload.modelDelegationAllowed, true);
+  assert.equal(h.requests[1].payload.parentTask.title, "Assess error messages");
+  assert.equal(h.requests[2].payload.recoveryPressure, undefined);
+  assert.deepEqual(reads, ["ui/errors.ts"]);
+  assert.deepEqual(logs.filter(name => ["runtime_v2_subagent_wait_deferred", "runtime_v2_subagent_auto_join"].includes(name)),
+    ["runtime_v2_subagent_wait_deferred", "runtime_v2_subagent_auto_join"]);
+  for (const type of ["subagents.scheduled", "subagent.completed", "subagent.handoff_delivered", "subagent.handoff_applied",
+    "run.completed", "turn.completed"]) assert.equal(result.aggregate.events.filter(e => e.type === type).length, 1, type);
+  assert.equal(result.aggregate.events.filter(e => e.type === "projection.published" && e.projection.kind === "final").length, 1);
+});
+
 test("analyze joins an active child after a valid parent draft and regenerates the answer from its handoff", async () => {
   let joined = false;
   let schedulerAttempts = 0;
@@ -311,9 +376,9 @@ test("analyze joins an active child after a valid parent draft and regenerates t
       return scheduler.execute({ command, run: command.run, signal: h.abort.signal, scheduledSubagents });
     },
   });
-  const result = await runLoop(h, { strategy: "analyze", decisionInput: (state) => ({
-    subagentPreference: "preferred", subagentCapacity: 1, subagentRequestMode: "parallel",
-    proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "preferred", capacity: 1,
+  const result = await runLoop(h, { strategy: "analyze", subagentRequirement: "optional", decisionInput: (state) => ({
+    subagentPreference: "allowed", subagentCapacity: 1, subagentRequestMode: "parallel",
+    proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "allowed", capacity: 1,
       requestMode: "parallel", workspace: turn.workspaceKey, now: h.now() }),
   }) });
   assert.equal(result.resultKind, "success");
@@ -799,6 +864,131 @@ test("prepared Analyze accepts only currently advertised, schema-valid source pr
   } finally { streaming.streamChatCompletion = original; }
 });
 
+test("preparedWorkspaceRead marks synthetic read and lets the first live Analyze request include the tail opening guidance once", async () => {
+  const provider = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderPort.ts"));
+  const streaming = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
+  const analyzeTurn = { ...turn, turnId: "turn-analyze-opening" };
+  const analyzeRun = { ...run, turnId: analyzeTurn.turnId, runId: "run-analyze-opening", attemptId: "run-analyze-opening" };
+  let checkpoint = null;
+  for (const event of [
+    { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, eventId: "e1", sequence: 0, at: 100, type: "turn.admitted", turn: analyzeTurn, strategy: "analyze", objective: "分析模块边界，不修改任何文件", constraints: [], acceptanceCriteria: [] },
+    { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, eventId: "e2", sequence: 1, at: 101, type: "run.started", run: analyzeRun, phase: "observing" },
+  ]) {
+    const seeded = runtime.appendRuntimeV2Checkpoint({
+      checkpoint,
+      owner: analyzeTurn,
+      expectedRevision: checkpoint?.revision || 0,
+      event,
+    });
+    assert.equal(seeded.disposition, "committed");
+    checkpoint = seeded.checkpoint;
+  }
+  const state = {
+    config: { activeProfile: "local", local: { provider: "omlx", endpoint: "http://fixture.invalid", model: "fixture", toolProtocol: "native" } },
+    conversationTurns: [{ id: analyzeTurn.turnId, userPrompt: "分析模块边界，不修改任何文件" }],
+    runtimeV2Checkpoints: { [analyzeTurn.turnId]: checkpoint },
+  };
+  const live = types.createRuntimeV2LiveExecutionState();
+  const port = provider.createRuntimeV2ProviderPort({
+    get: () => state,
+    context: {
+      runtimeRunIntent: "analyze",
+      runWorkspace: "/fixture",
+      readOnlyStrategy: "analyze",
+      phaseLanguage: "zh",
+      turnId: analyzeTurn.turnId,
+      preparedWorkspaceRead: { toolCalls: [{ index: 0, id: "prepared-read", name: "read_file", arguments: JSON.stringify({ path: "src/example.cs" }) }] },
+    },
+    live,
+    nextId: () => `call-${Date.now()}`,
+    now: Date.now,
+    logStoreEvent() {},
+  });
+  const captured = [];
+  const original = streaming.streamChatCompletion;
+  streaming.streamChatCompletion = async (messages) => {
+    captured.push(messages.map(m => ({ role: m.role, content: String(m.content || "") })));
+    if (captured.length === 1) {
+      return {
+        content: "我会先核对核心模块边界，保持只读不改文件。",
+        semanticContent: "我会先核对核心模块边界，保持只读不改文件。",
+        toolCalls: [{ id: "live-read-1", name: "read_file", arguments: JSON.stringify({ path: "src/other.cs" }) }],
+        finishReason: "tool_calls",
+      };
+    }
+    return { content: "分析已完成。", semanticContent: "分析已完成。", toolCalls: [], finishReason: "stop" };
+  };
+  const appendResponded = (key, result) => {
+    const command = { kind: "request_model", idempotencyKey: key, run: analyzeRun, phase: "observing", payload: { mode: "analyze" } };
+    const seq1 = checkpoint.aggregate.nextSequence;
+    const scheduled = runtime.appendRuntimeV2Checkpoint({
+      checkpoint,
+      owner: analyzeTurn,
+      expectedRevision: checkpoint.revision,
+      event: {
+        schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+        eventId: `sched-${seq1}`,
+        sequence: seq1,
+        at: 102 + seq1,
+        type: "command.scheduled",
+        run: analyzeRun,
+        command,
+      },
+    });
+    assert.equal(scheduled.disposition, "committed");
+    checkpoint = scheduled.checkpoint;
+    const seq2 = checkpoint.aggregate.nextSequence;
+    const responded = runtime.appendRuntimeV2Checkpoint({
+      checkpoint,
+      owner: analyzeTurn,
+      expectedRevision: checkpoint.revision,
+      event: {
+        schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+        eventId: `resp-${seq2}`,
+        sequence: seq2,
+        at: 102 + seq2,
+        type: "provider.responded",
+        run: analyzeRun,
+        idempotencyKey: key,
+        result,
+      },
+    });
+    assert.equal(responded.disposition, "committed");
+    checkpoint = responded.checkpoint;
+    state.runtimeV2Checkpoints[analyzeTurn.turnId] = checkpoint;
+  };
+  try {
+    const prepared = await port.request({
+      run: analyzeRun,
+      signal: new AbortController().signal,
+      command: { kind: "request_model", idempotencyKey: "cmd-prepared", run: analyzeRun, phase: "observing", payload: { mode: "analyze" } },
+    });
+    assert.equal(prepared.preparedWorkspaceRead, true);
+    assert.equal(captured.length, 0);
+    appendResponded("cmd-prepared", prepared);
+
+    const live1 = await port.request({
+      run: analyzeRun,
+      signal: new AbortController().signal,
+      command: { kind: "request_model", idempotencyKey: "cmd-live-1", run: analyzeRun, phase: "observing", payload: { mode: "analyze" } },
+    });
+    assert.equal(captured.length, 1);
+    assert.match(captured[0][0].content, /随首次原生工具调用附带 1-2 句简短说明/);
+    assert.match(captured[0].at(-1).content, /If you need read-only tools before answering, include a brief 1-2 sentence opening alongside your first native tool call/);
+    appendResponded("cmd-live-1", live1);
+
+    await port.request({
+      run: analyzeRun,
+      signal: new AbortController().signal,
+      command: { kind: "request_model", idempotencyKey: "cmd-live-2", run: analyzeRun, phase: "observing", payload: { mode: "analyze" } },
+    });
+    assert.equal(captured.length, 2);
+    assert.doesNotMatch(captured[1].at(-1).content, /If you need read-only tools before answering/);
+  } finally {
+    streaming.streamChatCompletion = original;
+  }
+});
+
 test("enabled Chat and analyze require source checks for current facts without forcing ordinary chat to search", () => {
   const question = "请分析今天上午的股票和基金行情。";
   for (const workspace of ["", "/fixture"]) {
@@ -910,6 +1100,7 @@ test("boundReadOnlyHistory with stickyState compacts once with hysteresis and st
   });
   assert.ok(measure(first) <= Math.floor(32_000 * 0.72), `expected hysteresis compaction <= 23040, got ${measure(first)}`);
   assert.ok(stickyState.droppedCallIds.size >= 4);
+  assert.equal(stickyState.lastDisposition, "compacted_budget");
 
   // Append a new read pair (c11): must stay on fast path with identical compacted prefix!
   transcript.push(...makePair("c11", "K"));
@@ -918,5 +1109,6 @@ test("boundReadOnlyHistory with stickyState compacts once with hysteresis and st
     measureMessages: measure, stickyState,
   });
   assert.equal(second.length, first.length + 2);
+  assert.equal(stickyState.lastDisposition, "reused");
   assert.deepEqual(second.slice(0, first.length), first, "prefix must remain byte-for-byte identical while inside hysteresis runway");
 });

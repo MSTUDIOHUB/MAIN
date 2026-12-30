@@ -22,6 +22,7 @@ import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { inferMutationRecoveryRange, preflightWorkspaceMutation, type WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
 import { parseApplyPatch } from "../../lib/applyPatchTool";
 import { sha256Hex } from "../../lib/sha256";
+import { sourceGateDiagnostic } from "./executionSourceDiagnostics";
 import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import { isWorkspaceUnityProject } from "../../lib/unityAssemblyReferences";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
@@ -38,7 +39,7 @@ import {
 } from "./providerToolSurface";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
-import { runtimeV2MutationLeases, validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
+import { acceptsRuntimeV2PatchMatch, runtimeV2MutationLeases, validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
 import { runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
 import { MUTATION_SOURCE_CHANGED_REASON, runtimeV2MutationLeaseRejectionReason, runtimeV2MutationSourceRefreshInstruction } from "./executionMutationRejection";
 
@@ -254,6 +255,10 @@ export async function prepareRuntimeV2Mutation(input: {
     fullAccess: input.toolExecutionOptions.fullAccess?.(),
     unityProject: isWorkspaceUnityProject(input.ports.context.projectBaselineContext, workspace),
     includeRecoverySource: false,
+    acceptPatchMatch: (path, staged, text) => {
+      const lease = leases.find(entry => sameRuntimeV2File(entry.target, path, workspace));
+      return !lease || acceptsRuntimeV2PatchMatch(lease, preparedSources.get(path), staged, text);
+    },
     readFile: async (path) => {
       const current = String(await executeRuntimeV2ToolWithDeadline({
         toolName: "read_file",
@@ -365,6 +370,8 @@ export async function prepareRuntimeV2Mutation(input: {
     input.ports.logStoreEvent("runtime_v2_mutation_preflight_rejected", {
       turnId: input.command.run.turnId,
       runId: input.command.run.runId,
+      commandKey: input.command.idempotencyKey,
+      ...(requiresCurrentRead ? sourceGateDiagnostic(input, [mismatchPath], !!staleSource) : {}),
       commandKind: input.command.kind,
       toolName: input.toolName,
       target: receiptTarget || null,

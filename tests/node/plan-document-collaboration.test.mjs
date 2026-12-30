@@ -15,19 +15,19 @@ test("the Plan interview tells the model how to use preferred read-only collabor
     turnInputContextSignals: { subagentPreference: "preferred", subagentRequirement: "optional" },
   };
   const [system] = planDocumentMessages(context, "Investigate the behavior and plan a fix.");
-  assert.match(system.content, /user prefers parallel work.*spawn_subagent early/i);
-  assert.match(system.content, /exact paths.*child work is read-only/i);
-  assert.match(system.content, /delegation remains optional.*parent continues independent work/i);
-  assert.doesNotMatch(system.content, /implementation child|stages one transaction|explicitly requires delegation/);
+  assert.match(system.content, /user enabled proactive delegation.*Planning is read-only/i);
+  assert.match(system.content, /keep the critical path local/i);
+  assert.doesNotMatch(system.content, /spawn_subagent|explicitly requires delegation/);
 
   const names = selectPlanModelTools({
     submissionStage: false,
     collaborationAllowed: true,
+    spawnAllowed: false,
     remainingSubagentCapacity: 1,
     activeSubagentCount: 0,
     baseTools: planDocumentTools(context),
   }).map(tool => tool.function.name);
-  assert.ok(names.includes("spawn_subagent"));
+  assert.ok(!names.includes("spawn_subagent"));
   assert.ok(names.includes("read_file"));
   assert.ok(names.includes("ask_plan_questions"));
 });

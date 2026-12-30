@@ -28,7 +28,7 @@ interface LaneEntry {
   agentKind: ModelLaneAgentKind;
   subagentId?: string;
   parentRunId?: string;
-  optionalOverlap?: true;
+  optionalOverlap?: true | "reserved";
   admittedAt: number;
   firstTokenSeen: boolean;
   pressureHandler?: (error: Error) => void;
@@ -117,6 +117,8 @@ export interface ModelLaneCapacityObservation {
   readonly requestMode: "parallel" | "serialized";
   /** Current child-request capacity after reserving one parent request. */
   readonly maxActiveSubagents: number;
+  /** Jobs may queue behind the probe. This never admits a provider request. */
+  readonly maxScheduledSubagents: number;
 }
 
 const lanes = new Map<string, ModelLaneState>();
@@ -257,6 +259,7 @@ function computeLaneBaseLimit(input: {
   readonly maxConfirmedActiveRequests: number;
   readonly contextLimit: number | null;
   readonly streamMeasurement?: ModelLaneState["streamMeasurement"];
+  readonly scheduling?: boolean;
 }): number {
   const memory = input.local ? freshMemorySnapshot() : null;
   if (memory?.pressure_level === "warning" || memory?.pressure_level === "critical") return 1;
@@ -271,7 +274,7 @@ function computeLaneBaseLimit(input: {
     return input.requestLimitCeiling;
   }
   if (!input.local) {
-    return input.maxConfirmedActiveRequests < 2
+    return !input.scheduling && input.maxConfirmedActiveRequests < 2
       ? Math.min(input.requestLimitCeiling, 2)
       : input.requestLimitCeiling;
   }
@@ -283,7 +286,7 @@ function computeLaneBaseLimit(input: {
     measuredStreamBytes: input.streamMeasurement && nowReader() - input.streamMeasurement.at < BURST_HEALTH_TTL_MS
       ? input.streamMeasurement.bytes : undefined,
   }).totalRequestsLimit;
-  if (input.maxConfirmedActiveRequests < 2) {
+  if (!input.scheduling && input.maxConfirmedActiveRequests < 2) {
     return Math.min(input.requestLimitCeiling, Math.min(dynamicLimit, 2));
   }
   return Math.min(input.requestLimitCeiling, dynamicLimit);
@@ -585,6 +588,10 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
       entry.agentKind === "parent" &&
       (!waiter.entry.parentRunId || entry.parentRunId === waiter.entry.parentRunId),
   );
+  // A reserved task can start or finish between short parent requests.
+  // An overlap-only probe must wait for a live matching parent.
+  const needsParentSlot = () => waiter.entry.optionalOverlap && !activeParent() &&
+    (waiter.entry.optionalOverlap !== "reserved" || state.active.length + 1 >= laneLimit(state));
   const now = nowReader();
   const maxConfirmableLimit = state.requestLimitConfigured
     ? state.requestLimitCeiling
@@ -613,8 +620,9 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
     state.lastQueueReason = "lane_full";
     return false;
   }
-  if (waiter.entry.optionalOverlap && !activeParent()) {
-    state.lastQueueReason = "waiting_for_parent";
+  if (needsParentSlot() && !(state.local && canProbeStaleMemoryAtLimit &&
+      waiter.entry.optionalOverlap === "reserved" && state.active.length === 0)) {
+    state.lastQueueReason = waiter.entry.optionalOverlap === "reserved" ? "lane_full" : "waiting_for_parent";
     return false;
   }
   if (!state.local) {
@@ -628,7 +636,7 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
     state.lastQueueReason = null;
     return true;
   }
-  if (state.active.length === 0) {
+  if (state.active.length === 0 && !waiter.entry.optionalOverlap) {
     // Serial parent traffic must also refresh capacity. A slow or unavailable
     // probe must never hold the sole parent request hostage.
     if (waiter.entry.agentKind === "parent" && !freshMemorySnapshot()) {
@@ -640,7 +648,7 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
   const usingParentReserve =
     waiter.entry.agentKind === "parent" &&
     state.active.every((entry) => entry.optionalOverlap);
-  if (!usingParentReserve) {
+  if (!usingParentReserve && state.active.length) {
     if (!state.concurrencyConfirmed && !state.laneWarm) {
       if (!state.active.every((entry) => entry.firstTokenSeen)) {
         state.lastQueueReason = "cold_start_first_token";
@@ -664,11 +672,12 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
     "admission",
     waiter.entry,
   );
-  if (waiter.entry.optionalOverlap && !activeParent()) {
-    state.lastQueueReason = "waiting_for_parent";
+  if (needsParentSlot()) {
+    state.lastQueueReason = waiter.entry.optionalOverlap === "reserved"
+      ? !memoryAvailable && state.memoryHold || "lane_full" : "waiting_for_parent";
     return false;
   }
-  if (state.active.length === 0) {
+  if (state.active.length === 0 && !waiter.entry.optionalOverlap) {
     state.lastQueueReason = null;
     return true;
   }
@@ -723,7 +732,8 @@ async function drainLane(state: ModelLaneState): Promise<void> {
       while (state.queue.length > 0) {
         // Optional exploration must never be ahead of work that owns the
         // parent's request slot. A blocked child keeps its place among peers.
-        const waiter = state.queue.find((item) => !item.entry.optionalOverlap) || state.queue[0]!;
+        const waiter = state.queue.find((item) => !item.entry.optionalOverlap) ||
+          state.queue.find(item => item.entry.optionalOverlap === "reserved") || state.queue[0]!;
         let allowed = false;
         try {
           allowed = await canAdmit(state, waiter);
@@ -843,7 +853,7 @@ export async function acquireModelLane(input: {
   agentKind: ModelLaneAgentKind;
   subagentId?: string;
   parentRunId?: string;
-  optionalOverlap?: true;
+  optionalOverlap?: true | "reserved";
   signal?: AbortSignal;
   onDebugEvent?: (event: string, data: Record<string, unknown>) => void;
 }): Promise<ModelLaneLease> {
@@ -908,7 +918,7 @@ export async function acquireModelLane(input: {
     agentKind: input.agentKind,
     subagentId: input.subagentId,
     parentRunId: input.parentRunId,
-    ...(input.agentKind === "subagent" && input.optionalOverlap ? { optionalOverlap: true as const } : {}),
+    ...(input.agentKind === "subagent" && input.optionalOverlap ? { optionalOverlap: input.optionalOverlap } : {}),
     admittedAt: nowReader(),
     firstTokenSeen: false,
     onDebugEvent: input.onDebugEvent,
@@ -1024,7 +1034,7 @@ export function getModelLaneCapacityObservation(
       ? config.local.contextLimit
       : null);
 
-  const maxActiveRequests = computeEffectiveLaneLimit({
+  const capacity = {
     local,
     requestLimitConfigured: configuredLimit !== null,
     requestLimitCeiling,
@@ -1034,7 +1044,12 @@ export function getModelLaneCapacityObservation(
     degradedUntil: state?.degradedUntil || 0,
     pressureReducedLimit: state?.pressureReducedLimit ?? null,
     lastPressureEventAt: state?.lastPressureEventAt ?? 0,
-  });
+  };
+  const maxActiveRequests = computeEffectiveLaneLimit(capacity);
+  // Registration follows the configured or measured budget. Only stream
+  // admission needs to establish overlap first. Pressure and cooldown win.
+  const scheduled = maxActiveRequests > 1
+    ? computeEffectiveLaneLimit({ ...capacity, scheduling: true }) : maxActiveRequests;
 
   // Explain this admission only. A configured single slot and a provider
   // cooldown do not establish that memory limited this request.
@@ -1054,6 +1069,7 @@ export function getModelLaneCapacityObservation(
     maxActiveRequests,
     requestMode: maxActiveRequests > 1 ? "parallel" : "serialized",
     maxActiveSubagents: Math.max(0, maxActiveRequests - 1),
+    maxScheduledSubagents: Math.max(0, scheduled - 1),
   };
 }
 

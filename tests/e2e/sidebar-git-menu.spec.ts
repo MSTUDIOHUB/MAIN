@@ -275,7 +275,14 @@ test("sidebar Git menu replaces project counts and performs basic Git actions", 
 
   const gitRow = page.getByTestId("sidebar-workspace-row").filter({ hasText: "E2E Git Workspace" });
   await expect(gitRow).toBeVisible();
-  await expect(page.getByTestId("sidebar-git-button")).toHaveCount(1);
+  await expect(gitRow.getByTestId("sidebar-git-button")).toHaveCount(0);
+  const more = gitRow.getByTestId("sidebar-workspace-more");
+  await more.click();
+  await expect(page.getByTestId("workspace-new-session")).toBeFocused();
+  await more.click();
+  await expect(page.getByTestId("sidebar-workspace-menu")).toHaveCount(0);
+  await more.click();
+  await expect(page.getByTestId("sidebar-git-button")).toContainText("main");
   await expect(gitRow).not.toContainText(/\b2\b/);
 
   await page.getByTestId("sidebar-git-button").click();
@@ -350,14 +357,15 @@ test("sidebar Git icon stays transparent across themes and empty commit falls ba
       window.localStorage.setItem("local-agent-ide", JSON.stringify(parsed));
     }, theme);
     await page.reload();
-    const button = page.getByTestId("sidebar-git-button");
+    const button = page.getByTestId("sidebar-workspace-row").filter({ hasText: "E2E Git Workspace" }).getByTestId("sidebar-workspace-more");
     await expect(button).toBeVisible();
     await expect(button).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   }
 
   await page.evaluate(() => (window as any).__GIT_SIDEBAR_TEST__.setProxyMode("fail"));
-  const gitButton = page.getByTestId("sidebar-git-button");
+  const gitButton = page.getByTestId("sidebar-workspace-row").filter({ hasText: "E2E Git Workspace" }).getByTestId("sidebar-workspace-more");
   await gitButton.click();
+  await page.getByTestId("sidebar-git-button").click();
   const menu = page.getByTestId("sidebar-git-menu");
   await menu.getByRole("button", { name: "提交" }).click();
   await menu.getByRole("button", { name: "确认" }).click();
@@ -379,7 +387,7 @@ test("sidebar Git icon stays transparent across themes and empty commit falls ba
 
 test("Git summary and expanded actions fit the current theme and viewport", async ({ page }, info) => {
   await page.goto("/");
-  const trigger = page.getByTestId("sidebar-git-button");
+  const trigger = page.getByTestId("sidebar-workspace-row").filter({ hasText: "E2E Git Workspace" }).getByTestId("sidebar-workspace-more");
   const menu = page.getByTestId("sidebar-git-menu");
   for (const themeMode of ["light", "dark", "black"]) {
     await page.evaluate(async mode => {
@@ -389,6 +397,7 @@ test("Git summary and expanded actions fit the current theme and viewport", asyn
     await expect(page.locator("html")).toHaveAttribute("data-theme", themeMode);
     await page.setViewportSize({ width: 1120, height: 740 });
     await trigger.click();
+    await page.getByTestId("sidebar-git-button").click();
     await expect(menu.getByTestId("sidebar-git-summary-button")).toContainText("+12");
     await menu.screenshot({ path: info.outputPath(`git-${themeMode}.png`), animations: "disabled" });
     await menu.getByRole("button", { name: "提交", exact: true }).click();
@@ -407,19 +416,20 @@ test("Git summary and expanded actions fit the current theme and viewport", asyn
   }
 });
 
-test("sidebar Git icon appears dynamically when a plain workspace becomes a Git repo on window focus", async ({ page }) => {
+test("sidebar Git menu item appears dynamically when a plain workspace becomes a Git repo on window focus", async ({ page }) => {
   await page.goto("/");
 
   const plainRow = page.getByTestId("sidebar-workspace-row").filter({ hasText: "E2E Plain Workspace" });
   await expect(plainRow).toBeVisible();
-  await expect(page.getByTestId("sidebar-git-button")).toHaveCount(1);
-  await expect(plainRow.getByTestId("sidebar-git-button")).toHaveCount(0);
+  await plainRow.getByTestId("sidebar-workspace-more").click();
+  await expect(page.getByTestId("sidebar-workspace-menu")).toBeVisible();
+  await expect(page.getByTestId("sidebar-git-button")).toHaveCount(0);
 
   await page.evaluate(() => {
     (window as any).__GIT_SIDEBAR_TEST__.setPlainIsRepo(true);
     window.dispatchEvent(new Event("focus"));
   });
 
-  await expect(page.getByTestId("sidebar-git-button")).toHaveCount(2);
-  await expect(plainRow.getByTestId("sidebar-git-button")).toHaveCount(1);
+  await page.getByTestId("sidebar-git-button").click();
+  await expect(page.getByTestId("sidebar-git-menu")).toContainText("E2E Plain Workspace");
 });

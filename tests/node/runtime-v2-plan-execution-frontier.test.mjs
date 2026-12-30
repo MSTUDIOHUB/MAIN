@@ -1042,20 +1042,14 @@ test("approved execution dispatches independent validation prep and committed-co
     subagentPreference: "preferred", subagentRequestMode: "parallel", subagentCapacity: 2,
     proactiveCollaboration: { candidate: validationPrep },
   };
-  const request = runtime.decideNextCommands(state, decision)[0];
-  assert.equal(request.kind, "request_model");
-  state = applyEvent(state, "command.scheduled", { run, command: request });
-  state = applyEvent(state, "provider.responded", { run, idempotencyKey: request.idempotencyKey,
-    result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "prepare-validation", name: "spawn_subagent", arguments: {
-      task_kind: "validate", objective: "Identify prerequisites for the approved tests.", required_paths: target,
-      evidence_refs: "toolchain", success_criteria: "Return any unmet prerequisites with exact evidence.",
-      parent_work: "Implement game.py.",
-    } }] } });
   const command = runtime.decideNextCommands(state, decision)[0];
-  assert.equal(command.payload.toolCallId, "prepare-validation");
+  assert.equal(command.kind, "schedule_subagents");
+  assert.equal(command.payload.automaticReviewKey, validationPrep.scopeKey);
+  assert.equal(command.payload.toolCallId, undefined);
+  assert.deepEqual(command.payload.reviewVersions, [{ path: target, version }]);
   state = applyEvent(state, "command.scheduled", { run, command });
   const { jobs } = runtime.scheduleRuntimeV2Subagents({
-    parentRun: run, candidates: [{ ...validationPrep, sourceToolCallId: "prepare-validation" }], maxActiveJobs: 2, requestedAt: 100, nextId: () => "prerequisites",
+    parentRun: run, candidates: [validationPrep], maxActiveJobs: 2, requestedAt: 100, nextId: () => "prerequisites",
   });
   state = applyEvent(state, "subagents.scheduled", { run, maxActiveSubagents: 2, jobs });
   state = applyEvent(state, "command.completed", { run, idempotencyKey: command.idempotencyKey, status: "succeeded" });
@@ -1065,6 +1059,9 @@ test("approved execution dispatches independent validation prep and committed-co
   assert.equal(codeReview.taskKind, "review");
   assert.deepEqual(codeReview.allowedPaths, ["game.py"]);
   assert.notEqual(codeReview.proactiveKey, validationPrep.proactiveKey);
+  const auto = runtime.decideNextCommands(state, { ...decision, proactiveCollaboration: { candidate: codeReview } })[0];
+  assert.equal(auto.kind, "schedule_subagents");
+  assert.equal(auto.payload.automaticReviewKey, codeReview.scopeKey);
   assert.deepEqual(deriveProactiveCollaboration({ ...facts, state, capacity: 1 }), { reason: "slots_in_use" });
 });
 

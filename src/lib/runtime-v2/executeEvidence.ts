@@ -1,4 +1,5 @@
 import { commandReproductions } from "./commandReproduction";
+import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DocumentReadback, verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import { unresolvedDirectChecks } from "./validationRetry";
@@ -45,6 +46,7 @@ export interface RuntimeV2ExecutePhaseTransition {
     | "delegated_mutation_active"
     | "delegated_mutation_committed"
     | "contract_targets_pending"
+    | "checklist_targets_pending"
     | "contract_validation_pending";
 }
 
@@ -55,6 +57,15 @@ export function hasPendingDirectExecutionContractTargets(
     !state.workPlan &&
     Boolean(deriveRuntimeV2ExecutionContract(state)) &&
     deriveRuntimeV2ExecutionContractMutationCoverage(state).pendingTargets.length > 0;
+}
+
+/** Direct edits can be checked between batches without closing the remaining
+ * checklist. Plans and execution contracts keep their own validation gates. */
+export function directInterimCheckMutation(
+  state: TurnAggregateV1, mutation = latestRuntimeV2WorkspaceChange(state), contract = deriveRuntimeV2ExecutionContract(state),
+) {
+  return state.strategy === "execute" && !state.workPlan && !state.sealedWorkPlan && !contract &&
+    mutation && state.run && isSameCanonicalRunIdentity(mutation.run, state.run.identity) ? mutation : null;
 }
 
 export function hasPendingDirectExecutionWork(state: TurnAggregateV1): boolean {
@@ -259,7 +270,7 @@ export function checkedMutationTargets(state: TurnAggregateV1,
     !scope || scope.some(file => sameRuntimeV2File(file, path, state.turn.workspaceKey))));
 }
 
-function currentDirectExecuteValidationPasses(
+export function currentDirectExecuteValidationPasses(
   state: TurnAggregateV1,
 ): Extract<RuntimeV2Event, { type: "validation.completed" }>[] {
   const mutationTargets = runtimeV2DirectExecuteMutationTargets(state);

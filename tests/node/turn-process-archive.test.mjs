@@ -61,6 +61,7 @@ const {
   buildTurnProcessArchiveModel,
   buildLiveTurnProcessTimelineModel,
   buildCodexActivityGroups,
+  summarizeTurnActivityIssues,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/turnProcessArchive.ts"));
 
 test("a pending choice belongs to its action control, not to completed tool steps", () => {
@@ -845,4 +846,21 @@ test("only an explicit review-ready phase creates the plan milestone", () => {
   assert.equal(groups.length, 1);
   assert.equal(groups[0].kind, "plan");
   assert.match(groups[0].title, /计划已通过校验/);
+});
+
+test("command retries superseded by a passing check are shown as recovered, not as open failures", () => {
+  const failedCommand = { type: "tool", toolName: "run_command", toolStatus: "failed", status: "error" };
+  const steps = Array.from({ length: 4 }, () => ({ status: "failed", items: [failedCommand] }));
+  const recovered = summarizeTurnActivityIssues(steps, "zh", { validationPassed: true });
+  assert.equal(recovered.unresolvedFailed, 0);
+  assert.equal(recovered.recoveredFailed, 4);
+  assert.equal(recovered.label, "过程调试失败 4（已通过复验）");
+  assert.equal(summarizeTurnActivityIssues(steps, "en", { validationPassed: true }).label, "4 check retries recovered");
+  const open = summarizeTurnActivityIssues(steps, "zh");
+  assert.equal(open.unresolvedFailed, 4);
+  assert.equal(open.label, "失败 4");
+  const read = [{ status: "failed", items: [{ type: "tool", toolName: "read_file", toolStatus: "failed", status: "error" }] }];
+  const kept = summarizeTurnActivityIssues(read, "zh", { validationPassed: true });
+  assert.equal(kept.unresolvedFailed, 1);
+  assert.equal(kept.label, "失败 1");
 });

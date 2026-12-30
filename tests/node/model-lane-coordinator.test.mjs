@@ -105,6 +105,12 @@ test("an unknown local lane proves overlap at 2 before expanding directly to mem
     total_bytes: 64 * 1024 ** 3,
     available_bytes: 24 * 1024 ** 3,
   }));
+  await lanes.ensureFreshModelLaneMemorySnapshot(localConfig());
+  const cold = lanes.getModelLaneCapacityObservation(localConfig());
+  assert.equal(cold.maxActiveSubagents, 1, "stream probes are guarded");
+  assert.ok(cold.maxScheduledSubagents > cold.maxActiveSubagents, "jobs can queue to the measured memory budget");
+  assert.equal(lanes.getModelLaneCapacityObservation(localConfig(1)).maxScheduledSubagents, 0);
+  assert.equal(lanes.getModelLaneCapacityObservation(localConfig(4)).maxScheduledSubagents, 3);
   const parent = await lanes.acquireModelLane({
     config: localConfig(),
     requestTokenBudget: 10_000,
@@ -1397,4 +1403,30 @@ test("parent admission refreshes missing local memory and release refreshes stal
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(state.reads, 2, "release of a local entry must refresh a stale memory snapshot");
   assert.equal(lanes.getModelLaneCapacityObservation(config).maxActiveRequests, 2);
+});
+
+test("scheduled reads make progress between short parent requests and leave a slot for the parent", { timeout: 3000 }, async t => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { parent } = pressureFixture({ available: 30, configured: 2 });
+  const args = { agentKind: "subagent", config: localConfig(2), parentRunId: "run", optionalOverlap: "reserved" };
+  const first = await lanes.acquireModelLane({ ...args, subagentId: "a" });
+  const queued = [];
+  const sibling = lanes.acquireModelLane({ ...args, subagentId: "b", onDebugEvent: (event, data) => {
+    if (event === "model_lane_admission") queued.push(data.decision);
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(queued[0], "queued");
+  const main = await parent();
+  main.release();
+  assert.ok(!queued.includes("admitted"));
+  first.release();
+  (await sibling).release();
+  assert.equal(queued.at(-1), "admitted");
+});
+
+test("automatic reads stop when memory no longer permits the reserved parent slot", { timeout: 3000 }, async t => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  pressureFixture({ available: 30, configured: 3, level: "critical" });
+  await assert.rejects(lanes.acquireModelLane({ agentKind: "subagent", config: localConfig(3),
+    subagentId: "a", parentRunId: "run", optionalOverlap: "reserved" }), /memory_pressure_critical/);
 });

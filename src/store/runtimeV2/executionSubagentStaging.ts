@@ -1,5 +1,6 @@
 import { getFileMetadata } from "../../lib/ipc";
 import { sha256Hex } from "../../lib/sha256";
+import { comparableMutationVersion } from "../../lib/runtime-v2/validationReceipt";
 import { executeTool } from "../../lib/toolExecutor";
 import {
   resolveWorkspaceMutationRequests,
@@ -8,6 +9,7 @@ import {
 import type { WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
 import {
   authorizeRuntimeV2WriteDelegation,
+  runtimeV2JobMatchesSchedule,
   type RuntimeV2Command,
   type RuntimeV2EvidenceReference,
   type RuntimeV2SubagentJob,
@@ -17,6 +19,7 @@ import {
   approvedPlanForCurrentTurn,
 } from "./executionAggregate";
 import { authorizationFor } from "./executionAuthorization";
+import { recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
 import {
   deriveRuntimeV2ExecutionContract,
   runtimeV2ExecutionContractAllowsTargets,
@@ -143,9 +146,14 @@ export function resolveJobMatchingTargetRequests(input: {
 export async function captureStagedTargetBaseVersions(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly requests: readonly { readonly target: string; readonly operation: WorkspaceMutationOperation }[];
-  readonly observedTargets: ReadonlySet<string>;
-}): Promise<{ readonly ok: true; readonly baseVersions: Record<string, string | null> } | { readonly ok: false; readonly message: string }> {
+  readonly observedVersions: ReadonlyMap<string, string>;
+}): Promise<{
+  readonly ok: true;
+  readonly baseVersions: Record<string, string | null>;
+  readonly checkedSources: ReadonlyMap<string, string>;
+} | { readonly ok: false; readonly message: string }> {
   const baseVersions: Record<string, string | null> = {};
+  const checkedSources = new Map<string, string>();
   for (const request of input.requests) {
     if (request.operation === "create") {
       const availability = await probeSubagentDiskAvailability(input.ports, request.target);
@@ -158,9 +166,7 @@ export async function captureStagedTargetBaseVersions(input: {
       baseVersions[request.target] = null;
       continue;
     }
-    const observed = [...input.observedTargets].some((item) =>
-      runtimeV2SubagentPathsOverlap(item, request.target),
-    );
+    const observed = input.observedVersions.get(request.target);
     if (!observed) {
       return {
         ok: false,
@@ -168,9 +174,16 @@ export async function captureStagedTargetBaseVersions(input: {
       };
     }
     try {
-      baseVersions[request.target] = sha256Hex(
-        await readRawSubagentWorkspaceFile(input.ports, request.target),
-      );
+      const source = await readRawSubagentWorkspaceFile(input.ports, request.target);
+      const version = sha256Hex(source);
+      if (comparableMutationVersion(observed) !== comparableMutationVersion(version)) {
+        return {
+          ok: false,
+          message: `CHILD_MUTATION_REJECTED: source changed after observation. Recheck ${request.target} before staging.`,
+        };
+      }
+      baseVersions[request.target] = version;
+      checkedSources.set(request.target, source);
     } catch (error) {
       return {
         ok: false,
@@ -178,7 +191,7 @@ export async function captureStagedTargetBaseVersions(input: {
       };
     }
   }
-  return { ok: true, baseVersions };
+  return { ok: true, baseVersions, checkedSources };
 }
 
 export function upsertStagedChildMutation(
@@ -247,7 +260,7 @@ export async function commitRuntimeV2StagedBatch(input: {
     readonly ports: RuntimeV2ExecutionPortsInput;
     readonly toolName: string;
     readonly args: Record<string, unknown>;
-    readonly baseVersions: Record<string, string | null>;
+    readonly checkedSources: ReadonlyMap<string, string>;
   }) => Promise<{ readonly ok: boolean; readonly message: string; readonly writeFileTarget?: WorkspaceWriteFileTargetFact }>;
 }): Promise<BatchCommitResult> {
   if (input.signal?.aborted) {
@@ -265,10 +278,10 @@ export async function commitRuntimeV2StagedBatch(input: {
     : null;
   const workspace = input.ports.context?.runWorkspace || aggregate?.turn.workspaceKey || "";
   const activeChildJobs = aggregate?.subagents || [];
-  const optionalImplementation = !!input.job.sourceToolCallId && aggregate?.events.some(event =>
+  const optionalImplementation = aggregate?.events.some(event =>
     event.type === "command.scheduled" && event.run.runId === input.job.parentRunId &&
-    event.command.kind === "schedule_subagents" && event.command.payload.toolCallId === input.job.sourceToolCallId &&
-    event.command.payload.optionalImplementation === true);
+    event.command.kind === "schedule_subagents" && event.command.payload.optionalImplementation === true &&
+    runtimeV2JobMatchesSchedule(input.job, event.command));
   const prepared: PreparedSubagentStagedCommit[] = [];
 
   for (const staged of input.stagedList) {
@@ -295,6 +308,12 @@ export async function commitRuntimeV2StagedBatch(input: {
     if (!reqCheck.ok) {
       return { committed: false, message: reqCheck.message, evidence: [] };
     }
+    // Reconstruct the exact file set from the effect at join. Stale or
+    // mismatched metadata must not authorize an extra patch target.
+    const requested = new Set(reqCheck.requests.map(request => request.target));
+    if (requested.size !== staged.targets.length || !staged.targets.every(path => requested.has(path))) {
+      return { committed: false, message: "staged mutation targets changed before join", evidence: [] };
+    }
 
     const authDecision = authorizeRuntimeV2WriteDelegation({
       aggregate,
@@ -315,43 +334,11 @@ export async function commitRuntimeV2StagedBatch(input: {
     }
 
     for (const target of staged.targets) {
-      if (!(target in staged.baseVersions)) {
-        return {
-          committed: false,
-          message: `missing base version snapshot for ${target}`,
-          evidence: [],
-        };
-      }
-      const expected = staged.baseVersions[target];
-      if (expected === null) {
-        const disk = await probeSubagentDiskAvailability(input.ports, target);
-        if (disk !== "absent") {
-          return {
-            committed: false,
-            message: `target was created externally before child join; preserving external file: ${target}`,
-            evidence: [],
-          };
-        }
-      } else {
-        try {
-          const current = sha256Hex(await readRawSubagentWorkspaceFile(input.ports, target));
-          if (current !== expected) {
-            return {
-              committed: false,
-              message: `source version changed externally before child join; preserving external file: ${target}`,
-              evidence: [],
-            };
-          }
-        } catch {
-          return {
-            committed: false,
-            message: `source could not be read before child join: ${target}`,
-            evidence: [],
-          };
-        }
+      if (!Object.prototype.hasOwnProperty.call(staged.baseVersions, target) ||
+          (staged.baseVersions[target] === null) !== (input.job.implementationOperation === "create")) {
+        return { committed: false, message: `invalid base version snapshot for ${target}`, evidence: [] };
       }
     }
-
     const syntheticCommand: RuntimeV2Command = {
       ...input.parentCommand,
       idempotencyKey: `${input.parentCommand.idempotencyKey}:child-mutation:${input.job.id}:${staged.evidenceId}`,
@@ -373,12 +360,49 @@ export async function commitRuntimeV2StagedBatch(input: {
     if (!permission.allowed) {
       return { committed: false, message: permission.message, evidence: [] };
     }
-    const freshVersions: Record<string, string | null> = {};
+  }
+
+  // Permission can suspend the run. Check versions only after all prompts
+  // have resolved, then reuse each verified snapshot for its preview.
+  for (const staged of input.stagedList) {
+    const checkedSources = new Map<string, string>();
+    for (const target of staged.targets) {
+      const expected = staged.baseVersions[target];
+      if (expected === null) {
+        const disk = await probeSubagentDiskAvailability(input.ports, target);
+        if (disk !== "absent") {
+          return {
+            committed: false,
+            message: `target was created externally before child join; preserving external file: ${target}`,
+            evidence: [],
+          };
+        }
+      } else {
+        try {
+          const source = await readRawSubagentWorkspaceFile(input.ports, target);
+          if (sha256Hex(source) !== expected) {
+            return {
+              committed: false,
+              message: `source version changed externally before child join; preserving external file: ${target}`,
+              evidence: [],
+            };
+          }
+          checkedSources.set(target, source);
+        } catch {
+          return {
+            committed: false,
+            message: `source could not be read before child join: ${target}`,
+            evidence: [],
+          };
+        }
+      }
+    }
+
     const preflight = await input.runPreflight({
       ports: input.ports,
       toolName: staged.toolName,
       args: { ...staged.arguments },
-      baseVersions: freshVersions,
+      checkedSources,
     });
     if (!preflight.ok) {
       return { committed: false, message: preflight.message, evidence: [] };
@@ -439,9 +463,9 @@ export async function commitRuntimeV2StagedBatch(input: {
     });
   }
 
-  input.ports.live.hasExecutedMutationEffect = true;
-  input.ports.live.mutationSourceCoverageByToolCallId.clear();
-  input.ports.live.latestProviderRequestSourceCoverage = [];
+  recordRuntimeV2CommittedToolEffect({
+    ports: input.ports, effectKind: "workspace_change", status: "succeeded", mutatedTargets: seenTargets,
+  });
   return {
     committed: true,
     message: `Committed child transaction for ${seenTargets.join(", ")}.`,

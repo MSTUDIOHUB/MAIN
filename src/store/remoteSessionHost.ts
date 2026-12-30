@@ -24,11 +24,8 @@ import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
 import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
 import { projectRemoteSessionList, remoteMemberPreview } from "./remoteSessionCollaboration";
 import { deleteReviewedGroup, reviewCollaborationDeletion, hasCollaborationGroup, type DeletionReview } from "./sessionCollaborationDeletion";
-import { activeCollaboration } from "../lib/sessionCollaboration";
-import { respondToMemberApproval } from "./sessionCollaborationApproval";
 import { resolveMemberSelection } from "./sessionCollaborationView";
 import { logCollaboration } from "../lib/sessionCollaborationLog";
-import { isSameCanonicalRunIdentity } from "../lib/turnRuntimeContract";
 import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import { estimateAgentMessagesTokens } from "../lib/tokenEstimation";
 import { getLiveTurnProviderUsage, selectUsageTurnId, summarizeTurnProviderUsage } from "../lib/providerTokenUsage";
@@ -743,7 +740,7 @@ export function createRemoteSessionHost(
   return {
     getState,
     acceptWorkspaceInstruction: async ({
-      modelId, webSearchEnabled, preferSubagents, sessionCollaboration, knowledgeReferences: references = [], ...input
+      modelId, webSearchEnabled, preferSubagents, knowledgeReferences: references = [], ...input
     }) => {
       const target = getState().sessionTarget;
       const reject = (reason: string) => ({ accepted: false, reason });
@@ -758,7 +755,6 @@ export function createRemoteSessionHost(
       if (!Array.isArray(references)) return reject("invalid_knowledge_references");
       const paths = [...contextMentions, ...attachedFiles];
       if (workspace === GLOBAL_CHAT_KEY) {
-        if (sessionCollaboration) return reject("workspace_required");
         if (paths.length) return reject("files_not_allowed");
         if (references.length) return reject("knowledge_not_allowed");
         actions(target);
@@ -790,9 +786,8 @@ export function createRemoteSessionHost(
         ...input, attachedFiles: files, knowledgeReferences,
         dispatchHints: {
           ...input.dispatchHints, remoteWeb: true, ...(modelId ? { remoteModelId: modelId } : {}),
-          ...(sessionCollaboration && { sessionCollaboration: true }),
           webSearchEnabled: webSearchEnabled === true,
-          subagentPreference: !sessionCollaboration && preferSubagents === true ? "preferred" : "unspecified",
+          subagentPreference: preferSubagents === true ? "preferred" : "unspecified",
         } as WorkspaceJsonObject,
       });
       if (result.accepted && result.durability === "memory" && result.queuePosition === 0 &&
@@ -899,7 +894,7 @@ export function createRemoteSessionHost(
     allowToolAction: (taskId, identity) => controls()?.allowToolAction(taskId, identity),
     approvePendingReviewForSession: identity => controls()?.approvePendingReviewForSession(identity),
     rejectToolAction: (taskId, identity) => controls()?.rejectToolAction(taskId, identity),
-    approvePlan: async (choice, expected, collaborate) => controls()?.approvePlan(choice, expected, collaborate) ?? false,
+    approvePlan: async (choice, expected) => controls()?.approvePlan(choice, expected) ?? false,
     requestPlanRevision: async (request, text) => controls()?.requestPlanRevision(request, text) ?? false,
     rejectPlan: expected => controls()?.rejectPlan(expected) ?? false,
     resolveStructuredUserChoice: async (answer, id) => controls()?.resolveStructuredUserChoice(answer, id) ?? false,
@@ -928,7 +923,7 @@ export function createRemoteSessionHost(
       setSelection({ workspaceKey, sessionId: session.id });
       return true;
     },
-    collaborate: async cmd => {
+    collaborationArchive: async cmd => {
       const selection = resolveSelection(getSelection());
       const { workspaceKey, sessionId } = selection;
       const valid = () => canAccess(workspaceKey) && (callbacks.isCurrent?.() ?? true) &&
@@ -936,27 +931,9 @@ export function createRemoteSessionHost(
       const state = readRemoteSessionState(selection);
       const stale = { ok: false, code: "session_target_mismatch" };
       if (!state || workspaceKey === GLOBAL_CHAT_KEY || !valid()) return stale;
-      if (cmd.action === "enable") {
-        const run = getState().stopTarget;
-        if (!run || !cmd.run || !isSameCanonicalRunIdentity(run, cmd.run)) return stale;
-        const ok = actions(cmd.target).enableSessionCollaboration(cmd.target.sessionKey, run.turnId);
-        return ok ? { ok } : stale;
-      }
       if (cmd.action === "recheck_stop") {
         const ok = await actions(cmd.target).recheckCollaborationStop(cmd.turnId);
         return ok ? { ok } : { ok: false, code: "session_busy" };
-      }
-      if (cmd.action === "resume") {
-        const ok = await actions(cmd.target).continueSessionCollaboration(cmd.turnId);
-        if (ok) watchRemoteQueue(cmd.target);
-        return ok ? { ok } : stale;
-      }
-      if (cmd.action === "member_permission") {
-        const batch = activeCollaboration(state, state.currentTurnId ?? undefined);
-        const order = batch?.assignments.find(a => a.member?.sessionId === cmd.memberId);
-        if (!batch || !order || typeof cmd.allow !== "boolean" ||
-            !respondToMemberApproval(state, order, batch.id, cmd.requestId, cmd.allow)) return stale;
-        return { ok: true };
       }
       if (cmd.action === "preview") {
         const selected = () => resolveMemberSelection(useAppStore.getState().sessionsByWorkspace[workspaceKey] ?? [], {

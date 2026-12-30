@@ -68,7 +68,7 @@ function loadTs(relativePath, mocks = {}) {
 
 const contractsApi = loadTs("src/lib/runtime-v2/contracts.ts");
 const reportApi = loadTs("src/lib/runtime-v2/subagentReport.ts", { "./contracts": contractsApi });
-const handoffApi = loadTs("src/lib/runtime-v2/subagentHandoff.ts", { "./subagentReport": reportApi, "./contracts": contractsApi });
+const handoffApi = loadWorkspaceTs("src/lib/runtime-v2/subagentHandoff.ts");
 const subagentApi = loadTs("src/lib/runtime-v2/subagents.ts", { "./contracts": contractsApi });
 const evidence = Array.from({ length: 35 }, (_, index) => ({
   id: `child:source:E${index + 1}`,
@@ -1183,3 +1183,44 @@ test("an approved Plan can adopt execution findings without treating planning dr
   const stale = { ...used, sourceEventId: planningResponse.eventId };
   assert.equal(handoffApi.isValidRuntimeV2SubagentHandoffApplication({ state, event: stale }), false);
 });
+
+for (const mode of ["current", "stale", "missing", "uncovered", "direct"]) {
+  test("child reuses only a visible, current parent window: " + mode, async t => {
+    const file = "src/main.js";
+    const f = createRunnerFixture({ taskKind: "review", allowedPaths: [file] });
+    const context = loadWorkspaceTs("src/store/runtimeV2/executionSubagentContext.ts");
+    const carry = loadWorkspaceTs("src/store/runtimeV2/sessionSourceCarryover.ts");
+    const kernel = loadWorkspaceTs("src/lib/runtime-v2/index.ts");
+    const read = loadWorkspaceTs("src/lib/readFileWindow.ts");
+    const version = "sha256-" + "a".repeat(64);
+    const current = mode === "stale" ? "sha256-" + "b".repeat(64) : version;
+    const item = { id: "E10", kind: "source", target: file, version };
+    const line = mode === "uncovered" ? 2 : 1;
+    const content = "const one = 1;\nconst two = 2;";
+    const coverage = { target: file, version, totalLines: 2, complete: false,
+      windows: [{ startLine: 1, endLine: 1, content: "const one = 1;\n" }] };
+    if (mode === "direct") f.job.scheduleOrigin = kernel.RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
+    t.mock.method(context, "buildRuntimeV2SubagentContextCapsule", () => ({
+      context: JSON.stringify({parentEvidenceCatalog: [{...item, id:"parent:E10"}], relevantParentContext:[coverage]}),
+      inheritedEvidence: [item], sourceVersions: new Map([[file,version]]), sourceCoverage: [coverage],
+    }));
+    t.mock.method(carry, "defaultReadWorkspaceFileVersion", async () => mode === "missing" ? null : current);
+    const io = t.mock.method(f.executor, "executeTool", async (_name, args) =>
+      read.ensureVersionedReadFileResultForModel(file,read.formatReadFileWindowForModel(file,content,args),current));
+    let count = 0;
+    const reused = mode === "current";
+    t.mock.method(f.childProvider, "requestRuntimeV2ChildStep", async ({ messages }) => {
+      if (!count++) return { diagnostics: [], visibleText: "", toolCalls: [readSource("child-read",file,line)] };
+      if (reused) assert.match(messages.at(-1).content,/PARENT_EVIDENCE_REUSED: parent:E10/);
+      return { diagnostics: [], visibleText: reused ? "Checked (parent:E10)." : "Checked " + file + ".", toolCalls: [] };
+    });
+    const result = await f.startRuntimeV2Child(f.ports, f.job, new AbortController().signal);
+    assert.equal(result.status,"completed");
+    assert.equal(io.mock.callCount(),reused ? 0 : 1);
+    assert.equal(result.evidence.length,reused ? 0 : 1);
+    if (reused) {
+      assert.deepEqual(result.report.findings[0].evidenceIds,["E10"]);
+      assert.equal(f.events.filter(e=>e.type==="runtime_v2_subagent_source_reused").length,1);
+    }
+  });
+}

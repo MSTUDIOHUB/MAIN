@@ -85,6 +85,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
         case "remote_control_send_payload": {
           const device = devices.get(args.targetPhoneId);
           if (!device) return 0;
+          if (device.holdUntilRetry) return 1; // queued but never reaches this phone
           const frame = await crypto.encryptCipherFrame({
             secret: device.secret, roomId, fromRole: "desktop", phoneId: args.targetPhoneId, dir: "d2c",
             seq: ++device.seq, epoch: 1, noncePrefix: device.prefix, payload: args.payload,
@@ -183,25 +184,33 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
           secret: d.secret, expectedRoomId: roomId, expectedFromRole: "phone", expectedPhoneId: d.id,
           expectedDir: "c2d", minSeqExclusive: 0, frame: msg,
         });
+        if (payload.type === "request_snapshot") {
+          d.requests = (d.requests || 0) + 1;
+          if (d.requests === 2) d.holdUntilRetry = false;
+        }
         listeners.get("remote-control-command")({ payload: { phoneId: d.id, payload } });
       }
     }).catch(e => errors.push(String(e)));
   });
   const sync = frame => new Promise(resolve => { barrier = resolve; emit(frame); });
   await sync({ type: "desktop_hello", desktopToken: "local-integration-token", inviteCode: "fixture-invite", protocolVersion: 1, roomId });
-  async function pair(id) {
+  async function pair(id, existingPage) {
     pendingDevice = { id, secret: randomBytes(32), token: randomBytes(24).toString("hex"),
       pairKey: randomBytes(32), prefix: crypto.randomPrefix4(), seq: 0 };
     devices.set(id, pendingDevice);
     const pairingToken = randomBytes(24).toString("hex");
     emit({ type: "register_pairing_token", tokenHash: hash(pairingToken), expiresAt: Date.now() + 30000 });
     await sync({ type: "push_notify", event: "test", requestId: "local" });
-    const page = await browser.newPage({ viewport: { width: 768, height: 880 }, hasTouch: true, serviceWorkers: "block" });
-    page.setDefaultTimeout(5500);
-    page.on("pageerror", err => errors.push(String(err)));
+    const page = existingPage ?? await browser.newPage({ viewport: { width: 768, height: 880 }, hasTouch: true, serviceWorkers: "block" });
+    if (!existingPage) {
+      page.setDefaultTimeout(5500);
+      page.on("pageerror", err => errors.push(String(err)));
+    }
     await page.goto(webUrl + "#r=" + roomId + "&t=" + pairingToken + "&pk=" + crypto.bytesToBase64Url(pendingDevice.pairKey));
-    await expect(page.getByText("Browser fixture", { exact: true }).first()).toBeVisible();
-    await expect(page.locator(".chat")).toContainText("丙".repeat(50));
+    if (!existingPage) {
+      await expect(page.getByText("Browser fixture", { exact: true }).first()).toBeVisible();
+      await expect(page.locator(".chat")).toContainText("丙".repeat(50));
+    }
     return page;
   }
   const a = await pair("ph_local_client_001");
@@ -215,8 +224,13 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   await expect(search(b)).toHaveAttribute("aria-pressed", "true");
   assert.equal(useAppStore.getState().webSearchEnabled, true);
   assert.equal(useAppStore.getState().input, "desktop draft");
+  const first = devices.get("ph_local_client_001");
+  first.requests = 0;
+  first.holdUntilRetry = true;
   await a.reload();
-  await expect(search(a)).toHaveAttribute("aria-pressed", "true");
+  await expect(a.locator(".status-line")).toHaveText("等待电脑同步");
+  await expect(search(a)).toHaveAttribute("aria-pressed", "true", { timeout: 9000 });
+  assert.equal(first.requests, 2);
   await expect(delegate(a)).toHaveAttribute("aria-pressed", "true");
   await delegate(b).tap();
   await expect(delegate(a)).toHaveAttribute("aria-pressed", "false");
@@ -291,7 +305,8 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   await click("提交全部");
   await expect.poll(() => commits).toBe(1);
   await expect(a.getByRole("button", { name: "终端" })).toHaveCount(0);
-  await click("Canvas");
+  await a.getByTestId("workbench-surface-menu-button").tap();
+  await a.getByRole("menuitemradio", { name: "MAIN Canvas" }).tap();
   await click("新建画布");
   await click("新建笔记");
   await a.getByLabel("笔记正文").fill("cross-screen note");
@@ -304,11 +319,16 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   await expect(a.locator(".session-item")).toHaveCount(2);
   assert.equal(useAppStore.getState().currentSessionId, 1);
   assert.equal(useAppStore.getState().input, "desktop draft");
-  useAppStore.setState({ taskFlow: [{ id: 4, type: "agent", content: "FINAL" }] });
+  const visual = ["FINAL", "```present_canvas", JSON.stringify({
+    view: "chart", title: "Duration", type: "bar", labels: ["A", "B"], values: [3, 4],
+  }), "```"].join("\n");
+  useAppStore.setState({ taskFlow: [{ id: 4, type: "agent", visibility: "assistant_final", content: visual }] });
   await a.reload();
   await expect(b.locator(".chat")).toContainText("FINAL");
+  await expect(b.getByTestId("visualize-inline")).toContainText("Duration");
   await expect(a.locator(".session-item")).toHaveCount(2);
   await expect(a.locator(".chat")).not.toContainText("FINAL");
+  await expect(a.getByTestId("visualize-inline")).toHaveCount(0);
 
   // Real runtime receipts, with no jobList or tool output in the transcript.
   // A checkpoint-only update must reach the phone that stayed on session 1.
@@ -405,11 +425,15 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   await a.getByTestId("composer-permissions-auto").tap();
   await expect(shield(a)).toHaveAttribute("aria-pressed", "true");
   const field = a.getByTestId("composer-textarea");
-  await field.fill("第一条指令");
+  await field.fill("/visualize");
+  await a.getByRole("option", { name: /可视化/ }).tap();
+  await expect(field).toHaveValue("/可视化 ");
+  await field.pressSequentially("A vs B");
   await a.getByTestId("composer-send-button").tap();
   await expect(field).toHaveValue("");
   await expect.poll(() => starts.length).toBe(1);
   assert.equal(starts[0].turnInputContextSignals.subagentPreference, "preferred");
+  assert.equal(starts[0].sessionGet().conversationTurns.at(-1).userPrompt, "/可视化 A vs B");
   assert.equal(starts[0].sessionGet().conversationTurns.at(-1).networkRead.enabled, true);
   starts[0].sessionSet({ isGenerating: true, agentStatus: "running" });
   await expect(delegate(a)).toBeDisabled();
@@ -422,6 +446,32 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   await expect(field).toHaveValue("");
   for (const control of [search, delegate, shield]) await expect(control(a)).toHaveAttribute("aria-pressed", "true");
   assert.equal(useAppStore.getState().input, "desktop draft");
+  assert.equal(starts.length, 1);
+  // A missing local key should never be mistaken for a working session,
+  // and the second phone must stay connected.
+  first.holdUntilRetry = true;
+  first.requests = 0;
+  await a.reload();
+  await expect(a.locator(".status-line")).toHaveText("等待电脑同步");
+  emit({ type: "pairing_required", phoneId: first.id });
+  await expect(a.locator(".status-line")).toHaveText("请重新扫码");
+  await expect(a.locator(".banner")).toContainText("配对密钥");
+  await expect(a.getByText("重新同步")).toHaveCount(0);
+  await expect(search(b)).toBeEnabled();
+  first.holdUntilRetry = false;
+  await a.reload();
+  await expect(search(a)).toBeVisible();
+  // A previously open workbench can recover via a QR link in the same tab.
+  emit({ type: "pairing_required", phoneId: first.id });
+  await expect(a.locator(".status-line")).toHaveText("请重新扫码");
+  await expect(search(a)).toHaveCount(0);
+  const replacement = "ph_local_client_003";
+  await pair(replacement, a);
+  await expect(search(a)).toBeEnabled();
+  await a.reload();
+  await expect(search(a)).toBeEnabled();
+  await expect.poll(() => devices.get(replacement).requests).toBeGreaterThanOrEqual(2);
+  await expect(search(b)).toBeEnabled();
   assert.equal(starts.length, 1);
   assert.deepEqual(errors, []);
   socket.close(1000, "done");

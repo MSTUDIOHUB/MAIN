@@ -90,10 +90,14 @@ export interface AppConfig {
   activeProfile: "local" | "cloud";
   experimentalOmlxFirstResponse?: boolean;
   chatFontSize: number;
+  sidebarFontSize: number;
   chatWidth: "auto" | number;
   sessionRecordingEnabled: boolean;
   debugRecordFullTurnProcess: boolean;
   reasoningDisplay: ReasoningDisplayMode;
+  showLocalReasoningDetails?: boolean;
+  adaptiveReasoningRecovery?: boolean;
+  allowReasoningEffortFallback?: boolean;
   eventStreamMode: EventStreamMode;
   toolFeedbackFormat: ToolFeedbackFormat;
   local: LocalConfig;

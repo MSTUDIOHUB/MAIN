@@ -304,6 +304,8 @@ const LOG_IDENTITY_FIELDS = new Set([
   "turnId", "runId", "parentRunId", "commandKey", "eventType", "sequence", "stage",
   "attempt", "streamId", "toolName", "status", "resultKind", "reason", "errorCode",
   "projectionId", "finalProjectionId", "audience", "storeDisposition", "elapsedMs",
+  "processId", "dispatchSequence", "inputBudget", "maxOutputTokens", "approximateToolSchemaChars",
+  "stickyCompactionStatus", "failureReasonCode", "disposition", "outcome", "source", "progress", "editable",
 ]);
 
 function boundLogMessage(text: string): string {
@@ -829,7 +831,7 @@ export function appendDebugLog(
   level: DebugLogLevel,
   source: string,
   message: unknown,
-  options: { persistToRust?: boolean } = {},
+  options: { persistToRust?: boolean; detailed?: boolean } = {},
 ) {
   const entry: DebugLogEntry = {
     timestamp: toIsoTimestamp(),
@@ -838,7 +840,7 @@ export function appendDebugLog(
     message: normalizeMessage(message),
   };
 
-  if (isRoutineDebugEntry(entry)) return;
+  if (!options.detailed && isRoutineDebugEntry(entry)) return;
 
   appendLocalEntry(entry);
 

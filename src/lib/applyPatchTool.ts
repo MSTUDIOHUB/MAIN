@@ -277,19 +277,15 @@ export function parseApplyPatch(patch: string): ParsedApplyPatch {
   return { ok: true, operations };
 }
 
-function replaceFirstExact(content: string, oldText: string, newText: string): string | null {
+function exactPatchMatch(content: string, { oldText, newText }: ApplyPatchHunk) {
   if (!oldText) return null;
   const directIndex = content.indexOf(oldText);
-  if (directIndex >= 0) {
-    return content.slice(0, directIndex) + newText + content.slice(directIndex + oldText.length);
-  }
+  if (directIndex >= 0) return { index: directIndex, oldText, newText };
   if (oldText.endsWith("\n")) {
     const trimmedOld = oldText.slice(0, -1);
     const trimmedNew = newText.endsWith("\n") ? newText.slice(0, -1) : newText;
     const trimmedIndex = content.indexOf(trimmedOld);
-    if (trimmedIndex >= 0) {
-      return content.slice(0, trimmedIndex) + trimmedNew + content.slice(trimmedIndex + trimmedOld.length);
-    }
+    if (trimmedOld && trimmedIndex >= 0) return { index: trimmedIndex, oldText: trimmedOld, newText: trimmedNew };
   }
   return null;
 }
@@ -298,6 +294,7 @@ export async function previewApplyPatch(
   patch: string,
   readFile: (path: string) => Promise<string>,
   probePath?: (path: string) => Promise<ApplyPatchPathAvailability>,
+  acceptMatch?: (path: string, staged: string, matchedText: string) => boolean,
 ): Promise<ApplyPatchPreview> {
   const parsed = parseApplyPatch(patch);
   if (!parsed.ok) {
@@ -395,8 +392,8 @@ export async function previewApplyPatch(
     }
     let next = current.content;
     for (const hunk of operation.hunks) {
-      const updated = replaceFirstExact(next, hunk.oldText, hunk.newText);
-      if (updated == null) {
+      const match = exactPatchMatch(next, hunk);
+      if (!match) {
         return {
           ok: false,
           changes: [],
@@ -405,7 +402,13 @@ export async function previewApplyPatch(
           sourceMismatch: { target: operation.path, oldText: hunk.oldText, currentContent: current.content },
         };
       }
-      next = updated;
+      if (acceptMatch && !acceptMatch(operation.path, next, match.oldText)) {
+        return {
+          ok: false, changes: [], failureKind: "invalid_patch", failurePath: operation.path,
+          error: "Use a unique, visible context block for the patch in " + operation.path + ".",
+        };
+      }
+      next = next.slice(0, match.index) + match.newText + next.slice(match.index + match.oldText.length);
     }
     if (next === current.content && !operation.newPath) {
       return {

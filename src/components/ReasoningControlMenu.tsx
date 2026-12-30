@@ -22,7 +22,6 @@ const copy = {
     title: "思考设置",
     triggerDefault: "思考",
     modeAuto: "跟随默认",
-    modeOn: "开启",
     modeOff: "关闭",
     effortLabel: "思考等级",
     effortAuto: "默认",
@@ -45,7 +44,6 @@ const copy = {
     title: "Thinking",
     triggerDefault: "Think",
     modeAuto: "Auto",
-    modeOn: "On",
     modeOff: "Off",
     effortLabel: "Reasoning Effort",
     effortAuto: "Auto",
@@ -500,26 +498,16 @@ export function ReasoningControlMenu({
     const advertisedEffortSet = new Set([...advertisedEfforts, ...advertisedLevels]);
     const visibleLocalOptions = resolveVisibleLocalEffortOptions(advertisedLevels);
     const displayedLocalEffort = resolveDisplayedLocalEffort(effort, visibleLocalOptions);
+    const isOff = mode === "off";
+    const isDefault = !isOff && effort === "auto";
+    const triggerLabel = isOff ? text.modeOff : isDefault ? text.effortAuto : formatLevelLabel(effort);
+    const ariaLabel = disabled ? text.locked : `${text.title} · ${triggerLabel}`;
     const activeLevelLabel = previewEffort !== null
       ? formatLevelLabel(previewEffort)
-      : mode === "off"
-        ? text.modeOff
-        : displayedLocalEffort === null
-          ? text.effortAuto
-          : formatLevelLabel(displayedLocalEffort);
-    const activeLevelMuted = previewEffort === null && mode === "off";
-    const triggerLabel = mode === "off"
-      ? text.modeOff
-      : effort !== "auto"
-        ? formatLevelLabel(effort)
-        : mode === "on"
-          ? text.modeOn
-          : text.triggerDefault;
-    const isActive = open || mode === "on" || (mode !== "off" && effort !== "auto");
-    const isOff = !open && mode === "off";
-    const ariaLabel = disabled
-      ? text.locked
-      : `${text.title} · ${mode === "off" ? text.modeOff : effort !== "auto" ? formatLevelLabel(effort) : mode === "on" ? text.modeOn : text.modeAuto}`;
+      : isOff || displayedLocalEffort === null
+        ? triggerLabel
+        : formatLevelLabel(displayedLocalEffort);
+    const activeLevelMuted = previewEffort === null && isOff;
 
     return (
       <div
@@ -543,7 +531,7 @@ export function ReasoningControlMenu({
           ref={triggerRef}
           type="button"
           data-testid="composer-reasoning-trigger"
-          className={`composer-reasoning-trigger${isActive ? " is-active" : ""}${isOff ? " is-off" : ""}`}
+          className={`composer-reasoning-trigger ${isOff ? "is-off" : "is-active"}`}
           title={ariaLabel}
           aria-label={ariaLabel}
           aria-haspopup="dialog"
@@ -578,16 +566,16 @@ export function ReasoningControlMenu({
               </div>
 
               <button
-                ref={mode === "off" ? selectedFocusRef : undefined}
+                ref={isOff ? selectedFocusRef : undefined}
                 type="button"
                 data-testid="composer-reasoning-mode-off"
-                aria-pressed={mode !== "off"}
-                title={mode === "off" ? text.turnOn : text.turnOff}
-                aria-label={mode === "off" ? text.turnOn : text.turnOff}
+                aria-pressed={!isOff}
+                title={isOff ? text.turnOn : text.turnOff}
+                aria-label={isOff ? text.turnOn : text.turnOff}
                 onClick={() => {
-                  if (!busy) onSelectMode(mode === "off" ? "on" : "off");
+                  if (!busy) onSelectMode(isOff ? "on" : "off");
                 }}
-                className={`composer-reasoning-icon-btn composer-reasoning-brain-btn${mode !== "off" ? " is-on" : " is-off"}`}
+                className={`composer-reasoning-icon-btn composer-reasoning-brain-btn${!isOff ? " is-on" : " is-off"}`}
               >
                 <IconBrain className="composer-reasoning-btn-icon" aria-hidden="true" />
               </button>
@@ -595,16 +583,16 @@ export function ReasoningControlMenu({
 
             <div className="composer-reasoning-control-row">
               <button
-                ref={mode === "auto" || (mode === "on" && effort === "auto") ? selectedFocusRef : undefined}
+                ref={isDefault ? selectedFocusRef : undefined}
                 type="button"
                 data-testid="composer-reasoning-mode-auto"
                 aria-label={text.modeAuto}
-                aria-pressed={mode !== "off" && effort === "auto"}
+                aria-pressed={isDefault}
                 title={`${text.modeAuto} · ${text.descAuto}`}
                 onClick={() => {
                   if (!busy) onSelectMode("auto");
                 }}
-                className={`composer-reasoning-default-btn${mode !== "off" && effort === "auto" ? " is-active" : ""}${mode === "off" ? " is-dimmed" : ""}`}
+                className={`composer-reasoning-default-btn${isDefault ? " is-active" : ""}${isOff ? " is-dimmed" : ""}`}
               >
                 <IconAutoSparkle className="composer-reasoning-auto-icon" />
               </button>
@@ -617,11 +605,11 @@ export function ReasoningControlMenu({
                   advertised: advertisedEffortSet.has(option.value),
                 }))}
                 value={displayedLocalEffort}
-                dimmed={mode === "off"}
+                dimmed={isOff}
                 busy={busy}
                 commitOnRelease={commitOnRelease}
                 ariaLabel={text.effortLabel}
-                focusSelectedRef={mode === "on" && effort !== "auto" ? selectedFocusRef : undefined}
+                focusSelectedRef={!isOff && !isDefault ? selectedFocusRef : undefined}
                 onPreviewChange={setPreviewEffort}
                 onChange={onSelectEffort}
               />

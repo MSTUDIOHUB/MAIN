@@ -254,6 +254,8 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     await expect(projectsHeading.locator("../..")).toHaveCSS("border-bottom-width", "0px");
     await expect(chatHeading).toHaveCount(1);
     const projectNameFontSize = await projectName.evaluate((element) => getComputedStyle(element).fontSize);
+    expect(projectNameFontSize).toBe("15px");
+    await expect(sidebar.locator(".sidebar-session-title").first()).toHaveCSS("font-size", projectNameFontSize);
     await expect(projectsHeading).toHaveCSS("font-size", projectNameFontSize);
     await expect(chatHeading).toHaveCSS("font-size", projectNameFontSize);
     await expect(sidebar.getByText("工作区", { exact: true })).toHaveCount(0);
@@ -273,7 +275,7 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     await sidebar.screenshot({ path: testInfo.outputPath(`sidebar-projects-${themeMode}.png`) });
     await sidebar.getByRole("button", { name: "更多", exact: true }).click();
     const menu = page.getByRole("menu", { name: "DataFiles" });
-    await expect(menu.getByRole("menuitem", { name: "置顶", exact: true })).toBeFocused();
+    await expect(menu.getByRole("menuitem", { name: "新建会话", exact: true })).toBeFocused();
     await menu.screenshot({ path: testInfo.outputPath(`sidebar-project-menu-${themeMode}.png`) });
     await page.keyboard.press("End");
     await expect(menu.getByRole("menuitem", { name: "清空所有会话" })).toBeFocused();
@@ -370,6 +372,36 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     await page.getByTestId("workspace-sidebar").screenshot({ path: testInfo.outputPath(`idle-and-pending-sessions-${themeMode}.png`) });
   });
 }
+
+test("sidebar font previews independently of chat and persists across reload", async ({ page }, info) => {
+  await seedStaleSelectedWorkspace(page, "dark", "workspace-menu");
+  await page.goto("/");
+  const sidebar = page.getByTestId("workspace-sidebar");
+  const project = sidebar.getByText("DataFiles", { exact: true });
+  const title = sidebar.locator(".sidebar-session-title").first();
+  await expect(title).toHaveCSS("font-size", "15px");
+  await sidebar.getByRole("button", { name: "系统设置", exact: true }).click();
+  await page.getByTestId("settings-tab-appearance").click();
+  const slider = page.getByRole("slider", { name: "侧栏文字大小" });
+  const chat = page.getByTestId("chat-font-size-slider");
+  await expect(slider).toHaveValue("15");
+  await chat.fill("16");
+  await expect(title).toHaveCSS("font-size", "15px");
+  await slider.fill("12");
+  await expect(project).toHaveCSS("font-size", "12px");
+  await slider.fill("20");
+  await expect(page.getByTestId("sidebar-font-size-badge")).toHaveText("20 px");
+  await expect(title).toHaveCSS("font-size", "20px");
+  await expect(project).toHaveCSS("font-size", "20px");
+  await expect(chat).toHaveValue("16");
+  for (const list of ["sidebar-workspace-list", "sidebar-chat-list"]) {
+    expect(await sidebar.getByTestId(list).evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+  await page.getByTestId("settings-dialog").screenshot({ path: info.outputPath("sidebar-font-setting.png") });
+  await page.reload();
+  await expect(project).toHaveCSS("font-size", "20px");
+  await expect(title).toHaveCSS("font-size", "20px");
+});
 
 test("project menu persists pins and confirms scoped removal and history clearing", async ({ page }) => {
   await seedStaleSelectedWorkspace(page, "dark", "workspace-menu");
@@ -488,7 +520,8 @@ test("creates and lists a global chat when the list is empty", async ({ page }) 
 
   const sidebar = page.getByTestId("workspace-sidebar");
   const chatList = sidebar.getByRole("region", { name: "聊天会话" });
-  await expect(chatList).toContainText("暂无聊天");
+  await expect(chatList).toBeEmpty();
+  await expect(sidebar.getByTestId("sidebar-chat-resizer")).toBeHidden();
   await sidebar.getByTitle("新建聊天").click();
   const newChat = chatList.locator(':scope > [data-testid^="session-item-"]');
   await expect(newChat).toContainText("新聊天");

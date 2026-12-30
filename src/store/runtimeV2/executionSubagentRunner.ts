@@ -3,7 +3,6 @@ import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure
 import { providerAssistantHistory, providerToolResultId } from "./providerChatHistory";
 import { filterRuntimeV2CapabilityRestrictedTools, runtimeV2ToolCapabilityRestriction, runtimeV2ToolApprovalCapability } from "./executionAuthorizationContext";
 import {
-  isSkillVisibleToModel,
   renderExplicitSkillActivationContext,
   renderSkillCatalogContext,
   skillCatalogContextCharBudget,
@@ -11,13 +10,14 @@ import {
 import { isProjectBaselineForWorkspace, renderProjectBaselineContext } from "../../lib/workspaceAdmission";
 import { extractExactReadFileWindow, recordReadWindowCoverage } from "../../lib/readFileWindow";
 import { beginSubagentLiveProgress, type SubagentLiveProgressHandle } from "../../lib/subagentLiveProgress";
+import { bindSubagentControl } from "../../lib/subagentControl";
 import { executeTool } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
 import { getToolTarget } from "../../lib/toolTarget";
 import {
   advanceRuntimeV2ChildRecoveryStallLease,
   buildRuntimeV2SubagentReportRepairPrompt,
-  RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+  isRuntimeV2AdvisoryDirectReviewJob,
   runtimeV2ChildRecoveryStallExpired,
   runtimeV2ChildEvidenceId,
   runtimeV2EvidenceVersion,
@@ -25,11 +25,8 @@ import {
   type RuntimeV2ChildRecoveryStallLease,
   type RuntimeV2SubagentJob,
 } from "../../lib/runtime-v2";
-import { analyzeValidationCommand } from "../../lib/validationContract";
 import {
   authorizationFor,
-  authorizeToolForCurrentTurn,
-  childScopeAllows,
   runtimeV2ContextBoundToolArguments,
   runtimeV2ParallelReadCount,
   type RuntimeV2ChildResult,
@@ -45,7 +42,12 @@ import {
   isRuntimeV2ValidationPassed,
   runtimeV2ValidationEvidenceVersion,
 } from "./executionEvidence";
+import { childAssignmentInstructions } from "./executionSubagentInstruction";
+import { childToolAllowed } from "./executionSubagentAuthorization";
 import { buildRuntimeV2SubagentContextCapsule } from "./executionSubagentContext";
+import { runtimeV2ProviderReadIsMaterialized } from "./providerReadReceipts";
+import { defaultReadWorkspaceFileVersion } from "./sessionSourceCarryover";
+import { runtimeV2ParentEvidenceLabel } from "../../lib/runtime-v2/subagentReport";
 import { stageRuntimeV2ChildMutation } from "./executionSubagentMutation";
 import {
   allAllowedTargetsStaged,
@@ -62,7 +64,6 @@ import {
 import {
   boundRuntimeV2ChildToolCalls,
   MUTATION_CHILD_TOOL_NAMES,
-  READ_ONLY_CHILD_TOOL_NAMES,
   runtimeV2ChildClosedActionLoopDetected,
   runtimeV2ChildClosedObservationLoopDetected,
   runtimeV2ChildDeadlineAt,
@@ -90,62 +91,9 @@ export {
   runtimeV2ChildToolOutputContent,
 } from "./executionSubagentPolicy";
 
-async function childToolAllowed(input: {
-  readonly job: RuntimeV2SubagentJob;
-  readonly ports: RuntimeV2ExecutionPortsInput;
-  readonly name: string;
-  readonly args: Record<string, unknown>;
-}): Promise<boolean> {
-  if (runtimeV2ToolCapabilityRestriction(input.ports, input.name, input.args)) return false;
-  // Child effects have no independent human ActionRequest owner. A matching
-  // action must return to the parent and use its exact per-call review gate.
-  if (runtimeV2ToolApprovalCapability(input.ports, input.name, input.args)) return false;
-  if (READ_ONLY_CHILD_TOOL_NAMES.has(input.name)) {
-    if (input.name === "load_skill") {
-      if (input.args.operation === "list") {
-        return !!input.ports.context.skillCatalog?.entries.some((entry) =>
-          isSkillVisibleToModel(input.ports.context.skillCatalog, entry.id)
-        );
-      }
-      return isSkillVisibleToModel(
-        input.ports.context.skillCatalog,
-        String(input.args.skill_id || ""),
-      );
-    }
-    return childScopeAllows(input.job, input.args);
-  }
-  if (MUTATION_CHILD_TOOL_NAMES.has(input.name)) {
-    return input.job.taskKind === "implement" &&
-      input.job.accessMode === "write";
-  }
-  if (
-    input.job.taskKind !== "validate" ||
-    input.job.proactiveKey ||
-    !VALIDATION_CHILD_TOOL_NAMES.has(input.name)
-  ) {
-    return false;
-  }
-  if (input.name === "run_command") {
-    const analysis = analyzeValidationCommand(
-      String(input.args.command ?? input.args.cmd ?? ""),
-      { cwd: String(input.args.cwd ?? input.args.workdir ?? ".") },
-    );
-    if (
-      analysis.spec?.kind !== "finite_command" ||
-      !childScopeAllows(input.job, { cwd: analysis.spec.cwd || "." })
-    ) {
-      return false;
-    }
-  }
-  return (await authorizeToolForCurrentTurn(
-    input.ports,
-    input.name,
-    input.args,
-  )).allowed;
-}
-
 async function runRuntimeV2Child(input: {
   readonly progress: SubagentLiveProgressHandle;
+  readonly control: ReturnType<typeof bindSubagentControl>;
   readonly job: RuntimeV2SubagentJob;
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly signal: AbortSignal;
@@ -165,7 +113,7 @@ async function runRuntimeV2Child(input: {
     input.ports.context.runWorkspace || "",
   ) ? input.ports.context.projectBaselineContext : null;
   const effectFacts = deriveRuntimeV2ProviderEffectFacts(aggregate);
-  const { context, inheritedEvidence, sourceTargets } = buildRuntimeV2SubagentContextCapsule({
+  const { context, inheritedEvidence, sourceVersions, sourceCoverage } = buildRuntimeV2SubagentContextCapsule({
     aggregate,
     job: input.job,
     messages: input.ports.live.messages,
@@ -196,47 +144,7 @@ async function runRuntimeV2Child(input: {
   const messages: AgentMessage[] = [{
     role: "system",
     content: [
-      input.job.taskKind === "implement"
-        ? "You are a transaction-scoped implementation child of the current MAIN turn."
-        : "You are a read-only child of the current MAIN turn.",
-      `Task kind: ${input.job.taskKind || "explore"}`,
-      `Access mode: ${input.job.accessMode || "read"}`,
-      input.job.role ? `Role: ${input.job.role}` : "",
-      `Allowed paths: ${input.job.allowedPaths.join(", ")}`,
-      input.job.implementationOperation
-        ? `Implementation operation: ${input.job.implementationOperation}`
-        : "",
-      input.job.implementationPlan
-        ? `Parent implementation plan: ${input.job.implementationPlan}`
-        : "",
-      input.job.successCriteria
-        ? `Success criteria: ${input.job.successCriteria}`
-        : "",
-      input.job.expectedOutput
-        ? `Expected output: ${input.job.expectedOutput}`
-        : "",
-      input.job.taskKind === "implement"
-        ? "You may stage coherent mutation calls matching the assigned operation and exclusive allowed_paths (one multi-file patch or one staged call per target file). Runtime stages each transaction without changing the live workspace; once every target is staged after CHILD_MUTATION_STAGED, cite its evidence ids and conclude. Do not broaden or redesign the parent plan."
-        : input.job.taskKind === "review"
-          ? "Read only. Focus on the assigned question in the allowed files. (1) Spec compliance — verify the objective and acceptance criteria against source. (2) Code quality — check relevant contracts, edge cases and test coverage. Prioritize material findings. Give one short line per finding with [BLOCKING] for confirmed contract or acceptance failures, [ADVISORY] otherwise, and cite an exact source path or evidence ID on that line. Flag missing scope or external version checks for the parent. Avoid speculative recommendations."
-          : "Report findings and proposed changes for the parent to act on.",
-      input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN
-        ? "Read the assigned source file yourself before drawing a conclusion and cite its source receipt. Keep findings advisory and scoped to the exact file."
-        : "Use the parent context as current context; do not reread an unchanged fact merely to reconstruct the task.",
-      input.job.taskKind === "validate" && !input.job.proactiveKey
-        ? "You may use the provided finite validation tools. Your result is advisory until the parent validates the final mutation."
-        : input.job.taskKind === "implement"
-          ? [
-              input.job.implementationOperation === "create"
-                ? "Stage the new file directly with write_file at its exact assigned path. Runtime checks that the target is absent."
-                : "Use the exact assigned source for each edit or deletion. Read that file if its current version is missing.",
-              "Stay within the assigned files. Parent directories are outside your scope. The parent owns final validation.",
-            ].join(" ")
-          : "Use only the provided read/search tools.",
-      "When the bounded task is answered, return one concise final summary in ordinary text. Cite supporting sources by their exact file paths or evidence ids. A file path must identify an unambiguous source actually read by this child; cite exact evidence ids for inherited context and other observations.",
-      inheritedEvidence.length
-        ? "For inherited evidence copy the full ID from parentEvidenceCatalog, including the parent: prefix, on every finding it supports. A path alone cannot cite inherited evidence."
-        : "",
+      ...childAssignmentInstructions(input.job, inheritedEvidence.length > 0),
       allowAutomaticWorkspaceContext && input.ports.context.workspaceInstructionContext
         ? [
             "LIVE_WORKSPACE_INSTRUCTIONS:",
@@ -262,7 +170,10 @@ async function runRuntimeV2Child(input: {
   const evidence: RuntimeV2EvidenceReference[] = [];
   const sourceEvidenceIds = new Set<string>();
   const stagedMutations: RuntimeV2StagedChildMutation[] = [];
-  const observedTargets = new Set(sourceTargets.map(normalizedRuntimeV2SubagentPath));
+  const observedVersions = new Map<string, string>();
+  for (const [target, version] of sourceVersions ?? []) {
+    observedVersions.set(normalizedRuntimeV2SubagentPath(target), version);
+  }
   const readCoverage = new Map<string, Array<[number, number]>>();
   const fingerprints = new Set(
     inheritedEvidence.map((item) =>
@@ -273,14 +184,32 @@ async function runRuntimeV2Child(input: {
   let reportRepairUsed = false;
   let retryWithoutReasoning: RuntimeV2ChildStepResult["retryWithoutReasoning"];
   let outputRecoveryMode: RuntimeV2ChildStepResult["outputRecoveryMode"];
+  let reasoningRecoveryLimitMs: number | undefined;
   let reasoningRetryUsed = false;
+  // Only accepted child evidence, a staged change or new user guidance
+  // renews the reasoning window. A hint or an inherited read cannot.
+  let reasoningBoundary = 0;
+  let readPressure = { repeated: 0, fresh: 0, batches: 0 };
   let reasonCode: RuntimeV2ChildResult["reasonCode"];
   let recoveryLease: RuntimeV2ChildRecoveryStallLease | null = null;
   let recoveryStalled = false;
   const rejectedClosedActionIdentities = new Set<string>();
   const rejectedClosedObservationFingerprints = new Set<string>();
+  function appendGuidance(notes: string[]) {
+    reasoningBoundary++;
+    reasoningRecoveryLimitMs = undefined;
+    readPressure = { repeated: 0, fresh: 0, batches: 0 };
+    messages.push({ role: "user", content:
+      "Apply these user clarifications within your original assignment. Keep its scope, permissions and acceptance criteria. " +
+      JSON.stringify(notes) });
+    input.ports.logStoreEvent("runtime_v2_subagent_guidance_appended", {
+      turnId: input.job.run.turnId, runId: input.job.run.runId, jobId: input.job.id, count: notes.length,
+    });
+  }
   try {
     while (!input.signal.aborted && Date.now() < deadlineAt) {
+      const notes = input.control.takeGuidance();
+      if (notes) appendGuidance(notes);
       // Retries and citation repair keep this decision's budget. A fresh
       // decision after tool results can adopt a completed parent refresh.
       const ports = decisionPorts ??= withRuntimeV2BudgetSnapshot(input.ports);
@@ -294,9 +223,17 @@ async function runRuntimeV2Child(input: {
           responseMode: "action_or_final",
           retryWithoutReasoning,
           outputRecoveryMode,
+          reasoningRecoveryLimitMs,
+          reasoningBoundary,
+          readPressure: readPressure.batches > 1 && readPressure.repeated >= readPressure.fresh
+            ? readPressure : undefined,
           deadlineAt,
           recoveryOccurrence: recoveryLease?.occurrence || 0,
         });
+        // A citation repair or another action may share the negotiated
+        // transport. Only the actual retry consumes its private allowance.
+        reasoningRecoveryLimitMs = undefined;
+        if (outputRecoveryMode === "lower_reasoning_effort") outputRecoveryMode = "bounded_feedback";
       } catch (error) {
         if (asModelLaneResourceInterruption(error) || classifyProviderRequestFailure(error)?.kind === "rejected") throw error;
         if (
@@ -305,6 +242,7 @@ async function runRuntimeV2Child(input: {
         ) break;
         throw error;
       }
+      input.signal.throwIfAborted();
       const calls = result.toolCalls;
       if (result.diagnostics.length > 0) {
         input.ports.logStoreEvent("runtime_v2_subagent_incomplete_response", {
@@ -327,6 +265,7 @@ async function runRuntimeV2Child(input: {
             reasoningRetryUsed = true;
             retryWithoutReasoning = result.retryWithoutReasoning;
             outputRecoveryMode = result.outputRecoveryMode;
+            reasoningRecoveryLimitMs = result.reasoningRecoveryLimitMs;
             input.ports.logStoreEvent("runtime_v2_subagent_reasoning_retry", {
               turnId: input.job.run.turnId, runId: input.job.run.runId, parentRunId: input.job.parentRunId,
               jobId: input.job.id, transport: retryWithoutReasoning.variant, evidenceCount: evidence.length,
@@ -344,13 +283,21 @@ async function runRuntimeV2Child(input: {
             });
             continue;
           }
-          reasonCode = result.truncationReason === "reasoning_only_timeout"
-            ? "reasoning_timeout" : "output_truncated";
+          reasonCode = result.truncationReason === "reasoning_repetition" ? "reasoning_repetition" :
+            result.truncationReason === "reasoning_only_timeout" ? "reasoning_timeout" : "output_truncated";
         }
         break;
       }
       if (calls.length === 0) {
         const summary = result.visibleText || "";
+        // A clarification that arrived during the final stream still gets
+        // one decision. Do not replay calls, change the scope or reset leases.
+        const pending = input.control.takeGuidance();
+        if (pending) {
+          if (summary.trim()) messages.push(providerAssistantHistory(result) ?? { role: "assistant", content: summary });
+          appendGuidance(pending);
+          continue;
+        }
         try {
           const completed = completedChildResult({
             job: input.job,
@@ -439,9 +386,11 @@ async function runRuntimeV2Child(input: {
           ...(providerToolCallId ? { providerToolCallId } : {}) });
       };
       const parallelReadCount = runtimeV2ParallelReadCount(calls);
+      let repeated = 0, fresh = 0;
       let progressed = false;
       let closedObservationLoopDetected = false;
       for (const call of calls) {
+        input.signal.throwIfAborted();
         if (!acceptedCallIds.has(call.id)) {
           rejectedClosedActionIdentities.add(
             runtimeV2ProviderToolCallIdentity(call),
@@ -461,6 +410,30 @@ async function runRuntimeV2Child(input: {
             : "TOOL_BLOCKED: this action is outside the child's read-only scope. Choose an allowed bounded action or conclude from inherited evidence.");
           continue;
         }
+        // Reuse only exact windows actually delivered to this child. A direct
+        // contract review requires its own observation. A version probe is
+        // never a child citation, a write lease or a fresh progress event.
+        const workspace = ports.context.runWorkspace;
+        if (call.name === "read_file" && workspace && sourceCoverage?.length &&
+            !isRuntimeV2AdvisoryDirectReviewJob(input.job) &&
+            !call.arguments.selector && !call.arguments.__raw) {
+          const source = sourceCoverage.find(item => runtimeV2ProviderReadIsMaterialized(call, [item], workspace));
+          const proof = source && inheritedEvidence.find(item => item.kind === "source" &&
+            item.target === source.target && item.version === source.version);
+          if (source && proof && observedVersions.get(normalizedRuntimeV2SubagentPath(source.target)) === source.version &&
+              await defaultReadWorkspaceFileVersion(source.target, workspace) === source.version) {
+            input.signal.throwIfAborted();
+            repeated++;
+            const label = runtimeV2ParentEvidenceLabel(proof.id);
+            appendToolResult(call.id, `PARENT_EVIDENCE_REUSED: ${label} covers this request in PARENT_CONTEXT_CAPSULE. Cite ${label} for these unchanged lines.`);
+            input.ports.logStoreEvent("runtime_v2_subagent_source_reused", {
+              turnId: input.job.run.turnId, runId: input.job.parentRunId, jobId: input.job.id,
+              target: source.target, sourceVersion: source.version, evidenceId: label,
+            });
+            continue;
+          }
+          input.signal.throwIfAborted();
+        }
         if (MUTATION_CHILD_TOOL_NAMES.has(call.name)) {
           const evidenceId = runtimeV2ChildEvidenceId(
             input.job,
@@ -475,7 +448,7 @@ async function runRuntimeV2Child(input: {
               ports,
               job: input.job,
               call,
-              observedTargets,
+              observedVersions,
               evidenceId,
             });
           } finally {
@@ -505,6 +478,7 @@ async function runRuntimeV2Child(input: {
             }))}`,
           };
           evidence.push(stagedEvidence);
+          reasoningBoundary++;
           fingerprints.add(
             `${stagedEvidence.kind}:${stagedEvidence.target}:${stagedEvidence.version}`,
           );
@@ -587,18 +561,20 @@ async function runRuntimeV2Child(input: {
           const readWindow = call.name === "read_file" ? extractExactReadFileWindow(output) : null;
           const source = readWindow && normalizedRuntimeV2SubagentPath(readWindow.metadata.path) === normalizedRuntimeV2SubagentPath(target)
             ? readWindow.metadata : null;
-          const sourceVersion = input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN
+          const sourceVersion = isRuntimeV2AdvisoryDirectReviewJob(input.job)
             ? source?.contentVersion : null;
           const version = isValidation
             ? runtimeV2ValidationEvidenceVersion(rawOutput)
             : sourceVersion || runtimeV2EvidenceVersion(output);
           const fingerprint = `subagent:${target}:${source?.contentVersion || version || "unversioned"}`;
-          if (call.name === "read_file") {
-            observedTargets.add(normalizedRuntimeV2SubagentPath(target));
-          }
+          if (source?.contentVersion) observedVersions.set(normalizedRuntimeV2SubagentPath(target), source.contentVersion);
           // A file version identifies its bytes, not which ranges the child has seen.
           const isNewEvidence = (source && recordReadWindowCoverage(readCoverage, fingerprint, source)) ||
             !fingerprints.has(fingerprint);
+          if (source) {
+            if (isNewEvidence) fresh++;
+            else repeated++;
+          }
           if (
             runtimeV2ChildClosedObservationLoopDetected({
               fingerprint,
@@ -619,12 +595,15 @@ async function runRuntimeV2Child(input: {
                   kind: sourceVersion ? "source" : "subagent",
                   target,
                   version,
+                  ...(source?.contentVersion && input.job.accessMode === "read" && input.job.scopeKey?.startsWith("model-read:")
+                    ? { childReadVersion: source.contentVersion } : {}),
                 }
               : null;
           if (childEvidence) {
             progressed = true;
             fingerprints.add(fingerprint);
             evidence.push(childEvidence);
+            reasoningBoundary++;
             if (source) input.progress.observeSource(source.path);
             if (call.name === "read_file") sourceEvidenceIds.add(childEvidence.id);
             input.ports.logStoreEvent(
@@ -662,6 +641,11 @@ async function runRuntimeV2Child(input: {
           finishTool();
         }
       }
+      if (calls.some(call => MUTATION_CHILD_TOOL_NAMES.has(call.name) || VALIDATION_CHILD_TOOL_NAMES.has(call.name)) ||
+          (!repeated && progressed)) readPressure = { repeated: 0, fresh: 0, batches: 0 };
+      else if (repeated) readPressure = {
+        repeated: readPressure.repeated + repeated, fresh: readPressure.fresh + fresh, batches: readPressure.batches + 1,
+      };
       if (progressed) {
         reasoningRetryUsed = false;
         retryWithoutReasoning = undefined;
@@ -761,6 +745,7 @@ export async function startRuntimeV2Child(
         ));
       }, Math.max(1, deadlineAt - Date.now()))
     : null;
+  const control = bindSubagentControl(job.run, job.id, controller);
   const progress = beginSubagentLiveProgress(job.run, job.id, parentSignal, input.live.childProgress);
   controller.signal.addEventListener("abort", progress.close, { once: true });
   try {
@@ -769,6 +754,7 @@ export async function startRuntimeV2Child(
       ports: input,
       signal: controller.signal,
       progress,
+      control,
     });
     // The parent's Promise.all and transaction checks still have to finish.
     progress.awaitJoin();
@@ -777,10 +763,11 @@ export async function startRuntimeV2Child(
     progress.close();
     throw error;
   } finally {
+    control.close();
     controller.signal.removeEventListener("abort", progress.close);
     if (timeout) clearTimeout(timeout);
     parentSignal.removeEventListener("abort", abortFromParent);
-    input.live.childAbortControllers.delete(job.id);
+    if (input.live.childAbortControllers.get(job.id) === controller) input.live.childAbortControllers.delete(job.id);
   }
 }
 

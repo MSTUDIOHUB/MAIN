@@ -1,6 +1,7 @@
 import type { AttachedFile } from "./attachments";
 import type { CanvasDraftImage } from "./canvasDraftImages";
 import { availableInput, isLocalNode, type InputPort, type LocalNode } from "./canvasCompute";
+import { isHouseView, modelInput, type ModelNode, type ModelPort } from "./canvasModelNodes";
 
 export interface CanvasDraftRequest {
   id: string;
@@ -154,6 +155,7 @@ export interface CanvasToolNode extends CanvasNodeBase {
 
 export type CanvasNode =
   | LocalNode
+  | ModelNode
   | CanvasNoteNode
   | CanvasFileNode
   | CanvasTableNode
@@ -166,11 +168,11 @@ export interface CanvasEdge {
   source: string;
   target: string;
   /** Stable socket identity for local calculations, independent of node position. */
-  targetHandle?: InputPort;
+  targetHandle?: InputPort | ModelPort;
 }
 
 export interface CanvasBoard {
-  schemaVersion: 1 | 2 | 3 | 4;
+  schemaVersion: 1 | 2 | 3 | 4 | 5;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   /** Illustrations may contain cycles. Never used for data flow or execution. */
@@ -239,7 +241,8 @@ export function normalizeCanvasBoard(board: CanvasBoard): CanvasBoard {
     }
     return node;
   });
-  const schemaVersion = board.schemaVersion === 4 || nodes.some(n => n.kind === "structure") ? 4
+  const schemaVersion = board.schemaVersion === 5 || nodes.some(n => n.kind === "model3d") ? 5
+    : board.schemaVersion === 4 || nodes.some(n => n.kind === "structure") ? 4
     : board.schemaVersion === 3 || nodes.some(isLocalNode) ? 3 : 2;
   if (board.schemaVersion === schemaVersion && !nodesChanged && Array.isArray(board.edges) && viewportOk) return board;
   const ids = new Set(nodes.map(node => node.id));
@@ -309,6 +312,10 @@ function resolveConnection(board: CanvasBoard, sourceId: string, targetId: strin
   const source = board.nodes.find(node => node.id === sourceId);
   const target = board.nodes.find(node => node.id === targetId);
   if (!source || !target || wouldCreateCanvasCycle(board, sourceId, targetId)) return null;
+  if (target.kind === "model3d") {
+    const targetHandle = modelInput(board, source, target, port);
+    return targetHandle ? { source: sourceId, target: targetId, targetHandle } : null;
+  }
   if (isLocalNode(target)) {
     const targetHandle = availableInput(board, source, target, port);
     return targetHandle ? { source: sourceId, target: targetId, targetHandle } : null;
@@ -376,7 +383,18 @@ export function canConnectCanvasNodes(board: CanvasBoard, sourceId: string, targ
 
 export function addCanvasEdge(board: CanvasBoard, sourceId: string, targetId: string, port?: string | null): CanvasBoard {
   const edge = resolveConnection(board, sourceId, targetId, port);
-  return edge ? { ...board, edges: [...board.edges, { id: createCanvasNodeId(), ...edge }] } : board;
+  if (!edge) return board;
+  const handle = edge.targetHandle;
+  if (isHouseView(handle)) {
+    const node = board.nodes.find(n => n.id === targetId);
+    if (node?.kind === "model3d" && node.alignment?.[handle]) {
+      // Corners on a disconnected photo do not belong to its replacement.
+      const alignment = { ...node.alignment };
+      delete alignment[handle];
+      board = updateCanvasNode(board, targetId, { alignment });
+    }
+  }
+  return { ...board, edges: [...board.edges, { id: createCanvasNodeId(), ...edge }] };
 }
 
 /** Connects every valid source to the target; invalid or duplicate links are skipped. */
@@ -444,7 +462,7 @@ export function duplicateCanvasNode(board: CanvasBoard, nodeId: string): { board
   const id = createCanvasNodeId();
   const base = { ...node, id, x: node.x + 32, y: node.y + 32 };
   let copy: CanvasNode = base;
-  if (base.kind === "note" || isLocalNode(base)) {
+  if (base.kind === "note" || base.kind === "model3d" || isLocalNode(base)) {
     const { source: _source, ...rest } = base;
     copy = rest;
   } else if (base.kind === "table") {
@@ -476,6 +494,7 @@ export function updateCanvasNode(
     | Partial<CanvasAssetNode>
     | Partial<CanvasFileNode>
     | Partial<LocalNode>
+    | Partial<ModelNode>
     | Partial<CanvasToolNode>,
 ): CanvasBoard {
   const index = board.nodes.findIndex(node => node.id === nodeId);

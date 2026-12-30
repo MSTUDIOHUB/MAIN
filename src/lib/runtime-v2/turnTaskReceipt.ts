@@ -1,9 +1,10 @@
 import { taskSourceIndex, verifiedNoChange } from "./turnTaskTargets";
+import { correctedInspectionTasks } from "./inspectionTargetCorrection";
 import type { TurnAggregateV1 } from "./aggregate";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets, scheduledCommandsByKey, normalizeContractTarget, RUNTIME_V2_CONTRACT_LIMITS } from "./executionContract";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "./fileIdentity";
-import { commandContainsFiniteValidator, normalizeValidationWorkspaceCwd } from "../validationContract";
+import { commandContainsFiniteValidator, normalizeValidationReceiptPath, normalizeValidationWorkspaceCwd } from "../validationContract";
 export const UPDATE_RUNTIME_V2_TASKS_TOOL_NAME = "update_tasks" as const;
 export const RUNTIME_V2_TURN_TASKS_RECEIPT_SCHEMA_VERSION = "runtime-v2-turn-tasks.v1" as const;
 
@@ -41,8 +42,50 @@ function normalizeTaskStatus(raw: unknown): RuntimeV2TurnTaskStatus | null {
   return null;
 }
 
+function normalizeChecklistPathEntries(
+  rawPaths: unknown,
+  options: { readonly kind: unknown; readonly workspaceRoot?: string },
+): { ok: true; paths: string[] } | { ok: false } {
+  if (!Array.isArray(rawPaths) || rawPaths.length > RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems) {
+    return { ok: false };
+  }
+  const paths: string[] = [];
+  for (const entry of rawPaths) {
+    if (typeof entry !== "string" || entry.length > RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars) {
+      return { ok: false };
+    }
+    const trimmed = entry.trim().replace(/\\/g, "/");
+    if (!trimmed || trimmed === "." || trimmed.split("/").includes("..")) {
+      return { ok: false };
+    }
+    const trailingSlash = /[\\/]\s*$/.test(entry);
+    const rel = normalizeContractTarget(trimmed);
+    if (rel) {
+      paths.push(trailingSlash ? `${rel}/` : rel);
+      continue;
+    }
+    if (/^(?:\/|[A-Za-z]:\/|\/\/)/.test(trimmed)) {
+      const workspaceRel = options.workspaceRoot
+        ? normalizeValidationWorkspaceCwd(trimmed, options.workspaceRoot)
+        : null;
+      if (workspaceRel && workspaceRel !== ".") {
+        paths.push(trailingSlash ? `${workspaceRel}/` : workspaceRel);
+        continue;
+      }
+      // Clean external absolute paths on non-change steps are outside workspace
+      // authority; omit them rather than blocking the checklist and batch siblings.
+      if (options.kind !== "change" && normalizeValidationReceiptPath(trimmed) !== null) {
+        continue;
+      }
+    }
+    return { ok: false };
+  }
+  return { ok: true, paths };
+}
+
 export function validateRuntimeV2TurnTasksSubmission(
   args: Readonly<Record<string, unknown>>,
+  options: { readonly workspaceRoot?: string } = {},
 ): { ok: true; tasks: RuntimeV2TurnTaskItem[] } | { ok: false; message: string } {
   const rawTasks = args?.tasks;
   if (!Array.isArray(rawTasks) || rawTasks.length < 1 || rawTasks.length > 10) {
@@ -78,26 +121,31 @@ export function validateRuntimeV2TurnTasksSubmission(
     }
     const id = String(record.id ?? "").trim().slice(0, 80) || `task-${idx + 1}`;
     if (tasks.some(task => task.id === id)) return { ok: false, message: "Task IDs must be unique." };
+    const dependencies = record.depends_on;
+    if (dependencies !== undefined && (!Array.isArray(dependencies) ||
+        dependencies.some(key => !tasks.some(t => t.id === key)))) {
+      return { ok: false, message: "depends_on must reference earlier checklist IDs. List prerequisites first." };
+    }
     const kind = record.kind;
     if (kind !== undefined && kind !== "inspect" && kind !== "change" && kind !== "compile" && kind !== "verify") {
       return { ok: false, message: `Task at index ${idx} has an invalid kind.` };
     }
-    const validPaths = (paths: unknown): paths is string[] => Array.isArray(paths) &&
-      paths.length <= RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems &&
-      paths.every(path => typeof path === "string" && path.length <= RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars && !!normalizeContractTarget(path));
-    const targets = record.targets === undefined ? [] : record.targets;
-    const directories = record.directories === undefined ? [] : record.directories;
-    const validTargets = validPaths(targets);
-    if (!validTargets || !validPaths(directories)) {
-      const field = validTargets ? "directories" : "targets";
+    const rawTargets = record.targets === undefined ? [] : record.targets;
+    const rawDirectories = record.directories === undefined ? [] : record.directories;
+    const normalizedTargets = normalizeChecklistPathEntries(rawTargets, { kind, workspaceRoot: options.workspaceRoot });
+    const normalizedDirectories = normalizeChecklistPathEntries(rawDirectories, { kind, workspaceRoot: options.workspaceRoot });
+    if (!normalizedTargets.ok || !normalizedDirectories.ok) {
+      const field = normalizedTargets.ok ? "directories" : "targets";
       return { ok: false, message: `tasks[${idx}].${field} needs workspace-relative paths (no absolute paths, '.' or '..'). Omit paths for external work. Only kind=inspect accepts directories. For changes use exact files in targets.` };
     }
+    const targets = normalizedTargets.paths;
+    const directories = normalizedDirectories.paths;
     if (directories.length && kind !== "inspect") {
       return { ok: false, message: `tasks[${idx}].directories requires kind=inspect. Omit directories for this step and use targets for known workspace-relative files.` };
     }
     const reason = typeof record.reason === "string" ? stripTaskMarkdown(record.reason).slice(0, 360) : "";
     if (status === "no_change" && (kind !== "change" || !reason || !targets.length)) {
-      return { ok: false, message: "no_change needs a change task with inspected file targets and a reason." };
+      return { ok: false, message: `tasks[${idx}]: no_change needs kind=change, inspected file targets and a reason. For a read-only check, use kind=inspect and status=completed with its targets.` };
     }
     const files = new Set<string>();
     const scopes = new Set(directories.map(path => normalizeContractTarget(path)));
@@ -106,26 +154,34 @@ export function validateRuntimeV2TurnTasksSubmission(
       else files.add(normalizeContractTarget(path));
     }
     if ([...scopes].some(path => files.has(path))) return { ok: false, message: "A file and directory cannot share the same path." };
-    const command = typeof record.command === "string" ? record.command.trim() : "";
-    if (record.command !== undefined && (!command || command.length > RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars)) {
-      return { ok: false, message: `Task at index ${idx} requires a non-empty command within the length limit.` };
-    }
     const ids = record.evidence_ids ?? record.evidenceIds;
-    if (ids !== undefined && (command || kind === "change" || kind === "inspect" ||
-        !Array.isArray(ids) || ids.length < 1 || ids.length > 12 ||
-        ids.some(id => typeof id !== "string" || !/^E[1-9]\d{0,9}$/.test(id)) || new Set(ids).size !== ids.length)) {
-      return { ok: false, message: "Use distinct run_command evidence_ids for a command step, without command or cwd." };
+    // Valid receipt links already identify the executed command. A redundant
+    // command or cwd beside them is display-only, so drop it instead of
+    // rejecting the whole checklist.
+    if (ids !== undefined) {
+      if (kind === "change" || kind === "inspect") {
+        return { ok: false, message: `tasks[${idx}] (${id}): evidence_ids is only allowed for command, compile or verify steps.` };
+      }
+      if (!Array.isArray(ids) || ids.length < 1 || ids.length > 12 ||
+          ids.some(item => typeof item !== "string" || !/^E[1-9]\d{0,9}$/.test(item)) || new Set(ids).size !== ids.length) {
+        return { ok: false, message: `tasks[${idx}] (${id}): evidence_ids must contain 1 to 12 distinct run_command receipt IDs such as E1.` };
+      }
+    }
+    const command = ids !== undefined ? "" : typeof record.command === "string" ? record.command.trim() : "";
+    if (ids === undefined && record.command !== undefined && (!command || command.length > RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars)) {
+      return { ok: false, message: `tasks[${idx}] (${id}): command must be non-empty and within the length limit.` };
     }
     const cwd = normalizeValidationWorkspaceCwd(record.cwd);
-    if (record.cwd !== undefined && (!command || !cwd || typeof record.cwd !== "string" ||
+    if (ids === undefined && record.cwd !== undefined && (!command || !cwd || typeof record.cwd !== "string" ||
         record.cwd.length > RUNTIME_V2_CONTRACT_LIMITS.validationCwdMaxChars)) {
-      return { ok: false, message: `Task at index ${idx} needs a command and workspace-relative cwd.` };
+      return { ok: false, message: `tasks[${idx}] (${id}): cwd needs a command and a workspace-relative path.` };
     }
     tasks.push({
       id,
       title: rawTitle.slice(0, 180),
       status,
       ...(kind ? { kind } : {}),
+      ...(Array.isArray(dependencies) && dependencies.length ? { depends_on: [...new Set<string>(dependencies)] } : {}),
       ...(files.size ? { targets: [...files] } : {}),
       ...(scopes.size ? { directories: [...scopes] } : {}),
       ...(reason && ["blocked", "failed", "skipped", "no_change"].includes(status) ? { reason } : {}),
@@ -139,8 +195,9 @@ export function validateRuntimeV2TurnTasksSubmission(
 
 export function executeUpdateTurnTasksReceiptJson(
   args: Readonly<Record<string, unknown>>,
+  options: { readonly workspaceRoot?: string } = {},
 ): string {
-  const res = validateRuntimeV2TurnTasksSubmission(args);
+  const res = validateRuntimeV2TurnTasksSubmission(args, options);
   if (!res.ok) throw new Error(res.message);
   return JSON.stringify({
     status: "tasks_updated",
@@ -191,10 +248,18 @@ export function* turnTaskReceipts(
         if (untyped.length && aggregate.strategy === "execute") {
           const changed = new Set(runtimeV2DeliveredWorkspacePaths(aggregate)
             .map(path => normalizeRuntimeV2FileIdentity(path, aggregate.turn.workspaceKey)));
-          if (untyped.some(t => t.targets!.some(path => changed.has(path)))) {
+          const edited = (task: RuntimeV2TurnTaskItem) => task.targets!.some(path => changed.has(path));
+          if (untyped.some(edited)) {
+            // Earlier checklists may mix the parent's edits with assigned
+            // investigations. Only attribute an untyped sibling to a read
+            // when a child delivered evidence and every target is covered.
+            const sources = taskSourceIndex(aggregate);
             for (const item of untyped) {
-              const index = tasks.indexOf(item);
-              tasks[index] = { ...item, kind: "change" };
+              const files = item.targets!.map(path => normalizeRuntimeV2FileIdentity(path, aggregate.turn.workspaceKey) ?? "");
+              const readOnly = !edited(item) && (item.status === "completed" || item.status === "in_progress") &&
+                files.some(path => sources.reportedReads.has(path)) &&
+                files.every(path => sources.currentRunReads.has(path) || sources.reportedReads.has(path));
+              tasks[tasks.indexOf(item)] = { ...item, kind: readOnly ? "inspect" : "change" };
             }
           }
         }
@@ -204,9 +269,25 @@ export function* turnTaskReceipts(
   }
 }
 
-export function latestTurnTaskReceipt(aggregate: TurnAggregateV1 | null | undefined) {
-  for (const list of turnTaskReceipts(aggregate)) return list;
+function projectLatestReceipt(aggregate: TurnAggregateV1) {
+  for (const list of turnTaskReceipts(aggregate)) {
+    const tasks = correctedInspectionTasks(aggregate, list);
+    return tasks === list.tasks ? list : { ...list, tasks };
+  }
   return null;
+}
+
+// Progress, context and dispatch often query the same immutable ledger.
+const receiptByLedger = new WeakMap<TurnAggregateV1["events"], {
+  state: TurnAggregateV1; list: ReturnType<typeof projectLatestReceipt>;
+}>();
+export function latestTurnTaskReceipt(aggregate: TurnAggregateV1 | null | undefined) {
+  if (!aggregate) return null;
+  const cached = receiptByLedger.get(aggregate.events);
+  if (cached?.state === aggregate) return cached.list;
+  const list = projectLatestReceipt(aggregate);
+  receiptByLedger.set(aggregate.events, { state: aggregate, list });
+  return list;
 }
 
 export function deriveExplicitRuntimeV2TurnTasks(

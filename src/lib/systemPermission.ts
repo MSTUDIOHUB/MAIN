@@ -9,6 +9,10 @@ const locations = {
 
 export type SystemPermissionArea = keyof typeof locations;
 
+// Native sends a cumulative update every four seconds. Never extend a
+// displayed or operational pause indefinitely if the channel disconnects.
+export const PERMISSION_HEARTBEAT_GRACE_MS = 12_000;
+
 export interface SystemPermissionUpdate {
   readonly waitingFor: SystemPermissionArea | null;
   readonly pausedMs: number;
@@ -30,10 +34,10 @@ export function systemPermissionCopy(area: SystemPermissionArea, language: "zh" 
   return language === "zh"
     ? {
         title: area === "other" ? "等待 macOS 授权" : "等待 Mac 授权 · " + location[0],
-        detail: "请在 Mac 上查看系统弹窗。已暂停重试，允许后自动继续。",
+        detail: "请在 Mac 上处理系统弹窗。计时和重试已暂停，允许后自动继续。",
       }
     : {
         title: area === "other" ? "Waiting for macOS permission" : "Mac permission needed · " + location[1],
-        detail: "Check the prompt on your Mac. Retries are paused. Work continues automatically once allowed.",
+        detail: "Check the prompt on your Mac. The timer and retries are paused. Work continues automatically once allowed.",
       };
 }

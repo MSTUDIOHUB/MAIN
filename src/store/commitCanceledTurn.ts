@@ -6,6 +6,7 @@ import {
 import type { HarnessRunMarker } from "../lib/harnessCrashTelemetry";
 import type { ProjectSessionSaveOptions } from "../lib/projectSessionMutationCoordinator";
 import { projectRuntimeV2CanceledTurn } from "./runtimeV2/cancelProjection";
+import type { PendingPermissionWait } from "../lib/runtime-v2/turnTiming";
 import type {
   SubmitOwnerScopedRuntimeProjectionInput,
   SubmitOwnerScopedRuntimePublicationResult,
@@ -24,6 +25,7 @@ export interface CommitCanceledTurnInput<
   reason: string;
   message: string;
   controlPlaneFence: CanceledTurnControlPlaneFence;
+  canceledPermissionWait?: PendingPermissionWait;
   nextTaskId: () => number;
   sessionGet: () => TState;
   getSessionRevisionToken: () => unknown;
@@ -109,6 +111,7 @@ export async function commitCanceledTurn<TState extends CanceledTurnProjectionSt
     if (legacy.disposition === "ownership_lost") return legacy;
     const projection = await projectRuntimeV2CanceledTurn({
       state, sessionKey: input.sessionKey, turnId: input.turnId,
+      canceledPermissionWait: input.canceledPermissionWait,
       runId: legacy.cancellationRunId, parentRunId: input.parentRunId,
       reason: input.reason, message: input.message, nextTaskId: input.nextTaskId,
       nowMs: input.nowMs || Date.now, log: input.log,

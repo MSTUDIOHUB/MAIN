@@ -48,9 +48,11 @@ export function buildRuntimeV2ChildOutputRecoveryPrompt(input: {
   readonly taskKind?: RuntimeV2SubagentJob["taskKind"];
   readonly evidenceCount: number;
   readonly inheritedEvidenceCount: number;
-  readonly truncationReason?: "reasoning_only_timeout" | "reasoning_char_limit" | "output_limit";
+  readonly truncationReason?: import("./executionSubagentProvider").RuntimeV2ChildStepResult["truncationReason"];
 }): string {
-  const head = "CHILD_OUTPUT_LIMIT: The previous decision exhausted its output before returning an answer or action.";
+  const head = input.truncationReason === "reasoning_repetition"
+    ? "CHILD_REASONING_REPETITION: Repeated reasoning produced no action. Use the retained facts and avoid repeating the analysis."
+    : "CHILD_OUTPUT_LIMIT: The previous decision exhausted its output before returning an answer or action.";
   if (input.evidenceCount === 0) {
     return [
       head,

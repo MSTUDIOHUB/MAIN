@@ -3,6 +3,7 @@ import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import {
   streamChatCompletion,
   type OpenAiToolChoice,
+  type StreamRequestOptions,
   type StreamResult,
   type StreamSettings,
 } from "../../lib/streaming";
@@ -15,6 +16,15 @@ import {
 } from "./executionContext";
 import { buildRuntimeV2TruncationRecoveryFeedback } from "./executionProviderRequestPolicy";
 import type { createRuntimeV2WireCallbacks } from "./executionProviderStream";
+import type { createReasoningOnlyBudget } from "./adaptiveReasoning";
+
+export function isPrivateReasoningTruncation(result: StreamResult): boolean {
+  return (!!result.reasoningContent?.trim() || result.clientStopReason === "reasoning_only_timeout" ||
+    result.clientStopReason === "reasoning_char_limit" || result.clientStopReason === "reasoning_repetition") &&
+    !result.toolCalls.length && !result.protocolActualToolCalls?.length &&
+    result.streamDiagnostics?.firstToolElapsedMs == null &&
+    !(result.actionableContent || result.semanticContent || result.content).trim();
+}
 
 export async function runRuntimeV2ReasoningTruncationRetry(input: {
   readonly result: StreamResult;
@@ -29,6 +39,11 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
   readonly effectiveToolChoice: OpenAiToolChoice | null;
   readonly visualOptions: Record<string, unknown>;
   readonly timeoutMs?: number;
+  readonly repetitionScope?: StreamRequestOptions["reasoningRepetitionScope"];
+  readonly retryEffort?: StreamSettings["localReasoningEffort"];
+  readonly retryReasoningBudget?: (
+    effort: StreamSettings["localReasoningEffort"],
+  ) => ReturnType<typeof createReasoningOnlyBudget> | undefined;
   readonly reasoningOnlyCharLimit?: number | null;
   readonly actionOnlyCharLimit?: number;
   readonly omitMaxTokens: boolean;
@@ -43,12 +58,16 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
   readonly rebuildRetryMessages: (startIndex: number) => AgentMessage[];
   readonly wireCallbacks: ReturnType<typeof createRuntimeV2WireCallbacks>;
 }): Promise<{ readonly result: StreamResult; readonly carryReasoningFallback: boolean }> {
-  const { result, live, ports, command, activity } = input;
+  const { result, live, ports, command, activity, retryReasoningBudget } = input;
+  input.signal.throwIfAborted();
   activity.preparing();
   const partialToolCall = result.streamDiagnostics?.firstToolElapsedMs != null;
-  const reasoningOnly = (!!result.reasoningContent?.trim() || result.clientStopReason === "reasoning_only_timeout" ||
-    result.clientStopReason === "reasoning_char_limit") && !partialToolCall &&
-    !(result.actionableContent || result.semanticContent || result.content).trim();
+  const reasoningOnly = isPrivateReasoningTruncation(result);
+  const retryEffort = reasoningOnly && result.clientStopReason === "reasoning_only_timeout"
+    ? input.retryEffort : undefined;
+  const settings: StreamSettings = input.reasoningToggle ? { ...input.requestSettings, reasoningRequest: "off" }
+    : retryEffort ? { ...input.requestSettings, localReasoningEffort: retryEffort } : input.requestSettings;
+  const retryBudget = retryReasoningBudget?.(settings.localReasoningEffort);
   if (reasoningOnly && input.reasoningToggle && live.reasoningObservationScope) {
     live.consecutiveReasoningTruncations += 1;
   } else {
@@ -69,41 +88,37 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
       finishReason: result.finishReason,
       stopSource: result.clientStopReason ? "client_guard" : "provider",
       clientStopReason: result.clientStopReason || null,
-      reasoningChars: result.reasoningContent?.length || 0,
+      reasoningChars: result.streamDiagnostics?.reasoningChars ?? result.reasoningContent?.length ?? 0,
+      ...(result.reasoningRepetition && { reasoningRepetition: result.reasoningRepetition }),
       actionChars: result.actionableContent?.length || result.semanticContent?.length || result.content.length,
       truncationKind: partialToolCall ? "incomplete_tool_call"
         : reasoningOnly
           ? "reasoning_without_action"
           : "visible_prose_without_action",
-      recovery: input.reasoningToggle
-        ? "provider_reasoning_toggle_off"
-        : "bounded_structured_action_feedback",
+      recovery: input.reasoningToggle ? "provider_reasoning_toggle_off"
+        : retryEffort ? "lower_reasoning_effort" : "bounded_structured_action_feedback",
+      ...(retryEffort ? { retryEffort } : {}),
       inputTokens: result.usage?.inputTokens ?? null,
       outputTokens: result.usage?.outputTokens ?? null,
     },
   );
-  const truncatedVisibleText = result.semanticContent || input.streamedText;
+  const truncatedVisibleText = reasoningOnly ? "" : result.semanticContent || input.streamedText;
   const recoveryRequiresAction = !input.toolsClosed && (input.structuredActionRequired || !input.canConcludeWithProse && !input.canReportPartial);
   const recoveryHistoryStart = live.messages.length;
   appendRuntimeV2ProviderFeedbackHistory(live, {
     visibleText: truncatedVisibleText,
-    code: "output_truncated",
+    code: result.clientStopReason === "reasoning_repetition" ? "reasoning_repetition" : "output_truncated",
     feedback: buildRuntimeV2TruncationRecoveryFeedback({
       recoveryRequiresAction,
       clientStopReason: result.clientStopReason,
       toolsClosed: input.toolsClosed,
+      preserveReasoning: !input.reasoningToggle,
     }),
   });
   const recoveryMessages = input.rebuildRetryMessages(recoveryHistoryStart);
   const retryResult = await streamChatCompletion(
     recoveryMessages,
-    input.reasoningToggle
-      ? {
-          ...input.requestSettings,
-          reasoningRequest: "off",
-          preserveAssistantReasoning: false,
-        }
-      : input.requestSettings,
+    settings,
     input.wireCallbacks("reasoning_retry"),
     input.signal,
     input.wireTools,
@@ -113,6 +128,8 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
       ...(input.effectiveToolChoice ? { toolChoice: input.effectiveToolChoice } : {}),
       ...input.visualOptions,
       timeoutMs: input.timeoutMs,
+      ...(input.repetitionScope && { reasoningRepetitionScope: input.repetitionScope }),
+      ...retryBudget?.options,
       contextOwnership: "caller",
       reasoningOnlyCharLimit: input.reasoningOnlyCharLimit,
       actionOnlyCharLimit:

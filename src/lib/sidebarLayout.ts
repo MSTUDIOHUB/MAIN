@@ -1,3 +1,13 @@
+export const DEFAULT_SIDEBAR_FONT_SIZE = 15;
+export const MIN_SIDEBAR_FONT_SIZE = 12;
+export const MAX_SIDEBAR_FONT_SIZE = 20;
+
+export function normalizeSidebarFontSize(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(MAX_SIDEBAR_FONT_SIZE, Math.max(MIN_SIDEBAR_FONT_SIZE, Math.round(value)))
+    : DEFAULT_SIDEBAR_FONT_SIZE;
+}
+
 export const SIDEBAR_CHAT_HEIGHT_STORAGE_KEY = "main.sidebar.chatSectionHeight";
 export const DEFAULT_SIDEBAR_CHAT_HEIGHT = 220;
 export const MIN_SIDEBAR_CHAT_HEIGHT = 96;

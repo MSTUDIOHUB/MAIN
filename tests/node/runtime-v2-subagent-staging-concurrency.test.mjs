@@ -84,7 +84,7 @@ test("implement child stages multiple write_file targets and apply_patch Add Fil
     ports,
     job,
     call: { id: "c1", name: "write_file", arguments: { path: "Assets/Pool/A.cs", content: "public class A {}\n" } },
-    observedTargets: new Set(),
+    observedVersions: new Map(),
     evidenceId: "ev-a",
   });
   assert.equal(stageA.allowed, true);
@@ -102,7 +102,7 @@ test("implement child stages multiple write_file targets and apply_patch Add Fil
     ports,
     job,
     call: { id: "c2", name: "apply_patch", arguments: { patch: patchB } },
-    observedTargets: new Set(),
+    observedVersions: new Map(),
     evidenceId: "ev-b",
   });
   assert.equal(stageB.allowed, true);
@@ -118,7 +118,7 @@ test("implement child stages multiple write_file targets and apply_patch Add Fil
       name: "apply_patch",
       arguments: { patch: "*** Begin Patch\n*** Add File: Assets/Pool/AlreadyHere.cs\n+oops\n*** End Patch" },
     },
-    observedTargets: new Set(),
+    observedVersions: new Map(),
     evidenceId: "ev-dup",
   });
   assert.equal(stageExisting.allowed, false);
@@ -135,7 +135,7 @@ test("implement child stages multiple write_file targets and apply_patch Add Fil
         patch: "*** Begin Patch\n*** Add File: Assets/Pool/C.cs\n+class C {}\n*** Update File: Assets/Pool/AlreadyHere.cs\n@@\n-// existing\n+// changed\n*** End Patch",
       },
     },
-    observedTargets: new Set(),
+    observedVersions: new Map(),
     evidenceId: "ev-mixed",
   });
   assert.equal(stageMixed.allowed, false);
@@ -152,6 +152,7 @@ test("two-phase atomic join commit preserves externally created/modified files a
   fs.mkdirSync(path.join(workspace, "Assets/Core"), { recursive: true });
   const written = [];
   let failReadback = false;
+  const reads = [];
 
   const load = createTsModuleLoader({
     "../../lib/ipc": {
@@ -171,6 +172,7 @@ test("two-phase atomic join commit preserves externally created/modified files a
           written.push(args.path);
           return JSON.stringify({ success: true });
         }
+        if (name === "read_file") reads.push(args.path);
         if (name === "read_file" && failReadback && written.includes(args.path)) throw Error("readback unavailable");
         if (name === "read_file") return fs.readFileSync(path.join(workspace, args.path), "utf8");
         if (name === "write_file") {
@@ -262,12 +264,12 @@ test("two-phase atomic join commit preserves externally created/modified files a
   const s1 = await stageRuntimeV2ChildMutation({
     ports, job,
     call: { id: "c1", name: "write_file", arguments: { path: "Assets/Core/One.cs", content: "class One {}\n" } },
-    observedTargets: new Set(), evidenceId: "ev-1",
+    observedVersions: new Map(), evidenceId: "ev-1",
   });
   const s2 = await stageRuntimeV2ChildMutation({
     ports, job,
     call: { id: "c2", name: "write_file", arguments: { path: "Assets/Core/Two.cs", content: "class Two {}\n" } },
-    observedTargets: new Set(), evidenceId: "ev-2",
+    observedVersions: new Map(), evidenceId: "ev-2",
   });
   assert.equal(s1.allowed && s2.allowed, true);
 
@@ -317,19 +319,33 @@ test("two-phase atomic join commit preserves externally created/modified files a
     implementationOperation: "modify",
     allowedPaths: ["Assets/Core/M1.cs", "Assets/Core/M2.cs"],
   };
+  const observedVersions = new Map([
+    ["Assets/Core/M1.cs", sha256Hex("class M1 {}\n")],
+    ["Assets/Core/M2.cs", "sha256-" + sha256Hex("class M2 {}\n")],
+  ]);
+  const rejected = async observations => stageRuntimeV2ChildMutation({
+    ports, job: modJob, observedVersions: observations, evidenceId: "stale",
+    call: { id: "stale", name: "replace_in_file", arguments: { path: "Assets/Core/M1.cs",
+      diff: "<<<<<<< SEARCH\nclass M1 {}\n=======\nclass M1 { int v = 1; }\n>>>>>>> REPLACE" } },
+  });
+  assert.match((await rejected(new Map([["Assets/Core", observedVersions.get("Assets/Core/M1.cs")]]))).message, /exact current source/);
+  assert.match((await rejected(new Map([["Assets/Core/M1.cs", sha256Hex("stale")]]))).message, /changed after observation/);
+  reads.length = 0;
   const m1Stage = await stageRuntimeV2ChildMutation({
     ports, job: modJob,
     call: { id: "m1", name: "replace_in_file", arguments: { path: "Assets/Core/M1.cs", diff: "<<<<<<< SEARCH\nclass M1 {}\n=======\nclass M1 { int v = 1; }\n>>>>>>> REPLACE" } },
-    observedTargets: new Set(["Assets/Core/M1.cs", "Assets/Core/M2.cs"]),
+    observedVersions,
     evidenceId: "ev-m1",
   });
   const m2Stage = await stageRuntimeV2ChildMutation({
     ports, job: modJob,
     call: { id: "m2", name: "replace_in_file", arguments: { path: "Assets/Core/M2.cs", diff: "<<<<<<< SEARCH\nclass M2 {}\n=======\nclass M2 { int v = 2; }\n>>>>>>> REPLACE" } },
-    observedTargets: new Set(["Assets/Core/M1.cs", "Assets/Core/M2.cs"]),
+    observedVersions,
     evidenceId: "ev-m2",
   });
   assert.equal(m1Stage.allowed && m2Stage.allowed, true);
+  assert.deepEqual(reads, modJob.allowedPaths, "staging reuses the verified source for preflight");
+  reads.length = 0;
   // External edit alters M2.cs before join
   fs.writeFileSync(path.join(workspace, "Assets/Core/M2.cs"), "// external edit to M2\n");
   const modCommit = await commitRuntimeV2StagedChildBatch({
@@ -339,6 +355,7 @@ test("two-phase atomic join commit preserves externally created/modified files a
     stagedList: [m1Stage.staged, m2Stage.staged],
   });
   assert.equal(modCommit.committed, false);
+  assert.deepEqual(reads, modJob.allowedPaths, "join reads only the current version of each target");
   assert.match(modCommit.message, /changed externally before child join/i);
   assert.equal(fs.readFileSync(path.join(workspace, "Assets/Core/M1.cs"), "utf8"), "class M1 {}\n");
   assert.equal(fs.readFileSync(path.join(workspace, "Assets/Core/M2.cs"), "utf8"), "// external edit to M2\n");

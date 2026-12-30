@@ -237,7 +237,7 @@ test("permissive user wording does not downgrade the captured Composer collabora
   assert.equal(draft.turnInputContextSignals.subagentRequirement, "optional");
 });
 
-test("an active session batch isolates the coordinator from the toggle, raw text and prior plan preferences", () => {
+test("historical member records cannot override the admitted preference or an explicit user request", () => {
   const turn = conversationTurn({ blockIds: [41], collaboration: { state: "active", assignments: [] } });
   const checkpoint = admittedCheckpoint(turn.id, {
     imageParts: 0, mentionedFilePaths: ["theme.ts"], attachedFilePaths: [],
@@ -253,8 +253,8 @@ test("an active session batch isolates the coordinator from the toggle, raw text
         turnRuntimeCheckpoints: reuseCurrentTurn ? { [turn.id]: checkpoint } : {} }),
     }));
     assert.equal(draft.turnId, turn.id);
-    assert.equal(draft.turnInputContextSignals.subagentPreference, "unspecified");
-    assert.equal(draft.turnInputContextSignals.subagentRequirement, "optional");
+    assert.equal(draft.turnInputContextSignals.subagentPreference, "preferred");
+    assert.equal(draft.turnInputContextSignals.subagentRequirement, "required");
     if (reuseCurrentTurn) assert.deepEqual(draft.turnInputContextSignals.mentionedFilePaths, ["theme.ts"]);
   }
   assert.equal(checkpoint.input.admittedUserContext.subagentRequirement, "required");

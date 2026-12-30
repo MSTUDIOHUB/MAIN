@@ -1,5 +1,5 @@
 import { compactDebugString } from "../../lib/debugLog";
-import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
+import { analyzeValidationCommand, normalizeValidationWorkspaceCwd, type ValidationCommandAnalysis } from "../../lib/validationContract";
 import { shellPermissionPreflight } from "../../lib/ipc";
 import { shellInputCorrection } from "../../lib/workspaceToolFailure";
 import type { RuntimeV2ExecutionContractValidation } from "../../lib/runtime-v2/executionContract";
@@ -67,15 +67,24 @@ export async function preflightRuntimeV2ContractValidators(
 /** Validation execution requires a finite acceptance contract. Ordinary
  * shell actions use their own authorization path and cannot discharge this
  * validation debt merely because their process exits successfully. */
-export function validationCommandFixHint(rejectionReason: string): string {
+export function validationCommandFixHint(rejectionReason: string, analysis?: ValidationCommandAnalysis): string {
   switch (rejectionReason) {
     case "pipeline_exit_status_ambiguous":
       return "管道（如 | tail、| head）会掩盖真实退出码，本次结果未计入有效验收。请去掉管道直接运行检查命令（MAIN 会自动截断长输出并保留完整日志供按需查阅）。";
     case "non_fail_fast_connector":
       return "分开运行检查或用 && 串联，让失败及时返回。";
     case "unbounded_command_segment":
-    case "no_validation_segment":
+    case "no_validation_segment": {
+      const validators = analysis?.segments.filter(segment => segment.role === "validator").map(segment => segment.command.trim()).filter(Boolean) || [];
+      const unknowns = analysis?.segments.filter(segment => segment.role === "unknown").map(segment => segment.command.trim()).filter(Boolean) || [];
+      if (validators.length > 0 && unknowns.length > 0) {
+        return `该命令串联了未识别的普通命令（${compactDebugString(unknowns[0]!, 80)}）与可判定检查（${compactDebugString(validators.join(" && "), 120)}），因此整体未计入有效验收。请直接单独运行可判定检查命令（如 ${compactDebugString(validators.join(" && "), 120)}），并将复现用例并入正式测试套件而非留在临时脚本中。`;
+      }
+      if (unknowns.length > 0) {
+        return `未识别到可判定的检查（${compactDebugString(unknowns[0]!, 80)} 属于普通命令或脚本，即使退出码为 0 也不计入自动验收）。请直接运行项目构建或测试，将复现断言写入正式测试套件并用测试运行器执行，或用 python3 -c、node -e 传入带引号且失败时非零退出的断言。静态契约也可用 file_assertions。`;
+      }
       return "未识别到可判定的检查。可直接运行项目构建或测试，或用 python3 -c、node -e 传入带引号且失败时非零退出的断言。静态契约也可用 file_assertions。";
+    }
     case "inline_check_unscoped":
       return "已识别条件退出码，尚无法确认检查覆盖的文件或行为。保留本次局部结果，项目验收需要与交付目标对应的检查。";
     case "inline_assertion_missing_failure_semantics":
@@ -101,7 +110,7 @@ export function finiteValidationCommandRejection(
       "验证阶段需要能以退出状态证明结果的有限 build、test、lint、typecheck 或 check 命令。",
       "cat、grep、sed、head、tail、wc 等只读检查只能补充观察，不能作为验收。",
       `当前命令未满足有限验证契约：${rejectionReason}${commandPreview ? `（命令：${commandPreview}）` : ""}。`,
-      validationCommandFixHint(rejectionReason),
+      validationCommandFixHint(rejectionReason, analysis),
     ].join(" "),
   };
 }

@@ -1,4 +1,3 @@
-import { isProvisionalCollaboration, newSessionCollaboration } from "../lib/sessionCollaboration";
 import { normalizePlanDraftRecord } from "../lib/planDrafts";
 import { createDisabledNetworkReadPolicy, normalizeNetworkRead } from "../lib/networkRead";
 import type { TaskBlock } from "../lib/taskTypes";
@@ -187,10 +186,6 @@ export function buildWorkspaceInstructionConversationTurn(input: {
 
   return {
     id: input.receipt.turnId,
-    ...(projectedIntent !== "plan" && input.instruction.payload.dispatchHints?.runtimeIntentOverride !== "plan" &&
-      (input.instruction.source === "composer" || input.instruction.source === "remote_web") &&
-      input.instruction.payload.dispatchHints?.sessionCollaboration === true
-      ? { collaboration: newSessionCollaboration(input.receipt.turnId, input.receipt.acceptedAt) } : {}),
     clientSubmissionId: input.instruction.clientSubmissionId,
     ...(boundSourcePlanDraft ? { sourcePlanDraft: boundSourcePlanDraft } : {}),
     ...(parentPlanTurnId && parentPlanTurnId !== input.receipt.turnId ? { parentPlanTurnId } : {}),
@@ -356,9 +351,7 @@ export function reconcileWorkspaceInstructionProjection(input: {
     exactTurn.status === "planning" &&
     !exactTurn.runtimeOutcome &&
     !exactTurn.summary;
-  const retireBatch = projectedTurn.intent === "plan" && isProvisionalCollaboration(exactTurn?.collaboration);
-  const exactMetadataMatches = !!exactTurn && !retireBatch &&
-    hasSameTurnProjectionMetadata(exactTurn, projectedTurn);
+  const exactMetadataMatches = !!exactTurn && hasSameTurnProjectionMetadata(exactTurn, projectedTurn);
   const exactBlocksMatch = !!exactTurn && exactTurnBlockIds === exactTurn.blockIds;
   const turn: ConversationTurn = !exactTurn
     ? projectedTurn
@@ -374,7 +367,6 @@ export function reconcileWorkspaceInstructionProjection(input: {
                 mode: projectedTurn.mode,
                 intent: projectedTurn.intent,
                 displayIntent: projectedTurn.displayIntent,
-                ...(retireBatch && { collaboration: undefined }),
               }
             : {}),
           blockIds: exactTurnBlockIds,

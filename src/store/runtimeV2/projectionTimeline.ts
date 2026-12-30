@@ -96,7 +96,9 @@ export function reconcileRuntimeV2TimelineBlocks(
         status: notExecuted ? "not_executed" : blocked ? "blocked" : terminalFailed ? "error" : "done",
         toolStatus: notExecuted || blocked ? "rejected" : terminalFailed ? "failed" : "executed",
         toolOutcome: outcome?.toolOutcome,
+        toolIssueSummary: outcome?.toolIssueSummary,
         diagnosticDetails: outcome?.diagnosticDetails,
+        artifact: terminalFailed ? undefined : presentation?.artifact,
         turnPhase: withTurnRuntimePhaseStatus(
           block.turnPhase,
           terminalFailed && !notExecuted && !blocked ? "failed" : "done",

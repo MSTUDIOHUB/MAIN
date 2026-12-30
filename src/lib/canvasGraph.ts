@@ -2,6 +2,7 @@ import { createAttachedFileDescriptor, classifyAttachment, type AttachedFile } f
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "./canvasFileReference";
 import type { CanvasBoard, CanvasFileRange, CanvasNode } from "./canvasBoard";
 import { evaluateCanvas, frameSnapshot, isLocalNode, type LocalFrame } from "./canvasCompute";
+import { modelSnapshot } from "./canvasModel";
 import { tableToJson, tableToMarkdown } from "./canvasTable";
 import { readCanvasAssetContent, readCanvasImage, type CanvasAssetContent } from "./canvasStorage";
 import { readFile } from "./ipc";
@@ -96,7 +97,7 @@ export function collectUpstreamNodesInOrder(
     // A typed output is a reference boundary. Never resend the raw calculation
     // graph (or independent alternatives) as extra model context.
     const currentNode = byId.get(current);
-    if (currentNode && isLocalNode(currentNode)) continue;
+    if (currentNode && (isLocalNode(currentNode) || currentNode.kind === "model3d")) continue;
     for (const source of incoming.get(current) ?? []) {
       if (distance.has(source) || !byId.has(source)) continue;
       distance.set(source, (distance.get(current) as number) + 1);
@@ -164,6 +165,7 @@ function formatTableContext(node: Extract<CanvasNode, { kind: "table" }>): strin
 }
 
 async function readNodeSource(
+  board: CanvasBoard,
   node: CanvasNode,
   workspace: string,
   deps: CanvasContextDeps,
@@ -174,6 +176,8 @@ async function readNodeSource(
     return { text: frameSnapshot(local, "en") };
   }
   switch (node.kind) {
+    case "model3d":
+      return { text: modelSnapshot(board, node, "en") };
     case "note": {
       const markdown = node.markdown.trim();
       return markdown ? { text: markdown } : null;
@@ -273,7 +277,7 @@ export async function collectUpstreamContext(
   let remaining = maxTotalChars;
   let imageCount = 0;
   for (const { node, distance } of [...ordered].reverse()) {
-    const raw = await readNodeSource(node, workspace, deps, frames?.get(node.id));
+    const raw = await readNodeSource(board, node, workspace, deps, frames?.get(node.id));
     if (!raw) continue;
     if ("unavailable" in raw) { unavailable.push(raw.unavailable); continue; }
     let image: CanvasUpstreamImage | undefined;
@@ -373,6 +377,7 @@ export function planDownstreamExecution(board: CanvasBoard, startNodeId: string,
 }
 
 function estimateNodeRawChars(
+  board: CanvasBoard,
   node: CanvasNode,
   maxNodeChars: number,
   frames: Map<string, LocalFrame> | null,
@@ -382,6 +387,8 @@ function estimateNodeRawChars(
     return { chars: frame && !frame.error ? frameSnapshot(frame, "en").length : 0 };
   }
   switch (node.kind) {
+    case "model3d":
+      return { chars: modelSnapshot(board, node, "en", frames ?? undefined).length };
     case "note":
       return { chars: node.markdown.trim().length };
     case "table":
@@ -431,7 +438,7 @@ export function estimateUpstreamBudgets(
   let anyTruncated = false;
   let overBudget = false;
   for (const { node, distance } of [...ordered].reverse()) {
-    const est = estimateNodeRawChars(node, maxNodeChars, frames);
+    const est = estimateNodeRawChars(board, node, maxNodeChars, frames);
     const rawChars = est.chars;
     let estimatedChars = 0;
     let truncated = false;
@@ -485,10 +492,13 @@ function hashString64(input: string): string {
 }
 
 function serializeUpstreamFingerprint(
+  board: CanvasBoard,
   node: CanvasNode,
   frames: Map<string, LocalFrame> | null,
 ): unknown {
   switch (node.kind) {
+    case "model3d":
+      return [node.kind, node.id, modelSnapshot(board, node, "en", frames ?? undefined)];
     case "note":
       return ["note", node.id, node.title, node.markdown];
     case "table":
@@ -543,7 +553,7 @@ export function computeCanvasNodeInputHash(
   const resolvedFrames = frames ?? (ordered.some(({ node }) => isLocalNode(node)) ? evaluateCanvas(board) : null);
   const payload = ordered.map(({ node, distance }) => [
     distance,
-    serializeUpstreamFingerprint(node, resolvedFrames),
+    serializeUpstreamFingerprint(board, node, resolvedFrames),
   ]);
   return hashString64(JSON.stringify(payload));
 }

@@ -87,6 +87,15 @@ export function pendingCapsuleReply(
 export function capsuleToolResultStatus(aggregate: TurnAggregateV1 | undefined, language: "zh" | "en") {
   const event = latestCapsuleDecision(aggregate, true);
   if (!event || (event.type !== "tool.completed" && event.type !== "validation.completed")) return;
+  const count = isIsolatedTestAttempt(event) ? aggregate?.events.filter(item =>
+    isIsolatedTestAttempt(item) && isSameCanonicalRunIdentity(item.run, event.run)).length : undefined;
+  return capsuleReceiptStatus(event, language, count);
+}
+
+export function capsuleReceiptStatus(
+  event: Extract<TurnAggregateV1["events"][number], { type: "tool.completed" | "validation.completed" }>,
+  language: "zh" | "en", count = 1,
+) {
   const zh = language === "zh";
   if (event.type === "validation.completed") {
     if (event.reusedValidationEventId) return;
@@ -105,8 +114,6 @@ export function capsuleToolResultStatus(aggregate: TurnAggregateV1 | undefined, 
     const test = event.isolatedTest;
     const title = test.sourcesCurrent ? (zh ? "局部测试" : "Local check")
       : zh ? "局部测试（源文件版本已变化）" : "Local check (source versions changed)";
-    const count = aggregate?.events.filter(item => isIsolatedTestAttempt(item) &&
-      isSameCanonicalRunIdentity(item.run, event.run)).length || 1;
     return `${title}${count > 1 ? ` #${count}` : ""} · ${isolatedTestStatus(test, language, true)}`;
   }
   if (event.status === "succeeded") {

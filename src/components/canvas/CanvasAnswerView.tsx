@@ -1,3 +1,4 @@
+import { ModelAnswerPreview } from "./model/ModelPreview";
 import {
   Background, BackgroundVariant, Handle, Position, ReactFlow, ReactFlowProvider, useNodesState, useReactFlow,
   type Node, type NodeProps, type OnNodesChange,
@@ -7,6 +8,7 @@ import type { CanvasPoint, CanvasReplySource } from "../../lib/canvasBoard";
 import type { CanvasDraftImage } from "../../lib/canvasDraftImages";
 import { canvasAnswerMarkdown, diagramPositions, previewNodeSize, type CanvasAnswer, type CanvasAnswerTable, type CanvasDiagram } from "../../lib/canvasAnswer";
 import { ingestCanvasAssetBytes } from "../../lib/canvasStorage";
+import { snapshotBytes } from "../../lib/chat/snapshot";
 import { decodeImageDataUrlToAssetBytes, getValidationVisualSourceDescriptor } from "../../lib/validationVisual";
 import { loadValidationWorkspaceImage } from "../../lib/validationVisualImageCache";
 import { IconArrowUp, IconCanvas, IconCheck, IconClose, IconConversation, IconExpand, IconImageIcon, IconPlus, IconRelations } from "../Icons";
@@ -149,6 +151,7 @@ export default function CanvasAnswerView(props: Props) {
   const [editedAnswer, setAnswer] = useState(props.answer);
   const answer = props.answer.view === "validation_visual" ? props.answer : editedAnswer;
   const [busy, setBusy] = useState(false);
+  const [importError, setImportError] = useState("");
   const interactive = "graph" in answer;
   const scanned = answer.view === "impact" || answer.view === "structure";
   const markdownMap = answer.view === "structure" && answer.graph.nodes.some(n => n.kind === "structure" && (n.domain === "markdown" || n.snapshot?.domain === "markdown"));
@@ -162,6 +165,9 @@ export default function CanvasAnswerView(props: Props) {
   const [selection, setSelected] = useState<number>();
   const selected = review?.selected ?? selection;
   const [scale, setScale] = useState(1);
+  const pixelScale = answer.view === "attachment" && answer.artifact.width
+    ? Math.max(1, Math.min(16, Math.floor(320 / Math.max(answer.artifact.width, answer.artifact.height || 1))))
+    : 1;
   const [attachValidationImage, setAttachValidationImage] = useState(false);
   const [resolvedVisualUrls, setResolvedVisualUrls] = useState<Readonly<Record<string, string>>>({});
   const titleRef = useRef<HTMLHeadingElement>(null);
@@ -214,14 +220,24 @@ export default function CanvasAnswerView(props: Props) {
   const importRequest = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => importRequest.current?.abort(), [props.answer]);
   const handleOpenFullCanvas = useCallback(async () => {
-    if (pinned || answer.view !== "validation_visual") {
+    if (pinned || (answer.view !== "validation_visual" && answer.view !== "attachment")) {
       onOpenFullCanvas(answer, layout.current);
       return;
     }
     const request = new AbortController();
     importRequest.current = request;
     setBusy(true);
+    setImportError("");
     try {
+      if (answer.view === "attachment") {
+        const { name, mimeType, dataUrl } = answer.artifact;
+        // Keep SVG as inert source in the editable board. It never becomes a document.
+        const svg = mimeType === "image/svg+xml";
+        const assetMeta = await ingestCanvasAssetBytes(svg ? name + ".txt" : name,
+          svg ? "text/plain" : mimeType, Array.from(snapshotBytes(dataUrl)));
+        if (!request.signal.aborted) onOpenFullCanvas({ ...answer, assetMeta }, layout.current);
+        return;
+      }
       const preparedFrames = await Promise.all(answer.frames.map(async (frame, idx) => {
         if (frame.assetMeta) return frame;
         let dataUrl = resolvedVisualUrls[frame.id] || frame.previewDataUrl;
@@ -242,8 +258,10 @@ export default function CanvasAnswerView(props: Props) {
         }
       }));
       if (!request.signal.aborted) onOpenFullCanvas({ ...answer, frames: preparedFrames }, layout.current);
+    } catch (e) {
+      if (!request.signal.aborted) setImportError(String(e));
     } finally {
-      setBusy(false);
+      if (!request.signal.aborted) setBusy(false);
     }
   }, [answer, onOpenFullCanvas, pinned, props.workspace, resolvedVisualUrls]);
   return <section className="canvas-answer-view" data-testid="canvas-answer-view" data-view={answer.view}>
@@ -257,16 +275,18 @@ export default function CanvasAnswerView(props: Props) {
     <div className="canvas-answer-intro">
       <div className="canvas-answer-kicker">
         {answer.view === "diagram" ? <IconRelations className="size-4" />
-          : answer.view === "validation_visual" ? <IconImageIcon className="size-4" />
+          : answer.view === "validation_visual" || answer.view === "attachment" ? <IconImageIcon className="size-4" />
           : <IconCanvas className="size-4" />}
         {zh ? "会话预览" : "Answer preview"}
         <span>·</span>
         {answer.view === "compare" ? (zh ? "方案对比" : "Comparison")
           : answer.view === "visual" ? (zh ? "交互预览" : "Interactive preview")
           : answer.view === "chart" ? (zh ? "交互图表" : "Interactive chart")
+          : answer.view === "attachment" ? (zh ? "本轮产物" : "Turn output")
           : answer.view === "validation_visual" ? (zh ? "批注仅在当前窗口暂存" : "Annotations stay in this window")
           : answer.view === "table" ? (zh ? "数据表" : "Table")
           : answer.view === "compute" ? (zh ? "本地试算" : "Local calculation")
+          : answer.view === "model3d" ? (zh ? "3D 模型" : "3D model")
           : reviewing ? (zh ? "变更与测试" : "Changes & tests")
           : markdownMap ? (zh ? "文档图谱" : "Document map")
           : gdscriptMap ? (zh ? "GDScript 结构" : "GDScript structure")
@@ -302,6 +322,19 @@ export default function CanvasAnswerView(props: Props) {
         <button type="button" onClick={() => setSelected(undefined)} title={zh ? "取消选择" : "Clear selection"}><IconClose className="size-4" /></button>
       </div>}
     </> : <div className="canvas-answer-scroll">
+      {answer.view === "attachment" && (answer.artifact.mimeType.startsWith("image/") ?
+        <div className="turn-asset-view">
+          <div className="turn-asset-grid">
+            <img src={answer.artifact.dataUrl} alt={answer.title} data-testid="canvas-artifact-image"
+              style={{ width: (answer.artifact.width ?? 768) * Math.max(1 / 16, pixelScale * scale), imageRendering: answer.artifact.width ? "pixelated" : "auto" }} />
+          </div>
+          <div className="flex items-center justify-center gap-3 py-3 text-xs">
+            <button type="button" onClick={() => setScale(s => Math.max(answer.artifact.width ? 1 / pixelScale : 0.0625, s / 2))} aria-label={zh ? "缩小" : "Zoom out"}>−</button>
+            <button type="button" onClick={() => setScale(1)}>{answer.artifact.width ? scale * pixelScale + "×" : Math.round(scale * 100) + "%"}</button>
+            <button type="button" onClick={() => setScale(s => Math.min(4, s * 2))} aria-label={zh ? "放大" : "Zoom in"}>+</button>
+          </div>
+        </div> : <pre className="whitespace-pre-wrap break-words text-xs">{new TextDecoder().decode(snapshotBytes(answer.artifact.dataUrl))}</pre>)}
+      {answer.view === "model3d" && <ModelAnswerPreview board={answer.model} language={language} />}
       {(answer.view === "chart" || answer.view === "visual") && <div className="vz-preview">
         <VisualizeWidget widget={answer} language={language}
           onChange={state => setAnswer(current => current.view === "visual" || current.view === "chart"
@@ -337,6 +370,7 @@ export default function CanvasAnswerView(props: Props) {
         </div>
       </div>}
     </div>}
+    {importError && <div className="canvas-error-banner" role="alert">{importError}</div>}
     {error && <div className="canvas-error-banner" role="alert">
       {error} <button type="button" onClick={onRetry}>{zh ? "重试" : "Retry"}</button>
     </div>}
@@ -349,6 +383,7 @@ export default function CanvasAnswerView(props: Props) {
           : (currentNotes
             ? (zh ? "批注在本次会话暂存。引用包含全部区域，勾选后附图。" : "Notes stay in this session. Quotes include all regions. Attach the image separately.")
             : (zh ? "勾选后才将当前截图加入下次提问" : "Opt in to attach this single screenshot"))
+        : answer.view === "model3d" ? (zh ? "打开画布草稿可调整参数、连接节点，并导出模型" : "Open the canvas draft to edit parameters, wire nodes and export")
         : interactive && pinned ? (zh ? "打开画布草稿可继续编辑已保存的节点" : "Open the canvas draft to edit your saved nodes")
         : reviewing ? (zh ? "只追踪静态直接调用。测试记录对应扫描快照。" : "Static direct calls only. Results refer to the scanned snapshot.")
         : markdownMap ? (zh ? "只解析本地文档链接与代码引用，点击行号查看原文。" : "Local doc links and code refs only. Select a line to view source.")
@@ -383,10 +418,13 @@ export default function CanvasAnswerView(props: Props) {
             });
             return;
           }
-          onDraft(snapshot);
+          if (answer.view === "attachment" && answer.artifact.mimeType === "image/png") {
+            onDraft(snapshot, { images: [{ path: answer.title, dataUrl: answer.artifact.dataUrl }] });
+          } else onDraft(snapshot);
         }}
         data-testid="quote-canvas-answer">
-        <IconConversation className="size-4" />{referenceLabel}
+        <IconConversation className="size-4" />{answer.view === "attachment" && answer.artifact.mimeType === "image/png"
+          ? (zh ? "引用图片到会话" : "Quote image in chat") : referenceLabel}
       </button>
       {showBatch && <button type="button" className="canvas-answer-quote" data-testid="quote-annotated-frames"
         disabled={busy} onClick={quoteAllAnnotations}>

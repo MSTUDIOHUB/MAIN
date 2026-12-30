@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { IconChevronDown, IconChevronRight, IconClose, IconGitBranch, IconSubagent, IconTrash } from "../../src/components/Icons";
+import { IconChevronDown, IconChevronRight, IconClose, IconSubagent, IconTrash } from "../../src/components/Icons";
 import { memberLabels } from "../../src/lib/sessionCollaborationUI";
 import type { RemoteCollaboration, RemoteCollaborationMember, RemoteCommandAckPayload, RemoteMemberPreview, RemoteSessionTarget } from "./protocol";
 import type { SendAction } from "./useRemoteSession";
@@ -8,43 +8,29 @@ import "./session-collaboration.css";
 
 interface Props { send: SendAction; target: RemoteSessionTarget; disabled: boolean; zh: boolean; state: RemoteCollaboration }
 
-export function CollaborationNotices({ state, zh, target, send, disabled, selected, preferSubagents, remove }: Props & {
-  selected: boolean; preferSubagents: boolean; remove: () => void;
+export function CollaborationNotices({ state, zh, target, send, disabled, preferSubagents }: Props & {
+  preferSubagents: boolean;
 }) {
-  const resume = state.resume;
-  const stopping = resume?.state === "stopping";
+  const archive = state.archive;
+  const stopping = archive?.state === "stopping";
   const status = stopping ? (zh ? "尚未确认停止" : "Stop unconfirmed") :
-    resume?.state === "stopped" ? (zh ? "已停止" : "Stopped") : (zh ? "已暂停" : "Paused");
+    archive?.state === "stopped" ? (zh ? "已停止" : "Stopped") : (zh ? "历史协作" : "Archived collaboration");
   const [submitting, setSubmitting] = useState(false);
-  const visible = state.active || selected || preferSubagents || resume;
-  if (!visible) return null;
+  if (!preferSubagents && !archive) return null;
   return <div className="collab-notices" data-testid="collaboration-notices">
-    {state.active && <span role="status"><IconGitBranch className="icon"/>
-      {zh ? "协作中" : "Collaborating"}{state.temporary && (zh ? " · 临时，会话退出后草稿会丢失" : " · Temporary, drafts lost on exit")}</span>}
-    {selected && !state.active && <button data-testid="composer-mode-chip-collaborate" onClick={remove}
-      {...iconLabel(zh ? "移除协作" : "Remove collaboration")}><IconGitBranch className="icon"/>
-      {zh ? "协作" : "Collaborate"}<IconClose className="icon"/></button>}
     {preferSubagents && <span><IconSubagent className="icon"/>{zh ? "子智能体" : "Subagents"}</span>}
-    {resume && !selected && <div className="collab-recovery">
-      {!resume.checklist && <span>{status} · {zh ?
-        resume.applied + " 项已写入 · " + resume.remaining + " 项待处理 · " + resume.drafts + " 份草稿" :
-        resume.applied + " applied · " + resume.remaining + " pending · " + resume.drafts + " drafts"}
-        {!!resume.uncertain && (zh ? " · " + resume.uncertain + " 项操作待核实" : " · " + resume.uncertain + " unconfirmed")}</span>}
-      <button data-testid={stopping ? "recheck-collaboration-stop" : "continue-collaboration"} disabled={disabled || submitting} onClick={async () => {
+    {archive && <div className="collab-recovery">
+      <span>{status} · {zh ?
+        archive.applied + " 项已写入 · " + archive.remaining + " 项待处理 · " + archive.drafts + " 份草稿" :
+        archive.applied + " applied · " + archive.remaining + " pending · " + archive.drafts + " drafts"}
+        {!!archive.uncertain && (zh ? " · " + archive.uncertain + " 项操作待核实" : " · " + archive.uncertain + " unconfirmed")}</span>
+      {stopping && <button data-testid="recheck-collaboration-stop" disabled={disabled || submitting} onClick={async () => {
         setSubmitting(true);
-        try { await send(commandId => ({ type: "session_collaboration", action: stopping ? "recheck_stop" : "resume",
-          commandId, target, turnId: resume.turnId })); }
+        try { await send(commandId => ({ type: "session_collaboration", action: "recheck_stop",
+          commandId, target, turnId: archive.turnId })); }
         finally { setSubmitting(false); }
-      }}>{stopping ? (zh ? "重新确认停止" : "Retry stop") : resume.checklist ? (zh ? "用 /协作 继续这份清单" : "Collaborate on this list") :
-          (zh ? "继续剩余任务" : "Continue remaining tasks")}</button>
+      }}>{zh ? "重新确认停止" : "Retry stop"}</button>}
     </div>}
-    {state.approvals?.map(request => <div key={request.requestId} className="collab-recovery">
-      <span>{request.tool} {request.target}</span>
-      {[false, true].map(allow => <button key={String(allow)} disabled={disabled} onClick={() =>
-        void send(commandId => ({ type: "session_collaboration", action: "member_permission", commandId, target,
-          memberId: request.memberId, requestId: request.requestId, allow }))}>
-        {allow ? (zh ? "仅允许本次" : "Allow once") : (zh ? "拒绝" : "Reject")}</button>)}
-    </div>)}
   </div>;
 }
 
@@ -106,10 +92,9 @@ function MemberSheet({ zh, target, send, member, close }: Omit<Props,"disabled" 
 }
 
 export function MemberList({ state, zh, target, send, disabled }: Props) {
-  const [expanded, setExpanded] = useState<boolean>();
+  const [show, setExpanded] = useState(false);
   const [selected, select] = useState<RemoteCollaborationMember>();
   const [history, setHistory] = useState(false);
-  const show = expanded ?? !!state.active;
   const groups = new Map<string, RemoteCollaborationMember[]>();
   for (const member of state.members) {
     const group = groups.get(member.batchId) ?? [];
@@ -123,8 +108,7 @@ export function MemberList({ state, zh, target, send, disabled }: Props) {
   const list = (members: RemoteCollaborationMember[]) => members.map(m =>
     <button key={m.epoch} className="collab-member" data-state={m.state} onClick={() => select(m)} disabled={disabled}>
       <i/><span>{m.title}</span><small>{memberLabels[m.state][zh ? 0 : 1]}</small>
-      {attention(m) && <em>{m.state === "approval" ? (zh ? "请在主会话确认" : "Review in main session") :
-        (zh ? "等待主会话处理" : "Awaiting coordinator")}</em>}
+      {attention(m) && <em>{zh ? "历史未完成项" : "Unfinished work"}</em>}
     </button>);
   const Arrow = show ? IconChevronDown : IconChevronRight;
   return <div className="collab-members">

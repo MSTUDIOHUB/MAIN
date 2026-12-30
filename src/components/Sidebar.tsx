@@ -1,12 +1,9 @@
-import { type UIEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type UIEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   IconBook,
-  IconCanvas,
-  IconCheck,
   IconChevronDown,
   IconChevronRight,
   IconClose,
-  IconConversation,
   IconEdit,
   IconEllipsis,
   IconFolder,
@@ -20,16 +17,18 @@ import {
   IconRefresh,
   IconSearch,
   IconSettings,
+  IconSidebar,
   IconTrash,
   IconZap,
 } from "./Icons";
 import { createPortal } from "react-dom";
 import CanvasSidebar from "./canvas/CanvasSidebar";
+import { WorkbenchSurfaceSwitcher } from "./WorkbenchSurfaceSwitcher";
+import { SidebarSessionIcon } from "./SidebarSessionIcon";
 import { CollaborationGroup } from "./CollaborationGroup";
 import { collaborationGroups, type MemberSelection } from "../store/sessionCollaborationView";
 import "./SessionCollaboration.css";
 import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey, useAppStore, type WorkspaceEntry } from "../store/useAppStore";
-import { useEffectiveThemeMode } from "./useThemePalette";
 import { hasForkableCompletedTurn, normalizeManualSessionTitle } from "../lib/sessionFork";
 import { looksLikeReasoningLeakTitle, normalizeConversationDisplayTitle } from "../lib/workflowModels";
 import { getGitStatus, getGitDiff, gitCommitAll, gitCreateBranch, gitPushCurrentBranch, type GitStatus } from "../lib/ipc";
@@ -37,12 +36,14 @@ import { generateGitCommitMessage } from "../lib/gitCommitMessage";
 import { safeConfirmAsync } from "../lib/safeConfirm";
 import {
   clampSidebarChatSectionHeight,
+  normalizeSidebarFontSize,
   DEFAULT_SIDEBAR_CHAT_HEIGHT,
   readStoredSidebarChatSectionHeight,
   SIDEBAR_CHAT_HEIGHT_STORAGE_KEY,
 } from "../lib/sidebarLayout";
 import "./SidebarGitMenu.css";
 
+const RECENT_SESSIONS = 5;
 const sidebarMenuSurface = "fixed z-[1000] rounded-lg border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-1 text-[var(--surface-text)] shadow-lg";
 const sidebarMenuItem = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-[var(--surface-3)] focus-visible:bg-[var(--surface-3)] focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent";
 
@@ -79,37 +80,6 @@ interface GitFeedbackState {
 
 type SidebarUpdateStatus = "idle" | "checking" | "upToDate" | "available" | "downloading" | "installing" | "error";
 
-const IconLogoM = ({ className, ...props }: { className?: string; [key: string]: any }) => (
-  <svg
-    {...props}
-    className={className ? `shrink-0 ${className}` : "shrink-0 h-5 w-5"}
-    viewBox="194 205 130 117"
-    fill="currentColor"
-    xmlns="http://www.w3.org/2000/svg"
-  >
-    <path d="M323.961 212.5V307L297.98 322V243.983L258.98 266.5L219.98 243.983V322L194 307V212.5L206.99 205L258.98 235.017L310.971 205L323.961 212.5Z" />
-  </svg>
-);
-
-function RunningSessionRing() {
-  const gradientId = useId();
-  return (
-    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"
-      data-testid="sidebar-session-running-highlight"
-      className="theme-text size-4 shrink-0 origin-center motion-safe:animate-spin">
-      <defs>
-        <linearGradient id={gradientId} gradientUnits="userSpaceOnUse" x1="8" y1="2" x2="14" y2="8">
-          <stop offset="0%" stopColor="currentColor" stopOpacity={0.22} />
-          <stop offset="67%" stopColor="currentColor" />
-          <stop offset="100%" stopColor="color-mix(in srgb, currentColor 65%, var(--surface-text-strong))" />
-        </linearGradient>
-      </defs>
-      <circle cx={8} cy={8} r={6} stroke="currentColor" strokeOpacity={0.2} strokeWidth={1.5} />
-      <path d="M8 2a6 6 0 0 1 6 6" stroke={`url(#${gradientId})`} strokeWidth={1.65} strokeLinecap="round" />
-    </svg>
-  );
-}
-
 interface SidebarProps {
   config: Record<string, any> & { onOpenSettings: () => void; onOpenSkills: () => void; onOpenKnowledge?: () => void };
   t: Record<string, string>;
@@ -123,6 +93,8 @@ interface SidebarProps {
   currentSessionId: number | null;
   activeSessionByWorkspace?: Record<string, number | null>;
   sidebarWidth: number;
+  collapsed?: boolean;
+  onCollapse?: () => void;
   canvasMode?: boolean;
   canvasLibrary?: React.ReactNode;
   onSelectWorkbenchSurface?: (canvas: boolean) => void;
@@ -217,6 +189,8 @@ export default function Sidebar({
   currentSessionId = null,
   activeSessionByWorkspace = {},
   sidebarWidth = 260,
+  collapsed = false,
+  onCollapse,
   canvasMode = false,
   canvasLibrary,
   onSelectWorkbenchSurface,
@@ -267,31 +241,7 @@ export default function Sidebar({
       timers.clear();
     };
   }, []);
-  const surfaceMenuRef = useRef<HTMLDivElement>(null);
   const surfaceMenuTriggerRef = useRef<HTMLButtonElement>(null);
-  const surfaceMenuPanelRef = useRef<HTMLDivElement>(null);
-  const surfaceMenuId = useId();
-  const [surfaceMenuOpen, setSurfaceMenuOpen] = useState(false);
-  useEffect(() => {
-    if (!surfaceMenuOpen) return;
-    const closeOutside = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!surfaceMenuRef.current?.contains(target) && !surfaceMenuPanelRef.current?.contains(target)) setSurfaceMenuOpen(false);
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.stopPropagation();
-      setSurfaceMenuOpen(false);
-      surfaceMenuTriggerRef.current?.focus();
-    };
-    surfaceMenuPanelRef.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
-    document.addEventListener("pointerdown", closeOutside);
-    document.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closeOutside);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [surfaceMenuOpen]);
   const sidebarSplitContainerRef = useRef<HTMLDivElement | null>(null);
   const gitMenuRef = useRef<HTMLDivElement | null>(null);
   const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
@@ -314,6 +264,15 @@ export default function Sidebar({
   const [chatSectionHeight, setChatSectionHeight] = useState<number>(() => readStoredSidebarChatSectionHeight());
   const [isResizingChatSection, setIsResizingChatSection] = useState(false);
   const chatResizeCleanupRef = useRef<(() => void) | null>(null);
+  const [search, setSearch] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchTrigger = useRef<HTMLButtonElement>(null);
+  const closeSearch = (restoreFocus = false) => {
+    setSearch("");
+    setSearchOpen(false);
+    if (restoreFocus) searchTrigger.current?.focus({ preventScroll: true });
+  };
+  const [showHistory, setShowHistory] = useState<Record<string, boolean>>({});
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
   const [gitStatuses, setGitStatuses] = useState<Record<string, GitStatus>>({});
   const [gitLoading, setGitLoading] = useState<Record<string, boolean>>({});
@@ -435,7 +394,7 @@ export default function Sidebar({
   useEffect(() => {
     if (!workspaceExpansionTarget) return;
     setExpandedWorkspaces((prev) => (
-      workspaceExpansionTarget in prev ? prev : { ...prev, [workspaceExpansionTarget]: true }
+      prev[workspaceExpansionTarget] ? prev : { ...prev, [workspaceExpansionTarget]: true }
     ));
   }, [workspaceExpansionTarget]);
 
@@ -578,6 +537,7 @@ export default function Sidebar({
 
   useEffect(() => {
     if (!gitMenu) return;
+    gitMenuRef.current?.focus({ preventScroll: true });
     const handlePointerDown = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
       if (target?.closest("[data-sidebar-git-trigger='true']")) return;
@@ -596,7 +556,7 @@ export default function Sidebar({
       document.removeEventListener("mousedown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [gitMenu, closeGitMenu]);
+  }, [gitMenu?.workspacePath, closeGitMenu]);
 
   useEffect(() => {
     if (!workspaceMenu) return;
@@ -663,7 +623,6 @@ export default function Sidebar({
 
   const projectsLabel = config.language === "en" ? "Projects" : "项目";
   const chatLabel = config.language === "en" ? "Chat" : "聊天";
-  const newLabel = config.language === "en" ? "New" : "新建";
   const addWorkspaceLabel = config.language === "en" ? "New Project" : "新项目";
   const missingLabel = config.language === "en" ? "Missing details" : "详情缺失";
   const dropHint = config.language === "en" ? "Drop folders here to add projects" : "拖拽文件夹到这里添加项目";
@@ -813,22 +772,9 @@ export default function Sidebar({
     };
   }, [gitActionMode, activeGitStatus, gitFeedback, gitMenu?.workspacePath, buildGitMenuPlacement]);
 
-  const openGitMenu = (event: React.MouseEvent<HTMLButtonElement>, workspacePath: string) => {
-    event.stopPropagation();
-    const isToggling = gitMenu?.workspacePath === workspacePath;
-
-    if (isToggling) {
-      setGitMenu(null);
-      setGitActionMode(null);
-      setGitFeedback(null);
-      setGitCommitMessage("");
-      setGitBranchName("");
-      setGeneratingCommitMessage(false);
-      return;
-    }
-
+  const openGitMenu = (trigger: HTMLButtonElement, workspacePath: string) => {
     setGitMenuCachedTime(null);
-    setGitMenu(buildGitMenuPlacement(event.currentTarget.getBoundingClientRect(), workspacePath));
+    setGitMenu(buildGitMenuPlacement(trigger.getBoundingClientRect(), workspacePath));
     setGitActionMode(null);
     setGitFeedback(null);
     setGitCommitMessage("");
@@ -1064,7 +1010,6 @@ export default function Sidebar({
     const isActive = activeScopeKey === scopeKey && session.id === activeSessionId;
     const sessionStatus = sessionStatuses[`${scopeKey}:${session.id}`] || "idle";
     const isRunning = sessionStatus === "running";
-    const runningLabel = config.language === "en" ? "Running" : "正在运行";
     const displayTitle = resolveSessionDisplayTitle(session);
     const isRenaming = renamingSession?.scopeKey === scopeKey && renamingSession?.sessionId === session.id;
     const isMenuOpen = sessionMenu?.scopeKey === scopeKey && sessionMenu?.sessionId === session.id;
@@ -1081,6 +1026,12 @@ export default function Sidebar({
         key={session.id}
         data-testid={`session-item-${session.id}`}
         aria-current={isActive ? "page" : undefined}
+        tabIndex={isRenaming ? -1 : 0}
+        onKeyDown={(event) => {
+          if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+          event.preventDefault();
+          event.currentTarget.click();
+        }}
         onClick={() => {
           if (isRenaming) return;
           setSessionMenu(null);
@@ -1108,18 +1059,7 @@ export default function Sidebar({
         }`}
       >
         {toggle}
-        {isActive && !isRunning && <IconConversation className="sidebar-chat-icon size-3.5" aria-hidden="true" />}
-        {isRunning && (
-          <span
-            className="flex h-[18px] w-4 shrink-0 items-center justify-center"
-            data-testid="sidebar-session-running-icon"
-            role="img"
-            aria-label={runningLabel}
-            title={runningLabel}
-          >
-            <RunningSessionRing />
-          </span>
-        )}
+        {(isActive || isRunning) && <SidebarSessionIcon running={isRunning} zh={config.language !== "en"} />}
         <div className="flex min-w-0 flex-1 flex-col">
           {isRenaming ? (
             <input
@@ -1157,11 +1097,11 @@ export default function Sidebar({
                 }
                 commitSessionRename();
               }}
-              className="sidebar-session-rename-input w-full min-w-0 rounded px-1.5 py-0.5 text-[13px] outline-none"
+              className="sidebar-session-rename-input w-full min-w-0 rounded px-1.5 py-0.5 outline-none"
             />
           ) : (
             <span className="flex min-w-0 items-center gap-1">
-              <span className="sidebar-session-title truncate text-[13px]">{displayTitle}</span>
+              <span className="sidebar-session-title truncate" title={[displayTitle, formatDate(session.updatedAt || session.date)].filter(Boolean).join(" · ")}>{displayTitle}</span>
               {session.forkedFrom && (
                 <span
                   data-testid={`session-fork-badge-${session.id}`}
@@ -1175,8 +1115,9 @@ export default function Sidebar({
               )}
             </span>
           )}
-          <span className="mt-0.5 flex items-center gap-1 text-[10px] text-[#71717a]">
-            {summary ?? <span>{formatDate(session.updatedAt || session.date)}</span>}
+          {summary && <span className="mt-0.5 flex items-center gap-1 text-[10px] text-[var(--surface-text-muted)]">{summary}</span>}
+        </div>
+        <span className="flex shrink-0 items-center gap-1 text-[10px] empty:hidden">
             {session.storageStatus === "missing" && (
               <span className="rounded border border-[#7f1d1d] bg-[#2a1010] px-1 text-[#fca5a5]">{missingLabel}</span>
             )}
@@ -1197,8 +1138,7 @@ export default function Sidebar({
                 title={sessionStatus}
               />
             )}
-          </span>
-        </div>
+        </span>
         {!isRenaming && (
           <button
             type="button"
@@ -1234,92 +1174,15 @@ export default function Sidebar({
   };
 
   const sortedGlobalSessions = sortSessions(globalSessions);
-  const effectiveThemeMode = useEffectiveThemeMode();
-  const isBlackTheme = effectiveThemeMode === "black";
+  const zh = config.language !== "en";
+  const searchLabel = zh ? "搜索项目和会话" : "Search projects and chats";
+  const query = search.trim().toLowerCase();
+  const matchesSession = (session: any) => resolveSessionDisplayTitle(session).toLowerCase().includes(query);
 
-  const switchViewLabel = config.language === "en"
-    ? (canvasMode ? "Switch view · Back to MAIN chat" : "Switch view · Open MAIN Canvas")
-    : (canvasMode ? "切换工作台 · 返回 MAIN 会话" : "切换工作台 · 打开 MAIN Canvas");
-  const surfaceMenuAnchor = canvasMode && surfaceMenuOpen ? surfaceMenuTriggerRef.current?.getBoundingClientRect() : undefined;
-  const surfaceMenuRailEdge = surfaceMenuAnchor && surfaceMenuTriggerRef.current?.closest(".canvas-sidebar")?.getBoundingClientRect().right;
-  const surfaceMenu = surfaceMenuOpen && (
-    <div
-      id={surfaceMenuId}
-      ref={surfaceMenuPanelRef}
-      role="menu"
-      aria-label={config.language === "en" ? "Workbench view" : "工作台视图"}
-      className="canvas-surface-menu"
-      style={surfaceMenuAnchor ? { position: "fixed", left: (surfaceMenuRailEdge ?? surfaceMenuAnchor.right) + 8, top: surfaceMenuAnchor.top, zIndex: 72 } : undefined}
-      onBlur={event => {
-        const target = event.relatedTarget as Node | null;
-        // WebKit can blur the focused item before a pointer click on another
-        // button without moving focus to that button. Outside clicks are
-        // handled by the document pointer listener.
-        if (target && !surfaceMenuRef.current?.contains(target) && !event.currentTarget.contains(target)) {
-          setSurfaceMenuOpen(false);
-        }
-      }}
-      onKeyDown={event => {
-        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-        event.preventDefault();
-        const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button")];
-        items.find(item => item !== document.activeElement)?.focus();
-      }}
-    >
-      {[false, true].map(showCanvas => (
-        <button
-          key={String(showCanvas)}
-          role="menuitemradio"
-          type="button"
-          aria-label={showCanvas ? "MAIN Canvas" : "MAIN"}
-          aria-describedby={`${surfaceMenuId}-${showCanvas}`}
-          aria-checked={showCanvas === canvasMode}
-          onClick={() => {
-            onSelectWorkbenchSurface?.(showCanvas);
-            setSurfaceMenuOpen(false);
-            requestAnimationFrame(() => surfaceMenuTriggerRef.current?.focus());
-          }}
-        >
-          {showCanvas ? <IconCanvas className="size-4" aria-hidden="true" /> : <IconConversation className="size-4" aria-hidden="true" />}
-          <span>
-            {showCanvas ? "MAIN Canvas" : "MAIN"}
-            <small id={`${surfaceMenuId}-${showCanvas}`}>
-              {config.language === "en"
-                ? (showCanvas ? "Nodes and diagrams" : "Chat and code")
-                : (showCanvas ? "节点与关系图" : "会话与代码")}
-            </small>
-          </span>
-          {showCanvas === canvasMode && <IconCheck className="size-4" aria-hidden="true" />}
-        </button>
-      ))}
-    </div>
-  );
   const surfaceSwitcher = (
-    <div className="relative w-fit" ref={surfaceMenuRef}>
-      <button
-        ref={surfaceMenuTriggerRef}
-        type="button"
-        aria-label={switchViewLabel}
-        aria-haspopup="menu"
-        aria-controls={surfaceMenuOpen ? surfaceMenuId : undefined}
-        aria-expanded={surfaceMenuOpen}
-        title={config.language === "en" ? "Switch view" : "切换工作台"}
-        data-testid="workbench-surface-menu-button"
-        className={`canvas-surface-trigger${canvasMode ? " canvas-rail-mode" : ""}`}
-        onClick={() => setSurfaceMenuOpen(value => !value)}
-        onKeyDown={event => {
-          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-          event.preventDefault();
-          setSurfaceMenuOpen(true);
-        }}
-      >
-        <IconLogoM className={canvasMode ? "size-5 theme-text" : "size-[18px] theme-text"} aria-hidden="true" />
-        {!canvasMode && <span className="canvas-surface-brand">AIN</span>}
-      </button>
-      {canvasMode ? surfaceMenu && createPortal(surfaceMenu, document.body) : surfaceMenu}
-    </div>
+    <WorkbenchSurfaceSwitcher zh={config.language !== "en"} canvas={canvasMode}
+      triggerRef={surfaceMenuTriggerRef} onSelect={onSelectWorkbenchSurface} />
   );
-
   if (canvasMode) {
     return (
       <CanvasSidebar
@@ -1360,27 +1223,68 @@ export default function Sidebar({
     );
   }
 
+  const projectRows = workspaceEntries.flatMap(workspace => {
+    const { parents, groups } = collaborationGroups(workspace.path, sortSessions(sessionsByWorkspace[workspace.path] || []));
+    const workspaceName = workspace.name || getWorkspaceName(workspace.path);
+    const match = !query || workspaceName.toLowerCase().includes(query);
+    const sessions = match ? parents : parents.filter(session =>
+      matchesSession(session) || groups.get(session.id)?.some(matchesSession));
+    return match || sessions.length ? [{ workspace, workspaceName, sessions, groups }] : [];
+  });
+  const chats = query ? sortedGlobalSessions.filter(matchesSession) : sortedGlobalSessions;
+
   return (
     <div
       ref={sidebarRef}
-      className={`relative z-10 flex shrink-0 flex-col overflow-hidden border-r ${
-        isBlackTheme ? "bg-[rgba(8,8,10,0.78)] backdrop-blur-xl backdrop-saturate-150" : "bg-[#09090b]"
-      } ${
-        isWorkspaceDropActive ? "border-[var(--accent)]" : "border-[#27272a]"
-      }`}
-      style={{ width: `var(--panel-drag-width, ${sidebarWidth}px)` }}
+      className="sidebar-shell relative z-10 flex shrink-0 flex-col overflow-hidden border-r"
+      style={{
+        width: `var(--panel-drag-width, ${sidebarWidth}px)`,
+        display: collapsed ? "none" : undefined,
+        fontSize: normalizeSidebarFontSize(config.sidebarFontSize),
+      }}
       data-workbench-panel="sidebar"
+      data-drop-active={isWorkspaceDropActive || undefined}
       data-testid="workspace-sidebar"
     >
-      <div
-        className={`flex shrink-0 flex-col justify-center px-4 pb-1 pt-10 select-none ${
-          isBlackTheme ? "bg-[rgba(10,10,12,0.62)]" : "bg-[#09090b]"
-        }`}
-      >
-        <div className="mb-4 flex flex-wrap items-center gap-2 select-none">
-          <div className="min-w-24 flex-1" data-tauri-drag-region>
-            {surfaceSwitcher}
-          </div>
+      <div className="shrink-0 px-3 select-none">
+        <div className="sidebar-topbar flex items-center justify-between" data-tauri-drag-region>
+          {surfaceSwitcher}
+          <button type="button" ref={searchTrigger}
+            className={`${panelIconButtonClass} ml-auto ${searchOpen ? "is-active" : ""}`}
+            data-testid="sidebar-search-toggle" title={searchLabel} aria-label={searchLabel}
+            aria-expanded={searchOpen} aria-controls={searchOpen ? "sidebar-search" : undefined}
+            onMouseDown={event => {
+              // WebKit blurs an empty search before clicking an unfocused button.
+              if (searchOpen) event.preventDefault();
+            }}
+            onClick={() => searchOpen ? closeSearch(true) : setSearchOpen(true)}>
+            <IconSearch className="size-4" aria-hidden="true" />
+          </button>
+          <button type="button" className={panelIconButtonClass} data-testid="collapse-sidebar"
+            title={zh ? "收起侧边栏" : "Collapse sidebar"} aria-label={zh ? "收起侧边栏" : "Collapse sidebar"}
+            onClick={onCollapse}>
+            <IconSidebar className="size-4" aria-hidden="true" />
+          </button>
+        </div>
+        {searchOpen && <div className="sidebar-search flex items-center gap-2" id="sidebar-search"
+          onBlur={event => {
+            if (!search && event.relatedTarget !== searchTrigger.current && !event.currentTarget.contains(event.relatedTarget)) closeSearch();
+          }}
+          onKeyDown={event => {
+            if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+              event.stopPropagation();
+              closeSearch(true);
+            }
+          }}>
+          <input autoFocus className="min-w-0 flex-1 bg-transparent outline-none" aria-label={searchLabel}
+            data-testid="sidebar-search" placeholder={searchLabel} value={search}
+            onChange={event => setSearch(event.target.value)} />
+          <button type="button" aria-label={zh ? "关闭搜索" : "Close search"} onClick={() => closeSearch(true)}>
+            <IconClose className="size-3.5" aria-hidden="true" />
+          </button>
+        </div>}
+        <div className="mb-2 flex items-center gap-2 font-medium text-[var(--surface-text-muted)] pl-1">
+          <span className="mr-auto">{projectsLabel}</span>
           {showUpdateButton && (
             <button
               type="button"
@@ -1397,15 +1301,6 @@ export default function Sidebar({
               {updateButtonText}
             </button>
           )}
-        </div>
-        {showUpdateButton && updateError && (
-          <div className="-mt-2 mb-3 truncate px-1 text-[10px] text-[#fca5a5]" title={updateError}>
-            {updateError}
-          </div>
-        )}
-
-        <div className="flex items-center justify-between gap-3 text-[13px] font-bold uppercase tracking-widest text-[#71717a]">
-          <span className="pointer-events-none">{projectsLabel}</span>
           <button
             type="button"
             onClick={onAddWorkspace || onSelectWorkspace}
@@ -1421,6 +1316,9 @@ export default function Sidebar({
             <IconPlus aria-hidden="true" className="h-[18px] w-[18px]" />
           </button>
         </div>
+        {showUpdateButton && updateError && (
+          <div className="mb-2 truncate px-1 text-[10px] text-[#f87171]" title={updateError}>{updateError}</div>
+        )}
         {isWorkspaceDropActive && (
           <div className="mt-3 rounded-md border border-[var(--accent)] bg-[var(--accent-subtle)] px-3 py-2 text-[11px] text-[#e4e4e7]">
             {dropHint}
@@ -1428,33 +1326,43 @@ export default function Sidebar({
         )}
       </div>
 
-      <div ref={sidebarSplitContainerRef} className="flex min-h-0 flex-1 flex-col px-3 pb-4 pt-1">
+      <div ref={sidebarSplitContainerRef} className="flex min-h-0 flex-1 flex-col px-2 pb-2">
         <div
           data-testid="sidebar-workspace-list"
           onScroll={handleAutoHideScroll}
           className="sidebar-auto-scrollbar min-h-[120px] flex-1 overflow-y-auto pr-1"
         >
           <div className="space-y-2">
-            {workspaceEntries.length === 0 ? (
+            {query && !projectRows.length ? (
+              <div className="px-3 py-4 text-xs text-[var(--surface-text-muted)]">
+                {zh ? "没有匹配的项目会话" : "No matching project chats"}
+              </div>
+            ) : workspaceEntries.length === 0 ? (
               <div className="mx-1 rounded-lg border border-dashed border-[#27272a] px-3 py-6 text-center text-[11px] leading-relaxed text-[#71717a]">
                 {dropHint}
               </div>
             ) : (
               <div className="space-y-1">
-                {workspaceEntries.map((workspace) => {
+                {projectRows.map(({ workspace, workspaceName, sessions, groups }) => {
                   const workspacePath = workspace.path;
-                  const { parents: sessions, groups } = collaborationGroups(workspacePath, sortSessions(sessionsByWorkspace[workspacePath] || []));
-                  const workspaceName = workspace.name || getWorkspaceName(workspacePath);
-                  const isExpanded = expandedWorkspaces[workspacePath] !== false;
+                  const isExpanded = Boolean(query) || expandedWorkspaces[workspacePath] !== false;
                   const isActiveWorkspace = activeScopeKey === workspacePath;
                   const activeSessionId = isActiveWorkspace
                     ? currentSessionId
                     : activeSessionByWorkspace[workspacePath] ?? null;
                   const status = workspaceStatuses[workspacePath] || "idle";
                   const showStatus = status && status !== "idle";
-                  const gitStatus = gitStatuses[workspacePath];
-                  const showGitIcon = gitStatus?.isRepo;
-                  const gitIconDisabled = showGitIcon && !gitStatus?.gitAvailable;
+                  const important = (id: number) => {
+                    const state = sessionStatuses[`${workspacePath}:${id}`];
+                    return state === "running" || state === "pending_review" || state === "error";
+                  };
+                  const recent = query ? sessions : sessions.filter((session, index) =>
+                    index < RECENT_SESSIONS || (isActiveWorkspace && session.id === activeSessionId)
+                    || important(session.id) || groups.get(session.id)?.some(member => important(member.id)));
+                  const hiddenCount = sessions.length - recent.length;
+                  const allVisible = showHistory[workspacePath];
+                  const menuOpen = workspaceMenu?.workspacePath === workspacePath;
+                  const gitOpen = gitMenu?.workspacePath === workspacePath;
 
                   return (
                     <div key={workspacePath} className="space-y-0.5">
@@ -1465,6 +1373,8 @@ export default function Sidebar({
                       >
                         <button
                           type="button"
+                          aria-expanded={isExpanded}
+                          disabled={Boolean(query)}
                           onClick={() =>
                             setExpandedWorkspaces((prev) => ({ ...prev, [workspacePath]: !isExpanded }))
                           }
@@ -1479,7 +1389,10 @@ export default function Sidebar({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onSelectWorkspaceRoot?.(workspacePath)}
+                          onClick={() => {
+                            setExpandedWorkspaces(prev => ({ ...prev, [workspacePath]: true }));
+                            onSelectWorkspaceRoot?.(workspacePath);
+                          }}
                           className="flex min-w-0 flex-1 items-center gap-2 text-left"
                           title={workspacePath}
                         >
@@ -1487,7 +1400,7 @@ export default function Sidebar({
                             data-testid="sidebar-workspace-icon"
                             className={`h-4 w-4 shrink-0 ${isActiveWorkspace ? "theme-text" : "text-[#71717a]"}`}
                           />
-                          <span className="sidebar-label truncate text-[13px] font-medium text-[#e4e4e7]">
+                          <span className="sidebar-label truncate font-medium text-[#e4e4e7]">
                             {workspaceName}
                           </span>
                           {workspace.pinned && (
@@ -1499,50 +1412,25 @@ export default function Sidebar({
                           )}
                         </button>
                         {showStatus && (
-                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" title={status} />
+                          <span className="sidebar-project-state" data-state={status} title={status} />
                         )}
-                        {showGitIcon && (
-                          <button
-                            type="button"
-                            data-sidebar-git-trigger="true"
-                            data-workspace={workspacePath}
-                            data-testid="sidebar-git-button"
-                            aria-expanded={gitMenu?.workspacePath === workspacePath}
-                            aria-controls={gitMenu?.workspacePath === workspacePath ? "sidebar-git-popover" : undefined}
-                            onClick={(event) => openGitMenu(event, workspacePath)}
-                            disabled={gitIconDisabled}
-                            className={`${panelIconButtonClass} ${gitMenu?.workspacePath === workspacePath ? "is-active" : "opacity-80 group-hover:opacity-100"}`}
-                            title={gitIconDisabled ? gitCopy.installGit : gitCopy.title}
-                          >
-                            <IconGitBranch className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          data-testid="workspace-new-session"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            workspacePath && onCreateSession?.(workspacePath);
-                          }}
-                          className={`${panelIconButtonClass} opacity-60 group-hover:opacity-100`}
-                          title={config.language === "en" ? "New project conversation" : "新建项目会话"}
-                        >
-                          <IconPlus className="h-3.5 w-3.5" />
-                        </button>
                         <button
                           type="button"
                           data-testid="sidebar-workspace-more"
+                          data-sidebar-git-trigger="true"
+                          data-workspace={workspacePath}
                           onClick={(event) => {
+                            closeGitMenu(false);
                             const trigger = event.currentTarget;
                             setWorkspaceMenu((current) => current?.workspacePath === workspacePath
                               ? null
                               : { workspacePath, trigger });
                           }}
-                          className={`${panelIconButtonClass} ${workspaceMenu?.workspacePath === workspacePath ? "is-active" : ""}`}
+                          className={`${panelIconButtonClass} ${menuOpen || gitOpen ? "is-active" : ""}`}
                           aria-label={workspaceMoreLabel}
                           aria-haspopup="menu"
-                          aria-expanded={workspaceMenu?.workspacePath === workspacePath}
-                          aria-controls={workspaceMenu?.workspacePath === workspacePath ? "sidebar-workspace-menu" : undefined}
+                          aria-expanded={menuOpen || gitOpen}
+                          aria-controls={menuOpen ? "sidebar-workspace-menu" : gitOpen ? "sidebar-git-popover" : undefined}
                           title={workspaceMoreLabel}
                         >
                           <IconEllipsis aria-hidden="true" className="h-4 w-4" />
@@ -1550,13 +1438,13 @@ export default function Sidebar({
                       </div>
 
                       {isExpanded && (
-                        <div className="ml-3 space-y-0.5 border-l border-[#27272a] pl-2">
+                        <div className="sidebar-project-sessions">
                           {sessions.length === 0 ? (
-                            <div className="py-3 text-center text-[11px] text-[#71717a]">
+                            <div className="py-3 text-center text-[0.88em] text-[#71717a]">
                               {t.noConversations || "No conversations yet"}
                             </div>
                           ) : (
-                            sessions.map(session => {
+                            (allVisible ? sessions : recent).map(session => {
                               const members = groups.get(session.id);
                               return members?.length ? <CollaborationGroup key={session.id + ":" + session.planLifecycleEpoch}
                                 parent={session} members={members} workspace={workspacePath} zh={config.language !== "en"}
@@ -1565,6 +1453,13 @@ export default function Sidebar({
                                 : renderSession(workspacePath, session, activeSessionId);
                             })
                           )}
+                          {hiddenCount > 0 && <button type="button" className="sidebar-more-history"
+                            data-testid="sidebar-more-history" aria-expanded={Boolean(allVisible)}
+                            onClick={() => setShowHistory(prev => ({ ...prev, [workspacePath]: !allVisible }))}>
+                            <IconChevronDown aria-hidden="true" className={`size-3 ${allVisible ? "rotate-180" : ""}`} />
+                            {allVisible ? (zh ? "收起历史会话" : "Show less")
+                              : (zh ? `再显示 ${hiddenCount} 条` : `Show ${hiddenCount} more`)}
+                          </button>}
                         </div>
                       )}
                     </div>
@@ -1577,6 +1472,7 @@ export default function Sidebar({
 
         <div className="mt-2 shrink-0 pt-1">
           <div
+            hidden={!chats.length}
             role="separator"
             aria-orientation="horizontal"
             aria-label={config.language === "en" ? "Resize chat list height" : "拖动调整聊天列表高度"}
@@ -1590,20 +1486,19 @@ export default function Sidebar({
           >
             <div
               className={`h-[2px] w-10 rounded-full transition-colors ${
-                isResizingChatSection ? "bg-[var(--accent)]" : "bg-[#27272a] group-hover:bg-[#52525b]"
+                isResizingChatSection ? "bg-[var(--accent)]" : "bg-[var(--surface-border)] group-hover:bg-[var(--surface-text-subtle)]"
               }`}
             />
           </div>
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 px-1">
-              <div className="text-[13px] font-bold uppercase tracking-wider text-[#71717a]">{chatLabel}</div>
+              <div className="font-medium text-[var(--surface-text-muted)] pl-1">{chatLabel}</div>
               <button
-                onClick={() => onCreateSession?.(GLOBAL_CHAT_KEY)}
-                className="flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-[#e4e4e7] transition-colors hover:bg-[#18181b] hover:text-white"
-                title={config.language === "en" ? "New chat" : "新建聊天"}
+                onClick={() => { closeSearch(); onCreateSession?.(GLOBAL_CHAT_KEY); }}
+                className={panelIconButtonClass}
+                aria-label={zh ? "新建聊天" : "New chat"} title={zh ? "新建聊天" : "New chat"}
               >
-                <IconPlus className="h-3.5 w-3.5" />
-                {newLabel}
+                <IconPlus className="size-4" aria-hidden="true" />
               </button>
             </div>
 
@@ -1613,43 +1508,23 @@ export default function Sidebar({
               aria-label={config.language === "en" ? "Chat sessions" : "聊天会话"}
               onScroll={handleAutoHideScroll}
               className="sidebar-auto-scrollbar space-y-0.5 overflow-y-auto pr-1"
-              style={{ height: `${chatSectionHeight}px` }}
+              style={{ height: chats.length ? `${chatSectionHeight}px` : 0 }}
             >
-              {sortedGlobalSessions.length === 0 ? (
-                <div className="py-4 text-center text-[11px] text-[#71717a]">
-                  {t.noChats || "No chats yet"}
-                </div>
-              ) : (
-                sortedGlobalSessions.map((session) => renderSession(GLOBAL_CHAT_KEY, session, activeGlobalSessionId))
-              )}
+              {chats.map((session) => renderSession(GLOBAL_CHAT_KEY, session, activeGlobalSessionId))}
             </div>
           </div>
         </div>
       </div>
 
-      <div className={`flex shrink-0 flex-col gap-1 border-t border-[#27272a] p-3 ${
-        isBlackTheme ? "bg-[rgba(10,10,12,0.58)]" : "bg-[#09090b]"
-      }`}>
-        <button
-          onClick={config.onOpenSkills}
-          className="flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-left text-xs font-medium text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#e4e4e7]"
-        >
-          <IconBook className="h-4 w-4" />
-          {t.skills || "Skills"}
+      <div className="sidebar-footer">
+        <button type="button" onClick={config.onOpenSkills} title={t.skills || "Skills"} aria-label={t.skills || "Skills"}>
+          <IconZap className="size-4" aria-hidden="true" />
         </button>
-        <button
-          onClick={config.onOpenKnowledge}
-          className="flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-left text-xs font-medium text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#e4e4e7]"
-        >
-          <IconSearch className="h-4 w-4" />
-          {t.knowledge || "Knowledge"}
+        <button type="button" onClick={config.onOpenKnowledge} title={t.knowledge || "Knowledge"} aria-label={t.knowledge || "Knowledge"}>
+          <IconBook className="size-4" aria-hidden="true" />
         </button>
-        <button
-          onClick={config.onOpenSettings}
-          className="flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-left text-xs font-medium text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#e4e4e7]"
-        >
-          <IconSettings className="h-4 w-4" />
-          {t.settings || "Settings"}
+        <button type="button" onClick={config.onOpenSettings} title={t.settings || "Settings"} aria-label={t.settings || "Settings"}>
+          <IconSettings className="size-4" aria-hidden="true" />
         </button>
       </div>
 
@@ -1772,7 +1647,8 @@ export default function Sidebar({
         const gap = 4;
         const width = Math.min(config.language === "en" ? 208 : 184, window.innerWidth - 2 * margin);
         const left = Math.max(margin, Math.min(anchor.right - width, window.innerWidth - width - margin));
-        const placeAbove = window.innerHeight - anchor.bottom < 120 && anchor.top > window.innerHeight - anchor.bottom;
+        const git = gitStatuses[workspaceMenuEntry.path];
+        const placeAbove = window.innerHeight - anchor.bottom < 208 && anchor.top > window.innerHeight - anchor.bottom;
         const select = (action: () => void) => {
           setWorkspaceMenu(null);
           workspaceMenu.trigger.focus({ preventScroll: true });
@@ -1792,7 +1668,7 @@ export default function Sidebar({
               ...(placeAbove ? { bottom: window.innerHeight - anchor.top + gap } : { top: anchor.bottom + gap }),
             }}
             onBlur={(event) => {
-              if (event.relatedTarget === workspaceMenu.trigger) return;
+              if (!event.relatedTarget || event.relatedTarget === workspaceMenu.trigger) return;
               if (!event.currentTarget.contains(event.relatedTarget)) setWorkspaceMenu(null);
             }}
             onKeyDown={(event) => {
@@ -1802,7 +1678,7 @@ export default function Sidebar({
                 workspaceMenu.trigger.focus({ preventScroll: true });
                 return;
               }
-              const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+              const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)'));
               const index = items.indexOf(document.activeElement as HTMLElement);
               const nextIndex = event.key === "Home" ? 0
                 : event.key === "End" ? items.length - 1
@@ -1815,12 +1691,34 @@ export default function Sidebar({
             }}
           >
             <button type="button" role="menuitem" tabIndex={-1} className={sidebarMenuItem}
+              data-testid="workspace-new-session"
+              onClick={() => select(() => {
+                closeSearch();
+                setExpandedWorkspaces(prev => ({ ...prev, [workspaceMenuEntry.path]: true }));
+                onCreateSession(workspaceMenuEntry.path);
+              })}>
+              <IconPlus aria-hidden="true" className="h-4 w-4" />
+              {zh ? "新建会话" : "New session"}
+            </button>
+            {git?.isRepo && (
+              <button type="button" role="menuitem" tabIndex={-1} className={sidebarMenuItem}
+                data-testid="sidebar-git-button" aria-haspopup="dialog" disabled={!git.gitAvailable}
+                title={git.gitAvailable ? gitCopy.title : gitCopy.installGit}
+                onClick={() => select(() => openGitMenu(workspaceMenu.trigger, workspaceMenuEntry.path))}>
+                <IconGitBranch aria-hidden="true" className="h-4 w-4" />
+                <span>Git</span>
+                <span className="ml-auto truncate text-xs text-[var(--surface-text-muted)]">{git.branch}</span>
+                <IconChevronRight className="size-3.5 text-[var(--surface-text-muted)]" aria-hidden="true" />
+              </button>
+            )}
+            <button type="button" role="menuitem" tabIndex={-1} className={sidebarMenuItem}
               onClick={() => select(() => onSetWorkspacePinned(workspaceMenuEntry.path, !workspaceMenuEntry.pinned))}>
               <IconPin aria-hidden="true" className="h-4 w-4" />
               {workspaceMenuEntry.pinned
                 ? (config.language === "en" ? "Unpin" : "取消置顶")
                 : (config.language === "en" ? "Pin" : "置顶")}
             </button>
+            <div role="separator" className="mx-2 my-1 h-px bg-[var(--surface-border-soft)]" />
             <button type="button" role="menuitem" tabIndex={-1} className={sidebarMenuItem}
               onClick={() => select(() => onRemoveWorkspaceEntry(workspaceMenuEntry.path))}>
               <IconFolderMinus aria-hidden="true" className="h-4 w-4" />
@@ -1864,6 +1762,7 @@ export default function Sidebar({
           <div
             ref={gitMenuRef}
             id="sidebar-git-popover"
+            tabIndex={-1}
             role="dialog"
             aria-modal="false"
             aria-label={gitCopy.title}

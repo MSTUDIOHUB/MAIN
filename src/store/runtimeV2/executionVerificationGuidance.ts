@@ -12,6 +12,7 @@ import {
 } from "../../lib/runtime-v2/validationReceipt";
 import { unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
 import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
+import { managedWebPreviewHint } from "./executionWebPreview";
 
 export const SELF_VERIFICATION_OBSTACLE_CODES: ReadonlySet<string> = new Set([
   "browser_runtime_unavailable",
@@ -136,6 +137,7 @@ export function runtimeV2VerificationObstacleHandoffReady(
 }
 
 export function runtimeV2SelfVerificationGuidance(input: {
+  readonly managedBrowserAvailable?: boolean;
   readonly aggregate: TurnAggregateV1 | null;
   readonly requestMode: string;
   readonly toolNames: ReadonlySet<string>;
@@ -150,11 +152,20 @@ export function runtimeV2SelfVerificationGuidance(input: {
       ? `Live verification encountered an obstacle (${obstacle.code}${obstacle.target ? ` on ${obstacle.target}` : ""}). Do not blindly repeat the blocked check. Finish any remaining independent feasible checks, then give the user clear, minimal local steps to verify the remaining items.`
       : `自动验证遇到环境或权限阻碍（${obstacle.code}${obstacle.target ? `，目标：${obstacle.target}` : ""}）。不要盲目重复已受阻的检查；完成其余仍可独立执行的检查后，用清晰、最简的步骤指引用户完成剩余本机验证。`;
   }
+  if (aggregate && input.managedBrowserAvailable && !canReportValidation &&
+      (requestMode === "execute" || requestMode === "validate") &&
+      (toolNames.has("browser_evaluate") || toolNames.has("tool_search"))) {
+    const hint = managedWebPreviewHint(aggregate, phaseLanguage);
+    if (hint) return hint;
+  }
   const hasMutations = Boolean(aggregate && latestRuntimeV2WorkspaceChange(aggregate));
   if (requestMode !== "validate" || canReportValidation || !hasMutations) return "";
   if (!toolNames.has("run_command") && !toolNames.has("tool_search") && !toolNames.has("browser_evaluate")) {
     return "";
   }
+  if (input.managedBrowserAvailable === false) return english
+    ? "Use available project checks. Report any runtime or interaction behavior you could not verify."
+    : "使用当前可用的项目检查，如实说明尚未验证的运行或交互行为。";
   return english
     ? "MAIN runs on the local machine: run_command can execute local tests, scripts, or CLIs, and tool_search can unlock browser_evaluate (with optional managed start_command server and screenshots) for local UI checks. Syntax or type checks alone do not prove runtime or UI behavior; if a live check hits an environment, permission, or resource obstacle, stop retrying and guide the user through the exact remaining checks."
     : "MAIN 运行在本机：run_command 可直接执行本地测试、脚本或 CLI，tool_search 可解锁 browser_evaluate（支持 start_command 托管本地服务与截图回看）进行界面验证。语法或类型检查不能代替运行或交互验证；若实测遇到环境、权限或资源阻碍，停止盲目重试并明确指引用户完成剩余验证。";

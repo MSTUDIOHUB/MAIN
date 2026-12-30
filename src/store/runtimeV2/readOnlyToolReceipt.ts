@@ -47,7 +47,7 @@ export function runtimeV2ToolModelContent(
 
 /** Persist the exact bounded receipt seen by the model, including failures. */
 export function withRuntimeV2ModelReceipt(input: RuntimeV2ExecutionPortsInput, port: ToolPort): ToolPort {
-  return { async execute(request) {
+  return { canOverlapRead: port.canOverlapRead, async execute(request) {
     const name = String(request.command.payload.toolName);
     const knowledgeAllowed = ["knowledge_search", "knowledge_get_excerpt"].includes(name) &&
       !!input.context.knowledgeContext?.references.length && !["stale", "error"].includes(input.context.knowledgeContext.state);

@@ -19,6 +19,7 @@ for (const theme of ["light", "dark", "black"]) {
       const store = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
       const runtime = await import("/src/lib/runtime-v2/index.ts");
       const { formatReadFileWindowForModel } = await import("/src/lib/readFileWindow.ts");
+      const { diagnosticPreview } = await import("/src/lib/commandDiagnostics.ts");
       window.history.replaceState(null, "", "/?e2eScenario=runtime-tool-outcomes");
       const state = store.useAppStore.getState();
       const marker = state.harnessRunMarker!;
@@ -40,7 +41,8 @@ for (const theme of ["light", "dark", "black"]) {
         { toolName: "load_skill", target: "s:internal-ref", status: "succeeded", failureKind: undefined, failureReasonCode: undefined, code: "skill.loaded",
           raw: longSkill, presentationRaw: longSkill.slice(0, 3962) + "\n[Tool output truncated by Runtime v2.]" },
         { toolName: "run_command", target: "outside-scope command", status: "blocked", failureKind: "not_authorized", failureReasonCode: "scope_denied", code: "TOOL_BLOCKED" },
-        { toolName: "run_command", target: "exit 6", status: "failed", failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero", code: "TOOL_ERROR" },
+        { toolName: "run_command", target: "node artifacts/_repro-punct.mjs", status: "failed", failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero", code: "TOOL_ERROR",
+          raw: diagnosticPreview({ exitCode: 1, stderr: "AssertionError: unexpected punctuation", stdout: "" }, 4000) },
         { toolName: "read_file", target: "literal.txt", status: "succeeded", failureKind: undefined, failureReasonCode: undefined, code: "READ_FILE_RESULT",
           raw: formatReadFileWindowForModel("literal.txt", 'const literal = "TOOL_ERROR";\n', { start_line: 1, end_line: 1 }) },
       ];
@@ -55,7 +57,8 @@ for (const theme of ["light", "dark", "black"]) {
           presentation: { toolName: item.toolName, target: item.target, message: item.presentationRaw || raw, observationSummary: item.presentationRaw || raw } });
         // Deliberately restore old, already-settled rows with raw protocol copy.
         blocks.push({ id: 900 + index, type: "tool", turnId: turn.turnId, runId: run.runId,
-          toolCallId: idempotencyKey, toolName: item.toolName, target: item.target, toolStatus: "failed", status: "error", message: raw } as any);
+          toolCallId: idempotencyKey, toolName: item.toolName, target: item.target, toolStatus: "failed", status: "error", message: raw,
+          why: `对 \`${item.target}\` 执行 ${item.toolName}` } as any);
       });
       append("run.paused", { run, blocker: { requestId: "outcome-pause", reasonCode: "external_state_required", evidenceSequence: sequence - 1,
         message: "外部验收设备尚未就绪，可检查已记录结果。", options: ["recheck", "stop"] } });
@@ -91,12 +94,42 @@ for (const theme of ["light", "dark", "black"]) {
     await expect(steps.nth(4)).toContainText("已读取文件第 1–1 行");
     await expect(page.locator("body")).not.toContainText(/TOOL_NOT_EXECUTED|TOOL_BLOCKED|READ_FILE_RESULT|provider-call-|skill\.loaded|global:private-skill-version/);
     await page.screenshot({ path: testInfo.outputPath(`tool-outcomes-${theme}.png`), fullPage: true });
+    const failed = steps.nth(3);
+    const failureToggle = failed.getByTestId("turn-archive-step-toggle");
+    await expect(failureToggle).toContainText("命令执行失败");
+    await failureToggle.click();
+    await expect(failureToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(failureToggle).toContainText("命令执行失败");
+    await expect(failureToggle).toContainText("退出码 1");
+    const command = "node artifacts/_repro-punct.mjs";
+    const panel = failed.getByTestId("activity-tool-row");
+    await expect(panel.getByTestId("turn-archive-step-intent")).toHaveText(command);
+    await expect(failed).not.toContainText(/原始输出已保留|AI 申请|目的：|结果：|run_command|AssertionError/);
+    expect((await failed.innerText()).split("_repro-punct.mjs")).toHaveLength(2);
+    const row = await failed.boundingBox();
+    const inset = await panel.boundingBox();
+    expect(Math.abs(row!.x - inset!.x)).toBeLessThan(1);
+    expect(Math.abs(row!.width - inset!.width)).toBeLessThan(1);
+    await failed.screenshot({ path: testInfo.outputPath(`command-expanded-${theme}.png`) });
+    const debug = panel.getByTestId("tool-debug-details");
+    await debug.locator("summary").click();
+    await expect(debug.locator("pre")).toContainText("AssertionError: unexpected punctuation");
+    await failed.screenshot({ path: testInfo.outputPath(`command-debug-${theme}.png`) });
+    await failureToggle.press("Enter");
+    await expect(failureToggle).toContainText("命令执行失败");
+    await expect(panel).toHaveCount(0);
+    const blocked = steps.nth(2);
+    await blocked.getByTestId("turn-archive-step-toggle").click();
+    await expect(blocked).toContainText("超出授权范围");
+    await expect(blocked).not.toContainText(/执行失败|退出码|scope_denied|TOOL_BLOCKED/);
+    await blocked.screenshot({ path: testInfo.outputPath(`command-blocked-${theme}.png`) });
+    await blocked.getByTestId("turn-archive-step-toggle").click();
     const first = steps.nth(0);
-    // Open the operation card, then its separately disclosed raw diagnostics.
+    // Raw diagnostics require an explicit disclosure, including for skipped tools.
     const details = first.getByTestId("tool-debug-details");
     const toggle = first.getByTestId("turn-archive-step-toggle");
     if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
-    await first.getByRole("button", { name: "读取技能：Unity CLI 未执行", exact: true }).click();
+    await expect(first.getByTestId("activity-tool-row")).toContainText("Unity CLI");
     await expect(details).toBeVisible();
     await expect(details.locator("pre")).not.toBeVisible();
     await details.locator("summary").click();

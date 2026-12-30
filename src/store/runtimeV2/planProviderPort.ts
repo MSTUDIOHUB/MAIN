@@ -1,7 +1,7 @@
 import { buildCommentaryLanguageAnchor, shouldPublishPublicCommentary } from "../../lib/languageContract";
+import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
-import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { buildPlanDecisionJournal } from "../../lib/planDecisionJournal";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
@@ -12,14 +12,16 @@ import { runtimeV2BuiltinCapabilityRestriction } from "./executionCapabilityRest
 import { normalizeTurnCapabilityRestrictions } from "../../lib/turnCapabilities";
 import { normalizeNetworkRead } from "../../lib/networkRead";
 import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
+import { getModelLaneActiveRequestCount } from "../../lib/modelLaneCoordinator";
+import { adaptiveReasoningPolicy, deriveRuntimeV2ReasoningOnlyTimeoutMs, RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS } from "./adaptiveReasoning";
 import { isOpenAiCloudChatCompletions, prefersJsonObjectStructuredOutput } from "../../lib/openAiChatReplay";
 import { mapProviderToolCallIds, providerAssistantHistory } from "./providerChatHistory";
-import { boundReadOnlyHistory, createReadOnlyHistoryCompactionState, referenceDuplicatePlanSourceReceipts, type ReadOnlyHistoryCompactionState } from "./readOnlyHistory";
-import { projectPlanSkillGuidance } from "./planSkillGuidance";
+import { buildPlanRequestHistory } from "./planRequestHistory";
 import { isStreamOutputLimited, omitsStructuredOutputResponseFormat } from "../../lib/streaming";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   hasRuntimeV2ToolMarkup,
+  isRuntimeV2OpeningCommentaryDue,
   normalizeProviderResponseV1,
   type RuntimeV2NormalizedProviderResult,
   type RuntimeV2RunIdentity,
@@ -40,7 +42,6 @@ import {
   isPlanSubmissionStage,
   planModelTools,
   planProviderResponseDiagnostics,
-  planTextEnvelopeTranscript,
   selectPlanModelTools,
   synthesisPlanTranscript,
   validationRepairTranscript,
@@ -48,22 +49,21 @@ import {
   type PlanProviderTransport,
 } from "./planModelProtocol";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
-import { formatRuntimeV2ToolSchemaHint, normalizeRuntimeV2ProviderToolCalls, runtimeV2ProviderToolArgumentViolation } from "./executionProviderTools";
+import { normalizeRuntimeV2ProviderToolCalls } from "./executionProviderTools";
 import { buildPlanProviderResponseShapeEvent, planRequestMetrics } from "./planRequestMetrics";
 import { adaptPlanBlockingQuestions, admittedPlanQuestionPurpose, ASK_PLAN_QUESTIONS } from "./planQuestionTool";
-import { buildPlanToolAdmissionRejectionMessages, replaceTrailingPlanAdmissionRejectionGroup } from "./planProviderAdmission";
+import { admitPlanToolBatch, buildPlanToolAdmissionRejectionMessages, replaceTrailingPlanAdmissionRejectionGroup } from "./planProviderAdmission";
 import { executePlanProviderStream, type PlanProviderStreamMetrics } from "./planProviderStream";
 import { runtimeV2ProviderContextAudit } from "./providerContextAudit";
 import { settleFailedPlanProviderRequest } from "./planProviderFailure";
 import { planDelegationOffer } from "./planDelegationOffer";
 type StoreGet = () => any;
 type RuntimeV2PlanLog = (event: string, data?: Record<string, unknown>) => void;
-const PLAN_REASONING_ONLY_TIMEOUT_MS = 60_000;
-const planReadOnlyCompactionByLedger = new WeakMap<PlanLedger, ReadOnlyHistoryCompactionState>();
 export interface RuntimeV2PlanProviderResult extends RuntimeV2NormalizedProviderResult {
   /** Request-local admission surface shared by all provider transports. */
   readonly advertisedToolNames: readonly string[];
   readonly transport: PlanProviderTransport;
+  readonly reasoningTimedOut?: boolean;
   readonly rejectedAdmission?: boolean;
   readonly unexpectedToolNames?: readonly string[];
 }
@@ -80,6 +80,7 @@ export async function requestPlanModel(input: {
   readonly collaboration: Readonly<Record<string, unknown>>;
   readonly submissionRepairPending: boolean;
   readonly compactRecovery?: boolean;
+  readonly retryAfterReasoningTimeout?: boolean;
   readonly transport?: PlanProviderTransport;
   readonly explicitFallback?: boolean;
   readonly repetitionFallback?: boolean;
@@ -105,14 +106,18 @@ export async function requestPlanModel(input: {
     ? input.transport ?? "native_tool"
     : "native_tool";
   const adapterCapabilities = deriveProviderAdapterCapabilities(settings);
+  const recovery = adaptiveReasoningPolicy(config, settings);
+  const retryEffort = input.retryAfterReasoningTimeout && input.compactRecovery && !input.customTools
+    ? recovery.retryEffort : undefined;
   const repairReasoningDisabled = (
     input.submissionRepairPending || input.compactRecovery === true
   ) &&
+    !recovery.manual &&
     !openAiCloudChat &&
     adapterCapabilities.reasoningToggle;
   const requestSettings = repairReasoningDisabled
     ? { ...settings, reasoningRequest: "off" as const, preserveAssistantReasoning: false }
-    : settings;
+    : retryEffort ? { ...settings, localReasoningEffort: retryEffort } : settings;
   const transport =
     requestedTransport === "native_tool" &&
       !adapterCapabilities.nativeToolRoundTrip
@@ -130,12 +135,14 @@ export async function requestPlanModel(input: {
   const activeSubagents = Array.isArray(input.collaboration.activeSubagents) ? input.collaboration.activeSubagents : [];
   const remainingSubagentCapacity = Math.max(0, Math.floor(Number(input.collaboration.remainingSubagentCapacity) || 0));
   const collaborationAllowed = input.collaboration.collaborationAllowed === true;
-  const delegation = planDelegationOffer(input.ledger.snapshot(), input.run.runId, input.collaboration, input.context.phaseLanguage);
+  const delegation = planDelegationOffer(input.ledger.snapshot(), input.run.runId, input.collaboration);
   const planTools = selectPlanModelTools({
     submissionStage,
     submissionRepairPending: input.submissionRepairPending,
     collaborationAllowed,
     requiresProposal: input.collaboration.collaborationRequiresProposal === true,
+    automaticWait: input.collaboration.automaticDelegation === true &&
+      (activeSubagents.length > 0 || Number(input.collaboration.settledSubagentCount) > 0),
     spawnAllowed: delegation.spawnAllowed && !structuredResponse && !input.compactRecovery &&
       !input.submissionRepairPending && !input.validationRepair && !input.validationDiscoveryFocus,
     collaborationRequired,
@@ -216,7 +223,6 @@ export async function requestPlanModel(input: {
         : PLAN_SYNTHESIS_REQUEST_TIMEOUT_MS
       : PLAN_MODEL_REQUEST_TIMEOUT_MS,
   );
-  const reasoningOnlyTimeoutMs = input.customTools ? undefined : PLAN_REASONING_ONLY_TIMEOUT_MS;
   const activity = beginCapsuleModelActivity(input.run, command.idempotencyKey, requestAbort.signal);
   try {
     appendRuntimeV2GuidanceHistory(input.messages, input.ledger.snapshot(), input.run, command.idempotencyKey);
@@ -241,30 +247,50 @@ export async function requestPlanModel(input: {
     if (!collaborationRequired && advertisedToolNames.includes("spawn_subagent") && delegation.guidance) {
       planRequestMessages.push({ role: "system", content: delegation.guidance });
     }
-    const projectHistory = createTerminalCredentialProjection({ events: input.ledger.snapshot()?.events, agentMessages: planRequestMessages });
-    const safeRequestMessages = projectTerminalCredentialModelMessages(planRequestMessages, projectHistory);
-    const unboundedRequestMessages = textEnvelope
-      ? planTextEnvelopeTranscript(safeRequestMessages, planTools, input.context.phaseLanguage, !allowAnswer)
-      : safeRequestMessages;
+    const openingProgressDue =
+      !structuredResponse &&
+      !textEnvelope &&
+      !requiredSpawn &&
+      !input.submissionRepairPending &&
+      !input.compactRecovery &&
+      !input.validationRepair &&
+      !input.validationDiscoveryFocus &&
+      !input.repetitionFallback &&
+      !input.explicitFallback &&
+      offeredTools.length > 0 &&
+      input.stage === "discovery" &&
+      isRuntimeV2OpeningCommentaryDue(input.ledger.snapshot());
+    if (openingProgressDue) {
+      planRequestMessages.push({
+        role: "system",
+        content:
+          "At the start of planning, briefly state in 1-2 sentences alongside your first native tool call your understanding of the goal, key scope or constraints, and what you will inspect or clarify first. Do not claim anything is already verified, and do not send a separate text-only reply without a tool call.",
+      });
+    }
     const maxOutputTokens = input.compactRecovery
       ? Math.min(budget?.outputBudget ?? PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS, PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS)
       : budget?.outputBudget ?? (submissionStage ? PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS : undefined);
-    let planCompaction = planReadOnlyCompactionByLedger.get(input.ledger);
-    if (!planCompaction) {
-      planCompaction = createReadOnlyHistoryCompactionState();
-      planReadOnlyCompactionByLedger.set(input.ledger, planCompaction);
-    }
-    const requestMessages = budget
-      ? boundReadOnlyHistory(unboundedRequestMessages, {
-          contextLimit: budget.contextLimit,
-          reservedOutputTokens: maxOutputTokens || budget.outputBudget,
-          tools: offeredTools,
-          preserveUserMessages: true,
-          compactSkillGuidance: true,
-          stickyState: planCompaction,
-        })
-      : projectPlanSkillGuidance(referenceDuplicatePlanSourceReceipts(unboundedRequestMessages));
+    const { requestMessages, disposition, messagesBeforeBudget } = buildPlanRequestHistory({
+      ledger: input.ledger, context: input.context, compactRecovery: input.compactRecovery, maxOutputTokens,
+      messages: planRequestMessages, offeredTools, envelopeTools: textEnvelope ? planTools : undefined, toolRequired: !allowAnswer,
+    });
     const requestMetrics = planRequestMetrics({ messages: requestMessages, tools: offeredTools, responseFormat });
+    // Keep the existing Plan guard on other profiles. Only a capable local
+    // adapter can negotiate a strength-aware retry. Interviews own their tools.
+    const skipGuard = !!input.customTools || config.activeProfile === "local" &&
+      (config.adaptiveReasoningRecovery === false || requestSettings.reasoningRequest === "off" ||
+        recovery.manual && !recovery.enabled);
+    const resolveReasoningOnlyTimeoutMs = !skipGuard && recovery.enabled
+      ? (queued = false) => deriveRuntimeV2ReasoningOnlyTimeoutMs({
+          isLocal: true, effort: retryEffort ?? recovery.effort,
+          activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(config) + Number(queued)),
+          estimatedInputTokens: requestMetrics.estimatedInputTokens, contextLimit: budget?.contextLimit,
+          remainingDeadlineMs: Math.max(1, input.deadlineAt - Date.now()),
+          reserveRetry: recovery.manual && !input.compactRecovery && !input.submissionRepairPending,
+        })
+      : undefined;
+    const reasoningOnlyTimeoutMs = skipGuard ? undefined
+      : resolveReasoningOnlyTimeoutMs?.(true) ?? RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS;
     const requestTokenBudget = Math.max(2_048, requestMetrics.estimatedInputTokens + (maxOutputTokens || 4_096));
     activity.setContext(buildCapsuleModelActivityContext({
       aggregate: input.ledger.snapshot(),
@@ -275,6 +301,7 @@ export async function requestPlanModel(input: {
     }));
     input.logStoreEvent("runtime_v2_plan_provider_request_opened", {
       ...requestTrace,
+      ...(disposition && { stickyCompactionStatus: disposition }),
       guidanceIds: requestMessages.flatMap(message => message.runtimeGuidanceId ? [message.runtimeGuidanceId] : []),
       evidenceCount: input.ledger.snapshot()?.evidence.length || 0,
       stage: input.stage,
@@ -298,13 +325,15 @@ export async function requestPlanModel(input: {
       adapterNativeToolRoundTrip:
         adapterCapabilities.nativeToolRoundTrip,
       repairReasoningDisabled,
+      ...(requestSettings.localReasoningMode && { localReasoningMode: requestSettings.localReasoningMode }),
+      ...(requestSettings.localReasoningEffort && { localReasoningEffort: requestSettings.localReasoningEffort }),
       offeredToolCount: offeredTools.length,
       offeredToolNames: offeredTools.map((tool) => tool.function.name),
       editorObservationTools: offeredTools.map(tool => tool.function.name).filter(name => RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name)),
       projectBaselineFingerprint: input.context.projectBaselineContext?.fingerprints.overall || null,
       catalogToolNames: advertisedToolNames,
       promptMessageCount: requestMessages.length,
-      messagesBeforeBudget: unboundedRequestMessages.length,
+      messagesBeforeBudget,
       ...requestMetrics,
       laneTokenBudget: requestTokenBudget,
       contextLimit: budget?.contextLimit ?? null,
@@ -331,11 +360,12 @@ export async function requestPlanModel(input: {
       offeredTools,
       contextAudit: runtimeV2ProviderContextAudit({
         runId: input.run.runId,
+        attemptId: input.run.attemptId,
         turnId: input.run.turnId,
         parentRunId: input.run.parentRunId,
         commandKey: command.idempotencyKey,
         lane: "plan",
-        compacted: !!input.compactRecovery || requestMessages.length < unboundedRequestMessages.length,
+        disposition, compacted: disposition?.startsWith("compacted_") === true,
         log: input.logStoreEvent,
       }, input.context, undefined, input.ledger.snapshot()?.objective.text),
       maxOutputTokens,
@@ -343,8 +373,11 @@ export async function requestPlanModel(input: {
       responseFormat,
       ...(!useJsonObject && jsonObjectFallbackInstruction ? { jsonObjectFallbackInstruction } : {}),
       reasoningOnlyTimeoutMs,
+      resolveReasoningOnlyTimeoutMs,
       transport,
       allowPublicText: !structuredResponse && !textEnvelope && !input.submissionRepairPending,
+      showLocalReasoningDetails: config.activeProfile === "local"
+        ? () => input.get().config.showLocalReasoningDetails === true : undefined,
       onPublicText: (text) => {
         const publicText = !hasRuntimeV2ToolMarkup(text) &&
           shouldPublishPublicCommentary(text, input.context.phaseLanguage).allow
@@ -374,7 +407,9 @@ export async function requestPlanModel(input: {
           }]
       : structuredResponse ? [] : result.toolCalls;
     const commentaryText = !structuredCandidate && actionableText
-      ? result.semanticContent || actionableText
+      ? (result.semanticContent !== undefined
+          ? result.semanticContent
+          : sanitizeAssistantDisplayContent(actionableText).trim())
       : "";
     const commentaryCheck = adaptedToolCalls.length > 0 && commentaryText.trim()
       ? shouldPublishPublicCommentary(commentaryText, input.context.phaseLanguage)
@@ -397,7 +432,7 @@ export async function requestPlanModel(input: {
     }
     const providerNormalized = normalizeProviderResponseV1({
       visibleText: structuredCandidate ? "" : actionableText,
-      ...(!structuredCandidate && !commentarySuppressed && actionableText && result.semanticContent ? { commentary: result.semanticContent } : {}),
+      ...(!structuredCandidate && !commentarySuppressed && commentaryText.trim() ? { commentary: commentaryText } : {}),
       toolCalls: adaptedToolCalls,
       usage: result.usage,
       diagnostics: planProviderResponseDiagnostics({
@@ -416,46 +451,9 @@ export async function requestPlanModel(input: {
       canAskPlanQuestions && advertisedToolNames.includes(SUBMIT_WORK_PLAN_TOOL_NAME)
         ? adaptPlanBlockingQuestions(normalizedCalls, SUBMIT_WORK_PLAN_TOOL_NAME, input.context.phaseLanguage)
         : normalizedCalls };
-    const unexpectedToolNames = [...new Set(
-      normalized.toolCalls
-        .map((call) => call.name)
-        .filter((name) => !advertisedToolNames.includes(name)),
-    )];
-    const argumentViolation = unexpectedToolNames.length === 0
-      ? runtimeV2ProviderToolArgumentViolation(
-          // Effect-free WorkPlan readiness belongs to assessment; preserve
-          // useful Markdown. Ordinary tools retain exact schema admission.
-          normalized.toolCalls.filter(call => !(call.name === SUBMIT_WORK_PLAN_TOOL_NAME &&
-            typeof call.arguments.planMarkdown === "string" && call.arguments.planMarkdown.trim())),
-          planTools,
-        )
-      : null;
-    const admittedResult = unexpectedToolNames.length === 0 && !argumentViolation
-      ? normalized
-      : {
-          ...normalized,
-          toolCalls: [],
-          diagnostics: [
-            ...normalized.diagnostics,
-            argumentViolation
-              ? {
-                  code: "tool_arguments_rejected",
-                  message: [`${argumentViolation.call.name} did not satisfy its exact advertised Plan schema: ${argumentViolation.reason}.`,
-                    formatRuntimeV2ToolSchemaHint(argumentViolation.call.name, planTools, argumentViolation.fieldPath), `Allowed tools: ${advertisedToolNames.join(", ")}.`,
-                    "The entire provider-selected batch was rejected; no tool was admitted or executed."].filter(Boolean).join(" "),
-                  retryable: true,
-                }
-              : {
-                  code: "tool_surface_rejected",
-                  message: [
-                    `Provider returned tools outside the advertised Plan surface: ${unexpectedToolNames.join(", ")}.`,
-                    `Allowed tools: ${advertisedToolNames.join(", ")}.`,
-                    "No tool was admitted or executed.",
-                  ].join(" "),
-                  retryable: true,
-                },
-          ],
-        };
+    const { unexpectedToolNames, argumentViolation, admittedResult } = admitPlanToolBatch(
+      normalized, planTools, advertisedToolNames,
+    );
     const replay = !structuredResponse && !textEnvelope && !outputTruncated && !result.protocolViolation &&
       unexpectedToolNames.length === 0 && !argumentViolation ? result.providerAssistantReplay : undefined;
     const providerToolCallIds = mapProviderToolCallIds(replay, result.toolCalls, admittedResult.toolCalls);
@@ -508,6 +506,7 @@ export async function requestPlanModel(input: {
     }
     return {
       ...admitted,
+      ...(result.clientStopReason === "reasoning_only_timeout" && { reasoningTimedOut: true }),
       advertisedToolNames,
       transport,
       ...(unexpectedToolNames.length > 0 || argumentViolation ? { rejectedAdmission: true, unexpectedToolNames } : {}),

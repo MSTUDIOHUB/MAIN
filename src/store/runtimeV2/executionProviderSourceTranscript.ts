@@ -22,6 +22,7 @@ export interface RuntimeV2TranscriptSourceWindow {
   readonly callId: string;
   readonly order: number;
   readonly replayed: boolean;
+  readonly revalidated?: true;
   readonly path: string;
   readonly version: string;
   readonly totalLines: number;
@@ -128,6 +129,32 @@ export function verifiedTranscriptReplay(
   const path = parsedTranscriptToolArguments(call.function.arguments).path;
   return typeof content === "string" && matchesRuntimeV2SourceReplay(proof, path, content, workspace ?? effects.workspaceKey)
     ? proof : null;
+}
+
+/** A single previous read can now cover several disjoint unchanged ranges.
+ * Never manufacture history or expose a byte from a private file diff. */
+export function transcriptSourceWindows(
+  group: RuntimeV2TranscriptToolGroup,
+  call: RuntimeV2TranscriptToolGroup["calls"][number],
+  effects?: RuntimeV2ProviderEffectFacts,
+  workspace?: string,
+): RuntimeV2TranscriptSourceWindow[] {
+  const fact = effects?.sourceReadVersionsByToolCallId.get(call.id);
+  const fragments = fact?.revalidated;
+  if (!fragments) {
+    const window = transcriptSourceWindow(group, call, effects, workspace);
+    return window ? [window] : [];
+  }
+  const version = fact.laterWriteVersion;
+  if (!version || !fact.receipt || call.function.name !== "read_file" ||
+      effects?.invalidatedSourceReadToolCallIds.has(call.id) || effects?.replayedToolCallIds.has(call.id) ||
+      group.resultsByCallId.get(call.id)?.content !== fact.receipt ||
+      !sameRuntimeV2File(String(parsedTranscriptToolArguments(call.function.arguments).path || ""),
+        fact.target, workspace ?? effects?.workspaceKey)) return [];
+  return fragments.windows.map(part => ({
+    ...part, callId: call.id, order: group.order, replayed: false, revalidated: true,
+    path: normalizedTranscriptPath(fact.target), version, totalLines: fragments.totalLines,
+  }));
 }
 
 /**

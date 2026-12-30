@@ -1,5 +1,5 @@
 import { mainToolPolicy } from "./executionMainPolicy";
-import { sessionToolDecision, sessionWriteRejection } from "./sessionAuthorization";
+import { artifactScopeDenial } from "./executionArtifactScope";
 import { fullAccessCriticalShellDecision, resolveRuntimeV2FullAccessBuiltIn, resolveRuntimeV2ShellTarget } from "./executionFullAccess";
 import { isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import {
@@ -89,8 +89,6 @@ export function validateToolAgainstPhaseAndPlan(input: {
   readonly deferDirectDeleteSourceLease?: boolean;
 }): RuntimeV2PlanToolAuthorizationResult {
   const aggregate = aggregateForCurrentTurn(input.ports);
-  const session = sessionToolDecision(input);
-  if (session) return session;
   if (input.toolName === "run_isolated_test" && (aggregate?.strategy !== "execute" ||
       input.command.kind !== "execute_tool" || !input.ports.context.runWorkspace || runtimeV2CatalogToolSource(authorizationFor(input.ports), input.toolName) !== "built_in")) {
     return { allowed: false, reason: "An isolated check needs a direct execution workspace. It cannot replace a reviewed validator.",
@@ -111,6 +109,8 @@ export function validateToolAgainstPhaseAndPlan(input: {
     authorization,
     input.toolName,
   );
+  const denial = artifactScopeDenial(input.ports, input.toolName, catalogSource, input.command);
+  if (denial) return { allowed: false, reason: denial, failureKind: "not_authorized", reasonCode: "chat_artifact_scope" };
   const catalogRisk = runtimeV2ToolRiskForCall(
     authorization,
     input.toolName,
@@ -148,7 +148,10 @@ export function validateToolAgainstPhaseAndPlan(input: {
     return validateResolveReviewFindingToolAuthorization(aggregate, input.args);
   }
   if (input.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
-    return validateUpdateTurnTasksToolAuthorization(input.args);
+    return validateUpdateTurnTasksToolAuthorization(
+      input.args,
+      aggregate?.turn.workspaceKey || input.ports.context.runWorkspace || undefined,
+    );
   }
   if (input.toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) {
     return validateRecordExecutionContractToolAuthorization(aggregate, input.args);
@@ -241,8 +244,6 @@ export function validateToolAgainstPhaseAndPlan(input: {
       input.args,
       input.target,
     );
-    const conflict = sessionWriteRejection(input, requestedTargets);
-    if (conflict) return conflict;
     const childConflict = activeRuntimeV2ChildWriteConflict({
       live: input.ports.live,
       targets: requestedTargets,
@@ -343,6 +344,8 @@ export async function authorizeToolForCurrentTurn(
     };
   }
   const exposedName = catalogResolution.entry.exposedName;
+  const denial = artifactScopeDenial(input, exposedName, catalogResolution.entry.source, scopedCall?.command);
+  if (denial) return { allowed: false, reason: denial, allowExternalLocalRead: false };
   const main = mainToolPolicy(aggregateForCurrentTurn(input), exposedName, args, catalogResolution.entry.source, input);
   if (main.denial) return { allowed: false, allowExternalLocalRead: false, reason: main.denial };
   if (exposedName === "computer_use") {
@@ -417,10 +420,7 @@ export async function authorizeToolForCurrentTurn(
   }
   const shellCommand = risk === "shell" || getShellPermissionCommandForTool(exposedName, args);
   if (manualReview && !shellCommand) return manualReview;
-  if (risk === "read_only") {
-    return { allowed: true, reason: null, allowExternalLocalRead: false };
-  }
-  if (risk === "external_read") {
+  if (risk === "read_only" || risk === "external_read") {
     return { allowed: true, reason: null, allowExternalLocalRead: false };
   }
   if (risk === "local_file_read") {

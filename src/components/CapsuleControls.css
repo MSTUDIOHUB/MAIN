@@ -245,10 +245,57 @@ button[data-action="stop"] svg { width: 18px; height: 18px; fill: currentColor; 
 }
 
 .capsule-actions[hidden] { display: none; }
-.capsule-plan-options { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
-.capsule-plan-label { flex: 1; }
-.capsule-plan-options svg:first-child { color: var(--accent); }
-.capsule-plan-options svg:last-child { color: var(--surface-text-muted); }
+/* Approval stops end the turn. Keep their scope visible alongside the decision. */
+.capsule-actions button[data-action="stop"][data-labeled] {
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: transparent;
+  color: var(--capsule-danger);
+  border-color: transparent;
+  font-weight: 550;
+}
+.capsule-actions button[data-action="stop"][data-labeled] svg { width: 16px; height: 16px; }
+.capsule-actions button[data-action="stop"][data-labeled]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--capsule-stop) 12%, var(--surface-2));
+  color: var(--capsule-danger);
+}
+.approval-actions { padding-top: 10px; }
+.approval-actions .theme-plan-primary { background: var(--accent); }
+.approval-actions .capsule-pair button[data-action="reject"] {
+  color: var(--surface-text);
+  background: transparent;
+  border-color: var(--surface-border);
+  font-weight: 500;
+}
+.approval-actions .capsule-pair button[data-action="reject"]:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--surface-text-strong);
+  border-color: var(--surface-text-subtle);
+}
+.approval-scope .capsule-consent { font-size: max(.94em, 12px); color: var(--surface-text-muted); }
+.approval-scope .capsule-consent:has(:checked) { color: var(--surface-text-strong); }
+.plan-decision .capsule-heading { flex-wrap: wrap; }
+.plan-decision-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-inline-end: auto;
+}
+.plan-decision-title .capsule-title { flex: none; }
+.plan-decision-title svg, .plan-decision .capsule-pair svg { width: 16px; height: 16px; flex: none; }
+.plan-decision-title svg { color: var(--accent); }
+.plan-decision-title .capsule-muted {
+  background: var(--surface-1);
+  border: 1px solid var(--surface-border-soft);
+  border-radius: 6px;
+  padding: 1px 6px;
+}
+.plan-decision form.capsule-stack { position: relative; gap: 6px; }
+.plan-decision form .capsule-link { align-self: flex-end; }
+.plan-decision form .capsule-link:not(:disabled) { color: var(--accent-contrast); background: var(--accent); padding-inline: 12px; }
 .capsule-fold svg { width: 16px; height: 16px; }
 .capsule-approval-dialog {
   margin: auto;
@@ -259,7 +306,10 @@ button[data-action="stop"] svg { width: 18px; height: 18px; fill: currentColor; 
   font-size: max(13px, var(--chat-font-size, 13px));
 }
 .capsule-approval-dialog::backdrop { background: #0008; }
-.capsule-approval-body header { gap: 6px; border-bottom: 1px solid var(--surface-border-soft); }
+.capsule-approval-body header { gap: 6px; border-bottom: 1px solid var(--surface-border-soft); background: var(--surface-1); }
+.capsule-approval-body header .capsule-title { font-size: max(16px, 1.15em); }
+.capsule-approval-body .capsule-approval-text { padding: 20px 24px; }
+.capsule-approval-body footer { background: var(--surface-1); }
 .capsule-approval-body footer .capsule-error { width: 100%; }
 .capsule-notice { padding: 8px 12px; border: 1px solid; border-radius: 10px; font-size: max(12px, .93em); }
 .capsule-approval-body { display: flex; flex-direction: column; max-height: 84dvh; }
@@ -267,7 +317,7 @@ button[data-action="stop"] svg { width: 18px; height: 18px; fill: currentColor; 
 .capsule-approval-text { min-height: 120px; overflow-y: auto; }
 .capsule-approval-body > :is(header,footer) { flex: none; }
 @container capsule (width < 480px) {
-  .capsule-approval-body > * { padding: 12px; }
+  .capsule-approval-body > *, .capsule-approval-body .capsule-approval-text { padding: 12px; }
 }
 @media (max-height: 600px) {
   .capsule-approval-body { max-height: none; }

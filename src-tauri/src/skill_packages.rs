@@ -13,7 +13,9 @@ const MAX_ENTRIES: usize = 2_048;
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TEXT_BYTES: u64 = 256_000;
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+// Codeload includes demos and media outside the Skills tree. The transfer
+// goes to a temporary file. The extracted package still has a 64 MiB limit.
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -53,7 +55,11 @@ fn github_skill_source(
             || parsed.password().is_some()
             || parsed.port().is_some()
             || parsed.query().is_some()
-            || parsed.fragment().is_some()
+            || parsed.fragment().is_some_and(|anchor| {
+                !anchor
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
         {
             return Err("Use a public https://github.com/owner/repo URL".into());
         }
@@ -451,11 +457,24 @@ pub fn extract_global_skill_package_at(
     app_data: &Path,
     zip: &Path,
 ) -> Result<GlobalSkillPackageMeta, String> {
+    extract_at(app_data, zip, None)
+}
+
+fn extract_at(
+    app_data: &Path,
+    zip: &Path,
+    github: Option<&GithubSkillSource>,
+) -> Result<GlobalSkillPackageMeta, String> {
     let zip_metadata =
         fs::symlink_metadata(zip).map_err(|error| format!("Cannot inspect Skill ZIP: {error}"))?;
     if !zip_metadata.is_file()
         || zip_metadata.file_type().is_symlink()
-        || zip_metadata.len() > 128 * 1024 * 1024
+        || zip_metadata.len()
+            > if github.is_some() {
+                MAX_DOWNLOAD_BYTES
+            } else {
+                128 * 1024 * 1024
+            }
     {
         return Err("Skill ZIP must be a bounded regular file, not a link".into());
     }
@@ -465,11 +484,15 @@ pub fn extract_global_skill_package_at(
         .tempdir_in(&store)
         .map_err(|error| error.to_string())?;
     // Reuse the workspace importer only as an isolated, temporary extraction sandbox.
-    let extracted = super::extract_package_archive_in_workspace(staging.path(), zip)?;
+    let extracted = super::extract_package_archive(staging.path(), zip, github.is_some())?;
     fs::rename(&extracted.target_dir, staging.path().join("payload"))
         .map_err(|error| error.to_string())?;
     fs::remove_dir(staging.path().join(".protocols")).map_err(|error| error.to_string())?;
-    publish(&store, staging, extracted.name)
+    let name = github
+        .and_then(|s| s.repository.split('/').next_back())
+        .map(str::to_owned)
+        .unwrap_or(extracted.name);
+    publish(&store, staging, name)
 }
 
 pub fn promote_legacy_skill_package_at(
@@ -634,7 +657,8 @@ pub async fn fetch_and_install_github_skill_package_at(
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(90))
+        .read_timeout(std::time::Duration::from_secs(45))
+        .timeout(std::time::Duration::from_secs(240))
         .build()
         .map_err(|error| format!("Cannot create Skill download client: {error}"))?;
     let mut response = client
@@ -652,7 +676,7 @@ pub async fn fetch_and_install_github_skill_package_at(
         .content_length()
         .is_some_and(|size| size > MAX_DOWNLOAD_BYTES)
     {
-        return Err("GitHub Skill archive exceeds the 128 MiB download limit".into());
+        return Err("GitHub Skill archive exceeds the 256 MiB download limit".into());
     }
     let archive = tempfile::Builder::new()
         .prefix("main-github-skills-")
@@ -668,7 +692,7 @@ pub async fn fetch_and_install_github_skill_package_at(
     {
         total = total.saturating_add(chunk.len() as u64);
         if total > MAX_DOWNLOAD_BYTES {
-            return Err("GitHub Skill archive exceeds the 128 MiB download limit".into());
+            return Err("GitHub Skill archive exceeds the 256 MiB download limit".into());
         }
         file.write_all(&chunk)
             .await
@@ -686,7 +710,7 @@ fn install_github_skill_archive_at(
     archive: &Path,
     source: GithubSkillSource,
 ) -> Result<GlobalSkillPackageMeta, String> {
-    let mut meta = extract_global_skill_package_at(app_data, archive)?;
+    let mut meta = extract_at(app_data, archive, Some(&source))?;
     meta.github_source = Some(source);
     Ok(meta)
 }
@@ -815,7 +839,7 @@ mod tests {
             "https://user:secret@github.com/o/r",
             "https://github.com:8443/o/r",
             "https://github.com/o/r?token=x",
-            "https://github.com/o/r#x",
+            "https://github.com/o/r#x?token=a",
             "o/../r",
             "o/r/more",
             "https://github.com/o/r/blob/main/SKILL.md",
@@ -926,6 +950,71 @@ mod tests {
             writer.write_all(content).unwrap();
         }
         writer.finish().unwrap();
+    }
+
+    #[test]
+    fn large_github_repository_imports_only_the_skills_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let zip = root.path().join("forge.zip");
+        archive(
+            &zip,
+            &[
+                ("repo-main/skills/code/SKILL.md", b"# Draw"),
+                ("repo-main/skills/code/palette.json", b"{}"),
+                ("repo-main/demo.mp4", &vec![0; MAX_PACKAGE_BYTES as usize]),
+            ],
+        );
+        let src = github_skill_source("https://github.com/owner/repo#quickstart", None).unwrap();
+        assert!(extract_global_skill_package_at(root.path(), &zip).is_err());
+        let meta = install_github_skill_archive_at(root.path(), &zip, src).unwrap();
+        assert_eq!(meta.files.len(), 2);
+        assert_eq!(meta.name, "repo");
+        assert_eq!(meta.entry_points, ["skills/code/SKILL.md"]);
+        let offline = root.path().join("skills.zip");
+        archive(
+            &offline,
+            &[
+                ("skills/code/SKILL.md", b"# Draw"),
+                ("skills/code/palette.json", b"{}"),
+            ],
+        );
+        let imported = extract_global_skill_package_at(root.path(), &offline).unwrap();
+        assert!(imported.reused);
+        assert_eq!(imported.package_id, meta.package_id);
+    }
+
+    #[test]
+    #[ignore = "public network: fetches the sprite forge repository"]
+    fn public_github_sprite_forge_smoke() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let url = "https://github.com/0x0funky/agent-sprite-forge#quickstart";
+        let meta = if let Some(zip) = std::env::var_os("MAIN_TEST_SPRITE_FORGE_ARCHIVE") {
+            install_github_skill_archive_at(
+                root.path(),
+                Path::new(&zip),
+                github_skill_source(url, None).unwrap(),
+            )
+            .unwrap()
+        } else {
+            runtime
+                .block_on(fetch_and_install_github_skill_package_at(root.path(), url, None))
+                .unwrap()
+        };
+        let verified = inspect_global_skill_package_at(root.path(), &meta.package_id).unwrap();
+        eprintln!("Verified package: {}", verified.package_id);
+        eprintln!("Verified entries: {:?}", verified.entry_points);
+        assert!(verified
+            .entry_points
+            .iter()
+            .any(|p| p.ends_with("/codeart2d/SKILL.md")));
+        assert!(verified
+            .files
+            .iter()
+            .any(|p| p.ends_with("/codeart2d/references/pixelspec.md")));
     }
 
     fn import_fixture(root: &Path) -> GlobalSkillPackageMeta {

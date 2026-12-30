@@ -56,6 +56,19 @@ function pendingAcceptanceCriteria(aggregate: TurnAggregateV1): readonly string[
   return aggregate.objective.acceptanceCriteria;
 }
 
+function checklistFailedAfterLatestChange(aggregate: TurnAggregateV1, afterSequence: number): boolean {
+  const commands = scheduledCommandsByKey(aggregate);
+  for (let index = aggregate.events.length - 1; index >= 0; index -= 1) {
+    const event = aggregate.events[index]!;
+    if (event.sequence <= afterSequence) break;
+    if (event.type === "tool.completed" && event.status !== "succeeded" &&
+        commands.get(event.idempotencyKey)?.payload.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) return true;
+    if (event.type === "provider.responded" && (event.result.actionReceipts || []).some(receipt =>
+      receipt.status === "rejected" && receipt.call.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME)) return true;
+  }
+  return false;
+}
+
 function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" | "en") {
   const zh = language === "zh";
   const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
@@ -123,6 +136,11 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
       return zh
         ? `最新修改已通过自动检查，但后续操作（${label}）未正常结算。${detail || ""}`
         : `Automated checks passed for the current changes, but a follow-up action (${label}) did not settle.${detail ? ` ${detail}` : ""}`;
+    }
+    if (checklistFailedAfterLatestChange(aggregate, facts.latestMutationSequence)) {
+      return zh
+        ? "最新修改已通过自动检查，但任务清单更新（update_tasks）多次校验未通过，未能自动收尾。"
+        : "Automated checks passed for the current changes, but task checklist updates (update_tasks) failed validation repeatedly before completion.";
     }
     return zh
       ? "最新修改已通过自动检查，但本轮后续收尾停滞未能自动完成。"
@@ -248,7 +266,14 @@ export function createRuntimeV2ExecutionBlockerView(aggregate: TurnAggregateV1, 
   const editorPending = blocker.reasonCode === "unity_editor_verification_pending";
   const zh = language === "zh";
   const verificationPending = isVerificationBlocker(aggregate);
-  const title = (editorPending ? (zh ? "等待 Unity 验收" : "Unity verification pending") : verificationPending
+  const checksAlreadyPassed = verificationPending && blocker.reasonCode === "recovery_stalled" && (() => {
+    if (!runtimeV2DirectExecuteReadyForConclusion(aggregate)) return false;
+    const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
+    return !facts.missingTargets.length && facts.automatedValidations.missingRequiredCount === 0 &&
+      facts.automatedValidations.currentFailedCount === 0 && !unityAcceptanceGap(facts, language);
+  })();
+  const title = (editorPending ? (zh ? "等待 Unity 验收" : "Unity verification pending") : checksAlreadyPassed
+    ? (zh ? "自动检查已通过，收尾停滞" : "Checks passed; follow-up stalled") : verificationPending
     ? (zh ? "自动验收尚未完成" : "Automated verification pending")
     : saveFailed ? (zh ? "计划文档保存失败" : "Plan document save failed") : blocker.questionnaire?.title) || (zh ? "执行需要你的选择" : "Execution needs your input");
   const labels = zh ? { recheck: "我已处理，重新检查", continue: "继续其他可行工作", stop: "停止任务" } : { recheck: "Recheck after my changes", continue: "Continue independent work", stop: "Stop task" };

@@ -6,7 +6,7 @@ import { normalizeManualSessionTitle } from "../lib/sessionFork";
 import { discoverPersonalAgentSkills, saveProjectSession } from "../lib/ipc";
 import { isInternalSystemSkillPath, parseSkillDocument } from "../lib/agentSkills";
 import { publishSkillDiscovery } from "../lib/skillDiscoveryEvents";
-import { resolveExternalSkillMode } from "../lib/externalSkillSelections";
+import { directInvocationMode, resolveExternalSkillMode } from "../lib/externalSkillSelections";
 import { isExternalSkillSourceEnabled } from "../lib/externalSkillSources";
 import { discoverAllMcpTools, isStdioServerApproved, getMcpToolOrigin, getMcpToolServerUrl } from "../lib/mcpClient";
 import {
@@ -245,7 +245,9 @@ export async function performMainControl(input: MainControlRequest): Promise<Rec
       const selections = get().externalSkillSelections;
       const available = visible.filter(s => !s.pathUnavailable).map(s => ({
         name: parseSkillDocument(s.content, s.basePath.split(/[\\/]/).pop() || "", "").name,
-        source: s.platformSource, scope: s.scope, mode: resolveExternalSkillMode(selections, s.entryPath, workspace),
+        source: s.platformSource, scope: s.scope,
+        mode: resolveExternalSkillMode(s.scope === "workspace" ? selections.filter(x => x.workspaceScope !== null) : selections,
+          s.entryPath, workspace) ?? directInvocationMode(s, workspace),
       }));
       return ok({ available });
     }

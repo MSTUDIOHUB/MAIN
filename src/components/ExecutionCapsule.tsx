@@ -28,6 +28,7 @@ interface ExecutionCapsuleProps {
   turnId?: string;
   runId?: string;
   requestId?: string;
+  reviewHistory?: ReactNode;
   permissionIdentity?: ToolPermissionResolutionIdentity;
   permissionRisk?: ToolPermissionActionRequest["risk"];
   permissionApprovalRequiredCapability?: ToolPermissionActionRequest["approvalRequiredCapability"];
@@ -122,6 +123,7 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
   turnId,
   runId,
   requestId,
+  reviewHistory,
   permissionIdentity,
   permissionRisk,
   permissionApprovalRequiredCapability,
@@ -305,8 +307,8 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
       : hasOperationProposalApproval ? "Submit Feedback" : "Confirm",
     executionConsentTitle: language === "zh" ? "允许开始执行本轮改动？" : "Allow this turn to start making changes?",
     executionConsentHint: language === "zh"
-      ? "这是本轮第一次写入或命令操作。确认后 MAIN 会继续。自动审查会批准会话授权范围内的操作，桌面控制和破坏性操作仍需单次审批。"
-      : "This is the first write or command in this turn. MAIN continues after confirmation. Auto Review approves eligible session actions. Desktop control and destructive actions require approval each time.",
+      ? "这是本轮第一次写入或运行命令。确认后，MAIN 将开始执行。"
+      : "This is the first write or command in this turn. MAIN will start after confirmation.",
     intentOptionInfo: language === "zh"
       ? "选择后 MAIN 会按这个意图重新处理当前输入。"
       : "Selecting this tells MAIN which intent to use for the current input.",
@@ -346,7 +348,7 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
     label: finishChoiceLabel(option.value, option.label, language, !!verification && !!choiceRequest?.optionValues.includes("continue")),
     run: () => onSelectReplyOption?.(option),
   }));
-  const stop = <CapsuleStop language={language} choices={endings}
+  const stop = <CapsuleStop showLabel={hasOperationProposalApproval || approvalActionOptions.length > 0} language={language} choices={endings}
     onStop={choiceRequest?.executionBlocker && !choiceRequest.questionnaire ? undefined : onCancelTurn} />;
   const questionTitle = choiceRequest?.questionnaire?.title || (verification ? title : copy.chooseToContinue);
   const execution = pendingRunDecision?.kind === "execution_consent";
@@ -370,7 +372,12 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
           <h2 className="capsule-title">{execution ? copy.executionConsentTitle : pendingRunDecision.title || title}</h2>
           <p className="capsule-muted">{pendingRunDecision.reason}</p>
           {execution ? (
-            <div>{copy.executionConsentHint} {pendingRunDecision.target}</div>
+            <>
+              {pendingRunDecision.target && <div className="tool-review-request">
+                <div className="tool-review-target">{pendingRunDecision.target}</div>
+              </div>}
+              <p className="capsule-muted">{copy.executionConsentHint}</p>
+            </>
           ) : (pendingRunDecision.options || []).map((option, index) => (
             <button type="button" key={option.id} data-testid={`execution-capsule-intent-option-${option.id}`}
               onClick={() => onResolvePendingRunDecision?.(option.id)} className="capsule-option" title={copy.intentOptionInfo}>
@@ -391,7 +398,7 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
             </div>}
         </section>
       ) : activeReviewTask && permissionIdentity ? (
-        <CapsuleToolReview language={language} toolName={reviewToolName} target={reviewTarget} risk={permissionRisk}
+        <CapsuleToolReview historyControl={reviewHistory} language={language} toolName={reviewToolName} target={reviewTarget} risk={permissionRisk}
           explanation={reviewExplanation} requiresHumanReview={!!permissionApprovalRequiredCapability}
           argument={permissionArgumentDisclosure} sameTarget={sameTarget} onOpenDiff={hasActiveDiffPreview ? onOpenDiff : undefined}
           perCall={requiresPerCallApproval} canAutoApprove={!requiresPerCallApproval && !!onApproveDiffSession}

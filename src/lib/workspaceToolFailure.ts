@@ -159,6 +159,11 @@ export function describeWorkspaceToolFailure(
         cardMessage: zh ? "本地页面服务尚未就绪，浏览器验证未执行。" : "Browser validation did not run because the local service was unreachable.",
         modelHint: "Check the approved local service and port readiness without changing the assertion.",
       };
+    case "shell_requires_managed_service":
+      return {
+        cardMessage: zh ? "常驻服务或监听命令不能由一次性命令工具启动，进程未启动。" : "This tool cannot start a persistent server or watcher. No process was started.",
+        modelHint: "Use an existing service or a finite check within the current permissions.",
+      };
     case "trusted_execution_rejected":
       return {
         cardMessage: zh ? "命令未通过运行前检查，验证未执行。" : "The command failed preflight. Validation did not run.",

@@ -38,6 +38,7 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" | "
       chunk: text,
     });
     (window as any).__CAPSULE_PLAN_IO__ = {
+      diagnosticRows: [],
       streams,
       reads,
       writes,
@@ -82,6 +83,10 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" | "
       },
       unregisterCallback: (id: number) => callbacks.delete(id),
       invoke: async (command: string, args: any = {}) => {
+        if (command === "append_debug_log" && ["store.runtime_v2_capsule_delivery",
+          "store.runtime_v2_provider_context_audit_settled"].includes(args.source)) {
+          (window as any).__CAPSULE_PLAN_IO__.diagnosticRows.push(JSON.parse(args.message));
+        }
         if (command === "plugin:event|listen") {
           const id = ++sequence;
           listeners.set(id, { event: args.event, handler: args.handler });
@@ -661,6 +666,12 @@ test("a silent tool decision replaces stale Capsule text and preserves the publi
   await expect(page.getByTestId("capsule-primary-feedback")).toHaveCount(0);
   await page.getByRole("button", { name: "查看模型反馈历史", exact: true }).click();
   await expect(page.getByTestId("capsule-feedback-row")).toContainText("我会先核对场景");
+  await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.diagnosticRows
+    .some((row: any) => row.historyOpen && row.historyOnly === 1 && row.retained === 1 && !row.primary))).toBe(true);
+  const diagnostics = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.diagnosticRows);
+  expect(diagnostics.some((row: any) => row.outcome === "returned" && row.laneWaitMs >= 0 &&
+    row.firstToolMs >= 0 && row.firstTextMs >= 0 && row.firstModelMs >= 0)).toBe(true);
+  expect(JSON.stringify(diagnostics)).not.toContain(visibleCommentary.slice(0, 6));
   await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
   await expectStreams(page, 3);
   await expect(page.getByTestId("capsule-primary-feedback")).toHaveCount(0);
@@ -1058,6 +1069,63 @@ async function startSceneRename(page: Page, instruction = "") {
   await expectStreams(page, 2);
 }
 
+test("Execute shows live reasoning counts and isolates opt-in local text from public progress", async ({ page }, testInfo) => {
+  await startSceneRename(page);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const status = capsule.getByTestId("capsule-reasoning-status");
+  const toggle = page.getByTestId("capsule-reasoning-toggle");
+  const preview = page.getByTestId("capsule-reasoning-preview");
+  const send = (text: string) => page.evaluate(reasoning_content =>
+    (window as any).__CAPSULE_PLAN_IO__.delta(1, { reasoning_content }), text);
+  await send(privateReasoning);
+  await expect(status).toContainText(`${privateReasoning.length} 字符`);
+  await expect(status).toContainText(/正在思考\s+[1-9]\d* 秒/);
+  await status.click();
+  const popover = page.getByTestId("effective-progress-popover");
+  await expect(popover.getByRole("heading", { name: "模型反馈历史", exact: true })).toBeVisible();
+  await expect(popover.getByRole("button", { name: "模型反馈历史", exact: true })).toHaveCount(0);
+  await expect(popover).not.toContainText("执行记录");
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(preview).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText(privateReasoning);
+  await popover.screenshot({ path: testInfo.outputPath("reasoning-off.png"), animations: "disabled" });
+
+  await toggle.click();
+  const sample = Array.from({ length: 90 }, (_, i) => `样例行 ${i}\n`).join("") + "<img src=x> **sample**";
+  await send(sample);
+  await expect(status).toContainText(`${privateReasoning.length + sample.length} 字符`);
+  await expect(preview).toContainText("<img src=x> **sample**");
+  await expect(preview.locator("img, strong")).toHaveCount(0);
+  await expect(capsule).not.toContainText(privateReasoning);
+  await expect(page.getByTestId("chat-scroll-container")).not.toContainText(privateReasoning);
+  await expect(page.getByTestId("capsule-feedback-row")).toHaveCount(0);
+  const atEnd = () => preview.evaluate(el => el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop < 3);
+  await expect.poll(atEnd).toBe(true);
+  await page.getByTestId("effective-progress-popover").screenshot({ path: testInfo.outputPath("reasoning-local.png"), animations: "disabled" });
+  await preview.evaluate(el => { el.scrollTop = 0; });
+  const resume = page.getByTestId("capsule-reasoning-resume");
+  await expect(resume).toBeVisible();
+  const tail = "REASONING_TAIL";
+  await send(tail);
+  await expect(status).toContainText(`${privateReasoning.length + sample.length + tail.length} 字符`);
+  await expect(preview).not.toContainText(tail);
+  await resume.click();
+  await expect(preview).toContainText(tail);
+  await expect.poll(atEnd).toBe(true);
+  await toggle.click();
+  await expect(preview).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText(tail);
+  await toggle.click();
+  await send("新片段");
+  await expect(preview).toContainText("新片段");
+  await page.getByTestId("composer-stop-button").click();
+  await expect(preview).toHaveCount(0);
+  await expect(status).toHaveCount(0);
+  await send("迟到的思考片段");
+  await expect(page.locator("body")).not.toContainText(/REASONING_TAIL|迟到的思考片段/);
+  expect(await page.evaluate(() => JSON.stringify((window as any).__CAPSULE_PLAN_IO__.diagnosticRows))).not.toContain(privateReasoning);
+});
+
 for (const firstRequired of [true, false]) test(firstRequired
   ? "Execute asks first before even a prepared read and resumes the same Run with the recommendation answered"
   : "Execute can voluntarily ask a decision question without a user invitation or tool search", async ({ page }) => {
@@ -1162,6 +1230,8 @@ test("Execute replaces a withheld stream with its reason until new activity take
   const draftRow = page.getByTestId("capsule-feedback-row").filter({ hasText: draft });
   await expect(draftRow).toHaveCount(1);
   await expect(draftRow.getByTestId("capsule-unverified")).toContainText("未核验");
+  await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.diagnosticRows
+    .some((row: any) => row.historyOpen && row.draftsRetained === 1 && !row.primary))).toBe(true);
   await expect(page.getByTestId("capsule-feedback-row").filter({ hasText: notice })).toHaveCount(0);
   await page.keyboard.press("Escape");
   for (const theme of ["light", "dark", "black"] as const) {
@@ -1203,6 +1273,15 @@ test("Execute shows a silent tool failure as activity only until a public update
   await expectStreams(page, 3);
   const status = capsule.getByTestId("capsule-primary-status");
   await expect(status).toContainText("目标路径不存在");
+  const history = page.getByRole("button", { name: "查看模型反馈历史" });
+  await expect(history).toHaveAttribute("title", "查看模型反馈历史");
+  await history.click();
+  const popover = page.getByTestId("effective-progress-popover");
+  await expect(popover).toHaveAccessibleName("模型反馈历史");
+  await expect(popover).not.toContainText(/执行记录|目标路径不存在/);
+  await expect(popover).not.toContainText(privateOutput);
+  await expect(popover.getByTestId("capsule-feedback-empty")).toBeVisible();
+  await page.keyboard.press("Escape");
   expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body.messages
     .some((message: any) => message.content?.includes?.("alongside your next native tool call")))).toBe(true);
   await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveCount(0);
@@ -1234,6 +1313,17 @@ test("Execute shows a verification hold after an edit and clears it on new publi
   expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.writes)).toEqual([sceneContent.replace("SampleScene", "MainScene")]);
   const capsule = page.getByTestId("agent-explanation-capsule");
   await expect(capsule.getByTestId("capsule-primary-status")).toHaveText("已保存文件修改");
+  await page.getByRole("button", { name: "查看模型反馈历史" }).click();
+  const popover = page.getByTestId("effective-progress-popover");
+  await expect(popover.getByTestId("capsule-feedback-empty")).toBeVisible();
+  await expect(popover).not.toContainText("执行记录");
+  await expect(popover.getByTestId("capsule-execution-history")).toHaveCount(0);
+  await expect(popover.getByTestId("capsule-execution-summary")).toHaveCount(0);
+  await expect(popover).not.toContainText(scenePath);
+  await expect(popover).not.toContainText("sceneName:");
+  await page.keyboard.press("Escape");
+  await page.getByTestId("live-turn-process-toggle").click();
+  await expect(page.getByTestId("live-turn-process-details")).toContainText("SampleScene.unity");
   const draft = "已修改场景名称，并通过全部检查。";
   await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(2, { content }), draft);
   await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(draft);

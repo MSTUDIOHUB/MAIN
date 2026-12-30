@@ -88,7 +88,7 @@ export function annotateTurnTaskReasons(input: {
     Boolean(aggregate.terminalOutcome);
 
   const showReason = (task: RuntimeV2TurnTaskItem) => task.status !== "completed" &&
-    (isTerminal || !["pending", "in_progress", "applied"].includes(task.status));
+    (isTerminal || !!task.dependencyState || !["pending", "in_progress", "applied"].includes(task.status));
   if (!tasks.some(showReason)) return [...tasks];
 
   const workspace = aggregate.turn.workspaceKey;
@@ -108,6 +108,11 @@ export function annotateTurnTaskReasons(input: {
 
   return tasks.map((task): RuntimeV2TurnTaskItem => {
     if (!showReason(task)) return task;
+    if (!isTerminal && task.dependencyState && (task.status === "pending" || task.status === "in_progress")) {
+      return { ...task, statusReason: task.dependencyState === "read_only"
+        ? (zh ? "已读取目标文件，可先做只读分析" : "Target sources available for read-only analysis")
+        : (zh ? "等待前置任务或所需的源码证据" : "Awaiting prerequisites or source evidence") };
+    }
     const explain = (reasonCode: RuntimeV2TurnTaskItem["reasonCode"], statusReason: string) => ({ ...task, reasonCode, statusReason });
     if (task.status === "no_change") return explain("no_change", task.reason!);
     if (task.status === "skipped") return task.reason ? explain("skipped", task.reason) : task;

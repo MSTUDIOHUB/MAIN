@@ -28,7 +28,7 @@ interface ValidationVisualStripProps {
   onRefresh?: (target: CanvasAnswerTarget) => void;
 }
 
-function screenshotAnswer(frames: readonly ValidationVisualFrame[], blockId: string, language: "zh" | "en",
+export function screenshotAnswer(frames: readonly ValidationVisualFrame[], blockId: string, language: "zh" | "en",
   initialFrameId?: string, initialMode?: CanvasValidationVisual["initialMode"]): CanvasValidationVisual {
   const selected = frames.find(item => item.id === initialFrameId) ?? frames[frames.length - 1];
   return {

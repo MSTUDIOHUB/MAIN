@@ -33,6 +33,21 @@ test("only complete top-level visuals are projected and ordinary HTML stays code
   assert.match(result.markdown,/^# Demo\s+After$/);
 });
 
+test("HTML selects survive repeated display filtering without reviving legacy choice or reasoning markup", () => {
+  const { sanitizeAssistantDisplayContent, sanitizeVisibleAssistantText } = load("src/lib/sanitize.ts");
+  const select = ['<select id="size">', '<option value="s">Small</option>', '<option value="l">Large</option>', '</select>'].join("\n");
+  const legacy = ['<user_options>', '<option action="approve_operation_once">Approve</option>', '</user_options>'].join("\n");
+  for (const [fence, language] of [["```", "present_visual"], ["~~~~", "html"]]) {
+    const whole = [fence + language, select, '<select id="mode"><option>A</option><option>B</option></select>', fence].join("\n");
+    const raw = [legacy, "Preview", whole, "<option>Reject</option>", "<think>Private</think>", "Done"].join("\n");
+    const visible = sanitizeVisibleAssistantText(sanitizeAssistantDisplayContent(raw));
+    assert.ok(visible.includes(whole));
+    assert.doesNotMatch(visible, /Approve|Reject|Private|user_options/);
+    assert.equal(parseCanvasDocument(visible, "en", true).blocks[0].view, "visual");
+    assert.equal(parseCanvasDocument(visible, "en").blocks.length, language === "html" ? 0 : 1);
+  }
+});
+
 test("a widget draft stores the source and current values separately, and quotes only the snapshot", () => {
   const [reply] = parseCanvasDocument(block,"en").blocks;
   const state = { n:"6", budget:"18 ms" };

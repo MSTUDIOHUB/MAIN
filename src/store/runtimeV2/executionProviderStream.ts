@@ -1,6 +1,6 @@
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
-import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
+import { capsuleStreamObserver, type beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { shouldPublishPublicCommentary } from "../../lib/languageContract";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
@@ -60,7 +60,10 @@ export function createRuntimeV2WireCallbacks(input: {
   onResponseStarted?: () => void;
   onDispatch?: () => void;
   contextAudit?: ProviderContextAudit;
+  retryDisposition?: () => string | null | undefined;
   allowPublicText?: boolean;
+  localReasoning?: boolean;
+  showLocalReasoningDetails?: () => boolean;
   withheldDraft?: string;
   phaseLanguage?: "zh" | "en";
 }) {
@@ -82,8 +85,15 @@ export function createRuntimeV2WireCallbacks(input: {
         elapsedMs: dispatchAt ? Date.now() - dispatchAt : null,
       });
     };
+    const retryDisposition = attempt === "reasoning_retry" ? input.retryDisposition?.() : undefined;
+    const observer = capsuleStreamObserver(input.activity, input.localReasoning ? input.showLocalReasoningDetails : undefined);
     return {
-      contextAudit: input.contextAudit,
+      ...observer,
+      contextAudit: input.contextAudit && {
+        ...input.contextAudit, attempt,
+        ...(attempt === "reasoning_retry" && { laneWaitMs: undefined,
+          compacted: retryDisposition?.startsWith("compacted_") === true, disposition: retryDisposition ?? "retry" }),
+      },
       onToken: (token) => {
         onModelProgress();
         input.appendStreamedText(token);
@@ -117,7 +127,7 @@ export function createRuntimeV2WireCallbacks(input: {
         modelProgressSeen = false;
         publicTextSeen = false;
         input.logRequestTiming("dispatched", { attempt, dispatchCount });
-        return input.activity.requestDispatched();
+        return observer.onRequestDispatched();
       },
       onLifecycle(event) {
         if (event.phase === "prompt_progress") {

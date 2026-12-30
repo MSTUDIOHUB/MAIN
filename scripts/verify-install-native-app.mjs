@@ -26,13 +26,15 @@ Does not change versions, launch MAIN, upload, or request elevated privileges.
 Options:
   --manifest <path>  Receipt under ignored test-results/.
                      Default: test-results/native-app-install/build-manifest.json
+  --no-backup       Skip the persistent copy of the old app. The original remains
+                     in staging only until the replacement passes verification.
   --verify-only     Read an existing successful receipt; recheck source, dist,
                      embedded Brotli bytes, both signed bundles and all tree hashes.
                      Never builds, signs, installs, creates directories or writes files.
   -h, --help        Show this help without inspecting or changing anything.
 
 Quit MAIN before running either mode. Process checks use ps executable paths,
-not substring searches or automatic killing. Existing apps are backed up to
+not substring searches or automatic killing. By default, existing apps are backed up to
 ~/Library/Application Support/MAIN/App Backups/<timestamp>/MAIN.app.
 Build: ${BUILD_APP}
 Install: ${INSTALLED_APP}
@@ -40,10 +42,11 @@ Install: ${INSTALLED_APP}
 }
 
 function options(argv) {
-  const result = { verifyOnly: false, manifest: DEFAULT_MANIFEST, help: false };
+  const result = { verifyOnly: false, backup: true, manifest: DEFAULT_MANIFEST, help: false };
   for (let index = 0; index < argv.length; index += 1) {
     if (["-h", "--help"].includes(argv[index])) result.help = true;
     else if (argv[index] === "--verify-only") result.verifyOnly = true;
+    else if (argv[index] === "--no-backup") result.backup = false;
     else if (argv[index] === "--manifest" && argv[index + 1] && !argv[index + 1].startsWith("-")) {
       result.manifest = path.resolve(ROOT, argv[++index]);
     } else throw new Error(`Unknown or incomplete option: ${argv[index]}`);
@@ -94,9 +97,14 @@ async function tree(directory) {
 async function sourceFingerprint() {
   const list = (extra) => command("git", ["ls-files", "-z", ...extra, "--", ...SOURCE_PATHS]).stdout.split("\0").filter(Boolean).sort();
   const tracked = list(["--cached"]);
+  const deleted = new Set(list(["--deleted"]));
   const untracked = list(["--others", "--exclude-standard"]);
   const files = [];
-  for (const name of [...new Set([...tracked, ...untracked])].sort()) files.push(await entry(path.join(ROOT, name), name));
+  for (const name of [...new Set([...tracked, ...untracked])].sort()) {
+    // A tracked deletion is part of the worktree. Restoring the file while
+    // building must also change the fingerprint.
+    files.push(deleted.has(name) ? { path: name, type: "deleted" } : await entry(path.join(ROOT, name), name));
+  }
   return { sha256: sha256(JSON.stringify(files)), trackedSha256: sha256(JSON.stringify(files.filter((item) => tracked.includes(item.path)))),
     trackedPaths: tracked, untrackedPaths: untracked, files };
 }
@@ -209,10 +217,10 @@ async function verifyOnly(manifestPath) {
   console.log(`Verified, read-only: ${manifestPath}\nSource ${manifest.source.sha256}\nBundle ${built.tree.sha256}\nCDHash ${built.signing.cdHash}`);
 }
 
-async function buildAndInstall(manifestPath) {
+async function buildAndInstall(manifestPath, backup) {
   const source = await sourceFingerprint();
   const manifest = { schemaVersion: 1, status: "prepared", startedAt: new Date().toISOString(), repository: ROOT,
-    buildCommit: command("git", ["rev-parse", "HEAD"]).stdout.trim(), buildApp: BUILD_APP, installedApp: INSTALLED_APP,
+    buildCommit: command("git", ["rev-parse", "HEAD"]).stdout.trim(), buildApp: BUILD_APP, installedApp: INSTALLED_APP, backupRequested: backup,
     buildCommand: ["npm", "run", "tauri", "build", "--", "--bundles", "app", "--no-sign"], source };
   let stageRoot;
   let previousApp;
@@ -244,9 +252,12 @@ async function buildAndInstall(manifestPath) {
     same(staged.tree, manifest.signedBuild.tree, "Staged complete bundle tree");
     same(staged.signing.cdHash, manifest.signedBuild.signing.cdHash, "Staged CDHash");
     stopped();
-    if (await exists(INSTALLED_APP)) {
+    const hasInstalledApp = await exists(INSTALLED_APP);
+    if (hasInstalledApp) {
       const installedStat = await fs.lstat(INSTALLED_APP);
       if (!installedStat.isDirectory() || installedStat.isSymbolicLink()) throw new Error("Installed MAIN.app must be a real directory.");
+    }
+    if (hasInstalledApp && backup) {
       const oldTree = await tree(INSTALLED_APP);
       const backupDirectory = path.join(os.homedir(), "Library/Application Support/MAIN/App Backups",
         `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`);
@@ -275,11 +286,11 @@ async function buildAndInstall(manifestPath) {
     manifest.completedAt = new Date().toISOString();
     await writeManifest(manifestPath, manifest);
     await fs.rm(stageRoot, { recursive: true });
-    console.log(`Installed and verified ${INSTALLED_APP}\nReceipt: ${manifestPath}\nBackup: ${manifest.backup?.app || "no previous app"}`);
+    console.log(`Installed and verified ${INSTALLED_APP}\nReceipt: ${manifestPath}\nBackup: ${manifest.backup?.app || (backup ? "no previous app" : "disabled")}`);
   } catch (error) {
     manifest.status = "failed";
     manifest.error = error.message;
-    // Retain failed/staged artifacts and the durable backup for diagnosis.
+    // Retain failed/staged artifacts and any requested backup for diagnosis.
     // Roll back only with a stopped process and the exact previous bundle.
     if (previousApp) {
       try {
@@ -305,7 +316,7 @@ async function main() {
   }
   command("git", ["check-ignore", "--quiet", args.manifest]);
   if (args.verifyOnly) await verifyOnly(args.manifest);
-  else await buildAndInstall(args.manifest);
+  else await buildAndInstall(args.manifest, args.backup);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

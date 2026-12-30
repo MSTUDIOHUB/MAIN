@@ -56,7 +56,7 @@ test("composer help opens the MAIN guide without submitting a turn", async ({ pa
   await expect(guide.getByRole("button")).toHaveCount(1);
   await expect(guide).not.toContainText("游戏开发与 MCP 工作现在统一进入");
   const workflow = await guide.locator("[data-guide-card]").filter({ has: page.getByText("工作流", { exact: true }) }).boundingBox();
-  const controls = await guide.locator("[data-guide-card]").filter({ hasText: "自动审查与协作" }).boundingBox();
+  const controls = await guide.locator("[data-guide-card]").filter({ hasText: "自动审查与子智能体" }).boundingBox();
   expect(workflow).not.toBeNull();
   expect(controls?.y).toBe(workflow?.y);
   expect(controls?.x ?? 0).toBeGreaterThan(workflow?.x ?? 0);

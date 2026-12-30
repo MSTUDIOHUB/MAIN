@@ -203,6 +203,28 @@ test("direct writes without a formal contract advance a targeted checklist and s
   assert.equal(statuses(f.state)[2], "in_progress");
 });
 
+test("a parent read alone cannot silently clear an untyped sibling edit after a write", () => {
+  const f = start();
+  const [edited, reader] = targets;
+  const tasks = [
+    { id: "fix", title: "Implement", targets: [edited], status: "completed" },
+    { id: "audit", title: "Consumers", targets: [reader], status: "completed" },
+  ];
+  f.execute("read_file", { path: reader }, {
+    evidence: [{ id: "read", kind: "source", target: reader, version: hash("c") }],
+  }, "read-consumer");
+  f.edit(edited, hash("a"));
+  f.execute("update_tasks", { tasks });
+  for (const state of [f.state, runtime.replayRuntimeV2Events(f.state.events)]) {
+    assert.deepEqual(runtime.deriveExplicitRuntimeV2TurnTasks(state).map(item => item.kind), ["change", "change"]);
+    assert.deepEqual(runtime.pendingTurnTaskTargets(state), [reader]);
+  }
+  for (const patch of [{ kind: "change" }, { status: "pending" }, { targets: [reader, "unread.ts"] }]) {
+    f.execute("update_tasks", { tasks: [tasks[0], { ...tasks[1], ...patch }] });
+    assert.ok(runtime.pendingTurnTaskTargets(f.state).includes(reader));
+  }
+});
+
 test("a pending checklist never authorizes writes or defers the compiler after a no-action response", () => {
   const f = start();
   directChecklist(f);
@@ -1632,6 +1654,44 @@ test("a different check, ambiguous directories and an uncommitted git action sta
   assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["needs_attention", "needs_attention", "needs_attention", "needs_attention"]);
 });
 
+test("a rejected checklist cannot poison a verified edit or hide its next complete visual reply", () => {
+  const f = start();
+  f.edit("src/theme.ts", hash("1"));
+  validationReceipt(f, "npm test");
+  const pending = [{ title: "Edit", kind: "change", status: "pending", targets: ["src/other.ts"] }];
+  f.execute("update_tasks", { tasks: pending }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: pending }) });
+  const invalid = [{ title: "Build", status: "completed", evidence_ids: ["E1", "E1"] }];
+  assert.throws(() => runtime.executeUpdateTurnTasksReceiptJson({ tasks: invalid }), /evidence_ids/);
+  f.execute("update_tasks", { tasks: invalid }, { status: "blocked", failureKind: "protocol_invalid",
+    failureReasonCode: "turn_tasks_invalid", effectKind: undefined });
+  assert.equal(runtime.runtimeV2PostValidationActions(f.state).allSettled, true);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false, "rejection must preserve outstanding targets");
+  const tasks = [{ title: "Build", kind: "verify", status: "completed", command: "npm test" }];
+  f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), true);
+  const { canRuntimeV2RequestConcludeWithProse } = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
+  assert.equal(canRuntimeV2RequestConcludeWithProse({ aggregate: runtime.replayRuntimeV2Events(f.state.events), requestMode: "execute" }), true);
+  const visibleText = "Updated the theme list.\n\n```present_visual\n<div>Light</div>\n```";
+  f.emit("command.scheduled", { command: { run, phase: "acting", kind: "request_model", idempotencyKey: "answer", payload: { mode: "execute" } } });
+  f.emit("provider.responded", { idempotencyKey: "answer", result: { toolCalls: [], diagnostics: [], visibleText } });
+  assert.equal(runtime.latestRuntimeV2ProviderConclusionText(f.state), visibleText);
+  const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
+  assert.equal(runtimeV2ExecuteTerminalDecision({ aggregate: f.state, language: "en", signal: new AbortController().signal })?.resultKind, "success");
+  f.edit("src/theme.ts", hash("2"), hash("1"));
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false, "later changes require fresh validation");
+});
+
+test("a checklist grants no command evidence and cannot close an unrelated failed operation", () => {
+  const f = start(commandOperation);
+  const tasks = [{ title: "Build", status: "completed", command: "npm test" }];
+  const update = () => f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  update();
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false);
+  commandReceipt(f, "npm test", { status: "failed", failureKind: "execution_failed", evidence: [] });
+  update();
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false);
+});
+
 test("post-validation shell preflight rejections and failed isolated probes are superseded by corrected runs while real denials stay blocked", () => {
   const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
   const answer = (f, text = "Alignment benchmark complete.") => {
@@ -1868,6 +1928,44 @@ test("composite capability verification waits for every named check and stays co
   ] });
   validationReceipt(sharedCap, "pnpm test");
   assert.deepEqual(statuses(sharedCap.state), ["pending", "pending"]);
+});
+
+test("a partial checklist allows an interim check, returns to open work and never relaxes a declared contract", () => {
+  const { directDecisionTargets } = load("src/store/runtimeV2/executionProviderRequestContext.ts");
+  const { pendingTurnTaskTargets } = load("src/lib/runtime-v2/turnTaskReceipt.ts");
+  const paths = ["src/actions.ts", "src/view.ts"];
+  const tasks = [{ id: "edit", title: "Deliver the change", kind: "change", targets: paths, status: "in_progress" }];
+  for (const contracted of [false, true]) {
+    const f = start();
+    if (contracted) f.contract(paths);
+    f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+    assert.equal(phase(f.state), null, "an empty checklist is not an edit");
+    f.edit(paths[0], hash("1"));
+    assert.deepEqual(pendingTurnTaskTargets(f.state), [paths[1]]);
+    if (contracted) {
+      assert.equal(phase(f.state), null);
+      continue;
+    }
+    assert.deepEqual(new Set(directDecisionTargets(f.state)), new Set(paths));
+    const mixed = { ...f.state, pendingToolCalls: [
+      { id: "more", name: "replace_in_file", arguments: { path: paths[1] } },
+      { id: "check", name: "run_command", arguments: { command: "npm test" } },
+    ] };
+    const input = { isMutationToolName: name => name === "replace_in_file" };
+    assert.equal(runtime.decideRuntimeV2ExecutePhaseTransition(mixed, input), null);
+    assert.equal(runtime.decideRuntimeV2ExecutePhaseTransition({ ...mixed, phase: "validating" }, input)?.to, "acting");
+    assert.equal(phase(f.state)?.to, "validating");
+    f.emit("phase.changed", { phase: "validating", reason: "mutation_committed" });
+    assert.equal(phase(f.state), null);
+    assert.equal(runtime.decideNextCommands(f.state)[0].payload.mode, "validate");
+    validationReceipt(f, "npm test");
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+    assert.equal(phase(f.state)?.to, "acting");
+    f.emit("phase.changed", { phase: "acting", reason: "checklist_targets_pending" });
+    assert.equal(phase(f.state), null, "the same write cannot bounce back into verification");
+    assert.deepEqual(pendingTurnTaskTargets(f.state), [paths[1]]);
+    assert.equal(runtime.decideNextCommands(f.state)[0].payload.mode, "execute");
+  }
 });
 
 test("unedited change targets report the missing file in the task anchor and settle once targets are trimmed", () => {
@@ -2153,4 +2251,69 @@ test("changing only checklist language cannot create implementation targets or k
     assert.deepEqual(runtime.pendingTurnTaskTargets(f.state), []);
     assert.equal(runtime.hasPendingRuntimeV2ImplementationTasks(f.state), false);
   }
+});
+
+test("verified work that stalls only on rejected checklist updates concludes once instead of pausing, and never loops", () => {
+  const { isUpdateTasksOnlyRecoveryStall, shouldConcludeInsteadOfStallPause } = load("src/store/runtimeV2/executionOutcome.ts");
+  const f = start();
+  const tasks = [{ id: "t1", title: "Edit theme", kind: "change", status: "completed", targets: ["src/theme.ts"] }];
+  f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  f.edit("src/theme.ts", hash("1"));
+  validationReceipt(f, "npm test");
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), true);
+  // Once checks cover the change, the anchor stops inviting more checklist calls.
+  const anchor = runtime.formatRuntimeV2TurnTasksAnchor(f.state);
+  assert.match(anchor, /already satisfy completion/);
+  assert.doesNotMatch(anchor, /Keep other steps current|evidence_ids/);
+  assert.equal(isUpdateTasksOnlyRecoveryStall(f.state), false, "no checklist failure yet");
+
+  const rejected = id => ({ call: { id, name: "update_tasks", arguments: { tasks: [] } }, actionIdentity: "same", status: "rejected",
+    reasonCode: "already_rejected", feedback: "not executed", priorFeedbackObserved: true });
+  const ask = key => f.emit("command.scheduled", { command: { run, phase: f.state.phase, kind: "request_model", idempotencyKey: key,
+    payload: { mode: "validate", recoveryPressure: { reason: "repeated_action_rejected", occurrence: 3, stage: "alternative" } } } });
+  const reply = (key, receipt) => f.emit("provider.responded", { idempotencyKey: key, result: { toolCalls: [], diagnostics: [
+    { code: "repeated_action_rejected", message: "already_rejected:update_tasks", retryable: true }], actionReceipts: [receipt] } });
+  for (const key of ["a", "b"]) { ask(key); reply(key, rejected("call-" + key)); }
+  assert.equal(isUpdateTasksOnlyRecoveryStall(f.state), true);
+  assert.equal(shouldConcludeInsteadOfStallPause({
+    aggregate: f.state,
+    pressure: { reason: "repeated_action_rejected", occurrence: 4, stage: "alternative" },
+    lease: { startedAt: 1, reason: "repeated_action_rejected", latestOccurrence: 4 },
+    now: 100,
+  }), true, "post-alternative repetition stall concludes immediately");
+  assert.equal(shouldConcludeInsteadOfStallPause({
+    aggregate: f.state,
+    pressure: { reason: "tool_execution_failed", occurrence: 2, stage: "reframe" },
+    lease: { startedAt: 1, reason: "tool_execution_failed", latestOccurrence: 2 },
+    now: 100,
+  }), false, "non-alternative non-expired stall must still allow normal recovery");
+  assert.equal(shouldConcludeInsteadOfStallPause({
+    aggregate: f.state,
+    pressure: { reason: "tool_execution_failed", occurrence: 2, stage: "reframe" },
+    lease: { startedAt: 1, reason: "tool_execution_failed", latestOccurrence: 2 },
+    now: 700_000,
+  }), true, "expired lease on checklist-only stall also concludes");
+
+  // The runtime asks for a closed-tool report rather than pausing.
+  const command = runtime.decideNextCommands(f.state, { forceConclude: true })[0];
+  assert.equal(command.kind, "request_model");
+  assert.equal(command.payload.mode, "conclude");
+  assert.equal(runtime.decideNextCommands(f.state, {})[0].payload.mode !== "conclude", true, "only the runner can force a conclusion");
+  f.emit("command.scheduled", { command });
+  assert.equal(isUpdateTasksOnlyRecoveryStall(f.state), false, "a conclusion attempt already ran; fall back to the pause");
+  assert.equal(shouldConcludeInsteadOfStallPause({
+    aggregate: f.state,
+    pressure: { reason: "repeated_action_rejected", occurrence: 4, stage: "alternative" },
+    lease: { startedAt: 1, reason: "repeated_action_rejected", latestOccurrence: 4 },
+    now: 100,
+  }), false);
+
+  // Another failure kind is not checklist bookkeeping.
+  const g = start();
+  g.edit("src/theme.ts", hash("1"));
+  validationReceipt(g, "npm test");
+  g.emit("command.scheduled", { command: { run, phase: g.state.phase, kind: "request_model", idempotencyKey: "x", payload: { mode: "validate" } } });
+  g.emit("provider.responded", { idempotencyKey: "x", result: { toolCalls: [], diagnostics: [
+    { code: "repeated_action_rejected", message: "m", retryable: true }], actionReceipts: [{ ...rejected("c"), call: { id: "c", name: "read_file", arguments: { path: "a" } } }] } });
+  assert.equal(isUpdateTasksOnlyRecoveryStall(g.state), false);
 });

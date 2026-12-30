@@ -101,7 +101,36 @@ test("local, cloud and OMLX preflight cannot consume a visualization as a prepar
   assert.equal(result.preparedChatAnswer, undefined);
 });
 
-test("only the current explicit request selects the compact stable instruction across runtime strategies", () => {
+test("visual decisions remain available after investigation, independently of the slash command or initial format", () => {
+  const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+  const { AUTO_VISUALIZE_INSTRUCTION } = load("src/lib/visualizeInstruction.ts");
+  const { CANVAS_ANSWER_INSTRUCTION } = load("src/lib/canvasAnswerInstruction.ts");
+  const turn = { id: "design", userPrompt: "重新设计面板的层级和操作路径，分析切换选项后需要哪些字段。" };
+  const preflight = buildIntentPreflightPrompt({ input: turn.userPrompt, language: "zh", hasWorkspace: true, mainModeKey: "main_mode" });
+  assert.match(preflight.systemPrompt, /answerFormat="canvas".*interactive preview/);
+  assert.ok(!preflight.systemPrompt.includes("present_visual"));
+  for (const [runtimeRunIntent, answerFormat] of [["respond","answer"], ["analyze","analysis"], ["execute","report"]]) {
+    const ports = {
+      get: () => ({ config: {}, conversationTurns: [turn] }),
+      context: { turnId: turn.id, runtimeRunIntent, runWorkspace: runtimeRunIntent === "respond" ? "" : "/fixture",
+        phaseLanguage: "zh", semanticIntent: { answerFormat } },
+    };
+    const live = { messages: [] };
+    const { messages } = providerHistory(live, ports);
+    const system = messages[0].content;
+    assert.ok(system.includes(AUTO_VISUALIZE_INSTRUCTION));
+    assert.match(system, /present_visual/);
+    assert.match(system, /text-only/);
+    assert.ok(!system.includes(CANVAS_ANSWER_INSTRUCTION));
+    assert.ok(AUTO_VISUALIZE_INSTRUCTION.length < 900);
+    assert.equal(messages.at(-1).content, turn.userPrompt);
+    assert.equal(ports.context.semanticIntent.answerFormat, answerFormat);
+    live.messages.push({ role: "assistant", content: "Checking related controls." });
+    assert.equal(providerHistory(live, ports, null, true).messages[0].content, system);
+  }
+});
+
+test("the current explicit request takes precedence over optional visuals across runtime strategies", () => {
   const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
   const { VISUALIZE_INSTRUCTION } = load("src/lib/visualizeInstruction.ts");
   const { CANVAS_ANSWER_INSTRUCTION } = load("src/lib/canvasAnswerInstruction.ts");

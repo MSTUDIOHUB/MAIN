@@ -296,22 +296,32 @@ test('approved local action guard reuses proven reasoning recovery and traces ea
     assert.deepEqual(calls.map(call => call.reasoning), [
       'auto', 'off', 'off', 'off', 'auto', 'off', 'auto', 'auto',
     ]);
-    const policy = load('src/store/runtimeV2/executionProviderRequestPolicy.ts');
+    const { createReasoningOnlyBudget, deriveRuntimeV2ReasoningOnlyTimeoutMs } = load('src/store/runtimeV2/adaptiveReasoning.ts');
     const preparedAutoEvents = events.filter(
       event => event.name === 'runtime_v2_context_prepared' && event.data.reasoningRequest !== 'off',
     );
-    const expectedAutoGuards = preparedAutoEvents.map(event =>
-      policy.deriveRuntimeV2ReasoningOnlyTimeoutMs({
+    assert.equal(preparedAutoEvents.at(-1).data.mode, 'validate');
+    const expectedAutoGuards = preparedAutoEvents.map(({ data }) => {
+      const input = {
         isLocal: true,
         activeLaneRequests: 1,
-        estimatedInputTokens: event.data.estimatedInputTokens,
+        estimatedInputTokens: data.estimatedInputTokens,
         contextLimit: f.ports.context.runtimeContextBudget.contextLimit,
-      }),
-    );
+      };
+      const totalMs = deriveRuntimeV2ReasoningOnlyTimeoutMs(input);
+      assert.ok(Number.isFinite(totalMs) && totalMs > 60_000);
+      if (data.mode !== 'validate') return totalMs;
+      assert.equal(data.mutationToolAvailable, true);
+      // Validation can retry a repair with reasoning enabled within the same budget.
+      const budget = createReasoningOnlyBudget(() => ({ ...input, reserveRetry: true }));
+      const initialMs = budget.options.reasoningOnlyTimeoutMs;
+      assert.ok(initialMs > 0 && initialMs < totalMs);
+      assert.equal(initialMs + budget.recoveryMs(), totalMs);
+      return initialMs;
+    });
     const actualAutoGuards = calls.filter(call => call.reasoning === 'auto').map(call => call.guard);
     assert.deepEqual(actualAutoGuards, expectedAutoGuards);
     assert.deepEqual(preparedAutoEvents.map(event => event.data.reasoningOnlyTimeoutMs), expectedAutoGuards);
-    assert.ok(actualAutoGuards.every(guard => Number.isFinite(guard) && guard > 60_000));
     assert.ok(calls.filter(call => call.reasoning === 'off').every(call => call.guard === undefined));
     assert.deepEqual(events.filter(event => event.name === 'runtime_v2_provider_request_timing' && event.data.commandKey === 'initial').map(event => event.data.stage), [
       'provider_entered', 'lane_requested', 'lane_acquired',

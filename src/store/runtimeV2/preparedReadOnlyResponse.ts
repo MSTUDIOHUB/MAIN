@@ -79,5 +79,5 @@ export function normalizePreparedWorkspaceRead(
     const path = normalizeRuntimeV2WorkspacePath(target, workspace);
     return !path || isAbsoluteWorkspacePath(path) || /^(?:[a-z]:|~(?:\/|$))/i.test(path) || path.split("/").includes("..");
   });
-  return outsideWorkspace ? null : result;
+  return outsideWorkspace ? null : { ...result, preparedWorkspaceRead: true };
 }

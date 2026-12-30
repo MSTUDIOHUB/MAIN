@@ -4,6 +4,7 @@ import {
 } from "../workspacePaths";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2SubagentJob } from "./contracts";
+import { runtimeV2DistinctWriteTargets } from "./subagents";
 import { deriveRuntimeV2ExecutionContractRevisions } from "./executionContract";
 import { isInvestigationOnlyExecute } from "./completionRequirement";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
@@ -174,6 +175,25 @@ export function optionalImplementationTargets(state: TurnAggregateV1, excludeJob
   return targets;
 }
 
+/** A batch shares one operation. Each path must still be independently
+ * covered by exactly one pending target at proposal, admission and join. */
+export function optionalImplementationScope(
+  state: TurnAggregateV1,
+  paths: readonly string[],
+  operation: unknown,
+  excludeJobId?: string,
+) {
+  if (!runtimeV2DistinctWriteTargets(paths)) return;
+  const available = optionalImplementationTargets(state, excludeJobId);
+  const matches = [];
+  for (const path of paths) {
+    const exact = available.filter(item => item.target === path && item.operation === operation);
+    if (exact.length !== 1) return;
+    matches.push(exact[0]);
+  }
+  return matches;
+}
+
 export function authorizeRuntimeV2WriteDelegation(input: {
   readonly aggregate: TurnAggregateV1 | null;
   readonly approved?: {
@@ -236,8 +256,7 @@ export function authorizeRuntimeV2WriteDelegation(input: {
     input.taskKind !== "implement" ||
     input.accessMode !== "write" ||
     !input.implementationOperation ||
-    input.allowedPaths.length === 0 ||
-    input.allowedPaths.includes(".")
+    !runtimeV2DistinctWriteTargets(input.allowedPaths)
   ) {
     return {
       allowed: false,
@@ -271,12 +290,12 @@ export function authorizeRuntimeV2WriteDelegation(input: {
 
   // A changed parent contract or correction window cannot expand a model's
   // original assignment. Repeat this check at admission and before writing.
-  if (input.optionalImplementation && (!aggregate || input.allowedPaths.length !== 1 ||
-      !optionalImplementationTargets(aggregate, input.excludeJobId).some(item =>
-        item.operation === input.implementationOperation && item.target === input.allowedPaths[0]))) {
+  if (input.optionalImplementation && (!aggregate || !optionalImplementationScope(
+    aggregate, input.allowedPaths, input.implementationOperation, input.excludeJobId,
+  ))) {
     return {
       allowed: false, reasonCode: "invalid_write_contract",
-      message: "The assigned file and operation must still match a pending contract target or ready approved plan step.",
+      message: "Each assigned file and operation must still match a pending contract target or ready approved plan step.",
       readySteps, readyTargets,
     };
   }

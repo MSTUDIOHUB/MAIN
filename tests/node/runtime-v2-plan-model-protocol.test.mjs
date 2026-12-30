@@ -86,18 +86,13 @@ test("plan intent analysis receives the collaboration method before decompositio
   assert.equal(messages[0]?.role, "system",
     "the initial planning request receives the method before the user's decomposition begins");
   assert.match(system, /\[COLLABORATION METHOD\]/);
-  assert.match(system, /requested deliverable and depth/);
-  assert.match(system, /use spawn_subagent early for independent parts.*linear task, proceed directly/i);
-  assert.match(system, /Delegation remains optional/);
-  assert.doesNotMatch(system, /as many.*children|prioritize.*spawn_subagent/);
-  assert.equal(messages[1]?.content, "Repair the multi-file open flow.",
-    "collaboration guidance must preserve the original requested outcome");
-  assert.match(system, /Optional children are read-only and can gather initial evidence/);
-  assert.doesNotMatch(system, /Delegate implementation/);
-  assert.match(system, /waits only when a child result becomes a dependency/);
+  assert.match(system, /user enabled proactive delegation.*Planning is read-only/i);
+  assert.equal(messages[1]?.content, "Repair the multi-file open flow.");
+  assert.doesNotMatch(system, /spawn_subagent|Delegate implementation/);
+  assert.match(system, /wait only for dependencies/);
 });
 
-test("session planning and document interviews ignore stale child preferences and requirements", () => {
+test("historical session records cannot override current Plan subagent preferences", () => {
   const { planDocumentMessages } = loadTs("src/store/runtimeV2/planDocumentProtocol.ts");
   const userPrompt = "Plan the UI changes for this project.";
   for (const subagentPreference of ["preferred", "forbidden"]) {
@@ -106,10 +101,10 @@ test("session planning and document interviews ignore stale child preferences an
       turnInputContextSignals: { subagentPreference, subagentRequirement: "required" },
     };
     const turn = { userPrompt, collaboration: { state: "active" } };
-    for (const messages of [protocol.providerPlanMessages({ turn, context }), planDocumentMessages(context, userPrompt, true)]) {
-      assert.doesNotMatch(messages[0].content, /spawn_subagent|planning child|subagents|COLLABORATION|delegation/i);
-      assert.equal(messages[1].content, userPrompt);
-    }
+    const plan = protocol.providerPlanMessages({ turn, context });
+    assert.deepEqual(plan, protocol.providerPlanMessages({ turn: {userPrompt}, context }));
+    assert.equal(plan[1].content, userPrompt);
+    assert.deepEqual(planDocumentMessages(context, userPrompt, true), planDocumentMessages(context, userPrompt));
   }
 });
 

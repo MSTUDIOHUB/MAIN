@@ -42,6 +42,10 @@ export async function captureMainReviewTarget(
       return !!original && !!latest && (original === latest || JSON.stringify(original) === JSON.stringify(latest));
     } };
   }
+  if (toolName === "create_skill" && args.github_repository != null) {
+    const skills = state.skills;
+    return { current: live => live.skills === skills };
+  }
   if (op === "set_skill" || (toolName === "create_skill" && args.scope === "global")) {
     const target = (s: AppState) => s.skills?.find(skill => op === "set_skill"
       ? skill.id === args.skill_id : skill.name.trim().toLowerCase() === String(args.name).trim().toLowerCase());

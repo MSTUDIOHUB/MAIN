@@ -502,7 +502,9 @@ test("review correction stays authorized while an approved blocking finding rema
     aggregate,
     args: { finding_id: "rev-pool:f1", disposition: "repaired", summary: "Corrected the base type", ...args },
   });
-  assert.equal(repair({ verification_evidence_ids: ["ev-rep-2"] }).ok, false, "the second edit was rolled back");
+  const staleProof = repair({ verification_evidence_ids: ["ev-rep-2"] });
+  assert.equal(staleProof.ok, false, "the second edit was rolled back");
+  assert.match(staleProof.message, /stale or unrelated.*ev-rep-3.*omit verification_evidence_ids/);
   assert.deepEqual(repair({}).verificationEvidenceIds, ["ev-rep-3"], "implicit evidence uses the latest committed repair");
   const otherFinding = { finding_id: "rev-helper:f1", verification_evidence_ids: ["ev-rep-3"] };
   assert.equal(repair(otherFinding).ok, false, "an explicit ID alone cannot substitute an unrelated target");
@@ -625,12 +627,11 @@ test("review subagent prompts and parent disposition guidance enforce two-stage 
   assert.match(proactive.candidate.objective, /test rigor/);
   assert.match(proactive.candidate.objective, /spec-breaking/);
 
-  const runnerSource = fs.readFileSync(
-    path.join(process.cwd(), "src/store/runtimeV2/executionSubagentRunner.ts"),
-    "utf8",
-  );
-  assert.match(runnerSource, /\(1\) Spec compliance/);
-  assert.match(runnerSource, /\(2\) Code quality/);
+  const { childAssignmentInstructions } = load("src/store/runtimeV2/executionSubagentInstruction.ts");
+  const review = childAssignmentInstructions(proactive.candidate, false).join("\n");
+  assert.match(review, /\(1\) Spec compliance/);
+  assert.match(review, /\(2\) Code quality/);
+  assert.doesNotMatch(review, /You may stage coherent mutation/);
 
   const { recordRuntimeV2JoinedChildAnchor } = load("src/store/runtimeV2/executionSubagentJoin.ts");
   const live = { messages: [] };

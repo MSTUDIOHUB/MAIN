@@ -2,6 +2,7 @@ import { Handle, NodeResizer, Position } from "@xyflow/react";
 import { memo, useEffect, useState } from "react";
 import type { CanvasAssetKind, CanvasAssetNode } from "../../lib/canvasBoard";
 import { readCanvasAssetContent, type CanvasAssetContent } from "../../lib/canvasStorage";
+import { CHAT_ATTACHMENT_PREFIX } from "../../lib/chat/snapshot";
 import {
   IconCheck, IconExpand, IconFile, IconFileTable, IconFileText, IconFolderPlus, IconImageIcon,
 } from "../Icons";
@@ -78,6 +79,17 @@ const ASSET_COPY = {
     } as Record<CanvasAssetKind, string>,
   },
 };
+
+export function CanvasAssetImage({ node, dataUrl, expanded = false }: {
+  node: CanvasAssetNode; dataUrl: string; expanded?: boolean;
+}) {
+  // PNG chat attachments come from PixelSpec. Ordinary imports and validation
+  // screenshots may also be PNGs, but should retain normal image sampling.
+  const pixelArt = node.mime === "image/png" && node.source?.blockId?.startsWith(CHAT_ATTACHMENT_PREFIX);
+  return <img src={dataUrl} alt={node.title} draggable={expanded}
+    className={expanded ? "canvas-preview-modal-img" : "canvas-asset-image"}
+    data-pixel-art={pixelArt || undefined} />;
+}
 
 function AssetKindIcon({ kind }: { kind: CanvasAssetKind }) {
   if (kind === "image") return <IconImageIcon className="canvas-glyph" aria-hidden="true" />;
@@ -166,12 +178,7 @@ const AssetNodeCard = memo(function AssetNodeCard({
           {node.assetKind === "image" ? (
             content?.dataUrl ? (
               <div className="canvas-asset-thumb-wrap">
-                <img
-                  src={content.dataUrl}
-                  alt={node.title}
-                  className="canvas-asset-image"
-                  draggable={false}
-                />
+                <CanvasAssetImage node={node} dataUrl={content.dataUrl} />
               </div>
             ) : (
               <p className="canvas-card-body" data-empty="true">

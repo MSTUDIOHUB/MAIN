@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { IconBook, IconChevronRight, IconEdit, IconFork, IconGlobe, IconImageIcon, IconLogoM, IconPaperclip, IconSubagent, IconZap } from "../../src/components/Icons";
 import TurnTaskProgressCard from "../../src/components/TurnTaskProgressCard";
 import type { RemoteDiffPreview, RemoteSnapshotPayload, RemoteTaskBlock } from "./protocol";
@@ -11,6 +11,9 @@ import { RemoteValidationVisualCard } from "./ValidationVisualCard";
 import { ownerKey, type useRemoteSession } from "./useRemoteSession";
 import "./timeline.css";
 import "./turn-tasks.css";
+
+const VisualReply = lazy<typeof import("./VisualReply").default>(() =>
+  import("./VisualReply").catch(() => ({ default: props => <MarkdownView {...props} /> })));
 
 interface HistoryPage {
   key: string;
@@ -166,7 +169,7 @@ export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onAgents
             {!!turn.elapsedSeconds && <span>{turn.elapsedSeconds}s</span>}
             {turn.webSearchEnabled && <span role="img" {...iconLabel(zh ? "本轮已开启联网搜索" : "Web search enabled for this turn")}>
               <IconGlobe className="icon" /></span>}
-            {turn.collaborationPreferred && <span role="img" {...iconLabel(zh ? "本轮优先协作" : "Delegation preferred for this turn")}>
+            {turn.collaborationPreferred && <span role="img" {...iconLabel(zh ? "本轮已开启子智能体" : "Subagents enabled for this turn")}>
               <IconSubagent className="icon" /></span>}
             <span className="turn-title" title={turn.title}>{turn.title}</span>
           </article>;
@@ -238,10 +241,15 @@ export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onAgents
             </div>}
           </article>;
         }
+        const visual = !block.streaming && !block.contentTruncated && !block.choiceRequest && !block.options?.length &&
+          (!block.visibility || block.visibility === "assistant_final") &&
+          (row.visualizeRequested || /present_(?:canvas|visual)/i.test(text));
         if (block.type === "agent") return <article key={block.id} className="agent-message">
           <IconLogoM className="agent-mark" style={{}} />
           <div className="chat-agent-content">
-            <MarkdownView text={text} {...{ zh, workspace, onOpenFile }} />
+            {visual ? <Suspense fallback={<span role="status">{zh ? "正在加载预览…" : "Loading preview…"}</span>}>
+              <VisualReply {...{ text, zh, workspace, onOpenFile }} requested={!!row.visualizeRequested} onQuote={onReuse} />
+            </Suspense> : <MarkdownView text={text} {...{ zh, workspace, onOpenFile }} />}
             {block.selectedOption && <div className="muted">{block.options?.find(opt => opt.value === block.selectedOption)?.label || block.selectedOption}</div>}
             {more(block)}
             {block.streaming ? <span className="streaming-mark" role="status" aria-label={zh ? "正在生成" : "Streaming"} />

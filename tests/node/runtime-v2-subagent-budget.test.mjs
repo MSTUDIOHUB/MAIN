@@ -1718,7 +1718,11 @@ test("a child provider request hard-stops when the transport ignores abort", asy
   assert.equal(released, 1);
 });
 
-for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strategy} retains model proposals during discovery`, async () => {
+for (const [strategy, preference] of [
+  ["plan", "preferred"], ["revision", "preferred"], ["execute", "preferred"],
+  ["plan", "allowed"], ["revision", "allowed"],
+]) test(`${preference} ${strategy} honors evidence and delegation permissions during discovery`, async () => {
+  const automatic = preference === "preferred";
   const revision = strategy === "revision";
   const direct = strategy === "execute";
   const owner = {
@@ -1738,7 +1742,7 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
     state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
       sequence, eventId: `event-${sequence}`, at: sequence + 1, ...draft });
   };
-  apply({ type: "turn.admitted", turn: owner, strategy: direct ? "execute" : "plan", objective: direct ? "修复console窗口里的报错" : "Build a new scene and verify it",
+  apply({ type: "turn.admitted", turn: owner, subagentRequirement: "optional", strategy: direct ? "execute" : "plan", objective: direct ? "修复console窗口里的报错" : "Build a new scene and verify it",
     ...(direct ? { completionRequirement: { kind: "workspace_change", editorDiagnostics: true } } : {}),
     constraints: [], acceptanceCriteria: ["Run behavior checks"], ...(revision ? {} : { acceptanceEvidenceRequirements: ["behavioral"] }) });
   apply({ type: "run.started", run, phase: direct ? "observing" : "planning" });
@@ -1767,7 +1771,7 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
     facts: { runtimes: [{ name: "tuanjie", version: "1.10.4", provenance: { path: versionPath, contentHash: "editor-hash" } }],
       packages: [{ name: "com.unity.render-pipelines.universal", version: "14.2.0-t1", provenance: { path: lockPath, contentHash: "lock-hash" } }],
       packageManagers: [], scripts: [] } };
-  const facts = { state, preference: "preferred", capacity: 1, requestMode: "parallel", baseline, workspace: "/fixture", now: 5,
+  const facts = { state, preference, capacity: 1, requestMode: "parallel", baseline, workspace: "/fixture", now: 5,
     ...(revision ? { revisionTargetPaths: [target, "Assets/Scripts/Breakout/Missing.cs"] } : {}) };
   assert.equal(deriveProactiveCollaboration({ ...facts, preference: "unspecified" }), undefined);
   assert.deepEqual(deriveProactiveCollaboration({ ...facts, requestMode: "serialized" }), { reason: "no_parallel_capacity" });
@@ -1781,11 +1785,11 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
     assert.deepEqual(deriveProactiveCollaboration({ ...facts, state: restricted }), { reason: "workspace_read_restricted" });
   }
   assert.equal(deriveProactiveCollaboration({ ...facts, state: { ...state, run: { ...state.run, status: "completed" } } }), undefined);
-  const decision = { subagentPreference: "preferred", subagentCapacity: 1, subagentRequestMode: "parallel",
+  const decision = { subagentPreference: preference, subagentCapacity: 1, subagentRequestMode: "parallel",
     proactiveCollaboration: deriveProactiveCollaboration(facts) };
   const [request] = runtime.decideNextCommands(state, decision);
-  assert.equal(request.kind, "request_model", "discovery evidence alone does not dispatch a child automatically");
   if (direct) {
+    assert.equal(request.kind, "request_model", "search metadata alone does not prove separate compiler failures");
     for (const [index, result] of ["Tests.csproj matches", ""].entries()) {
       receipt("grep_search", versionPath, `query-${index}`, `sha256-${String(index + 5).repeat(64)}`, result);
       assert.deepEqual(deriveProactiveCollaboration({ ...facts, state }), { reason: "no_independent_scope" });
@@ -1793,23 +1797,35 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
     return;
   }
   const hint = decision.proactiveCollaboration.candidate;
-  assert.deepEqual(request.payload.delegationHints[0].primaryEvidence.map(item => item.path), delegated);
-  apply({ type: "command.scheduled", run, command: request });
-  apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
-    result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "provider-spawn", name: "spawn_subagent", arguments: {
-      task_kind: hint.taskKind, objective: hint.objective, required_paths: target, evidence_refs: hint.primaryEvidence[0].id,
-      success_criteria: "Return the verified entry point or compatibility concern with exact evidence.", parent_work: "Continue drafting the remaining change and acceptance checks.",
-    } }] } });
-  const [command] = runtime.decideNextCommands(state, decision);
+  let command = request;
+  if (automatic) {
+    assert.equal(request.payload.automaticReviewKey, hint.scopeKey);
+    assert.equal(request.payload.toolCallId, undefined);
+    assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(runtime.runtimeV2CollaborationPayload(state, decision)), false);
+    const [rules] = runtime.decideNextCommands({ ...state, planPurpose: "rules" }, decision);
+    assert.notEqual(rules.kind, "schedule_subagents", "a stale offer cannot start a rules-plan review");
+  } else {
+    assert.equal(request.kind, "request_model");
+    assert.deepEqual(request.payload.delegationHints[0].primaryEvidence.map(item => item.path), delegated);
+    apply({ type: "command.scheduled", run, command: request });
+    apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
+      result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "provider-spawn", name: "spawn_subagent", arguments: {
+        task_kind: hint.taskKind, objective: hint.objective, required_paths: target, evidence_refs: hint.primaryEvidence[0].id,
+        success_criteria: "Return the verified entry point or compatibility concern with exact evidence.", parent_work: "Continue drafting the remaining change and acceptance checks.",
+      } }] } });
+    [command] = runtime.decideNextCommands(state, decision);
+    assert.equal(command.payload.toolCallId, "provider-spawn");
+    assert.equal(command.payload.arguments.task_kind, revision ? "review" : "explore");
+  }
   assert.equal(command.kind, "schedule_subagents");
-  assert.equal(command.payload.toolCallId, "provider-spawn");
   assert.equal(command.payload.arguments.required_paths, delegated.join("\n"));
-  assert.equal(command.payload.arguments.task_kind, revision ? "review" : "explore");
   assert.equal(command.payload.proactiveKey, hint.proactiveKey);
 
   const started = [];
   const { createRuntimeV2SchedulerPort } = loadTsWithMocks("src/store/runtimeV2/executionSchedulerPort.ts", new Map([
     ["./executionAggregate", { aggregateForCurrentTurn: () => state }],
+    ["./sessionSourceCarryover", { defaultReadWorkspaceFileVersion: async path => path === target ? "sha256-" + "1".repeat(64) : null }],
+    ["../../lib/subagents", { resolveSubagentCapacityPolicy: () => ({ maxActiveRequests: 1, modelRequestMode: "parallel" }) }],
     ["./executionSubagentRunner", {
       startRuntimeV2Child(_ports, job) {
         assert.ok(state.subagents.some(entry => entry.id === job.id), "job is durable before dispatch");
@@ -1818,21 +1834,37 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
       },
     }],
   ]));
-  const live = { messages: [{ role: "assistant", content: "", tool_calls: [
+  const origins = [];
+  const live = { messages: automatic ? [] : [{ role: "assistant", content: "", tool_calls: [
     { id: "provider-spawn", type: "function", function: { name: "spawn_subagent", arguments: "{}" } },
   ] }], childRuns: new Map(), childTelemetry: new Map() };
-  const scheduler = createRuntimeV2SchedulerPort({ live, nextId: () => "child", now: () => 7, logStoreEvent() {} });
+  const scheduler = createRuntimeV2SchedulerPort({ live, get: () => ({ config: {} }),
+    context: { runWorkspace: owner.workspaceKey, projectBaselineContext: baseline,
+      turnInputContextSignals: { subagentPreference: preference } },
+    planningReview: { revisionTargetPaths: facts.revisionTargetPaths, planningHasExecutableChoice: false },
+    nextId: () => "child", now: () => 7, logStoreEvent(name, event) {
+      if (name === "runtime_v2_subagent_batch_starting" || name === "runtime_v2_subagent_request_opened") origins.push(event.scheduleOrigin);
+    } });
   apply({ type: "command.scheduled", run, command });
   const events = await runtime.executeRuntimeV2SchedulerLifecycle({ command, scheduler, signal: new AbortController().signal,
     getScheduledSubagents: () => state.subagents, commitPrepared: async (draft) => apply(draft) });
   events.forEach(apply);
   assert.deepEqual(started, ["child"]);
-  const startedReceipt = live.messages.find(message => message.role === "tool" && message.tool_call_id === "provider-spawn");
-  const [status, payload] = startedReceipt.content.split("\n");
-  assert.equal(status, "SUBAGENT_STARTED");
-  const { subagent_ids, access } = JSON.parse(payload);
-  assert.equal(subagent_ids, "child");
-  assert.match(access, /read-only report.*parent handles file changes/i);
+  assert.deepEqual(origins, automatic ? ["scheduler", "scheduler"] : ["provider", "provider"]);
+  assert.equal(state.subagents[0].accessMode, "read");
+  assert.equal(state.subagents[0].taskKind, revision ? "review" : "explore");
+  let subagent_ids = state.subagents[0].id;
+  let access = "read";
+  if (automatic) {
+    assert.equal(live.messages.some(message => message.role === "tool"), false, "no synthetic provider tool receipt");
+  } else {
+    const startedReceipt = live.messages.find(message => message.role === "tool" && message.tool_call_id === "provider-spawn");
+    const [status, payload] = startedReceipt.content.split("\n");
+    assert.equal(status, "SUBAGENT_STARTED");
+    ({ subagent_ids, access } = JSON.parse(payload));
+    assert.equal(subagent_ids, "child");
+    assert.match(access, /read-only report.*parent handles file changes/i);
+  }
   const resolve = reference => runtime.resolveRuntimeV2SubagentReferences({
     jobs: state.subagents, requested: reference.split(","),
   });
@@ -1840,7 +1872,7 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
   assert.deepEqual(resolve(state.subagents[0].scopeKey).jobIds, ["child"], "persisted handles remain usable");
   assert.deepEqual(resolve(subagent_ids + ": " + access).jobIds, [], "description is not part of an ID");
   assert.deepEqual(state.subagents[0].allowedPaths, delegated);
-  assert.equal(state.subagents[0].sourceToolCallId, "provider-spawn");
+  assert.equal(state.subagents[0].sourceToolCallId, automatic ? undefined : "provider-spawn");
   assert.equal(state.subagents[0].proactiveKey, command.payload.proactiveKey);
   const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt });
   const persisted = JSON.parse(JSON.stringify(runtime.serializeRuntimeV2CheckpointMap({ [owner.turnId]: checkpoint })));
@@ -1858,7 +1890,7 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
   assert.deepEqual(deriveProactiveCollaboration({ ...facts, state: completed }), { reason: "no_independent_scope" });
 });
 
-test("preferred Execute and Analyze admit model-chosen review scopes over exact source evidence", async () => {
+test("allowed Execute and Analyze bind explicit optional proposals to exact source evidence", async () => {
   const runtime = loadTsWithMocks("src/lib/runtime-v2/index.ts", new Map());
   const { deriveProactiveCollaboration } = loadTsWithMocks("src/store/runtimeV2/proactiveSubagents.ts", new Map());
   const { ensureVersionedReadFileResultForModel, formatReadFileWindowPayloadForModel } = loadTsWithMocks("src/lib/readFileWindow.ts", new Map());
@@ -1882,7 +1914,7 @@ test("preferred Execute and Analyze admit model-chosen review scopes over exact 
       state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
         sequence, eventId: `source-event-${sequence}`, at: sequence + 1, ...draft });
     };
-    apply({ type: "turn.admitted", turn: owner, strategy, objective: "Review the current source.",
+    apply({ type: "turn.admitted", turn: owner, strategy, subagentRequirement: "optional", objective: "Review the current source.",
       constraints: [], acceptanceCriteria: ["Check each requested source component."] });
     apply({ type: "run.started", run, phase: "observing" });
     const request = runtime.decideNextCommands(state)[0];
@@ -1905,7 +1937,7 @@ test("preferred Execute and Analyze admit model-chosen review scopes over exact 
         }) : ensureVersionedReadFileResultForModel(path, source, version),
         evidence: [{ id: `source:${file}`, target: path, kind: "source", version }] });
     }
-    const policy = { preference: "preferred", requestMode: "parallel", workspace: owner.workspaceKey, now: 100 };
+    const policy = { preference: "allowed", requestMode: "parallel", workspace: owner.workspaceKey, now: 100 };
     assert.deepEqual(deriveProactiveCollaboration({ ...policy, state, capacity: 0 }), { reason: "no_parallel_capacity" });
     const noSourceProof = { ...state, events: state.events.filter(event => event.type !== "tool.completed") };
     assert.deepEqual(deriveProactiveCollaboration({ ...policy, state: noSourceProof, capacity: 3 }), { reason: "no_independent_scope" });
@@ -1915,6 +1947,42 @@ test("preferred Execute and Analyze admit model-chosen review scopes over exact 
     assert.deepEqual(deriveProactiveCollaboration({ ...policy, state: noSourceReads, capacity: 3 }), { reason: "no_independent_scope" }, "navigation cannot stand in for source reads");
     const opportunity = deriveProactiveCollaboration({ ...policy, state, capacity: 3 });
     assert.deepEqual(opportunity.sourceTargets.map(({ path }) => path), files.map(([file]) => `scripts/${file}`));
+
+    // The preferred switch consumes the ledger directly. Only the explicit
+    // optional path below exposes source choices to a provider.
+    const review = deriveProactiveCollaboration({ ...policy, preference: "preferred", state, capacity: 3 });
+    const preferred = { subagentPreference: "preferred", subagentRequestMode: "parallel", subagentCapacity: 3,
+      proactiveCollaboration: review };
+    const automatic = runtime.decideNextCommands(state, preferred)[0];
+    assert.equal(automatic.kind, "schedule_subagents");
+    assert.equal(automatic.payload.automaticReviewKey, review.candidate.scopeKey);
+    assert.equal(automatic.payload.toolCallId, undefined);
+    assert.deepEqual(automatic.payload.reviewVersions.map(item => item.path),
+      [...review.candidate.allowedPaths, ...review.candidate.parentPaths]);
+    const hidden = runtime.runtimeV2CollaborationPayload(state, preferred);
+    assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(hidden), false);
+    assert.equal(hidden.delegationSourceTargets, undefined);
+    assert.deepEqual(hidden.delegationHints, []);
+
+    {
+      const prior = state;
+      const [request] = runtime.decideNextCommands(state, {
+        ...preferred, proactiveCollaboration: { reason: "no_independent_scope" },
+      });
+      assert.equal(request.payload.automaticDelegation, true);
+      const branch = review.candidate;
+      apply({ type: "command.scheduled", run, command: request });
+      apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
+        result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "stale-schema", name: "spawn_subagent", arguments: {
+          task_kind: branch.taskKind, objective: branch.objective, success_criteria: branch.successCriteria,
+          parent_work: "Review " + branch.parentPaths[0], required_paths: branch.primaryEvidence.map(item => item.path).join(","),
+          evidence_refs: branch.primaryEvidence.map(item => item.id).join(","),
+        } }] } });
+      const [rejected] = runtime.decideNextCommands(state, preferred);
+      assert.equal(rejected.payload.optionalDelegationRejected, "automatic_delegation_only",
+        "even exact citations cannot turn a stale schema into a second scheduling path");
+      state = prior;
+    }
 
     const rendererScope = {
       task_kind: "review", objective: "Review the renderer lifecycle and how it consumes the mixer.",
@@ -1944,7 +2012,7 @@ test("preferred Execute and Analyze admit model-chosen review scopes over exact 
     {
       const all = opportunity.sourceTargets.map(({ path }) => path);
       const scope = all.slice(0, -1);
-      const decision = { subagentPreference: "preferred", subagentRequestMode: "parallel", subagentCapacity: 3,
+      const decision = { subagentPreference: "allowed", subagentRequestMode: "parallel", subagentCapacity: 3,
         proactiveCollaboration: opportunity };
       const request = runtime.decideNextCommands(state, decision)[0];
       assert.deepEqual(request.payload.delegationSourceTargets.map(item => item.path).reverse(), all);
@@ -1980,7 +2048,7 @@ test("preferred Execute and Analyze admit model-chosen review scopes over exact 
     }
     const { parent_paths: _parentPaths, ...oldArgs } = rendererScope;
     for (const oldRequest of [true, false]) {
-      const decision = { subagentPreference: "preferred", subagentRequestMode: "parallel", subagentCapacity: 3,
+      const decision = { subagentPreference: "allowed", subagentRequestMode: "parallel", subagentCapacity: 3,
         proactiveCollaboration: opportunity };
       const request = runtime.decideNextCommands(state, oldRequest ? { ...decision, proactiveCollaboration: { candidate: {
         taskKind: "review", objective: "Review renderer", primaryEvidence: [{ path: "scripts/Renderer.cs", id: "source:Renderer.cs" }],
@@ -2012,7 +2080,7 @@ test("preferred Execute and Analyze admit model-chosen review scopes over exact 
       const capacity = index + 1;
       const collaboration = deriveProactiveCollaboration({ ...policy, state, capacity });
       assert.ok(collaboration?.sourceTargets.some(target => target.path === `scripts/${file}`));
-      const decision = { subagentPreference: "preferred", subagentRequestMode: "parallel", subagentCapacity: capacity, proactiveCollaboration: collaboration };
+      const decision = { subagentPreference: "allowed", subagentRequestMode: "parallel", subagentCapacity: capacity, proactiveCollaboration: collaboration };
       const nextRequest = runtime.decideNextCommands(state, decision)[0];
       assert.equal(nextRequest.kind, "request_model");
       assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(nextRequest.payload), true);
@@ -2224,13 +2292,20 @@ test("Unity compiler collaboration needs disjoint transitive assembly evidence a
   assert.ok(available.candidate.parentPaths.includes(files[0].path));
   const collaboration = () => ({ subagentPreference: "preferred", subagentRequestMode: "parallel",
     subagentCapacity: 2, proactiveCollaboration: derive() });
-  const request = runtime.decideNextCommands(state, collaboration())[0];
-  assert.equal(request.kind, "request_model");
-  assert.equal(request.payload.delegationHints.length, 2, "the parent gets choices and still owns dispatch proposals");
+  const occupied = { ...state, subagents: [{
+    id: "other", parentRunId: run.runId, status: "running", allowedPaths: [files[1].path],
+  }] };
+  const alternate = runtime.decideNextCommands(occupied, collaboration())[0];
+  assert.equal(alternate.payload.automaticReviewKey, available.alternatives[0].scopeKey,
+    "the first branch is occupied so the runtime selects the independent alternative");
+  assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(runtime.runtimeV2CollaborationPayload(state, collaboration())), false);
+  const versions = new Map(files.flatMap(file => [[file.path, hash(file.content)], [file.asmdef, hash(file.asmdef)]]));
 
   const started = [];
   const { createRuntimeV2SchedulerPort } = loadTsWithMocks("src/store/runtimeV2/executionSchedulerPort.ts", new Map([
     ["./executionAggregate", { aggregateForCurrentTurn: () => state }],
+    ["./sessionSourceCarryover", { defaultReadWorkspaceFileVersion: async path => versions.get(path) }],
+    ["../../lib/subagents", { resolveSubagentCapacityPolicy: () => ({ maxActiveRequests: policy.capacity, modelRequestMode: "parallel" }) }],
     ["./executionSubagentRunner", { startRuntimeV2Child(_ports, job) {
       assert.ok(state.subagents.some(entry => entry.id === job.id));
       started.push(job.id);
@@ -2239,21 +2314,17 @@ test("Unity compiler collaboration needs disjoint transitive assembly evidence a
   ]));
   const live = { messages: [], childRuns: new Map(), childTelemetry: new Map() };
   let child = 0;
-  const scheduler = createRuntimeV2SchedulerPort({ live, nextId: () => `compiler-child-${++child}`, now: () => 100, logStoreEvent() {} });
+  const scheduler = createRuntimeV2SchedulerPort({ live, get: () => ({ config: {} }),
+    context: { runWorkspace: owner.workspaceKey, turnInputContextSignals: { subagentPreference: "preferred" } }, nextId: () => `compiler-child-${++child}`, now: () => 100, logStoreEvent() {} });
   const { signal } = new AbortController();
-  apply({ type: "command.scheduled", run, command: request });
-  const proposals = [available.candidate, ...available.alternatives].map((branch, index) => ({ id: `proposal-${index}`,
-    name: "spawn_subagent", arguments: { task_kind: branch.taskKind, objective: branch.objective,
-      allowed_paths: branch.allowedPaths.join(","), required_paths: branch.primaryEvidence.map(item => item.path).join(","),
-      evidence_refs: branch.primaryEvidence.map(item => item.id).join(","),
-      success_criteria: "Report the cause with exact source evidence.", parent_work: `Investigate ${branch.parentPaths[0]}.` },
-  }));
-  apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
-    result: { visibleText: "", diagnostics: [], toolCalls: proposals } });
-  for (const proposal of proposals) {
+  for (const branch of [available.candidate, ...available.alternatives]) {
     const [command] = runtime.decideNextCommands(state, collaboration());
     assert.equal(command.kind, "schedule_subagents");
-    assert.equal(command.payload.toolCallId, proposal.id);
+    assert.equal(command.payload.automaticReviewKey, branch.scopeKey);
+    assert.equal(command.payload.toolCallId, undefined);
+    assert.equal(command.payload.proactiveKey, branch.proactiveKey);
+    assert.deepEqual(new Map(command.payload.reviewVersions.map(item => [item.path, item.version])),
+      new Map([...branch.allowedPaths, ...branch.parentPaths].map(path => [path, versions.get(path)])));
     apply({ type: "command.scheduled", run, command });
     const events = await runtime.executeRuntimeV2SchedulerLifecycle({ command, scheduler, signal,
       getScheduledSubagents: () => state.subagents, commitPrepared: async draft => apply(draft) });
@@ -2263,6 +2334,30 @@ test("Unity compiler collaboration needs disjoint transitive assembly evidence a
   const [parentWhileChildrenRun] = runtime.decideNextCommands(state, collaboration());
   assert.equal(parentWhileChildrenRun.kind, "request_model");
   assert.equal(parentWhileChildrenRun.payload.activeSubagents.length, 2);
+
+  assert.ok(state.subagents.every(job => job.accessMode === "read" && job.taskKind === "review"));
+  const [first] = runtime.runtimeV2ProactiveSchedulesToRestore(state);
+  const job = state.subagents[0];
+  assert.equal(runtime.runtimeV2JobMatchesSchedule({ ...job, run: { ...job.run, attemptId: "different" } }, first), false);
+  assert.equal(runtime.runtimeV2JobMatchesSchedule({ ...job, scopeKey: "another" }, first), false);
+  assert.equal(runtime.runtimeV2JobMatchesSchedule({ ...job, accessMode: "write" }, first), false);
+  const beforeRestore = state;
+  state = independentlyProved;
+  const changed = runtime.decideNextCommands(state, collaboration())[0];
+  apply({ type: "command.scheduled", run, command: changed });
+  await assert.rejects(scheduler.prepareSchedule({ command: {
+    ...changed, payload: { ...changed.payload, reviewVersions: [] },
+  } }), /review no longer has a current independent scope/);
+  versions.set(files[1].asmdef, hash("changed"));
+  const stale = await runtime.executeRuntimeV2SchedulerLifecycle({ command: changed, scheduler, signal,
+    getScheduledSubagents: () => state.subagents, commitPrepared: async draft => apply(draft) });
+  stale.forEach(apply);
+  assert.equal(state.subagents.at(-1).status, "canceled", "an assembly dependency changed before launch");
+  assert.equal(started.length, 2);
+  assert.equal(runtime.decideNextCommands(state, { ...collaboration(), proactiveCollaboration: available })[0]
+    .payload.automaticReviewKey, available.alternatives[0].scopeKey, "a rejected review does not loop");
+  versions.set(files[1].asmdef, hash(files[1].asmdef));
+  state = beforeRestore;
 
   const shared = { path: "Assets/Common/Common.asmdef", version: hash("common") };
   state = beforeReport;
@@ -2285,7 +2380,7 @@ test("Unity compiler collaboration needs disjoint transitive assembly evidence a
   assert.deepEqual(derive(), skip, "a new version without a current ownership proof keeps compiler faults together");
 });
 
-test("a workspace model can propose a bounded independent read before any parent file read", async () => {
+test("explicit optional delegation and planning accept bounded reads before parent file reads", async () => {
   const cache = new Map();
   const load = file => loadTsWithMocks(file, new Map(), cache);
   const runtime = load("src/lib/runtime-v2/index.ts");
@@ -2303,12 +2398,15 @@ test("a workspace model can propose a bounded independent read before any parent
     apply({ type: "turn.admitted", turn: owner, strategy, subagentRequirement: "optional",
       objective: "Compare src/audio and src/input", constraints: [], acceptanceCriteria: [] });
     apply({ type: "run.started", run, phase: strategy === "plan" ? "planning" : "observing" });
-    const facts = { state, preference: "preferred", capacity: 2, requestMode: "parallel", workspace: owner.workspaceKey, now: 20 };
+    const facts = { state, preference: "allowed", capacity: 2, requestMode: "parallel", workspace: owner.workspaceKey, now: 20 };
     const decide = overrides => {
       const input = { ...facts, ...overrides };
       return { subagentPreference: input.preference, subagentCapacity: input.capacity, subagentRequestMode: input.requestMode,
         proactiveCollaboration: deriveProactiveCollaboration(input) };
     };
+    const preferred = runtime.decideNextCommands(state, decide({ preference: "preferred" }))[0];
+    assert.equal(preferred.kind, "request_model", "without a scope there is no runtime assignment");
+    assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(preferred.payload), true, strategy);
     const [request] = runtime.decideNextCommands(state, decide());
     assert.equal(request.kind, "request_model");
     assert.deepEqual(request.payload.delegationHints, []);
@@ -2409,7 +2507,7 @@ test("a workspace model can propose a bounded independent read before any parent
   }
 });
 
-test("preferred Direct Execute offers a committed version for review and dispatches only after a model call", async () => {
+test("preferred Direct Execute reviews the committed version automatically and preserves explicit optional writes", async () => {
   const runtime = loadTsWithMocks("src/lib/runtime-v2/index.ts", new Map());
   const { ensureVersionedReadFileResultForModel } = loadTsWithMocks("src/lib/readFileWindow.ts", new Map());
   const { sha256Hex } = loadTsWithMocks("src/lib/sha256.ts", new Map());
@@ -2432,7 +2530,7 @@ test("preferred Direct Execute offers a committed version for review and dispatc
     aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt,
   })));
   const restore = (checkpoint) => { state = runtime.normalizeRuntimeV2Checkpoint(checkpoint, owner).aggregate; };
-  apply({ type: "turn.admitted", turn: owner, strategy: "execute", objective: "Repair save and settings independently",
+  apply({ type: "turn.admitted", turn: owner, strategy: "execute", subagentRequirement: "optional", objective: "Repair save and settings independently",
     constraints: [], acceptanceCriteria: ["The changed modules pass the project test."] });
   apply({ type: "run.started", run, phase: "acting" });
   const record = { idempotencyKey: "record-contract", run, kind: "execute_tool", phase: "acting", payload: {
@@ -2450,7 +2548,13 @@ test("preferred Direct Execute offers a committed version for review and dispatc
     },
   } });
   assert.equal(runtime.decideNextCommands(state, decision)[0].kind, "request_model", "a contract alone cannot manufacture a review");
-  const withRoom = { ...decision, proactiveCollaboration: { reason: "no_independent_scope" } };
+  const withRoom = { ...decision, subagentPreference: "allowed", proactiveCollaboration: { reason: "no_independent_scope" } };
+  const preferred = { ...withRoom, subagentPreference: "preferred" };
+  const early = runtime.decideNextCommands(state, preferred)[0];
+  assert.equal(early.kind, "schedule_subagents");
+  assert.equal(early.payload.arguments.access_mode, "read", "an unread modify target does not authorize an automatic writer");
+  assert.equal(early.payload.arguments.required_paths, remaining);
+  assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(runtime.runtimeV2CollaborationPayload(state, preferred)), true);
   const [writeOffer] = runtime.decideNextCommands(state, withRoom);
   assert.equal(writeOffer.payload.modelImplementationAllowed, true, "a recorded contract enables an independent implementation");
   const held = runtime.runtimeV2CollaborationPayload(state, { ...withRoom, subagentCapacity: 0,
@@ -2498,9 +2602,9 @@ test("preferred Direct Execute offers a committed version for review and dispatc
   decision.proactiveCollaboration = deriveProactiveCollaboration({
     state, preference: "preferred", capacity: 1, requestMode: "parallel", workspace: owner.workspaceKey, now: Date.now(),
   });
-  const [offer] = runtime.decideNextCommands(state, decision);
-  assert.equal(offer.kind, "request_model", "a contract review is optional");
-  assert.deepEqual(offer.payload.delegationHints[0].primaryEvidence, [{ path: reviewed, id: "committed-save" }]);
+  const [schedule] = runtime.decideNextCommands(state, decision);
+  assert.equal(schedule.kind, "schedule_subagents", "the review requires no provider turn or proposal");
+  assert.deepEqual(decision.proactiveCollaboration.candidate.primaryEvidence, [{ path: reviewed, id: "committed-save" }]);
   for (const policy of [{ subagentPreference: "forbidden" }, { subagentRequestMode: "serialized" }, { subagentCapacity: 0 }]) {
     assert.equal(runtime.decideNextCommands(state, { ...decision, ...policy })[0].kind, "request_model");
   }
@@ -2508,20 +2612,21 @@ test("preferred Direct Execute offers a committed version for review and dispatc
   assert.equal(runtime.decideNextCommands(restricted, decision)[0].kind, "request_model");
   const pending = { ...state, pendingToolCalls: [{ name: "read_file", id: "parent-read", arguments: { path: remaining } }] };
   assert.equal(runtime.decideNextCommands(pending, decision)[0].payload.toolCallId, "parent-read");
-  apply({ type: "command.scheduled", run, command: offer });
-  apply({ type: "provider.responded", run, idempotencyKey: offer.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [
-    { id: "opt-in", name: "spawn_subagent", arguments: { task_kind: "review", required_paths: reviewed,
-      objective: "Inspect save readiness", evidence_refs: "committed-save", success_criteria: "Show evidence for save readiness",
-      parent_work: `Continue changes in ${remaining}` } },
-  ] } });
-  const [schedule] = runtime.decideNextCommands(state, decision);
-  assert.equal(schedule.kind, "schedule_subagents");
   assert.equal(schedule.payload.scheduleOrigin, runtime.RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN);
+  assert.equal(schedule.payload.toolCallId, undefined);
+  const legacy = runtime.decideNextCommands(state, { ...decision, subagentPreference: "allowed" })[0];
+  assert.equal(legacy.kind, "request_model");
+  const saved = state;
+  apply({ type: "command.scheduled", run, command: legacy });
+  const argsForReview = { task_kind: "review", required_paths: reviewed, objective: "Inspect save readiness",
+    evidence_refs: "committed-save", success_criteria: "Show evidence for save readiness", parent_work: "Continue changes in " + remaining };
+  apply({ type: "provider.responded", run, idempotencyKey: legacy.idempotencyKey, result: { visibleText: "", diagnostics: [],
+    toolCalls: [{ id: "opt-in", name: "spawn_subagent", arguments: argsForReview }] } });
   assert.equal(runtime.runtimeV2OptionalDelegationProposal({
     state, collaboration: decision.proactiveCollaboration, toolCallId: "opt-in",
-    arguments: { ...schedule.payload.arguments, evidence_refs: "" },
+    arguments: { ...argsForReview, evidence_refs: "" },
   }).optionalDelegationRejected, "source_evidence_mismatch");
-  assert.equal(schedule.payload.toolCallId, "opt-in");
+  state = saved;
   assert.deepEqual(schedule.payload.directContractReview, {
     contractRevision: 1, target: reviewed, version, evidenceId: "committed-save", parentTarget: remaining,
   });

@@ -465,13 +465,9 @@ export interface RemoteCollaborationMember {
 }
 
 export interface RemoteCollaboration {
-  active?: boolean;
-  planning?: boolean;
-  temporary?: boolean;
   members: RemoteCollaborationMember[];
-  resume?: { turnId: string; checklist: boolean; remaining: number; drafts: number; applied: number;
+  archive?: { turnId: string; remaining: number; drafts: number; applied: number;
     state?: "stopping" | "stopped" | "paused"; uncertain?: number };
-  approvals?: { memberId: number; requestId: string; tool: string; target: string }[];
 }
 
 export interface RemoteMemberPreview {
@@ -681,7 +677,6 @@ export type RemoteAppPhoneToDesktop =
       explicitIntent?: "chat" | "plan" | "execute";
       webSearchEnabled?: boolean;
       preferSubagents?: boolean;
-      sessionCollaboration?: boolean;
       knowledgeReferences?: { kbId: string; indexRevision: string }[];
       images?: string[];
       contextMentions?: string[];
@@ -721,10 +716,8 @@ export type RemoteAppPhoneToDesktop =
       reviewId?: string; discardDrafts?: boolean }
   | ({ type: "session_collaboration"; commandId: string; target: RemoteSessionTarget } & (
     | { action: "preview"; memberId: number; memberEpoch: string; batchId: string; full: boolean }
-    | { action: "enable"; run: RemoteCanonicalRunIdentity }
-    | { action: "resume" | "recheck_stop"; turnId: string }
+    | { action: "recheck_stop"; turnId: string }
     | { action: "review_delete" }
-    | { action: "member_permission"; memberId: number; requestId: string; allow: boolean }
   ))
   | {
       type: "tool_permission_decision";
@@ -737,7 +730,6 @@ export type RemoteAppPhoneToDesktop =
       commandId: string;
       decision: "approve" | "revise" | "reject";
       approvalChoice?: string;
-      sessionCollaboration?: boolean;
       feedback?: string;
       identity: RemotePlanReviewIdentity;
     }

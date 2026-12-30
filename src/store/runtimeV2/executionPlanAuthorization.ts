@@ -235,8 +235,9 @@ export function validateResolveReviewFindingToolAuthorization(
 
 export function validateUpdateTurnTasksToolAuthorization(
   args: Readonly<Record<string, unknown>>,
+  workspaceRoot?: string,
 ): RuntimeV2PlanToolAuthorizationResult {
-  const validation = validateRuntimeV2TurnTasksSubmission(args);
+  const validation = validateRuntimeV2TurnTasksSubmission(args, { workspaceRoot });
   return validation.ok
     ? { allowed: true, reason: null, failureKind: null, reasonCode: null }
     : {

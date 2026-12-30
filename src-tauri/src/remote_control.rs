@@ -49,7 +49,7 @@ pub(crate) mod remote_probe;
 pub const REMOTE_PROTOCOL_VERSION: u32 = 1;
 pub const REMOTE_MAX_FRAME_BYTES: usize = 128 * 1024;
 pub const REMOTE_PAIRING_TTL_MS: u64 = 5 * 60 * 1000;
-const KEYCHAIN_SERVICE: &str = "com.localagent.ide.remote-control";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_ACCOUNT: &str = "secrets-v1";
 const MAX_AUDIT_BYTES: u64 = 2 * 1024 * 1024;
 const PING_INTERVAL_SECS: u64 = 25;
@@ -300,11 +300,14 @@ pub struct RemoteStateView {
     pub pairing_registered: bool,
     pub pairing_error: Option<String>,
     pub online_phone_ids: Vec<String>,
+    pub missing_pairing_key_ids: Vec<String>,
     pub minimize_to_tray: bool,
     pub keep_awake: bool,
     pub push: RemotePushConfig,
     pub paired_phones: Vec<PairedPhoneMeta>,
     pub credential_storage_mode: String,
+    pub keychain_access_required: bool,
+    pub relay_resume_pending: bool,
     pub has_invite_code: bool,
     pub has_bark_url: bool,
     pub has_ntfy_url: bool,
@@ -710,9 +713,16 @@ pub fn credential_storage_mode() -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
+fn keychain_service(identifier: &str) -> String {
+    // Match the app data directory. A preview with an empty phone list must
+    // never prune the production app's paired devices.
+    format!("{identifier}.remote-control")
+}
+
+#[cfg(target_os = "macos")]
 fn load_secrets(app: &AppHandle) -> Result<RemoteSecrets, String> {
-    let _ = app;
-    match security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+    let service = keychain_service(&app.config().identifier);
+    match security_framework::passwords::get_generic_password(&service, KEYCHAIN_ACCOUNT) {
         Ok(bytes) => decode_secrets(&bytes),
         Err(err) if err.code() == -25300 => Ok(RemoteSecrets::default()), // errSecItemNotFound
         Err(err) => Err(format!("读取 macOS Keychain 失败: {err}")),
@@ -720,11 +730,24 @@ fn load_secrets(app: &AppHandle) -> Result<RemoteSecrets, String> {
 }
 
 #[cfg(target_os = "macos")]
+fn load_secrets_silently(app: &AppHandle) -> Result<RemoteSecrets, String> {
+    use security_framework::os::macos::keychain::SecKeychain;
+
+    // The login keychain uses legacy ACLs. Scope the interaction guard to
+    // this one synchronous read, preserving an already noninteractive caller.
+    let _guard = if SecKeychain::user_interaction_allowed().map_err(|e| e.to_string())? {
+        Some(SecKeychain::disable_user_interaction().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    load_secrets(app)
+}
+
+#[cfg(target_os = "macos")]
 fn save_secrets(app: &AppHandle, secrets: &RemoteSecrets) -> Result<(), String> {
-    let _ = app;
     let payload = serde_json::to_vec(secrets).map_err(|e| format!("序列化远程密钥失败: {e}"))?;
     security_framework::passwords::set_generic_password(
-        KEYCHAIN_SERVICE,
+        &keychain_service(&app.config().identifier),
         KEYCHAIN_ACCOUNT,
         &payload,
     )
@@ -1455,6 +1478,32 @@ impl InnerState {
         self.lan.is_some() || self.persisted.enabled
     }
 
+    fn relay_resume_pending(&self) -> bool {
+        !self.loaded && self.persisted.enabled && !self.persisted.relay_url.trim().is_empty()
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn try_resume_relay(&mut self, read: impl FnOnce() -> Result<RemoteSecrets, String>) {
+        if !self.relay_resume_pending() || self.persisted.room_id.trim().is_empty() {
+            return;
+        }
+        let Ok(keys) = read() else { return };
+        // Startup is read-only. Missing credentials and legacy installations
+        // that need migration must go through the explicit access request.
+        if !keys.relays.contains_key(&self.persisted.relay_url)
+            || self
+                .persisted
+                .paired_phones
+                .iter()
+                .any(|p| p.relay_url.is_empty())
+        {
+            return;
+        }
+        self.secrets = keys;
+        self.prune_unused_credentials();
+        self.loaded = true;
+    }
+
     fn active_origin(&self) -> &str {
         self.lan
             .as_ref()
@@ -1537,26 +1586,50 @@ impl InnerState {
         self.disconnect();
     }
 
+    fn has_pairing_key(&self, phone_id: &str) -> bool {
+        self.secrets
+            .phone_keys
+            .get(phone_id)
+            .is_some_and(|key| !key.is_empty())
+    }
+
+    fn paired_here(&self, phone_id: &str) -> bool {
+        self.persisted.paired_phones.iter().any(|p| {
+            !p.revoked
+                && p.phone_id == phone_id
+                && p.lan_direct == self.lan.is_some()
+                && p.relay_url == self.active_origin()
+        })
+    }
+
     fn accepts_phone(&self, phone_id: &str) -> bool {
-        self.enabled()
-            && self.secrets.phone_keys.contains_key(phone_id)
-            && self.persisted.paired_phones.iter().any(|p| {
-                !p.revoked
-                    && p.phone_id == phone_id
-                    && p.lan_direct == self.lan.is_some()
-                    && p.relay_url == self.active_origin()
-            })
+        self.enabled() && self.has_pairing_key(phone_id) && self.paired_here(phone_id)
     }
 
     fn update_online_phones(&mut self, frame: &Value) {
-        self.online_phone_ids = frame["onlinePhoneIds"]
+        let mut online = HashSet::new();
+        for id in frame["onlinePhoneIds"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|id| self.accepts_phone(id))
-            .map(str::to_owned)
-            .collect();
+        {
+            if self.accepts_phone(id) {
+                online.insert(id.to_owned());
+            } else if self.loaded
+                && self.persisted.enabled
+                && self.lan.is_none()
+                && self.paired_here(id)
+                && !self.has_pairing_key(id)
+            {
+                // Relay authentication can outlive a local pairing key. Send
+                // only a routing notice; never revoke or silently re-pair.
+                if let Some(tx) = &self.outbound_tx {
+                    let _ = tx.send(json!({"type":"pairing_required","phoneId":id}).to_string());
+                }
+            }
+        }
+        self.online_phone_ids = online;
     }
 
     fn pending_revocations(&self) -> impl Iterator<Item = &PairedPhoneMeta> {
@@ -1698,12 +1771,32 @@ pub struct RemoteControlManager {
 }
 
 impl RemoteControlManager {
+    // Opening Settings and listening for connection changes need no secrets.
+    fn load_status(inner: &mut InnerState, app: &AppHandle) -> Result<(), String> {
+        if cfg!(target_os = "macos") && !inner.loaded {
+            inner.persisted = load_persisted_state(app)?;
+            return Ok(());
+        }
+        Self::ensure_loaded(inner, app)
+    }
+
     fn ensure_loaded(inner: &mut InnerState, app: &AppHandle) -> Result<(), String> {
         if inner.loaded {
             return Ok(());
         }
-        inner.persisted = load_persisted_state(app)?;
-        inner.secrets = load_secrets(app)?;
+        if cfg!(target_os = "macos") {
+            return Err("remote_keychain_access_required".into());
+        }
+        *inner = Self::load_storage(app)?;
+        Ok(())
+    }
+
+    fn load_storage(app: &AppHandle) -> Result<InnerState, String> {
+        let mut inner = InnerState {
+            persisted: load_persisted_state(app)?,
+            secrets: load_secrets(app)?,
+            ..InnerState::default()
+        };
         let mut dirty_state = false;
         if inner.persisted.enabled && inner.persisted.relay_url.trim().is_empty() {
             inner.persisted.enabled = false;
@@ -1728,7 +1821,7 @@ impl RemoteControlManager {
             save_secrets(app, &inner.secrets)?;
         }
         inner.loaded = true;
-        Ok(())
+        Ok(inner)
     }
 
     fn build_view(inner: &InnerState) -> RemoteStateView {
@@ -1736,7 +1829,7 @@ impl RemoteControlManager {
         online.sort();
         RemoteStateView {
             lan: inner.lan.clone(),
-            enabled: inner.enabled(),
+            enabled: inner.lan.is_some() || (inner.loaded && inner.persisted.enabled),
             relay_url: inner.active_origin().to_owned(),
             room_id: inner.persisted.room_id.clone(),
             room_epoch: inner.persisted.room_epoch,
@@ -1748,11 +1841,22 @@ impl RemoteControlManager {
                 .is_some_and(ActivePairing::ready),
             pairing_error: inner.pairing_error.clone(),
             online_phone_ids: online,
+            missing_pairing_key_ids: inner
+                .persisted
+                .paired_phones
+                .iter()
+                .filter(|phone| {
+                    inner.loaded && !phone.revoked && !inner.has_pairing_key(&phone.phone_id)
+                })
+                .map(|phone| phone.phone_id.clone())
+                .collect(),
             minimize_to_tray: inner.persisted.minimize_to_tray,
             keep_awake: inner.persisted.keep_awake,
             push: inner.persisted.push.clone(),
             paired_phones: inner.persisted.paired_phones.clone(),
             credential_storage_mode: credential_storage_mode().to_string(),
+            keychain_access_required: cfg!(target_os = "macos") && !inner.loaded,
+            relay_resume_pending: inner.relay_resume_pending(),
             has_invite_code: inner
                 .secrets
                 .relays
@@ -1804,7 +1908,7 @@ impl RemoteControlManager {
             if inner.lan.is_some() {
                 return;
             }
-            // Both callers have already loaded and validated the configuration.
+            // Callers have already loaded and validated the configuration.
             inner.cancel_worker();
             Self::emit_presence(&app, &inner);
             let run = inner.persisted.enabled && !self.shutting_down.load(Ordering::SeqCst);
@@ -2656,8 +2760,51 @@ pub fn remote_control_get_state(
         .inner
         .lock()
         .map_err(|_| "remote control state lock poisoned".to_string())?;
-    RemoteControlManager::ensure_loaded(&mut inner, &app)?;
+    RemoteControlManager::load_status(&mut inner, &app)?;
     Ok(RemoteControlManager::build_view(&inner))
+}
+
+#[tauri::command]
+pub async fn remote_control_request_keychain_access(
+    app: AppHandle,
+    manager: State<'_, RemoteControlManager>,
+) -> Result<RemoteStateView, String> {
+    if !cfg!(target_os = "macos") {
+        return remote_control_get_state(app, manager);
+    }
+    let _access = manager
+        .deployment
+        .try_lock()
+        .map_err(|_| "remote_keychain_busy")?;
+    {
+        let inner = manager
+            .inner
+            .lock()
+            .map_err(|_| "remote state unavailable")?;
+        if inner.loaded {
+            return Ok(RemoteControlManager::build_view(&inner));
+        }
+    }
+    // macOS may wait for the user's login password. Keep the UI thread and
+    // the state mutex free, and publish nothing if access is denied.
+    let handle = app.clone();
+    let next =
+        tauri::async_runtime::spawn_blocking(move || RemoteControlManager::load_storage(&handle))
+            .await
+            .map_err(|_| "remote_keychain_unavailable")??;
+    {
+        let mut inner = manager
+            .inner
+            .lock()
+            .map_err(|_| "remote state unavailable")?;
+        *inner = next;
+        if !inner.persisted.enabled {
+            RemoteControlManager::emit_status(&app, &inner);
+            return Ok(RemoteControlManager::build_view(&inner));
+        }
+    }
+    manager.restart_worker_if_needed(app.clone());
+    remote_control_get_state(app, manager.clone())
 }
 
 #[tauri::command]
@@ -2819,8 +2966,19 @@ pub fn remote_control_start_if_enabled(
             .inner
             .lock()
             .map_err(|_| "remote control state lock poisoned".to_string())?;
-        RemoteControlManager::ensure_loaded(&mut inner, &app)?;
-        inner.persisted.enabled
+        RemoteControlManager::load_status(&mut inner, &app)?;
+        #[cfg(target_os = "macos")]
+        {
+            // Do not race a request already running in the settings panel.
+            if inner.loaded {
+                return Ok(());
+            }
+            let Ok(_access) = manager.deployment.try_lock() else {
+                return Ok(());
+            };
+            inner.try_resume_relay(|| load_secrets_silently(&app));
+        }
+        inner.loaded && inner.persisted.enabled
     };
     if enabled {
         manager.restart_worker_if_needed(app);
@@ -3179,6 +3337,9 @@ async fn dispatch_push(
             .inner
             .lock()
             .map_err(|_| "remote control state lock poisoned".to_string())?;
+        if cfg!(target_os = "macos") && !inner.loaded && !test {
+            return Ok(vec![]);
+        }
         RemoteControlManager::ensure_loaded(&mut inner, &app)?;
         if !inner.enabled() {
             return if test {
@@ -3315,6 +3476,50 @@ pub fn remote_control_clear_audit_log(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn production_keeps_its_remote_keychain_and_previews_are_isolated() {
+        let service = keychain_service("com.localagent.ide");
+        assert_eq!(service, "com.localagent.ide.remote-control");
+        assert_ne!(service, keychain_service("com.localagent.ide.preview"));
+    }
+
+    #[test]
+    fn fresh_and_disabled_hosts_never_read_remote_credentials_on_startup() {
+        let mut inner = InnerState::default();
+        inner.try_resume_relay(|| panic!("fresh install must not open the keychain"));
+        inner.persisted.relay_url = "https://relay.example.test".into();
+        inner.persisted.room_id = "saved-room".into();
+        inner.try_resume_relay(|| panic!("disabled relay must not open the keychain"));
+        let view = RemoteControlManager::build_view(&inner);
+        assert!(!view.enabled && !view.relay_resume_pending && !inner.loaded);
+        assert_eq!(view.keychain_access_required, cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn relay_that_cannot_resume_silently_stays_off_without_replacing_credentials() {
+        let mut inner = InnerState::default();
+        inner.persisted.enabled = true;
+        inner.persisted.relay_url = "https://relay.example.test".into();
+        inner.persisted.room_id = "saved-room".into();
+        inner.try_resume_relay(|| Err("interaction required".into()));
+        let paused = RemoteControlManager::build_view(&inner);
+        assert!(!paused.enabled && paused.relay_resume_pending && !inner.loaded);
+        assert!(inner.persisted.enabled);
+        inner.try_resume_relay(|| Ok(RemoteSecrets::default()));
+        assert!(!inner.loaded && inner.secrets.relays.is_empty());
+
+        let mut saved = RemoteSecrets::default();
+        saved
+            .configure_relay(&inner.persisted.relay_url, Some("existing"), false)
+            .unwrap();
+        inner.try_resume_relay(|| Ok(saved));
+        let active = RemoteControlManager::build_view(&inner);
+        assert!(active.enabled && active.has_invite_code && inner.loaded);
+        assert!(!active.keychain_access_required && !active.relay_resume_pending);
+        inner.try_resume_relay(|| panic!("an active relay is already loaded"));
+    }
 
     #[test]
     fn minimize_to_tray_requires_loaded_enabled_and_opted_in() {
@@ -3644,6 +3849,46 @@ mod tests {
             assert!(restarted.accepts_phone("ph_device_a"));
             assert!(!restarted.accepts_phone("ph_new"));
         }
+    }
+
+    #[test]
+    fn relay_login_without_a_pairing_key_requests_rescan_only_for_that_device() {
+        let mut inner = paired_fixture();
+        inner.secrets.phone_keys.remove("ph_device_a");
+        assert!(RemoteControlManager::build_view(&inner)
+            .missing_pairing_key_ids
+            .is_empty());
+        inner.loaded = true;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        inner.outbound_tx = Some(tx);
+        let presence = json!({"onlinePhoneIds":["ph_device_a", "ph_device_b", "other"]});
+        inner.update_online_phones(&presence);
+        let view = RemoteControlManager::build_view(&inner);
+        assert_eq!(view.missing_pairing_key_ids, ["ph_device_a"]);
+        assert_eq!(view.online_phone_ids, ["ph_device_b"]);
+        let notice: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            notice,
+            json!({"type":"pairing_required", "phoneId":"ph_device_a"})
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(!inner.accepts_phone("ph_device_a"));
+        assert!(inner.accepts_phone("ph_device_b"));
+        assert!(!inner.persisted.paired_phones[0].revoked);
+
+        inner.persisted.paired_phones[0].relay_url = "https://other.example".to_string();
+        inner.update_online_phones(&presence);
+        assert!(rx.try_recv().is_err());
+        inner.persisted.paired_phones[0].relay_url = inner.persisted.relay_url.clone();
+        inner
+            .secrets
+            .phone_keys
+            .insert("ph_device_a".into(), "restored".into());
+        inner.update_online_phones(&presence);
+        assert!(RemoteControlManager::build_view(&inner)
+            .missing_pairing_key_ids
+            .is_empty());
+        assert_eq!(inner.online_phone_ids.len(), 2);
     }
 
     #[test]

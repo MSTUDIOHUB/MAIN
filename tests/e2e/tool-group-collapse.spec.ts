@@ -59,9 +59,8 @@ test("MAIN live steps show concise progress with tool details collapsed", async 
   await steps.nth(3).getByTestId("turn-archive-step-toggle").click();
   const activeDetails = steps.nth(3).getByTestId("turn-archive-step-details");
   await expect(activeDetails).toContainText("继续检查配置加载顺序");
-  // ActionCard's disclosed purpose is verbatim model text; compact summary
-  // labels above remain free of raw Markdown syntax.
-  await expect(activeDetails).toContainText("**加载顺序** 需要用工具结果确认后再继续");
+  await expect(activeDetails).toContainText("加载顺序 需要用工具结果确认后再继续");
+  await expect(activeDetails.locator("strong")).toHaveText("加载顺序");
   await expect(activeDetails).not.toContainText("因为：");
 });
 

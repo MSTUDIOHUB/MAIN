@@ -7,6 +7,10 @@ import "./CanvasAnswerCapsule.css";
 function describe(answer: CanvasAnswer, zh: boolean) {
   if (answer.summary && answer.view !== "impact" && answer.view !== "structure") return answer.summary;
   switch (answer.view) {
+    case "attachment":
+      return answer.artifact.name;
+    case "model3d":
+      return zh ? "旋转预览，创建画布草稿后可调整参数与连线。" : "Orbit the preview. Create a draft to edit parameters and connections.";
     case "chart":
       return zh ? "切换图表，选取数据点并引用到会话。" : "Switch chart types or quote a selected data point.";
     case "visual":
@@ -66,6 +70,7 @@ export default function CanvasAnswerCapsule({ language, blocks, source, onOpen, 
     : answer.view === "structure" ? (zh ? "在画布中查看结构" : "Explore in Canvas")
     : answer.view === "impact" ? (zh ? "在画布中分析" : "Analyze in Canvas")
     : answer.view === "compute" ? (zh ? "在画布中试算" : "Calculate in Canvas")
+    : answer.view === "model3d" ? (zh ? "预览 3D 模型" : "Preview 3D model")
     : (zh ? "在画布中查看" : "View in Canvas");
   return <section className="canvas-result" data-testid="canvas-answer-capsule" data-block-id={answer.id}
     data-message-id={source.messageId} data-current={active || undefined} aria-label={answer.title}>

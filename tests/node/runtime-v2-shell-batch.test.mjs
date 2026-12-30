@@ -442,6 +442,128 @@ for (const failureIndex of [0, 1, 2]) {
   }
 }
 
+test("nonzero diagnostic and validator exits allow all three fresh companion reads but keep dependent effects fenced", () => {
+  const { runtimeV2SequentialShellBatchInterruption: interruption } = loadTs("src/store/runtimeV2/executionSequentialShellBatch.ts");
+  const cases = [
+    ["lsof -nP -i :1420", ["scripts/screenshot.mjs"]],
+    ["pnpm --filter @podcraft/desktop typecheck", ["packages/video-template/src/audiogram/Main.tsx", "apps/desktop/src/components/PreviewInspector.tsx"]],
+    ["cargo test", ["lib.rs"]],
+    ["cargo check", ["missing.rs", "src/main.rs"], { status: "failed", failureKind: "execution_failed" }],
+    ["cargo check", ["skipped.rs", "src/main.rs"], { status: "blocked", failureReasonCode: "provider_batch_predecessor_failed" }],
+  ];
+  for (const [shell, paths, firstRead] of cases) {
+    const calls = [
+      { id: "check", name: "run_command", arguments: { command: shell } },
+      ...paths.map(path => ({ id: "read-" + path, name: "read_file", arguments: { path } })),
+      { id: "dependent", name: "run_command", arguments: { command: "tool publish" } },
+    ];
+    const f = ledger(calls);
+    for (const [index, call] of calls.entries()) {
+      const [command] = runtime.decideNextCommands(f.aggregate);
+      assert.equal(command.payload.toolCallId, call.id);
+      if (call.id === "dependent") {
+        assert.equal(interruption(f.aggregate, command)?.reasonCode, "provider_batch_predecessor_failed");
+        break;
+      }
+      assert.equal(interruption(f.aggregate, command), null);
+      if (index) {
+        const cached = { ...command, payload: { ...command.payload, reusedReadReceiptDigest: "pre-command" } };
+        assert.equal(interruption(f.aggregate, cached)?.reasonCode, "provider_batch_predecessor_failed");
+      }
+      f.apply("command.scheduled", { run: f.run, command });
+      const receipt = { run: f.run, idempotencyKey: command.idempotencyKey, evidence: [] };
+      if (index) f.apply("tool.completed", { ...receipt, status: "succeeded", ...(index === 1 ? firstRead : {}) });
+      else {
+        const failed = { ...receipt, failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero" };
+        if (command.kind === "execute_validation") f.apply("validation.completed", { ...failed, passed: false });
+        else f.apply("tool.completed", { ...failed, status: "failed" });
+      }
+    }
+  }
+});
+
+test("nonzero exits do not cascade to the five independent observations in the two recorded batches", () => {
+  const { runtimeV2SequentialShellBatchInterruption: interruption } = loadTs("src/store/runtimeV2/executionSequentialShellBatch.ts");
+  const probe = { id: "probe", name: "run_command", arguments: { command: "lsof -nP -i :1420" } };
+  const batches = [
+    [{ id: "check", name: "run_command", arguments: { command: "pnpm run typecheck" } }, probe,
+      ...["vite.config.ts", "index.html", "src/main.tsx"].map(path => ({
+        id: path, name: "read_file", arguments: { path: "apps/desktop/" + path },
+      }))],
+    [probe, { id: "find", name: "glob_search", arguments: { pattern: "**/screenshot.*" } }],
+  ];
+  for (const historical of [false, true]) {
+    let independent = 0;
+    for (const batch of batches) {
+      const calls = [...batch, { id: "publish", name: "run_command", arguments: { command: "tool publish" } }];
+      const f = ledger(calls);
+      for (const [index, call] of calls.entries()) {
+        const [command] = runtime.decideNextCommands(f.aggregate);
+        assert.equal(command.payload.toolCallId, call.id);
+        if (call.id === "publish") {
+          assert.equal(interruption(f.aggregate, command)?.reasonCode, "provider_batch_predecessor_failed");
+          break;
+        }
+        assert.equal(interruption(f.aggregate, command), null, call.id);
+        if (index) independent++;
+        f.apply("command.scheduled", { run: f.run, command });
+        const receipt = { run: f.run, idempotencyKey: command.idempotencyKey, evidence: [] };
+        if (historical && index) {
+          f.apply("tool.completed", { ...receipt, status: "blocked", failureReasonCode: "provider_batch_predecessor_failed" });
+        } else if (call.name === "run_command") {
+          const failed = { ...receipt, failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero" };
+          if (command.kind === "execute_validation") f.apply("validation.completed", { ...failed, passed: false });
+          else f.apply("tool.completed", { ...failed, status: "failed" });
+        } else f.apply("tool.completed", { ...receipt, status: "succeeded" });
+      }
+    }
+    assert.equal(independent, 5);
+  }
+});
+
+test("only standalone bounded socket listings can cross a known exit, never an unresolved process or denial", () => {
+  const { isSocketInspection } = loadTs("src/lib/repetitionGuard.ts");
+  const { runtimeV2SequentialShellBatchInterruption: interruption } = loadTs("src/store/runtimeV2/executionSequentialShellBatch.ts");
+  const probe = "lsof -nP -iTCP:9081 -sTCP:LISTEN";
+  assert.equal(isSocketInspection({ command: probe }), true);
+  for (const command of [probe + " -r1", probe + " -D ucache", probe + " > out", probe + " && tool deploy",
+    probe + " | head", probe + " $(tool)", "lsof file", "./lsof -i", "FOO=value lsof -i"]) {
+    assert.equal(isSocketInspection({ command }), false, command);
+  }
+  for (const reason of ["shell_workspace_path_escape", "command_timed_out", "permission_denied"]) {
+    const f = ledger(["tool check", probe].map((command, i) => ({ id: "s" + i, name: "run_command", arguments: { command } })));
+    const [command] = runtime.decideNextCommands(f.aggregate);
+    f.apply("command.scheduled", { run: f.run, command });
+    f.apply("tool.completed", { run: f.run, idempotencyKey: command.idempotencyKey, evidence: [],
+      status: reason === "command_timed_out" ? "failed" : "blocked", failureReasonCode: reason });
+    const [next] = runtime.decideNextCommands(f.aggregate);
+    assert.equal(interruption(f.aggregate, next)?.reasonCode, "provider_batch_predecessor_failed");
+  }
+});
+
+test("a persistent dev server is rejected before a finite shell tool asks for approval or starts a process", async () => {
+  sideEffects.length = 0;
+  const args = { command: "pnpm dev", background: true, initial_wait_ms: 30000 };
+  const f = ledger([{ id: "dev", name: "run_command", arguments: args }]);
+  const [command] = runtime.decideNextCommands(f.aggregate);
+  f.apply("command.scheduled", { run: f.run, command });
+  const live = createRuntimeV2LiveExecutionState();
+  live.messages.push({ role: "assistant", content: "", tool_calls: [{ id: "dev", type: "function",
+    function: { name: "run_command", arguments: JSON.stringify(args) } }] });
+  const port = createRuntimeV2ToolPort({
+    get: () => ({ runtimeV2Checkpoints: { turn: runtime.createRuntimeV2Checkpoint({
+      revision: f.aggregate.nextSequence, aggregate: f.aggregate, updatedAt: f.aggregate.updatedAt }) } }),
+    context: { turnId: "turn", runtimeRunIntent: "execute", runWorkspace: "/fixture", runSessionKey: "/fixture:1", phaseLanguage: "en" },
+    live, nextId: scope => scope + "-1", now: () => 100, logStoreEvent() {},
+  });
+  const receipt = await port.execute({ run: f.run, command, signal: new AbortController().signal });
+  assert.equal(receipt.status, "blocked");
+  assert.equal(receipt.failureReasonCode, "shell_requires_managed_service");
+  assert.match(String(live.messages.at(-1)?.content), /browser_evaluate.*start_command.*start_cwd/);
+  assert.deepEqual(receipt.evidence, []);
+  assert.deepEqual(sideEffects, []);
+});
+
 test("failed shell allows independent knowledge and Skill reads while fencing dependent operations", () => {
   const { runtimeV2SequentialShellBatchInterruption: interruption } = loadTs("src/store/runtimeV2/executionSequentialShellBatch.ts");
   const calls = [
@@ -564,4 +686,35 @@ test("pure independent reads retain their existing failure semantics", () => {
   f.apply("tool.completed", { run: f.run, idempotencyKey: first.idempotencyKey, status: "failed", evidence: [] });
   const [next] = runtime.decideNextCommands(f.aggregate);
   assert.equal(interruption(f.aggregate, next), null);
+});
+
+test("blocked or failed update_tasks never cancels independent sibling file writes in the same batch", () => {
+  const { runtimeV2SequentialShellBatchInterruption: interruption } = loadTs("src/store/runtimeV2/executionSequentialShellBatch.ts");
+  const batch = [
+    { id: "tasks-1", name: "update_tasks", arguments: { tasks: [{ id: "t1", title: "Inspect", status: "completed" }] } },
+    { id: "write-1", name: "write_file", arguments: { path: "src/repro.mjs", content: "export const ok = true;\n" } },
+  ];
+  const f = ledger(batch);
+  const [tasksCmd] = runtime.decideNextCommands(f.aggregate);
+  assert.equal(tasksCmd.payload.toolName, "update_tasks");
+  f.apply("command.scheduled", { run: f.run, command: tasksCmd });
+  f.apply("tool.completed", {
+    run: f.run, idempotencyKey: tasksCmd.idempotencyKey, status: "blocked",
+    failureKind: "protocol_invalid", failureReasonCode: "turn_tasks_invalid", evidence: [],
+  });
+  const [writeCmd] = runtime.decideNextCommands(f.aggregate);
+  assert.equal(writeCmd.payload.toolName, "write_file");
+  assert.equal(interruption(f.aggregate, writeCmd), null);
+
+  // Genuine write predecessor failures still fence subsequent writes.
+  const writeBatch = [
+    { id: "w1", name: "write_file", arguments: { path: "src/a.ts", content: "a" } },
+    { id: "w2", name: "write_file", arguments: { path: "src/b.ts", content: "b" } },
+  ];
+  const g = ledger(writeBatch);
+  const [firstWrite] = runtime.decideNextCommands(g.aggregate);
+  g.apply("command.scheduled", { run: g.run, command: firstWrite });
+  g.apply("tool.completed", { run: g.run, idempotencyKey: firstWrite.idempotencyKey, status: "failed", evidence: [] });
+  const [secondWrite] = runtime.decideNextCommands(g.aggregate);
+  assert.equal(interruption(g.aggregate, secondWrite)?.reasonCode, "provider_batch_predecessor_failed");
 });

@@ -1,6 +1,5 @@
 import type { AttachedFile } from "../lib/attachments";
 import { normalizeAttachedFile } from "../lib/attachments";
-import { activeCollaboration } from "../lib/sessionCollaboration";
 import {
   resolveSubmitExistingTurnAdoptionDecision,
   resolveSubmitTurnTitleDecision,
@@ -110,14 +109,10 @@ export function prepareSubmitTurnDraft(input: PrepareSubmitTurnDraftInput): Subm
         )
       : null;
   const inherited = inheritedTurnRuntimeCheckpoint?.input.admittedUserContext;
-  // Session coordination is selected on the admitted Turn. It supersedes
-  // the separate subagent preference, including one from a previous plan.
-  const { subagentPreference, subagentRequirement } = activeCollaboration(input, turnId)
-    ? { subagentPreference: "unspecified" as const, subagentRequirement: "optional" as const }
-    : inherited ?? resolveTurnSubagentIntent({
-        rawUserInput: input.text,
-        defaultPreference: input.subagentPreference ?? (input.preferSubagents ? "preferred" : "unspecified"),
-      });
+  const { subagentPreference, subagentRequirement } = inherited ?? resolveTurnSubagentIntent({
+    rawUserInput: input.text,
+    defaultPreference: input.subagentPreference ?? (input.preferSubagents ? "preferred" : "unspecified"),
+  });
   const turnInputContextSignals = normalizeTurnInputContextSignals({
     ...(inherited ?? {
       imageParts: currentImages.length,

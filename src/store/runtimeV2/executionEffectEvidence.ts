@@ -1,6 +1,7 @@
 import { literalInvocation } from "../../lib/runtime-v2/commandReproduction";
 import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
 import { sha256Hex } from "../../lib/sha256";
+import { CREATE_ARTIFACT_TOOL_NAME } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES,
   resolveWorkspaceMutationTargets,
@@ -205,6 +206,12 @@ export function runtimeV2ToolEvidenceProjection(input: {
   const authorization = authorizationFor(input.ports);
   const tool = authorization.toolCatalog.lookup(input.toolName);
   const builtIn = tool.status === "resolved" && tool.entry.source === "built_in";
+  if (builtIn && input.toolName === CREATE_ARTIFACT_TOOL_NAME) {
+    const digest = input.result?.dataUrlDigest;
+    const targets = typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest)
+      ? [{ target: input.target, version: "sha256-" + digest }] : [];
+    return { targets, kind: "tool", effectKind: "observation" };
+  }
   if (builtIn && BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES.has(tool.entry.executionName) && input.result?.success === true) {
     const entries = tool.entry.executionName === "unity_create_scene"
       ? [{ path: input.result.path || input.target, version: input.result.version, previousVersion: "deleted" }]

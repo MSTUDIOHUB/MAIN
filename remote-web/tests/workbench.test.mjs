@@ -155,6 +155,29 @@ async function connect(t) {
   return page;
 }
 
+test("a silent desktop gets one read-only retry and manual resync restores the workbench", async t => {
+  const page = await open(t, { legacy: true });
+  const hello = () => page.evaluate(() => {
+    const { socket } = window.fixture;
+    socket.open();
+    socket.receive({ type: "hello_ok", protocolVersion: 1, roomEpoch: 1, desktopOnline: true });
+  });
+  // Drop every reply on the first socket, as when relay presence outlives a pairing.
+  await page.evaluate(() => { window.fixture.socket.payload = async () => {}; });
+  await hello();
+  await expect(page.locator(".status-line")).toHaveText("等待电脑同步");
+  const retry = page.getByRole("button", { name: "重新同步", exact: true });
+  await expect(retry).toBeVisible({ timeout: 16_000 });
+  await expect(page.locator(".banner")).toContainText("需重新配对");
+  assert.deepEqual(await page.evaluate(() => window.fixture.frames
+    .filter(f => f.type !== "phone_hello").map(f => f.type)), ["request_snapshot", "request_snapshot"]);
+  await retry.click();
+  await page.waitForFunction(() => window.fixture.connections === 2);
+  await hello();
+  await expect(page.locator(".chat")).toBeVisible();
+  await expect(page.locator(".banner")).toHaveCount(0);
+});
+
 test("project names only toggle their own sessions across navigation, reordering and folded screens", async t => {
   const page = await connect(t);
   const sidebar = page.locator(".sidebar");
@@ -555,6 +578,8 @@ test("a session, global chat and a new epoch have separate drafts and project co
   });
   await expect(composer).toHaveValue("");
   await expect(page.locator(".tool-strip").getByRole("button", { name: "文件", exact: true })).toHaveCount(0);
+  await expect(page.getByTestId("workbench-surface-menu-button")).toHaveCount(0);
+  await expect(page.locator(".sidebar").getByRole("img", { name: "MAIN" })).toBeVisible();
   await expect(page.getByRole("button", { name: "添加图片" })).toBeEnabled();
   await composer.fill("聊天草稿");
   await page.getByRole("button", { name: "知识库", exact: true }).click();
@@ -809,10 +834,112 @@ test("icon-only workbench keeps accessible action names and a useful draft while
   }
 });
 
+test("the MAIN menu stays usable by touch and keyboard across the drawer, narrow columns and full-screen Canvas", async t => {
+  const page = await connect(t);
+  const trigger = page.getByTestId("workbench-surface-menu-button");
+  const sidebar = page.locator(".sidebar");
+  const menu = page.getByRole("menu", { name: "工作台视图" });
+  const chat = menu.getByRole("menuitemradio", { name: "MAIN", exact: true });
+  const canvas = menu.getByRole("menuitemradio", { name: "MAIN Canvas" });
+  const draft = page.getByTestId("composer-textarea");
+  await draft.fill("切换后保留");
+  await page.setViewportSize({ width: 320, height: 620 });
+  await page.getByRole("button", { name: "项目", exact: true }).tap();
+  await expect(trigger).toHaveText("AIN");
+  await expect(trigger.locator(".canvas-surface-mark")).toHaveCSS("height", "34px");
+  await expect(trigger.locator("svg")).toHaveAttribute("viewBox", "194 205 130 117");
+  await expect(sidebar.getByRole("button", { name: "Canvas", exact: true })).toHaveCount(0);
+  await trigger.tap();
+  await expect(chat).toHaveAttribute("aria-checked", "true");
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  for (const item of [trigger, chat, canvas]) {
+    const box = await item.boundingBox();
+    assert.ok(box.width >= 44 && box.height >= 44);
+  }
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await expect(sidebar).toBeVisible();
+  await trigger.tap();
+  await sidebar.locator(".sidebar-head").tap();
+  await expect(menu).toHaveCount(0);
+  await sidebar.getByRole("button", { name: "Orbit", exact: true }).tap();
+  await trigger.tap();
+  await chat.evaluate(el => el.blur());
+  await canvas.tap();
+  await expect(sidebar).toBeHidden();
+  await expect(page.locator(".tools-pane")).toBeVisible();
+  await expect(trigger).toHaveCount(1);
+  await expect(trigger).toHaveText("");
+  await expect(trigger.locator(".canvas-surface-mark")).toHaveCSS("height", "38px");
+  await trigger.tap();
+  await expect(canvas).toHaveAttribute("aria-checked", "true");
+  await canvas.tap();
+  await expect(page.locator(".tools-pane")).toBeVisible();
+  await trigger.tap();
+  await chat.tap();
+  await expect(draft).toHaveValue("切换后保留");
+  const projects = page.getByRole("button", { name: "项目", exact: true });
+  await expect(projects).toBeFocused();
+  await projects.tap();
+  await trigger.tap();
+  await canvas.tap();
+  await page.setViewportSize({ width: 600, height: 340 });
+  await projects.tap();
+  await expect(page.locator(".tools-pane")).toBeHidden();
+  await trigger.tap();
+  await expect(canvas).toHaveAttribute("aria-checked", "true");
+  await canvas.tap();
+  await expect(page.locator(".tools-pane")).toBeVisible();
+  await page.setViewportSize({ width: 710, height: 320 });
+  await expect(sidebar).toBeVisible();
+  await expect(sidebar.getByTestId("workbench-surface-menu-button")).toBeVisible();
+  await trigger.press("ArrowDown");
+  await expect(canvas).toBeFocused();
+  assert.ok((await menu.boundingBox()).width > (await sidebar.boundingBox()).width);
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("ArrowUp");
+  await expect(chat).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".tools-pane")).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await expect(draft).toHaveValue("切换后保留");
+  await expect(sidebar.getByRole("button", { name: "Orbit" })).toHaveAttribute("aria-expanded", "false");
+  assert.equal(await page.evaluate(() => window.fixture.frames.filter(m => m.action?.kind === "canvas").length), 1);
+});
+
+test("narrow sidebar keeps long sessions scrollable and uses the shared motion-aware activity icon", async t => {
+  const page = await connect(t);
+  await page.setViewportSize({ width: 710, height: 320 });
+  await page.evaluate(async () => {
+    const { socket, session } = window.fixture;
+    const workspace = { ...session.workspace, name: "Studio".repeat(40), pinned: true };
+    const sessions = Array.from({ length: 24 }, (_, i) => ({
+      id: i + 1, title: "Long session name".repeat(10) + i, active: i === 0, forkedFromId: 29,
+    }));
+    await socket.payload({ ...session, seq: 2, sessions, language: "en", workspace, isGenerating: true,
+      workspaces: [workspace, { global: true, path: "__MAIN_GLOBAL_CHAT__", name: "Chats", available: true }] });
+  });
+  const sidebar = page.locator(".sidebar");
+  const rotor = sidebar.getByTestId("sidebar-session-running-highlight");
+  await expect(rotor).toBeVisible();
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(rotor).toHaveCSS("animation-name", "none");
+  await page.getByRole("separator", { name: "Sidebar width" }).press("ArrowLeft");
+  await sidebar.getByRole("button", { name: "Session actions" }).tap();
+  await expect(sidebar.getByRole("button", { name: "Delete session" })).toBeInViewport();
+  const scroller = sidebar.locator(".sidebar-scroll");
+  assert.equal(await scroller.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight > el.clientHeight), true);
+  await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(sidebar.getByRole("button", { name: "Chats", exact: true })).toBeInViewport();
+  await expect(sidebar.getByTestId("workbench-surface-menu-button")).toBeInViewport({ ratio: 1 });
+  await expect(sidebar.getByRole("button", { name: "Settings" })).toBeInViewport({ ratio: 1 });
+});
+
 test("a save receipt advances the board revision without discarding new edits, and pinching does not drag a node", async t => {
   const page = await connect(t);
-  const canvas = page.getByRole("button", { name: "Canvas", exact: true });
-  await canvas.click();
+  await page.getByTestId("workbench-surface-menu-button").click();
+  await page.getByRole("menuitemradio", { name: "MAIN Canvas" }).click();
   await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.kind === "canvas"));
   await page.evaluate(() => {
     const { frames, socket } = window.fixture;
@@ -826,6 +953,12 @@ test("a save receipt advances the board revision without discarding new edits, a
   const note = page.getByLabel("笔记正文");
   const save = page.getByRole("button", { name: "保存", exact: true });
   await note.fill("第一版");
+  await page.getByTestId("workbench-surface-menu-button").click();
+  await page.getByRole("menuitemradio", { name: "MAIN", exact: true }).click();
+  await expect(note).toBeHidden();
+  await page.getByTestId("workbench-surface-menu-button").click();
+  await page.getByRole("menuitemradio", { name: "MAIN Canvas" }).click();
+  await expect(note).toHaveValue("第一版");
   await save.click();
   await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.edit));
   await note.fill("第二版");
@@ -1352,6 +1485,11 @@ test("phone Tasks update live outside activity, stay above the final reply and f
   }, message);
   const capture = async label => {
     await expect(card).toBeInViewport();
+    const column = await page.locator(".timeline .transcript").boundingBox();
+    for (const row of [activity, card]) {
+      const box = await row.boundingBox();
+      assert(Math.abs(box.x - column.x) < 1 && Math.abs(box.width - column.width) < 1, label);
+    }
     assert(await card.evaluate(el => [el, ...el.querySelectorAll('[data-testid="turn-task-item"],button')]
       .every(row => row.scrollWidth <= row.clientWidth + 1)));
     if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
@@ -1709,11 +1847,11 @@ test("touch approval scopes never carry over and the stop icon confirms the curr
   await expect(capsule).toHaveAttribute("data-request-id", "stale");
   await expect(stop).toHaveCount(0);
   await ask("one");
-  await expect(stop).toHaveText("");
+  await expect(stop).toHaveText("结束本轮");
   await expect(stop).toHaveAccessibleName("结束本轮");
   await expect(stop).toHaveAttribute("aria-haspopup", "dialog");
-  await expect(stop).toHaveCSS("color", "rgb(255, 255, 255)");
-  await expect(stop).toHaveCSS("border-radius", "50%");
+  await expect(stop).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(stop).toHaveCSS("border-radius", "8px");
   for (const width of [280, 320, 344, 390, 480, 535, 320]) {
     await resize(width);
     await expect(stop).toBeEnabled();
@@ -1733,8 +1871,8 @@ test("touch approval scopes never carry over and the stop icon confirms the curr
   await expect(get("execution-capsule-tool-approve-session")).toBeEnabled();
   await stop.tap();
   await expect(dialog).toContainText("当前工具请求不会获批");
-  await expect(confirm).toHaveText("");
-  await expect(confirm).toHaveCSS("border-radius", "50%");
+  await expect(confirm).toHaveText("结束本轮");
+  await expect(confirm).toHaveCSS("border-radius", "8px");
   await dialog.getByText("返回").tap();
   await expect(stop).toBeFocused();
   await expect(scope).toBeChecked();
@@ -1897,12 +2035,14 @@ test("mobile collaboration groups preview in place and require a matching deleti
       {id:3,epoch:"m1",batchId:"b",startedAt:1700000000000,title:"修复背包保存",state:"applied"},
       {id:4,epoch:"m2",batchId:"b",startedAt:1700000000000,title:"修复音量保存",state:"review"},
       {id:5,epoch:"m3",batchId:"a",startedAt:1699000000000,title:"兼容旧存档",state:"applied"},
-    ],resume:{turnId:"t2",checklist:false,applied:1,drafts:1,remaining:1} };
+    ],archive:{turnId:"t2",state:"paused",applied:1,drafts:1,remaining:1} };
     await socket.payload({...session,seq:2});
   });
   const input = page.getByTestId("composer-textarea");
   await input.fill("我的补充指令");
-  await expect(page.getByTestId("continue-collaboration")).toBeVisible();
+  await expect(page.getByTestId("continue-collaboration")).toHaveCount(0);
+  await expect(page.getByTestId("collaboration-notices")).toContainText("历史协作");
+  await expect(page.getByTestId("collaboration-notices")).toContainText("1 份草稿");
   await page.getByRole("button",{name:"项目",exact:true}).click();
   await page.getByRole("button",{name:/3 个二级会话/}).click();
   await expect(page.getByText("兼容旧存档")).toHaveCount(0);

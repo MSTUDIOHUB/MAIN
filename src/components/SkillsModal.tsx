@@ -10,7 +10,7 @@ import {
   parseSkillDocument,
 } from "../lib/agentSkills";
 import {
-  normalizeExternalSkillSelections, resolveExternalSkillMode, type ExternalSkillMode, type ExternalSkillSelection,
+  directInvocationMode, normalizeExternalSkillSelections, resolveExternalSkillMode, type ExternalSkillMode, type ExternalSkillSelection,
 } from "../lib/externalSkillSelections";
 import { subscribeSkillDiscovery } from "../lib/skillDiscoveryEvents";
 import { isExternalSkillSourceEnabled, normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
@@ -85,10 +85,10 @@ const SKILLS_COPY = {
     mentionHint: "在输入框输入 $ 调用技能",
     enabled: "启用", off: "已停用", enabledStatus: "已启用",
     localPath: "本地路径", addLocalPath: "添加本地技能", localPathField: "Skill 文件或文件夹路径", localPathPlaceholder: "粘贴 SKILL.md 或所在文件夹的绝对路径",
-    browseFolder: "选择文件夹", pathHint: "直接引用本地文件。添加后可用 $ 调用。",
+    browseFolder: "选择文件夹", pathHint: "关联原文件后可用 $ 调用。移动文件后需要重新关联。",
     pathInvalid: "无法添加此技能。请选择可读取的 SKILL.md 或含该文件的文件夹。",
     pathProjectOnly: "此技能位于当前项目，请将作用范围设为「当前项目」。",
-    sourceHint: "关闭来源会隐藏对应的 $ 候选，已添加的选择会保留。",
+    sourceHint: "关闭来源后保留设置，独立导入的技能包仍可使用。",
     pathUnavailable: "当前无法读取此技能，请检查路径或来源设置。",
     removePath: "移除路径", confirmRemovePath: "确认移除路径", removePathConfirm: "移除关联后，原文件仍保留。", removeFailed: "无法移除此路径，请重试。",
     deleteConfirm: (name: string) => `删除「${name}」？`,
@@ -113,8 +113,8 @@ const SKILLS_COPY = {
     uploadZip: "上传 ZIP",
     uploadFailed: "上传失败",
     github: "从 GitHub 安装", githubRepo: "GitHub 仓库或 URL", githubBranch: "分支（默认 main）", unityInstall: "安装 Unity 官方 Skills", discovered: "本机发现的技能", discoveryFailed: "无法读取本机技能，请重新打开面板重试。",
-    discoveryLoading: "正在扫描本机技能…", discoveryEmpty: "没有发现本机技能。可通过“添加技能”创建规则或导入技能包。", closeDiscovery: "关闭本机技能选择",
-    sourceTitle: "Agent 来源", sourcesDisabled: "所有来源均已关闭。开启来源后可选择供 MAIN 使用的技能。",
+    discoveryLoading: "正在扫描本机技能…", discoveryEmpty: "没有发现本机技能。可通过“添加技能”创建规则或导入技能包。", closeDiscovery: "返回技能库",
+    sourceTitle: "Agent 来源", sourcesDisabled: "所有来源均已关闭。开启来源后即可用 $ 点名。",
     localPathsPaused: "本地路径来源已停用。", enableLocalPaths: "启用本地路径来源",
     checkUpdates: "检查更新", checkingUpdate: "检查中…", applyUpdate: "更新", cancelUpdate: "取消更新", latestVersion: "已是最新版本。",
     updateCandidate: "可用更新", updateApplied: "已更新；下次启动执行生效，正在运行的任务保留原版本。",
@@ -122,9 +122,9 @@ const SKILLS_COPY = {
     updateSaveFailed: "无法保存更新，请重试。", updateCheckHint: "手动检查会下载并校验仓库快照。",
     updateStale: "此技能包已更改，请重新检查更新。", updateConflict: "该版本已另行安装，请先处理重复的技能包再检查。",
     updateNextRun: "应用后供下次执行使用，当前任务保留原版本。",
-    externalHint: "选择供 MAIN 使用的技能，不启动来源 Agent。下次启动执行生效，不影响正在运行的任务。",
-    addExternal: "添加到 MAIN", externalScope: "作用范围", externalMode: "使用方式", externalProject: "当前项目", externalGlobal: "全局 · 所有项目",
-    externalUnadded: "未添加", externalAuto: "自动匹配", externalManual: "仅手动调用", externalDisabled: "已停用", externalStatus: "MAIN 当前状态：",
+    externalHint: "开启来源后，在输入框用 $ 直接调用。MAIN 读取原文件，不复制技能，也不启动来源 Agent。",
+    linkPath: "关联路径", externalScope: "作用范围", externalMode: "使用方式", externalProject: "当前项目", externalGlobal: "全局 · 所有项目",
+    externalAuto: "自动匹配", externalManual: "仅手动调用", externalDisabled: "已停用", externalStatus: "MAIN 当前状态：",
     externalScopeHint: "项目设置优先于全局；切换范围可分别设置。", externalSourceManual: "来源规则要求仅手动调用。",
     compatScriptsBadge: "需工作区终端",
     compatPartialBadge: "部分兼容",
@@ -157,7 +157,7 @@ const SKILLS_COPY = {
     browseFolder: "Choose folder", pathHint: "Link directly to the local file. Type $ to use the Skill.",
     pathInvalid: "Could not add this Skill. Choose a readable SKILL.md file or its containing folder.",
     pathProjectOnly: "This Skill is inside the current project. Set its scope to Current project.",
-    sourceHint: "Disabled sources are hidden from the $ menu. Existing selections are kept.",
+    sourceHint: "Disabling a source keeps its settings and leaves imported packages available.",
     pathUnavailable: "This Skill could not be read. Check its path or source settings.",
     removePath: "Unlink path", confirmRemovePath: "Confirm unlink", removePathConfirm: "Unlinking leaves the original file in place.", removeFailed: "Could not unlink this path. Try again.",
     deleteConfirm: (name: string) => `Delete “${name}”?`,
@@ -182,8 +182,8 @@ const SKILLS_COPY = {
     uploadZip: "Upload ZIP",
     uploadFailed: "Upload failed",
     github: "Install from GitHub", githubRepo: "GitHub repository or URL", githubBranch: "Branch (default main)", unityInstall: "Install official Unity Skills", discovered: "Skills discovered on this computer", discoveryFailed: "Could not read local Skills. Reopen this panel to retry.",
-    discoveryLoading: "Scanning local Skills…", discoveryEmpty: "No local Skills found. Use Add Skill to create rules or import a package.", closeDiscovery: "Close local Skill selection",
-    sourceTitle: "Agent sources", sourcesDisabled: "All sources are off. Enable a source to choose Skills for MAIN.",
+    discoveryLoading: "Scanning local Skills…", discoveryEmpty: "No local Skills found. Use Add Skill to create rules or import a package.", closeDiscovery: "Back to Skill library",
+    sourceTitle: "Agent sources", sourcesDisabled: "All sources are off. Enable a source to call its Skills with $.",
     localPathsPaused: "The local path source is disabled.", enableLocalPaths: "Enable local path source",
     checkUpdates: "Check for updates", checkingUpdate: "Checking…", applyUpdate: "Update", cancelUpdate: "Cancel update", latestVersion: "Already up to date.",
     updateCandidate: "Update available", updateApplied: "Updated for the next execution. Running tasks keep their original version.",
@@ -191,9 +191,9 @@ const SKILLS_COPY = {
     updateSaveFailed: "Could not save the update. Please retry.", updateCheckHint: "A manual check downloads and verifies the repository snapshot.",
     updateStale: "This Skill package changed. Check for updates again.", updateConflict: "This version is already installed separately. Resolve the duplicate before checking again.",
     updateNextRun: "Applying uses the new version for the next execution. Running tasks keep their original version.",
-    externalHint: "Choose Skills for MAIN to use. This does not start the source Agent. Changes apply when execution next starts and do not affect a running task.",
-    addExternal: "Add to MAIN", externalScope: "Scope", externalMode: "Invocation", externalProject: "Current project", externalGlobal: "Global · All projects",
-    externalUnadded: "Not added", externalAuto: "Automatic matching", externalManual: "Manual invocation only", externalDisabled: "Disabled", externalStatus: "Current MAIN status:",
+    externalHint: "Use $ to call Skills from enabled sources. MAIN reads the original files without copying them or starting the source Agent.",
+    linkPath: "Link path", externalScope: "Scope", externalMode: "Invocation", externalProject: "Current project", externalGlobal: "Global · All projects",
+    externalAuto: "Automatic matching", externalManual: "Manual invocation only", externalDisabled: "Disabled", externalStatus: "Current MAIN status:",
     externalScopeHint: "Project settings override global settings. Switch scope to configure each.", externalSourceManual: "The source Skill requires manual invocation.",
     compatScriptsBadge: "Workspace shell",
     compatPartialBadge: "Partial compatibility",
@@ -266,8 +266,10 @@ function ExternalSkillCard({ skill, workspace, selections, setSelection, copy, s
   const implicitAllowed = isExternalSkillImplicitAllowed(skill.openaiYaml, skill);
   const compatibility = skill.compatibility || inspectExternalSkillCompatibility(skill);
   const effectiveMode = resolveExternalSkillMode(projectOnly ? selections.filter((entry) => entry.workspaceScope !== null) : selections, skill.entryPath, workspace);
-  const modeLabel = (mode?: ExternalSkillMode) => mode === "disabled" ? copy.externalDisabled : mode === "manual" || (mode === "auto" && !implicitAllowed)
-    ? copy.externalManual : mode === "auto" ? copy.externalAuto : copy.externalUnadded;
+  const fallback = directInvocationMode(skill, workspace) ?? "disabled";
+  const currentMode = selected?.mode ?? (scope === "project" ? effectiveMode : undefined) ?? fallback;
+  const modeLabel = (mode: ExternalSkillMode) => mode === "disabled" ? copy.externalDisabled
+    : mode === "auto" && implicitAllowed ? copy.externalAuto : copy.externalManual;
   const selectMode = (mode: ExternalSkillMode) => {
     if (!identity || (projectOnly && !projectScope)) return;
     setSelection({ entryPath, workspaceScope: projectOnly ? projectScope : workspaceScope, mode });
@@ -302,7 +304,7 @@ function ExternalSkillCard({ skill, workspace, selections, setSelection, copy, s
         </p>
       )}
       <p className="mt-1 break-all font-mono text-[10px]" style={{ color: "var(--surface-text-subtle)" }}>{skill.entryPath}</p>
-      <p className="mt-2" role="status">{skill.pathUnavailable ? copy.pathUnavailable : `${copy.externalStatus} ${modeLabel(effectiveMode)}`}</p>
+      <p className="mt-2" role="status">{skill.pathUnavailable ? copy.pathUnavailable : `${copy.externalStatus} ${modeLabel(effectiveMode ?? fallback)}`}</p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         {projectOnly ? <span style={{ color: "var(--surface-text-muted)" }}>{copy.externalProject}</span> : (
           <SkillSelect aria-label={`${skill.name}: ${copy.externalScope}`} value={scope} onChange={(event) => setScope(event.target.value)}>
@@ -310,14 +312,15 @@ function ExternalSkillCard({ skill, workspace, selections, setSelection, copy, s
             <option value="global">{copy.externalGlobal}</option>
           </SkillSelect>
         )}
-        {skill.pathUnavailable ? null : selected ? (
-          <SkillSelect aria-label={`${skill.name}: ${copy.externalMode}`} value={selected.mode === "auto" && !implicitAllowed ? "manual" : selected.mode}
+        {skill.pathUnavailable ? null : (
+          <SkillSelect aria-label={`${skill.name}: ${copy.externalMode}`} value={currentMode === "auto" && !implicitAllowed ? "manual" : currentMode}
+            disabled={!identity || (projectOnly && !projectScope)}
             onChange={(event) => selectMode(event.target.value as ExternalSkillMode)}>
             <option value="auto" disabled={!implicitAllowed}>{copy.externalAuto}</option>
             <option value="manual">{copy.externalManual}</option>
             <option value="disabled">{copy.externalDisabled}</option>
           </SkillSelect>
-        ) : <button onClick={() => selectMode(implicitAllowed && !skill.registeredPath ? "auto" : "manual")} disabled={!identity || (projectOnly && !projectScope)} className="knowledge-button knowledge-primary">{copy.addExternal}</button>}
+        )}
       </div>
       {!implicitAllowed && !skill.pathUnavailable && <p className="mt-2" style={{ color: "var(--surface-text-muted)" }}>{copy.externalSourceManual}</p>}
       {workspace && !projectOnly && <p className="mt-2 text-[10px]" style={{ color: "var(--surface-text-subtle)" }}>{copy.externalScopeHint}</p>}
@@ -434,7 +437,7 @@ export default function SkillsModal({
     entry.workspaceScope === null || entry.workspaceScope === workspaceIdentity?.workspaceScope);
   const knownLinks = registeredPathList?.workspace === workspace ? registeredPathList.entries : undefined;
   const customEnabled = isExternalSkillSourceEnabled(externalSkillSources, "custom");
-  const shouldScan = showDiscoveredSkills || relevantExternal.length > 0 || (customEnabled && Boolean(knownLinks?.length));
+  const shouldScan = showDiscoveredSkills || (customEnabled && Boolean(knownLinks?.length));
 
   useEffect(() => {
     if (!isOpen) return;
@@ -467,8 +470,9 @@ export default function SkillsModal({
     setDiscoverySources(null);
     setDiscoveryFailed(false);
     setIsDiscoveryLoading(true);
-    const enabledSources: ExternalSkillSource[] = AGENT_SKILL_SOURCES.filter((source) => isExternalSkillSourceEnabled(externalSkillSources, source));
-    if (!showDiscoveredSkills && customEnabled) enabledSources.push("custom");
+    const enabledSources: ExternalSkillSource[] = showDiscoveredSkills
+      ? AGENT_SKILL_SOURCES.filter((source) => isExternalSkillSourceEnabled(externalSkillSources, source))
+      : customEnabled ? ["custom"] : [];
     if (enabledSources.length === 0) {
       setDiscoveryWorkspace(workspace);
       setDiscoverySources(externalSkillSources);
@@ -889,8 +893,7 @@ export default function SkillsModal({
     if (!detailExternal.has(path) && customEnabled) detailExternal.set(path, skill);
   }
 
-  const linkedPaths = new Set([...relevantExternal.map((item) => item.entryPath), ...linkByPath.keys()]);
-  const linkedSkills = Array.from(linkedPaths, (entryPath) => {
+  const linkedSkills = Array.from(linkByPath.keys(), (entryPath) => {
     const skill = detailExternal.get(entryPath);
     const link = linkByPath.get(entryPath);
     return {
@@ -914,7 +917,7 @@ export default function SkillsModal({
   };
 
   const modeLabel = (mode?: ExternalSkillMode) => mode === "disabled" ? copy.externalDisabled
-    : mode === "auto" ? copy.externalAuto : mode === "manual" ? copy.manualOnly : copy.externalUnadded;
+    : mode === "auto" ? copy.externalAuto : mode === "manual" ? copy.manualOnly : copy.externalDisabled;
   const busy = pathBusy;
   const title = t.skills;
   const formCanSave = Boolean(formName.trim() && (formType === "package"
@@ -1010,8 +1013,8 @@ export default function SkillsModal({
                   <p>{copy.externalHint}</p>
                 </div>
                 <div className="knowledge-inline">
-                  <button ref={discoveryCloseRef} type="button" className="knowledge-button" aria-label={copy.closeDiscovery} onClick={closeDiscovery}>
-                    {copy.installed}
+                  <button ref={discoveryCloseRef} type="button" className="knowledge-button" onClick={closeDiscovery}>
+                    {copy.closeDiscovery}
                   </button>
                   <button type="button" className="knowledge-button" disabled={isDiscoveryLoading || !enabledAgentSources.length}
                     onClick={() => setScanVersion((version) => version + 1)}>
@@ -1080,7 +1083,7 @@ export default function SkillsModal({
                 <div className="knowledge-form-actions">
                   <button type="button" className="knowledge-button" disabled={busy} onClick={cancelForm}>{copy.cancel}</button>
                   <button type="submit" className="knowledge-button knowledge-primary" data-testid="skills-local-register"
-                    disabled={busy || !localPath.trim()}>{copy.addExternal}</button>
+                    disabled={busy || !localPath.trim()}>{copy.linkPath}</button>
                 </div>
               </form> : <form className="skills-form" onSubmit={(event) => { event.preventDefault(); handleSaveSkill(); }}>
                 <label className="skills-field">

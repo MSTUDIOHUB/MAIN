@@ -5,7 +5,7 @@
       "dmg"
     ],
     "macOS": {
-      "bundleVersion": "3.0.3",
+      "bundleVersion": "3.0.4",
       "minimumSystemVersion": "11.0",
       "hardenedRuntime": true
     }

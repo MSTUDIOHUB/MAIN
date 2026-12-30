@@ -6,7 +6,7 @@ import { MarkdownView } from "./MarkdownView";
 import { ACTION_REQUEST_SCHEMA_VERSION } from "../../src/lib/userChoiceContract";
 import { UserQuestionnaireForm } from "../../src/components/UserQuestionnaireForm";
 import { CapsuleToolReview } from "../../src/components/CapsuleToolReview";
-import type { RemoteCollaboration, RemoteActionRequest, RemoteCanonicalRunIdentity, RemoteRunDecision, RemoteTaskBlock } from "./protocol";
+import type { RemoteActionRequest, RemoteCanonicalRunIdentity, RemoteRunDecision, RemoteTaskBlock } from "./protocol";
 import type { SendAction } from "./useRemoteSession";
 import "./approval.css";
 
@@ -19,10 +19,9 @@ interface ApprovalProps {
   openPlan: () => void;
   openDiff?: () => void;
   stopTarget?: RemoteCanonicalRunIdentity | null;
-  collaboration?: RemoteCollaboration;
 }
 
-export function ApprovalDock({ req, send, disabled, language, openPlan, openDiff, stopTarget, blocks, collaboration }: ApprovalProps) {
+export function ApprovalDock({ req, send, disabled, language, openPlan, openDiff, stopTarget, blocks }: ApprovalProps) {
   const [reviewing, setReviewing] = useState(false);
   const [text, setText] = useState("");
   const zh = language === "zh";
@@ -81,10 +80,9 @@ export function ApprovalDock({ req, send, disabled, language, openPlan, openDiff
   }
   if (req.kind === "plan_review") {
     const complete = !!req.markdownPreview.trim() && !req.markdownTruncated;
-    const decide = async (decision: "approve" | "revise" | "reject", feedback?: string, collaborate?: boolean) => {
+    const decide = async (decision: "approve" | "revise" | "reject", feedback?: string) => {
       const result = await send(commandId => ({
         type: "plan_review_decision", commandId, decision, identity: req.identity,
-        ...(decision === "approve" && collaboration && { sessionCollaboration: collaborate }),
         ...(decision === "revise" && { feedback }),
       }));
       return !!result?.ok;
@@ -96,8 +94,7 @@ export function ApprovalDock({ req, send, disabled, language, openPlan, openDiff
           onRequestRevision={feedback => decide("revise", feedback)} onReject={() => decide("reject")} />
         {reviewing && complete && <PlanApprovalDialog
           request={req.identity} markdown={req.markdownPreview} language={language} disabled={disabled}
-          canCollaborate={!!collaboration} initiallyCollaborating={collaboration?.active}
-          onClose={() => setReviewing(false)} onApprove={(_request, collaborate) => decide("approve", undefined, collaborate)}>
+          onClose={() => setReviewing(false)} onApprove={() => decide("approve")}>
           <MarkdownView text={req.markdownPreview} zh={zh} />
         </PlanApprovalDialog>}
       </section>

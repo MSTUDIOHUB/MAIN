@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { chromium, expect, webkit } from "@playwright/test";
@@ -136,8 +136,11 @@ test("legacy job lists and completed plan markup each produce one checklist with
   assert.deepEqual(transcriptRows([{ id: 9, type: "jobList", jobs: [] }]), []);
 });
 
-async function mountTimeline(t) {
-  const server = await createServer({
+let server, browser;
+async function startTimeline() {
+  server = await createServer({
+    // This entry replaces the app module. Keep its optimized imports separate from the full workbench.
+    cacheDir: path("node_modules/.vite-timeline"),
     root: path(""), mode: "test", server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
     plugins: [{
       name: "mount-timeline", enforce: "pre",
@@ -156,16 +159,86 @@ async function mountTimeline(t) {
       },
     }],
   });
-  t.after(() => server.close());
   await server.listen();
-  const browser = await (process.env.MAIN_REMOTE_TEST_WEBKIT === "1" ? webkit : chromium).launch();
-  t.after(() => browser.close());
+  browser = await (process.env.MAIN_REMOTE_TEST_WEBKIT === "1" ? webkit : chromium).launch();
+}
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+async function mountTimeline(t) {
+  if (!browser) await startTimeline();
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  t.after(() => page.close());
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(server.resolvedUrls.local[0]);
+  await page.waitForFunction(() => typeof window.renderChat === "function");
   return { page, errors };
 }
+
+test("phone Visualize renders final charts and calculations, quotes locally and keeps static answers readable", async t => {
+  const { page, errors } = await mountTimeline(t);
+  const chart = { view: "chart", title: "Latency", type: "bar", labels: ["A", "B"], values: [5, 8], unit: "ms" };
+  const compute = { view: "compute", title: "Cost", nodes: [
+    { id: "n", kind: "parameter", title: "Count", min: 1, max: 10, step: 1, value: 3 },
+    { id: "p", kind: "constant", title: "Price", value: 2 },
+    { id: "t", kind: "calculate", title: "Total", op: "multiply", left: "n", right: "p" },
+  ] };
+  const table = { view: "table", title: "Samples", columns: ["Name", "Result"], rows: [["Test", "Pass"]] };
+  const content = ["Shown below", ...[chart, compute, table].flatMap(answer => ["```present_canvas", JSON.stringify(answer), "```"]),
+    "End of reply"].join("\n");
+  const blocks = [{ id: 1, type: "user", turnId: "v", content: "/visualize compare" },
+    { id: 2, type: "agent", turnId: "v", visibility: "assistant_final", content }];
+  await page.evaluate(b => window.renderChat(b, "", true, false, "en"), blocks);
+  const card = page.getByTestId("visualize-inline");
+  await expect(card).toHaveCount(2);
+  await expect(page.locator(".agent-message")).toHaveText(/Shown below.*Latency.*Cost.*Samples.*End of reply/s);
+  await expect(page.locator(".agent-message table")).toContainText("Pass");
+  await expect(page.getByTestId("open-canvas-answer")).toHaveCount(0);
+  await page.getByRole("button", { name: "Line", exact: true }).tap();
+  await expect(page.locator(".vz-chart-lines")).toBeVisible();
+  await card.first().getByRole("button", { name: "Reset preview" }).tap();
+  await expect(page.locator(".vz-chart-lines")).toHaveCount(0);
+  await page.getByRole("slider", { name: "Count" }).press("ArrowRight");
+  await expect(card.last().locator("output").last()).toHaveText("8");
+  await card.last().getByTestId("visualize-quote").tap();
+  assert.match(await page.evaluate(() => window.reuse), /Total.*8/);
+  assert.ok(await card.evaluateAll(cards => cards.every(c => c.scrollWidth <= c.clientWidth && c.getBoundingClientRect().right <= innerWidth)));
+  assert.deepEqual(errors, []);
+});
+
+test("phone Visualize scopes HTML to the original turn and never runs fragments, progress or ordinary examples", async t => {
+  const { page, errors } = await mountTimeline(t);
+  const body = ["## Demo", "```html", '<button id="go">Add</button><output id="value">2</output>',
+    "<script>document.getElementById('go').addEventListener('click',()=>{document.getElementById('value').textContent='4'})</script>", "```"].join("\n");
+  const final = { type: "agent", turnId: "v", visibility: "assistant_final", content: body };
+  const blocks = [
+    { id: 1, type: "user", turnId: "v", content: "/可视化 计算" },
+    { ...final, id: 2, visibility: "assistant_update" },
+    { ...final, id: 3, streaming: true },
+    { ...final, id: 4, contentTruncated: true },
+    { ...final, id: 5, content: body.slice(0, -3) },
+    { id: 6, type: "user", turnId: "v", isGuidance: true, content: "continue" },
+    { ...final, id: 7 },
+    { id: 8, type: "user", turnId: "plain", content: "Show code" },
+    { ...final, id: 9, turnId: "plain" },
+  ];
+  await page.evaluate(b => window.renderChat(b, "Demo", true), blocks);
+  const preview = page.getByTestId("visualize-custom");
+  await expect(preview).toHaveCount(1);
+  await preview.scrollIntoViewIfNeeded();
+  await expect(preview.locator("iframe")).toHaveAttribute("sandbox", "allow-scripts");
+  await expect(preview).toHaveAttribute("data-ready", "true", { timeout: 10000 });
+  const frame = preview.frameLocator("iframe");
+  await frame.getByRole("button", { name: "Add" }).tap();
+  await expect(frame.locator("output")).toHaveText("4");
+  await page.getByTestId("visualize-quote").tap();
+  assert.match(await page.evaluate(() => window.reuse), /value = "4"/);
+  await expect(page.locator(".agent-message").last()).toContainText("getElementById");
+  assert.deepEqual(errors, []);
+});
 
 test("a folded checklist stays folded when its anchor moves, and searching reveals the matching task", async t => {
   const { page, errors } = await mountTimeline(t);

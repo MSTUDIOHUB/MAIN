@@ -3,6 +3,7 @@ import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTar
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import { sameRuntimeV2File } from "./fileIdentity";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
+import { runtimeV2NaturalConclusionReady } from "./completion";
 import { runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 
@@ -45,7 +46,7 @@ function projectSubmittedTasks(
   sources?: ReturnType<typeof taskSourceIndex>,
 ): RuntimeV2TurnTaskItem[] {
   const tracked = aggregate.strategy === "execute" || submitted.tasks.some(task =>
-    task.kind || task.command || task.evidenceIds || task.targets?.length || task.directories?.length);
+    task.kind || task.command || task.evidenceIds || task.targets?.length || task.directories?.length || task.depends_on?.length);
   return finalizeTaskStatusesOnTerminal(tracked ? projectExecutionTasks(aggregate, submitted, sources) : submitted.tasks, aggregate);
 }
 
@@ -54,7 +55,9 @@ export function formatRuntimeV2TurnTasksAnchor(
 ): string {
   const submitted = latestTurnTaskReceipt(aggregate);
   if (!aggregate || !submitted) return "";
-  const projected = projectSubmittedTasks(aggregate, submitted);
+  // A restriction on automatic delegation is not a new parent permission
+  // or a request to reread a directory. Show only progress in the checklist.
+  const projected = projectSubmittedTasks(aggregate, submitted).map(({ dependencyState: _, ...item }) => item);
   const completedCount = projected.filter(task => task.status === "completed").length;
   const submittedDone = submitted.tasks.filter(task => task.status === "completed" || task.status === "skipped").length;
   if (aggregate.strategy === "analyze") {
@@ -98,11 +101,17 @@ export function formatRuntimeV2TurnTasksAnchor(
     return shouldWarn ? [`${task.id}: ${missing.join(", ")}`] : [];
   });
   const uneditedNotice = uneditedTargets.length
-    ? ` Unedited change targets kept pending (${uneditedTargets.join("; ")}): edit the requested files, or record no_change with the inspected paths and a reason if no edit is required.`
+    ? ` Unedited change targets kept pending (${uneditedTargets.join("; ")}). ` +
+      (contract || aggregate.strategy !== "execute"
+        ? "Follow the approved scope and required changes."
+        : "You can verify existing edits now. Reconcile remaining targets with the request. Use kind=inspect for read-only checks. If a planned edit is unnecessary, record a separate no_change with the inspected paths, kind=change and a reason. Keep required edits open.")
     : "";
-  const updateRule = uneditedTargets.length
+  const updateRule = uneditedTargets.length || submitted.tasks.some(t => t.kind === "change" && !t.targets?.length)
     ? "Do not call update_tasks again unless the work, targets, or a task status changes."
     : "Do not call update_tasks again unless the work or a task status changes.";
+  if (!uneditedTargets.length && runtimeV2NaturalConclusionReady(aggregate)) {
+    return `[turn_tasks_v1] ${submission} Current progress from linked receipts: ${JSON.stringify(projected)} Current changes and checks already satisfy completion; do not call update_tasks again unless you perform additional work. Report the verified result directly.`;
+  }
   const boundary = latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? -1;
   const links = runtimeV2CommandResults(aggregate).filter(r => r.evidenceId && r.status === "completed" &&
     r.sequence > boundary).sort((a, b) => a.sequence - b.sequence).slice(-5).map(r => [
@@ -283,10 +292,10 @@ export function deriveRuntimeV2TurnTasks(
     return annotateTurnTaskReasons({ aggregate, tasks: finalizeTaskStatusesOnTerminal(planTasks, aggregate), language });
   }
 
-  // Model-assigned work is already structured. Show it when no parent
+  // Assigned work is already structured. Show it when no parent
   // checklist exists, without creating instructions or acceptance evidence.
   return runtimeV2SubagentsForCurrentRun(aggregate)
-    .filter(job => job.sourceToolCallId)
+    .filter(job => job.sourceToolCallId || (job.proactiveKey && job.scopeKey === job.proactiveKey) || job.accessMode === "write")
     .map(job => ({
       id: job.id,
       title: `${language === "zh" ? "委派" : "Delegated"} · ${summarizeSentence(job.objective)}`,

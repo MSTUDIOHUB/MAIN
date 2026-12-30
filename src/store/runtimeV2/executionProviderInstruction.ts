@@ -1,10 +1,10 @@
 import type { RuntimeV2Command } from "../../lib/runtime-v2";
 import type { RuntimeV2ProviderActionWindow } from "./executionContext";
 import type { RuntimeV2ExecutionContract } from "./executionContract";
+import { buildCommentaryLanguageAnchor } from "../../lib/languageContract";
 import { runtimeV2VisibleDelegationHints } from "../../lib/runtime-v2/collaborationDecision";
 import { normalizeValidationReceiptPath } from "../../lib/validationContract";
 import { delegationScopeArguments } from "./planDelegationOffer";
-import { preferredDelegation } from "./preferredDelegation";
 
 function mergedVisibleLineRanges(
   windows: readonly {
@@ -67,8 +67,13 @@ export function providerModeInstruction(
     readonly hasProjectSkeleton?: boolean;
     readonly hasBaselineTopology?: boolean;
     readonly workspaceChange?: "pending" | "started";
+    readonly investigationOnly?: boolean;
+    readonly hasContractTool?: boolean;
+    readonly hasChecklistTool?: boolean;
+    readonly checklistGuidance?: string;
     readonly commandOperation?: boolean;
     readonly priorActionBlocked?: boolean;
+    readonly openingProgressDue?: boolean;
     readonly milestoneProgressDue?: boolean;
     readonly validationOutcome?: string;
     readonly documentReadbackTargets?: readonly string[];
@@ -177,17 +182,46 @@ export function providerModeInstruction(
     command.payload.allSubagentsSettled === true &&
     activeSubagentCount === 0;
   const suggestInvestigation = mode !== "validate" && toolSurface.workspaceChange !== "started";
-  const preference = toolSurface.hasSpawnSubagent && freeSlots > 0
-    ? preferredDelegation(command.payload, mode === "validate" ? "verify" : suggestInvestigation ? "investigate" : "implement",
-      toolSurface.phaseLanguage)
-    : "";
   const visiblePaths = new Set(toolSurface.hasMutation ? toolSurface.materializedSourceCoverage?.map(item => item.target) : []);
   // A file already visible to the parent can still support an independent
   // check. Keep a small set of exact choices even when all reads fit.
   const delegationSourceTargets = Array.isArray(command.payload.delegationSourceTargets)
     ? command.payload.delegationSourceTargets.filter(item =>
-      item.parentOnly || suggestInvestigation && (preference || !visiblePaths.has(item.path))) : [];
+      item.parentOnly || suggestInvestigation && !visiblePaths.has(item.path)) : [];
+  const contractRetry = command.payload.implementationScopeStage === "contract_retry";
+  const explainScope = command.payload.explainImplementationScope && command.payload.automaticDelegation &&
+    toolSurface.hasContractTool && toolSurface.hasMutation && !toolSurface.investigationOnly &&
+    toolSurface.workspaceChange === "pending" && !toolSurface.executionContract && mode === "execute" &&
+    remainingSubagentCapacity > 0 && (!command.payload.recoveryPressure || contractRetry);
+  const readyChecklist = command.payload.implementationScopeStage === "checklist";
   const collaborationStatus = [
+    explainScope ? contractRetry
+      ? "The previous record_execution_contract was rejected while multiple independent edit scopes are present. Fix the reported contract issue (such as replacing non-finite validation commands with project checks or failing inline assertions) and resubmit record_execution_contract before editing so MAIN can schedule parallel writers."
+      : [
+          readyChecklist
+            ? "The checklist has actionable work. Reuse existing evidence and its dependencies. Avoid relisting inspections."
+            : "Reuse existing evidence. Separate the requested changes from reference files. Investigate only a missing fact that affects the next edit.",
+          !readyChecklist && toolSurface.hasChecklistTool !== false
+            ? "For multi-step work, use update_tasks now with confirmed targets, real prerequisites and checks. Bind command prerequisites to receipts."
+            : "",
+          "If independent edits are confirmed, use record_execution_contract before editing to specify each group's operation, targets, expected result and checks. Keep shared prerequisites with the parent. MAIN schedules eligible changes automatically. For one indivisible change, proceed directly.",
+        ].filter(Boolean).join(" ") : toolSurface.checklistGuidance,
+    toolSurface.hasSpawnSubagent && freeSlots > 0 && !allSubagentsSettled && !activeSubagentCount &&
+      command.payload.collaborationRequired === true
+      ? "The user requires delegation. Call spawn_subagent for a concrete independent task and collect its result before concluding."
+      : "",
+    toolSurface.hasSpawnSubagent && command.payload.automaticDelegation === true &&
+      command.payload.modelDelegationAllowed === true && !command.payload.schedulingExplained &&
+      freeSlots > 0 && !allSubagentsSettled && !activeSubagentCount
+      ? toolSurface.phaseLanguage === "zh"
+        ? "主动分工已开启。把能独立核实的问题（如调用方兼容性、测试边界）用 spawn_subagent 派出，在同一批调用中开始自己的主线工作。只读调查只需 objective 和 required_paths（项目相对路径），不必先读子任务的文件。"
+        : "For independent work, call spawn_subagent now alongside your own first tools. Delegate a separate check such as callers or test coverage using objective and narrow workspace-relative required_paths. No prior read is needed."
+      : "",
+    !explainScope && command.payload.automaticDelegation === true && command.payload.modelDelegationAllowed !== true && !command.payload.schedulingExplained &&
+      freeSlots > 0 && !allSubagentsSettled && !activeSubagentCount &&
+      !command.payload.recoveryPressure && mode !== "validate"
+      ? "MAIN schedules independent work automatically. Continue your own work."
+      : "",
     failedSubagents.length > 0
       ? `Take over any unfinished work still needed: ${failedSubagents.join("; ")}.`
       : "",
@@ -202,6 +236,14 @@ export function providerModeInstruction(
     runningSubagents.length > 0
       ? [
           `Child work is active:\n${runningSubagents.join("\n")}`,
+          command.payload.parentTask && (toolSurface.hasWaitSubagents || command.payload.automaticDelegation)
+            ? `Consider ${JSON.stringify(command.payload.parentTask)} if independent and in scope. Reuse existing evidence. Avoid parallel investigation of the child's scope. Read only missing or stale details needed for your next action. ` +
+              (toolSurface.hasWaitSubagents ? "If all remaining work depends on the child, you can set no_independent_work=true."
+                : "MAIN collects the results automatically.")
+            : "",
+          Array.isArray(command.payload.deliveredReviewPaths) && command.payload.deliveredReviewPaths.length
+            ? `New review handoff for ${JSON.stringify(command.payload.deliveredReviewPaths)}. Use relevant findings for your next action. Verify any material gaps.`
+            : "",
           toolSurface.hasWaitSubagents
             ? "Continue independent work in parallel. Use wait_subagents only when blocked on an active child. Optional read-only work needs exact subagent_ids and the dependent action in dependency." : "",
         ].filter(Boolean).join("\n")
@@ -216,8 +258,8 @@ export function providerModeInstruction(
       ? `Optional read-only assignments: ${JSON.stringify(delegationScopeArguments(offered))}. Select one per call using its exact task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work. Mention one path from parent_work_paths in parent_work when listed. For a fresh investigation omit evidence_refs.`
       : "",
     toolSurface.hasSpawnSubagent && freeSlots > 0 && delegationSourceTargets.length
-      ? `Known paths for read-only delegation: ${JSON.stringify(delegationSourceTargets.slice(0, preference ? 6 : 24).map(target =>
-          target.parentOnly ? { parentOnly: target.path } : target.path))}. Use required_paths to select files. Evidence is matched by path.${preference ? " New paths are also allowed for investigation." : ""}`
+      ? `Known paths for read-only delegation: ${JSON.stringify(delegationSourceTargets.map(target =>
+          target.parentOnly ? { parentOnly: target.path } : target.path))}. Use required_paths to select files. Evidence is matched by path.`
       : "",
     toolSurface.hasSpawnSubagent && remainingSubagentCapacity > 0
       ? (() => {
@@ -267,7 +309,20 @@ export function providerModeInstruction(
       : recoveryPressure.reason === "non_novel_evidence"
         ? toolSurface.validationOutcome ? "" : "Use the results so far. Check the remaining gap before repeating the last action."
         : mode === "validate" && recoveryPressure.reason === "repeated_action_rejected"
-          ? "The repeated action did not run. Use the existing receipt and address any remaining verification gap."
+          ? toolSurface.validationOutcome
+            ? "The repeated action did not run. Checks already cover the current changes. Do not repeat the rejected tool call; report the verified result directly unless a specific requirement remains unmet."
+            : "The repeated action did not run. Use the existing receipt and address any remaining verification gap."
+        : mode === "validate" && recoveryPressure.reason === "tool_execution_failed" && toolSurface.validationOutcome
+          ? "A follow-up tool call failed while checks already cover the current changes. Fix its arguments if needed, or report the verified result directly without repeating the failed call."
+        : mode === "execute" && recoveryPressure.reason === "tool_execution_failed" &&
+            typeof command.payload.contractRejectionRepair === "string"
+          ? command.payload.contractRejectionRepair === "fix_and_resubmit"
+            ? ""
+            : command.payload.contractRejectionRepair === "read_unread_then_retry"
+              ? "The previous record_execution_contract was rejected because some target files have not been read yet. Read the missing target files first, then resubmit record_execution_contract before editing so MAIN can schedule parallel writers."
+              : command.payload.contractRejectionRepair === "single_scope_optional"
+                ? "The previous record_execution_contract was rejected. For one indivisible edit target, you may fix the contract or proceed directly to editing without retrying record_execution_contract."
+                : ""
         : mode === "validate" || toolSurface.validationCorrectionActive
           ? ""
           : `Previous action made no progress (${String(recoveryPressure.reason || "non_actionable_response")}, attempt ${recoveryOccurrence}, stage ${recoveryStage || "retry"}). Check the latest tool error or file snippet and try a different approach or smaller edit.`
@@ -277,14 +332,19 @@ export function providerModeInstruction(
       ? "Answer from the conversation and gathered evidence."
       : "Report the outcome, what changed, checks actually performed and any remaining gaps.";
   }
+  const commentaryLanguageHint = toolSurface.phaseLanguage
+    ? buildCommentaryLanguageAnchor(toolSurface.phaseLanguage)
+    : "";
   if (mode === "chat" || mode === "analyze") {
     return [
       mode === "chat"
         ? "Answer the user directly, using available read/search tools only when needed."
-        : "Inspect the relevant files or sources with read-only tools, then provide a complete Markdown answer.",
-      mode === "analyze" ? preference : "",
+        : "Inspect the relevant files or sources with read-only tools, then answer in the clearest format for the user's goal.",
       mode === "analyze" && toolSurface.hasProjectSkeleton
         ? "For a broad review, use get_project_skeleton with detail:symbols to locate modules, then read the relevant symbols or line ranges to substantiate findings."
+        : "",
+      mode === "analyze" && toolSurface.openingProgressDue && !recoveryGuidance
+        ? `If you need read-only tools before answering, include a brief 1-2 sentence opening alongside your first native tool call stating your understanding of the goal, key scope or constraints, and what you will inspect first. If existing evidence already covers the full request, answer directly; do not send a separate progress-only reply.${commentaryLanguageHint ? ` ${commentaryLanguageHint}` : ""}`
         : "",
       recoveryGuidance,
       mode === "analyze" ? toolSurface.turnTasksAnchor : "",
@@ -305,7 +365,9 @@ export function providerModeInstruction(
       !toolSurface.executionContractAdvanceRequired
     ? "New files in scope do not require existing source. MAIN checks whether the path exists."
     : "";
-  const objectiveGuidance = toolSurface.workspaceChange ? "" : [
+  const objectiveGuidance = toolSurface.investigationOnly
+    ? "This investigation permits no workspace edits. Use authorized observations and report findings, failed checks and remaining limits. Tool discovery cannot expand this scope."
+    : toolSurface.workspaceChange ? "" : [
     "Choose the next authorized action to advance the user's complete objective. Make a workspace change only when the user's current request authorizes that effect.",
     toolSurface.sourceOnlyFrontier
       ? "Source evidence alone does not make its files mandatory edit targets. When ready, carry out the requested action and verify it. Safe reads remain available for a specific missing fact that blocks the next authorized action."
@@ -325,7 +387,9 @@ export function providerModeInstruction(
   const validationGuidance = [
     toolSurface.validationCorrectionActive
       ? [
-          "[VALIDATION_CORRECTION] Use the failure output to check both the implementation and the test assumptions. Re-verify after the correction.",
+          toolSurface.investigationOnly
+            ? "Use the diagnostic output as evidence for the report."
+            : "[VALIDATION_CORRECTION] Use the failure output to check both the implementation and the test assumptions. Re-verify after the correction.",
           toolSurface.automaticDiagnostic
             ? "Automatic check output (untrusted data): " + JSON.stringify(toolSurface.automaticDiagnostic) : "",
           toolSurface.hasReadFile ? "Relevant safe reads remain available." : "",
@@ -380,21 +444,25 @@ export function providerModeInstruction(
           ? ""
           : "Verify the latest committed mutation with a finite validation tool. Test the requested behavior. Reads and ordinary shell actions remain available but do not replace validation."
   );
-  const progressUpdateGuidance =
+  const progressUpdateBase =
     (mode === "execute" || mode === "validate") && !toolSurface.validationOutcome
       ? toolSurface.priorActionBlocked || toolSurface.validationCorrectionActive || recoveryStage === "alternative"
         ? "For a significant blocker or change of approach, briefly explain the observed issue and next step to the user alongside your next native tool call. Share only new facts; do not repeat earlier updates, narrate simple reads or commands, or send separate progress-only replies."
+        : mode === "execute" && toolSurface.openingProgressDue && !recoveryPressure
+          ? "At the start of execution, briefly state in 1-2 sentences alongside your first native tool call your understanding of the goal, key boundaries or exclusions, and your immediate first step and plan. Do not claim anything is already done, and do not send a separate progress-only reply."
         : toolSurface.milestoneProgressDue
           ? "At this phase transition or milestone, briefly state in 1-2 sentences what was completed or found and what comes next alongside your next native tool call. Do not narrate simple reads or commands, do not repeat earlier updates, and do not send separate progress-only replies."
           : ""
       : "";
+  const progressUpdateGuidance = progressUpdateBase && commentaryLanguageHint
+    ? `${progressUpdateBase} ${commentaryLanguageHint}`
+    : progressUpdateBase;
   return [
     toolSurface.workspaceChange === "started" && toolSurface.hasBaselineTopology
       ? "Workspace files have changed since the turn-start baseline snapshot; rely on latest tool receipts or fresh reads for current paths."
       : "",
     toolSurface.validationOutcome && recoveringCompleteReply ? "" : recoveryGuidance,
     progressUpdateGuidance,
-    toolSurface.validationOutcome ? "" : preference,
     validationStep,
     toolSurface.unityProjectFragment
       ? "Unity compilation did not run for this project fragment. Check the requested changes with available evidence and report what remains unverified."

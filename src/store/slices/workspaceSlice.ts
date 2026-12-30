@@ -7,7 +7,7 @@ import type { MainModeKey } from "../../lib/mainModes";
 import type { MainIntentShortcut } from "../../lib/runIntent";
 
 export interface ComposerCommandSelection {
-  readonly mode: "grill" | "rules" | "collaborate";
+  readonly mode: "grill" | "rules";
 }
 
 export interface WorkspaceSlice {
@@ -103,14 +103,12 @@ export const createWorkspaceSlice = (set: any): WorkspaceSlice => ({
   })),
   setLockedComposerIntent: (intent) => set((state: WorkspaceSlice) => ({
     lockedComposerIntent: intent,
-    ...(intent && (state.lockedComposerCommand?.mode === "rules" ||
-      intent === "plan" && state.lockedComposerCommand?.mode === "collaborate") ? { lockedComposerCommand: null } : {}),
+    ...(intent && state.lockedComposerCommand?.mode === "rules" ? { lockedComposerCommand: null } : {}),
   })),
-  setLockedComposerCommand: (mode) => set((state: WorkspaceSlice) => ({
+  setLockedComposerCommand: (mode) => set({
     lockedComposerCommand: mode ? { mode } : null,
-    ...(mode === "rules" || mode === "collaborate" && state.lockedComposerIntent === "plan"
-      ? { lockedComposerIntent: null } : {}),
-  })),
+    ...(mode === "rules" ? { lockedComposerIntent: null } : {}),
+  }),
   bumpWorkspaceContentVersion: () => set((state: any) => ({
     workspaceContentVersion: state.workspaceContentVersion + 1,
   })),

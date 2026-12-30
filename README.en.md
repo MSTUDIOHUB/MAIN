@@ -32,7 +32,7 @@
 </div>
 
 - **[Local models](https://main.mstudiohub.com/#models)** — Adjust reasoning effort with a slider. The available levels depend on the model and provider.
-- **[Parallel work](docs/main-manual/agent-loop.md#什么时候会协作)** — Ask subagents to investigate different parts of a problem, or use `/collaborate` to split independent changes across sessions.
+- **[Subagents](docs/main-manual/agent-loop.md#什么时候用子智能体)** — MAIN schedules independent investigations, reviews and authorized edits as capacity allows. The parent integrates and verifies the results.
 - **[Remote access](docs/REMOTE_CONTROL.md)** — Check progress and approve actions from your phone over a local network or cloud relay while MAIN runs on your computer.
 - **[Unity development](docs/main-manual/canvas.md#浏览-c-框架结构)** — Follow C# calls to their source and run related EditMode tests.
 

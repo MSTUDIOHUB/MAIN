@@ -1,4 +1,5 @@
 import { TOOL_DEFINITIONS, type ToolDefinition } from "../../lib/toolSchemas";
+import { CHAT_ARTIFACT_TOOL } from "../../lib/chatArtifact";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
 import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
@@ -22,7 +23,6 @@ import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TO
 import { UNITY_GAME_VIEW_DEFINITION } from "./executionUnityGameView";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import { PLAN_QUESTION_TOOL } from "./planQuestionTool";
-import { sessionCollaborationTools } from "./sessionCollaborationTools";
 
 const COMMAND_OUTPUT_TOOL: ToolDefinition = {
   type: "function",
@@ -130,7 +130,7 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
   function: {
     name: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
     description:
-      "Replace the full checklist (1–10 items, title and status required). Paths are optional and workspace-relative only. Use directories only for kind=inspect. Use targets for specific files. Omit paths for external work.",
+      "Replace the full checklist when the work is understood (1–10 items, title and status required). For file targets use kind=inspect for reads, kind=change for edits. Paths are optional, confirmed and workspace-relative. Use directories only for kind=inspect. Use targets for specific files. Omit paths for external work.",
     parameters: {
       type: "object",
       properties: {
@@ -146,6 +146,8 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
               kind: { type: "string", enum: ["inspect", "change", "compile", "verify"], description: "For automatic progress, distinguish file reads, edits, compilation and validation." },
               targets: { type: "array", maxItems: 24, items: { type: "string", maxLength: 520 },
                 description: "Workspace-relative files for a read/edit, not directories. Link generated outputs to a command. Never grants permission." },
+              depends_on: { type: "array", items: { type: "string" },
+                description: "IDs of earlier checklist items that must finish first. Use exact targets for independent work." },
               directories: { type: "array", maxItems: 24, items: { type: "string", maxLength: 520 },
                 description: "Only for kind=inspect. Relative subdirectories, without . or .. entries. Reading a sample proves partial coverage only." },
               reason: { type: "string", maxLength: 360,
@@ -170,7 +172,6 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
 };
 
 const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
-  ...sessionCollaborationTools.map(tool => tool.function.name),
   "list_directory",
   "glob_search",
   "grep_search",
@@ -200,6 +201,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   ASK_USER_QUESTIONS,
   "load_skill",
+  CHAT_ARTIFACT_TOOL.function.name,
   "tool_search",
   ...WORKSPACE_SESSION_READ_TOOL_NAMES,
   ...MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
@@ -246,13 +248,13 @@ export function runtimeV2ToolDefinitions(
     ...(state?.unityGameViewSupported ? [UNITY_GAME_VIEW_DEFINITION] : []),
     ...(state?.unityOfficialMcpOfferVersion && !state.config?.unityOfficialMcpEnabled ? [ENABLE_UNITY_OFFICIAL_MCP_DEFINITION] : []),
     UNITY_SCENE_DEFINITION,
+    CHAT_ARTIFACT_TOOL,
     RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL,
     RESOLVE_REVIEW_FINDING_TOOL,
     UPDATE_TURN_TASKS_TOOL,
     EXECUTION_QUESTION_TOOL,
     COMMAND_OUTPUT_TOOL,
     WAIT_COMMAND_JOB_TOOL,
-    ...sessionCollaborationTools,
     ...(loadSkillDefinition ? [loadSkillDefinition] : []),
   ].filter((definition) => {
     const name = definition.function.name;

@@ -40,12 +40,13 @@ function fixture(admission = {}) {
     emit("tool.completed", { idempotencyKey: command.idempotencyKey, status: "succeeded", effectKind: "workspace_change",
       evidence: [{ id: "source-" + state.nextSequence, kind: "mutation", target: path, version, previousVersion }] });
   }
-  function validate(command, passed, message = "test failed") {
+  function validate(command, passed, message = "test failed", commandScope) {
     assert.equal(command.kind, "execute_validation");
     emit("command.scheduled", { command });
     const authority = command.payload.validationAuthority;
     const target = command.payload.arguments.command;
     emit("validation.completed", { idempotencyKey: command.idempotencyKey, passed,
+      ...(commandScope ? { commandScope } : {}),
       ...runtime.deriveRuntimeV2ValidationBoundary(state, authority.targetPaths), authority,
       ...(passed ? {} : { failureKind: "execution_failed" }),
       evidence: passed ? [{ kind: "validation", id: "result-" + state.nextSequence, target, version: "ok" }] : [],
@@ -54,6 +55,72 @@ function fixture(admission = {}) {
   return { get state() { return state }, next, request, edit, emit, validate,
     replay() { state = runtime.replayRuntimeV2Events(state.events); } };
 }
+
+function failedWorkspaceCheck(f, command, message) {
+  f.request("run_command", { command });
+  const scheduled = f.next();
+  assert.equal(scheduled.kind, "execute_validation");
+  f.emit("command.scheduled", { command: scheduled });
+  f.emit("validation.completed", { idempotencyKey: scheduled.idempotencyKey, passed: false,
+    failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero",
+    evidence: [{ kind: "validation", id: "baseline-" + f.state.nextSequence, target: command, version: "failed" }],
+    presentation: { toolName: "run_command", target: command, message } });
+}
+
+function partialRepair() {
+  const f = fixture();
+  const a = "apps/desktop/src/components/PreviewInspector.tsx";
+  const b = "packages/video-template/src/audiogram/helpers.ts";
+  failedWorkspaceCheck(f, "pnpm run typecheck",
+    "packages/video-template typecheck: src/audiogram/helpers.ts(3,4): error TS1234");
+  failedWorkspaceCheck(f, "pnpm --filter @podcraft/desktop typecheck",
+    "> desktop@1.0.0 typecheck /sandbox/apps/desktop\nsrc/components/PreviewInspector.tsx(9,2): error TS1234\n" +
+    "../../packages/video-template/src/audiogram/helpers.ts(3,4): error TS1234");
+  for (const path of [a, b]) {
+    f.request("read_file", { path });
+    const read = f.next();
+    f.emit("command.scheduled", { command: read });
+    f.emit("tool.completed", { idempotencyKey: read.idempotencyKey, status: "succeeded",
+      evidence: [{ kind: "source", id: "read-" + path, target: path, version: hash("a") }] });
+  }
+  f.edit(a, hash("b"), hash("a"));
+  f.replay();
+  return { f, b };
+}
+
+test("two package checks wait for the other already inspected diagnostic, then recheck once apiece", () => {
+  const { f, b } = partialRepair();
+  const checks = retry.unresolvedDirectChecks(f.state);
+  assert.equal(checks.length, 2);
+  assert.deepEqual(retry.pendingRepairLocations(f.state, checks), [b]);
+  assert.equal(f.next().kind, "request_model");
+  f.edit(b, hash("b"), hash("a"));
+  f.replay();
+  const first = f.next();
+  assert.equal(first.payload.retryValidationSequence, checks[0].sequence);
+  f.validate(first, true, "ok", { targets: [], reason: "optional_script" });
+  f.replay();
+  const second = f.next();
+  assert.equal(second.payload.retryValidationSequence, checks[1].sequence);
+  f.validate(second, true, "ok");
+  f.replay();
+  assert.equal(f.next().kind, "request_model");
+  const remaining = retry.unresolvedDirectChecks(f.state);
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].needsCoverage, true);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  f.request("run_command", { command: checks[0].command });
+  f.validate(f.next(), true, "ok");
+  assert.equal(retry.unresolvedDirectChecks(f.state).length, 0);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+});
+
+test("an indirect fix may still be verified explicitly while another diagnostic file is unchanged", () => {
+  const { f } = partialRepair();
+  f.request("run_command", { command: "pnpm run typecheck" });
+  f.validate(f.next(), true, "ok");
+  assert.equal(retry.unresolvedDirectChecks(f.state).length, 1);
+});
 
 const { canRuntimeV2RequestConcludeWithProse } = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
 const { deriveRuntimeV2ValidationCorrectionWindow } = load("src/store/runtimeV2/executionValidationCorrection.ts");
@@ -1051,7 +1118,13 @@ test("checklist receipt links bind to a current attempt and earlier receipts wit
   const ids = [retry.evidence[0].id, consumer.evidence[0].id];
   const row = { title: "Generate sample", status: "completed", evidence_ids: ids };
   const submission = tasks => runtime.validateRuntimeV2TurnTasksSubmission({ tasks });
-  assert.equal(submission([{ ...row, command: "echo done" }]).ok, false);
+  const redundant = submission([{ ...row, command: "echo done", cwd: "." }]);
+  assert.equal(redundant.ok, true, "valid receipt links make a redundant command display-only");
+  assert.deepEqual(redundant.tasks[0].evidenceIds, ids);
+  assert.equal(redundant.tasks[0].command, undefined);
+  assert.equal(redundant.tasks[0].cwd, undefined);
+  assert.match(submission([{ ...row, kind: "change", targets: ["a.ts"] }]).message, /tasks\[0\].*evidence_ids/);
+  assert.match(submission([{ ...row, evidence_ids: ["bad"] }]).message, /tasks\[0\].*evidence_ids/);
   assert.equal(submission([{ ...row, evidence_ids: [ids[0], ids[0]] }]).ok, false);
   const item = submission([row]).tasks[0];
   const status = (task, until, state = f.state) => commandTaskProgress(state, [task], until)(task, 0);

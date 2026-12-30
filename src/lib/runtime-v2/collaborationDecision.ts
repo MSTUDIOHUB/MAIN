@@ -5,7 +5,7 @@ import { normalizeValidationWorkspaceCwd } from "../validationContract";
 import { RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN, type RuntimeV2Command, type RuntimeV2EvidenceReference } from "./contracts";
 import { deriveRuntimeV2ExecutionContractRevisions } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
-import { optionalImplementationTargets } from "./planSubagentAuthorization";
+import { optionalImplementationScope } from "./planSubagentAuthorization";
 import { comparableMutationVersion, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import {
   areRuntimeV2SubagentWriteScopesDisjoint,
@@ -21,6 +21,8 @@ export interface RuntimeV2OptionalDelegationScope extends RuntimeV2SubagentScope
   readonly primaryEvidence: readonly { readonly path: string; readonly id: string }[];
   readonly parentPaths: readonly string[];
   readonly directContractReview?: RuntimeV2DirectContractReviewProof;
+  /** Content proofs for runtime-owned investigations, including supporting files. */
+  readonly reviewVersions?: readonly { readonly path: string; readonly version: string }[];
 }
 
 export interface RuntimeV2DelegationSourceTarget {
@@ -116,6 +118,7 @@ export function runtimeV2DelegationRequiresProposal(preference: string | undefin
 }
 
 export function runtimeV2CanAdvertiseSubagentSpawn(payload: Readonly<Record<string, unknown>>): boolean {
+  if (payload.automaticDelegation === true && payload.modelDelegationAllowed !== true) return false;
   const requiresProposal = payload.collaborationRequiresProposal === true ||
     payload.collaborationRequiresProposal === undefined && payload.collaborationPreferred === true && payload.collaborationRequired !== true;
   if (requiresProposal && payload.modelDelegationAllowed !== undefined) {
@@ -159,7 +162,7 @@ function requestForSpawn(state: TurnAggregateV1, toolCallId?: string) {
   const request = state.events.find(event => event.type === "command.scheduled" && event.run.runId === runId &&
     event.command.kind === "request_model" && event.command.idempotencyKey === response.idempotencyKey);
   const call = response.result.toolCalls.find(item => item.id === toolCallId && item.name === "spawn_subagent");
-  if (request?.type === "command.scheduled" && call) return { request: request.command.payload, call };
+  if (request?.type === "command.scheduled" && call) return { request: request.command.payload, requestKey: response.idempotencyKey, call };
 }
 
 /** Only the paths explicitly chosen in the original read proposal can
@@ -316,7 +319,7 @@ function latestOverlappingMutationSequence(
 function modelReadProposal(
   state: TurnAggregateV1, args: Readonly<Record<string, unknown>>,
   paths: readonly string[], allowed: readonly string[], versionedTargets: readonly string[],
-  observed: readonly RuntimeV2DelegationSourceTarget[],
+  observed: readonly RuntimeV2DelegationSourceTarget[], requestKey: string,
 ) {
   const reject = (reason: string) => ({ optionalDelegationRejected: reason });
   const runId = state.run?.identity.runId;
@@ -332,13 +335,26 @@ function modelReadProposal(
   const jobs = state.subagents.filter(job => job.parentRunId === runId);
   const activeJobs = jobs.filter(job => job.status === "queued" || job.status === "running");
   if (activeJobs.some(job => job.scopeKey === baseScopeKey)) return reject("already_delegated");
-  if (activeJobs.some(job => !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [...scope, ...parent]))) {
-    return reject("overlapping_scope");
-  }
+  // Two investigations in one model response can both consult the same
+  // supporting source. Only exact, mutually optional entries can overlap.
+  // A primary target, a broader directory, a writer or an older assignment
+  // retains its original exclusion. Neither child's read grant is widened.
+  const conflicts = (job: typeof jobs[number]) => {
+    if (areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [...scope, ...parent])) return false;
+    if (job.accessMode !== "read" || !job.scopeKey.startsWith("model-read:") ||
+        !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [...paths, ...parent])) return true;
+    const sibling = requestForSpawn(state, job.sourceToolCallId);
+    if (!sibling || sibling.requestKey !== requestKey) return true;
+    const required = proposedList(normalizeSubagentLists(sibling.call.arguments)?.required_paths);
+    if (!areRuntimeV2SubagentWriteScopesDisjoint(required, scope)) return true;
+    return job.allowedPaths.some(path => scope.some(other =>
+      other !== path && !areRuntimeV2SubagentWriteScopesDisjoint([path], [other])));
+  };
+  if (activeJobs.some(conflicts)) return reject("overlapping_scope");
   const latestMutationSeq = latestOverlappingMutationSequence(state, runId, scope);
   const closedReadJobs = jobs.filter(
     job => job.status !== "queued" && job.status !== "running" && job.accessMode !== "write" &&
-      (job.scopeKey === baseScopeKey || !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, scope)),
+      (job.scopeKey === baseScopeKey || conflicts(job)),
   );
   if (closedReadJobs.some(job => latestMutationSeq <= latestSubagentEventSequence(state, runId, job.id))) {
     return reject("already_delegated");
@@ -375,7 +391,14 @@ export function runtimeV2OptionalDelegationProposal(input: {
   if ("reason" in input.collaboration && input.collaboration.reason !== "no_independent_scope") return reject(input.collaboration.reason);
   const normalized = normalizeSubagentLists(input.arguments);
   if (!normalized) return reject("invalid_source_scope");
-  const request = requestForSpawn(input.state, input.toolCallId)?.request;
+  const origin = requestForSpawn(input.state, input.toolCallId);
+  const request = origin?.request;
+  // An older native tool schema can outlive its offer in the append-only
+  // history. A matching citation is not permission to dispatch a second job.
+  if (request?.automaticDelegation === true &&
+      (request.modelDelegationAllowed !== true || normalized.evidence_refs !== undefined)) {
+    return reject("automatic_delegation_only");
+  }
   const args = "sourceTargets" in input.collaboration
     ? bindSourceProposal(request, normalized, input.collaboration.sourceTargets)
     : normalized;
@@ -392,18 +415,17 @@ export function runtimeV2OptionalDelegationProposal(input: {
       return reject("optional_requires_read_scope");
     }
     if (args.implementation_operation === undefined) return reject("missing_implementation_operation");
-    const [target] = paths;
-    const matches = optionalImplementationTargets(input.state).filter(item =>
-      item.target === target && item.operation === args.implementation_operation);
+    if (!runtimeV2SubagentScopeFits(paths, true)) return reject("subagent_path_limit_exceeded");
+    const matches = optionalImplementationScope(input.state, paths, args.implementation_operation);
     if (args.access_mode !== "write" || args.task_kind !== "implement" ||
         typeof args.implementation_plan !== "string" || !args.implementation_plan.trim() ||
-        paths.length !== 1 || !target || normalizeValidationWorkspaceCwd(target) !== target ||
-        /[*?`'"]/.test(target) || allowed.some(path => path !== target) || matches.length !== 1) {
+        !matches || paths.some(path => normalizeValidationWorkspaceCwd(path) !== path || /[*?`'"]/.test(path)) ||
+        (allowed.length && (allowed.length !== paths.length || allowed.some(path => !paths.includes(path))))) {
       return reject("invalid_implementation_scope");
     }
     // Only a unique single-file item can supply its own acceptance criterion.
     // Never infer an operation, write permission or parent work from a hint.
-    const criterion = deliverable || (args.success_criteria === undefined && matches[0].assignment?.expectedOutcome);
+    const criterion = deliverable || (args.success_criteria === undefined && matches.length === 1 && matches[0].assignment?.expectedOutcome);
     if (!criterion) return reject("incomplete_proposal");
     const parent = proposedList(args.parent_paths);
     if (parent.some(path => normalizeValidationWorkspaceCwd(path) !== path) ||
@@ -414,27 +436,29 @@ export function runtimeV2OptionalDelegationProposal(input: {
       : [];
     if (runWriteJobs.some(job =>
       (job.status === "queued" || job.status === "running") &&
-      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [target])
+      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, paths)
     )) return reject("overlapping_scope");
     const priorTargetWrites = runWriteJobs.filter(job =>
-      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [target]),
+      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, paths),
     );
-    const latestMutationSeq = runId ? latestOverlappingMutationSequence(input.state, runId, [target]) : 0;
-    const recentFailedWrites = priorTargetWrites.filter(job =>
-      (job.status === "failed" || job.status === "degraded") &&
-      runId !== undefined &&
-      latestSubagentEventSequence(input.state, runId, job.id) >= latestMutationSeq,
-    ).length;
-    if (recentFailedWrites >= 2) return reject("already_delegated");
+    // A mutation on one sibling cannot reset the retry history of another.
+    if (runId && priorTargetWrites.length && paths.some(path => {
+      const latest = latestOverlappingMutationSequence(input.state, runId, [path]);
+      return priorTargetWrites.filter(job =>
+        (job.status === "failed" || job.status === "degraded") &&
+        !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [path]) &&
+        latestSubagentEventSequence(input.state, runId, job.id) >= latest,
+      ).length >= 2;
+    })) return reject("already_delegated");
     const attempt = priorTargetWrites.length + 1;
-    const taskKey = attempt === 1
-      ? `model-write:${sha256Hex(JSON.stringify([args.implementation_operation, target]))}`
-      : `model-write:${sha256Hex(JSON.stringify([args.implementation_operation, target, attempt]))}`;
+    // Keep historic single-target keys, canonicalize grouped keys across permutations.
+    const scope = paths.length === 1 ? paths[0] : [...paths].sort();
+    const taskKey = `model-write:${sha256Hex(JSON.stringify([args.implementation_operation, scope, ...(attempt === 1 ? [] : [attempt])]))}`;
     // The choice is optional, but an admitted writer owns a real dependency.
     // Never mark it with the disposable proactiveKey used by advisory readers.
     return { optionalImplementation: true, arguments: {
       ...args, task_key: taskKey,
-      required_paths: target, allowed_paths: target, success_criteria: criterion,
+      required_paths: paths.join("\n"), allowed_paths: paths.join("\n"), success_criteria: criterion,
     } };
   }
   const kind = args.task_kind ?? "explore";
@@ -474,7 +498,7 @@ export function runtimeV2OptionalDelegationProposal(input: {
       ? runtimeV2OfferedReadSources(input.state, input.toolCallId, paths) : [];
     const observed = current.filter(item => !item.parentOnly &&
       offered.some(source => source.path === item.path && source.id === item.id));
-    return modelReadProposal(input.state, args, paths, allowed, versionedTargets, observed);
+    return modelReadProposal(input.state, args, paths, allowed, versionedTargets, observed, origin.requestKey);
   }
   if ("reason" in input.collaboration) return reject(input.collaboration.reason);
   if ("sourceTargets" in input.collaboration) {

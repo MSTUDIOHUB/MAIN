@@ -54,7 +54,8 @@ export interface ToolDefinition {
 export const SUBMIT_PLAN_CANDIDATE_TOOL_NAME = "submit_plan_candidate";
 
 export const RUN_COMMAND_SHELL_CONTRACT = [
-  "运行构建、测试或诊断。写入已知文本时，若有 write_file(path, content) 就直接使用，不要用 cat >、echo 重定向或 <<EOF。程序的标准输入用 input，目录用 cwd。",
+  "仅运行会自行结束的构建、测试或诊断。前台与后台均不支持常驻服务或监听。写入已知文本时，若有 write_file(path, content) 就直接使用，不要用 cat >、echo 重定向或 <<EOF。程序的标准输入用 input，目录用 cwd。",
+  "测试本地网页先确认项目脚本。若桌面应用有独立的 Vite 脚本，优先用已授权的浏览器工具托管前端服务并做无头验证。",
   RESTRICTED_SHELL_SYNTAX,
   "工具可用时，查工作区路径用 glob_search，查内容用 grep_search。Shell 不展开模式，可交给程序匹配，如 find src -name '*.ts' 或 grep -r --include='*.ts' 'TODO' src。",
   "单文件判断用 test -f src/a.ts，批量逻辑用 python3 -c 或 node -e 的单引号代码参数。验收命令直接运行，失败须非零退出，勿接 | tail。",
@@ -604,6 +605,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           subagent_ids: { type: "string", description: "填写 SUBAGENT_STARTED 返回的确切 ID，多个以逗号分隔。仅汇合强制任务或实施任务时可省略。" },
           collaboration_task_ids: { type: "string", description: "可选，逗号分隔的一次性任务 ID；可与 subagent_ids 二选一" },
           dependency: { type: "string", description: "等待可选只读任务时必填。描述依赖其交付的具体父线程动作。" },
+          no_independent_work: { type: "boolean", description: "可选。已核对剩余工作，确认没有可独立推进的部分时填 true。仍需提供依赖说明和准确 ID。" },
         },
         required: [],
       },
@@ -1387,7 +1389,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "create_skill",
-      description: "在 MAIN 中创建可复用的 Skill（每次需用户批准）。默认写入工作区 `.agents/skills/<slug>/SKILL.md` 并注册，来源关闭时保持未激活。scope='global' 可注册为全局面板 Skill。",
+      description: "在 MAIN 中创建可复用的 Skill（每次需用户批准）。安装 GitHub 技能包只传 github_repository 和 scope='global'，可选 github_branch，无需 shell、预先下载或生成正文。自编技能需 name、description、content，默认写入工作区 `.agents/skills/<slug>/SKILL.md` 并注册，来源关闭时保持未激活。scope='global' 可注册为全局面板 Skill。",
       parameters: {
         type: "object",
         properties: {
@@ -1395,6 +1397,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           name: {
             type: "string",
             description: "Skill 名称（如 code-review-checklist，不允许包含路径分隔符或 .system）",
+          },
+          github_repository: {
+            type: "string",
+            description: "Install the original public GitHub skills package using owner/repo or a github.com repository URL. Only global, manual activation. No inline content or overwrite.",
+          },
+          github_branch: {
+            type: "string",
+            description: "Optional GitHub branch (default main)",
           },
           description: {
             type: "string",
@@ -1424,7 +1434,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             description: "同名 Skill 已存在时是否允许覆盖更新（默认 false）",
           },
         },
-        required: ["name", "description", "content"],
+        required: [],
       },
     },
   },

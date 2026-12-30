@@ -31,14 +31,13 @@ function blockId(index: number, raw: string) {
   return `visual-${index}-${(hash >>> 0).toString(36)}`;
 }
 
-/** Project only top-level, complete Markdown blocks from a visible final. Leave ordinary Markdown intact. */
-export function parseCanvasDocument(markdown: string, language: "zh" | "en", requested = false): CanvasDocument {
-  if (!markdown || markdown.length > maxDocument ||
-      (!requested && !/present_canvas|present_visual|mermaid|\|[ \t]*:?-|-[ \t]*\|/i.test(markdown))) return { markdown, blocks: [] };
-  const explicit: CanvasAnswer[] = [];
+/** Keep source ranges so inline readers can leave unsupported blocks in place. */
+export function parseCanvasBlocks(markdown: string, language: "zh" | "en", requested = false) {
+  const explicit: { answer: CanvasAnswer; start: number; end: number }[] = [];
   const automatic: CanvasAnswer[] = [];
   const tables: NonNullable<CanvasDocument["tables"]> = [];
-  const hidden: Array<[number, number]> = [];
+  if (!markdown || markdown.length > maxDocument ||
+      (!requested && !/present_canvas|present_visual|mermaid|\|[ \t]*:?-|-[ \t]*\|/i.test(markdown))) return { explicit, automatic, tables };
   let heading = "";
   try {
     for (const node of parser.parse(markdown).children) {
@@ -73,8 +72,7 @@ export function parseCanvasDocument(markdown: string, language: "zh" | "en", req
       if (custom && node.value.trimStart().startsWith("<")) {
         const answer = readVisualFragment(node.value, id, heading, language);
         if (!answer) continue;
-        explicit.push(answer);
-        hidden.push([start, end]);
+        explicit.push({ answer, start, end });
       } else if (lang === "mermaid") {
         automatic.push({ id, view: "mermaid", code: node.value,
           title: heading || (language === "zh" ? "关系图" : "Diagram") });
@@ -83,18 +81,26 @@ export function parseCanvasDocument(markdown: string, language: "zh" | "en", req
         try { decoded = JSON.parse(node.value); } catch { continue; }
         const answer = readCanvasAnswer(decoded, id, language);
         if (!answer) continue;
-        explicit.push(answer);
-        hidden.push([start, end]);
+        explicit.push({ answer, start, end });
       }
     }
   } catch {
-    return { markdown, blocks: [] };
+    return { explicit: [], automatic: [], tables: [] };
   }
-  for (const [start, end] of hidden.reverse()) markdown = markdown.slice(0, start) + markdown.slice(end);
-  const blocks = [...explicit, ...automatic].filter(block => block.view !== "table" ||
+  return { explicit, automatic, tables };
+}
+
+/** Project only top-level, complete Markdown blocks from a visible final. Leave ordinary Markdown intact. */
+export function parseCanvasDocument(markdown: string, language: "zh" | "en", requested = false): CanvasDocument {
+  const { explicit, automatic, tables } = parseCanvasBlocks(markdown, language, requested);
+  for (let i = explicit.length - 1; i >= 0; i--) {
+    const { start, end } = explicit[i];
+    markdown = markdown.slice(0, start) + markdown.slice(end);
+  }
+  const blocks = [...explicit.map(block => block.answer), ...automatic].filter(block => block.view !== "table" ||
     !tables.some(({ answer }) => JSON.stringify([answer.columns, answer.rows]) === JSON.stringify([block.columns, block.rows])));
   return {
-    markdown: hidden.length ? markdown.trim() : markdown,
+    markdown: explicit.length ? markdown.trim() : markdown,
     blocks: blocks.slice(0, maxVisuals),
     ...(tables.length ? { tables } : {}),
   };

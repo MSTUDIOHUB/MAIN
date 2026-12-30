@@ -1,4 +1,3 @@
-import { parseCollaborationCommand } from "../lib/sessionCollaborationUI";
 import type { MainModeKey } from "../lib/mainModes";
 import type { AttachedFile } from "../lib/attachments";
 import {
@@ -32,7 +31,6 @@ export interface WorkspaceComposerIntentSnapshot {
   readonly lockedComposerIntent: MainIntentShortcut | null;
   readonly lockedComposerGrill?: boolean;
   readonly lockedComposerRules?: boolean;
-  readonly sessionCollaboration?: boolean;
   readonly subagentPreference: SubagentDelegationPreference;
 }
 
@@ -80,8 +78,6 @@ export function resolveComposerSubmissionText(
   }
   return text;
 }
-
-export { parseCollaborationCommand };
 
 /**
  * Converts an explicit shortcut or one-shot Composer capsule into JSON-only
@@ -180,21 +176,14 @@ export function buildWorkspaceComposerIntentDispatchHints(
 export function acceptWorkspaceComposerInstruction<TAcceptance>(
   input: WorkspaceComposerInstructionAdmissionInput<TAcceptance>,
 ): Promise<TAcceptance> {
-  const request = parseCollaborationCommand(input.text);
-  const text = request ?? input.text;
-  const collaborate = request !== null || input.intentSnapshot?.sessionCollaboration === true;
-  const hints = input.intentSnapshot
+  const { text } = input;
+  const dispatchHints = input.intentSnapshot
     ? buildWorkspaceComposerIntentDispatchHints({
         text,
         language: input.language,
         snapshot: input.intentSnapshot,
       })
     : undefined;
-  // A restored or programmatic snapshot may predate the mutually exclusive
-  // chips. Preserve explicit planning without starting an execution batch.
-  const plan = hints?.explicitIntent === "plan" || hints?.resolvedIntent === "plan" ||
-    parseMainIntentShortcutForMode(text, input.intentSnapshot?.mainModeKey ?? "main_mode")?.intent === "plan";
-  const dispatchHints = collaborate && !plan ? { ...hints, sessionCollaboration: true } : hints;
   return input.acceptWorkspaceInstruction({
     text: resolveComposerSubmissionText(text, input.intentSnapshot, input.language),
     ...(input.images?.length ? { images: [...input.images] } : {}),

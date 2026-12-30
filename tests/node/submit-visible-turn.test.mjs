@@ -164,7 +164,7 @@ test("submit visible turn can mark context items failed after attachment read er
   assert.equal(state.taskFlow[0].contextItems[0].status, "failed");
 });
 
-test("a late Plan decision retires the empty provisional batch before the planning request", () => {
+test("a late Plan decision leaves historical session metadata untouched", () => {
   const state = createState({
     taskFlow: [{ id: 41, turnId: "turn-1", type: "user", content: "Please fix the bug" }],
     conversationTurns: [{ id: "turn-1", userPrompt: "Please fix the bug", title: "Queued", mode: "edit",
@@ -177,7 +177,7 @@ test("a late Plan decision retires the empty provisional batch before the planni
   }));
   assert.equal(state.conversationTurns.length, 1);
   assert.equal(state.conversationTurns[0].intent, "plan");
-  assert.equal(state.conversationTurns[0].collaboration, undefined);
+  assert.deepEqual(state.conversationTurns[0].collaboration, { state: "active", assignments: [] });
 });
 
 test("submit visible turn adopts the exact admitted Turn and consumes its exact source choice", () => {

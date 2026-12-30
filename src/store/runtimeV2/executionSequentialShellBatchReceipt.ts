@@ -25,6 +25,7 @@ export function interruptedRuntimeV2ShellBatchReceipt(input: {
   ports.logStoreEvent("runtime_v2_tool_execution_blocked", {
     turnId: command.run.turnId,
     runId: command.run.runId,
+    commandKey: command.idempotencyKey,
     commandKind: command.kind,
     toolName,
     target: target || null,

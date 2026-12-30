@@ -51,6 +51,51 @@ function hasCompletedTaskUpdate(
 }
 
 /**
+ * Pure, event-sourced check for whether the active Run is about to make its
+ * first live provider decision (in the current Plan or Execute/Analyze phase)
+ * and has not yet emitted any opening or milestone commentary.
+ *
+ * Synthetic intake `preparedWorkspaceRead` responses do not consume the opening
+ * turn, so the first real model call after preflight reads still gives the
+ * user a brief opening summary. After `work_plan.approved`, the Run enters
+ * Execute within the same Run identity and gets one opening turn there too.
+ */
+export function isRuntimeV2OpeningCommentaryDue(
+  aggregate: TurnAggregateV1 | null | undefined,
+): boolean {
+  const run = aggregate?.run?.identity;
+  if (!aggregate || !run || aggregate.terminalOutcome) return false;
+  const runEvents = aggregate.events
+    .filter((event) => "run" in event && isSameCanonicalRunIdentity(event.run, run))
+    .slice()
+    .sort((left, right) => left.sequence - right.sequence);
+
+  let boundarySeq = -1;
+  for (const event of runEvents) {
+    if (event.type === "work_plan.approved") {
+      boundarySeq = Math.max(boundarySeq, event.sequence);
+    }
+  }
+
+  const commentaryPrefix = `${run.turnId}:provider-commentary:`;
+  for (const event of runEvents) {
+    if (event.sequence <= boundarySeq) continue;
+    if (
+      event.type === "projection.published" &&
+      event.audience === "chat_milestone" &&
+      event.projection?.dedupeKey.startsWith(commentaryPrefix)
+    ) {
+      return false;
+    }
+    if (event.type === "provider.responded" && event.result.preparedWorkspaceRead !== true) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
  * Pure, event-sourced check for whether the active Run has reached a phase
  * transition or meaningful milestone worth a brief progress update alongside
  * the next native tool call. Routine single reads, ordinary shell commands,

@@ -95,8 +95,8 @@ export default function MainOnboardingPanel({
           },
           {
             label: "Controls",
-            title: "Auto Review & Collaboration",
-            description: "In project sessions and global chat, open the shield menu to choose Default, Auto Review or Full Access. Collaboration lets MAIN delegate independent work.",
+            title: "Auto Review & Subagents",
+            description: "In projects and global chat, use the shield menu to choose Default, Auto Review or Full Access. In projects, enable Subagents to let MAIN schedule independent work as capacity allows.",
           },
         ],
       }
@@ -132,8 +132,8 @@ export default function MainOnboardingPanel({
           },
           {
             label: "控制",
-            title: "自动审查与协作",
-            description: "在项目会话和全局聊天中，点击盾牌可选择“默认”“自动审查”或“完全访问”。协作按钮允许 MAIN 将独立任务交给子智能体。",
+            title: "自动审查与子智能体",
+            description: "项目会话与全局聊天都可点击盾牌选择“默认”“自动审查”或“完全访问”。项目会话开启子智能体后，MAIN 会按可用容量自动分派独立任务。",
           },
         ],
       };

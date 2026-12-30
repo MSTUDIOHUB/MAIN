@@ -64,23 +64,34 @@ export function useRemoteSession() {
     toastTimer.current = setTimeout(() => setToast(""), 4800);
   }, []);
   const awaitSync = useCallback(() => {
+    // Keep the last view read-only, but only a fresh snapshot can make it
+    // interactive again. Sequence numbers can repeat after a host restart.
+    current.current = null;
     setReady(false);
     setMessage("");
     clearTimeout(syncTimer.current);
-    syncTimer.current = setTimeout(() => setMessage("尚未收到最新状态，请重新同步。"), 12_000);
+    // Presence only means the relay sees both sockets. Retry a missing
+    // baseline once on the same connection, never a user command.
+    syncTimer.current = setTimeout(() => {
+      void clientRef.current?.requestSnapshot();
+      syncTimer.current = setTimeout(() => {
+        setMessage("未收到电脑状态，请重新同步。若电脑端显示「需重新配对」，请扫描新二维码。");
+      }, 8_000);
+    }, 4_000);
   }, []);
 
   // Opening the QR URL in a tab already on the relay home page may only
   // change the fragment. Start a fresh client even after a previous unpair.
   useEffect(() => {
-    if (!["unpaired", "rescan", "revoked", "pair_retry"].includes(state)) return;
+    if (!["unpaired", "rescan", "revoked", "pair_retry"].includes(state)
+      && !(state === "connected" && !ready && message)) return;
     const checkPairing = () => {
       const params = new URLSearchParams(location.hash.slice(1));
       if (params.get("r") && params.get("t") && params.get("pk")) setPairingAttempt(n => n + 1);
     };
     window.addEventListener("hashchange", checkPairing);
     return () => window.removeEventListener("hashchange", checkPairing);
-  }, [state]);
+  }, [state, ready, message]);
 
   useEffect(() => {
     let alive = true;
@@ -97,11 +108,14 @@ export function useRemoteSession() {
           setReady(false);
           for (const done of inFlight.values()) done(null);
         }
-        if (next === "revoked") {
+        if (next === "rescan" || next === "revoked") {
           current.current = null;
           setSnapshot(null);
-          setCreds(null);
+          setLastSync(null);
           setFullDiffs({});
+        }
+        if (next === "revoked") {
+          setCreds(null);
           void clearCredentials(phoneId).catch(() => setMessage("请在浏览器设置中清除本网站的数据。"));
         }
       },
@@ -110,7 +124,7 @@ export function useRemoteSession() {
         if (!alive) return;
         phoneId = next.phoneId;
         setCreds(next);
-        notify("配对成功，已建立加密连接");
+        notify("配对成功");
       },
       onAppMessage(msg) {
         if (!alive) return;
@@ -122,12 +136,18 @@ export function useRemoteSession() {
             return;
           }
           const prev = current.current;
-          if (msg.type === "delta" && (!prev || msg.baseSeq !== prev.seq)) {
-            awaitSync();
-            void client.requestSnapshot();
-            return;
+          let next: RemoteSnapshotPayload;
+          if (msg.type === "delta") {
+            if (!prev) return; // Already waiting for the full snapshot.
+            if (msg.baseSeq !== prev.seq) {
+              awaitSync();
+              void client.requestSnapshot();
+              return;
+            }
+            next = applyDelta(prev, msg);
+          } else {
+            next = msg;
           }
-          const next = msg.type === "snapshot" ? msg : applyDelta(prev!, msg);
           if (ownerKey(prev?.sessionTarget) !== ownerKey(next.sessionTarget)) setFullDiffs({});
           client.setLastSnapshotSeq(next.seq);
           current.current = next;
@@ -298,7 +318,8 @@ export function useRemoteSession() {
   }
 
   return {
-    state, message, connected, creds, snapshot, lastSync, sending, fullDiffs, toast,
+    state: state === "connected" && !ready ? "syncing" as const : state,
+    message, connected, creds, snapshot, lastSync, sending, fullDiffs, toast,
     notify, reconnect, disconnect, send, request, requestDiff,
   };
 }

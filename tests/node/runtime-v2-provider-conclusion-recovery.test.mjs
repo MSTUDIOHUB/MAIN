@@ -324,7 +324,7 @@ test("a requested translation survives the default UI language without spending 
 });
 
 for (const surface of ["Chat", "workspace"]) {
-test(`${surface} only spends context on Canvas when requested`, async () => {
+test(`${surface} advertises inline previews on the wire and reserves full Canvas schemas for selected delivery`, async () => {
   for (const answerFormat of ["answer", "canvas"]) {
     await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
       fixture.live.messages = [];
@@ -334,7 +334,8 @@ test(`${surface} only spends context on Canvas when requested`, async () => {
       await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command(surface === "Chat" ? "chat" : "analyze"),
         tools: [], textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
       const prompt = calls[0].messages[0].content;
-      assert.equal(prompt.includes("present_canvas"), answerFormat === "canvas");
+      assert.ok(prompt.includes("present_visual"));
+      assert.equal(prompt.includes("[MAIN CANVAS"), answerFormat === "canvas");
       assert.equal(prompt.includes('"view":"structure"'), answerFormat === "canvas");
     });
   }
@@ -1248,6 +1249,9 @@ test("repeated reasoning stalls can carry an admitted tool recovery only within 
     const input = { live: fixture.live, ports: fixture, tools: [tool], textEnvelope: false, signal: new AbortController().signal };
     const execute = phase => request.requestRuntimeV2ProviderOnce({ ...input, command: { ...command("execute"), phase } });
     const single = await execute("observing");
+    assert.equal(single.retry?.reason, "reasoning_only_timeout");
+    assert.ok(single.retry.at > 0 && single.retry.elapsedMs >= 0);
+    assert.equal(calls[1].settings.preserveAssistantReasoning, calls[0].settings.preserveAssistantReasoning);
     assert.equal(single.reasoningActionScope, undefined);
     const repeated = await execute("observing");
     assert.ok(repeated.reasoningActionScope);

@@ -33,6 +33,7 @@ export const IconPaperclip = createIcon(<path d="m19 11-8.9 8.5a5 5 0 0 1-7-7.2l
 export const IconPan = createIcon(<path d="M8 13V6a1.6 1.6 0 0 1 3.2 0v4-6a1.6 1.6 0 0 1 3.2 0v6-4a1.6 1.6 0 0 1 3.2 0v5-2a1.6 1.6 0 0 1 3.2 0v5a7 7 0 0 1-7 7h-2a6 6 0 0 1-4.8-2.4l-3.8-5a1.7 1.7 0 0 1 2.4-2.4L8 13Z" />);
 export const IconMinus = createIcon(<path d="M5 12h14" />);
 export const IconConnector = createIcon(<><path d="M7 3v4m10-4v4M5 7h14v3a7 7 0 0 1-14 0ZM12 17v4"/><path d="M9 11h6"/></>);
+export const IconSidebar = createIcon(<><rect x="2.5" y="4" width="19" height="16" rx="3" /><path d="M9 4v16M5.5 8h.5m-.5 4h.5" /></>);
 export const IconColumns = createIcon(<><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><line x1="12" y1="3" x2="12" y2="21" /></>);
 export const IconClose = createIcon(<><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></>);
 export const IconImageIcon = createIcon(<><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></>);
@@ -55,6 +56,7 @@ export const IconChevronRight = createIcon(<polyline points="9 18 15 12 9 6" />)
 export const IconCode = createIcon(<><polyline points="16 18 22 12 16 6" /><polyline points="8 6 2 12 8 18" /></>);
 export const IconAt = createIcon(<><circle cx="12" cy="12" r="4" /><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94" /></>);
 export const IconPlus = createIcon(<><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></>);
+export const IconCube = createIcon(<path d="M12 2 3 7v10l9 5 9-5V7l-9-5ZM3 7l9 5 9-5M12 12v10" />);
 export const IconEllipsis = createIcon(<><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></>);
 export const IconPin = createIcon(<><path d="m16 3 5 5-3 1-4 4v3l-2 2-6-6 2-2h3l4-4z" /><path d="m9 15-6 6" /></>);
 export const IconArrowUp = createIcon(<path d="M12 20V4m-7 7 7-7 7 7" />);
@@ -112,8 +114,8 @@ export const IconGitHub = ({ className, ...props }) => (
     <path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.52 2.86 8.36 6.84 9.72.5.1.68-.22.68-.5 0-.24-.01-1.05-.01-1.9-2.78.62-3.37-1.22-3.37-1.22-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.31.1-2.72 0 0 .84-.28 2.75 1.05A9.32 9.32 0 0 1 12 6.93c.85 0 1.7.12 2.5.34 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.46.1 2.72.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.47-.01 2.81 0 .28.18.6.69.5A10.08 10.08 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z" />
   </svg>
 );
-export const IconLogoM = ({ className, style, ...props }) => (
-  <svg {...props} className={className ? `shrink-0 ${className}` : "shrink-0 w-6 h-6"} viewBox="150 190 220 150" fill="currentColor" style={style}>
+export const IconLogoM = ({ className, viewBox = "150 190 220 150", ...props }) => (
+  <svg {...props} className={className ? `shrink-0 ${className}` : "shrink-0 w-6 h-6"} viewBox={viewBox} fill="currentColor">
     <path d="M323.961 212.5V307L297.98 322V243.983L258.98 266.5L219.98 243.983V322L194 307V212.5L206.99 205L258.98 235.017L310.971 205L323.961 212.5Z" />
   </svg>
 );

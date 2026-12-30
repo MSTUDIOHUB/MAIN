@@ -6,17 +6,15 @@ import "./CapsuleControls.css";
 type ReviewVersion = Pick<PlanReviewActionRequest, "requestId" | "planRevision" | "artifactHash">;
 
 export default function PlanApprovalDialog<T extends ReviewVersion>({
-  request, markdown, language, initiallyCollaborating, canCollaborate = true, disabled, onClose, onApprove, children,
+  request, markdown, language, disabled, onClose, onApprove, children,
 }: {
   request: T;
   children: ReactNode;
   disabled?: boolean;
-  canCollaborate?: boolean;
   markdown: string;
   language: "zh" | "en";
   onClose: () => void;
-  initiallyCollaborating?: boolean;
-  onApprove: (request: T, collaborate: boolean) => Promise<boolean> | boolean | void;
+  onApprove: (request: T) => Promise<boolean> | boolean | void;
 }) {
   const zh = language === "zh";
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -26,7 +24,6 @@ export default function PlanApprovalDialog<T extends ReviewVersion>({
   const submitting = useRef(false);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [collaborate, setCollaborate] = useState(initiallyCollaborating === true);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -46,7 +43,7 @@ export default function PlanApprovalDialog<T extends ReviewVersion>({
     setPending(true);
     setFailed(false);
     try {
-      if (await onApprove(request, collaborate) === false) setFailed(true);
+      if (await onApprove(request) === false) setFailed(true);
       else onClose();
     } catch {
       setFailed(true);
@@ -92,14 +89,6 @@ export default function PlanApprovalDialog<T extends ReviewVersion>({
         </div>
         <footer className="capsule-actions">
           {failed && <p role="alert" className="capsule-error">{zh ? "未能确认此版计划，请重试。" : "Could not confirm this revision. Try again."}</p>}
-          {canCollaborate && <label className="capsule-consent"
-            title={zh ? "批准后由当前会话分配独立任务，逐项核对并写入。本批暂停子智能体。" :
-              "After approval this session assigns independent work and checks each change. Subagents pause for this batch."}>
-            <input type="checkbox" data-testid="plan-collaboration-checkbox" checked={collaborate}
-              disabled={disabled || pending} onChange={event => setCollaborate(event.currentTarget.checked)}
-              className="h-3.5 w-3.5 accent-[var(--accent)]" />
-            {zh ? "批准后开启多会话协作" : "Collaborate across sessions after approval"}
-          </label>}
           <div className="capsule-pair">
             <button ref={closeRef} type="button" disabled={pending} onClick={onClose}>{zh ? "稍后审阅" : "Review later"}</button>
             <button type="button" data-testid="plan-approve-button" disabled={disabled || pending || !markdown.trim()} className="theme-plan-primary" onClick={() => void confirm()}>

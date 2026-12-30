@@ -31,14 +31,14 @@ let ordinal = 0;
 const sessions = [];
 test.afterEach(() => { for (const session of sessions.splice(0)) discovery.clearUnlockedToolsForSession(session); fileReads.length = 0; shellChecks.length = 0; });
 
-function fixture(workspace, { objective = "Inspect the current service.", web = true, mcp = [], strategy = "execute", approvalRequiredCapabilities = [], capabilityRestrictions = [], mutableWorkspace = "/different-live-project", globalAccess = false } = {}) {
+function fixture(workspace, { objective = "Inspect the current service.", web = true, mcp = [], strategy = "execute", approvalRequiredCapabilities = [], capabilityRestrictions = [], mutableWorkspace = "/different-live-project", globalAccess = false, completionRequirement } = {}) {
   const sessionId = ++ordinal;
   const sessionKey = globalAccess ? `__MAIN_GLOBAL_CHAT__:${sessionId}` : `scope-availability-${sessionId}`;
   sessions.push(sessionKey);
   const turn = { workspaceKey: workspace || "__MAIN_GLOBAL_CHAT__", sessionKey, sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn" };
   const run = { sessionKey, sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
   let aggregate = runtime.transition(null, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "turn.admitted", sequence: 0, eventId: "admit", at: 1,
-    turn, strategy, approvalRequiredCapabilities, capabilityRestrictions, objective, acceptanceCriteria: [], constraints: [] });
+    turn, strategy, approvalRequiredCapabilities, capabilityRestrictions, objective, ...(completionRequirement && { completionRequirement }), acceptanceCriteria: [], constraints: [] });
   aggregate = runtime.transition(aggregate, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "run.started", sequence: 1, eventId: "start", at: 2, run, phase: "observing" });
   const command = { run, kind: "request_model", idempotencyKey: "model", phase: "observing", payload: { mode: strategy } };
   aggregate = runtime.transition(aggregate, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
@@ -146,6 +146,31 @@ test("a search miss does not direct a restricted model toward unavailable comman
   });
   assert.equal(JSON.parse(wire).matchedCount, 0);
   assert.doesNotMatch(wire, /run_command|write_file|提交计划/);
+});
+
+test("attachment-only delivery cannot borrow a live project or Full Access for commands or mutations", async () => {
+  const completionRequirement = { kind: "requested_operation", channel: "artifact" };
+  const withFile = fixture("", { completionRequirement });
+  assert.ok(withFile.selected().includes("read_file"), "explicit file inputs retain their normal read permissions");
+  for (const f of [fixture("", { globalAccess: true, completionRequirement }), fixture("/repo", { completionRequirement })]) {
+    const discoveryNames = auth.discoverableRuntimeV2ToolNames(f.ports, f.command.run.runId);
+    assert.ok(f.selected().includes("create_artifact"));
+    if (!f.ports.context.runWorkspace) {
+      assert.equal(discoveryNames.has("read_file"), false, "a Skill cannot authorize a local path");
+      const command = { ...f.command, kind: "execute_tool", payload: { toolName: "read_file" } };
+      const denied = await authorizeToolForCurrentTurn(f.ports, "read_file", { path: "/unrequested" }, { command, target: "/unrequested" });
+      assert.equal(denied.allowed, false);
+      assert.match(denied.reason, /load_skill/);
+    }
+    for (const name of ["write_file", "run_command", "create_skill", "main_new_session"]) {
+      assert.equal(discoveryNames.has(name), false, name);
+      const command = { ...f.command, kind: "execute_tool", payload: { toolName: name } };
+      const denied = await authorizeToolForCurrentTurn(f.ports, name, {}, { command, target: "unexpected" });
+      assert.equal(denied.allowed, false);
+    }
+  }
+  assert.deepEqual(shellChecks, []);
+  assert.equal(fixture("/repo", { strategy: "analyze" }).selected().includes("create_artifact"), false);
 });
 
 test("global catalog omits workspace-only built-ins using the frozen Run scope", () => {
@@ -308,6 +333,19 @@ test("a disposable directory never grants command or read authority", () => {
   for (const strategy of ["analyze", "chat"]) {
     assert.ok(!fixture("/fixture", { strategy }).selected().includes("run_isolated_test"));
   }
+});
+
+test("an accepted repair or investigation owns completion even when older command hints disagree", () => {
+  const { resolveRuntimeV2ObjectiveAdmission } = load("src/store/runtimeV2/submissionContext.ts");
+  const inspect = ["workspace_read", "command"];
+  const fix = [...inspect, "workspace_write"];
+  const resolve = (workType, capabilities, stale, kind) => resolveRuntimeV2ObjectiveAdmission({
+    runtimeRunIntent: "execute", effectiveCommandDirective: { kind }, requiredCapabilities: stale,
+    semanticIntent: { workType, requiredCapabilities: capabilities },
+  }, "Check output from project startup").completionRequirement;
+  assert.equal(resolve("investigate", inspect, fix, "file_modify").investigationOnly, true);
+  assert.equal(resolve("implement", fix, inspect, "shell").kind, "workspace_change");
+  assert.equal(resolve("investigate", fix, inspect, "shell").kind, "workspace_change");
 });
 
 test("investigationOnly execute omits and blocks workspace writes while keeping run_command and run_isolated_test", async () => {

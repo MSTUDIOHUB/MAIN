@@ -69,6 +69,7 @@ test("approved 23-target empty-dir manual plan completes with 1 Unity probe, 0 e
       acquireModelLane: async () => ({ markFirstToken() {}, reportFailure() {}, release() {}, setPressureHandler() {} }),
     },
     "../../lib/streaming": {
+      isLocalProfile: () => true,
       isStreamOutputLimited: () => false,
       streamChatCompletion: async (messages) => {
         modelCallCount += 1;

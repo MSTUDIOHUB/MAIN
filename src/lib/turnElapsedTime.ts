@@ -64,6 +64,7 @@ export function deriveTurnElapsedSeconds(input: {
   readonly isActive: boolean;
   readonly savedElapsedSeconds?: number;
   readonly sessionElapsedSeconds?: number;
+  readonly permissionWaitMs?: number;
 }): number {
   const persisted = Math.max(0, Number(input.savedElapsedSeconds) || 0);
   const liveSession = input.isActive
@@ -77,7 +78,7 @@ export function deriveTurnElapsedSeconds(input: {
   const eventElapsed = boundary > 0
     ? Math.max(
         0,
-        Math.floor((boundary - input.window.startedAt) / 1_000),
+        Math.floor((boundary - input.window.startedAt - (input.permissionWaitMs ?? 0)) / 1_000),
       )
     : 0;
   return Math.floor(Math.max(persisted, liveSession, eventElapsed));

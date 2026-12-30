@@ -4903,7 +4903,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -4934,6 +4934,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sysinfo",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

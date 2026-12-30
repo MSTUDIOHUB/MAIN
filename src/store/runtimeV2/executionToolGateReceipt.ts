@@ -1,8 +1,9 @@
 import { currentUnityEditorIssue } from "../../lib/runtime-v2/unityEditorIssue";
+import { FINITE_SHELL_ONLY, looksLongRunningShellCommand } from "../../lib/toolExecutionContract";
 import { executionQuestionPolicy } from "./executionQuestionPolicy";
 import { compactDebugString } from "../../lib/debugLog";
 import type { RuntimeV2Command, RuntimeV2EventDraft, RuntimeV2ExecutionValidationAuthority } from "../../lib/runtime-v2";
-import { authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
+import { authorizationFor, canSuggestManagedBrowser, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
 import { recordToolResultHistory, toolCompletionFor } from "./executionEvidence";
 import { interruptedRuntimeV2ShellBatchReceipt } from "./executionSequentialShellBatchReceipt";
 import type { RuntimeV2PlanToolAuthorizationResult } from "./executionPlanAuthorization";
@@ -20,6 +21,7 @@ import { reusableRuntimeV2ContractValidation, runtimeV2ContractSlotForCall, runt
 import { validateToolAgainstPhaseAndPlan } from "./executionAuthorization";
 import { resolveRuntimeV2ToolAuthorization } from "./executionExternalLocalRead";
 import { prepareRuntimeV2DirectDelete, prepareRuntimeV2Mutation } from "./executionMutationPreflight";
+import { sourceGateDiagnostic } from "./executionSourceDiagnostics";
 
 /** Resolve effect permissions in order. An exact delete can establish that
  * its target is already absent before requesting approval for a write. */
@@ -85,7 +87,7 @@ async function unavailableUnityEditorReceipt(input: Parameters<typeof resolveRun
     : `The Unity Editor for ${projectRoot} is ${closed ? "closed" : "unreachable"}. The live command was not executed. Continue independent checks. Use unity status without waiting to refresh after reconnecting.`;
   recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
   ports.logStoreEvent("runtime_v2_tool_execution_blocked", { turnId: command.run.turnId,
-    runId: command.run.runId, commandKind: command.kind, toolName, reasonCode: reason });
+    runId: command.run.runId, commandKey: command.idempotencyKey, commandKind: command.kind, toolName, reasonCode: reason });
   return toolCompletionFor(ports, command, toolName, args, target, content, "blocked",
     command.kind === "execute_validation" ? "not_executed" : "execution_failed", undefined, undefined, reason);
 }
@@ -178,6 +180,19 @@ export function runtimeV2ToolPreExecutionReceipt(input: {
       ? { ...receipt, evidence: [], failureKind: "not_executed", failureReasonCode: "turn_capability_restricted" }
       : receipt;
   }
+  // The native runner rejects persistent commands before starting a process.
+  // Keep the same capability boundary before approval and effect dispatch.
+  if (toolName === "run_command" && looksLongRunningShellCommand(args.command)) {
+    const reason = "shell_requires_managed_service";
+    const content = "TOOL_NOT_EXECUTED: " + FINITE_SHELL_ONLY + (canSuggestManagedBrowser(ports)
+      ? " For a local web check, use browser_evaluate (via tool_search if needed) with a verified loopback url, start_command and start_cwd. Inspect package scripts first. If a desktop launcher wraps Vite, use the frontend package's Vite script directly. Headless results cover only the web UI."
+      : "");
+    recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
+    ports.logStoreEvent("runtime_v2_tool_execution_blocked", { turnId: command.run.turnId,
+      runId: command.run.runId, commandKey: command.idempotencyKey, toolName, reason });
+    return toolCompletionFor(ports, command, toolName, args, target, content, "blocked", "not_executed",
+      undefined, undefined, reason);
+  }
   const contract = command.kind === "execute_validation" ? deriveRuntimeV2ExecutionContract(aggregate) : null;
   if (aggregate && contract) {
     const slot = runtimeV2ContractSlotForCall(contract, toolName, args, aggregate.turn.workspaceKey);
@@ -211,7 +226,7 @@ export function runtimeV2ToolPreExecutionReceipt(input: {
     : "Use the bound Unity Console reader for this workspace's Editor connection and compilation state. The runtime performs bounded checks when the Editor is busy.";
   recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
   ports.logStoreEvent("runtime_v2_tool_execution_blocked", { turnId: command.run.turnId,
-    runId: command.run.runId, commandKind: command.kind, toolName, reasonCode: reason });
+    runId: command.run.runId, commandKey: command.idempotencyKey, commandKind: command.kind, toolName, reasonCode: reason });
   const receipt = toolCompletionFor(ports, command, toolName, args, target, content,
     "blocked", "not_executed", undefined, undefined, reason);
   return receipt.type === "validation.completed" ? { ...receipt, evidence: [] } : receipt;
@@ -310,10 +325,12 @@ export function runtimeV2ToolAuthorizationRejectionReceipt(input: {
   ports.logStoreEvent("runtime_v2_tool_execution_blocked", {
     turnId: command.run.turnId,
     runId: command.run.runId,
+    commandKey: command.idempotencyKey,
     commandKind: command.kind,
     toolName,
     target: target || null,
     reason: rejection.reasonCode,
+    ...(rejection.missingSourceTargets?.length ? sourceGateDiagnostic(input, rejection.missingSourceTargets) : {}),
     detail: compactDebugString(rejection.reason || "", 320),
     ...(argSummary ? { argSummary } : {}),
   });

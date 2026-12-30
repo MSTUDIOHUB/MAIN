@@ -424,6 +424,30 @@ function inlinePythonBody(command: string): string | undefined {
   return body.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#[^\n]*/g, " ");
 }
 
+// Executable JavaScript tokens only. A printed example, comment or string
+// cannot supply a failure branch.
+function inlineJsBody(command: string): string | undefined {
+  const source = /^(?:node|bun)\s+(?:-e|--eval)\s+(?:"((?:\\.|[^"\\])*)"|'([^']*)')\s*$/s.exec(command);
+  if (!source) return;
+  const body = source[2] ?? source[1]!.replace(/\\"/g, '"');
+  return body.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, " ");
+}
+
+function conditionalExitCodes(condition: string, first: string, second: string): boolean {
+  const test = condition.trim();
+  if (!/[a-z_$]/i.test(test) || /^(?:true|false|null|undefined|NaN)$/i.test(test)) return false;
+  const codes = [Number(first), Number(second)];
+  return codes.includes(0) && codes.some(code => code > 0 && code <= 255);
+}
+
+function hasJsConditionalExit(body: string): boolean {
+  const exit = /(?:process|Deno)\.exit\s*\(\s*([^;()]+?)\s*\?\s*(\d+)\s*:\s*(\d+)\s*\)/.exec(body);
+  if (exit && conditionalExitCodes(exit[1]!, exit[2]!, exit[3]!)) return true;
+  const status = /\bprocess\.exitCode\s*=\s*([^;()]+?)\s*\?\s*(\d+)\s*:\s*(\d+)/.exec(body);
+  if (status && conditionalExitCodes(status[1]!, status[2]!, status[3]!)) return true;
+  return /\bif\b[\s\S]{1,4096}\bprocess\.exitCode\s*=\s*[1-9]\d{0,2}\b/.test(body);
+}
+
 function hasConditionalExit(body: string): boolean {
   // Only claim a conditional status. Even a correct exit convention says
   // nothing about which project files or behavior the condition tested.
@@ -436,7 +460,9 @@ function hasConditionalExit(body: string): boolean {
 
 function inlineHasDecidableFailureSemantics(command: string): boolean {
   if (!INLINE_INVOCATION_RE.test(command) || UNBOUNDED_INLINE_RE.test(command)) return false;
-  command = inlinePythonBody(command) ?? command;
+  const jsBody = inlineJsBody(command);
+  command = inlinePythonBody(command) ?? jsBody ?? command;
+  if (jsBody && hasJsConditionalExit(jsBody)) return true;
 
   // Language runtimes disagree on assertion syntax, but each accepted form
   // either invokes a real assertion or conditionally produces a non-zero/fail

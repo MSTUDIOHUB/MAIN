@@ -105,6 +105,19 @@ test("browser_evaluate with start_command goes through shell preflight, dual-sco
   assert.equal(onlyShell.allowed, false);
   assert.equal(onlyShell.approvalRequired, true);
 
+  // A persistent server is permitted only via the managed browser surface.
+  state.autoApproveToolScopes = ["shell", "browser_control"];
+  const frontend = { url: "http://localhost:1420/", start_cwd: "apps/desktop", start_command: "pnpm run dev" };
+  const managed = await authorizeToolForCurrentTurn(ports, "browser_evaluate", frontend, { ...scoped, target: frontend.url });
+  assert.equal(managed.allowed, true);
+  assert.deepEqual(calls.preflight.at(-1).options, { cwd: frontend.start_cwd });
+  await executeTool("browser_evaluate", frontend, "/repo", sessionKey, { shellPermissionApproval: managed.shellPermissionApproval });
+  const forwarded = calls.invoke.at(-1);
+  assert.equal(forwarded.name, "browser_evaluate");
+  assert.equal(forwarded.args.startCommand, frontend.start_command);
+  assert.equal(forwarded.args.startCwd, frontend.start_cwd);
+  assert.equal(forwarded.args.url, frontend.url);
+
   // Plain browser_evaluate without start_command skips shell preflight.
   const preflightCount = calls.preflight.length;
   state.autoApproveToolScopes = ["browser_control"];
@@ -114,11 +127,57 @@ test("browser_evaluate with start_command goes through shell preflight, dual-sco
 
   const approval = { requestDigest: "digest-1", command: args.start_command, scope: "once" };
   await executeTool("browser_evaluate", args, "/repo", sessionKey, { shellPermissionApproval: approval });
-  const ipcCall = calls.invoke.find((entry) => entry.name === "browser_evaluate");
+  const ipcCall = calls.invoke.at(-1);
   assert.equal(ipcCall?.args.startCommand, args.start_command);
   assert.equal(ipcCall?.args.startCwd, "apps/web");
   assert.equal(ipcCall?.args.readyTimeoutMs, 15000);
   assert.deepEqual(ipcCall?.args.permissionApproval, approval);
+});
+
+test("a refused launcher and fresh frontend manifest supply one Vite hint without assuming a port or native coverage", () => {
+  const { load } = makeLoader();
+  const { runtimeV2SelfVerificationGuidance: guidance } = load("src/store/runtimeV2/executionVerificationGuidance.ts");
+  const { ensureVersionedReadFileResultForModel: format } = load("src/lib/readFileWindow.ts");
+  const run = { sessionKey: "s", sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
+  const events = [];
+  const emit = (type, fields) => events.push({ type, run, sequence: events.length, ...fields });
+  const aggregate = { strategy: "execute", turn: { ...run, workspaceKey: "/repo" }, events, run: { identity: run } };
+  const hint = (overrides = {}) => guidance({ aggregate: structuredClone(aggregate), requestMode: "execute", managedBrowserAvailable: true,
+    toolNames: new Set(["tool_search", "run_command"]), obstacle: null, canReportValidation: false, ...overrides });
+  const read = (path, body) => {
+    const version = "sha256-" + "a".repeat(64);
+    const idempotencyKey = "read-" + events.length;
+    emit("command.scheduled", { command: { idempotencyKey, kind: "execute_tool", run,
+      payload: { toolName: "read_file", toolCallId: idempotencyKey, arguments: { path } } } });
+    emit("tool.completed", { idempotencyKey, status: "succeeded", presentation: { toolName: "read_file", target: path },
+      evidence: [{ kind: "source", target: path, version }],
+      modelContent: format(path, JSON.stringify({ scripts: { dev: body } }), version) });
+  };
+  emit("provider.responded", { result: { toolCalls: [] } });
+  emit("command.scheduled", { command: { idempotencyKey: "launch", kind: "execute_tool", run, payload: {
+    toolName: "run_command", arguments: { command: "pnpm dev", background: true } } } });
+  emit("tool.completed", { idempotencyKey: "launch", status: "blocked", failureReasonCode: "shell_requires_managed_service", evidence: [] });
+  assert.equal(hint(), "");
+  emit("provider.responded", { result: { toolCalls: [] } });
+  read("package.json", "pnpm --filter @example/desktop tauri dev");
+  read("unsafe/package.json", "vite && tool publish");
+  read("/outside/package.json", "vite");
+  assert.equal(hint(), "");
+  read("ui/client/package.json", "vite");
+  assert.match(hint(), /Vite.*browser_evaluate.*"start_cwd":"ui\/client".*"start_command":"pnpm run dev".*原生窗口/);
+  assert.doesNotMatch(hint(), /publish|tauri dev|1420|5173/);
+  assert.equal(hint({ managedBrowserAvailable: false }), "");
+  assert.equal(hint({ requestMode: "conclude" }), "");
+  assert.equal(hint({ toolNames: new Set(["run_command"]) }), "");
+  const lastRead = events.at(-1);
+  lastRead.evidence[0].version = "sha256-" + "b".repeat(64);
+  assert.equal(hint(), "");
+  lastRead.evidence[0].version = "sha256-" + "a".repeat(64);
+  emit("provider.responded", { result: { toolCalls: [] } });
+  read("unrelated/package.json", "tauri dev");
+  assert.equal(hint(), "");
+  read("ui/other/package.json", "vite");
+  assert.equal(hint(), "");
 });
 
 test("validation screenshots reach the next provider request (including alongside Unity Game View) and stay out of checkpoints", async () => {

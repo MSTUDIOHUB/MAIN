@@ -5,10 +5,11 @@ test.beforeEach(({ page }) => installCapsuleFixtureStartup(page));
 
 test("realistic plan prompt renders as narrative plus a folded process archive", async ({ page }) => {
   await page.goto("/?e2eScenario=opencode-transcript-display");
+  await page.waitForFunction(() => typeof (window as any).__CODELY_E2E__?.sendOpencodeTranscriptTestContent === "function");
 
   const prompt = "请进入 Plan 模式，检查这个 React/Tauri 项目的聊天工具显示结构，先理解项目结构再提出重构计划。";
   await page.evaluate((text) => {
-    return (window as any).__CODELY_E2E__?.sendOpencodeTranscriptTestContent?.(text);
+    return (window as any).__CODELY_E2E__.sendOpencodeTranscriptTestContent(text);
   }, prompt);
 
   await expect(page.getByText(prompt)).toBeVisible();
@@ -25,9 +26,7 @@ test("realistic plan prompt renders as narrative plus a folded process archive",
   const steps = page.getByTestId("turn-archive-step");
   await expect(steps).toHaveCount(2);
   await expect(steps.nth(0)).toContainText("项目骨架");
-  await steps.nth(0).getByTestId("turn-archive-step-toggle").click();
-
-  const readGroup = steps.nth(0).getByTestId("read-context-group");
+  const readGroup = steps.nth(0).getByTestId("turn-archive-step-toggle");
   await expect(readGroup).toContainText("已读取 4 项上下文");
   await expect(readGroup).toContainText("toolUiGrouping.ts");
   await expect(readGroup).toContainText("+1");

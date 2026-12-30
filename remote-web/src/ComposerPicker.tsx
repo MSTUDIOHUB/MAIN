@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
-import { IconAt, IconBook, IconCircleHelp, IconFile, IconFolder, IconGitBranch, IconNote } from "../../src/components/Icons";
+import { IconAt, IconBook, IconCanvas, IconCircleHelp, IconFile, IconFolder, IconNote } from "../../src/components/Icons";
 import { GRILL_ME_COMMAND, GRILL_ME_COMMAND_ALIASES } from "../../src/lib/grillMe";
 import { applyKnowledgePickerSelection, getKnowledgePickerSession } from "../../src/lib/knowledgePicker";
 import { getMainIntentShortcuts } from "../../src/lib/runIntent";
+import { VISUALIZE_COMMAND } from "../../src/lib/visualizeCommand";
 import type { RemoteSnapshotPayload, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./protocol";
 
 export type Request = (action: RemoteWorkbenchAction) => Promise<RemoteWorkbenchResult>;
 type Selection =
   | { type: "plan" }
-  | { type: "collaborate" }
   | { type: "interview" }
+  | { type: "visualize" }
   | { type: "file"; path: string }
   | { type: "knowledge"; kbId: string; indexRevision: string; name: string };
 type Choice = { label: string; detail?: string; action: Selection | { type: "folder"; path: string } };
@@ -54,16 +55,15 @@ export function useComposerPicker(
   const query = trigger?.query.toLowerCase() ?? "";
   const choices: Choice[] = token === "/" ? [] : loaded?.entries.filter(entry => entry.label.toLowerCase().includes(query)) ?? [];
   if (token === "/") {
-    if (plan && [plan.command.slice(1), ...plan.aliases].some(name => name.startsWith(query))) {
+    if (!workspace.global && plan && [plan.command.slice(1), ...plan.aliases].some(name => name.startsWith(query))) {
       choices.push({ label: plan.command, detail: plan.description, action: { type: "plan" } });
     }
-    if (trigger?.atStart && !snapshot.workspace.global && snapshot.sessions.some(s => s.active && s.collaboration && !s.collaboration.planning) &&
-        ["协作","collaborate","collab"].some(name => name.startsWith(query))) {
-      choices.push({ label: zh ? "/协作" : "/collaborate", detail: zh ? "由主会话分派和核对本批任务" : "Coordinate this batch across sessions",
-        action: { type: "collaborate" } });
-    }
-    if (trigger?.atStart && GRILL_ME_COMMAND_ALIASES.some(name => name.slice(1).startsWith(query))) {
+    if (trigger?.atStart && !workspace.global && GRILL_ME_COMMAND_ALIASES.some(name => name.slice(1).startsWith(query))) {
       choices.push({ label: GRILL_ME_COMMAND[language], detail: zh ? "先提问，澄清需求" : "Clarify requirements first", action: { type: "interview" } });
+    }
+    if (trigger?.atStart && Object.values(VISUALIZE_COMMAND).some(name => name.slice(1).startsWith(query))) {
+      choices.push({ label: VISUALIZE_COMMAND[language], detail: zh ? "在回复中生成交互图表或演示" : "Create an interactive chart or demo in chat",
+        action: { type: "visualize" } });
     }
   }
   const open = !!token && (token !== "/" || choices.length > 0);
@@ -107,8 +107,8 @@ export function useComposerPicker(
 
   function update(textarea: HTMLTextAreaElement) {
     const { value, selectionStart, selectionEnd } = textarea;
-    const next = !workspace.global && selectionStart === selectionEnd ? triggerAt(value, selectionStart) : undefined;
-    if (!next) return close();
+    const next = selectionStart === selectionEnd ? triggerAt(value, selectionStart) : undefined;
+    if (!next || (workspace.global && next.token !== "/")) return close();
     if (next.token !== token) setLoaded(undefined);
     if (next.start !== trigger?.start || next.token !== token) setDirectory(".");
     setTrigger({ ...next, request });
@@ -127,8 +127,9 @@ export function useComposerPicker(
       setIndex(0);
       setTrigger({ ...trigger, query: "", end: start + 1 });
     } else close();
-    const replacement = isFolder ? "@" : action.type === "interview" ? GRILL_ME_COMMAND[language] + " " : "";
-    const caret = start + replacement.length;
+    const command = action.type === "visualize" ? VISUALIZE_COMMAND[language] : action.type === "interview" ? GRILL_ME_COMMAND[language] : "";
+    const replacement = isFolder ? "@" : command && command + (/^\s/.test(field.value.slice(end)) ? "" : " ");
+    const caret = start + (command ? command.length + 1 : replacement.length);
     const nextValue = token === "#"
       ? applyKnowledgePickerSelection(field.value, end, { anchor: start, query: trigger.query })?.value
       : field.value.slice(0, start) + replacement + field.value.slice(end);
@@ -161,7 +162,8 @@ export function useComposerPicker(
     })}><IconFolder className="icon" />{zh ? "上一级" : "Parent folder"}</button>}
     {!choices.length && <p>{loaded?.error || (!loaded ? (zh ? "加载中…" : "Loading…") : (zh ? "无匹配项" : "No matches"))}</p>}
     {choices.map(({ label, detail, action }, i) => {
-      const Icon = action.type === "folder" ? IconFolder : action.type === "file" ? IconFile : action.type === "interview" ? IconCircleHelp : action.type === "collaborate" ? IconGitBranch : Label;
+      const Icon = action.type === "folder" ? IconFolder : action.type === "file" ? IconFile : action.type === "interview" ? IconCircleHelp
+        : action.type === "visualize" ? IconCanvas : Label;
       return <button role="option" id={"composer-option-" + i} aria-selected={i === index} key={i}
         onPointerDown={e => { if (e.pointerType === "mouse") e.preventDefault(); }}
         onClick={() => choose(action)}>

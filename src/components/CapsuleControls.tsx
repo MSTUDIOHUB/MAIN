@@ -61,7 +61,7 @@ function StopIcon() {
   return <IconStop className="size-4 fill-current" aria-hidden="true" />;
 }
 
-export function CapsuleStop({ language, onStop, choices, label, hint, disabled, testId }: {
+export function CapsuleStop({ language, onStop, choices, label, hint, disabled, testId, showLabel = false }: {
   language: Language;
   onStop?: Action;
   choices?: StopChoice[];
@@ -69,6 +69,7 @@ export function CapsuleStop({ language, onStop, choices, label, hint, disabled, 
   hint?: string;
   disabled?: boolean;
   testId?: string;
+  showLabel?: boolean;
 }) {
   const zh = language === "zh";
   const multiple = (choices?.length ?? 0) > 1;
@@ -159,7 +160,7 @@ export function CapsuleStop({ language, onStop, choices, label, hint, disabled, 
   if (!onStop && !choices?.length) return null;
   const error = failed && !disabled && <span role="alert" className="capsule-error">{zh ? "操作未完成，请重试。" : "Action failed. Please retry."}</span>;
   return <>
-    <button ref={trigger} type="button" data-action="stop" data-testid={testId}
+    <button ref={trigger} type="button" data-action="stop" data-labeled={showLabel || undefined} data-testid={testId}
       aria-label={name} aria-describedby={tip ? id : undefined}
       aria-haspopup={confirm ? "dialog" : undefined} aria-expanded={confirm ? open : undefined}
       disabled={disabled || pending}
@@ -175,7 +176,7 @@ export function CapsuleStop({ language, onStop, choices, label, hint, disabled, 
           setFailed(false);
           setOpen(true);
         } else void submit();
-      }}><StopIcon /></button>
+      }}><StopIcon />{showLabel && name}</button>
     {tip && !open && createPortal(<span ref={tooltip} id={id} className="capsule-tooltip" role="tooltip">{description}</span>, document.body)}
     {open && <CapsuleDialog title={name} onClose={() => { if (!pending) close(); }}>
       <p className="capsule-muted">{description}</p>
@@ -189,8 +190,8 @@ export function CapsuleStop({ language, onStop, choices, label, hint, disabled, 
       {error}
       <div className="capsule-actions">
         <button type="button" data-back disabled={pending} onClick={close}>{zh ? "返回" : "Back"}</button>
-        <button type="button" data-action="stop" data-testid="capsule-confirm-stop"
-          disabled={!action || disabled || pending} aria-label={choice?.label || name} onClick={() => void submit()}><StopIcon /></button>
+        <button type="button" data-action="stop" data-labeled={showLabel || undefined} data-testid="capsule-confirm-stop"
+          disabled={!action || disabled || pending} aria-label={choice?.label || name} onClick={() => void submit()}><StopIcon />{showLabel && (choice?.label || name)}</button>
       </div>
     </CapsuleDialog>}
     {!open && error}
@@ -241,7 +242,7 @@ export function ApprovalActions({
     : (zh ? "仅批准本次" : "Approve once");
   return <>
     {rememberRead && <p className="capsule-muted">{zh ? "批准后会记住工作区外的读取路径。" : "Approval remembers the external read path."}</p>}
-    {canAutoApprove && <div>
+    {canAutoApprove && <div className="approval-scope">
       <label className="capsule-consent">
         <input type="checkbox" checked={auto} disabled={disabled} data-testid="capsule-auto-review"
           onChange={event => setChecked(event.currentTarget.checked)} />
@@ -251,8 +252,8 @@ export function ApprovalActions({
         ? "提交后，本会话授权范围内的操作将自动获批。桌面控制、破坏性操作和指定操作仍需逐次批准。"
         : "After approval, eligible session actions are automatic. Desktop control, destructive actions and explicitly restricted calls still require approval each time."}</p>}
     </div>}
-    <div className="capsule-actions">
-      <CapsuleStop language={language} onStop={onStop} disabled={disabled} testId={execution ? undefined : "execution-capsule-tool-cancel-turn"}
+    <div className="capsule-actions approval-actions">
+      <CapsuleStop showLabel language={language} onStop={onStop} disabled={disabled} testId={execution ? undefined : "execution-capsule-tool-cancel-turn"}
         hint={execution ? (zh ? "结束本轮，不执行待确认的改动。" : "End this turn without making these changes.")
           : (zh ? "结束本轮，当前工具请求不会获批。" : "End this turn without approving this request.")} />
       <div className="capsule-pair">

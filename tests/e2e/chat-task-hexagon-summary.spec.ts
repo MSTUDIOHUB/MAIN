@@ -77,7 +77,9 @@ test("ChatArea folds process & updates, keeps hexagon tasks above full conclusio
   await expect(turn3Final).toContainText("最终结论完整直出");
   await expect(turn3.getByTestId("turn-summary-disclosure-toggle")).toHaveCount(0);
   await expect(turn3.locator(".turn-summary-collapsed-mask")).toHaveCount(0);
-  await expect(turn3.getByTestId("turn-changes-toggle")).toBeVisible();
+  const changes = turn3.getByTestId("turn-changes-card");
+  const changesToggle = changes.getByTestId("turn-changes-toggle");
+  await expect(changesToggle).toBeVisible();
 
   // Verify visual ordering: folded process bar -> retained task checklist -> unfolded final conclusion.
   const archiveBox = await turn3Archive.boundingBox();
@@ -96,6 +98,22 @@ test("ChatArea folds process & updates, keeps hexagon tasks above full conclusio
   await page.locator('[data-testid="chat-scroll-container"]').screenshot({
     path: testInfo.outputPath("chat-task-summary.png"), animations: "disabled",
   });
+
+  for (const width of [1280, 480]) {
+    await page.setViewportSize({ width, height: 860 });
+    const header = await turn3.getByTestId("turn-state-anchor").boundingBox();
+    expect(header).not.toBeNull();
+    for (const expanded of [false, true]) {
+      await expect(changesToggle).toHaveAttribute("aria-expanded", String(expanded));
+      for (const card of [turn3ArchiveToggle, turn3TaskCard, changes]) {
+        const box = await card.boundingBox();
+        expect(box).not.toBeNull();
+        expect(box!.x).toBeCloseTo(header!.x, 0);
+        expect(box!.x + box!.width).toBeCloseTo(header!.x + header!.width, 0);
+      }
+      await changesToggle.click();
+    }
+  }
 });
 
 test("partial reads and unedited files remain visible beside confirmed work in each theme", async ({ page }, testInfo) => {

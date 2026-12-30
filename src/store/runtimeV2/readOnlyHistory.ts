@@ -6,7 +6,7 @@ import { appendRuntimeV2AssistantToolCallHistory, appendRuntimeV2ProviderFeedbac
 import type { RuntimeV2LiveExecutionState } from "./executionTypes";
 import { runtimeV2ClarificationMessage } from "./clarificationHistory";
 import { projectPlanSkillGuidance } from "./planSkillGuidance";
-import { runtimeV2ChildHistoryRestorer } from "./executionSubagentHandoff";
+import { restoredSubagentReceipt, runtimeV2ChildHistoryRestorer } from "./executionSubagentHandoff";
 
 /** A replay adapter, not another history owner. No new evidence is minted. */
 export function restoreReadOnlyHistory(live: RuntimeV2LiveExecutionState, aggregate: TurnAggregateV1): void {
@@ -26,6 +26,9 @@ export function restoreReadOnlyHistory(live: RuntimeV2LiveExecutionState, aggreg
       else if (event.result.diagnostics.length) appendRuntimeV2ProviderFeedbackHistory(live, { visibleText: nativeAssistant ? undefined : event.result.visibleText, code: event.result.diagnostics.map((item) => item.code).join(","), feedback: event.result.diagnostics.map((item) => item.message).join("\n") });
       else if (!nativeAssistant && event.result.visibleText) live.messages.push({ role: "assistant", content: event.result.visibleText });
       live.latestProviderResult = event.result;
+    } else if (event.type === "command.completed" && event.status === "succeeded" && restoreChild) {
+      const pair = restoredSubagentReceipt(aggregate, commands.get(event.idempotencyKey));
+      if (pair) appendRuntimeV2ToolResultHistory(live, ...pair);
     } else if (event.type === "tool.completed") {
       const callId = String(commands.get(event.idempotencyKey)?.payload.toolCallId || "");
       appendRuntimeV2ToolResultHistory(live, callId, event.modelContent ?? JSON.stringify({ status: event.status, evidence: event.evidence, historicalContentUnavailable: true, instruction: "This old checkpoint did not retain the receipt body. Re-read if its content is needed; metadata alone does not support an answer." }));
@@ -81,6 +84,8 @@ export function referenceDuplicatePlanSourceReceipts(messages: readonly AgentMes
 export interface ReadOnlyHistoryCompactionState {
   readonly droppedCallIds: Set<string>;
   readonly truncatedBodies: Map<string, string>;
+  /** Last projection only. Never consulted when selecting or trimming messages. */
+  lastDisposition?: "under_budget" | "reused" | "compacted_budget";
 }
 
 export function createReadOnlyHistoryCompactionState(): ReadOnlyHistoryCompactionState {
@@ -112,6 +117,7 @@ export function boundReadOnlyHistory(messages: readonly AgentMessage[], input: {
   const budget = Math.max(0, input.contextLimit - input.reservedOutputTokens - estimateTokens(JSON.stringify(input.tools || [])));
   const measureMessages = input.measureMessages || estimateMessagesTokens;
   const stickyState = input.stickyState;
+  let reused = false;
   let result = messages.map((message) => ({ ...message }));
   if (stickyState) {
     if (stickyState.droppedCallIds.size > 0) {
@@ -123,12 +129,14 @@ export function boundReadOnlyHistory(messages: readonly AgentMessage[], input: {
         }
       }
       if (dropped.size > 0) {
+        reused = true;
         result = result.filter((item) => !dropped.has(item));
       }
     }
     if (stickyState.truncatedBodies.size > 0) {
       for (const item of result) {
         if (item.role === "tool" && item.tool_call_id && stickyState.truncatedBodies.has(item.tool_call_id)) {
+          reused = true;
           item.content = stickyState.truncatedBodies.get(item.tool_call_id)!;
         }
       }
@@ -139,7 +147,11 @@ export function boundReadOnlyHistory(messages: readonly AgentMessage[], input: {
     return input.compactSkillGuidance ? projectPlanSkillGuidance(receipts) : receipts;
   };
   const fits = () => measureMessages(projection()) <= budget;
-  if (fits()) return projection();
+  if (fits()) {
+    if (stickyState) stickyState.lastDisposition = reused ? "reused" : "under_budget";
+    return projection();
+  }
+  if (stickyState) stickyState.lastDisposition = "compacted_budget";
   const reclaimTarget = stickyState && budget >= 8_192 ? Math.floor(budget * 0.72) : budget;
   const fitsTarget = () => measureMessages(projection()) <= reclaimTarget;
   const dropGroup = (group: AgentMessage[]) => {

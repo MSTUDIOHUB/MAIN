@@ -307,6 +307,7 @@ test("desktop controller retries zero deliveries automatically and a reconnectin
     },
     "@tauri-apps/api/core": {
       async invoke(name, args) {
+        if (name === "remote_control_get_state") return { enabled: true, onlinePhoneIds: ["a", "b"] };
         if (name !== "remote_control_send_payload") return;
         const { targetPhoneId, payload } = args;
         if (targetPhoneId === "a" && ++attemptsA === 1) return 0;
@@ -339,7 +340,7 @@ test("desktop controller retries zero deliveries automatically and a reconnectin
   t.after(dispose);
   await tick(0);
   const online = (...onlinePhoneIds) => listeners.get("remote-control-presence")({ payload: { onlinePhoneIds } });
-  online("a", "b");
+  // An existing host may already have published presence before JS mounted.
   await tick(0);
   assert.equal(attemptsA, 1);
   assert.equal(sent.a.length, 0);
@@ -368,8 +369,7 @@ test("desktop controller retries zero deliveries automatically and a reconnectin
   online("b");
   await tick(1000);
   assert.equal(sent.b.length, count);
-  listeners.get("remote-control-status")({ payload: { enabled: true } });
-  online("b");
+  listeners.get("remote-control-status")({ payload: { enabled: true, onlinePhoneIds: ["b"] } });
   await tick(0);
   assert.equal(sent.b.at(-1).type, "snapshot");
   assert.deepEqual(sent.b.at(-1).blocks, []);

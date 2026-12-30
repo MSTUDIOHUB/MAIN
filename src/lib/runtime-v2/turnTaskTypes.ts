@@ -19,6 +19,9 @@ export interface RuntimeV2TurnTaskItem {
   readonly interrupted?: boolean;
   readonly kind?: "inspect" | "change" | "compile" | "verify";
   readonly targets?: readonly string[];
+  readonly depends_on?: readonly string[];
+  /** Derived for the current projection only. Never accepted from update_tasks. */
+  readonly dependencyState?: "blocked" | "read_only";
   readonly directories?: readonly string[];
   /** Declared explanation, never a completion receipt. */
   readonly reason?: string;

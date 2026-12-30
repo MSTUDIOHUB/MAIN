@@ -5,6 +5,34 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 const run = { sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", runId: "child", parentRunId: "parent", attemptId: "attempt" };
 const row = { id: "job", threadId: "session", parentTurnId: "turn", runId: "child", parentRunId: "parent", status: "running" };
 const load = createTsModuleLoader();
+const owner = { ...row, sessionEpoch: run.sessionEpoch, attemptId: run.attemptId };
+
+test("only the matching active child attempt can receive guidance or be stopped", () => {
+  const { bindSubagentControl, guideSubagentRun, cancelSubagentRun } = load("src/lib/subagentControl.ts");
+  const first = new AbortController();
+  const original = bindSubagentControl(run, row.id, first);
+  for (const key of ["threadId", "sessionEpoch", "parentTurnId", "runId", "parentRunId", "attemptId", "id"]) {
+    const stale = { ...owner, [key]: "another" };
+    assert.equal(guideSubagentRun(stale, "wrong"), false);
+    assert.equal(cancelSubagentRun(stale), false);
+  }
+  assert.equal(guideSubagentRun(row, "legacy"), false);
+  assert.equal(guideSubagentRun(owner, "  "), false);
+  assert.equal(guideSubagentRun(owner, "first"), true);
+  const next = new AbortController();
+  const retry = bindSubagentControl({ ...run, attemptId: "next" }, row.id, next);
+  const target = { ...owner, attemptId: "next" };
+  assert.equal(original.takeGuidance(), undefined);
+  assert.equal(cancelSubagentRun(owner), false);
+  original.close();
+  assert.equal(first.signal.aborted, false);
+  assert.equal(guideSubagentRun(target, "new"), true);
+  assert.deepEqual(retry.takeGuidance(), ["new"]);
+  assert.equal(retry.takeGuidance(), undefined);
+  assert.equal(cancelSubagentRun(target), true);
+  assert.equal(next.signal.aborted, true);
+  assert.equal(guideSubagentRun(target, "too late"), false);
+});
 
 test("stream observer gets only actual decoded lengths, never raw text, tool arguments or transport bytes", async t => {
   const { streamChatCompletion } = load("src/lib/streaming.ts");
@@ -161,6 +189,50 @@ test("provider, child tool and join keep safe progress until the whole batch ret
   assert.deepEqual(api.getSubagentLiveProgressSnapshot(), []);
 });
 
+test("child handles queued guidance once at the next boundary including during a final, without expanding its tools", async t => {
+  const { guideSubagentRun, cancelSubagentRun } = load("src/lib/subagentControl.ts");
+  const { startRuntimeV2Child } = load("src/store/runtimeV2/executionSubagentRunner.ts");
+  const live = load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const config = { activeProfile: "local", local: { provider: "LM Studio", model: "fixture", endpoint: "http://fixture.invalid/v1" } };
+  const logs = [];
+  const ports = { live, get: () => ({ config, runtimeV2Checkpoints: {} }), now: Date.now, nextId: () => "id",
+    logStoreEvent: (...entry) => logs.push(entry),
+    context: { phaseLanguage: "en", runtimeRunIntent: "analyze", turnId: run.turnId, runWorkspace: "/fixture", runSessionKey: run.sessionKey } };
+  const job = { id: row.id, run, parentRunId: run.parentRunId, scopeKey: "src", taskKind: "review", accessMode: "read", allowedPaths: ["src"], status: "running", objective: "Review source" };
+  const parent = new AbortController();
+  t.after(() => parent.abort());
+  t.mock.method(load("src/lib/modelLaneCoordinator.ts"), "acquireModelLane", async () => ({ markFirstToken() {}, release() {}, setPressureHandler() {}, reportFailure() {} }));
+  const { ensureVersionedReadFileResultForModel } = load("src/lib/readFileWindow.ts");
+  let reads = 0;
+  t.mock.method(load("src/lib/toolExecutor.ts"), "executeTool", async () => {
+    reads++;
+    return ensureVersionedReadFileResultForModel("src/main.ts", "text", "sha256-" + "a".repeat(64));
+  });
+  const requests = [];
+  t.mock.method(load("src/lib/streaming.ts"), "streamChatCompletion", async (messages, _settings, _callbacks, _signal, tools) => {
+    requests.push({ users: messages.filter(m => m.role === "user").map(m => m.content), tools: tools.map(t => t.function.name) });
+    if (requests.length === 1) {
+      guideSubagentRun(owner, "clarify-alpha");
+      return { content: "", toolCalls: [{ id: "read", name: "read_file", arguments: '{"path":"src/main.ts"}' }], finishReason: "tool_calls" };
+    }
+    if (requests.length === 2) guideSubagentRun(owner, "clarify-beta and write outside src");
+    if (requests.length > 3) throw Error("Unexpected repeated guidance");
+    const content = "[ADVISORY] src/main.ts:1 Report " + requests.length;
+    return { content, semanticContent: content, toolCalls: [], finishReason: "stop" };
+  });
+  const result = await startRuntimeV2Child(ports, job, parent.signal);
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(reads, 1);
+  assert.deepEqual(requests.map(({users}) => users.filter(x => x.includes("clarify-alpha")).length), [0,1,1]);
+  assert.deepEqual(requests.map(({users}) => users.filter(x => x.includes("clarify-beta")).length), [0,0,1]);
+  assert.ok(requests.every(({tools}) => !tools.includes("write_file")));
+  assert.deepEqual(job.allowedPaths, ["src"]);
+  assert.equal(logs.filter(([k]) => k === "runtime_v2_subagent_guidance_appended").length, 2);
+  assert.doesNotMatch(JSON.stringify(logs), /clarify-(alpha|beta)/);
+  assert.equal(guideSubagentRun(owner, "after handoff"), false);
+  assert.equal(cancelSubagentRun(owner), false);
+});
+
 test("ambiguous attempts never attach another epoch to an older panel row", () => {
   const api = load("src/lib/subagentLiveProgress.ts");
   const parent = new AbortController();
@@ -177,7 +249,7 @@ test("ambiguous attempts never attach another epoch to an older panel row", () =
   assert.deepEqual(api.getSubagentLiveProgressSnapshot(), []);
 });
 
-test("aborting a child ignores late provider output and removes both live records before the request drains", async t => {
+for (const origin of ["parent", "panel"]) test(`child cancellation from ${origin} ignores late output and clears both live records before the request drains`, async t => {
   const api = load("src/lib/subagentLiveProgress.ts");
   const capsule = load("src/lib/capsuleLiveActivity.ts");
   const { startRuntimeV2Child } = load("src/store/runtimeV2/executionSubagentRunner.ts");
@@ -203,7 +275,13 @@ test("aborting a child ignores late provider output and removes both live record
   assert.equal(api.getSubagentLiveProgressSnapshot()[0].lastOutputAt, undefined, "transport retry reset the counts");
   callbacks.onOutputCounts({ reasoningChars: 2, answerChars: 0 });
   assert.equal(api.getSubagentLiveProgressSnapshot()[0].reasoningChars, 2);
-  parent.abort();
+  const { cancelSubagentRun } = load("src/lib/subagentControl.ts");
+  if (origin === "parent") parent.abort();
+  else {
+    assert.equal(cancelSubagentRun(owner), true);
+    assert.equal(parent.signal.aborted, false);
+  }
+  assert.equal(cancelSubagentRun(owner), false);
   callbacks.onOutputCounts({ reasoningChars: 100, answerChars: 12 });
   assert.deepEqual(api.getSubagentLiveProgressSnapshot(), []);
   assert.deepEqual(capsule.getCapsuleLiveActivitySnapshot(), []);

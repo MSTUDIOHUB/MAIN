@@ -17,6 +17,7 @@ import {
   type ThemeVariantConfig,
   type ThemeVariantKind,
 } from "../lib/themePresets";
+import { MAX_SIDEBAR_FONT_SIZE, MIN_SIDEBAR_FONT_SIZE, normalizeSidebarFontSize } from "../lib/sidebarLayout";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { AUTO_CHAT_WIDTH_PERCENT, MIN_CHAT_WIDTH_PERCENT, normalizeChatWidth } from "../lib/chatLayout";
 
@@ -558,43 +559,37 @@ export default function AppearanceThemeSettings({
             </div>
           </div>
 
-          {/* Chat Font Size */}
-          <div className="settings-row is-responsive">
-            <div className="min-w-0">
-              <label htmlFor="chat-font-size" className="settings-label">{t.chatFontSize}</label>
-              <p className="settings-help">
-                {t.chatFontSizeDesc}
-              </p>
+          {[
+            { key: "chatFontSize", id: "chat-font-size", label: t.chatFontSize, description: t.chatFontSizeDesc,
+              value: Math.min(20, Math.max(10, Number(config.chatFontSize) || 13)), min: 10, max: 20 },
+            { key: "sidebarFontSize", id: "sidebar-font-size", label: t.sidebarFontSize, description: t.sidebarFontSizeDesc,
+              value: normalizeSidebarFontSize(config.sidebarFontSize), min: MIN_SIDEBAR_FONT_SIZE, max: MAX_SIDEBAR_FONT_SIZE },
+          ].map(({ key, id, label, description, value, min, max }) => (
+            <div key={id} className="settings-row is-responsive">
+              <div className="min-w-0">
+                <label htmlFor={id} className="settings-label">{label}</label>
+                <p className="settings-help">{description}</p>
+              </div>
+              <div className="settings-inline-select flex items-center gap-3">
+                <input
+                  id={id}
+                  data-testid={`${id}-slider`}
+                  type="range"
+                  min={min}
+                  max={max}
+                  step={1}
+                  value={value}
+                  aria-valuetext={`${value} px`}
+                  style={{ "--slider-progress": `${(value - min) * 100 / (max - min)}%` } as React.CSSProperties}
+                  onChange={event => setConfig({ [key]: event.currentTarget.valueAsNumber })}
+                  className="theme-slider min-w-0 flex-1 cursor-pointer"
+                />
+                <span data-testid={`${id}-badge`} className="shrink-0 font-mono text-xs font-semibold text-[var(--surface-text-strong)]">
+                  {value} px
+                </span>
+              </div>
             </div>
-            {(() => {
-              const fontSize = Math.min(20, Math.max(10, Number(config.chatFontSize ?? 13) || 13));
-              const sliderProgress = `${((fontSize - 10) / 10) * 100}%`;
-              return (
-                <div className="settings-inline-select flex items-center gap-3">
-                  <input
-                    id="chat-font-size"
-                    data-testid="chat-font-size-slider"
-                    type="range"
-                    min={10}
-                    max={20}
-                    step={1}
-                    value={fontSize}
-                    style={{ "--slider-progress": sliderProgress } as React.CSSProperties}
-                    onChange={(e) =>
-                      setConfig({ ...config, chatFontSize: parseInt(e.target.value, 10) })
-                    }
-                    className="theme-slider min-w-0 flex-1 cursor-pointer"
-                  />
-                  <span
-                    data-testid="chat-font-size-badge"
-                    className="shrink-0 font-mono text-xs font-semibold text-[var(--surface-text-strong)]"
-                  >
-                    {fontSize} px
-                  </span>
-                </div>
-              );
-            })()}
-          </div>
+          ))}
         </div>
       </section>
 

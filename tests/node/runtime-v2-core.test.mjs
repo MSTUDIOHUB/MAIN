@@ -4437,6 +4437,22 @@ test("failed tool effects remain consecutive provider no-progress decisions", ()
   );
 });
 
+test("a macOS wait cannot exhaust the recovery budget or reset failed action pressure", () => {
+  let state = providerResult(executeAggregate(), { toolCalls: [], diagnostics: [] });
+  const original = runtime.deriveRuntimeV2ProviderRecoveryWindow(state).startedAt;
+  state = providerResult(state, { diagnostics: [], toolCalls: [
+    { id: "probe", name: "run_command", arguments: { command: "tool status" } },
+  ] });
+  const pause = 1_511_998;
+  state = executePendingTool(state, { type: "tool.completed", status: "failed", failureKind: "execution_failed",
+    failureReasonCode: "command_exit_nonzero", evidence: [], systemPermissionWaitMs: pause, at: state.updatedAt + pause + 100 });
+  const restored = runtime.replayRuntimeV2Events(state.events);
+  const window = runtime.deriveRuntimeV2ProviderRecoveryWindow(restored);
+  assert.equal(window.startedAt, original + pause);
+  assert.equal(window.pressure.occurrence, 2);
+  assert.equal(runtime.runtimeV2ProviderRecoveryStallExpired(window, restored.updatedAt), false);
+});
+
 test("approval waiting is subtracted from recovery time and survives cold replay", () => {
   let state = providerResult(executeAggregate(), { toolCalls: [], diagnostics: [] });
   const original = runtime.deriveRuntimeV2ProviderRecoveryWindow(state).startedAt;

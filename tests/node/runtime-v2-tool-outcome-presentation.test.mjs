@@ -59,6 +59,25 @@ test("policy denial, failed attempt and successful output remain distinct", () =
   }
 });
 
+test("command issue summaries only use receipt facts, not command text or stderr", () => {
+  for (const [reason, output, zh, en] of [
+    ["command_exit_nonzero", 'exitCode: 1\nPartial preview.\nstderr:\nexitCode: 42', "退出码 1", "Exit code 1"],
+    ["command_exit_nonzero", '{"exitCode":6,"stderr":"private output"}', "退出码 6", "Exit code 6"],
+    ["command_exit_nonzero", '{"stderr":"exitCode: 9"}', "返回了非零退出码", "Non-zero exit code"],
+    ["command_timed_out", "exitCode: -1", "运行超时", "Timed out"],
+    ["scope_denied", "TOOL_BLOCKED", "超出授权范围", "Outside the allowed scope"],
+  ]) {
+    const { blocks, aggregate, completion } = fixture(reason === "scope_denied" ? "blocked" : "failed", reason, true, "run_command");
+    completion.presentation.message = output;
+    completion.presentation.target = "echo exitCode: 27 2>/dev/null";
+    for (const [language, expected] of [["zh", zh], ["en", en]]) {
+      const [row] = reconcile(blocks, aggregate, 3, language);
+      assert.equal(row.toolIssueSummary, expected);
+      assert.ok(row.diagnosticDetails.includes(output));
+    }
+  }
+});
+
 test("activity rows disclose invoked sources without labeling a blocked operation as invoked", () => {
   for (const [status, source, name] of [
     ["succeeded", "Unity CLI 已验证", "unity_compile_project"],

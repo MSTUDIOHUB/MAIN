@@ -37,12 +37,10 @@ export function effectiveRuntimeV2CompletionRequirement(aggregate: TurnAggregate
 }
 
 export function isInvestigationOnlyExecute(aggregate: TurnAggregateV1 | null | undefined): boolean {
-  const req = aggregate?.objective.completionRequirement;
+  if (aggregate?.strategy !== "execute" || aggregate.workPlan || aggregate.sealedWorkPlan) return false;
+  const req = aggregate.objective.completionRequirement;
   return Boolean(
-    aggregate?.strategy === "execute" &&
-    !aggregate.workPlan &&
-    !aggregate.sealedWorkPlan &&
-    (req?.kind === "open_workspace" || (req?.kind === "requested_operation" && req.channel !== "network")) &&
+    req && "investigationOnly" in req &&
     req.investigationOnly === true,
   );
 }

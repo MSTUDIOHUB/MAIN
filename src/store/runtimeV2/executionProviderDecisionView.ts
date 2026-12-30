@@ -13,8 +13,7 @@ import {
 import { runtimeDecisionAnchorIndices, type RuntimeV2DecisionViewAnchorOptions } from "./executionProviderAnchors";
 import {
   collectTranscriptToolGroups,
-  sourceTargetsOverlap,
-  transcriptSourceWindow,
+  transcriptSourceWindows,
 } from "./executionProviderSourceTranscript";
 import { deduplicatedSourceWindows, minimumSourceWindowCover } from "./executionProviderSourceCover";
 import { activeRuntimeV2SkillGuidanceWindows, runtimeV2EvictedSkillGuidanceNotice } from "./executionProviderSkillTranscript";
@@ -32,10 +31,14 @@ import {
   correctiveRecoverySourceWindows,
   hasUnmaterializedReplayInTail,
   partitionReplaySourcePriorities,
+  decisionSourcePriorities,
   transcriptToolGroupMessages,
 } from "./executionProviderDecisionSources";
 
-export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions;
+export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions & {
+  readonly workspace?: string;
+  readonly pendingTargetPaths?: readonly string[];
+};
 
 const EXECUTE_COMPACTION_HYSTERESIS_MIN_BUDGET = 8_192;
 const EXECUTE_COMPACTION_RECLAIM_RATIO = 0.72;
@@ -334,20 +337,16 @@ function projectRuntimeV2Decision(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
   options: RuntimeV2DecisionViewOptions & {
-    workspace?: string;
     retainFrontierReplays?: boolean;
     retainEarlierSources?: boolean;
     retainKnowledge?: boolean;
-    pendingTargetPaths?: readonly string[];
+    diagnosticSourceHints?: readonly { target: string; line: number }[];
   } = {},
 ) {
   const groups = collectTranscriptToolGroups(messages);
   const frontier = groups[groups.length - 1] || null;
   const sourceWindows = groups.flatMap((group) =>
-    group.calls.flatMap((call) => {
-      const source = transcriptSourceWindow(group, call, effects, options.workspace);
-      return source ? [source] : [];
-    })
+    group.calls.flatMap(call => transcriptSourceWindows(group, call, effects, options.workspace))
   );
   const { windows, replayRecoveryVersionsByPath, replayRecoveryOrderByPath } = activeSourceWindows(groups, effects, options.workspace);
   const frontierReplayedSources = frontier
@@ -362,8 +361,8 @@ function projectRuntimeV2Decision(
   const activeSources = minimumSourceWindowCover(
     deduplicatedSourceWindows([
       ...windows,
-      // A visible full body verified against a later write supplies that
-      // version even when the latest patch receipt contains only a delta.
+      // Include visible windows verified against the later write even
+      // when the write receipt itself supplies only a delta.
       ...sourceWindows.filter(source =>
         effects?.sourceReadVersionsByToolCallId.get(source.callId)?.laterWriteVersion === source.version
       ),
@@ -507,28 +506,12 @@ function projectRuntimeV2Decision(
       : []),
     ...(frontier?.calls || []).filter(call => !omittedFrontierReplayedCallIds.has(call.id)).map(call => call.id),
   ]);
-  // Earlier reads may still fit after removing obsolete searches and drafts.
-  // Keep the latest real versions on untouched paths behind the active work.
-  const pendingTargetCallIds = new Set<string>();
-  const spareIds = new Set<string>();
   const secondaryMessages = new Set<AgentMessage>();
   const expansions = new Map<AgentMessage[], AgentMessage[]>();
-  if (options.retainEarlierSources && effects) {
-    const latest = new Map([...effects.sourceReadVersionsByToolCallId.values()].map(item => [item.target, item.version]));
-    const changed = [...latestCommittedCallIdByTarget.keys()];
-    const current = new Set(activeSources.map(source => source.path));
-    const spare = sourceWindows.filter(source => !source.replayed && latest.get(source.path) === source.version &&
-      !current.has(source.path) && !changed.some(path => sourceTargetsOverlap(source.path, path)));
-    const pendingTargets = (options.pendingTargetPaths || []).map((target) => target.trim()).filter(Boolean);
-    for (const source of minimumSourceWindowCover(spare)) {
-      if (pendingTargets.length > 0 && pendingTargets.some((target) => sourceTargetsOverlap(source.path, target))) {
-        selectedCallIds.add(source.callId);
-        pendingTargetCallIds.add(source.callId);
-      } else {
-        spareIds.add(source.callId);
-      }
-    }
-  }
+  const { pendingTargetCallIds, spareIds, diagnosticIds, focusedSources, continuationIds } = decisionSourcePriorities({
+    options, effects, sourceWindows, activeSources, latestCommittedCallIdByTarget,
+  });
+  for (const id of pendingTargetCallIds) selectedCallIds.add(id);
   const compactSourceByCallId = new Map(
     sourceWindows
       .filter((source) =>
@@ -590,6 +573,20 @@ function projectRuntimeV2Decision(
     correctiveRecoveryCallIds,
     promoteAllActive: Boolean(options.pruneStaleExamplesForAlternativeRecovery),
   });
+  // A hard limit alone doesn't help if lower-priority groups consume
+  // the space first. Rank the failure receipt before the source it cites.
+  for (const id of hardBudgetToolCallIds) {
+    priorityToolCallIds.add(id);
+    priorityOrderByToolCallId.set(id, Number.MAX_SAFE_INTEGER);
+  }
+  for (const id of diagnosticIds) priorityToolCallIds.add(id);
+  for (const id of continuationIds) reclaimPriorityToolCallIds.add(id);
+  // Budget one recent verified window per target before retaining extra
+  // pages of the same file. Keep the latest write when the body was evicted.
+  for (const { callId, order, pending } of focusedSources) {
+    reclaimPriorityToolCallIds.add(callId);
+    if (pending && !priorityToolCallIds.has(callId)) priorityOrderByToolCallId.set(callId, messages.length + order);
+  }
   return {
     messages: orderedParts.flatMap(part => part.messages),
     priorityToolCallIds,
@@ -622,6 +619,7 @@ export function boundRuntimeV2ProviderConversation(
     readonly pruneStaleExamplesForAlternativeRecovery?: boolean;
     readonly stickyState?: ExecuteHistoryCompactionState;
     readonly pendingTargetPaths?: readonly string[];
+    readonly diagnosticSourceHints?: readonly { target: string; line: number }[];
     readonly workspace?: string;
     readonly measureMessages?: (messages: AgentMessage[]) => number;
   },
@@ -654,7 +652,13 @@ export function boundRuntimeV2ProviderConversation(
   const prunedFastMessages = options.pruneStaleExamplesForAlternativeRecovery
     ? pruneAlternativeRecoveryStaleExamplesAndFeedback(fastMessages)
     : fastMessages;
-  if (!options.preferWorkset && measureMessages([...prunedFastMessages]) <= inputBudget) {
+  // A compacted session whose prefix was invalidated must re-compact. Falling
+  // back to the uncompacted history only because it fits would rewrite the
+  // whole prefix and sit at the budget edge.
+  const retainStickyCompaction = Boolean(
+    hasPriorSticky && stickyState && canonicalMessages.length >= stickyState.canonicalLength,
+  );
+  if (!options.preferWorkset && !retainStickyCompaction && measureMessages([...prunedFastMessages]) <= inputBudget) {
     if (stickyState) {
       if (stickyState.canonicalLength > 0) resetExecuteCompactionState(stickyState);
       stickyState.lastDisposition = "under_budget";

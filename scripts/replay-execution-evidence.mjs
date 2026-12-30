@@ -1,5 +1,8 @@
 // Local, read-only replay. No provider dispatch, shell execution or checkpoint write.
-// node scripts/replay-execution-evidence.mjs --run RUN_ID [--log FILE --db FILE] [--verify]
+// node scripts/replay-execution-evidence.mjs --run RUN_ID [--log FILE --db FILE] [--verify] [--progress | --verify-progress] [--verify-source-reuse] [--verify-log]
+import { verifyRuntimeDiagnostics } from "./replay-runtime-diagnostics.mjs";
+import { replayExecutionProgress } from "./replay-execution-progress.mjs";
+import { replaySourceReuse } from "./replay-source-reuse.mjs";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -8,24 +11,34 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { parseAgentRuntimeLog } from "./analyze-agent-runtime-log.mjs";
 import { createTsModuleLoader } from "../tests/node/tsModuleLoader.mjs";
 
-const { values: { run, log, db, verify } } = parseArgs({ options: {
+const { values: { run, log, db, verify, progress, "verify-progress": verifyProgress, "verify-source-reuse": verifySourceReuse,
+  "verify-log": verifyLog } } = parseArgs({ options: {
   run: { type: "string" }, verify: { type: "boolean" },
+  progress: { type: "boolean" }, "verify-progress": { type: "boolean" },
+  "verify-source-reuse": { type: "boolean" },
+  "verify-log": { type: "boolean" },
   log: { type: "string", default: join(homedir(), "Library/Logs/com.localagent.ide/main-debug.log") },
   db: { type: "string", default: join(homedir(), "Library/Application Support/com.localagent.ide/sessions/session-store.sqlite3") },
 } });
 if (!run) throw Error("Specify --run RUN_ID and optionally --log FILE --db FILE.");
-const rows = parseAgentRuntimeLog(readFileSync(log, "utf8")).filter(r => r.payload.runId === run);
+const text = readFileSync(log, "utf8");
+const rows = parseAgentRuntimeLog(text).filter(r => r.payload.runId === run);
 const turns = new Set(rows.map(r => r.payload.turnId).filter(Boolean));
 if (turns.size !== 1) throw Error("Expected exactly one matching turn in the log.");
 const [turnId] = turns;
 const store = new DatabaseSync(db, { readOnly: true });
 let saved;
+let feedbackBlocks = [];
 try {
   for (const row of store.prepare("SELECT snapshot_json FROM session_snapshots WHERE instr(snapshot_json, ?) > 0").iterate(turnId)) {
-    const cp = JSON.parse(row.snapshot_json).runtimeSnapshot?.runtimeV2Checkpoints?.[turnId];
+    const runtime = JSON.parse(row.snapshot_json).runtimeSnapshot;
+    const cp = runtime?.runtimeV2Checkpoints?.[turnId];
     if (!cp?.events?.some(e => e.run?.runId === run)) continue;
     if (saved) throw Error("Ambiguous checkpoint.");
     saved = cp;
+    if ((progress || verifyProgress || verifyLog) && Array.isArray(runtime.taskFlow)) {
+      feedbackBlocks = runtime.taskFlow.filter(block => block.turnId === turnId);
+    }
   }
 } finally { store.close(); }
 const load = createTsModuleLoader();
@@ -170,6 +183,12 @@ if (pending.size) throw Error("Incomplete tool history.");
 const peak = numbers => Math.max(0, ...numbers.map(n => n ?? 0));
 const tasks = lib("turnTasks").deriveRuntimeV2TurnTasks(aggregate);
 const report = {
+  ...(verifySourceReuse ? { sourceReuse: await replaySourceReuse({
+    rows, events, aggregate, requests, commands, tools, load, lib, port, replay,
+  }) } : {}),
+  ...(progress || verifyProgress ? { progress: replayExecutionProgress({
+    rows, events, aggregate, requests, feedbackBlocks, load, lib, port, replay, verify: verifyProgress,
+  }) } : {}),
   run, logRecords: rows.length, events: events.length, decisions: requests.length, toolReceipts: tools.length, validations: events.filter(e => e.type === "validation.completed" && e.run.runId === run).length,
   inconclusive: inconclusive.map(e => e.sequence), inconclusiveCountedAsProgress: inconclusive.filter(e => novel.has(e.sequence)).length,
   originalDuplicateBlocksForInconclusive: duplicates.length,
@@ -182,6 +201,9 @@ const report = {
   reproductions: lib("commandReproduction").commandReproductions(aggregate).map(({ target, ...item }) => item),
   checklist: tasks.map(({ status, reasonCode }) => ({ status, reasonCode })), changes, gates,
 };
+if (verifyLog) report.log = await verifyRuntimeDiagnostics(text, report, {
+  events, aggregate, requests, commands, tools, feedbackBlocks, load, lib, port, replay, verify: verifyProgress,
+});
 console.log(JSON.stringify(report, null, 2));
 if (verify && (!gates.length || report.stillMarkedCompleted || report.inconclusiveCountedAsProgress ||
     gates.some(g => g.originalReceipts.withheldReason !== g.withheld || g.reclassifiedReceipts.withheldReason ||

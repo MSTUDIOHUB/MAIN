@@ -17,6 +17,7 @@ import {
 } from "../../lib/runtime-v2";
 import { createRuntimeV2ProjectionPort } from "./projectionPort";
 import { buildRuntimeV2TerminalViewPublication } from "./terminalViewPublication";
+import type { PendingPermissionWait } from "../../lib/runtime-v2/turnTiming";
 
 /** Prepare Stop in isolation, using the same controller and presentation
  * contracts as ordinary execution. The caller persists and publishes the
@@ -33,6 +34,7 @@ export async function projectRuntimeV2CanceledTurn<
   message: string;
   nextTaskId: () => number;
   nowMs: () => number;
+  canceledPermissionWait?: PendingPermissionWait;
   log?: (event: string, data?: Record<string, unknown>) => void;
 }): Promise<CanceledTurnProjectionResult<TState> | null> {
   const source = input.state as TState & Record<string, any>;
@@ -150,7 +152,8 @@ export async function projectRuntimeV2CanceledTurn<
       nextId: (scope) => `${scope}-${globalThis.crypto.randomUUID()}`,
       nextIdempotencyKey: ({ run: owner, kind }) => `${owner.runId}:cancel:${kind}`,
     },
-  }, { aggregate: checkpoint.aggregate, revision: checkpoint.revision });
+  }, { aggregate: checkpoint.aggregate, revision: checkpoint.revision },
+  { canceledPermissionWait: input.canceledPermissionWait });
   const alreadyClosed = !!checkpoint.aggregate.terminalOutcome || !!existingEmergency;
   let outcome: RuntimeV2TerminalOutcome | null = null;
   try {

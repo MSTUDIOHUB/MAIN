@@ -30,7 +30,7 @@ export interface RuntimeV2ExecutionAuthorization {
 }
 
 export interface RuntimeV2ChildResult {
-  readonly reasonCode?: "output_truncated" | "reasoning_timeout";
+  readonly reasonCode?: "output_truncated" | "reasoning_timeout" | "reasoning_repetition";
   readonly resourceInterruption?: "memory" | "provider_capacity";
   readonly resourceInterruptionReason?: RuntimeV2SubagentResourceReason;
   readonly job: RuntimeV2SubagentJob;
@@ -89,8 +89,6 @@ export type RuntimeV2ProviderActionWindow =
   | "closed_recovery";
 
 export interface RuntimeV2LiveExecutionState {
-  sessionDraftsByCall?: Map<string, import("../../lib/sessionCollaboration").SessionDraft>;
-  memberTransportFailure?: { reason: string; finalMarkdown: string };
   /** Keep dispatched actions on their parent decision's budget, even if a
    * concurrent child starts a new decision with a larger context. */
   parentDecisionBudget?: import("../../lib/runtimeContextBudget").RuntimeContextBudget | null;
@@ -163,6 +161,10 @@ export interface RuntimeV2LiveExecutionState {
   /** A different owner, action phase, model, guidance or protocol starts
    * fresh. Never record endpoint identity in durable events. */
   reasoningObservationScope?: string;
+  reasoningCost?: import("./executionReasoningCost").ReasoningCost;
+  reasoningSample?: import("./executionReasoningCost").ReasoningSample;
+  /** Process-local exponential moving average of observed local decode speed (tokens/s). */
+  observedLocalDecodeTokensPerSec?: number;
   /** Consecutive reasoning-only output truncations in this scope. */
   consecutiveReasoningTruncations: number;
   /** Latest non-empty tool schema array sent during execute/validate so
@@ -192,6 +194,8 @@ export interface RuntimeV2LiveExecutionState {
 }
 
 export interface RuntimeV2ExecutionPortsInput {
+  /** Call-local, never persisted. Only used for the unsent suffix of a read batch. */
+  readonly pendingReadHistory?: Array<() => void>;
   readonly recordUserWait?: (commandKey: string, requestId: string, waiting: boolean) => Promise<void>;
   readonly get: StoreGet;
   readonly set?: StoreSet;
@@ -201,6 +205,10 @@ export interface RuntimeV2ExecutionPortsInput {
   readonly now: () => number;
   /** Optional caller-owned hard boundary. Ordinary Execute leaves it unset. */
   readonly lifecycleDeadlineAt?: number;
+  readonly planningReview?: {
+    readonly revisionTargetPaths?: readonly string[];
+    readonly planningHasExecutableChoice: boolean;
+  };
   readonly logStoreEvent: (event: string, data?: Record<string, unknown>) => void;
 }
 

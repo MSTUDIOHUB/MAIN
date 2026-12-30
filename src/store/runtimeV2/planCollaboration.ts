@@ -10,6 +10,12 @@ import {
   type RuntimeV2RunIdentity,
   type WorkPlanRuntimeEvidence,
 } from "../../lib/runtime-v2";
+import {
+  runtimeV2InheritedSubagentAdvice,
+  runtimeV2SubagentHandoffRequiresChildCitations,
+} from "../../lib/runtime-v2/subagentHandoff";
+import { runtimeV2ParentEvidenceLabel } from "../../lib/runtime-v2/subagentReport";
+import { subagentDispatchCapacity } from "../../lib/runtime-v2/automaticSubagents";
 import { resolveFreshSubagentCapacityPolicy } from "../../lib/subagents";
 import { createRuntimeV2SchedulerPort } from "./executionSchedulerPort";
 import { runtimeV2SubagentFindingLabel } from "./executionSubagentHandoff";
@@ -22,7 +28,6 @@ import { PlanLedger } from "./planLedger";
 import type { RuntimeV2PlanLog } from "./planEvidencePort";
 import type { RuntimeV2PlanRunnerInput } from "./planRunnerTypes";
 import { deriveProactiveCollaboration } from "./proactiveSubagents";
-import { collaborationRole } from "./sessionCollaborationTools";
 import { hasExecutablePlanChoice } from "./planQuestionTool";
 
 type PlanToolCall =
@@ -82,6 +87,11 @@ export function createRuntimeV2PlanCollaboration(input: {
     nextId: (scope: string) => input.ledger.nextId(scope),
     now: Date.now,
     lifecycleDeadlineAt: collaborationDeadlineAt,
+    get planningReview() {
+      const aggregate = input.ledger.snapshot();
+      return { revisionTargetPaths: input.revisionTargetPaths,
+        planningHasExecutableChoice: !!aggregate && hasExecutablePlanChoice(aggregate) };
+    },
     logStoreEvent: input.logStoreEvent,
   };
   const scheduler = createRuntimeV2SchedulerPort(ports);
@@ -95,20 +105,26 @@ export function createRuntimeV2PlanCollaboration(input: {
         event.status !== "completed" ||
         !event.report
       ) continue;
-      const job = aggregate.subagents.find((entry) => entry.id === event.jobId);
-      const proposed = job?.proactiveKey && job.sourceToolCallId;
-      const delivery = aggregate.events.find(item => item.type === "subagent.handoff_delivered" && item.jobId === event.jobId);
+      const job = aggregate.subagents.find((entry) => entry.id === event.jobId && entry.parentRunId === event.run.runId);
+      if (!job) continue;
+      const requiresCitations = runtimeV2SubagentHandoffRequiresChildCitations(job);
+      const delivery = aggregate.events.find(item => item.type === "subagent.handoff_delivered" &&
+        item.sequence > event.sequence && item.run.runId === event.run.runId && item.jobId === event.jobId);
       const handoff = delivery?.type === "subagent.handoff_delivered" ? delivery : undefined;
       const deliveredIds = new Set(handoff?.evidenceIds);
-      if (proposed && !deliveredIds.size) continue;
-      const evidence = proposed ? event.evidence.filter(item => deliveredIds.has(item.id)) : event.evidence;
+      // Parent-only findings remain advice. They cannot establish child facts,
+      // satisfy an evidence requirement or acquire a child citation prefix.
+      const advice = requiresCitations && handoff
+        ? runtimeV2InheritedSubagentAdvice(aggregate, job, event) : [];
+      if (requiresCitations && !deliveredIds.size && !advice.length) continue;
+      const evidence = requiresCitations ? event.evidence.filter(item => deliveredIds.has(item.id)) : event.evidence;
       const evidenceIds = [...new Set(
         evidence.map(item => item.id),
       )];
       const citedStatements = new Map<string, string[]>();
       const findingContext: string[] = [];
       for (const [index, finding] of event.report.findings.entries()) {
-        const ids = proposed ? finding.evidenceIds.filter(id => deliveredIds.has(id)) : finding.evidenceIds;
+        const ids = requiresCitations ? finding.evidenceIds.filter(id => deliveredIds.has(id)) : finding.evidenceIds;
         if (!ids.length) continue;
         const label = runtimeV2SubagentFindingLabel(handoff?.citationPrefix, index, ids, deliveredIds);
         findingContext.push(`Finding: ${label}${finding.statement} (evidence: ${ids.join(", ")})`);
@@ -121,11 +137,12 @@ export function createRuntimeV2PlanCollaboration(input: {
       upsertRuntimeV2ContextAnchor(live, {
         key: `child:${event.jobId}`,
         content: [
-          `Scope: ${job?.scopeKey || "recovered planning child"} (${job?.allowedPaths.join(", ") || "bounded read scope"})`,
+          `Scope: ${job.scopeKey} (${job.allowedPaths.join(", ")})`,
           "Status: completed",
           `Evidence ids: ${evidenceIds.join(", ") || "none"}`,
-          ...(proposed ? [] : [`Report: ${event.report.summary}`]),
+          ...(requiresCitations ? [] : [`Report: ${event.report.summary}`]),
           ...findingContext,
+          ...advice.map(item => `Advice from parent evidence (${item.evidenceIds.map(runtimeV2ParentEvidenceLabel).join(", ")}): ${item.statement}`),
           "Use full evidence IDs in changes[].basis. Short finding references are for prose only.",
         ].filter(Boolean).join("\n"),
       });
@@ -145,7 +162,7 @@ export function createRuntimeV2PlanCollaboration(input: {
         }
         if (!input.evidenceContents.has(item.id)) {
           input.evidenceContents.set(item.id, [
-            ...(proposed ? [] : [`Child report: ${event.report.summary}`]),
+            ...(requiresCitations ? [] : [`Child report: ${event.report.summary}`]),
             ...[...new Set(statements)].map((statement) =>
               `Finding: ${statement}`
             ),
@@ -221,10 +238,8 @@ export function createRuntimeV2PlanCollaboration(input: {
         aggregate.subagentRequirement ??
         input.runner.context.turnInputContextSignals?.subagentRequirement ??
         "optional";
-      const sessions = !!collaborationRole(ports);
-      const effectivePreference = sessions ? "forbidden" : requirement === "required" ? "allowed" : preference;
-      const collaborationAllowed = !sessions && (requirement === "required" ||
-        preference === "allowed" || preference === "preferred");
+      const effectivePreference = requirement === "required" ? "allowed" : preference;
+      const collaborationAllowed = effectivePreference === "allowed" || effectivePreference === "preferred";
       const subagentPolicy = collaborationAllowed
         ? await resolveFreshSubagentCapacityPolicy(input.runner.get().config)
         : {
@@ -232,18 +247,18 @@ export function createRuntimeV2PlanCollaboration(input: {
             subagentCapacityReason: undefined,
             modelRequestMode: "serialized" as const,
           };
+      const capacity = subagentDispatchCapacity(subagentPolicy, effectivePreference, requirement);
       const settledJobIds = [...live.childTelemetry].filter(([, telemetry]) => telemetry.closedAt !== null).map(([id]) => id);
       const decision = {
         subagentPreference: effectivePreference,
-        subagentCapacity: subagentPolicy.maxActiveRequests,
+        subagentCapacity: capacity,
         subagentCapacityReason: subagentPolicy.subagentCapacityReason,
         subagentRequestMode: subagentPolicy.modelRequestMode,
         proactiveCollaboration: deriveProactiveCollaboration({ state: aggregate, preference: effectivePreference,
-          capacity: subagentPolicy.maxActiveRequests, requestMode: subagentPolicy.modelRequestMode,
+          capacity, requestMode: subagentPolicy.modelRequestMode,
           baseline: input.runner.context.projectBaselineContext, workspace: input.runner.context.runWorkspace,
           language: input.runner.context.phaseLanguage, lifecycleDeadlineAt: collaborationDeadlineAt,
-          revisionTargetPaths: input.revisionTargetPaths,
-          planningHasExecutableChoice: hasExecutablePlanChoice(aggregate), now: ports.now() }),
+          ...ports.planningReview, now: ports.now() }),
         settledSubagentJobIds: settledJobIds,
         settledProactiveJobIds: settledJobIds,
       } as const;
@@ -263,7 +278,7 @@ export function createRuntimeV2PlanCollaboration(input: {
             ? payload.remainingSubagentCapacity
             : 0,
           collaborationAllowed,
-          collaborationRequired: !sessions && requirement === "required",
+          collaborationRequired: requirement === "required",
           collaborationRequirementMet: requirementMet,
         },
       };
@@ -300,7 +315,8 @@ export function createRuntimeV2PlanCollaboration(input: {
       if (!aggregate || input.runner.context.abortCtrl.signal.aborted ||
           aggregate.pendingToolCalls.length || aggregate.scheduledCommands.length) return false;
       const command = decideNextCommands(aggregate, (await collaboration.current()).decision)[0];
-      if (command?.kind !== "join_subagents") return false;
+      if (command?.kind !== "join_subagents" &&
+          !(command?.kind === "schedule_subagents" && command.payload.automaticReviewKey)) return false;
       await executeSchedulerCommand(command);
       return true;
     },

@@ -101,7 +101,7 @@ turn.completed(outcome)
 
 ## 子智能体协作
 
-偏好开启时，模型可以直接完成线性任务，也可把独立调查、评审或验证交给子任务。用户明确要求或禁止委派时遵守本轮选择。前置调研、范围明确的审查与暂存写入需要的依据不同。查看 [协作决策](../src/lib/runtime-v2/collaborationDecision.ts)、[模型并发](../src/lib/modelLaneCoordinator.ts) 与 [执行端](../src/store/runtimeV2/executionSubagentRunner.ts)。
+开启「子智能体」后，MAIN 在正常决策点检查可并行的工作，按范围和实时容量发起子任务。没有独立工作时主会话继续执行。用户明确要求或禁止委派时遵守本轮选择。见[自动调度与日志](SESSION_COLLABORATION.md)、[模型并发](../src/lib/modelLaneCoordinator.ts)和[执行端](../src/store/runtimeV2/executionSubagentRunner.ts)。
 
 - `explore`、`review`、`validate` 保持只读。任务有独立目标、范围和证据。父线程可在等待期间继续其他工作。
 - `implement/write` 只在获准的确切文件与操作范围内暂存。相关依据可来自实施约定、修正授权或获批计划。子任务持有写范围时限制重叠写入。父线程在 [汇合](../src/store/runtimeV2/executionSubagentJoin.ts) 时复核归属、全批版本、权限、审批和语法，再顺序提交。中途 I/O 故障可能只提交一部分。重启时先核对已有回执和磁盘状态。
@@ -109,6 +109,6 @@ turn.completed(outcome)
 
 ## UI 投影
 
-ChatArea 展示被接纳的进展和唯一最终答复，Capsule 根据当前活动和回执展示状态。工具调用没有新说明时，旧说明留在反馈历史中。[任务清单](../src/lib/runtime-v2/turnTasks.ts)可来自 `update_tasks`、实施约定或获批计划。没有父任务清单时，也可显示当前 Run 中由模型委派的子任务。已写入与已验收分开。历史尝试可以失败，最终状态只看最新有效结果。
+ChatArea 展示被接纳的进展和唯一最终答复，Capsule 根据当前活动和回执展示状态。工具调用没有新说明时，旧说明留在反馈历史中。[任务清单](../src/lib/runtime-v2/turnTasks.ts)可来自 `update_tasks`、实施约定或获批计划。没有父任务清单时，也可显示当前 Run 中实际派发的子任务。已写入与已验收分开。历史尝试可以失败，最终状态只看最新有效结果。
 
 排查界面与实际结果不一致时，先比较同一 Turn 的原始事件、恢复后的 aggregate、兼容事件及渲染结果。用 [恢复代码](../src/store/runtimeV2/restoreCompletedTranscript.ts) 核对缺失或重复的最终消息。不要用助手中的“完成”字样、其他回合的相似文字或当前焦点猜测状态。

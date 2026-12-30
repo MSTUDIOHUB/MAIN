@@ -19,6 +19,7 @@ export function getToolTarget(name: string, args: Record<string, unknown>): stri
       (args.collaboration_task_ids as string) || "all subagents";
     case "cancel_subagent": return (args.subagent_id as string) ||
       (args.collaboration_task_id as string) || "subagent";
+    case "create_artifact": return typeof args.name === "string" ? args.name.slice(0, 120) : "";
     case "load_skill": return args.operation === "list"
       ? `Skills: ${(args.query as string) || (args.cursor as string) || "catalog"}`
       : args.resource
@@ -61,7 +62,7 @@ export function getToolTarget(name: string, args: Record<string, unknown>): stri
     case "read_workspace_session": return args.session_id != null ? `session #${args.session_id}` : "workspace session";
     case "search_workspace_sessions": return String(args.query || "workspace sessions");
     case "monitor_workspace_sessions": return String(args.session_ids || "workspace sessions");
-    case "create_skill": return `${String(args.name || "skill").trim() || "skill"} (${String(args.scope || "workspace").trim() || "workspace"})`;
+    case "create_skill": return args.github_repository ? `GitHub · ${String(args.github_repository)} (${String(args.github_branch || "global")})` : `${String(args.name || "skill").trim() || "skill"} (${String(args.scope || "workspace").trim() || "workspace"})`;
     case "create_workspace_session": return String(args.title || "workspace session");
     case "send_workspace_session_message": return args.session_id != null ? `session #${args.session_id}` : "workspace session";
     case "cancel_workspace_session": return args.session_id != null ? `session #${args.session_id}` : "workspace session";

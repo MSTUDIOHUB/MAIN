@@ -28,6 +28,7 @@ export const UNITY_OFFICIAL_MCP_CONSOLE_TOOL = "unity_official_mcp_console";
 export const UNITY_GAME_VIEW_TOOL = "capture_unity_game_view";
 export const ENABLE_UNITY_OFFICIAL_MCP_TOOL = "enable_unity_official_mcp";
 export const CREATE_SKILL_TOOL_NAME = "create_skill";
+export const CREATE_ARTIFACT_TOOL_NAME = "create_artifact";
 export const WORKSPACE_SESSION_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
   "inspect_main",
   "list_workspace_sessions",
@@ -87,13 +88,20 @@ export const RUNTIME_V2_SOURCE_READ_TOOL_NAMES = new Set([
   ...RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES,
 ]);
 
+/** A conversation-only deliverable can use admitted sources but never grants
+ * a project write, external operation, script or shell. */
+export function supportsChatArtifact(name: string, hasSource: boolean) {
+  return name === CREATE_ARTIFACT_TOOL_NAME || name === "ask_user_questions" || name === "update_tasks" ||
+    RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) || (hasSource && RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(name)) ||
+    RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES.has(name) || RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name);
+}
+
 export function isRuntimeV2WorkspaceReadToolName(toolName: string): boolean {
   return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(toolName);
 }
 
 export function isRuntimeV2ReadOnlyToolName(toolName: string): boolean {
-  if (toolName === "prepare_session_change") return true;
   return toolName === "read_command_output" || toolName === "wait_command_job" || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(toolName) ||

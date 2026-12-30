@@ -8,29 +8,28 @@ import { executeBackgroundRunCommand, executeWaitCommandJob } from "./executionC
 import { handleRuntimeV2ToolExecutionFailure } from "./executionToolFailure";
 import { captureCommandFailure, commandReceiptLimit, executeCommandLookup } from "./executionCommandDiagnostics";
 import { executeIsolatedTest } from "./executionIsolatedTest";
-import { sha256Hex } from "../../lib/sha256";
+import { createChatArtifact, type ChatArtifact } from "../../lib/chatArtifact";
+import { CREATE_ARTIFACT_TOOL_NAME } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { withToolPresentation } from "./executionEvidence";
 import { knowledgeSearchTraceFields } from "../../lib/knowledgeReferences";
 import {
   runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions, runtimeV2KnowledgeMayFetch,
 } from "./executionCapabilityRestrictions";
+import { canOverlapRead, replayReservedRead } from "./executionReadPort";
 import { withRuntimeV2ModelReceipt, runtimeV2ToolModelContent } from "./readOnlyToolReceipt";
 import { isReadOnlyContext, readOnlyNetworkPolicy, runtimeV2WebToolOptions } from "./readOnlyPolicy";
 import { getToolTarget } from "../../lib/toolTarget";
-import { ensureVersionedReadFileResultForModel, extractReadFileWindowMetadata } from "../../lib/readFileWindow";
+import { ensureVersionedReadFileResultForModel } from "../../lib/readFileWindow";
 import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
-import { isSourceNavigationResult, parseSourceNavigationReceipt, sourceReadIntent } from "../../lib/sourceNavigation";
+import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
-import { COORDINATE_SESSIONS, PREPARE_SESSION_CHANGE } from "../../lib/sessionCollaboration";
-import { prepareSessionChange, recordSessionWrite } from "./sessionWork";
-import { coordinateSessions } from "./sessionCoordinator";
-import { RESERVED_READ_RECEIPT_UNAVAILABLE } from "../../lib/runtime-v2/toolReceipt";
 import {
   executeUpdateTurnTasksReceiptJson,
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   type RuntimeV2ExecutionValidationAuthority,
   type ToolPort,
+  type RuntimeV2EventDraft,
 } from "../../lib/runtime-v2";
 import { executeResolveReviewFindingReceiptJson } from "./executionPlanAuthorization";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, isMainSelfControlToolName, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL, UNITY_GAME_VIEW_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
@@ -40,7 +39,6 @@ import {
   RUNTIME_V2_VALIDATION_TOOL_NAMES,
   aggregateForCurrentTurn,
   authorizationFor,
-  deriveRuntimeV2ProviderEffectFacts,
   toolResultStatusForCompletion,
   nextEvidenceId,
   resolveRuntimeV2AdmittedReadWindowChars,
@@ -59,7 +57,6 @@ import {
   type RuntimeV2ToolDeadlineBoundary,
 } from "./executionToolDeadline";
 import { collectRuntimeV2WorkspaceObservation } from "./executionObservation";
-import { runtimeV2ProviderReusableReadReceipt, runtimeV2ProviderToolCallIdentity } from "./providerToolSurface";
 import { runtimeV2MutationFailureContextTarget } from "./correctiveMutationPolicy";
 import { applyRuntimeV2PostWriteSourceReceipt } from "./executionMutationRejection";
 import {
@@ -86,7 +83,24 @@ import { preflightRuntimeV2ContractValidators } from "./executionValidationComma
 import { buildCommandLogDiagnostics } from "./executionCommandLog";
 
 export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
+  const direct = createDirectToolPort(ports);
   return withRuntimeV2ModelReceipt(ports, {
+    canOverlapRead: command => canOverlapRead(ports, command),
+    async execute(request) {
+      if (!request.earlierRead) return direct.execute(request);
+      const pendingReadHistory: Array<() => void> = [];
+      try {
+        return await createDirectToolPort({ ...ports, pendingReadHistory }).execute(request);
+      } finally {
+        await request.earlierRead;
+        if (!request.signal.aborted) for (const publish of pendingReadHistory) publish();
+      }
+    },
+  });
+}
+
+function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
+  return {
     async execute({ command, signal }) {
       signal.throwIfAborted();
       const budget = ports.live.parentDecisionBudget;
@@ -192,46 +206,14 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
       if (toolName === WAIT_COMMAND_JOB) {
         return executeWaitCommandJob({ input, command, args, parallelReadCount, admittedReadWindowChars, signal, activity, deadline });
       }
-      const receiptDigest = command.payload.reusedReadReceiptDigest;
-      const cachedSourceReceipt = cachedReceipt ?? (typeof receiptDigest === "string"
-        ? runtimeV2ProviderReusableReadReceipt(
-            { id: toolCallId, name: toolName, arguments: args },
-            input.live.messages,
-            deriveRuntimeV2ProviderEffectFacts(aggregateForCurrentTurn(input)),
-          )
-        : null);
-      if (typeof receiptDigest === "string" &&
-          (!cachedSourceReceipt || sha256Hex(cachedSourceReceipt) !== receiptDigest)) {
-        const message = "ACTION_NOT_EXECUTED: The reserved read receipt could not be restored. Request a focused read if this source is still needed.";
-        recordToolResultHistory({ ports: input, command, toolName, target, status: "blocked", content: message });
-        return toolCompletionFor(
-          input, command, toolName, args, target, message, "blocked", "not_executed",
-          undefined, undefined, RESERVED_READ_RECEIPT_UNAVAILABLE,
-        );
-      }
-      if (cachedSourceReceipt) {
-        const replayedActionIdentity = runtimeV2ProviderToolCallIdentity({ name: toolName, arguments: args });
-        const navigation = parseSourceNavigationReceipt(cachedSourceReceipt);
-        const replayed = navigation && !receiptDigest
-          ? runtimeV2ToolModelContent(input, toolName, navigation, { parallelReadCount, maxWindowChars: admittedReadWindowChars })
-          : cachedSourceReceipt;
-        recordToolResultHistory({ ports: input, command, toolName, target, status: "succeeded", content: replayed });
-        const replayedVersion = extractReadFileWindowMetadata(cachedSourceReceipt)?.contentVersion || null;
-        input.logStoreEvent("runtime_v2_source_receipt_replayed", {
-          turnId: command.run.turnId, runId: command.run.runId, toolName, target: target || null,
-          sourceVersion: replayedVersion, actionIdentity: replayedActionIdentity,
-        });
-        const replayCompletion = toolCompletionFor(
-          input, command, toolName, args, target, navigation ?? replayed, "succeeded", undefined, replayedVersion || undefined,
-        );
-        return replayCompletion.type === "tool.completed"
-          ? {
-              ...replayCompletion,
-              evidence: [],
-              receiptOrigin: "replayed",
-            }
-          : replayCompletion;
-      }
+      const replay = replayReservedRead({
+        input, command, toolName, toolCallId, args, target, cachedReceipt, parallelReadCount, admittedReadWindowChars,
+      });
+      if (replay) return replay;
+      let systemPermissionWaitMs = 0;
+      const timed = (receipt: RuntimeV2EventDraft): RuntimeV2EventDraft =>
+        systemPermissionWaitMs && (receipt.type === "tool.completed" || receipt.type === "validation.completed")
+          ? { ...receipt, systemPermissionWaitMs } : receipt;
       try {
         const nativeRoot = resolveRuntimeV2ToolNativeRoot(input, command, toolName);
         const toolExecutionOptions: ToolExecutionOptions = {
@@ -311,22 +293,32 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         let postPlayModeConsole: RuntimeV2PipelineConsoleSample | undefined;
         let commandStartedAtMs = ioStartedAt;
         let imageBaseline: CommandImageBaseline | undefined;
+        let artifact: ChatArtifact | undefined;
         const rawOutput =
           recordedContract
             ? recordedContract.modelContent
             : toolName === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME
               ? executeResolveReviewFindingReceiptJson(aggregateForCurrentTurn(input), executionArgs)
               : toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME
-                ? executeUpdateTurnTasksReceiptJson(executionArgs)
+                ? executeUpdateTurnTasksReceiptJson(executionArgs, { workspaceRoot: input.context.runWorkspace || undefined })
                 : await executeRuntimeV2ToolWithDeadline({
                 toolName,
                 toolTimeoutMs: commandTimeout ? commandTimeout + 3_000 : undefined,
                 activity: activity(toolName, target),
                 logStoreEvent: input.logStoreEvent,
+                onPermissionWait: ms => { systemPermissionWaitMs = ms; },
                 ...deadline(toolName),
                 task: async (deadlineUnixMs, commandPermissionWatch) => {
-                  if (toolName === COORDINATE_SESSIONS) return coordinateSessions(input, command, executionArgs, signal);
-                  if (toolName === PREPARE_SESSION_CHANGE) return prepareSessionChange(input, command, executionArgs, signal);
+                  if (toolName === CREATE_ARTIFACT_TOOL_NAME) {
+                    try {
+                      const created = createChatArtifact(executionArgs);
+                      artifact = created.artifact;
+                      return created.receipt;
+                    } catch (error) {
+                      const detail = String(error instanceof Error ? error.message : error).slice(0, 240);
+                      return { success: false, error: "Invalid attachment. " + detail + " Correct the input and try again." };
+                    }
+                  }
                   if (toolName === UNITY_GAME_VIEW_TOOL && runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "built_in")
                     return captureRuntimeV2UnityGameView(input, command, executionArgs, signal);
                   if (toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL)
@@ -422,6 +414,9 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           outcome.status, outcome.failureKind, sourceVersion, diffPreview, outcome.failureReasonCode,
         ), toolName, content, input.context.phaseLanguage, !!connectorTool?.observation, failure);
         if (finishObservation) completion = await finishObservation(completion, nativeCommand);
+        if (artifact && completion.type === "tool.completed" && completion.status === "succeeded" && completion.presentation) {
+          completion = { ...completion, presentation: { ...completion.presentation, artifact } };
+        }
         if (completion.type === "tool.completed" && completion.status === "succeeded" &&
             isMainSelfControlToolName(toolName) && runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "built_in") {
           completion = { ...completion, ...mainToolReceipts(toolName, executionArgs, rawOutput) };
@@ -461,10 +456,6 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           status: semanticStatus,
           mutatedTargets: completion.type === "tool.completed" ? completion.evidence.filter((e) => e.kind === "mutation").map((e) => e.target) : [],
         });
-        if (completion.type === "tool.completed" && completion.effectKind === "workspace_change" &&
-            semanticStatus === "succeeded" && isWorkspaceMutationToolName(toolName)) {
-          recordSessionWrite(input, completion.evidence.filter(e => e.kind === "mutation" && e.version).map(e => e.target));
-        }
         const postWrite = applyRuntimeV2PostWriteSourceReceipt({
           toolName, completion, diffPreview, aggregate: aggregateForCurrentTurn(input),
           replaceText: typeof args.replace_text === "string" ? args.replace_text : typeof args.new_text === "string" ? args.new_text : "",
@@ -481,7 +472,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         }
         const scope = completion.type === "validation.completed" ? completion.commandScope : undefined;
         const inspection = completion.type === "tool.completed" ? completion.commandObservation : undefined;
-        const guidance = commandFeedback(input, command, completion);
+        const guidance = commandFeedback(input, command, completion, nativeCommand);
         recordToolResultHistory({
           ports: input,
           command,
@@ -536,10 +527,10 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           sessionKey: command.run.sessionKey, commandKey: command.idempotencyKey,
           logStoreEvent: input.logStoreEvent,
         });
-        return completion;
+        return timed(completion);
       } catch (error) {
-        return handleRuntimeV2ToolExecutionFailure({ input, command, toolName, args, target, failureContextTarget, playMode, signal, error });
+        return timed(await handleRuntimeV2ToolExecutionFailure({ input, command, toolName, args, target, failureContextTarget, playMode, signal, error }));
       }
     },
-  });
+  };
 }

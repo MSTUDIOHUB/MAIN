@@ -414,13 +414,13 @@ test("commands bind the Session generation and the exact live Run attempt; repea
   assert.equal(stops, 1);
 });
 
-test("collaboration controls use current project identity, deduplicate changes and never cache transcript previews", async () => {
+test("archived collaboration controls reject creation and continue to bind previews to the exact session", async () => {
   const target = { workspaceKey: "/repo", sessionKey: "/repo:1", sessionEpoch: "epoch" };
   let state = makeBaseState({currentWorkspace:"/repo", currentSessionKey:target.sessionKey, sessionTarget:target});
   const accepted = [], calls = [];
   const bridge = new RemoteCommandBridge({
     getState: () => state,
-    collaborate: async cmd => {
+    collaborationArchive: async cmd => {
       calls.push(cmd.action);
       return cmd.action === "preview" ? {ok:true,preview:{report:"current " + calls.length}} : {ok:true};
     },
@@ -429,23 +429,27 @@ test("collaboration controls use current project identity, deduplicate changes a
   });
   const send = command => bridge.handleCommand("phone", command);
   const start = {type:"session_collaboration", target, commandId:"start", action:"enable"};
-  await Promise.all([send(start),send(start)]);
-  assert.deepEqual(calls,["enable"]);
+  for (const action of ["enable", "resume", "member_permission"]) {
+    assert.equal((await send({...start,commandId:action,action})).code,"unsupported_command");
+  }
+  assert.deepEqual(calls,[]);
   const view = {...start, commandId:"preview", action:"preview", memberId:2, memberEpoch:"m", batchId:"b", full:true};
+  assert.equal((await send(view)).preview.report,"current 1");
   assert.equal((await send(view)).preview.report,"current 2");
-  assert.equal((await send(view)).preview.report,"current 3");
   const instruction = {type:"send_instruction",commandId:"new",target,text:"update settings",
     preferSubagents:true, sessionCollaboration:true};
   assert.equal((await send(instruction)).ok,true);
-  assert.equal(accepted[0].preferSubagents,false);
-  assert.equal(accepted[0].sessionCollaboration,true);
-  for (const conflict of [{ explicitIntent: "plan" }, { text: "/计划 update settings" }]) {
-    const response = await send({ ...instruction, ...conflict, commandId: "mixed-" + JSON.stringify(conflict) });
-    assert.equal(response.code, "plan_collaboration_conflict");
+  for (const plan of [{ explicitIntent: "plan" }, { text: "/计划 update settings" }]) {
+    const response = await send({ ...instruction, ...plan, commandId: "mixed-" + JSON.stringify(plan) });
+    assert.equal(response.ok, true);
   }
-  assert.equal(accepted.length, 1);
+  assert.equal(accepted.length, 3);
+  for (const input of accepted) {
+    assert.equal(input.preferSubagents,true);
+    assert.equal(input.sessionCollaboration,undefined);
+  }
   state = {...state,sessionTarget:{...target,sessionEpoch:"recreated"}};
   assert.equal((await send(view)).ok,false);
   assert.equal((await send({...start,commandId:"old",action:"resume"})).ok,false);
-  assert.deepEqual(calls,["enable","preview","preview"]);
+  assert.deepEqual(calls,["preview","preview"]);
 });

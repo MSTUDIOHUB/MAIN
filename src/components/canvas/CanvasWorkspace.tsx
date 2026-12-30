@@ -29,6 +29,12 @@ import { resolveWorkspaceFileDrag, WORKSPACE_FILE_MIME } from "../../lib/workspa
 import CanvasAnswerView from "./CanvasAnswerView";
 import CanvasAnswerNavigation from "./CanvasAnswerNavigation";
 import ComputeNodeCard from "./ComputeNodeCard";
+import { isHouseView } from "../../lib/canvasModelNodes";
+import { ModelCard } from "./model/ModelCard";
+import { ModelProvider, ModelDock, type ModelDialog } from "./model/ModelContext";
+import { ModelEditor } from "./model/ModelEditor";
+import { ModelNext, ModelStart } from "./model/ModelPalette";
+import { modelCardSize, type PositionModel } from "../../lib/canvasModelEdit";
 import ComputePalette, { EditComputeNode } from "./ComputePalette";
 import { evaluateCanvas, isLocalNode, localNames, type LocalFrame, type LocalNode, type LocalGraph } from "../../lib/canvasCompute";
 import { appendExperiment, defaultLocalNode, expandedRouteIds, expandedStructureIds, importLabel, readImpact, readStructure, reviewTemplate } from "../../lib/canvasExperiments";
@@ -61,13 +67,13 @@ import {
   registerStdioMcpServers, type MCPServer, type MCPTool,
 } from "../../lib/mcpClient";
 import {
-  IconCalculate, IconRelations, IconStructure, IconCanvas, IconCheck, IconChevronDown, IconClose, IconConversation, IconEdit, IconExpand, IconExternalLink, IconFile, IconFileCode, IconFolder,
+  IconCalculate, IconCube, IconRelations, IconStructure, IconCanvas, IconCheck, IconChevronDown, IconClose, IconConversation, IconEdit, IconExpand, IconExternalLink, IconFile, IconFileCode, IconFolder,
   IconFileTable, IconFileText, IconGlobe, IconImageIcon, IconPlus, IconRefresh, IconSave,
   IconStop, IconTool, IconTrash, IconConnector, IconMinus, IconNote, IconPan, IconPaperclip, IconTableGrid,
 } from "../Icons";
 import MarkdownRenderer from "../MarkdownRenderer";
 import { useEffectiveThemeMode } from "../useThemePalette";
-import AssetNodeCard, { formatAssetBytes, loadCachedAssetContent } from "./AssetNodeCard";
+import AssetNodeCard, { CanvasAssetImage, formatAssetBytes, loadCachedAssetContent } from "./AssetNodeCard";
 import CanvasContextMenu, {
   type CanvasContextMenuAction, type CanvasContextMenuTarget,
 } from "./CanvasContextMenu";
@@ -790,6 +796,7 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
   const actions = useContext(CardActions);
   if (!actions) return null;
   const { node } = data;
+  if (node.kind === "model3d") return <ModelCard node={node} selected={selected} />;
 
   if (node.kind === "table") {
     return (
@@ -911,7 +918,8 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
 
 const nodeTypes = { "canvas-card": FlowCard };
 
-function CanvasDialog({ title, copy, onClose, wide, children }: {
+function CanvasDialog({ title, copy, onClose, wide, children, variant }: {
+  variant?: "model" | "editor";
   title: string;
   copy: Copy;
   onClose: () => void;
@@ -931,6 +939,7 @@ function CanvasDialog({ title, copy, onClose, wide, children }: {
     <dialog
       ref={ref}
       className={wide ? "canvas-dialog canvas-dialog-wide" : "canvas-dialog"}
+      data-variant={variant}
       aria-labelledby={headingId}
       onCancel={event => { event.preventDefault(); onClose(); }}
       onClick={event => { if (event.target === event.currentTarget) onClose(); }}
@@ -1510,7 +1519,7 @@ function AssetPreviewDialog({ node, initialContent, copy, onClose }: {
     <CanvasDialog title={node.title} copy={copy} onClose={onClose} wide>
       <div className="canvas-preview-modal-body">
         {node.assetKind === "image" && content?.dataUrl ? (
-          <img src={content.dataUrl} alt={node.title} className="canvas-preview-modal-img" />
+          <CanvasAssetImage node={node} dataUrl={content.dataUrl} expanded />
         ) : (
           <pre className="canvas-preview-modal-text">
             {content?.text || node.previewText || copy.emptyMarkdown}
@@ -1588,6 +1597,7 @@ function defaultCardWidthFor(kind: CanvasNode["kind"]): number | undefined {
 }
 
 function getCanvasNodeSize(node: CanvasNode): CardSize {
+  if (node.kind === "model3d") return modelCardSize(node);
   const defaultWidth = defaultCardWidthFor(node.kind) ?? CARD_WIDTH;
   const defaultHeight =
     node.kind === "table"
@@ -1649,6 +1659,8 @@ function placeCard(
   }
   return position;
 }
+
+const placeModel: PositionModel = (nodes, node) => placeCard(nodes, node, 1, 0, modelCardSize(node));
 
 function CanvasStatus({ boardName, copy, saving, error, draftLabel, onOpenLibrary }: {
   draftLabel?: string;
@@ -1783,6 +1795,7 @@ function CanvasSurface({
   boardRef.current = board;
 
   const [modal, setModal] = useState<Modal | null>(null);
+  const [modelDialog, setModelDialog] = useState<ModelDialog>();
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [handMode, setHandMode] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -1849,6 +1862,7 @@ function CanvasSurface({
   }, [board.viewport, getViewport, setViewport]);
 
   const kindLabel = useCallback((kind: CanvasNode["kind"]) => {
+    if (kind === "model3d") return language === "zh" ? "3D 建模" : "3D modeling";
     if (kind === "note") return copy.note;
     if (kind === "file") return copy.file;
     if (kind === "table") return copy.table;
@@ -2021,6 +2035,8 @@ function CanvasSurface({
       const isSelected = selectedEdges.has(edge.id);
       const isUpstream = upstreamEdgeIds.has(edge.id);
       const isDownstream = downstreamEdgeIds.has(edge.id);
+      const modelPort = nodesById.get(edge.target)?.kind === "model3d" && edge.targetHandle;
+      const signal = modelPort === "shape" || modelPort === "tool" ? "solid" : modelPort === "image" || (modelPort && isHouseView(modelPort)) ? "image" : modelPort ? "number" : undefined;
       const className = isUpstream
         ? "canvas-edge-upstream"
         : isDownstream
@@ -2032,10 +2048,10 @@ function CanvasSurface({
         ...edge,
         type: "smoothstep",
         selected: isSelected,
-        className,
+        className: [className, signal ? "model-link model-link-" + signal : ""].filter(Boolean).join(" "),
         markerEnd: {
           type: MarkerType.ArrowClosed,
-          color: isSelected || isUpstream || isDownstream ? "var(--accent)" : "var(--canvas-link)",
+          color: isSelected || isUpstream || isDownstream ? "var(--accent)" : signal ? "var(--model-" + signal + ")" : "var(--canvas-link)",
         },
         ariaLabel: `${nodesById.get(edge.source)?.title || copy.file} → ${nodesById.get(edge.target)?.title || copy.note}`,
       };
@@ -2589,8 +2605,7 @@ function CanvasSurface({
     const offset = placeCard(boardRef.current.nodes, start, single ? 1 : columns, 0, { width, height });
     onChange(current => {
       return {
-        ...current, schemaVersion: current.schemaVersion === 4 || group.schemaVersion === 4 ? 4
-          : group.schemaVersion === 3 ? 3 : current.schemaVersion,
+        ...current, schemaVersion: Math.max(current.schemaVersion, group.schemaVersion) as CanvasBoard["schemaVersion"],
         nodes: current.nodes.concat(group.nodes.map(n => ({ ...n, x: offset.x + n.x, y: offset.y + n.y }))),
         edges: current.edges.concat(group.edges),
         ...(group.visualEdges ? { visualEdges: (current.visualEdges ?? []).concat(group.visualEdges) } : {}),
@@ -2967,6 +2982,12 @@ function CanvasSurface({
 
   const handleContextMenuAction = useCallback((action: CanvasContextMenuAction) => {
     switch (action.type) {
+      case "model3d":
+        setModelDialog({ type: "start", position: action.flowPosition });
+        break;
+      case "model-image":
+        setModelDialog({ type: "start", selected: action.nodeId });
+        break;
       case "compute":
         setModal({ type: "compute", position: action.flowPosition });
         break;
@@ -3276,8 +3297,17 @@ function CanvasSurface({
     return { links, allFiles };
   }, [modal, board.edges, nodesById]);
 
+  const modelLabel = kindLabel("model3d");
+  const modelTarget = modelDialog && "id" in modelDialog ? nodesById.get(modelDialog.id) : undefined;
+  useEffect(() => {
+    if (modelDialog && "id" in modelDialog && !modelTarget) setModelDialog(undefined);
+  }, [modelDialog, modelTarget]);
+  const startModel = () => setModelDialog({ type: "start", selected: selectedNodeIds.length === 1 ? selectedNodeIds[0] : undefined });
   return (
-    <>
+    <ModelProvider workspace={workspace} board={board} language={language} config={resolvedConfig} frames={frames} insert={insertGroup}
+      dialog={modelDialog?.type === "start" || modelTarget ? modelDialog : undefined}
+      open={setModelDialog} onChange={onChange} place={placeModel}
+      focus={ids => { setHandMode(false); setNewGroup(ids); }}>
       <header className="canvas-topbar" data-tauri-drag-region>
         {location && <CanvasAnswerNavigation language={language} view={location.answer.view} active="draft"
           title={location.answer.title} onReturn={onReturnToReply} onSwitch={onShowPreview} />}
@@ -3307,6 +3337,10 @@ function CanvasSurface({
             title={language === "zh" ? "计算与交互" : "Interactive nodes"}
             onClick={() => setModal({ type: "compute" })}>
             <IconCalculate className="canvas-glyph" aria-hidden="true" />
+          </button>
+          <button type="button" className="canvas-button canvas-button-subtle model-entry"
+            data-testid="canvas-new-model" aria-label={modelLabel} title={modelLabel} onClick={startModel}>
+            <IconCube className="canvas-glyph" aria-hidden="true" />3D
           </button>
           <button
             type="button"
@@ -3405,7 +3439,7 @@ function CanvasSurface({
           </ReactFlow>
         </CardActions.Provider>
 
-        {inspected && !isLocalNode(inspected) && <aside className="canvas-inspector" data-testid="canvas-inspector" data-kind={inspected.kind}>
+        {inspected && !isLocalNode(inspected) && inspected.kind !== "model3d" && <aside className="canvas-inspector" data-testid="canvas-inspector" data-kind={inspected.kind}>
           <div className="canvas-card-heading">
             <span>{kindLabel(inspected.kind)}</span>
             <ActionButton label={copy.close} onClick={() => onSelect(inspected.id)}><IconClose className="canvas-glyph" /></ActionButton>
@@ -3456,10 +3490,15 @@ function CanvasSurface({
             <div className="canvas-empty-mark"><IconCanvas className="canvas-glyph" aria-hidden="true" /></div>
             <h3>{copy.emptyTitle}</h3>
             <p>{canImportFiles ? copy.emptyDescription : copy.emptyGlobalDescription}</p>
+            <div className="model-empty-actions">
+            <button type="button" className="canvas-empty-browse" data-testid="canvas-empty-model" onClick={startModel}>
+              <IconCube className="canvas-glyph" />{modelLabel}
+            </button>
             {canImportFiles && <button type="button" className="canvas-empty-browse" onClick={onToggleFiles}>
               <IconFolder className="canvas-glyph" />
               {language === "zh" ? (filesVisible ? "收起项目文件" : "浏览项目文件") : filesVisible ? "Hide project files" : "Browse project files"}
             </button>}
+            </div>
           </div>
         )}
 
@@ -3523,6 +3562,7 @@ function CanvasSurface({
             <span>{sessionTitle || (language === "zh" ? "继续会话" : "Continue conversation")}</span>
           </button>}
           <div className="canvas-dock-viewport">
+            <ModelDock />
             <ActionButton label={copy.hand} pressed={handMode} onClick={() => setHandMode(mode => !mode)}>
               <IconPan className="canvas-glyph" aria-hidden="true" />
             </ActionButton>
@@ -3556,6 +3596,18 @@ function CanvasSurface({
         />
       )}
 
+      {modelDialog?.type === "start" && <CanvasDialog title={language === "zh" ? "3D 建模 · Sculta 实验版" : "3D modeling · Sculta Labs"}
+        variant="model" copy={copy} onClose={() => setModelDialog(undefined)}>
+        <ModelStart position={modelDialog.position} selected={modelDialog.selected} />
+      </CanvasDialog>}
+      {modelDialog?.type === "next" && modelTarget?.kind === "model3d" && <CanvasDialog
+        title={language === "zh" ? "添加下一步" : "Add next step"} variant="model" copy={copy} onClose={() => setModelDialog(undefined)}>
+        <ModelNext node={modelTarget} />
+      </CanvasDialog>}
+      {modelDialog?.type === "edit" && modelTarget?.kind === "model3d" && <CanvasDialog
+        title={modelTarget.title} variant="editor" copy={copy} onClose={() => setModelDialog(undefined)}>
+        <ModelEditor node={modelTarget} />
+      </CanvasDialog>}
       {modal?.type === "compute" && <CanvasDialog title={language === "zh" ? "计算与交互" : "Interactive nodes"}
         copy={copy} onClose={closeModal}>
         <ComputePalette language={language} project={!!workspace} onPick={() => onImportFiles("dependency")}
@@ -3766,7 +3818,7 @@ function CanvasSurface({
           }}
         />
       )}
-    </>
+    </ModelProvider>
   );
 }
 

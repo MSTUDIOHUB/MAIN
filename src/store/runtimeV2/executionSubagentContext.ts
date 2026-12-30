@@ -18,6 +18,7 @@ import { materializedRuntimeV2SourceCoverage } from "./executionProviderSourceCo
 import type {
   RuntimeV2ProviderEffectFacts,
 } from "./executionProviderEffectFacts";
+import type { RuntimeV2MaterializedSourceCoverage } from "./executionTypes";
 
 const DEFAULT_PARENT_CONTEXT_CAPSULE_CHARS = 20_000;
 
@@ -92,10 +93,13 @@ function canonicalSourceContext(input: {
   readonly effectFacts?: RuntimeV2ProviderEffectFacts;
   readonly workspace: string;
   readonly allowedPaths: readonly string[];
-}): RuntimeV2ParentContextEntry[] {
+}) {
   const currentDecision = buildRuntimeV2DecisionView(
     input.messages,
     input.effectFacts,
+    // A child's assigned file can predate the parent's current focus.
+    // Retain its verified windows before projecting the bounded capsule.
+    { workspace: input.workspace, pendingTargetPaths: input.allowedPaths },
   );
   return materializedRuntimeV2SourceCoverage(
     currentDecision,
@@ -109,7 +113,7 @@ function canonicalSourceContext(input: {
     ) {
       return [];
     }
-    return coverage.windows.map((window) => ({
+    const entries = coverage.windows.map((window) => ({
       id:
         `source:${coverage.target}:${coverage.version}:${window.startLine}-${window.endLine}`,
       source: "tool" as const,
@@ -123,12 +127,13 @@ function canonicalSourceContext(input: {
         `contentVersion: ${coverage.version}`,
         `totalLines: ${coverage.totalLines}`,
         `returnedLines: ${window.startLine}-${window.endLine}`,
-        `complete: ${coverage.complete}`,
+        `complete: ${coverage.complete && coverage.windows.length === 1}`,
         "---CONTENT START---",
         window.content,
         "---CONTENT END---",
       ].join("\n"),
     }));
+    return [{ coverage, entries }];
   });
 }
 
@@ -187,25 +192,30 @@ export function buildRuntimeV2SubagentContextCapsule(input: {
   readonly workspace?: string;
   readonly projectBaselineContext?: ProjectBaselineContext | null;
   readonly contextBudget?: Pick<RuntimeContextBudget, "inputBudget">;
-}): { context: string; inheritedEvidence: RuntimeV2EvidenceReference[]; sourceTargets: string[] } {
+}): {
+  context: string;
+  inheritedEvidence: RuntimeV2EvidenceReference[];
+  sourceTargets: string[];
+  sourceVersions: ReadonlyMap<string, string>;
+  sourceCoverage: readonly RuntimeV2MaterializedSourceCoverage[];
+} {
   const aggregate = input.aggregate;
-  if (!aggregate) return { context: "", inheritedEvidence: [], sourceTargets: [] };
+  if (!aggregate) return { context: "", inheritedEvidence: [], sourceTargets: [], sourceVersions: new Map(), sourceCoverage: [] };
   const allowedEvidence = aggregate.evidence.filter((evidence) =>
     input.job.allowedPaths.some((path) =>
       pathsOverlap(evidence.target, path)
     )
   );
+  const sourceGroups = canonicalSourceContext({
+    messages: input.messages, effectFacts: input.effectFacts,
+    workspace: input.workspace || "", allowedPaths: input.job.allowedPaths,
+  });
   const candidates = [
     ...canonicalContextAnchors(input.messages, isProjectBaselineForWorkspace(
       input.projectBaselineContext,
       input.workspace || "",
     )).filter(entry => !input.job.proactiveKey || entry.source !== "plan"),
-    ...canonicalSourceContext({
-      messages: input.messages,
-      effectFacts: input.effectFacts,
-      workspace: input.workspace || "",
-      allowedPaths: input.job.allowedPaths,
-    }),
+    ...sourceGroups.flatMap(group => group.entries),
   ];
   const capsule = {
     userObjective: aggregate.objective.text,
@@ -257,9 +267,17 @@ export function buildRuntimeV2SubagentContextCapsule(input: {
   const sources = capsule.relevantParentContext.filter(entry => entry.source === "tool" && entry.version);
   capsule.parentEvidenceCatalog = capsule.parentEvidenceCatalog.filter(item =>
     item.kind !== "source" || sources.some(source => source.target === item.target && source.version === item.version));
+  const sourceVersions = new Map(sources.map(source => [source.target, source.version!]));
+  const sourceCoverage = sourceGroups.flatMap(({ coverage, entries }) => {
+    const windows = coverage.windows.filter((_, index) => sources.includes(entries[index]!));
+    return windows.length ? [{ ...coverage, windows,
+      complete: coverage.complete && windows.length === coverage.windows.length }] : [];
+  });
   return {
     context: JSON.stringify(forChild(), null, 2),
     inheritedEvidence: capsule.parentEvidenceCatalog,
-    sourceTargets: [...new Set(sources.map(source => source.target))],
+    sourceTargets: [...sourceVersions.keys()],
+    sourceVersions,
+    sourceCoverage,
   };
 }
