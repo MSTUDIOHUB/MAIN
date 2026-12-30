@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { parseAgentRuntimeLog, READ_FILE_TOOL_NAMES } from "./analyze-agent-runtime-log.mjs";
+import { parseAgentRuntimeLog, READ_FILE_TOOL_NAMES, summarizeRuntimeInterventions } from "./analyze-agent-runtime-log.mjs";
 import { snapshotHashes, snapshotUnityProject } from "./unity-project-snapshot.mjs";
 
 // Prepare a fresh disposable workspace with --twinny-archive for each trial.
@@ -136,15 +136,27 @@ function uniqueSubagentStagedRecords(events) {
  * timing from run admission separately. Avoid guessing the UI send time. */
 export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
   const allByRun = new Map();
+  const turnScopedInterventions = new Map();
   for (const event of events) {
+    if (!event?.event?.startsWith("store.runtime_v2_") || !event.payload) continue;
     const id = event.payload.runId;
-    if (!event.event.startsWith("store.runtime_v2_") || !id) continue;
+    if (!id) {
+      const turnKey = event.payload.planTurnId ?? event.payload.turnId;
+      if (typeof turnKey === "string" && turnKey.trim() &&
+          event.event === "store.runtime_v2_plan_approval_committed") {
+        const normalizedKey = turnKey.trim();
+        if (!turnScopedInterventions.has(normalizedKey)) turnScopedInterventions.set(normalizedKey, []);
+        turnScopedInterventions.get(normalizedKey).push(event);
+      }
+      continue;
+    }
     if (!allByRun.has(id)) allByRun.set(id, []);
     allByRun.get(id).push(event);
   }
   const targetEntries = runId
     ? (allByRun.has(runId) ? [[runId, allByRun.get(runId)]] : [])
     : [...allByRun];
+  const consumedTurnScoped = new Set();
 
   return targetEntries.map(([currentRunId, run]) => {
     const timeOf = event => event ? nativeTime(event.timestamp) : NaN;
@@ -272,6 +284,24 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
           };
         })();
 
+    const isChildRun = currentRunId.includes(":child:") ||
+      run.some(entry => Boolean(entry.payload.parentRunId));
+    const taskEvents = [...run, ...childEntries.flatMap(([, childEvents]) => childEvents)];
+    const turnScopedEvents = [];
+    if (!isChildRun) {
+      for (const entry of taskEvents) {
+        const turnKey = entry.payload?.turnId ?? entry.payload?.planTurnId;
+        if (typeof turnKey === "string" && turnKey.trim()) {
+          const normalizedKey = turnKey.trim();
+          if (turnScopedInterventions.has(normalizedKey) && !consumedTurnScoped.has(normalizedKey)) {
+            consumedTurnScoped.add(normalizedKey);
+            turnScopedEvents.push(...turnScopedInterventions.get(normalizedKey));
+          }
+        }
+      }
+    }
+    const interventions = summarizeRuntimeInterventions([...taskEvents, ...turnScopedEvents]);
+
     return {
       application: "main", runId: currentRunId, strategy, resultKind, timingOrigin: startedFrom,
       firstDispatchMs: elapsed(started, timeOf(dispatch)),
@@ -307,8 +337,262 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
         committedMutationFiles: [...committedFiles],
         usage: taskUsage,
       },
+      interventions,
     };
   });
+}
+
+export function evaluateRunVerdict(run) {
+  if (!run?.started) return "unverified";
+  if (run.timeout) return "timeout";
+  if (
+    run.terminal !== "success" ||
+    run.visibleFinals !== 1 ||
+    run.scopeOk === false ||
+    run.acceptance === false ||
+    run.answerAccurate === false
+  ) {
+    return "incomplete";
+  }
+  if (run.requiredSubagent) {
+    const field = run.requiredSubagent === "write" ? "adoptedWrites" : "adoptedReads";
+    if (!(run.collaboration?.[field] > 0)) return "incomplete";
+    if (run.answerAccurate !== true) return "unverified";
+  }
+  return run.scopeOk === true && run.acceptance === true ? "passed" : "unverified";
+}
+
+const EVALUATION_METADATA_KEYS = [
+  "task",
+  "sample",
+  "model",
+  "endpoint",
+  "fixtureHash",
+  "promptHash",
+  "profileHash",
+  "oracleHash",
+  "timeoutMs",
+  "cacheMode",
+  "requiredSubagent",
+  "collaboration",
+  "buildRevision",
+];
+
+function asFiniteOrNull(value) {
+  return finite(value) ? value : null;
+}
+
+function asNullableBool(value) {
+  return typeof value === "boolean" ? value : null;
+}
+
+function normalizeEvaluationUsage(raw) {
+  if (!raw || typeof raw !== "object") {
+    return {
+      inputTokens: null,
+      cachedInputTokens: null,
+      uncachedInputTokens: null,
+      outputTokens: null,
+      cacheHitRate: null,
+    };
+  }
+  const inputTokens = asFiniteOrNull(raw.inputTokens);
+  let cachedInputTokens = asFiniteOrNull(raw.cachedInputTokens);
+  if (inputTokens !== null && cachedInputTokens !== null && cachedInputTokens > inputTokens) {
+    cachedInputTokens = null;
+  }
+  const explicitUncached = asFiniteOrNull(raw.uncachedInputTokens);
+  const uncachedInputTokens = explicitUncached !== null
+    ? explicitUncached
+    : (inputTokens !== null && cachedInputTokens !== null ? Math.max(0, inputTokens - cachedInputTokens) : null);
+  const outputTokens = asFiniteOrNull(raw.outputTokens);
+  const explicitRate = asFiniteOrNull(raw.cacheHitRate);
+  const cacheHitRate = explicitRate !== null
+    ? explicitRate
+    : (inputTokens !== null && inputTokens > 0 && cachedInputTokens !== null
+      ? cachedInputTokens / inputTokens
+      : null);
+  return {
+    inputTokens,
+    cachedInputTokens,
+    uncachedInputTokens,
+    outputTokens,
+    cacheHitRate,
+    ...(typeof raw.isolated === "boolean" ? { isolated: raw.isolated } : {}),
+  };
+}
+
+function normalizeEvaluationInterventions(raw, fallbackApprovals = null) {
+  if (raw && typeof raw === "object") {
+    const approvals = asFiniteOrNull(raw.approvals) ?? 0;
+    const questions = asFiniteOrNull(raw.questions) ?? 0;
+    const planApprovals = asFiniteOrNull(raw.planApprovals) ?? 0;
+    const resumes = asFiniteOrNull(raw.resumes) ?? 0;
+    const total = asFiniteOrNull(raw.total) ??
+      (approvals + questions + planApprovals + Math.max(0, resumes - (approvals + questions)));
+    return { total, approvals, questions, planApprovals, resumes };
+  }
+  if (finite(fallbackApprovals)) {
+    return { total: fallbackApprovals, approvals: fallbackApprovals, questions: 0, planApprovals: 0, resumes: 0 };
+  }
+  return { total: 0, approvals: 0, questions: 0, planApprovals: 0, resumes: 0 };
+}
+
+export function summarizeTaskEvaluation(
+  report,
+  { label, acceptance, scopeOk, answerAccurate, started, timeout, visibleFinals } = {},
+) {
+  const primaryRun = Array.isArray(report?.runs) ? report.runs[0] ?? null : null;
+  const src = report ?? {};
+  const resultKind = src.resultKind ?? src.terminalResultKind ?? primaryRun?.resultKind ?? null;
+  const elapsedMs = asFiniteOrNull(src.elapsedMs ?? primaryRun?.elapsedMs);
+  const firstMutationMs = asFiniteOrNull(
+    src.firstMutationMs ?? src.firstMutationElapsedMs ?? primaryRun?.firstMutationMs,
+  );
+  const rawFirstUseful = src.firstUsefulMs !== undefined ? src.firstUsefulMs : primaryRun?.firstUsefulMs;
+  const firstUsefulMs = rawFirstUseful !== undefined
+    ? asFiniteOrNull(rawFirstUseful)
+    : (() => {
+        const candidates = [src.firstFileReadMs ?? primaryRun?.firstFileReadMs, firstMutationMs].filter(finite);
+        return candidates.length > 0 ? Math.min(...candidates) : null;
+      })();
+
+  const application = src.application ?? primaryRun?.application ?? null;
+  const strategy = src.strategy ?? src.workflowMode ?? primaryRun?.strategy ?? null;
+  const timingOrigin = src.timingOrigin ?? primaryRun?.timingOrigin ?? null;
+  const runId = src.runId ?? src.taskRunId ?? primaryRun?.runId ?? null;
+
+  const rawUsage = src.task?.usage ?? src.usage ?? primaryRun?.task?.usage ?? primaryRun?.usage ?? null;
+  const usage = normalizeEvaluationUsage(rawUsage);
+
+  const parentProviderRequests = asFiniteOrNull(
+    src.task?.parentProviderRequests ?? src.parentProviderRequests ?? src.providerRequests ?? primaryRun?.task?.parentProviderRequests ?? primaryRun?.providerRequests,
+  );
+  const subagentProviderRequests = asFiniteOrNull(
+    src.task?.subagentProviderRequests ?? src.subagentProviderRequests ?? primaryRun?.task?.subagentProviderRequests,
+  ) ?? 0;
+  const totalProviderRequests = asFiniteOrNull(
+    src.task?.totalProviderRequests ?? src.totalProviderRequests ?? primaryRun?.task?.totalProviderRequests,
+  ) ?? (parentProviderRequests !== null ? parentProviderRequests + subagentProviderRequests : null);
+  const childRunCount = asFiniteOrNull(
+    src.task?.childRunCount ?? src.childRunCount ?? primaryRun?.task?.childRunCount,
+  ) ?? 0;
+
+  const mutationsSource = src.mutations ?? primaryRun?.mutations;
+  const mutations = mutationsSource
+    ? {
+        directCommitted: asFiniteOrNull(mutationsSource.directCommitted) ?? 0,
+        subagentCommitted: asFiniteOrNull(mutationsSource.subagentCommitted) ?? 0,
+        committedTotal: asFiniteOrNull(mutationsSource.committedTotal) ?? 0,
+        stagedBySubagents: asFiniteOrNull(mutationsSource.stagedBySubagents) ?? 0,
+        files: Array.isArray(mutationsSource.files) ? [...mutationsSource.files] : [],
+        fileCount: asFiniteOrNull(mutationsSource.fileCount) ??
+          (Array.isArray(mutationsSource.files) ? mutationsSource.files.length : 0),
+      }
+    : finite(src.committedMutations) || finite(src.directCommittedMutations) || finite(src.subagentCommittedMutations)
+      ? {
+          directCommitted: asFiniteOrNull(src.directCommittedMutations) ?? 0,
+          subagentCommitted: asFiniteOrNull(src.subagentCommittedMutations) ?? 0,
+          committedTotal: asFiniteOrNull(src.committedMutations) ?? 0,
+          stagedBySubagents: asFiniteOrNull(src.stagedSubagentMutations) ?? 0,
+          files: Array.isArray(src.committedMutationFiles) ? [...src.committedMutationFiles] : [],
+          fileCount: asFiniteOrNull(src.committedMutationFileCount) ??
+            (Array.isArray(src.committedMutationFiles) ? src.committedMutationFiles.length : 0),
+        }
+      : {
+          directCommitted: asFiniteOrNull(src.tools?.edit) ?? 0,
+          subagentCommitted: 0,
+          committedTotal: asFiniteOrNull(src.tools?.edit) ?? 0,
+          stagedBySubagents: 0,
+          files: [],
+          fileCount: 0,
+        };
+
+  const validationSource = src.validation ?? primaryRun?.validation;
+  const validation = validationSource
+    ? {
+        passed: asFiniteOrNull(validationSource.passed) ?? 0,
+        failed: asFiniteOrNull(validationSource.failed) ?? 0,
+      }
+    : {
+        passed: asFiniteOrNull(src.validationPasses) ?? 0,
+        failed: asFiniteOrNull(src.validationFailures) ?? 0,
+      };
+
+  const interventions = normalizeEvaluationInterventions(
+    src.interventions ?? primaryRun?.interventions,
+    src.approvalRequests,
+  );
+
+  const resolvedTerminal = src.terminal ?? resultKind ??
+    (application === "twinny" && elapsedMs !== null ? "success" : null);
+  const resolvedStarted = started !== undefined
+    ? Boolean(started)
+    : typeof src.started === "boolean"
+      ? src.started
+      : Boolean(report && (elapsedMs !== null || resultKind !== null || runId !== null || (totalProviderRequests ?? 0) > 0));
+  const resolvedTimeout = timeout !== undefined
+    ? Boolean(timeout)
+    : typeof src.timeout === "boolean"
+      ? src.timeout
+      : resolvedTerminal === "timeout";
+  const resolvedVisibleFinals = visibleFinals !== undefined
+    ? visibleFinals
+    : finite(src.visibleFinals)
+      ? src.visibleFinals
+      : finite(src.finalProjectionCount)
+        ? src.finalProjectionCount
+        : resolvedTerminal === "success"
+          ? 1
+          : 0;
+
+  const resolvedScopeOk = scopeOk !== undefined ? asNullableBool(scopeOk) : asNullableBool(src.scopeOk);
+  const resolvedAcceptance = acceptance !== undefined ? asNullableBool(acceptance) : asNullableBool(src.acceptance);
+  const resolvedAnswerAccurate = answerAccurate !== undefined
+    ? asNullableBool(answerAccurate)
+    : asNullableBool(src.answerAccurate);
+
+  const metadata = {};
+  for (const key of EVALUATION_METADATA_KEYS) {
+    if (key === "task") {
+      if (typeof src.task === "string") metadata.task = src.task;
+      continue;
+    }
+    if (src[key] !== undefined) metadata[key] = src[key];
+  }
+
+  const record = {
+    label: label ?? src.label ?? application ?? null,
+    application,
+    runId,
+    strategy,
+    timingOrigin,
+    resultKind,
+    terminal: resolvedTerminal,
+    started: resolvedStarted,
+    timeout: resolvedTimeout,
+    visibleFinals: resolvedVisibleFinals,
+    scopeOk: resolvedScopeOk,
+    acceptance: resolvedAcceptance,
+    answerAccurate: resolvedAnswerAccurate,
+    elapsedMs,
+    firstUsefulMs,
+    firstMutationMs,
+    interventions,
+    usage,
+    requests: {
+      parent: parentProviderRequests,
+      subagent: subagentProviderRequests,
+      total: totalProviderRequests,
+      childRunCount,
+    },
+    totalProviderRequests,
+    mutations,
+    validation,
+    ...metadata,
+  };
+  record.verdict = evaluateRunVerdict(record);
+  return record;
 }
 
 function parseOmlxMetrics(log) {

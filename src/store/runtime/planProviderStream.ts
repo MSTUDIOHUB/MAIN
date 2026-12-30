@@ -163,6 +163,13 @@ export async function executePlanProviderStream(input: {
                     if (event.phase === "first_chunk") {
                       firstTransportMs = event.elapsedMs ?? (dispatchedAt ? Date.now() - dispatchedAt : null);
                     }
+                    if (
+                      event.phase === "first_chunk" ||
+                      event.phase === "chunk_progress" ||
+                      event.phase === "no_chunk_progress_warning"
+                    ) {
+                      input.activity.reportTransportActivity?.(event.phase);
+                    }
                     if (event.phase === "first_chunk" || event.phase === "chunk_progress") {
                       markProgress();
                     }

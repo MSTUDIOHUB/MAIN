@@ -230,3 +230,353 @@ test("an investigation never prompts for a repair or a write contract after a ba
   assert.match(instruction,/permits no workspace edits/);
   assert.doesNotMatch(instruction,/Re-verify after the correction|Staged edits require/);
 });
+
+test("extractValidationDiagnostics extracts multi-toolchain codes, line-independent signatures, and honors maxEntries", () => {
+  const { extractValidationDiagnostics, diagnosticSourceHints } = load("src/lib/runtime/validationDiagnostics.ts");
+  const tscStandard = extractValidationDiagnostics(
+    "client/app.ts(90,7): error TS2304: Cannot find name 'x'.",
+    "/work",
+    ".",
+  );
+  const tscPrettyShifted = extractValidationDiagnostics(
+    "client/app.ts:104:12 - error TS2304: Cannot find name 'x'.",
+    "/work",
+    ".",
+  );
+  assert.equal(tscStandard.length, 1);
+  assert.equal(tscStandard[0].target, "client/app.ts");
+  assert.equal(tscStandard[0].line, 90);
+  assert.equal(tscStandard[0].code, "TS2304");
+  assert.equal(tscStandard[0].summary, "Cannot find name 'x'.");
+  assert.equal(tscPrettyShifted[0].line, 104);
+  assert.equal(tscStandard[0].signature, tscPrettyShifted[0].signature);
+
+  const rustShort = extractValidationDiagnostics(
+    "src/main.rs:10:2: error[E0308]: mismatched types",
+    "/work",
+    ".",
+  );
+  const rustMultiline = extractValidationDiagnostics(
+    "error[E0308]: mismatched types\n  --> src/main.rs:25:4\n   |\n25 | let x: i32 = \"a\";",
+    "/work",
+    ".",
+  );
+  assert.equal(rustMultiline[0].target, "src/main.rs");
+  assert.equal(rustMultiline[0].line, 25);
+  assert.equal(rustMultiline[0].code, "E0308");
+  assert.equal(rustMultiline[0].signature, rustShort[0].signature);
+
+  const multi = extractValidationDiagnostics([
+    "src/lib.cs(70,2,70,5): error CS0001: Test",
+    "./cmd/example.go:18:12: invalid operation",
+    "src/foo.c:11:17: warning: unused variable 'x' [-Wunused-variable]",
+    "src/app.cs(31,8): error CS0103",
+  ].join("\n"), "/work", ".");
+  assert.deepEqual(multi.map(e => [e.target, e.line, e.code]), [
+    ["src/lib.cs", 70, "CS0001"],
+    ["cmd/example.go", 18, undefined],
+    ["src/foo.c", 11, "-Wunused-variable"],
+    ["src/app.cs", 31, "CS0103"],
+  ]);
+  assert.equal(extractValidationDiagnostics(
+    Array.from({ length: 20 }, (_, i) => `src/f.ts(${i + 1},1): error TS2304: missing ${i}`).join("\n"),
+    "/work",
+    ".",
+    5,
+  ).length, 5);
+  assert.equal(diagnosticSourceHints(
+    Array.from({ length: 20 }, (_, i) => `src/f.ts(${i + 1},1): error TS2304: missing ${i}`).join("\n"),
+    "/work",
+    ".",
+  ).length, 12);
+});
+
+test("computeValidationDiagnosticDelta performs two-pass multiset matching and preserves count invariants", () => {
+  const { extractValidationDiagnostics, computeValidationDiagnosticDelta } = load("src/lib/runtime/validationDiagnostics.ts");
+  const prevMsg = [
+    "src/a.ts(10,5): error TS2304: Cannot find name 'a'.",
+    "src/a.ts(20,5): error TS2304: Cannot find name 'b'.",
+    "src/a.ts(30,5): error TS2304: Cannot find name 'b'.",
+    "src/b.ts(4,1): error TS2322: Type 'string' is not assignable to type 'number'.",
+    "src/b.ts(8,1): error TS2322: Type 'boolean' is not assignable to type 'number'.",
+    "src/c.ts(12,3): error TS2551: Property 'foo' does not exist.",
+    "src/d.ts(15,2): error TS1005: ';' expected.",
+  ].join("\n");
+  const currMsg = [
+    "src/a.ts(14,5): error TS2304: Cannot find name 'a'.", // shifted 10 -> 14
+    "src/a.ts(30,5): error TS2304: Cannot find name 'b'.", // exact at 30 (20 fixed!)
+    "src/b.ts(11,1): error TS2322: Type 'boolean' is not assignable to type 'number'.", // shifted 8 -> 11
+  ].join("\n");
+  const prev = extractValidationDiagnostics(prevMsg, "/work", ".");
+  const curr = extractValidationDiagnostics(currMsg, "/work", ".");
+  const delta = computeValidationDiagnosticDelta(prev, curr, {
+    hasPrevious: true, previousSequence: 2, currentSequence: 5,
+  });
+  assert.deepEqual(delta, {
+    hasPrevious: true,
+    previousSequence: 2,
+    currentSequence: 5,
+    previousCount: 7,
+    currentCount: 3,
+    fixedCount: 4,
+    newCount: 0,
+    persistedCount: 3,
+    remainingCount: 3,
+  });
+  assert.equal(delta.remainingCount, delta.currentCount);
+  assert.equal(delta.currentCount, delta.persistedCount + delta.newCount);
+  assert.equal(delta.previousCount - delta.fixedCount + delta.newCount, delta.remainingCount);
+
+  const regression = computeValidationDiagnosticDelta(curr, [
+    curr[0],
+    { target: "src/e.ts", line: 3, code: "TS2304", summary: "Cannot find name 'z'.", signature: "TS2304|Cannot find name 'z'." },
+  ], { hasPrevious: true, previousSequence: 5, currentSequence: 8 });
+  assert.deepEqual(regression, {
+    hasPrevious: true,
+    previousSequence: 5,
+    currentSequence: 8,
+    previousCount: 3,
+    currentCount: 2,
+    fixedCount: 2,
+    newCount: 1,
+    persistedCount: 1,
+    remainingCount: 2,
+  });
+  assert.equal(regression.previousCount - regression.fixedCount + regression.newCount, regression.remainingCount);
+
+  const firstRun = computeValidationDiagnosticDelta([], curr, { hasPrevious: false, currentSequence: 2 });
+  assert.deepEqual(firstRun, {
+    hasPrevious: false,
+    previousSequence: null,
+    currentSequence: 2,
+    previousCount: 0,
+    currentCount: 3,
+    fixedCount: 0,
+    newCount: 3,
+    persistedCount: 0,
+    remainingCount: 3,
+  });
+});
+
+test("deriveRuntimeV2ValidationDiagnosticDelta tracks 7->3 progress, regressions, pass clearing, and validator isolation", () => {
+  const { deriveRuntimeV2ValidationDiagnosticDelta, formatValidationDiagnosticDelta } =
+    load("src/lib/runtime/validationDiagnosticDelta.ts");
+  const { buildRuntimeV2DecisionInstruction } = load("src/store/runtime/executionNextRequestBudget.ts");
+  const { buildRuntimeV2ContextPreparedEvent } = load("src/store/runtime/executionProviderRequestTelemetry.ts");
+
+  const sevenErrors = Array.from({ length: 7 }, (_, i) =>
+    `src/app.ts(${(i + 1) * 10},5): error TS2304: Cannot find name 'v${i}'.`).join("\n");
+  const threeShifted = [
+    "src/app.ts(14,5): error TS2304: Cannot find name 'v0'.",
+    "src/app.ts(35,5): error TS2304: Cannot find name 'v2'.",
+    "src/app.ts(75,5): error TS2304: Cannot find name 'v6'.",
+  ].join("\n");
+  const regressed = [
+    "src/app.ts(14,5): error TS2304: Cannot find name 'v0'.",
+    "src/app.ts(90,2): error TS2322: Type 'string' is not assignable to type 'number'.",
+    "src/other.ts(5,1): error TS2304: Cannot find name 'extra'.",
+  ].join("\n");
+
+  const state = stateFor([
+    { command: "npm run typecheck", message: sevenErrors },
+    // Unrelated passing/failing/unavailable commands and reused runs must not interfere.
+    { command: "npm run lint", message: "src/lint.ts:1:1: lint error" },
+    { command: "npm run typecheck", cwd: "packages/sub", message: "src/sub.ts(1,1): error TS1005: ';' expected." },
+    { command: "npm run typecheck", message: "npm error Missing script: typecheck" },
+    { command: "npm run typecheck", message: threeShifted },
+    { command: "npm run typecheck", message: regressed },
+    { command: "npm run typecheck", passed: true, message: "OK" },
+  ]);
+  const validations = state.events.filter(e => e.type === "validation.completed");
+  // Inject a reused validation and a foreign-run validation before the 7->3 attempt to verify both are ignored.
+  const firstTypecheck = validations[0];
+  const threeEvent = validations[4];
+  const regressedEvent = validations[5];
+  const passedEvent = validations[6];
+
+  const stateWithNoise = {
+    ...state,
+    events: state.events.flatMap(e => e === threeEvent ? [
+      { ...e, sequence: e.sequence - 0.5, reusedValidationEventId: firstTypecheck.eventId },
+      { ...firstTypecheck, sequence: e.sequence - 0.25, run: { ...run, attemptId: "other" },
+        presentation: { ...firstTypecheck.presentation, message: "src/wrong.ts(1,1): error TS9999: stale" } },
+      e,
+    ] : [e]),
+  };
+
+  // First attempt has no previous comparable attempt.
+  const firstDelta = deriveRuntimeV2ValidationDiagnosticDelta(stateWithNoise, firstTypecheck);
+  assert.equal(firstDelta.hasPrevious, false);
+  assert.equal(firstDelta.remainingCount, 7);
+  assert.equal(formatValidationDiagnosticDelta(firstDelta, "en"), undefined);
+  assert.equal(formatValidationDiagnosticDelta(firstDelta, "zh"), undefined);
+
+  // 7 -> 3 reduction across intervening edit/noise/other commands.
+  const reducedDelta = deriveRuntimeV2ValidationDiagnosticDelta(stateWithNoise, threeEvent);
+  assert.deepEqual(reducedDelta, {
+    hasPrevious: true,
+    previousSequence: firstTypecheck.sequence,
+    currentSequence: threeEvent.sequence,
+    previousCount: 7,
+    currentCount: 3,
+    fixedCount: 4,
+    newCount: 0,
+    persistedCount: 3,
+    remainingCount: 3,
+  });
+  assert.equal(formatValidationDiagnosticDelta(reducedDelta, "en"), "3 remaining (4 fixed, 0 new)");
+  assert.equal(formatValidationDiagnosticDelta(reducedDelta, "zh"), "剩余 3 项（已修复 4，新增 0）");
+
+  // 3 -> 3 with 2 fixed and 2 new errors (regression).
+  const regressedDelta = deriveRuntimeV2ValidationDiagnosticDelta(stateWithNoise, regressedEvent);
+  assert.deepEqual(regressedDelta, {
+    hasPrevious: true,
+    previousSequence: threeEvent.sequence,
+    currentSequence: regressedEvent.sequence,
+    previousCount: 3,
+    currentCount: 3,
+    fixedCount: 2,
+    newCount: 2,
+    persistedCount: 1,
+    remainingCount: 3,
+  });
+
+  // Pass clearing prior 3 errors.
+  const clearedDelta = deriveRuntimeV2ValidationDiagnosticDelta(stateWithNoise, passedEvent);
+  assert.deepEqual(clearedDelta, {
+    hasPrevious: true,
+    previousSequence: regressedEvent.sequence,
+    currentSequence: passedEvent.sequence,
+    previousCount: 3,
+    currentCount: 0,
+    fixedCount: 3,
+    newCount: 0,
+    persistedCount: 0,
+    remainingCount: 0,
+  });
+  assert.equal(formatValidationDiagnosticDelta(clearedDelta, "en"), "3 fixed, 0 remaining");
+  assert.equal(formatValidationDiagnosticDelta(clearedDelta, "zh"), "已修复 3 项，剩余 0 项");
+
+  // Pass -> pass returns undefined; pass -> failing regression yields 0 -> N new.
+  const passThenFail = stateFor([
+    { command: "npm run typecheck", passed: true, message: "OK" },
+    { command: "npm run typecheck", passed: true, message: "OK" },
+    { command: "npm run typecheck", message: threeShifted },
+  ]);
+  const [p1, p2, f3] = passThenFail.events.filter(e => e.type === "validation.completed");
+  assert.equal(deriveRuntimeV2ValidationDiagnosticDelta(passThenFail, p1), undefined);
+  assert.equal(deriveRuntimeV2ValidationDiagnosticDelta(passThenFail, p2), undefined);
+  const regressionFromPass = deriveRuntimeV2ValidationDiagnosticDelta(passThenFail, f3);
+  assert.deepEqual(regressionFromPass, {
+    hasPrevious: true,
+    previousSequence: p2.sequence,
+    currentSequence: f3.sequence,
+    previousCount: 0,
+    currentCount: 3,
+    fixedCount: 0,
+    newCount: 3,
+    persistedCount: 0,
+    remainingCount: 3,
+  });
+
+  // Unstructured failure alone or after structured failure yields undefined (never claims 0 remaining on failure).
+  const unstructured = stateFor([
+    { command: "npm test", message: threeShifted },
+    { command: "npm test", message: "exitCode: 1" },
+  ]);
+  assert.equal(deriveRuntimeV2ValidationDiagnosticDelta(unstructured, unstructured.events.at(-1)), undefined);
+
+  // Wire through correction window, decision instruction, and telemetry.
+  const firstWindow = correction(stateFor([{ command: "npm run typecheck", message: sevenErrors }]));
+  assert.equal(firstWindow.diagnosticDelta?.hasPrevious, false);
+  const firstPrompt = providerModeInstruction({ payload: { mode: "validate" } }, "", {
+    hasReadFile: true, hasMutation: true, validationCorrectionActive: true,
+    diagnosticSourceHints: firstWindow.diagnosticSourceHints,
+    validationDiagnosticDelta: firstWindow.diagnosticDelta,
+    failedValidationCommand: firstWindow.failedValidationCommand,
+  });
+  assert.doesNotMatch(firstPrompt, /Diagnostic delta vs previous run:/);
+
+  const reducedState = stateFor([
+    { command: "npm run typecheck", message: sevenErrors },
+    { command: "npm run typecheck", message: threeShifted },
+  ]);
+  const secondWindow = correction(reducedState);
+  assert.deepEqual(secondWindow.diagnosticDelta, {
+    hasPrevious: true,
+    previousSequence: 3,
+    currentSequence: 5,
+    previousCount: 7,
+    currentCount: 3,
+    fixedCount: 4,
+    newCount: 0,
+    persistedCount: 3,
+    remainingCount: 3,
+  });
+  const decisionMsg = buildRuntimeV2DecisionInstruction({
+    command: { kind: "request_model", idempotencyKey: "req", phase: "validating", run, payload: { mode: "validate" } },
+    aggregate: reducedState,
+    tools: [{ type: "function", function: { name: "run_command", description: "run", parameters: { type: "object", properties: {} } } }],
+    coverage: [],
+    sourceOnlyFrontier: false,
+    actionWindow: null,
+    preferredValidation: "",
+    approvedPlan: null,
+    editorInstruction: "",
+    editorDiagnosticRepair: false,
+    projectValidationReceipt: "",
+    executionContract: null,
+    executionContractAdvance: { required: false, committedTargets: [], pendingTargets: [], sourceReviewAvailable: false, sourceReviewTargets: [], sourceReviewReceiptCount: 0 },
+    validationCorrection: secondWindow,
+    projectValidationCommands: [],
+    structuredActionRequired: true,
+    phaseLanguage: "en",
+    gameViewInstruction: () => "",
+  });
+  assert.match(decisionMsg.content, /Diagnostic delta vs previous run: 3 remaining \(4 fixed, 0 new, previous 7\)\./);
+
+  const baseTelemetryInput = {
+    command: { idempotencyKey: "cmd-1", kind: "request_model", phase: "validating", run, payload: { mode: "validate" } },
+    ports: { context: {} },
+    live: { latestProviderRequestSkillGuidanceWindows: [] },
+    aggregate: reducedState,
+    messages: [{ role: "user", content: "hi" }],
+    standardConversation: [{ role: "user", content: "hi" }],
+    canonicalDecisionConversation: [{ role: "user", content: "hi" }],
+    historyMessagesCount: 1,
+    historyTotalMessages: 1,
+    priorConversationTurns: 0,
+    providerTools: [],
+    wireTools: [],
+    toolNames: new Set(["run_command"]),
+    hasMutationTool: false,
+    approximateMessageChars: 20,
+    preferredValidation: "",
+    effectiveToolChoice: null,
+    sourceOnlyFrontier: false,
+    actionWindow: null,
+    executionContract: null,
+    executionContractAdvance: { required: false, committedTargets: [], pendingTargets: [], sourceReviewAvailable: false, sourceReviewTargets: [], sourceReviewReceiptCount: 0 },
+    validationCorrection: firstWindow,
+    structuredActionRequired: true,
+    forceStructuredAction: false,
+    actionOnlyCharLimit: undefined,
+    maxOutputTokens: 4096,
+    inputBudget: 32000,
+    estimatedInputTokens: 500,
+    requestSettings: { reasoningRequest: "auto" },
+    settings: { reasoningRequest: "auto" },
+    reasoningRequest: "auto",
+    preAcquireReasoningOnlyTimeoutMs: undefined,
+    reuseReasoningFallback: false,
+    compilerDiagnosticsRepeated: null,
+    recoveryPressure: null,
+    readOnly: false,
+    removedDecisionMessages: 0,
+  };
+  assert.equal(Object.hasOwn(buildRuntimeV2ContextPreparedEvent(baseTelemetryInput), "validationDiagnosticDelta"), false);
+  assert.deepEqual(
+    buildRuntimeV2ContextPreparedEvent({ ...baseTelemetryInput, validationCorrection: secondWindow }).validationDiagnosticDelta,
+    { previousCount: 7, fixedCount: 4, newCount: 0, remainingCount: 3 },
+  );
+});

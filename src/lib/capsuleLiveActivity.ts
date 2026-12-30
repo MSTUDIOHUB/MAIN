@@ -3,6 +3,7 @@ import type { CapsuleModelActivityContext, CapsulePromptProgress } from "./capsu
 import type { SystemPermissionArea } from "./systemPermission";
 
 export type CapsuleModelStage = "preparing" | "acquiring_lane" | "waiting" | "receiving";
+export type CapsuleTransportActivityPhase = "first_chunk" | "chunk_progress" | "no_chunk_progress_warning";
 
 interface CapsuleActivityOwner {
   readonly run: RuntimeV2RunIdentity;
@@ -34,6 +35,10 @@ export type CapsuleLiveActivity = CapsuleActivityBase & (
       };
       readonly canCallTools?: boolean;
       readonly canConcludeWithProse?: boolean;
+      readonly toolCallStreaming?: boolean;
+      readonly transportActive?: boolean;
+      readonly transportActiveNoProgress?: boolean;
+      readonly lastProgressAt?: number;
     }
   | { readonly kind: "tool"; readonly toolName: string; readonly target: string; readonly validation: boolean;
       readonly systemPermission?: SystemPermissionArea;
@@ -135,10 +140,15 @@ export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey:
     key: newActivityKey(),
     startedAt: Date.now(),
   });
-  const setStage = (stage: CapsuleModelStage) => handle.update((current) =>
-    current.kind !== "model" || current.stage === stage
-      ? current : { ...current, stage, startedAt: Date.now() }
-  );
+  let activeDispatchKey: string | undefined;
+  let warningCount = 0;
+  const setStage = (stage: CapsuleModelStage) => {
+    activeDispatchKey = undefined;
+    handle.update((current) =>
+      current.kind !== "model" || current.stage === stage
+        ? current : { ...current, stage, startedAt: Date.now() }
+    );
+  };
   return {
     retrying(retry: NonNullable<RuntimeV2NormalizedProviderResult["retry"]>) {
       handle.update(current => current.kind === "model" ? { ...current, retry } : current);
@@ -154,18 +164,64 @@ export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey:
       );
     },
     reportPromptProgress(promptProgress: CapsulePromptProgress): void {
+      const now = Date.now();
       handle.update((current) =>
         current.kind !== "model" || current.stage === "receiving"
           ? current
-          : { ...current, promptProgress }
+          : {
+              ...current,
+              promptProgress,
+              transportActiveNoProgress: false,
+              lastProgressAt: now,
+            }
       );
     },
+    reportTransportActivity(phase: CapsuleTransportActivityPhase): void {
+      if (!activeDispatchKey) return;
+      const dispatchKey = activeDispatchKey;
+      if (phase === "no_chunk_progress_warning") warningCount += 1;
+      handle.update((current) => {
+        if (
+          current.kind !== "model" ||
+          current.key !== dispatchKey ||
+          (current.stage !== "waiting" && current.stage !== "receiving")
+        ) {
+          return current;
+        }
+        if (phase === "first_chunk") {
+          return current.transportActive === true ? current : { ...current, transportActive: true };
+        }
+        if (phase === "chunk_progress") {
+          const nextNoProgress =
+            current.stage === "waiting" && !current.promptProgress && !current.toolCallStreaming
+              ? true
+              : current.transportActiveNoProgress;
+          if (current.transportActive === true && current.transportActiveNoProgress === nextNoProgress) {
+            return current;
+          }
+          return {
+            ...current,
+            transportActive: true,
+            ...(nextNoProgress !== undefined ? { transportActiveNoProgress: nextNoProgress } : {}),
+          };
+        }
+        return current.transportActiveNoProgress === true
+          ? current
+          : { ...current, transportActiveNoProgress: true };
+      });
+    },
     reportPublicCommentary(text: string): void {
+      const hasText = text.trim().length > 0;
+      const now = Date.now();
       handle.update((current) =>
         current.kind !== "model" || (current.stage !== "waiting" && current.stage !== "receiving") ||
           (current.publicCommentary || "") === text
           ? current
-          : { ...current, publicCommentary: text }
+          : {
+              ...current,
+              publicCommentary: text,
+              ...(hasText ? { transportActiveNoProgress: false, lastProgressAt: now } : {}),
+            }
       );
     },
     acquiringLane: () => setStage("acquiring_lane"),
@@ -173,21 +229,46 @@ export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey:
     requestDispatched(showLocalDetails?: () => boolean) {
       handle.entry.disposeStream?.();
       const key = newActivityKey();
+      activeDispatchKey = key;
       handle.update((current) => current.kind === "model"
-        ? { ...current, key, stage: "waiting", startedAt: Date.now(), promptProgress: undefined, publicCommentary: undefined,
-          localReasoning: !!showLocalDetails, reasoning: undefined } : current);
+        ? {
+            ...current,
+            key,
+            stage: "waiting",
+            startedAt: Date.now(),
+            promptProgress: undefined,
+            publicCommentary: undefined,
+            localReasoning: !!showLocalDetails,
+            reasoning: undefined,
+            toolCallStreaming: undefined,
+            transportActive: undefined,
+            transportActiveNoProgress: undefined,
+            lastProgressAt: undefined,
+          }
+        : current);
       let observed = false;
       const receive = () => {
         if (observed) return;
         observed = true;
+        const now = Date.now();
         handle.update((current) => current.kind === "model" && current.key === key && current.stage === "waiting"
-          ? { ...current, stage: "receiving", startedAt: Date.now(), promptProgress: undefined } : current);
+          ? {
+              ...current,
+              stage: "receiving",
+              startedAt: now,
+              promptProgress: undefined,
+              transportActiveNoProgress: false,
+              lastProgressAt: now,
+            }
+          : current);
       };
       const active = () => handle.active() && handle.entry.activity.key === key;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let stats: Extract<CapsuleLiveActivity, { kind: "model" }>["reasoning"];
       let publishedAt = 0;
       let actionStarted = false;
+      let maxAnswerChars = 0;
+      let seenWarningCount = warningCount;
       const discard = () => {
         if (timer !== undefined) clearTimeout(timer);
         timer = undefined;
@@ -199,14 +280,28 @@ export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey:
       const flush = () => {
         discard();
         if (!active()) return;
-        publishedAt = Date.now();
-        handle.update(current => current.kind === "model" ? { ...current, reasoning: stats } : current);
+        const now = Date.now();
+        publishedAt = now;
+        const clearNoProgress = seenWarningCount === warningCount;
+        handle.update(current => current.kind === "model" ? {
+          ...current,
+          reasoning: stats,
+          ...(clearNoProgress ? { transportActiveNoProgress: false, lastProgressAt: now } : {}),
+        } : current);
+      };
+      const finalizeReasoning = (now: number): boolean => {
+        if (actionStarted) return false;
+        actionStarted = true;
+        if (!stats) return false;
+        discard();
+        publishedAt = now;
+        stats = { ...stats, finishedAt: now };
+        return true;
       };
       function endReasoning() {
-        if (!active() || actionStarted) return;
-        actionStarted = true;
-        if (!stats) return;
-        stats = { ...stats, finishedAt: Date.now() };
+        if (!active()) return;
+        seenWarningCount = warningCount;
+        if (!finalizeReasoning(Date.now())) return;
         flush();
       }
       return Object.assign(receive, {
@@ -214,18 +309,60 @@ export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey:
           if (active() && showLocalDetails) handle.entry.readPreview = () => showLocalDetails() ? read() : "";
         },
         endReasoning,
+        startToolCall() {
+          if (!active()) return;
+          const now = Date.now();
+          observed = true;
+          const finishedReasoning = finalizeReasoning(now);
+          handle.update((current) => {
+            if (current.kind !== "model" || current.key !== key) return current;
+            const base = current.stage === "waiting"
+              ? { ...current, stage: "receiving" as const, startedAt: now, promptProgress: undefined }
+              : current;
+            return {
+              ...base,
+              ...(finishedReasoning && stats ? { reasoning: stats } : {}),
+              toolCallStreaming: true,
+              transportActiveNoProgress: false,
+              lastProgressAt: now,
+            };
+          });
+        },
         counts({ reasoningChars, answerChars }: { reasoningChars: number; answerChars: number }) {
-          if (!active() || actionStarted) return;
-          if (reasoningChars > (stats?.chars ?? 0)) {
+          if (!active()) return;
+          const now = Date.now();
+          let flushed = false;
+          if (!actionStarted && reasoningChars > (stats?.chars ?? 0)) {
             receive();
-            const now = Date.now();
             const first = !stats;
             stats = { chars: reasoningChars, startedAt: stats?.startedAt ?? now, lastAt: now };
+            seenWarningCount = warningCount;
+            const needsProgressClear =
+              handle.entry.activity.kind === "model" && handle.entry.activity.transportActiveNoProgress === true;
             const delay = 200 - (now - publishedAt);
-            if (first || delay <= 0) flush();
-            else if (timer === undefined) timer = setTimeout(flush, delay);
+            if (first || delay <= 0 || needsProgressClear) {
+              flush();
+              flushed = true;
+            } else if (timer === undefined) {
+              timer = setTimeout(flush, delay);
+            }
           }
-          if (answerChars > 0) endReasoning();
+          if (answerChars > 0) {
+            receive();
+            const endedWithStats = !actionStarted && !!stats;
+            endReasoning();
+            if (answerChars > maxAnswerChars) {
+              maxAnswerChars = answerChars;
+              if (!endedWithStats && !flushed) {
+                handle.update((current) =>
+                  current.kind === "model" && current.key === key &&
+                  (current.transportActiveNoProgress !== false || current.lastProgressAt !== now)
+                    ? { ...current, transportActiveNoProgress: false, lastProgressAt: now }
+                    : current,
+                );
+              }
+            }
+          }
         },
       });
     },
@@ -243,7 +380,7 @@ export function capsuleStreamObserver(activity: ReturnType<typeof beginCapsuleMo
       return output;
     },
     onOutputCounts(counts: { reasoningChars: number; answerChars: number }) { output?.counts(counts); },
-    onToolStarted() { output?.endReasoning(); },
+    onToolStarted() { output?.startToolCall(); },
     ...(showLocalDetails ? { onLocalReasoningSource(read: () => string) { output?.readFrom(read); } } : {}),
   };
 }

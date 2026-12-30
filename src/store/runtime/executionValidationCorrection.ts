@@ -2,7 +2,8 @@ import type { TurnAggregateV1 } from "../../lib/runtime";
 import { runtimeV2DirectExecuteReadyForConclusion } from "../../lib/runtime/phaseTransition";
 import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
-import { diagnosticSourceHints, type DiagnosticSourceHint } from "../../lib/runtime/validationDiagnostics";
+import { diagnosticSourceHints, type DiagnosticSourceHint, type ValidationDiagnosticDelta } from "../../lib/runtime/validationDiagnostics";
+import { deriveRuntimeV2ValidationDiagnosticDelta } from "../../lib/runtime/validationDiagnosticDelta";
 import { validationDependencyMissing, validationRunnerUnavailable } from "../../lib/runtime/validationRunnerUnavailable";
 import { validationFailureWindow, sameUnavailableValidation } from "../../lib/runtime/validationRetry";
 
@@ -19,6 +20,7 @@ export interface RuntimeV2ValidationCorrectionWindow {
   readonly failedValidationCommand: string | null;
   readonly failedValidationCwd?: string;
   readonly diagnosticSourceHints: readonly DiagnosticSourceHint[];
+  readonly diagnosticDelta?: ValidationDiagnosticDelta;
 }
 
 /**
@@ -68,6 +70,9 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
   });
   const selected = candidates.find(item => item.hints.length && !item.dependency)
     ?? candidates.find(item => !item.unavailable) ?? candidates[0];
+  const diagnosticDelta = selected.unavailable
+    ? undefined
+    : deriveRuntimeV2ValidationDiagnosticDelta(aggregate, selected.failure);
   return {
     active: true,
     failureSequence: selected.failure.sequence,
@@ -77,6 +82,7 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     failedValidationCommand: selected.command,
     ...(selected.command && selected.cwd ? { failedValidationCwd: selected.cwd } : {}),
     diagnosticSourceHints: selected.hints,
+    ...(diagnosticDelta ? { diagnosticDelta } : {}),
     ...(selected.automatic && selected.failure.presentation?.message
       ? { automaticDiagnostic: selected.failure.presentation.message.slice(0, 1600) } : {}),
   };

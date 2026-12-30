@@ -398,6 +398,7 @@ export function prepareRuntimeV2DecisionInstruction(
       validationDependencyMissing: validationCorrection.validationDependencyMissing,
       automaticDiagnostic: validationCorrection.automaticDiagnostic,
       diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
+      validationDiagnosticDelta: validationCorrection.diagnosticDelta,
       validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
       failedValidationCommand: validationCorrection.failedValidationCommand,
       failedValidationCwd: validationCorrection.failedValidationCwd,

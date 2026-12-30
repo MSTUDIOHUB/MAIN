@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { collaborationSummary, comparisonCommandAllowed, comparisonScopeOk, compareCollaboration, compareRuns, coveredMs, measuredUsage, requestOverlapMs, verdict } from "../../scripts/runtime-comparison.mjs";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { collaborationSummary, comparisonCommandAllowed, comparisonScopeOk, compareCollaboration, compareRuns, compareTaskEvaluations, coveredMs, formatTaskComparisonMarkdown, measuredUsage, requestOverlapMs, verdict } from "../../scripts/runtime-comparison.mjs";
+import { summarizeTaskEvaluation } from "../../scripts/coding-agent-benchmark.mjs";
 
 test("fixture listings accept simple local paths and reject traversal and extra shell actions", () => {
   for (const cmd of ["ls -la", "ls -la src/", "ls ./src/hooks", "pwd", "npm test",
@@ -112,4 +117,174 @@ test("compare collaboration as one setting on a fixed build with unchanged accep
   for (const change of [{ acceptance: null }, { timeout: true }, { model: "other" }, { fixtureHash: "other" }]) {
     assert.equal(compareCollaboration(off, { ...on, ...change }).elapsedDeltaMs, null);
   }
+});
+
+test("compareTaskEvaluations compares timing, interventions, whole-task tokens/cache hit rate, and formats Markdown", () => {
+  const baseReport = {
+    application: "main",
+    strategy: "execute",
+    timingOrigin: "submitted",
+    resultKind: "success",
+    elapsedMs: 10_000,
+    firstUsefulMs: 4_000,
+    firstMutationMs: 6_000,
+    providerRequests: 3,
+    interventions: { total: 2, approvals: 1, questions: 1, planApprovals: 0, resumes: 2 },
+    task: {
+      childRunCount: 1,
+      parentProviderRequests: 3,
+      subagentProviderRequests: 2,
+      totalProviderRequests: 5,
+      usage: { inputTokens: 2000, cachedInputTokens: 1000, uncachedInputTokens: 1000, outputTokens: 200 },
+    },
+    mutations: { directCommitted: 1, subagentCommitted: 1, committedTotal: 2, stagedBySubagents: 1, files: ["a.ts"], fileCount: 1 },
+    validation: { passed: 1, failed: 0 },
+  };
+  const candReport = {
+    ...baseReport,
+    elapsedMs: 7_500,
+    firstUsefulMs: 3_000,
+    firstMutationMs: 4_500,
+    interventions: { total: 0, approvals: 0, questions: 0, planApprovals: 0, resumes: 0 },
+    task: {
+      childRunCount: 1,
+      parentProviderRequests: 2,
+      subagentProviderRequests: 2,
+      totalProviderRequests: 4,
+      usage: { inputTokens: 2000, cachedInputTokens: 1600, uncachedInputTokens: 400, outputTokens: 160 },
+    },
+  };
+
+  const baseEval = summarizeTaskEvaluation(baseReport, { label: "v2", acceptance: true, scopeOk: true });
+  const candEval = summarizeTaskEvaluation(candReport, { label: "v3", acceptance: true, scopeOk: true });
+  const cmp = compareTaskEvaluations(baseEval, candEval);
+
+  assert.equal(cmp.comparable, true);
+  assert.equal(cmp.cacheComparable, true);
+  assert.equal(cmp.bothPassed, true);
+  assert.deepEqual(cmp.mismatch, []);
+  assert.equal(cmp.baselineVerdict, "passed");
+  assert.equal(cmp.candidateVerdict, "passed");
+  assert.deepEqual(cmp.elapsedMs, { baseline: 10_000, candidate: 7_500, delta: -2_500, deltaPct: -25 });
+  assert.deepEqual(cmp.firstUsefulMs, { baseline: 4_000, candidate: 3_000, delta: -1_000, deltaPct: -25 });
+  assert.deepEqual(cmp.firstMutationMs, { baseline: 6_000, candidate: 4_500, delta: -1_500, deltaPct: -25 });
+  assert.equal(cmp.interventions.baseline, 2);
+  assert.equal(cmp.interventions.candidate, 0);
+  assert.equal(cmp.interventions.delta, -2);
+  assert.deepEqual(cmp.totalProviderRequests, { baseline: 5, candidate: 4, delta: -1, deltaPct: -20 });
+  assert.deepEqual(cmp.usage.uncachedInputTokens, { baseline: 1000, candidate: 400, delta: -600, deltaPct: -60 });
+  assert.equal(cmp.usage.cacheHitRate.baseline, 0.5);
+  assert.equal(cmp.usage.cacheHitRate.candidate, 0.8);
+  assert.ok(Math.abs(cmp.usage.cacheHitRate.delta - 0.3) < 1e-9);
+
+  const md = formatTaskComparisonMarkdown(cmp);
+  assert.match(md, /\| Metric \| v2 \| v3 \| Delta \| Delta % \|/);
+  assert.match(md, /\| Elapsed Time \| 10000 ms \| 7500 ms \| -2500 ms \| -25% \|/);
+  assert.match(md, /\| Interventions \| 2 \| 0 \| -2 \| - \|/);
+  assert.match(md, /\| Cache Hit Rate \| 50\.0% \| 80\.0% \| \+30\.0pp \| - \|/);
+
+  // Non-comparable or non-passing comparisons withhold deltas; unisolated/missing cache withholds token deltas only.
+  const failedCand = summarizeTaskEvaluation(candReport, { label: "v3", acceptance: false, scopeOk: true });
+  const failedCmp = compareTaskEvaluations(baseEval, failedCand);
+  assert.equal(failedCmp.bothPassed, false);
+  assert.equal(failedCmp.elapsedMs.delta, null);
+  assert.equal(failedCmp.interventions.delta, null);
+  assert.equal(failedCmp.usage.uncachedInputTokens.delta, null);
+
+  const mismatchCmp = compareTaskEvaluations(
+    { ...baseEval, fixtureHash: "a" },
+    { ...candEval, fixtureHash: "b" },
+  );
+  assert.equal(mismatchCmp.comparable, false);
+  assert.deepEqual(mismatchCmp.mismatch, ["fixtureHash"]);
+  assert.equal(mismatchCmp.elapsedMs.delta, null);
+
+  const uncachedCmp = compareTaskEvaluations(
+    { ...baseEval, cacheMode: "warm" },
+    { ...candEval, cacheMode: "cold" },
+  );
+  assert.equal(uncachedCmp.comparable, true);
+  assert.equal(uncachedCmp.cacheComparable, false);
+  assert.equal(uncachedCmp.elapsedMs.delta, -2500);
+  assert.equal(uncachedCmp.interventions.delta, -2);
+  assert.equal(uncachedCmp.usage.inputTokens.delta, null);
+  assert.equal(uncachedCmp.usage.cacheHitRate.delta, null);
+
+  const nonIsolatedCmp = compareTaskEvaluations(
+    { ...baseEval, usage: { ...baseEval.usage, isolated: false } },
+    { ...candEval, usage: { ...candEval.usage, isolated: true } },
+  );
+  assert.equal(nonIsolatedCmp.comparable, true);
+  assert.equal(nonIsolatedCmp.cacheComparable, false);
+  assert.equal(nonIsolatedCmp.elapsedMs.delta, -2500);
+  assert.equal(nonIsolatedCmp.usage.uncachedInputTokens.delta, null);
+
+  // Cross-product comparison (e.g. MAIN vs Twinny) preserves comparability across distinct timing origins.
+  const twinnyEval = summarizeTaskEvaluation({
+    application: "twinny",
+    model: "local",
+    strategy: "execute",
+    timingOrigin: "generation_start",
+    elapsedMs: 12_000,
+    firstFileReadMs: 4_000,
+    firstMutationMs: 8_000,
+    providerRequests: 6,
+    usage: { inputTokens: 2500, cachedInputTokens: 1000, uncachedInputTokens: 1500, outputTokens: 250 },
+  }, { label: "twinny", acceptance: true, scopeOk: true });
+  const crossCmp = compareTaskEvaluations(twinnyEval, candEval);
+  assert.equal(crossCmp.comparable, true);
+  assert.equal(crossCmp.elapsedMs.delta, -4_500);
+});
+
+test("runtime-comparison CLI supports --task and --task --markdown modes", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runtime-comparison-cli-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const basePath = path.join(dir, "baseline.json");
+  const candPath = path.join(dir, "candidate.json");
+  const base = summarizeTaskEvaluation({
+    application: "main",
+    strategy: "execute",
+    timingOrigin: "submitted",
+    resultKind: "success",
+    elapsedMs: 1000,
+    firstUsefulMs: 400,
+    firstMutationMs: 600,
+    providerRequests: 2,
+    interventions: { total: 1, approvals: 1, questions: 0, planApprovals: 0, resumes: 1 },
+    usage: { inputTokens: 500, cachedInputTokens: 250, uncachedInputTokens: 250, outputTokens: 50 },
+  }, { label: "base", acceptance: true, scopeOk: true });
+  const cand = summarizeTaskEvaluation({
+    application: "main",
+    strategy: "execute",
+    timingOrigin: "submitted",
+    resultKind: "success",
+    elapsedMs: 800,
+    firstUsefulMs: 300,
+    firstMutationMs: 500,
+    providerRequests: 2,
+    interventions: { total: 0, approvals: 0, questions: 0, planApprovals: 0, resumes: 0 },
+    usage: { inputTokens: 500, cachedInputTokens: 400, uncachedInputTokens: 100, outputTokens: 40 },
+  }, { label: "cand", acceptance: true, scopeOk: true });
+  await fs.writeFile(basePath, JSON.stringify(base));
+  await fs.writeFile(candPath, JSON.stringify(cand));
+
+  const jsonOut = execFileSync(process.execPath, ["scripts/runtime-comparison.mjs", "--task", basePath, candPath], {
+    encoding: "utf8",
+  });
+  const parsed = JSON.parse(jsonOut);
+  assert.equal(parsed.comparable, true);
+  assert.equal(parsed.elapsedMs.delta, -200);
+  assert.equal(parsed.interventions.delta, -1);
+
+  const mdOut = execFileSync(process.execPath, ["scripts/runtime-comparison.mjs", "--task", "--markdown", basePath, candPath], {
+    encoding: "utf8",
+  });
+  assert.match(mdOut, /## Task Comparison: base vs cand/);
+  assert.match(mdOut, /\| Elapsed Time \| 1000 ms \| 800 ms \| -200 ms \| -20% \|/);
+
+  await fs.writeFile(candPath, JSON.stringify({ ...cand, fixtureHash: "drifted" }));
+  assert.throws(
+    () => execFileSync(process.execPath, ["scripts/runtime-comparison.mjs", "--task", basePath, candPath], { encoding: "utf8" }),
+    (err) => err.status === 1 && /"comparable": false/.test(err.stdout) && /"fixtureHash"/.test(err.stdout),
+  );
 });

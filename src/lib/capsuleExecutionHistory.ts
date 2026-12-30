@@ -4,6 +4,7 @@ import type { TurnAggregateV1 } from "./runtime/aggregate";
 import type { RuntimeV2NormalizedProviderResult } from "./runtime/contracts";
 import { normalizeRuntimeV2FileIdentity } from "./runtime/fileIdentity";
 import { hasRuntimeV2ValidationVerdict, isIsolatedTestAttempt } from "./runtime/validationAttempt";
+import { deriveRuntimeV2ValidationDiagnosticDelta } from "./runtime/validationDiagnosticDelta";
 import { runtimeV2WorkspaceChangeReceipts } from "./runtime/validationReceipt";
 import { isSameCanonicalRunIdentity } from "./turnRuntimeContract";
 
@@ -75,7 +76,8 @@ export function collectCapsuleExecutionHistory(
     } else if (e.type === "validation.completed") {
       if (e.reusedValidationEventId) add("reused", zh ? "复用此前验证结果" : "Reused a previous check");
       else add(hasRuntimeV2ValidationVerdict(e) ? "validation" : "blocked",
-        capsuleReceiptStatus(e, language) ?? (zh ? "未取得验证结果" : "No check result"));
+        capsuleReceiptStatus(e, language, 1, deriveRuntimeV2ValidationDiagnosticDelta(state, e)) ??
+        (zh ? "未取得验证结果" : "No check result"));
     } else if (e.type === "run.wait_started") {
       add("wait", zh ? "等待用户决定" : "Waiting for your decision");
     } else if (e.type === "run.paused") {

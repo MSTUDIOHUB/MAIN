@@ -3,7 +3,7 @@
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { summarizeBenchmarkUsage } from "./coding-agent-benchmark.mjs";
+import { evaluateRunVerdict, summarizeBenchmarkUsage } from "./coding-agent-benchmark.mjs";
 
 // Require the same observer, grader and fixture builder on both revisions.
 // Never trust a manifest copied from a different test harness.
@@ -117,16 +117,7 @@ export function collaborationSummary(aggregate, wire, spans) {
 }
 
 export function verdict(run) {
-  if (!run.started) return "unverified";
-  if (run.timeout) return "timeout";
-  if (run.terminal !== "success" || run.visibleFinals !== 1 || run.scopeOk === false ||
-      run.acceptance === false || run.answerAccurate === false) return "incomplete";
-  if (run.requiredSubagent) {
-    const field = run.requiredSubagent === "write" ? "adoptedWrites" : "adoptedReads";
-    if (!(run.collaboration?.[field] > 0)) return "incomplete";
-    if (run.answerAccurate !== true) return "unverified";
-  }
-  return run.scopeOk === true && run.acceptance === true ? "passed" : "unverified";
+  return evaluateRunVerdict(run);
 }
 
 export function compareRuns(baseline, candidate) {
@@ -158,13 +149,258 @@ export function compareCollaboration(off, on) {
     applied: on.collaboration?.applied ?? null };
 }
 
+function finiteOrNull(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function normalizedUsageMetrics(run) {
+  const raw = run?.task?.usage ?? run?.usage ?? run?.runs?.[0]?.task?.usage ?? run?.runs?.[0]?.usage;
+  if (!raw || typeof raw !== "object") {
+    return {
+      inputTokens: null,
+      cachedInputTokens: null,
+      uncachedInputTokens: null,
+      outputTokens: null,
+      cacheHitRate: null,
+    };
+  }
+  const inputTokens = finiteOrNull(raw.inputTokens);
+  let cachedInputTokens = finiteOrNull(raw.cachedInputTokens);
+  if (inputTokens !== null && cachedInputTokens !== null && cachedInputTokens > inputTokens) {
+    cachedInputTokens = null;
+  }
+  const explicitUncached = finiteOrNull(raw.uncachedInputTokens);
+  const uncachedInputTokens = explicitUncached !== null
+    ? explicitUncached
+    : (inputTokens !== null && cachedInputTokens !== null ? Math.max(0, inputTokens - cachedInputTokens) : null);
+  const outputTokens = finiteOrNull(raw.outputTokens);
+  const explicitRate = finiteOrNull(raw.cacheHitRate);
+  const cacheHitRate = explicitRate !== null
+    ? explicitRate
+    : (inputTokens !== null && inputTokens > 0 && cachedInputTokens !== null ? cachedInputTokens / inputTokens : null);
+  return {
+    inputTokens,
+    cachedInputTokens,
+    uncachedInputTokens,
+    outputTokens,
+    cacheHitRate,
+    ...(typeof raw.isolated === "boolean" ? { isolated: raw.isolated } : {}),
+  };
+}
+
+function normalizedInterventionMetrics(run) {
+  const raw = run?.interventions ?? run?.runs?.[0]?.interventions;
+  if (!raw || typeof raw !== "object") return null;
+  const approvals = finiteOrNull(raw.approvals) ?? 0;
+  const questions = finiteOrNull(raw.questions) ?? 0;
+  const planApprovals = finiteOrNull(raw.planApprovals) ?? 0;
+  const resumes = finiteOrNull(raw.resumes) ?? 0;
+  const total = finiteOrNull(raw.total) ??
+    (approvals + questions + planApprovals + Math.max(0, resumes - (approvals + questions)));
+  return { total, approvals, questions, planApprovals, resumes };
+}
+
+function compareScalarMetric(baselineValue, candidateValue, allowDelta, includePct = true) {
+  const baseline = finiteOrNull(baselineValue);
+  const candidate = finiteOrNull(candidateValue);
+  const delta = allowDelta && baseline !== null && candidate !== null
+    ? candidate - baseline
+    : null;
+  if (!includePct) return { baseline, candidate, delta };
+  const deltaPct = delta !== null && baseline > 0
+    ? Number(((delta / baseline) * 100).toFixed(2))
+    : null;
+  return { baseline, candidate, delta, deltaPct };
+}
+
+function resolveEvaluationVerdict(run) {
+  if (run?.started !== undefined) return verdict(run);
+  if (typeof run?.verdict === "string") return run.verdict;
+  return verdict(run ?? {});
+}
+
+export function compareTaskEvaluations(baseline, candidate) {
+  const b = baseline ?? {};
+  const c = candidate ?? {};
+  const baselineVerdict = resolveEvaluationVerdict(b);
+  const candidateVerdict = resolveEvaluationVerdict(c);
+  const bothPassed = baselineVerdict === "passed" && candidateVerdict === "passed";
+
+  const bApp = b.application ?? b.runs?.[0]?.application ?? null;
+  const cApp = c.application ?? c.runs?.[0]?.application ?? null;
+  const crossProduct = Boolean(bApp && cApp && bApp !== cApp);
+  const bTimingOrigin = b.timingOrigin ?? b.runs?.[0]?.timingOrigin ?? null;
+  const cTimingOrigin = c.timingOrigin ?? c.runs?.[0]?.timingOrigin ?? null;
+  const conditions = ["task", "sample", "model", "endpoint", "fixtureHash", "promptHash", "profileHash", "oracleHash", "timeoutMs"];
+  const mismatch = [];
+  const conditionValue = (entry, key) => (key === "task" && entry[key] && typeof entry[key] === "object" ? undefined : entry[key]);
+  for (const key of conditions) {
+    const bVal = conditionValue(b, key);
+    const cVal = conditionValue(c, key);
+    const bDefined = bVal !== undefined;
+    const cDefined = cVal !== undefined;
+    if (!bDefined && !cDefined) continue;
+    if (key === "model" && crossProduct && (!bDefined || !cDefined)) continue;
+    if (bVal == null || bVal === "" || cVal == null || cVal === "" || bVal !== cVal) {
+      mismatch.push(key);
+    }
+  }
+  if ((b.requiredSubagent ?? null) !== (c.requiredSubagent ?? null)) {
+    mismatch.push("requiredSubagent");
+  }
+  if (!crossProduct && (bTimingOrigin !== null || cTimingOrigin !== null) &&
+      bTimingOrigin !== cTimingOrigin) {
+    mismatch.push("timingOrigin");
+  }
+  const comparable = mismatch.length === 0;
+
+  const bUsage = normalizedUsageMetrics(b);
+  const cUsage = normalizedUsageMetrics(c);
+  const hasTokenTelemetry = [bUsage, cUsage].every(usage => Number.isFinite(usage.uncachedInputTokens));
+  const isolatedDefined = bUsage.isolated !== undefined || cUsage.isolated !== undefined;
+  const isolatedOk = !isolatedDefined || (bUsage.isolated === true && cUsage.isolated === true);
+  const cacheModeDefined = b.cacheMode !== undefined || c.cacheMode !== undefined;
+  const cacheModeOk = !cacheModeDefined || Boolean(b.cacheMode && b.cacheMode === c.cacheMode);
+  const cacheComparable = hasTokenTelemetry && isolatedOk && cacheModeOk;
+
+  const allowMetricDelta = comparable && bothPassed;
+  const allowTokenDelta = comparable && bothPassed && cacheComparable;
+
+  const bInterventions = normalizedInterventionMetrics(b);
+  const cInterventions = normalizedInterventionMetrics(c);
+  const bRequests = b.totalProviderRequests ?? b.requests?.total ?? b.task?.totalProviderRequests ??
+    b.providerRequests ?? b.runs?.[0]?.task?.totalProviderRequests ?? b.runs?.[0]?.providerRequests ?? null;
+  const cRequests = c.totalProviderRequests ?? c.requests?.total ?? c.task?.totalProviderRequests ??
+    c.providerRequests ?? c.runs?.[0]?.task?.totalProviderRequests ?? c.runs?.[0]?.providerRequests ?? null;
+  const bFirstMutation = b.firstMutationMs ?? b.firstMutationElapsedMs ?? b.runs?.[0]?.firstMutationMs ?? null;
+  const cFirstMutation = c.firstMutationMs ?? c.firstMutationElapsedMs ?? c.runs?.[0]?.firstMutationMs ?? null;
+  const bFirstUseful = b.firstUsefulMs ?? b.runs?.[0]?.firstUsefulMs ?? null;
+  const cFirstUseful = c.firstUsefulMs ?? c.runs?.[0]?.firstUsefulMs ?? null;
+
+  return {
+    baselineLabel: b.label ?? bApp ?? "baseline",
+    candidateLabel: c.label ?? cApp ?? "candidate",
+    task: conditionValue(b, "task") ?? conditionValue(c, "task") ?? null,
+    sample: b.sample ?? c.sample ?? null,
+    baselineResultKind: b.resultKind ?? b.terminalResultKind ?? b.terminal ?? null,
+    candidateResultKind: c.resultKind ?? c.terminalResultKind ?? c.terminal ?? null,
+    baselineTimingOrigin: bTimingOrigin,
+    candidateTimingOrigin: cTimingOrigin,
+    mismatch,
+    comparable,
+    cacheComparable,
+    baselineVerdict,
+    candidateVerdict,
+    bothPassed,
+    elapsedMs: compareScalarMetric(b.elapsedMs, c.elapsedMs, allowMetricDelta),
+    firstUsefulMs: compareScalarMetric(bFirstUseful, cFirstUseful, allowMetricDelta),
+    firstMutationMs: compareScalarMetric(bFirstMutation, cFirstMutation, allowMetricDelta),
+    interventions: {
+      baseline: bInterventions?.total ?? null,
+      candidate: cInterventions?.total ?? null,
+      delta: allowMetricDelta && bInterventions && cInterventions
+        ? cInterventions.total - bInterventions.total
+        : null,
+      approvals: compareScalarMetric(bInterventions?.approvals, cInterventions?.approvals, allowMetricDelta, false),
+      questions: compareScalarMetric(bInterventions?.questions, cInterventions?.questions, allowMetricDelta, false),
+      planApprovals: compareScalarMetric(bInterventions?.planApprovals, cInterventions?.planApprovals, allowMetricDelta, false),
+      resumes: compareScalarMetric(bInterventions?.resumes, cInterventions?.resumes, allowMetricDelta, false),
+    },
+    totalProviderRequests: compareScalarMetric(bRequests, cRequests, allowMetricDelta),
+    usage: {
+      inputTokens: compareScalarMetric(bUsage.inputTokens, cUsage.inputTokens, allowTokenDelta),
+      cachedInputTokens: compareScalarMetric(bUsage.cachedInputTokens, cUsage.cachedInputTokens, allowTokenDelta),
+      uncachedInputTokens: compareScalarMetric(bUsage.uncachedInputTokens, cUsage.uncachedInputTokens, allowTokenDelta),
+      outputTokens: compareScalarMetric(bUsage.outputTokens, cUsage.outputTokens, allowTokenDelta),
+      cacheHitRate: compareScalarMetric(bUsage.cacheHitRate, cUsage.cacheHitRate, allowTokenDelta, false),
+    },
+  };
+}
+
+function escapeCell(value) {
+  return String(value ?? "").replace(/\|/g, "\\|");
+}
+
+function formatNumberCell(value, unit = "") {
+  if (!Number.isFinite(value)) return "n/a";
+  return unit ? `${value} ${unit}` : String(value);
+}
+
+function formatDeltaCell(value, unit = "") {
+  if (!Number.isFinite(value)) return "n/a";
+  const sign = value > 0 ? "+" : "";
+  return unit ? `${sign}${value} ${unit}` : `${sign}${value}`;
+}
+
+function formatPctCell(value) {
+  if (!Number.isFinite(value)) return "-";
+  const sign = value > 0 ? "+" : "";
+  return `${sign}${value}%`;
+}
+
+function formatRateCell(rate) {
+  if (!Number.isFinite(rate)) return "n/a";
+  return `${(rate * 100).toFixed(1)}%`;
+}
+
+function formatRateDeltaCell(delta) {
+  if (!Number.isFinite(delta)) return "n/a";
+  const sign = delta > 0 ? "+" : "";
+  return `${sign}${(delta * 100).toFixed(1)}pp`;
+}
+
+export function formatTaskComparisonMarkdown(comparison) {
+  const c = comparison ?? {};
+  const baseLabel = escapeCell(c.baselineLabel ?? "baseline");
+  const candLabel = escapeCell(c.candidateLabel ?? "candidate");
+  const titleSuffix = c.task != null
+    ? ` (${escapeCell(c.task)}${c.sample != null ? ` #${escapeCell(c.sample)}` : ""})`
+    : "";
+  const lines = [
+    `## Task Comparison${titleSuffix}: ${baseLabel} vs ${candLabel}`,
+    "",
+    `- **Verdicts**: ${baseLabel}=\`${c.baselineVerdict ?? "unverified"}\`, ${candLabel}=\`${c.candidateVerdict ?? "unverified"}\` (bothPassed: \`${Boolean(c.bothPassed)}\`)`,
+    `- **Comparable**: \`${Boolean(c.comparable)}\`${c.mismatch?.length ? ` (mismatch: \`${c.mismatch.join("`, `")}\`)` : ""} | **Cache Comparable**: \`${Boolean(c.cacheComparable)}\``,
+    "",
+    `| Metric | ${baseLabel} | ${candLabel} | Delta | Delta % |`,
+    "| --- | ---: | ---: | ---: | ---: |",
+    `| Verdict | ${escapeCell(c.baselineVerdict ?? "unverified")} | ${escapeCell(c.candidateVerdict ?? "unverified")} | - | - |`,
+    `| Elapsed Time | ${formatNumberCell(c.elapsedMs?.baseline, "ms")} | ${formatNumberCell(c.elapsedMs?.candidate, "ms")} | ${formatDeltaCell(c.elapsedMs?.delta, "ms")} | ${formatPctCell(c.elapsedMs?.deltaPct)} |`,
+    `| First Useful | ${formatNumberCell(c.firstUsefulMs?.baseline, "ms")} | ${formatNumberCell(c.firstUsefulMs?.candidate, "ms")} | ${formatDeltaCell(c.firstUsefulMs?.delta, "ms")} | ${formatPctCell(c.firstUsefulMs?.deltaPct)} |`,
+    `| First Mutation | ${formatNumberCell(c.firstMutationMs?.baseline, "ms")} | ${formatNumberCell(c.firstMutationMs?.candidate, "ms")} | ${formatDeltaCell(c.firstMutationMs?.delta, "ms")} | ${formatPctCell(c.firstMutationMs?.deltaPct)} |`,
+    `| Interventions | ${formatNumberCell(c.interventions?.baseline)} | ${formatNumberCell(c.interventions?.candidate)} | ${formatDeltaCell(c.interventions?.delta)} | - |`,
+    `| Provider Requests | ${formatNumberCell(c.totalProviderRequests?.baseline)} | ${formatNumberCell(c.totalProviderRequests?.candidate)} | ${formatDeltaCell(c.totalProviderRequests?.delta)} | ${formatPctCell(c.totalProviderRequests?.deltaPct)} |`,
+    `| Input Tokens | ${formatNumberCell(c.usage?.inputTokens?.baseline)} | ${formatNumberCell(c.usage?.inputTokens?.candidate)} | ${formatDeltaCell(c.usage?.inputTokens?.delta)} | ${formatPctCell(c.usage?.inputTokens?.deltaPct)} |`,
+    `| Cached Input Tokens | ${formatNumberCell(c.usage?.cachedInputTokens?.baseline)} | ${formatNumberCell(c.usage?.cachedInputTokens?.candidate)} | ${formatDeltaCell(c.usage?.cachedInputTokens?.delta)} | ${formatPctCell(c.usage?.cachedInputTokens?.deltaPct)} |`,
+    `| Uncached Input Tokens | ${formatNumberCell(c.usage?.uncachedInputTokens?.baseline)} | ${formatNumberCell(c.usage?.uncachedInputTokens?.candidate)} | ${formatDeltaCell(c.usage?.uncachedInputTokens?.delta)} | ${formatPctCell(c.usage?.uncachedInputTokens?.deltaPct)} |`,
+    `| Output Tokens | ${formatNumberCell(c.usage?.outputTokens?.baseline)} | ${formatNumberCell(c.usage?.outputTokens?.candidate)} | ${formatDeltaCell(c.usage?.outputTokens?.delta)} | ${formatPctCell(c.usage?.outputTokens?.deltaPct)} |`,
+    `| Cache Hit Rate | ${formatRateCell(c.usage?.cacheHitRate?.baseline)} | ${formatRateCell(c.usage?.cacheHitRate?.candidate)} | ${formatRateDeltaCell(c.usage?.cacheHitRate?.delta)} | - |`,
+  ];
+  return lines.join("\n");
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const files = process.argv.slice(2);
-  const collaboration = files[0] === "--collaboration";
-  if (collaboration) files.shift();
+  const args = process.argv.slice(2);
+  let collaboration = false;
+  let taskMode = false;
+  let markdown = false;
+  const files = [];
+  for (const arg of args) {
+    if (arg === "--collaboration") collaboration = true;
+    else if (arg === "--task") taskMode = true;
+    else if (arg === "--markdown") markdown = true;
+    else if (arg.startsWith("-")) throw new Error(`Unknown option: ${arg}`);
+    else files.push(arg);
+  }
+  if (collaboration && taskMode) throw new Error("--task and --collaboration cannot be combined");
+  if (markdown && !taskMode) throw new Error("--markdown is only supported with --task");
   if (files.length !== 2) throw new Error("Supply baseline and candidate measurement JSON paths");
   const runs = await Promise.all(files.map(async file => JSON.parse(await readFile(file, "utf8"))));
-  const result = collaboration ? compareCollaboration(...runs) : compareRuns(...runs);
-  console.log(JSON.stringify(result, null, 2));
+  const result = taskMode
+    ? compareTaskEvaluations(...runs)
+    : collaboration
+      ? compareCollaboration(...runs)
+      : compareRuns(...runs);
+  console.log(taskMode && markdown ? formatTaskComparisonMarkdown(result) : JSON.stringify(result, null, 2));
   if (result.mismatch.length) process.exitCode = 1;
 }

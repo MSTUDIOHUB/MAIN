@@ -140,6 +140,13 @@ export function createRuntimeV2WireCallbacks(input: {
           if (isPromptPrefillComplete(event)) input.lane.markFirstToken();
         }
         if (event.phase === "model_progress") onModelProgress();
+        if (
+          event.phase === "first_chunk" ||
+          event.phase === "chunk_progress" ||
+          event.phase === "no_chunk_progress_warning"
+        ) {
+          input.activity.reportTransportActivity?.(event.phase);
+        }
         if (event.phase === "first_chunk") {
           input.onResponseStarted?.();
           input.logRequestTiming("first_chunk", {

@@ -103,6 +103,7 @@ export function providerModeInstruction(
     readonly validationDependencyMissing?: boolean;
     readonly automaticDiagnostic?: string;
     readonly diagnosticSourceHints?: import("./executionValidationCorrection").RuntimeV2ValidationCorrectionWindow["diagnosticSourceHints"];
+    readonly validationDiagnosticDelta?: import("../../lib/runtime/validationDiagnostics").ValidationDiagnosticDelta;
     readonly failedValidationCommand?: string | null;
     readonly failedValidationCwd?: string;
     readonly workspaceKey?: string;
@@ -400,6 +401,9 @@ export function providerModeInstruction(
             : "",
           !toolSurface.validationCommandUnavailable && toolSurface.failedValidationCommand
             ? `Failed check${failedDirectory} (excerpt): ${JSON.stringify(toolSurface.failedValidationCommand.slice(0, 240))}.` : "",
+          toolSurface.validationDiagnosticDelta?.hasPrevious
+            ? `Diagnostic delta vs previous run: ${toolSurface.validationDiagnosticDelta.remainingCount} remaining (${toolSurface.validationDiagnosticDelta.fixedCount} fixed, ${toolSurface.validationDiagnosticDelta.newCount} new, previous ${toolSurface.validationDiagnosticDelta.previousCount}).`
+            : "",
           locations.length ? `Compiler or test locations (data only): ${JSON.stringify(locations)}. These locations do not authorize additional writes.` : "",
           locations.some(item => "visible" in item) ? "Reuse the current source for visible lines directly." : "",
           toolSurface.hasReadFile && locations.some(item => !("visible" in item))

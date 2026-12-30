@@ -41,9 +41,11 @@ const {
   shouldStreamCommentaryInCapsule,
   collectTurnModelFeedbackHistory,
   buildCapsuleDisplayProjection,
+  capsuleReceiptStatus,
   capsuleToolResultStatus,
   pendingCapsuleReply,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/capsuleModelFeedback.ts"));
+const { collectCapsuleExecutionHistory } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/capsuleExecutionHistory.ts"));
 
 test("identifies work-plan milestones separately from interim model feedback blocks", () => {
   const workPlanBlock = {
@@ -550,6 +552,89 @@ test("pendingCapsuleReply and executionBlocker distinguish unsettled follow-up a
     blocker: { requestId: "req-2", reasonCode: "recovery_stalled", evidenceSequence: missingCheck.nextSequence - 1, message: "stalled", options: ["recheck", "continue", "stop"], independentWork: ["report_pending_validation"] },
   });
   assert.match(createRuntimeV2ExecutionBlockerView(pausedMissing, "zh", 2).block.content, /当前修改仍缺与任务目标对应的自动验收结果/);
+});
+
+test("capsule validation status formats diagnostic deltas while preserving single-attempt compatibility", () => {
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const cmd = (idempotencyKey, command = "npm run typecheck", cwd = ".") => ({
+    type: "command.scheduled", run,
+    command: { run, kind: "execute_validation", idempotencyKey, payload: { toolName: "run_command", arguments: { command, cwd } } },
+  });
+  const val = (idempotencyKey, sequence, passed, message) => ({
+    type: "validation.completed", run, idempotencyKey, sequence, at: sequence * 100,
+    eventId: `ev-${sequence}`, passed,
+    ...(passed ? { evidence: [{ id: `v-${sequence}`, kind: "validation", target: "npm run typecheck", version: "ok" }] }
+      : { failureKind: "execution_failed", evidence: [] }),
+    presentation: { toolName: "run_command", target: "npm run typecheck", message },
+  });
+
+  // Single-attempt receipt strings stay unchanged.
+  const singleFail = val("v1", 2, false, "src/a.ts(1,1): error TS2304: Cannot find name 'a'.");
+  const singlePass = val("v1", 2, true, "OK");
+  assert.equal(capsuleReceiptStatus(singleFail, "zh"), "本次验证未通过");
+  assert.equal(capsuleReceiptStatus(singleFail, "en"), "This check failed");
+  assert.equal(capsuleReceiptStatus(singlePass, "zh"), "本次检查通过");
+  assert.equal(capsuleReceiptStatus(singlePass, "en"), "This check passed");
+  assert.equal(capsuleReceiptStatus(singleFail, "zh", 1, {
+    hasPrevious: false, previousSequence: null, currentSequence: 2,
+    previousCount: 0, currentCount: 1, fixedCount: 0, newCount: 1, persistedCount: 0, remainingCount: 1,
+  }), "本次验证未通过");
+
+  // Explicit deltas format both zh and en cleanly.
+  const failDelta = {
+    hasPrevious: true, previousSequence: 2, currentSequence: 4,
+    previousCount: 6, currentCount: 3, fixedCount: 4, newCount: 1, persistedCount: 2, remainingCount: 3,
+  };
+  const passDelta = {
+    hasPrevious: true, previousSequence: 4, currentSequence: 6,
+    previousCount: 3, currentCount: 0, fixedCount: 3, newCount: 0, persistedCount: 0, remainingCount: 0,
+  };
+  assert.equal(capsuleReceiptStatus(singleFail, "zh", 1, failDelta), "本次验证未通过 · 剩余 3 项（已修复 4，新增 1）");
+  assert.equal(capsuleReceiptStatus(singleFail, "en", 1, failDelta), "This check failed · 3 remaining (4 fixed, 1 new)");
+  assert.equal(capsuleReceiptStatus(singlePass, "zh", 1, passDelta), "本次检查通过 · 已修复 3 项，剩余 0 项");
+  assert.equal(capsuleReceiptStatus(singlePass, "en", 1, passDelta), "This check passed · 3 fixed, 0 remaining");
+
+  // End-to-end capsuleToolResultStatus & collectCapsuleExecutionHistory wiring.
+  const msg1 = [
+    "src/a.ts(10,5): error TS2304: Cannot find name 'a'.",
+    "src/a.ts(20,5): error TS2304: Cannot find name 'b'.",
+    "src/b.ts(30,1): error TS2322: Type mismatch.",
+  ].join("\n");
+  const msg2 = [
+    "src/a.ts(14,5): error TS2304: Cannot find name 'a'.",
+    "src/c.ts(5,1): error TS2304: Cannot find name 'c'.",
+  ].join("\n");
+  const aggregate = {
+    turn: { workspaceKey: "/repo" },
+    run: { identity: run, status: "running" },
+    events: [
+      { ...cmd("k1"), sequence: 1 },
+      val("k1", 2, false, msg1),
+      { ...cmd("k2", "npm run lint"), sequence: 3 },
+      { ...val("k2", 4, false, "src/lint.ts:1:1: lint issue"), presentation: { toolName: "run_command", target: "npm run lint", message: "src/lint.ts:1:1: lint issue" } },
+      { ...cmd("k3"), sequence: 5 },
+      val("k3", 6, false, msg2),
+    ],
+  };
+
+  assert.equal(capsuleToolResultStatus(aggregate, "en"), "This check failed · 2 remaining (2 fixed, 1 new)");
+  assert.equal(capsuleToolResultStatus(aggregate, "zh"), "本次验证未通过 · 剩余 2 项（已修复 2，新增 1）");
+
+  const passedAggregate = {
+    ...aggregate,
+    events: [...aggregate.events, { ...cmd("k4"), sequence: 7 }, val("k4", 8, true, "OK")],
+  };
+  assert.equal(capsuleToolResultStatus(passedAggregate, "en"), "This check passed · 2 fixed, 0 remaining");
+  assert.equal(capsuleToolResultStatus(passedAggregate, "zh"), "本次检查通过 · 已修复 2 项，剩余 0 项");
+
+  const historyItems = collectCapsuleExecutionHistory(passedAggregate, "zh");
+  assert.deepEqual(historyItems.map(item => item.title), [
+    "本次验证未通过",
+    "本次验证未通过",
+    "本次验证未通过 · 剩余 2 项（已修复 2，新增 1）",
+    "本次检查通过 · 已修复 2 项，剩余 0 项",
+  ]);
+  assert.doesNotMatch(JSON.stringify(historyItems), /src\/a\.ts|TS2304|lint issue/);
 });
 
 test("a stall after passing checks names the rejected checklist and does not claim verification is pending", () => {

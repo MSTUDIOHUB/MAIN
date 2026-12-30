@@ -133,7 +133,7 @@ import { useSubagentDisposition } from "./useSubagentDisposition";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
 import { SystemPermissionNotice } from "./SystemPermissionNotice";
-import { formatCapsuleModelDetailWithProgress } from "../lib/capsuleModelContext";
+import { formatCapsuleModelLiveLine } from "../lib/capsuleModelContext";
 import {
   buildCapsuleDisplayProjection,
   capsuleToolResultStatus,
@@ -4724,10 +4724,6 @@ export default function ChatArea({
   const capsuleActivityKind = hasBlockingCapsuleAction ? "action"
     : currentTool || legacyTool ? "tool"
     : requestStage || (capsuleIsRunActive ? "phase" : "status");
-  const modelDetail = currentModelRequest
-    ? formatCapsuleModelDetailWithProgress(currentModelRequest.context, currentModelRequest.promptProgress, language)
-    : undefined;
-  const isProcessingContext = requestStage === "waiting" && Boolean(currentModelRequest?.promptProgress);
   const modelStartedAt = currentModelRequest?.startedAt;
   let capsuleActivityLine: CapsuleActivityLine = { title: capsuleStatusProjection.label };
   if (currentTool || legacyTool) {
@@ -4742,19 +4738,12 @@ export default function ChatArea({
       }),
       count: runningTools.length,
     };
-  } else if (requestStage) {
-    const modelStatus = {
-      preparing: { zh: "正在准备模型请求", en: "Preparing the model request" },
-      acquiring_lane: { zh: "正在等待可用模型通道", en: "Waiting for an available model slot" },
-      waiting: { zh: "等待模型响应", en: "Waiting for the model" },
-      receiving: { zh: "正在接收模型输出", en: "Receiving model output" },
-    };
+  } else if (currentModelRequest) {
+    const { title, detail, waitingSince } = formatCapsuleModelLiveLine(currentModelRequest, language);
     capsuleActivityLine = {
-      title: isProcessingContext
-        ? (language === "zh" ? "正在处理上下文" : "Processing context")
-        : modelStatus[requestStage][language],
-      ...(modelDetail ? { detail: modelDetail } : {}),
-      waitingSince: requestStage === "waiting" ? modelStartedAt : undefined,
+      title,
+      ...(detail ? { detail } : {}),
+      ...(waitingSince !== undefined ? { waitingSince } : {}),
     };
   }
   const capsuleGuidanceSource = currentTool || requestStage ? "runtime_v2"

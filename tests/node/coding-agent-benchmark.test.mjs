@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   classifyBenchmarkFirstResponse, prepareTwinnyBenchmarkFixture, readChatCompletionUsage, summarizeMainBenchmark,
-  summarizeTwinnyBenchmark,
+  summarizeTaskEvaluation, summarizeTwinnyBenchmark,
 } from "../../scripts/coding-agent-benchmark.mjs";
 
 test("Twinny correlation counts cached and uncached tokens without treating editor diagnostics as builds", () => {
@@ -174,4 +174,116 @@ test("MAIN benchmark captures subagent-committed mutations, whole-task usage, an
   assert.equal(planReport.strategy, "plan");
   assert.equal(planReport.firstDispatchMs, 2100);
   assert.equal(planReport.providerRequests, 1);
+  assert.deepEqual(planReport.interventions, {
+    total: 0,
+    approvals: 0,
+    questions: 0,
+    planApprovals: 0,
+    resumes: 0,
+  });
+});
+
+test("summarizeMainBenchmark counts deduplicated interventions and summarizeTaskEvaluation produces canonical whole-task verdict", () => {
+  const parentRunId = "run-eval";
+  const childRunId = `${parentRunId}:child:sub-1`;
+  const turnId = "turn-eval";
+  const events = [
+    [1000, "plan_admitted", { turnId, runId: parentRunId }],
+    [1001, "intent_clarification_paused", { turnId, runId: parentRunId, requestId: "clarify-1", kind: "missing_input" }],
+    [1002, "plan_resumed", { turnId, runId: parentRunId }],
+    [1003, "plan_approval_committed", { planTurnId: turnId, requestId: "plan-app-1", workPlanId: "wp-1" }],
+    [1003, "plan_approval_committed", { planTurnId: turnId, requestId: "plan-app-1", workPlanId: "wp-1" }],
+    [1004, "tool_permission_requested", { turnId, runId: parentRunId, requestId: "perm-1", commandIdempotencyKey: "cmd-1", toolName: "run_command" }],
+    [1004.1, "tool_permission_requested", { turnId, runId: parentRunId, requestId: "perm-1", commandIdempotencyKey: "cmd-1", toolName: "run_command" }],
+    [1005, "execute_resumed", { turnId, runId: parentRunId }],
+    [1006, "execute_resumed", { turnId, runId: parentRunId }],
+    [1006.5, "subagent_request_resumed", { turnId, runId: childRunId, parentRunId, jobId: "sub-1" }],
+    [1007, "provider_request_opened", { turnId, runId: parentRunId, commandKey: "p-1" }],
+    [1007.5, "provider_context_audit_settled", { turnId, runId: parentRunId, commandKey: "p-1", inputTokens: 1000, cachedInputTokens: 600, outputTokens: 80 }],
+    [1008, "provider_context_audit", { turnId, runId: childRunId, parentRunId, commandKey: "c-1" }],
+    [1008.5, "provider_context_audit_settled", { turnId, runId: childRunId, parentRunId, commandKey: "c-1", inputTokens: 500, cachedInputTokens: 450, outputTokens: 40 }],
+    [1009, "tool_execution_completed", { turnId, runId: parentRunId, commandKey: "edit-1", toolName: "apply_patch", mutationCommitted: true, target: "src/app.ts" }],
+    [1010, "tool_execution_completed", { turnId, runId: parentRunId, commandKey: "val-1", toolName: "run_command", validationPassed: true }],
+    [1012, "projection_published", { turnId, runId: parentRunId, audience: "final", resultKind: "success" }],
+  ].map(([timestamp, event, payload]) => ({
+    timestamp: String(timestamp), event: `store.runtime_v2_${event}`, payload,
+  }));
+
+  const [report] = summarizeMainBenchmark(events, { runId: parentRunId, submittedAt: 1_000_000 });
+  assert.deepEqual(report.interventions, {
+    total: 4, // 1 approval + 1 question + 1 planApproval + max(0, 3 resumes - 2)
+    approvals: 1,
+    questions: 1,
+    planApprovals: 1,
+    resumes: 3,
+  });
+
+  const passed = summarizeTaskEvaluation(report, { label: "main-v3", acceptance: true, scopeOk: true });
+  assert.equal(passed.label, "main-v3");
+  assert.equal(passed.elapsedMs, 12_000);
+  assert.equal(passed.firstMutationMs, 9_000);
+  assert.equal(passed.firstUsefulMs, 9_000);
+  assert.equal(passed.totalProviderRequests, 2);
+  assert.deepEqual(passed.usage, {
+    inputTokens: 1500,
+    cachedInputTokens: 1050,
+    uncachedInputTokens: 450,
+    outputTokens: 120,
+    cacheHitRate: 0.7,
+  });
+  assert.equal(passed.resultKind, "success");
+  assert.equal(passed.verdict, "passed");
+
+  assert.equal(summarizeTaskEvaluation(report, { label: "unverified" }).verdict, "unverified");
+  assert.equal(summarizeTaskEvaluation(report, { acceptance: false, scopeOk: true }).verdict, "incomplete");
+  assert.equal(summarizeTaskEvaluation(report, { acceptance: true, scopeOk: false }).verdict, "incomplete");
+  assert.equal(summarizeTaskEvaluation(report, { acceptance: true, scopeOk: true, answerAccurate: false }).verdict, "incomplete");
+  assert.equal(summarizeTaskEvaluation(report, { acceptance: true, scopeOk: true, timeout: true }).verdict, "timeout");
+  assert.equal(summarizeTaskEvaluation(report, { acceptance: true, scopeOk: true, started: false }).verdict, "unverified");
+  assert.equal(summarizeTaskEvaluation(report, { acceptance: true, scopeOk: true, visibleFinals: 2 }).verdict, "incomplete");
+
+  // Falls back to report.usage when report.task.usage is absent (e.g., Twinny).
+  const twinnyEval = summarizeTaskEvaluation({
+    application: "twinny",
+    strategy: "execute",
+    timingOrigin: "generation_start",
+    elapsedMs: 3000,
+    firstFileReadMs: 1100,
+    firstMutationMs: 2400,
+    providerRequests: 2,
+    usage: { inputTokens: 100, cachedInputTokens: 40, outputTokens: 50, uncachedInputTokens: 60 },
+    tools: { read: 1, edit: 1, failedRead: 0, failedEdit: 1, ideDiagnostics: 1 },
+  }, { label: "twinny", acceptance: true, scopeOk: true });
+  assert.equal(twinnyEval.verdict, "passed");
+  assert.equal(twinnyEval.firstUsefulMs, 1100);
+  assert.equal(twinnyEval.usage.cacheHitRate, 0.4);
+  assert.equal(twinnyEval.totalProviderRequests, 2);
+
+  // Missing cachedInputTokens keeps cacheHitRate null; analyze-agent-runtime-log task rollup maps cleanly.
+  const taskSummaryEval = summarizeTaskEvaluation({
+    taskRunId: "r-log",
+    workflowMode: "execute",
+    terminalResultKind: "success",
+    totalProviderRequests: 3,
+    parentProviderRequests: 2,
+    subagentProviderRequests: 1,
+    childRunCount: 1,
+    committedMutations: 2,
+    directCommittedMutations: 1,
+    subagentCommittedMutations: 1,
+    stagedSubagentMutations: 1,
+    committedMutationFiles: ["a.ts", "b.ts"],
+    committedMutationFileCount: 2,
+    firstMutationElapsedMs: 1500,
+    validationPasses: 1,
+    validationFailures: 0,
+    finalProjectionCount: 1,
+    interventions: { total: 1, approvals: 1, questions: 0, planApprovals: 0, resumes: 1 },
+    usage: { inputTokens: 800, cachedInputTokens: null, uncachedInputTokens: null, outputTokens: 50, cacheHitRate: null },
+  }, { label: "log-task", acceptance: true, scopeOk: true });
+  assert.equal(taskSummaryEval.verdict, "passed");
+  assert.equal(taskSummaryEval.firstMutationMs, 1500);
+  assert.equal(taskSummaryEval.usage.cacheHitRate, null);
+  assert.deepEqual(taskSummaryEval.mutations.files, ["a.ts", "b.ts"]);
+  assert.deepEqual(taskSummaryEval.validation, { passed: 1, failed: 0 });
 });

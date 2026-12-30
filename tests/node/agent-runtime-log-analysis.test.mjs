@@ -717,3 +717,72 @@ test("subagent staged vs committed mutations, Plan dispatches, and whole-task ro
   assert.equal(modernPlan.providerRequests, 1);
   assert.equal(modernPlan.providerDispatches, 1);
 });
+
+test("whole-task rollup aggregates deduplicated approvals, questions, plan approvals, and user resumes", () => {
+  const turnId = "turn-interventions";
+  const parentRunId = "run-interventions";
+  const childRunId = `${parentRunId}:child:job-1`;
+  const events = [
+    { event: "store.runtime_v2_plan_admitted", timestamp: "1000.000", payload: { turnId, runId: parentRunId, strategy: "plan" } },
+    // Question pause events (with duplicate requestId and duplicate ledger run.paused)
+    { event: "store.runtime_v2_intent_clarification_paused", timestamp: "1001.000", payload: { turnId, runId: parentRunId, requestId: "q-1", kind: "missing_input" } },
+    { event: "store.runtime_v2_ledger_committed", timestamp: "1001.010", payload: { turnId, runId: parentRunId, eventType: "run.paused", requestId: "q-1", blocker: { reasonCode: "intent_clarification", requestId: "q-1" } } },
+    { event: "store.runtime_v2_plan_question_paused", timestamp: "1002.000", payload: { turnId, runId: parentRunId, commandKey: "q-cmd-2" } },
+    { event: "store.runtime_v2_plan_question_paused", timestamp: "1002.050", payload: { turnId, runId: parentRunId, commandKey: "q-cmd-2" } },
+    // Plan approval without runId (matched via planTurnId) + duplicate with same requestId
+    { event: "store.runtime_v2_plan_approval_committed", timestamp: "1003.000", payload: { planTurnId: turnId, requestId: "plan-req-1", workPlanId: "wp-1" } },
+    { event: "store.runtime_v2_plan_approval_committed", timestamp: "1003.010", payload: { planTurnId: turnId, requestId: "plan-req-1", workPlanId: "wp-1" } },
+    // User run resumes (plan_resumed x2 at distinct times, execute_resumed x2 with identical requestId, plus subagent_request_resumed excluded)
+    { event: "store.runtime_v2_plan_resumed", timestamp: "1001.500", payload: { turnId, runId: parentRunId } },
+    { event: "store.runtime_v2_plan_resumed", timestamp: "1002.500", payload: { turnId, runId: parentRunId } },
+    { event: "store.runtime_v2_execute_resumed", timestamp: "1004.000", payload: { turnId, runId: parentRunId, requestId: "resume-exec-1" } },
+    { event: "store.runtime_v2_execute_resumed", timestamp: "1004.010", payload: { turnId, runId: parentRunId, requestId: "resume-exec-1" } },
+    { event: "store.runtime_v2_subagent_request_resumed", timestamp: "1004.500", payload: { turnId, runId: childRunId, parentRunId, jobId: "job-1" } },
+    // Approvals: tool_permission_requested on parent + approval_requested on child + non-approval recovery stall run.paused ignored
+    { event: "store.runtime_v2_tool_permission_requested", timestamp: "1005.000", payload: { turnId, runId: parentRunId, requestId: "perm-1", commandIdempotencyKey: "cmd-perm-1", toolName: "run_command" } },
+    { event: "store.runtime_v2_approval_requested", timestamp: "1005.010", payload: { turnId, runId: parentRunId, commandKey: "cmd-perm-1" } },
+    { event: "store.runtime_v2_action_requested", timestamp: "1006.000", payload: { turnId, runId: childRunId, parentRunId, requestId: "perm-child-1" } },
+    { event: "store.runtime_v2_ledger_committed", timestamp: "1007.000", payload: { turnId, runId: parentRunId, eventType: "run.paused", blocker: { reasonCode: "recovery_stalled", requestId: "stall-1" } } },
+  ];
+
+  const report = analyzeAgentRuntimeEvents(events);
+  assert.equal(report.tasks.length, 1);
+  assert.deepEqual(report.tasks[0].interventions, {
+    approvals: 2,
+    questions: 2,
+    planApprovals: 1,
+    resumes: 3,
+    total: 5,
+  });
+
+  // Extra resume beyond (approvals + questions) adds to total.
+  const resumeOnlyReport = analyzeAgentRuntimeEvents([
+    { event: "store.runtime_v2_chat_admitted", timestamp: "2000.000", payload: { turnId: "t-chat", runId: "r-chat", strategy: "chat" } },
+    { event: "store.runtime_v2_chat_resumed", timestamp: "2001.000", payload: { turnId: "t-chat", runId: "r-chat" } },
+    { event: "store.runtime_v2_chat_resumed", timestamp: "2002.000", payload: { turnId: "t-chat", runId: "r-chat" } },
+  ]);
+  assert.deepEqual(resumeOnlyReport.tasks[0].interventions, {
+    approvals: 0,
+    questions: 0,
+    planApprovals: 0,
+    resumes: 2,
+    total: 2,
+  });
+
+  // Ledger run.paused approval vs questionnaire blockers & planId dedupe vs distinct requestId on same planId.
+  const ledgerPauseReport = analyzeAgentRuntimeEvents([
+    { event: "store.runtime_v2_plan_admitted", timestamp: "3000.000", payload: { turnId: "t-p", runId: "r-p", strategy: "plan" } },
+    { event: "store.runtime_v2_ledger_committed", timestamp: "3001.000", payload: { turnId: "t-p", runId: "r-p", eventType: "run.paused", blocker: { reasonCode: "user_questionnaire", requestId: "pq-1" } } },
+    { event: "store.runtime_v2_ledger_committed", timestamp: "3001.100", payload: { turnId: "t-p", runId: "r-p", eventType: "run.paused", blocker: { reasonCode: "approval_required", requestId: "pa-1" } } },
+    { event: "store.runtime_v2_plan_approval_committed", timestamp: "3002.000", payload: { planTurnId: "t-p", planId: "wp-shared" } },
+    { event: "store.runtime_v2_plan_approval_committed", timestamp: "3002.100", payload: { planTurnId: "t-p", planId: "wp-shared" } },
+    { event: "store.runtime_v2_plan_approval_committed", timestamp: "3003.000", payload: { planTurnId: "t-p", requestId: "rev-2", planId: "wp-shared" } },
+  ]);
+  assert.deepEqual(ledgerPauseReport.tasks[0].interventions, {
+    approvals: 1,
+    questions: 1,
+    planApprovals: 2,
+    resumes: 0,
+    total: 4,
+  });
+});

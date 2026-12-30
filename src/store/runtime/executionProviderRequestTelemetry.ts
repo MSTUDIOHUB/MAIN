@@ -144,7 +144,8 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
     validationCorrection.active ||
     validationCorrection.repeatedFailedValidations > 0 ||
     validationCorrection.validationCommandUnavailable ||
-    validationCorrection.failedValidationCommand != null;
+    validationCorrection.failedValidationCommand != null ||
+    Boolean(validationCorrection.diagnosticDelta?.hasPrevious);
   const visibleSkillGuidanceDocuments = new Set(live.latestProviderRequestSkillGuidanceWindows.map(window => window.documentKey)).size;
   const recoveryOccurrence = Number(recoveryPressure?.occurrence) || 0;
   let diagnostics: Record<string, unknown> = {};
@@ -211,6 +212,14 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
       ...(validationCorrection.repeatedFailedValidations > 0 ? { validationCorrectionRepeatedFailures: validationCorrection.repeatedFailedValidations } : {}),
       ...(validationCorrection.validationCommandUnavailable ? { validationCommandUnavailable: true } : {}),
       ...(validationCorrection.failedValidationCommand != null ? { failedValidationCommand: validationCorrection.failedValidationCommand } : {}),
+      ...(validationCorrection.diagnosticDelta?.hasPrevious ? {
+        validationDiagnosticDelta: {
+          previousCount: validationCorrection.diagnosticDelta.previousCount,
+          fixedCount: validationCorrection.diagnosticDelta.fixedCount,
+          newCount: validationCorrection.diagnosticDelta.newCount,
+          remainingCount: validationCorrection.diagnosticDelta.remainingCount,
+        },
+      } : {}),
     } : {}),
     structuredActionRequired: input.structuredActionRequired,
     ...(input.forceStructuredAction ? { forceStructuredAction: true } : {}),

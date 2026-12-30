@@ -1316,14 +1316,151 @@ function rootTaskRunIdFor(run) {
   return run.runId || `turn:${run.turnId || run.runIndex}`;
 }
 
-function buildTaskSummaries(runs) {
+const USER_RUN_RESUMED_PATTERN = /^store\.runtime_v2_(?:chat|workspace_read|execute|plan)_resumed$/;
+const QUESTION_BLOCKER_REASONS = new Set([
+  "intent_clarification",
+  "user_questionnaire",
+  "clarification",
+  "questionnaire",
+  "plan_question",
+  "plan_questionnaire",
+  "execution_clarification",
+]);
+
+function interventionBlockerRecord(payload) {
+  return payload?.blocker && typeof payload.blocker === "object" && !Array.isArray(payload.blocker)
+    ? payload.blocker
+    : payload;
+}
+
+function interventionBlockerReason(payload) {
+  const blocker = interventionBlockerRecord(payload);
+  return asString(
+    blocker?.reasonCode ??
+    payload?.blockerReasonCode ??
+    payload?.reasonCode ??
+    payload?.blockerKind ??
+    blocker?.kind ??
+    payload?.kind ??
+    (typeof payload?.blocker === "string" ? payload.blocker : null),
+  );
+}
+
+function isQuestionBlockerPayload(payload) {
+  const blocker = interventionBlockerRecord(payload);
+  const reason = interventionBlockerReason(payload);
+  return Boolean(
+    blocker?.questionnaire ||
+    blocker?.clarification ||
+    payload?.questionnaire ||
+    payload?.clarification ||
+    (reason && QUESTION_BLOCKER_REASONS.has(reason)),
+  );
+}
+
+function isApprovalBlockerPayload(payload) {
+  if (isQuestionBlockerPayload(payload)) return false;
+  const blocker = interventionBlockerRecord(payload);
+  const reason = interventionBlockerReason(payload);
+  return Boolean(
+    blocker?.approval ||
+    payload?.approval === true ||
+    (reason && /(?:approval|permission)/i.test(reason)),
+  );
+}
+
+function classifyInterventionEvent(entry, index) {
+  const name = entry?.event;
+  const p = entry?.payload;
+  if (!name || !p || typeof p !== "object" || Array.isArray(p) || !name.startsWith("store.runtime_v2_")) {
+    return null;
+  }
+  const blocker = interventionBlockerRecord(p);
+  const requestId = asString(p.requestId) || asString(blocker?.requestId);
+  const commandKey = asString(p.commandKey) || asString(p.commandIdempotencyKey);
+  const planId = asString(p.planId) || asString(p.workPlanId);
+  const seqKey = Number.isSafeInteger(p.sequence) ? `seq:${p.sequence}` : null;
+  const ts = asString(entry.timestamp);
+  const fallbackKey = ts ? `${ts}:${name}:${JSON.stringify(p)}` : `idx:${index}`;
+
+  if (name !== "store.runtime_v2_subagent_request_resumed" && USER_RUN_RESUMED_PATTERN.test(name)) {
+    return { category: "resumes", requestId, secondaryKey: commandKey ? `cmd:${commandKey}` : null, fallbackKey };
+  }
+  if (name === "store.runtime_v2_plan_approval_committed") {
+    const secondary = planId ? `plan:${planId}` : (commandKey ? `cmd:${commandKey}` : null);
+    return { category: "planApprovals", requestId, secondaryKey: secondary, fallbackKey };
+  }
+  if (
+    name === "store.runtime_v2_intent_clarification_paused" ||
+    name === "store.runtime_v2_plan_question_paused" ||
+    name === "store.runtime_v2_user_question_paused" ||
+    name === "store.runtime_v2_questionnaire_paused" ||
+    (name === "store.runtime_v2_action_requested" && isQuestionBlockerPayload(p)) ||
+    (name === "store.runtime_v2_ledger_committed" && p.eventType === "run.paused" && isQuestionBlockerPayload(p))
+  ) {
+    const secondary = commandKey ? `cmd:${commandKey}` : seqKey;
+    return { category: "questions", requestId, secondaryKey: secondary, fallbackKey };
+  }
+  if (
+    name === "store.runtime_v2_tool_permission_requested" ||
+    name === "store.runtime_v2_approval_requested" ||
+    (name === "store.runtime_v2_action_requested" && !isQuestionBlockerPayload(p)) ||
+    (name === "store.runtime_v2_ledger_committed" && p.eventType === "run.paused" && isApprovalBlockerPayload(p))
+  ) {
+    const secondary = commandKey ? `cmd:${commandKey}` : seqKey;
+    return { category: "approvals", requestId, secondaryKey: secondary, fallbackKey };
+  }
+  return null;
+}
+
+function recordUniqueIntervention(state, item) {
+  if (item.requestId) {
+    if (state.requests.has(item.requestId)) return false;
+    state.requests.add(item.requestId);
+    if (item.secondaryKey) state.secondary.add(item.secondaryKey);
+    return true;
+  }
+  if (item.secondaryKey) {
+    if (state.secondary.has(item.secondaryKey)) return false;
+    state.secondary.add(item.secondaryKey);
+    return true;
+  }
+  if (state.fallbacks.has(item.fallbackKey)) return false;
+  state.fallbacks.add(item.fallbackKey);
+  return true;
+}
+
+export function summarizeRuntimeInterventions(events) {
+  const trackers = {
+    approvals: { requests: new Set(), secondary: new Set(), fallbacks: new Set() },
+    questions: { requests: new Set(), secondary: new Set(), fallbacks: new Set() },
+    planApprovals: { requests: new Set(), secondary: new Set(), fallbacks: new Set() },
+    resumes: { requests: new Set(), secondary: new Set(), fallbacks: new Set() },
+  };
+  const counts = { approvals: 0, questions: 0, planApprovals: 0, resumes: 0 };
+  for (let index = 0; index < events.length; index += 1) {
+    const classified = classifyInterventionEvent(events[index], index);
+    if (!classified) continue;
+    if (recordUniqueIntervention(trackers[classified.category], classified)) {
+      counts[classified.category] += 1;
+    }
+  }
+  const total = counts.approvals + counts.questions + counts.planApprovals +
+    Math.max(0, counts.resumes - (counts.approvals + counts.questions));
+  return { total, ...counts };
+}
+
+const runInterventionEvents = new WeakMap();
+
+function buildTaskSummaries(runs, turnScopedInterventions = new Map()) {
   const groups = new Map();
   for (const run of runs) {
     const taskRunId = rootTaskRunIdFor(run);
     if (!groups.has(taskRunId)) groups.set(taskRunId, []);
     groups.get(taskRunId).push(run);
   }
-  const tasks = [];
+  const consumedTurnScoped = new Set();
+  const taskEntries = [];
   for (const [taskRunId, group] of groups) {
     const parent =
       group.find((run) => run.runId === taskRunId) ??
@@ -1364,9 +1501,10 @@ function buildTaskSummaries(runs) {
       ? cachedInputTokens / inputTokens
       : null;
 
-    tasks.push({
+    const taskTurnId = parent?.turnId ?? group.find((run) => run.turnId)?.turnId ?? null;
+    taskEntries.push({
       taskRunId,
-      turnId: parent?.turnId ?? group.find((run) => run.turnId)?.turnId ?? null,
+      turnId: taskTurnId,
       workflowMode: parent?.workflowMode ?? group[0]?.workflowMode ?? null,
       terminalResultKind: parent?.terminalResultKind ?? null,
       parentRunId: parent?.runId ?? null,
@@ -1395,7 +1533,19 @@ function buildTaskSummaries(runs) {
         outputTokens,
         cacheHitRate,
       },
+      _groupEvents: group.flatMap((run) => runInterventionEvents.get(run) || []),
     });
+  }
+  const tasks = [];
+  for (const entry of taskEntries) {
+    const { _groupEvents, ...task } = entry;
+    const extra = [];
+    if (task.turnId && turnScopedInterventions.has(task.turnId) && !consumedTurnScoped.has(task.turnId)) {
+      consumedTurnScoped.add(task.turnId);
+      extra.push(...turnScopedInterventions.get(task.turnId));
+    }
+    task.interventions = summarizeRuntimeInterventions([..._groupEvents, ...extra]);
+    tasks.push(task);
   }
   return tasks;
 }
@@ -1405,6 +1555,7 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
   let currentRun = null;
   const runtimeV2Runs = new Map();
   const childOutputEvents = [];
+  const turnScopedInterventions = new Map();
 
   for (const event of events) {
     if (!event || typeof event !== "object") continue;
@@ -1416,7 +1567,14 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
     if (event.event.startsWith("store.runtime_v2_")) {
       const { payload } = event;
       const runId = asString(payload?.runId);
-      if (!runId) continue;
+      if (!runId) {
+        const turnKey = asString(payload?.planTurnId) || asString(payload?.turnId);
+        if (turnKey && classifyInterventionEvent(event, 0)) {
+          if (!turnScopedInterventions.has(turnKey)) turnScopedInterventions.set(turnKey, []);
+          turnScopedInterventions.get(turnKey).push(event);
+        }
+        continue;
+      }
       let entry = runtimeV2Runs.get(runId);
       // UI snapshots can also occur after a session is restored. Never open
       // a run or extend its elapsed time because someone opened the history.
@@ -1433,7 +1591,7 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
         runs.push(entry.run);
       }
       targetRun = entry.run;
-      targetRun.turnId ??= asString(payload.turnId);
+      targetRun.turnId ??= asString(payload.turnId) || asString(payload.planTurnId);
       // Budget and ledger records can precede admission. Only the original
       // run identity describes its intent, even across a Plan handoff.
       if (event.event === "store.runtime_v2_context_budget_resolved" ||
@@ -1458,6 +1616,14 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
       }
     }
     if (targetRun && isRuntimeMetricEvent(event) && !event.event.startsWith("store.runtime_v2_provider_context_audit")) {
+      if (classifyInterventionEvent(event, 0)) {
+        let list = runInterventionEvents.get(targetRun);
+        if (!list) {
+          list = [];
+          runInterventionEvents.set(targetRun, list);
+        }
+        list.push(event);
+      }
       applyEventToRun(targetRun, event);
     }
   }
@@ -1496,7 +1662,7 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
   return {
     schemaVersion: 2,
     runs,
-    tasks: buildTaskSummaries(runs),
+    tasks: buildTaskSummaries(runs, turnScopedInterventions),
     aggregate: buildAggregate(runs),
   };
 }

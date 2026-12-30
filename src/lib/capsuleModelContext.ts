@@ -1,6 +1,16 @@
 import { parseGrillMeCommand } from "./grillMe";
 import { subagentDisplayName } from "./subagentDisplayName";
+import type { CapsuleLiveActivity } from "./capsuleLiveActivity";
 import type { TurnAggregateV1 } from "./runtime/aggregate";
+
+export type CapsuleModelStreamPhase =
+  | "preparing"
+  | "acquiring_lane"
+  | "waiting_response"
+  | "processing_context"
+  | "generating_content"
+  | "assembling_tool_call"
+  | "transport_active_no_progress";
 
 export interface CapsulePromptProgress {
   readonly processedTokens?: number;
@@ -113,6 +123,79 @@ export function formatCapsuleModelDetailWithProgress(
   return suffix
     ? language === "zh" ? `${base}（${suffix}）` : `${base} (${suffix})`
     : base;
+}
+
+export function formatCapsuleModelLiveLine(
+  model: Extract<CapsuleLiveActivity, { kind: "model" }>,
+  language: "zh" | "en",
+): {
+  readonly title: string;
+  readonly detail?: string;
+  readonly waitingSince?: number;
+  readonly streamPhase: CapsuleModelStreamPhase;
+} {
+  const detail = formatCapsuleModelDetailWithProgress(model.context, model.promptProgress, language);
+  const line = (
+    title: string,
+    streamPhase: CapsuleModelStreamPhase,
+    waitingSince?: number,
+  ) => ({
+    title,
+    ...(detail ? { detail } : {}),
+    ...(waitingSince !== undefined ? { waitingSince } : {}),
+    streamPhase,
+  });
+
+  if (model.stage === "acquiring_lane") {
+    return line(
+      language === "zh" ? "正在等待可用模型通道" : "Waiting for an available model slot",
+      "acquiring_lane",
+    );
+  }
+  if (model.stage === "preparing") {
+    return line(
+      language === "zh" ? "正在准备模型请求" : "Preparing the model request",
+      "preparing",
+    );
+  }
+  if (model.stage === "waiting") {
+    if (model.promptProgress) {
+      return line(
+        language === "zh" ? "正在处理上下文" : "Processing context",
+        "processing_context",
+        model.startedAt,
+      );
+    }
+    if (model.transportActiveNoProgress) {
+      return line(
+        language === "zh" ? "传输活跃，暂未观察到新进展" : "Stream active, awaiting effective progress",
+        "transport_active_no_progress",
+        model.startedAt,
+      );
+    }
+    return line(
+      language === "zh" ? "等待模型响应" : "Waiting for the model",
+      "waiting_response",
+      model.startedAt,
+    );
+  }
+  if (model.transportActiveNoProgress) {
+    return line(
+      language === "zh" ? "传输活跃，暂未观察到新进展" : "Stream active, awaiting effective progress",
+      "transport_active_no_progress",
+      model.lastProgressAt ?? model.startedAt,
+    );
+  }
+  if (model.toolCallStreaming) {
+    return line(
+      language === "zh" ? "等待完整工具调用" : "Waiting for complete tool call",
+      "assembling_tool_call",
+    );
+  }
+  return line(
+    language === "zh" ? "正在接收模型输出" : "Receiving model output",
+    "generating_content",
+  );
 }
 
 function appendTokenSuffix(

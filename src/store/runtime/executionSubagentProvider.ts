@@ -387,7 +387,21 @@ export async function requestRuntimeV2ChildStep(input: {
                   },
                   onLifecycle: (event) => {
                     if (event.phase === "prompt_progress") {
+                      activity.reportPromptProgress({
+                        processedTokens: event.processedTokens,
+                        totalTokens: event.totalTokens,
+                        cachedTokens: event.cachedTokens,
+                        percent: event.percent,
+                      });
                       if (isPromptPrefillComplete(event)) activeLane.markFirstToken();
+                      return;
+                    }
+                    if (
+                      event.phase === "first_chunk" ||
+                      event.phase === "chunk_progress" ||
+                      event.phase === "no_chunk_progress_warning"
+                    ) {
+                      activity.reportTransportActivity?.(event.phase);
                       return;
                     }
                     if (event.phase !== "model_progress") return;
