@@ -695,3 +695,223 @@ test("providerModeInstruction distinguishes readyToCollect children from running
   assert.match(onlyRunning, /Child work is active:/);
   assert.match(onlyRunning, /1 free child request slot\./);
 });
+
+test("wait_subagents with wait_mode='any' commits the first ready child early while slower siblings stay running and replays cleanly", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "main-wait-any-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const writes = [];
+  const load = createTsModuleLoader({
+    "../../lib/ipc": {
+      async getFileMetadata(target) {
+        if (!fs.existsSync(path.join(workspace, target))) {
+          throw new Error("FILE_METADATA_NOT_FOUND: missing");
+        }
+        return { path: target };
+      },
+      checkSourceSyntax: async () => ({ ok: true, diagnostics: [] }),
+      findSymbolReferences: async () => ({ references: [] }),
+    },
+    "../../lib/toolExecutor": {
+      async executeTool(name, args) {
+        const file = path.join(workspace, args.path);
+        if (name === "read_file") return fs.readFileSync(file, "utf8");
+        assert.equal(name, "write_file");
+        writes.push(args.path);
+        fs.writeFileSync(file, args.content, { flag: "wx" });
+        return JSON.stringify({ success: true });
+      },
+    },
+  });
+  const kernel = load("src/lib/runtime/index.ts");
+  const { recordAdmittedRuntimeV2Contract } = load("src/store/runtime/executionContract.ts");
+  const { createRuntimeV2SchedulerPort } = load("src/store/runtime/executionSchedulerPort.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtime/executionTypes.ts");
+  const { restoredSubagentReceipt } = load("src/store/runtime/executionSubagentHandoff.ts");
+  const { turn, run } = makeOwners(workspace);
+  const { getState, apply } = makeApply(kernel);
+
+  const contractArgs = {
+    summary: "Create fast.js and slow.js",
+    changes: [
+      { operation: "create", targets: ["fast.js"], change: "Create fast.js", expectedOutcome: "fast.js created" },
+      { operation: "create", targets: ["slow.js"], change: "Create slow.js", expectedOutcome: "slow.js created" },
+    ],
+    validations: [{ kind: "finite_command", command: "node --check fast.js slow.js", expectedOutcome: "valid syntax" }],
+  };
+  apply({ type: "turn.admitted", turn, strategy: "execute", objective: contractArgs.summary, constraints: [], acceptanceCriteria: [] });
+  apply({ type: "run.started", run, phase: "acting" });
+  apply({
+    type: "command.scheduled",
+    run,
+    command: { kind: "execute_tool", run, phase: "acting", idempotencyKey: "contract",
+      payload: { toolName: "record_execution_contract", arguments: contractArgs } },
+  });
+  apply({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "contract",
+    status: "succeeded",
+    evidence: [],
+    executionContractReceipt: recordAdmittedRuntimeV2Contract(getState(), contractArgs).receipt,
+  });
+
+  let nextIdx = 0;
+  const { jobs } = kernel.scheduleRuntimeV2Subagents({
+    parentRun: run,
+    maxActiveJobs: 2,
+    requestedAt: getState().updatedAt,
+    nextId: () => ["writer-fast", "writer-slow"][nextIdx++],
+    candidates: [
+      {
+        scopeKey: "impl-fast", taskKind: "implement", accessMode: "write",
+        objective: "Create fast.js", implementationOperation: "create", implementationPlan: "fast",
+        successCriteria: "fast.js exists", allowedPaths: ["fast.js"],
+      },
+      {
+        scopeKey: "impl-slow", taskKind: "implement", accessMode: "write",
+        objective: "Create slow.js", implementationOperation: "create", implementationPlan: "slow",
+        successCriteria: "slow.js exists", allowedPaths: ["slow.js"],
+      },
+    ],
+  });
+  const [fastJob, slowJob] = jobs;
+  apply({ type: "subagents.scheduled", run, maxActiveSubagents: 2, jobs });
+
+  const live = createRuntimeV2LiveExecutionState();
+  const makeChildResult = (job, file, evId) => ({
+    job,
+    status: "completed",
+    evidence: [{ id: evId, kind: "subagent", target: file, version: "staged:pending" }],
+    inheritedEvidence: [],
+    summary: `Staged ${file} [${evId}].`,
+    report: kernel.compileRuntimeV2SubagentTextReport({
+      summary: `Staged ${file} [${evId}].`,
+      evidence: [{ id: evId, kind: "subagent", target: file, version: "staged:pending" }],
+    }),
+    stagedMutations: [{
+      schemaVersion: "runtime-v2-staged-child-mutation.v1",
+      id: job.id,
+      evidenceId: evId,
+      targets: [file],
+      baseVersions: { [file]: null },
+      toolName: "write_file",
+      arguments: { path: file, content: `export const file = "${file}";\n` },
+    }],
+  });
+
+  let releaseSlow;
+  const slowPromise = new Promise((resolve) => {
+    releaseSlow = () => resolve(makeChildResult(slowJob, "slow.js", "stage-slow"));
+  });
+  live.childTelemetry.set(fastJob.id, { firstTokenAt: 10, closedAt: 15 });
+  live.childTelemetry.set(slowJob.id, { firstTokenAt: 12, closedAt: null });
+  live.childWriteScopes.set(fastJob.id, ["fast.js"]);
+  live.childWriteScopes.set(slowJob.id, ["slow.js"]);
+  live.childRuns.set(fastJob.id, Promise.resolve(makeChildResult(fastJob, "fast.js", "stage-fast")));
+  live.childRuns.set(slowJob.id, slowPromise);
+
+  // decision.ts converts wait_mode="any" on wait_subagents into waitMode="any" on join_subagents.
+  const pendingState = {
+    ...getState(),
+    pendingToolCalls: [{ id: "wait-any-1", name: "wait_subagents", arguments: { wait_mode: "any" } }],
+  };
+  const [joinAnyCmd] = kernel.decideNextCommands(pendingState, {
+    subagentPreference: "allowed", subagentCapacity: 2, subagentRequestMode: "parallel",
+  });
+  assert.equal(joinAnyCmd.kind, "join_subagents");
+  assert.equal(joinAnyCmd.payload.waitMode, "any");
+  assert.deepEqual(joinAnyCmd.payload.jobIds, [fastJob.id, slowJob.id]);
+
+  // Verify default wait_mode keeps waitMode omitted ("all").
+  const defaultState = {
+    ...getState(),
+    pendingToolCalls: [{ id: "wait-all-1", name: "wait_subagents", arguments: {} }],
+  };
+  const [joinDefaultCmd] = kernel.decideNextCommands(defaultState, {
+    subagentPreference: "allowed", subagentCapacity: 2, subagentRequestMode: "parallel",
+  });
+  assert.equal(joinDefaultCmd.payload.waitMode, undefined);
+
+  const logs = [];
+  const scheduler = createRuntimeV2SchedulerPort({
+    live,
+    context: { turnId: turn.turnId, runWorkspace: workspace, runSessionKey: turn.sessionKey, phaseLanguage: "en" },
+    get: () => ({
+      config: {},
+      currentTurnExecutionConsent: { turnId: turn.turnId, granted: true },
+      runtimeV2Checkpoints: {
+        [turn.turnId]: kernel.createRuntimeV2Checkpoint({
+          aggregate: getState(), revision: getState().nextSequence, updatedAt: getState().updatedAt,
+        }),
+      },
+    }),
+    now: () => 25,
+    logStoreEvent: (name, payload) => logs.push({ name, payload }),
+  });
+
+  // 1. wait_mode="any" settles immediately when fastJob resolves, without blocking on slowJob.
+  live.messages.push({
+    role: "assistant",
+    content: "",
+    tool_calls: [{ id: "wait-any-1", type: "function", function: { name: "wait_subagents", arguments: '{"wait_mode":"any"}' } }],
+  });
+  apply({ type: "command.scheduled", run, command: joinAnyCmd });
+  const anyEvents = await kernel.executeRuntimeV2SchedulerLifecycle({
+    command: joinAnyCmd,
+    scheduler,
+    signal: new AbortController().signal,
+    getScheduledSubagents: () => getState().subagents,
+    commitPrepared: async (draft) => apply(draft),
+  });
+  anyEvents.forEach(apply);
+
+  assert.deepEqual(writes, ["fast.js"]);
+  assert.equal(fs.existsSync(path.join(workspace, "fast.js")), true);
+  assert.equal(fs.existsSync(path.join(workspace, "slow.js")), false);
+  assert.equal(live.childRuns.has(fastJob.id), false);
+  assert.equal(live.childRuns.has(slowJob.id), true, "slower sibling keeps running in background");
+  assert.equal(live.childWriteScopes.has(fastJob.id), false);
+  assert.deepEqual(live.childWriteScopes.get(slowJob.id), ["slow.js"]);
+  const batchLog = logs.findLast((l) => l.name === "runtime_v2_subagent_batch_joined");
+  assert.equal(batchLog.payload.waitMode, "any");
+  assert.equal(batchLog.payload.remainingActiveCount, 1);
+  const firstToolResult = live.messages.findLast((m) => m.role === "tool" && m.tool_call_id === "wait-any-1");
+  assert.match(firstToolResult.content, /SUBAGENT_RESULTS/);
+  assert.match(firstToolResult.content, /Still running in background \(1\): .*writer-slow \[slow\.js\]/);
+
+  // Cold replay of wait_mode="any" reconstructs the settled receipt even while slowJob is still running.
+  const replayedReceipt = restoredSubagentReceipt(getState(), joinAnyCmd);
+  assert.ok(replayedReceipt);
+  assert.equal(replayedReceipt[0], "wait-any-1");
+  assert.match(replayedReceipt[1], /writer-fast/);
+
+  // 2. Subsequent wait_subagents joins and commits slowJob once it completes.
+  releaseSlow();
+  const followUpState = {
+    ...getState(),
+    pendingToolCalls: [{ id: "wait-rest-2", name: "wait_subagents", arguments: {} }],
+  };
+  const [joinRestCmd] = kernel.decideNextCommands(followUpState, {
+    subagentPreference: "allowed", subagentCapacity: 2, subagentRequestMode: "parallel",
+  });
+  assert.deepEqual(joinRestCmd.payload.jobIds, [slowJob.id]);
+  live.messages.push({
+    role: "assistant",
+    content: "",
+    tool_calls: [{ id: "wait-rest-2", type: "function", function: { name: "wait_subagents", arguments: "{}" } }],
+  });
+  apply({ type: "command.scheduled", run, command: joinRestCmd });
+  const restEvents = await kernel.executeRuntimeV2SchedulerLifecycle({
+    command: joinRestCmd,
+    scheduler,
+    signal: new AbortController().signal,
+    getScheduledSubagents: () => getState().subagents,
+    commitPrepared: async (draft) => apply(draft),
+  });
+  restEvents.forEach(apply);
+
+  assert.deepEqual(writes, ["fast.js", "slow.js"]);
+  assert.equal(fs.existsSync(path.join(workspace, "slow.js")), true);
+  assert.equal(live.childRuns.size, 0);
+  assert.equal(live.childWriteScopes.size, 0);
+});

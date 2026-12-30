@@ -265,3 +265,94 @@ test("checkpoint restore preserves pending blocking review findings, conditional
     });
   }
 });
+
+test("advisory-only review findings do not inject resolve_review_finding into tool schema; blocking findings admit it monotonically", () => {
+  let state = ev(null, "turn.admitted", {
+    turn, strategy: "execute", objective: "Edit and review Pool.cs", constraints: [], acceptanceCriteria: ["Pool works"],
+  });
+  state = ev(state, "run.started", { run, phase: "acting" });
+  state = ev(state, "command.scheduled", {
+    run, command: { idempotencyKey: "mut-1", kind: "execute_tool", run, phase: "acting",
+      payload: { toolName: "write_file", arguments: { path: "Assets/Pool.cs", content: "// pool" } } },
+  });
+  state = ev(state, "tool.completed", {
+    run, idempotencyKey: "mut-1", status: "succeeded", effectKind: "workspace_change",
+    mutationRequests: [{ target: "Assets/Pool.cs", operation: "create" }],
+    evidence: [{ id: "m-1", kind: "mutation", target: "Assets/Pool.cs", version: "sha256-" + "1".repeat(64) }],
+  });
+  state = ev(state, "subagents.scheduled", {
+    run, maxActiveSubagents: 2, jobs: [{
+      id: "rev-adv", run: { ...run, runId: "c-adv", parentRunId: run.runId }, parentRunId: run.runId,
+      scopeKey: "adv-review", taskKind: "review", accessMode: "read", objective: "Review Pool.cs",
+      allowedPaths: ["Assets/Pool.cs"], status: "queued", requestedAt: 5, firstTokenAt: null, closedAt: null, summary: null,
+    }],
+  });
+  const advReport = kernel.compileRuntimeV2SubagentTextReport({
+    summary: "[ADVISORY] Assets/Pool.cs: consider adding XML doc comment (rev-ev-1).",
+    evidence: [{ id: "rev-ev-1", kind: "source", target: "Assets/Pool.cs", version: "sha256-" + "1".repeat(64) }],
+  });
+  state = ev(state, "subagent.telemetry", { run, telemetry: { jobId: "rev-adv", phase: "request_opened", at: 6 } });
+  state = ev(state, "subagent.telemetry", { run, telemetry: { jobId: "rev-adv", phase: "closed", at: 7 } });
+  state = ev(state, "subagent.completed", {
+    run, jobId: "rev-adv", status: "completed", summary: advReport.summary,
+    evidence: [{ id: "rev-ev-1", kind: "source", target: "Assets/Pool.cs", version: "sha256-" + "1".repeat(64) }],
+    report: advReport,
+  });
+
+  const allDefs = runtimeV2ToolDefinitions();
+  const live = { childWriteScopes: new Map(), admittedDynamicToolNames: new Set() };
+  const cmd = { idempotencyKey: "req-1", kind: "request_model", run, phase: "acting", payload: { mode: "execute", collaborationAllowed: true } };
+  const select = (agg) => selectRuntimeV2ProviderToolDefinitions({
+    ports: {
+      context: { turnId: turn.turnId, runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey },
+      live,
+      get: () => ({
+        currentTurnId: turn.turnId,
+        conversationTurns: [{ id: turn.turnId }],
+        runtimeV2Checkpoints: { [turn.turnId]: kernel.createRuntimeV2Checkpoint({ aggregate: agg, revision: agg.nextSequence, updatedAt: agg.updatedAt }) },
+      }),
+    },
+    command: cmd,
+    available: allDefs,
+  }).map((t) => t.function.name);
+
+  const afterAdvisory = select(state);
+  assert.equal(afterAdvisory.includes("resolve_review_finding"), false, "advisory-only review must not churn tool schema");
+
+  // Once a blocking finding arrives, resolve_review_finding appends at the tail and stays monotonically present after resolution.
+  state = ev(state, "subagents.scheduled", {
+    run, maxActiveSubagents: 2, jobs: [{
+      id: "rev-blk", run: { ...run, runId: "c-blk", parentRunId: run.runId }, parentRunId: run.runId,
+      scopeKey: "blk-review", taskKind: "review", accessMode: "read", objective: "Review Pool.cs again",
+      allowedPaths: ["Assets/Pool.cs"], status: "queued", requestedAt: 8, firstTokenAt: null, closedAt: null, summary: null,
+    }],
+  });
+  const blkReport = kernel.compileRuntimeV2SubagentTextReport({
+    summary: "[BLOCKING] Assets/Pool.cs: missing null guard (rev-ev-2).",
+    evidence: [{ id: "rev-ev-2", kind: "source", target: "Assets/Pool.cs", version: "sha256-" + "1".repeat(64) }],
+  });
+  state = ev(state, "subagent.telemetry", { run, telemetry: { jobId: "rev-blk", phase: "request_opened", at: 9 } });
+  state = ev(state, "subagent.telemetry", { run, telemetry: { jobId: "rev-blk", phase: "closed", at: 10 } });
+  state = ev(state, "subagent.completed", {
+    run, jobId: "rev-blk", status: "completed", summary: blkReport.summary,
+    evidence: [{ id: "rev-ev-2", kind: "source", target: "Assets/Pool.cs", version: "sha256-" + "1".repeat(64) }],
+    report: blkReport,
+  });
+
+  const afterBlocking = select(state);
+  assert.equal(afterBlocking.includes("resolve_review_finding"), true);
+  assert.deepEqual(afterBlocking.slice(0, afterAdvisory.length), afterAdvisory, "blocking tool must append at the tail");
+
+  // Resolving the blocking finding keeps resolve_review_finding stably present for the rest of the run.
+  state = ev(state, "observation.recorded", {
+    run, evidence: { id: "src-1", kind: "source", target: "Assets/Pool.cs", version: "sha256-" + "1".repeat(64) },
+  });
+  const resolveArgs = { finding_id: "rev-blk:f1", disposition: "falsified", summary: "Checked", verification_evidence_ids: ["src-1"] };
+  state = ev(state, "command.scheduled", {
+    run, command: { idempotencyKey: "res-1", kind: "execute_tool", run, phase: "acting", payload: { toolName: "resolve_review_finding", arguments: resolveArgs } },
+  });
+  state = ev(state, "tool.completed", {
+    run, idempotencyKey: "res-1", status: "succeeded", operationName: "resolve_review_finding", effectKind: "observation", evidence: [], modelContent: JSON.stringify(resolveArgs),
+  });
+  assert.deepEqual(select(state), afterBlocking, "admitted resolve_review_finding must stay monotonically in wire schema");
+});

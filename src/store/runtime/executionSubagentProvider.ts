@@ -62,6 +62,61 @@ export type RuntimeV2ChildResponseMode =
 
 export type RuntimeV2ChildOutputRecoveryMode = "disable_reasoning" | "bounded_feedback" | "lower_reasoning_effort";
 
+export interface RuntimeV2ChildRecoveryContext {
+  readonly availableSourceTargets: readonly string[];
+  readonly inheritedEvidenceIds: readonly string[];
+  readonly stagedTargets: readonly string[];
+  readonly remainingAllowedTargets: readonly string[];
+  readonly unreadAllowedTargets: readonly string[];
+  readonly canStageMutations: boolean;
+}
+
+export function buildRuntimeV2ChildRecoveryPivotMessage(input: {
+  readonly job: RuntimeV2SubagentJob;
+  readonly recoveryOccurrence: number;
+  readonly recoveryContext?: RuntimeV2ChildRecoveryContext;
+}): string {
+  const base = `CHILD_RECOVERY_PIVOT ${input.recoveryOccurrence}: the previous child step produced no new evidence.`;
+  const ctx = input.recoveryContext;
+  if (!ctx) {
+    return `${base} Use a genuinely different allowed read/validation action for one named missing fact, or conclude from retained evidence. Do not repeat the closed action.`;
+  }
+  const sourceSummary = ctx.availableSourceTargets.length > 0
+    ? `Available source targets: [${ctx.availableSourceTargets.join(", ")}].`
+    : "Available source targets: none.";
+  const inheritedSummary = ctx.inheritedEvidenceIds.length > 0
+    ? `Inherited parent evidence IDs: [${ctx.inheritedEvidenceIds.join(", ")}].`
+    : "";
+  if (input.job.taskKind === "implement" && input.job.accessMode === "write") {
+    const stagedSummary = `Staged targets: [${ctx.stagedTargets.join(", ") || "none"}].`;
+    const remainingSummary = `Remaining un-staged allowed targets: [${ctx.remainingAllowedTargets.join(", ") || "none"}].`;
+    const actionDirective = ctx.remainingAllowedTargets.length === 0
+      ? "All assigned targets are already staged; return your concise final summary citing the staged evidence IDs without calling more tools."
+      : ctx.canStageMutations
+        ? [
+            `You already hold the required source/preconditions to stage your ${input.job.implementationOperation || "edit"} mutation now—call write_file, replace_in_file, apply_patch, or delete_workspace_path on the covered target(s) instead of repeating unchanged reads.`,
+            ctx.unreadAllowedTargets.length > 0
+              ? `Unread targets requiring one bounded read before staging: [${ctx.unreadAllowedTargets.join(", ")}].`
+              : "",
+            "If you cannot complete the edit, conclude immediately naming the exact missing evidence or permission blocker.",
+          ].filter(Boolean).join(" ")
+        : [
+            ctx.unreadAllowedTargets.length > 0
+              ? `Read the exact missing target(s) [${ctx.unreadAllowedTargets.join(", ")}] with a single bounded read_file before staging, or conclude naming the exact missing evidence or permission blocker.`
+              : "Stage your assigned mutation or conclude naming the exact missing evidence or permission blocker.",
+          ].join(" ");
+    return [base, sourceSummary, inheritedSummary, stagedSummary, remainingSummary, actionDirective]
+      .filter(Boolean)
+      .join(" ");
+  }
+  return [
+    base,
+    sourceSummary,
+    inheritedSummary,
+    "Use a genuinely different allowed read/validation action for one named missing fact, or conclude from retained evidence. Do not repeat the closed action.",
+  ].filter(Boolean).join(" ");
+}
+
 export interface RuntimeV2ChildStepResult extends RuntimeV2NormalizedProviderResult {
   /** Preserve the negotiated transport when a fresh decision can recover from truncation. */
   readonly retryWithoutReasoning?: ProviderTransportAttempt;
@@ -95,6 +150,7 @@ export async function requestRuntimeV2ChildStep(input: {
   readonly signal: AbortSignal;
   readonly deadlineAt: number;
   readonly recoveryOccurrence: number;
+  readonly recoveryContext?: RuntimeV2ChildRecoveryContext;
   readonly reasoningBoundary?: number;
   readonly readPressure?: ExecutionReadPressure;
   readonly retryWithoutReasoning?: ProviderTransportAttempt;
@@ -141,8 +197,11 @@ export async function requestRuntimeV2ChildStep(input: {
           ? [{
               role: "system" as const,
               runtimeSystemOrigin: "main_runtime_v2" as const,
-              content:
-                `CHILD_RECOVERY_PIVOT ${input.recoveryOccurrence}: the previous child step produced no new evidence. Use a genuinely different allowed read/validation action for one named missing fact, or conclude from retained evidence. Do not repeat the closed action.`,
+              content: buildRuntimeV2ChildRecoveryPivotMessage({
+                job: input.job,
+                recoveryOccurrence: input.recoveryOccurrence,
+                recoveryContext: input.recoveryContext,
+              }),
             }]
           : []),
         ...(attempt.textEnvelope

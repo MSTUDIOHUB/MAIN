@@ -55,7 +55,7 @@ export function restoredSubagentReceipt(
   if (!Array.isArray(jobIds) || !jobIds.length) return;
   const settled = aggregate.subagents.filter(job => job.parentRunId === command.run.runId &&
     jobIds.includes(job.id) && job.status !== "queued" && job.status !== "running");
-  if (settled.length === jobIds.length) {
+  if (command.payload.waitMode === "any" ? settled.length > 0 : settled.length === jobIds.length) {
     return [toolCallId, ["SUBAGENT_RESULTS", ...settled.map(job =>
       `Handle: ${runtimeV2SubagentModelHandle(job)}\nStatus: ${job.status}`)].join("\n")];
   }

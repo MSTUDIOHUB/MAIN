@@ -13,6 +13,7 @@ import { READ_ONLY_SUBAGENT_ACCESS_MODES, READ_ONLY_SUBAGENT_TASK_KINDS, type To
 import type { ToolCapabilityRegistry } from "../../lib/toolCapabilities";
 import { isWorkspaceMutationToolName, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
 import {
+  deriveRuntimeV2ReviewDispositionLedger,
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   runtimeV2CanAdvertiseSubagentSpawn,
@@ -329,8 +330,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
 
   // Execute and Validate retain their authorized workspace tools throughout
   // recovery. Collaboration reflects the work available in this request.
-  const hasCompletedReviewSubagent = Boolean(
-    aggregate?.subagents.some((job) => job.taskKind === "review" && job.status === "completed"),
+  const hasBlockingReviewFindings = Boolean(
+    aggregate && deriveRuntimeV2ReviewDispositionLedger(aggregate).pendingBlockingCount > 0,
   );
   const unitySceneApproved = aggregate?.workPlan?.status === "approved" &&
     aggregate.sealedWorkPlan?.draft.steps.some(step => step.operation === "create" &&
@@ -343,11 +344,13 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   if (canUseDynamicExecuteTools && hasRunCommand && hasActiveCommandJobs) {
     admittedDynamic?.add(WAIT_COMMAND_JOB);
   }
-  if (hasCompletedReviewSubagent) {
+  if (hasBlockingReviewFindings) {
     admittedDynamic?.add(RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME);
   }
   const hasWaitCommandJob = hasRunCommand && (hasActiveCommandJobs || Boolean(admittedDynamic?.has(WAIT_COMMAND_JOB)));
   const hasReadCommandOutput = hasCurrentCommandDiagnostics;
+  const hasReviewFindingTool = hasBlockingReviewFindings ||
+    Boolean(admittedDynamic?.has(RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME));
   const requirement = aggregate?.objective.completionRequirement;
   const attachment = requirement?.kind === "requested_operation" && requirement.channel === "artifact";
   const requestedControls = requirement?.kind === "requested_operation" && requirement.channel === "external"
@@ -368,7 +371,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     if (name === READ_COMMAND_OUTPUT) return canUseDynamicExecuteTools && hasReadCommandOutput;
     if (name === WAIT_COMMAND_JOB) return canUseDynamicExecuteTools && hasWaitCommandJob;
     if (name === "run_isolated_test") return hasWorkspace && aggregate?.strategy === "execute";
-    if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
+    if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasReviewFindingTool;
     if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
       return aggregate?.strategy === "execute" &&
         (!investigationOnly || name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME);
@@ -442,7 +445,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ...capabilityBrowserTools,
       ...(hasReadCommandOutput ? [READ_COMMAND_OUTPUT] : []),
       ...(hasWaitCommandJob ? [WAIT_COMMAND_JOB] : []),
-      ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
+      ...(hasReviewFindingTool ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
     ]),
   });
   // A pause creates a fresh live state on resume. Preserve the original

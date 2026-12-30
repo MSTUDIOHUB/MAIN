@@ -431,12 +431,43 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
             }
           }
         }
-        const rawResults = await Promise.all(jobIds.map(async (jobId) => {
-          const promise = input.live.childRuns.get(jobId);
-          if (promise) return await promise;
-          const job = runSubagents.find((candidate) => candidate.id === jobId);
-          return job ? missingRuntimeV2ChildResult(input, command, job) : null;
-        }));
+        const waitAny =
+          command.payload.waitMode === "any" &&
+          command.payload.finalJoin !== true &&
+          !automaticJoinReason &&
+          jobIds.length > 1;
+        const resolveJobPromises = async (): Promise<readonly (RuntimeV2ChildResult | null)[]> => {
+          if (!waitAny) {
+            return Promise.all(jobIds.map(async (jobId) => {
+              const promise = input.live.childRuns.get(jobId);
+              if (promise) return await promise;
+              const job = runSubagents.find((candidate) => candidate.id === jobId);
+              return job ? missingRuntimeV2ChildResult(input, command, job) : null;
+            }));
+          }
+          const settledByJobId = new Map<string, RuntimeV2ChildResult | null>();
+          const racePromises: Array<Promise<string>> = [];
+          for (const jobId of jobIds) {
+            const promise = input.live.childRuns.get(jobId);
+            if (!promise) {
+              const job = runSubagents.find((candidate) => candidate.id === jobId);
+              settledByJobId.set(jobId, job ? missingRuntimeV2ChildResult(input, command, job) : null);
+              continue;
+            }
+            racePromises.push(promise.then((value) => {
+              settledByJobId.set(jobId, value);
+              return jobId;
+            }));
+          }
+          if (settledByJobId.size === 0 && racePromises.length > 0) {
+            await Promise.race(racePromises);
+            await Promise.resolve();
+          }
+          return jobIds
+            .filter((jobId) => settledByJobId.has(jobId))
+            .map((jobId) => settledByJobId.get(jobId) ?? null);
+        };
+        const rawResults = await resolveJobPromises();
         const results: Array<RuntimeV2ChildResult | null> = [];
         for (const result of rawResults) {
           if (!result) { results.push(null); continue; }
@@ -511,15 +542,20 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         }
         const concurrency = deriveRuntimeV2SubagentConcurrency(allObservedJobs);
         const overlapDiagnostics = runtimeV2ParentOverlapDiagnostics({ jobs: allObservedJobs, aggregate, measuredAt: input.now() });
+        const remainingActiveJobs = allObservedJobs.filter((job) => job.status === "queued" || job.status === "running");
         input.logStoreEvent("runtime_v2_subagent_batch_joined", {
           turnId: command.run.turnId, runId: command.run.runId, jobCount: observedJobs.length,
+          waitMode: waitAny ? "any" : "all", remainingActiveCount: remainingActiveJobs.length,
           peakInFlight: concurrency.peakInFlight, hasRequestOverlap: concurrency.hasRequestOverlap, ...overlapDiagnostics,
         });
-        const remainingActiveJobs = allObservedJobs.filter((job) => job.status === "queued" || job.status === "running");
         if (!hasToolCallId && observedJobs.length > 0 && remainingActiveJobs.length === 0) {
           writeRuntimeV2SettledBatchAnchor(input.live, allObservedJobs, observedJobs.length);
         }
-        closeCollaborationToolCall(input, command, formatRuntimeV2SubagentJoinResults(childSections, observedJobs));
+        closeCollaborationToolCall(
+          input,
+          command,
+          formatRuntimeV2SubagentJoinResults(childSections, observedJobs, remainingActiveJobs),
+        );
         return events;
       }
       throw new Error(`Unsupported Runtime scheduler command: ${command.kind}`);

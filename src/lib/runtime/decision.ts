@@ -1,4 +1,5 @@
 import { runtimeV2PendingGuidance } from "./guidance";
+import { pendingVisualRepair } from "./visualRepair";
 export type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 import { deriveRuntimeV2ProviderRecoveryPressure } from "./providerRecoveryWindow";
 export { deriveRuntimeV2ProviderRecoveryPressure, deriveRuntimeV2ProviderRecoveryWindow } from "./providerRecoveryWindow";
@@ -472,7 +473,23 @@ export function decideNextCommands(
   state: TurnAggregateV1,
   input: RuntimeV2DecisionInput = {},
 ): readonly RuntimeV2Command[] {
-  const next = nextCommandCandidates(state, input);
+  let next = nextCommandCandidates(state, input);
+  // Only replace a request the controller already needs. Checks, joins,
+  // cancellation and newer guidance take precedence over presentation.
+  if (next[0]?.kind === "request_model" && !runtimeV2PendingGuidance(state)) {
+    const pending = pendingVisualRepair(state);
+    if (pending && !pending.issue.retryable) {
+      return nextCommandCandidates(state, {
+        resultKind: "partial", resultReason: pending.issue.message,
+        finalMarkdown: [pending.issue.message, pending.draft].join("\n\n"),
+      });
+    }
+    if (pending) next = [boundedCommand(state, "request_model", {
+      mode: state.strategy === "chat" || state.strategy === "analyze" ? state.strategy : "conclude",
+      visualRepair: true, allowedToolNames: [], objective: state.objective.text,
+      evidenceIds: state.evidence.map(item => item.id),
+    })];
+  }
   const candidate = next[0];
   // A runtime-owned check has no provider call to close. Give control back
   // instead of rescheduling the same unconfirmed side effect on every tick.
@@ -606,11 +623,13 @@ function nextCommandCandidates(
         !resolution.unresolved.length && toolCall.arguments.no_independent_work !== true &&
         !joining.some(job => isSubagentSettledForJoin(job, input))
         ? independentParentTask(state, activeJobs, joining) : undefined;
+      const waitMode = toolCall.arguments.wait_mode === "any" ? "any" : "all";
       return [boundedCommand(state, "join_subagents", {
         toolCallId: toolCall.id,
         arguments: toolCall.arguments,
         requestedJobIds: requested,
         jobIds: parentTask ? [] : jobIds,
+        ...(waitMode === "any" ? { waitMode } : {}),
         ...(parentTask ? { deferredJobIds: jobIds, parentTask, runtimeControlPlane: true } : {}),
         ...(alreadySettledJobIds.length > 0 ? { alreadySettledJobIds } : {}),
         optionalJoinRejected: requestedIds.length > 0 && jobIds.length === 0,

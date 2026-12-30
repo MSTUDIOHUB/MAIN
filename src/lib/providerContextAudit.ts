@@ -35,6 +35,10 @@ interface RequestShape {
   readonly messages: readonly string[];
   readonly tools: readonly string[];
   readonly options: string;
+  readonly systemTokens: number;
+  readonly toolTokenEstimates: readonly number[];
+  readonly messageTokenEstimates: readonly number[];
+  readonly estimatedInputTokens: number;
 }
 
 export interface ProviderDispatchTiming {
@@ -190,13 +194,19 @@ export function beginProviderContextAudit(
   const mcpSchemaTokens = textCatalog.incomplete ? null : mcpEntries.reduce((sum, [, schema]) => sum + estimateTokens(schema), 0);
   const digest = (value: unknown) => sha256Hex(`${processId}\u0000${serialized(value)}`);
   const firstMessage = record(history[0]);
+  const systemValue = system ?? instructions ?? systemInstruction ??
+    (firstMessage.role === "system" || firstMessage.role === "developer" ? firstMessage.content : undefined);
+  const estimatedInputTokens = estimatePromptTokens({ messages, input, contents, system, instructions, systemInstruction, tools });
   const shape: RequestShape = {
     dispatchSequence,
     model: digest(model), endpoint: digest(endpointIdentity(url)), protocol,
-    system: digest(system ?? instructions ?? systemInstruction ??
-      (firstMessage.role === "system" || firstMessage.role === "developer" ? firstMessage.content : undefined)),
+    system: digest(systemValue),
     messages: history.map(digest), tools: schemaEntries.map(([, schema]) => digest(schema)),
     options: digest(settings),
+    systemTokens: systemValue === undefined ? 0 : estimateTokens(serialized(systemValue)),
+    toolTokenEstimates: schemaEntries.map(([, schema]) => estimateTokens(schema)),
+    messageTokenEstimates: history.map(msg => estimateTokens(serialized(msg))),
+    estimatedInputTokens,
   };
   const scope = JSON.stringify([audit.turnId, audit.runId, audit.attemptId]);
   const previous = previousRequests.get(scope);
@@ -206,6 +216,8 @@ export function beginProviderContextAudit(
 
   const prefixChanges: PrefixChange[] = [];
   let commonMessageCount: number | null = null;
+  let commonPrefixEstimatedTokens: number | undefined;
+  let prefixLossEstimatedTokens: number | undefined;
   if (previous) {
     if (previous.model !== shape.model) prefixChanges.push("model");
     if (previous.endpoint !== shape.endpoint) prefixChanges.push("endpoint");
@@ -223,13 +235,39 @@ export function beginProviderContextAudit(
     // A pure trim has no changed message inside the shared span.
     if (commonMessageCount < Math.min(previous.messages.length, shape.messages.length)) prefixChanges.push("message_history");
     if (previous.options !== shape.options) prefixChanges.push("request_options");
+
+    commonPrefixEstimatedTokens = 0;
+    if (previous.model === shape.model && previous.endpoint === shape.endpoint &&
+        previous.protocol === protocol && previous.system === shape.system) {
+      const toolsMatch = sameItems(previous.tools, shape.tools);
+      if (toolsMatch && commonMessageCount === previous.messages.length) {
+        commonPrefixEstimatedTokens = previous.estimatedInputTokens;
+      } else {
+        let commonTools = 0;
+        if (!toolsMatch) {
+          while (commonTools < Math.min(previous.tools.length, shape.tools.length) &&
+              previous.tools[commonTools] === shape.tools[commonTools]) {
+            commonTools++;
+          }
+        }
+        const retainedTokens = previous.systemTokens +
+          previous.toolTokenEstimates.slice(0, toolsMatch ? previous.toolTokenEstimates.length : commonTools).reduce((a, b) => a + b, 0) +
+          (toolsMatch ? previous.messageTokenEstimates.slice(0, commonMessageCount).reduce((a, b) => a + b, 0) : 0);
+        const componentTotal = previous.systemTokens +
+          previous.toolTokenEstimates.reduce((a, b) => a + b, 0) +
+          previous.messageTokenEstimates.reduce((a, b) => a + b, 0);
+        commonPrefixEstimatedTokens = componentTotal > 0
+          ? Math.min(previous.estimatedInputTokens, Math.round((retainedTokens * previous.estimatedInputTokens) / componentTotal))
+          : 0;
+      }
+    }
+    prefixLossEstimatedTokens = Math.max(0, previous.estimatedInputTokens - commonPrefixEstimatedTokens);
   }
   const historyChange = !previous ? "initial" :
     commonMessageCount! < Math.min(previous.messages.length, shape.messages.length) ? "rewrite" :
     shape.messages.length > previous.messages.length ? "append" :
     shape.messages.length < previous.messages.length ? "trim" : "identical";
 
-  const estimatedInputTokens = estimatePromptTokens({ messages, input, contents, system, instructions, systemInstruction, tools });
   const sections = audit.sections?.();
   function sectionTokens(section: string | undefined): number {
     return section && systemTexts.some(text => text.includes(section)) ? estimateTokens(section) : 0;
@@ -247,6 +285,7 @@ export function beginProviderContextAudit(
     parentRunId: audit.parentRunId ?? null, commandKey: audit.commandKey, lane: audit.lane, protocol,
     previousDispatchSequence: previous?.dispatchSequence ?? null, prefixChanges, commonMessageCount,
     historyChange,
+    ...(commonPrefixEstimatedTokens !== undefined ? { commonPrefixEstimatedTokens, prefixLossEstimatedTokens } : {}),
     ...(historyChange === "rewrite" || historyChange === "trim" ? { firstChangedMessageIndex: commonMessageCount } : {}),
     ...(audit.disposition && { disposition: audit.disposition }),
     ...(audit.attempt && { attempt: audit.attempt }),

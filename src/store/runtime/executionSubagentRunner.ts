@@ -72,7 +72,11 @@ import {
   RuntimeV2ChildDeadlineError,
   VALIDATION_CHILD_TOOL_NAMES,
 } from "./executionSubagentPolicy";
-import { requestRuntimeV2ChildStep, type RuntimeV2ChildStepResult } from "./executionSubagentProvider";
+import {
+  requestRuntimeV2ChildStep,
+  type RuntimeV2ChildRecoveryContext,
+  type RuntimeV2ChildStepResult,
+} from "./executionSubagentProvider";
 import {
   asModelLaneResourceInterruption,
   buildRuntimeV2ChildOutputRecoveryPrompt,
@@ -213,6 +217,46 @@ async function runRuntimeV2Child(input: {
       // Retries and citation repair keep this decision's budget. A fresh
       // decision after tool results can adopt a completed parent refresh.
       const ports = decisionPorts ??= withRuntimeV2BudgetSnapshot(input.ports);
+      const recoveryOccurrence = recoveryLease?.occurrence || 0;
+      let recoveryContext: RuntimeV2ChildRecoveryContext | undefined;
+      if (recoveryOccurrence > 0) {
+        const observedTargetByNorm = new Map<string, string>();
+        for (const allowed of input.job.allowedPaths) {
+          observedTargetByNorm.set(normalizedRuntimeV2SubagentPath(allowed), allowed);
+        }
+        for (const item of sourceCoverage ?? []) {
+          observedTargetByNorm.set(normalizedRuntimeV2SubagentPath(item.target), item.target);
+        }
+        const availableSourceTargets = [...new Set([
+          ...(sourceCoverage ?? []).map((item) => item.target),
+          ...[...observedVersions.keys()].map((norm) => observedTargetByNorm.get(norm) ?? norm),
+        ])];
+        const stagedTargets = [...new Set(stagedMutations.flatMap((item) => item.targets))];
+        const remainingAllowedTargets = input.job.allowedPaths.filter((allowed) =>
+          !stagedMutations.some((staged) =>
+            staged.targets.some((target) => runtimeV2SubagentPathsOverlap(allowed, target)),
+          ),
+        );
+        const unreadAllowedTargets =
+          input.job.taskKind === "implement" && input.job.implementationOperation !== "create"
+            ? remainingAllowedTargets.filter((allowed) =>
+                !observedVersions.has(normalizedRuntimeV2SubagentPath(allowed)),
+              )
+            : [];
+        recoveryContext = {
+          availableSourceTargets,
+          inheritedEvidenceIds: inheritedEvidence.slice(0, 12).map((item) => runtimeV2ParentEvidenceLabel(item.id)),
+          stagedTargets,
+          remainingAllowedTargets,
+          unreadAllowedTargets,
+          canStageMutations:
+            input.job.taskKind === "implement" &&
+            input.job.accessMode === "write" &&
+            remainingAllowedTargets.length > 0 &&
+            (input.job.implementationOperation === "create" ||
+              unreadAllowedTargets.length < remainingAllowedTargets.length),
+        };
+      }
       let result: RuntimeV2ChildStepResult;
       try {
         result = await requestRuntimeV2ChildStep({
@@ -228,7 +272,8 @@ async function runRuntimeV2Child(input: {
           readPressure: readPressure.batches > 1 && readPressure.repeated >= readPressure.fresh
             ? readPressure : undefined,
           deadlineAt,
-          recoveryOccurrence: recoveryLease?.occurrence || 0,
+          recoveryOccurrence,
+          recoveryContext,
         });
         // A citation repair or another action may share the negotiated
         // transport. Only the actual retry consumes its private allowance.
@@ -389,6 +434,7 @@ async function runRuntimeV2Child(input: {
       let repeated = 0, fresh = 0;
       let progressed = false;
       let closedObservationLoopDetected = false;
+      const newlyRejectedReusedFingerprints = new Set<string>();
       for (const call of calls) {
         input.signal.throwIfAborted();
         if (!acceptedCallIds.has(call.id)) {
@@ -424,8 +470,33 @@ async function runRuntimeV2Child(input: {
               await defaultReadWorkspaceFileVersion(source.target, workspace) === source.version) {
             input.signal.throwIfAborted();
             repeated++;
+            const reuseFingerprint = `parent_reused:${source.target}:${source.version}`;
+            if (
+              runtimeV2ChildClosedObservationLoopDetected({
+                fingerprint: reuseFingerprint,
+                isNewEvidence: false,
+                previouslyRejectedFingerprints: rejectedClosedObservationFingerprints,
+              })
+            ) {
+              closedObservationLoopDetected = true;
+            } else {
+              newlyRejectedReusedFingerprints.add(reuseFingerprint);
+            }
             const label = runtimeV2ParentEvidenceLabel(proof.id);
-            appendToolResult(call.id, `PARENT_EVIDENCE_REUSED: ${label} covers this request in PARENT_CONTEXT_CAPSULE. Cite ${label} for these unchanged lines.`);
+            const remainingTargets = input.job.taskKind === "implement" && input.job.accessMode === "write"
+              ? input.job.allowedPaths.filter((allowed) =>
+                  !stagedMutations.some((staged) =>
+                    staged.targets.some((target) => runtimeV2SubagentPathsOverlap(allowed, target)),
+                  ),
+                )
+              : [];
+            const implementHint = remainingTargets.length > 0
+              ? ` You already have the current source for ${source.target}; stage your ${input.job.implementationOperation || "edit"} on [${remainingTargets.join(", ")}] or report the exact missing evidence/blocker instead of rereading.`
+              : "";
+            appendToolResult(
+              call.id,
+              `PARENT_EVIDENCE_REUSED: ${label} covers this request in PARENT_CONTEXT_CAPSULE. Cite ${label} for these unchanged lines.${implementHint}`,
+            );
             input.ports.logStoreEvent("runtime_v2_subagent_source_reused", {
               turnId: input.job.run.turnId, runId: input.job.parentRunId, jobId: input.job.id,
               target: source.target, sourceVersion: source.version, evidenceId: label,
@@ -653,7 +724,11 @@ async function runRuntimeV2Child(input: {
         reportRepairUsed = false;
         rejectedClosedActionIdentities.clear();
         rejectedClosedObservationFingerprints.clear();
-      } else if (closedActionLoopDetected || closedObservationLoopDetected) {
+      } else {
+        for (const fingerprint of newlyRejectedReusedFingerprints) {
+          rejectedClosedObservationFingerprints.add(fingerprint);
+        }
+        if (closedActionLoopDetected || closedObservationLoopDetected) {
         recoveryStalled = true;
         input.ports.logStoreEvent(
           closedObservationLoopDetected
@@ -671,6 +746,7 @@ async function runRuntimeV2Child(input: {
           },
         );
         break;
+        }
       }
       recoveryLease = advanceRuntimeV2ChildRecoveryStallLease({
         current: recoveryLease,

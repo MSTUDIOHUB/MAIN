@@ -125,12 +125,18 @@ export function writeRuntimeV2SettledBatchAnchor(
 export function formatRuntimeV2SubagentJoinResults(
   childSections: readonly string[],
   observedJobs: readonly RuntimeV2SubagentJob[],
+  remainingActiveJobs: readonly RuntimeV2SubagentJob[] = [],
 ): string {
   return [
     "SUBAGENT_RESULTS",
     ...childSections,
     observedJobs.some((job) => job.status !== "completed")
       ? "One or more child tasks did not complete. Continue the objective directly using any retained evidence."
+      : "",
+    remainingActiveJobs.length > 0
+      ? `Still running in background (${remainingActiveJobs.length}): ${remainingActiveJobs
+          .map((job) => `${runtimeV2SubagentModelHandle(job)}${job.allowedPaths.length ? ` [${job.allowedPaths.join(", ")}]` : ""}`)
+          .join(", ")}. Continue independent work or call wait_subagents when ready.`
       : "",
   ].filter(Boolean).join("\n");
 }

@@ -245,7 +245,9 @@ export function providerModeInstruction(
             ? `New review handoff for ${JSON.stringify(command.payload.deliveredReviewPaths)}. Use relevant findings for your next action. Verify any material gaps.`
             : "",
           toolSurface.hasWaitSubagents
-            ? "Continue independent work in parallel. Use wait_subagents only when blocked on an active child. Optional read-only work needs exact subagent_ids and the dependent action in dependency." : "",
+            ? runningSubagents.length > 1
+              ? 'Continue independent work in parallel. Use wait_subagents only when blocked on an active child (pass wait_mode="any" to collect the next ready child while slower siblings keep running). Optional read-only work needs exact subagent_ids and the dependent action in dependency.'
+              : "Continue independent work in parallel. Use wait_subagents only when blocked on an active child. Optional read-only work needs exact subagent_ids and the dependent action in dependency." : "",
         ].filter(Boolean).join("\n")
       : "",
     allSubagentsSettled

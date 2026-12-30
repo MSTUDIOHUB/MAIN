@@ -1224,3 +1224,102 @@ for (const mode of ["current", "stale", "missing", "uncovered", "direct"]) {
     }
   });
 }
+
+test("repeated parent-evidence reuse closes observation loop for implement child and supplies implement recovery guidance", async (t) => {
+  const { buildRuntimeV2ChildRecoveryPivotMessage } = loadWorkspaceTs("src/store/runtime/executionSubagentProvider.ts");
+  const context = loadWorkspaceTs("src/store/runtime/executionSubagentContext.ts");
+  const carry = loadWorkspaceTs("src/store/runtime/sessionSourceCarryover.ts");
+  const file = "src/main.js";
+  const version = "sha256-" + "d".repeat(64);
+  const coverage = {
+    target: file,
+    version,
+    totalLines: 2,
+    complete: true,
+    windows: [{ startLine: 1, endLine: 2, content: "const a = 1;\nconst b = 2;\n" }],
+  };
+  const item = { id: "E12", kind: "source", target: file, version };
+
+  // 1. Implement child repeatedly requesting different line slices covered by PARENT_CONTEXT_CAPSULE
+  //    receives implementHint on turn 1, recoveryContext on turn 2, and closes in 2 turns.
+  {
+    const f = createRunnerFixture({ taskKind: "implement", allowedPaths: [file] });
+    f.job.accessMode = "write";
+    f.job.implementationOperation = "modify";
+    f.job.implementationPlan = "Update const a to 2";
+    t.mock.method(context, "buildRuntimeV2SubagentContextCapsule", () => ({
+      context: JSON.stringify({ parentEvidenceCatalog: [{ ...item, id: "parent:E12" }], relevantParentContext: [coverage] }),
+      inheritedEvidence: [item],
+      sourceVersions: new Map([[file, version]]),
+      sourceCoverage: [coverage],
+    }));
+    t.mock.method(carry, "defaultReadWorkspaceFileVersion", async () => version);
+
+    const stepInputs = [];
+    const requests = [readSource("r1", file, 1), readSource("r2", file, 2)];
+    t.mock.method(f.childProvider, "requestRuntimeV2ChildStep", async (stepInput) => {
+      stepInputs.push({
+        recoveryOccurrence: stepInput.recoveryOccurrence,
+        recoveryContext: stepInput.recoveryContext,
+        lastToolContent: stepInput.messages.findLast((m) => m.role === "tool")?.content || "",
+      });
+      return { diagnostics: [], visibleText: "", toolCalls: [requests.shift()] };
+    });
+
+    const result = await f.startRuntimeV2Child(f.ports, f.job, new AbortController().signal);
+    assert.equal(result.status, "failed");
+    assert.equal(stepInputs.length, 2);
+    assert.equal(f.events.some((e) => e.type === "runtime_v2_subagent_closed_observation_loop"), true);
+    assert.match(stepInputs[1].lastToolContent, /PARENT_EVIDENCE_REUSED: parent:E12/);
+    assert.match(stepInputs[1].lastToolContent, /stage your modify on \[src\/main\.js\]/i);
+    assert.equal(stepInputs[1].recoveryOccurrence, 1);
+    assert.equal(stepInputs[1].recoveryContext.canStageMutations, true);
+    assert.deepEqual(stepInputs[1].recoveryContext.availableSourceTargets, [file]);
+    assert.deepEqual(stepInputs[1].recoveryContext.remainingAllowedTargets, [file]);
+    assert.deepEqual(stepInputs[1].recoveryContext.unreadAllowedTargets, []);
+  }
+
+  // 2. Verify buildRuntimeV2ChildRecoveryPivotMessage formats actionable implement vs read-only guidance.
+  const implementPivot = buildRuntimeV2ChildRecoveryPivotMessage({
+    job: {
+      taskKind: "implement",
+      accessMode: "write",
+      implementationOperation: "modify",
+      allowedPaths: ["src/a.ts", "src/b.ts"],
+    },
+    recoveryOccurrence: 1,
+    recoveryContext: {
+      availableSourceTargets: ["src/a.ts"],
+      inheritedEvidenceIds: ["parent:E1"],
+      stagedTargets: [],
+      remainingAllowedTargets: ["src/a.ts", "src/b.ts"],
+      unreadAllowedTargets: ["src/b.ts"],
+      canStageMutations: true,
+    },
+  });
+  assert.match(implementPivot, /CHILD_RECOVERY_PIVOT 1/);
+  assert.match(implementPivot, /Available source targets: \[src\/a\.ts\]/);
+  assert.match(implementPivot, /Inherited parent evidence IDs: \[parent:E1\]/);
+  assert.match(implementPivot, /Remaining un-staged allowed targets: \[src\/a\.ts, src\/b\.ts\]/);
+  assert.match(implementPivot, /already hold the required source\/preconditions to stage your modify mutation now/);
+  assert.match(implementPivot, /Unread targets requiring one bounded read before staging: \[src\/b\.ts\]/);
+
+  const allStagedPivot = buildRuntimeV2ChildRecoveryPivotMessage({
+    job: {
+      taskKind: "implement",
+      accessMode: "write",
+      implementationOperation: "create",
+      allowedPaths: ["src/only.ts"],
+    },
+    recoveryOccurrence: 2,
+    recoveryContext: {
+      availableSourceTargets: [],
+      inheritedEvidenceIds: [],
+      stagedTargets: ["src/only.ts"],
+      remainingAllowedTargets: [],
+      unreadAllowedTargets: [],
+      canStageMutations: false,
+    },
+  });
+  assert.match(allStagedPivot, /All assigned targets are already staged; return your concise final summary/);
+});
