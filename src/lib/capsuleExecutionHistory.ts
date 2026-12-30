@@ -42,7 +42,8 @@ export function collectCapsuleExecutionHistory(
     const timeout = fact.reason === "reasoning_only_timeout";
     const seconds = Math.max(0, Math.round(fact.elapsedMs / 1000));
     items.push({ key: "retry-" + id, kind: "retry", at: fact.at,
-      title: timeout ? (zh ? "推理超时，已重试" : "Retried after reasoning timeout")
+      title: fact.reason === "reasoning_repetition" ? (zh ? "检测到重复推理，已重试" : "Retried after repeated reasoning")
+        : timeout ? (zh ? "推理超时，已重试" : "Retried after reasoning timeout")
         : (zh ? "输出截断，已重试" : "Retried after truncated output"),
       detail: zh ? `上次请求耗时 ${seconds} 秒` : `Previous request took ${seconds}s` });
   }

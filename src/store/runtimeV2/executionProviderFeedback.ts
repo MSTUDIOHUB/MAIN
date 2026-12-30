@@ -98,6 +98,11 @@ export function runtimeV2RepeatedActionFeedback(
       }
       lines.push("effect: none", "Reuse a committed result. Continue any remaining work or validation against the current version.");
     }
+  } else if (input.call.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+    lines.push(
+      "effect: none",
+      "Do not resubmit the same update_tasks payload. Fix the invalid field noted above, or skip update_tasks and continue remaining work or give your final report if current checks already satisfy the request.",
+    );
   } else if (targets.length > 0) {
     const visibleTargets = new Set(
       (input.visibleSourceTargets || [])
@@ -357,7 +362,8 @@ export function shouldPruneAlternativeRecoveryExamples(input: {
   const latestResponded = [...(input.aggregate?.events || [])].reverse().find((event) => event.type === "provider.responded");
   if (latestResponded?.type === "provider.responded" &&
       (latestResponded.result.actionReceipts || []).some((receipt) =>
-        receipt.status === "rejected" && receipt.reasonCode !== "source_already_visible" && receipt.priorFeedbackObserved === true
+        receipt.status === "rejected" && receipt.reasonCode !== "source_already_visible" &&
+        receipt.call.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME && receipt.priorFeedbackObserved === true
       )) {
     return true;
   }

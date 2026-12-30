@@ -307,7 +307,7 @@
 @media (prefers-reduced-motion:no-preference) {
   .timeline .activity-dot[data-status=running], .timeline .streaming-mark { animation: timeline-pulse 1.35s ease-in-out infinite; }
 }
-.timeline .turn-activity { margin-inline-start: var(--agent-offset); font-size: 12px; color: var(--muted); }
+.timeline .turn-activity { font-size: 12px; color: var(--muted); }
 .turn-activity .icon { width: 14px; height: 14px; }
 .turn-activity .activity-toggle {
   display: flex;

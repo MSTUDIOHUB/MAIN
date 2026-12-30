@@ -41,6 +41,9 @@ export function nextAutomaticReview(
       automaticReviewKey: scope.scopeKey,
       proactiveKey: scope.proactiveKey,
       reviewVersions: scope.reviewVersions,
+      // The version list can also include diagnostic dependencies. A parent
+      // assignment must come from the candidate, never the leftover files.
+      ...(scope.parentPaths.length ? { parentPaths: scope.parentPaths } : {}),
       arguments: { required_paths: scope.primaryEvidence.map(item => item.path).join("\n") },
     };
   }

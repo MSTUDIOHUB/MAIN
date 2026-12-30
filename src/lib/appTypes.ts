@@ -95,6 +95,9 @@ export interface AppConfig {
   sessionRecordingEnabled: boolean;
   debugRecordFullTurnProcess: boolean;
   reasoningDisplay: ReasoningDisplayMode;
+  showLocalReasoningDetails?: boolean;
+  adaptiveReasoningRecovery?: boolean;
+  allowReasoningEffortFallback?: boolean;
   eventStreamMode: EventStreamMode;
   toolFeedbackFormat: ToolFeedbackFormat;
   local: LocalConfig;

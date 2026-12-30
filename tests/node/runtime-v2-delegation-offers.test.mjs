@@ -49,7 +49,9 @@ test("automatic scheduling hides manual proposals throughout execution and plann
     hasSpawnSubagent: false, hasWaitSubagents: true, hasReadFile: true, hasMutation: true });
   for (const mode of ["execute", "analyze"]) {
     const guidance = prompt({ mode });
-    assert.match(guidance, /MAIN schedules independent work.*targets and depends_on/);
+    assert.match(guidance, /MAIN schedules independent work.*Continue your own work/);
+    assert.doesNotMatch(guidance, /update_tasks|record_execution_contract|depends_on/,
+      "registration capacity alone says nothing about the implementation scope");
     assert.doesNotMatch(guidance, /spawn_subagent|free child request slots|must delegate/i);
   }
   for (const override of [

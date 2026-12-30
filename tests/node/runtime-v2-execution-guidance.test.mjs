@@ -164,6 +164,40 @@ for (const retry of [false, true]) test(`the provider can report a validated cha
   } finally { f.restore(); }
 });
 
+test('a missing file does not trigger the Chinese executable checklist prompt', async () => {
+  const f = fixture({ strategy: 'execute', objective: '检查控制器，调整版本显示并验证。' });
+  f.ports.context.phaseLanguage = 'zh';
+  try {
+    f.action({ name: 'read_file', arguments: { path: 'src/unknown.ts' } });
+    const miss = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(miss.status, 'failed');
+    assert.match(f.wires.at(-1).at(-1).content, /做必要的简短调查再列清单/);
+    f.action({ name: 'read_file', arguments: { path: 'src/existing-controller.ts' } });
+    await f.execute((await f.request()).toolCalls[0]);
+    assert.doesNotMatch(f.wires.at(-1).at(-1).content, /首次行动|多步骤工作在范围明确后/);
+    f.action('已确认控制器版本。');
+    await f.request();
+    assert.match(f.wires.at(-1).at(-1).content, /只填已确认的目标与必要依赖/);
+  } finally { f.restore(); }
+});
+
+for (const strategy of ['analyze', 'execute']) test(`${strategy} investigates uncertain scope before prompting once for actionable work`, async () => {
+  const f = fixture({ strategy, objective: 'Review the controller and inspect its version.' });
+  try {
+    f.action({ name: 'read_file', arguments: { path: 'src/existing-controller.ts' } });
+    await f.execute((await f.request()).toolCalls[0]);
+    assert.match(f.wires.at(-1).at(-1).content, /investigate briefly before making a checklist/);
+    assert.doesNotMatch(f.wires.at(-1).at(-1).content, /alongside the first substantive action/);
+    f.action({ name: 'read_file', arguments: { path: 'config/version.txt' } });
+    await f.execute((await f.request()).toolCalls[0]);
+    assert.match(f.wires.at(-1).at(-1).content, /Once scope is clear.*update_tasks.*confirmed targets/);
+    f.action('Reviewed the controller and its version.');
+    await f.request();
+    assert.doesNotMatch(f.wires.at(-1).at(-1).content, /Once scope is clear.*update_tasks/);
+    assert.deepEqual(f.writes, []);
+  } finally { f.restore(); }
+});
+
 for (const strategy of ['analyze', 'execute']) test(`${strategy} can share a checklist with its first read without creating evidence or repeated reminders`, async () => {
   const f = fixture({ strategy, objective: 'Review the controller and inspect its version.' });
   const tasks = [{ title: 'Review controller', status: 'in_progress' }, { title: 'Inspect version', status: 'pending' }];
@@ -171,7 +205,7 @@ for (const strategy of ['analyze', 'execute']) test(`${strategy} can share a che
     f.action([{ name: 'update_tasks', arguments: { tasks } }, { name: 'read_file', arguments: { path: 'src/existing-controller.ts' } }]);
     const response = await f.request();
     assert.ok(f.offers.at(-1).names.includes('update_tasks'));
-    assert.match(f.wires.at(-1).at(-1).content, /multi-step.*update_tasks.*first/i);
+    assert.match(f.wires.at(-1).at(-1).content, /Handle simple work directly/);
     assert.deepEqual(response.toolCalls.map(call => call.name), ['update_tasks', 'read_file']);
     const receipt = await f.execute(response.toolCalls[0]);
     assert.equal(receipt.status, 'succeeded');
@@ -181,7 +215,7 @@ for (const strategy of ['analyze', 'execute']) test(`${strategy} can share a che
     assert.equal(read.evidence[0]?.kind, 'source');
     f.action('The controller exports a constant.');
     await f.request();
-    assert.doesNotMatch(f.wires.at(-1).at(-1).content, /multi-step.*update_tasks.*first/i);
+    assert.doesNotMatch(f.wires.at(-1).at(-1).content, /Once scope is clear.*update_tasks/);
     assert.match(f.wires.at(-1).at(-1).content, /turn_tasks_v1/);
     if (strategy === 'analyze') assert.doesNotMatch(f.wires.at(-1).at(-1).content, /Finish outstanding changes/);
     assert.deepEqual(f.writes, []);

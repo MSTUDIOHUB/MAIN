@@ -229,6 +229,7 @@ function mapToolStatus(block: any): TurnArchiveStepStatus {
 export function summarizeTurnActivityIssues(
   steps: readonly Pick<TurnArchiveStep, "status" | "items">[],
   language: ToolPresentationLanguage,
+  options: { readonly validationPassed?: boolean } = {},
 ) {
   const zh = language === "zh";
   let failed = 0, blocked = 0, notRun = 0, delegationFailed = 0, commandFailed = 0;
@@ -243,15 +244,20 @@ export function summarizeTurnActivityIssues(
   }
   const other = failed - delegationFailed;
   const commandsOnly = delegationFailed && commandFailed === other;
+  // Earlier failed commands superseded by a passing current-version check are
+  // debugging history, not open problems.
+  const recovered = Boolean(options.validationPassed) && delegationFailed === 0 && other > 0 && commandFailed === other;
   const label = [
-    other > 0 && (commandsOnly
+    other > 0 && (recovered
+      ? zh ? `过程调试失败 ${other}（已通过复验）` : `${other} check ${other === 1 ? "retry" : "retries"} recovered`
+      : commandsOnly
       ? zh ? `命令失败 ${other}` : `${other} commands failed`
       : zh ? `失败 ${other}` : `${other} failed`),
     delegationFailed > 0 && (zh ? `委派失败 ${delegationFailed}` : `${delegationFailed} delegations failed`),
     blocked > 0 && (zh ? `受阻 ${blocked}` : `${blocked} blocked`),
     notRun > 0 && (zh ? `未执行 ${notRun}` : `${notRun} not run`),
   ].filter(Boolean).join(" · ");
-  return { failed, delegationFailed, blocked, notRun, label };
+  return { failed, unresolvedFailed: recovered ? 0 : failed, recoveredFailed: recovered ? other : 0, delegationFailed, blocked, notRun, label };
 }
 
 function isContextPhase(kind: TurnArchiveStepKind): boolean {

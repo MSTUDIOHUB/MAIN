@@ -1485,6 +1485,11 @@ test("phone Tasks update live outside activity, stay above the final reply and f
   }, message);
   const capture = async label => {
     await expect(card).toBeInViewport();
+    const column = await page.locator(".timeline .transcript").boundingBox();
+    for (const row of [activity, card]) {
+      const box = await row.boundingBox();
+      assert(Math.abs(box.x - column.x) < 1 && Math.abs(box.width - column.width) < 1, label);
+    }
     assert(await card.evaluate(el => [el, ...el.querySelectorAll('[data-testid="turn-task-item"],button')]
       .every(row => row.scrollWidth <= row.clientWidth + 1)));
     if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {

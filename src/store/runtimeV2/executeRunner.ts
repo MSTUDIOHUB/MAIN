@@ -47,6 +47,7 @@ import { runtimeV2ExecuteAcceptanceEvidenceRequirements } from "./executionAccep
 import {
   runtimeV2DirectUnityCSharpSettlement,
   runtimeV2ExecutionRecoveryBlocker,
+  concludeRuntimeV2ChecklistStall,
   runtimeV2ExecuteTerminalDecision,
   runtimeV2PhaseTransitionMessage,
   recoverRuntimeV2Validation,
@@ -547,6 +548,10 @@ export async function runSubmitRuntimeV2Execute(
         aggregate: before, language: input.context.phaseLanguage,
         hasProjectValidation: projectValidators.length > 0, approvalPending,
       }, nextId)) continue;
+      if (!signal.aborted && !approvalPending && await concludeRuntimeV2ChecklistStall(controller, {
+        aggregate: before, pressure: providerRecoveryPressure, lease: providerRecoveryLease, now: Date.now(),
+        turnId: identity.turn.turnId, runId: identity.run.runId, logStoreEvent: input.logStoreEvent,
+      })) continue;
       const recoveryBlocker = !signal.aborted && !approvalPending && runtimeV2ExecutionRecoveryBlocker({ aggregate: before, pressure: providerRecoveryPressure,
         lease: providerRecoveryLease, now: Date.now(), language: input.context.phaseLanguage });
       if (recoveryBlocker) {

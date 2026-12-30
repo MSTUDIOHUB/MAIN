@@ -74,6 +74,7 @@ export function automaticReviewAdmission(input: RuntimeV2ExecutionPortsInput, co
   if (!candidate?.reviewVersions?.length || candidate.accessMode !== "read" ||
       candidate.taskKind === "implement" || candidate.directContractReview ||
       canonicalJson(candidate.reviewVersions) !== canonicalJson(command.payload.reviewVersions ?? null) ||
+      (command.payload.parentPaths !== undefined && canonicalJson(candidate.parentPaths) !== canonicalJson(command.payload.parentPaths)) ||
       active.some(job => !disjoint(job.allowedPaths, [...candidate.allowedPaths, ...candidate.parentPaths]))) return;
   return { capacity, workspace, candidate, versions: candidate.reviewVersions };
 }

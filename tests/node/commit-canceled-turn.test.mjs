@@ -1563,3 +1563,72 @@ test("multiple deferred inputs use an exact latest-wins queue id and replay only
     terminalSettled: false,
   }), "retain_for_reconciliation");
 });
+
+test("parent Stop settles live children on replay, keeps settled work and flags an interrupted writer join", async () => {
+  let checkpoint = runtimeCheckpoint();
+  const run = checkpoint.aggregate.run.identity;
+  const append = (type, fields) => {
+    const sequence = checkpoint.aggregate.nextSequence;
+    const result = runtimeV2.appendRuntimeV2Checkpoint({
+      checkpoint, owner: checkpoint.owner, expectedRevision: checkpoint.revision,
+      event: { schemaVersion: runtimeV2.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence,
+        eventId: "child-" + sequence, at: 3 + sequence, type, run, ...fields },
+    });
+    assert.equal(result.disposition, "committed");
+    checkpoint = result.checkpoint;
+  };
+  const ids = ["queued", "reading", "settled", "writer", "deferred"];
+  const jobs = ids.map(id => ({
+    id, run: { ...run, runId: "run-" + id, attemptId: run.attemptId + ":child:" + id, parentRunId: run.runId },
+    parentRunId: run.runId, scopeKey: id, objective: "Check " + id, allowedPaths: [id + ".ts"],
+    ...(["writer", "deferred"].includes(id) && { taskKind: "implement", accessMode: "write",
+      implementationOperation: "modify", implementationPlan: "Stage a change." }),
+    status: "queued", requestedAt: 3, firstTokenAt: null, closedAt: null, summary: null,
+  }));
+  append("subagents.scheduled", { jobs, maxActiveSubagents: jobs.length });
+  for (const jobId of ids.slice(1)) {
+    append("subagent.telemetry", { telemetry: { jobId, phase: "request_opened", at: 5 } });
+  }
+  append("subagent.telemetry", { telemetry: { jobId: "settled", phase: "closed", at: 7 } });
+  append("subagent.completed", { jobId: "settled", status: "failed", summary: "Existing failure", evidence: [] });
+  for (const id of ["deferred", "writer"]) {
+    append("command.scheduled", { command: {
+      kind: "join_subagents", idempotencyKey: "join-" + id, run, phase: "observing",
+      payload: { jobIds: [id], ...(id === "deferred" && { deferredJobIds: [id], parentTask: { id: "a" } }) },
+    } });
+  }
+  const harness = createHarness({ state: { runtimeV2Checkpoints: { "turn-1": checkpoint } }, input: { nowMs: () => 100 } });
+  assert.equal((await commitCanceledTurn(harness.input)).committed, true);
+  const durable = JSON.parse(JSON.stringify(harness.persisted.at(-1)));
+  const { aggregate } = runtimeV2.normalizeRuntimeV2Checkpoint(durable.runtimeV2Checkpoints["turn-1"]);
+  assert.equal(aggregate.terminalOutcome.resultKind, "canceled");
+  assert.deepEqual(aggregate.subagents.map(job => job.status), ["canceled", "canceled", "failed", "failed", "canceled"]);
+  assert.deepEqual(aggregate.subagents.map(job => job.closedAt), [100, 100, 7, 100, 100]);
+  assert.equal(aggregate.subagents[2].summary, "Existing failure");
+  // Previous events-only v5 receipts kept the child states from before Stop.
+  const legacy = JSON.parse(JSON.stringify(durable.runtimeV2Checkpoints["turn-1"]));
+  delete legacy.aggregate;
+  delete legacy.scheduledCommands;
+  legacy.aggregateDigest = runtimeV2.runtimeV2AggregateDigest({
+    ...aggregate, subagents: checkpoint.aggregate.subagents,
+  });
+  const migrated = runtimeV2.normalizeRuntimeV2Checkpoint(legacy);
+  assert.deepEqual(migrated?.aggregate, aggregate);
+  assert.equal(migrated.aggregateDigest, runtimeV2.runtimeV2AggregateDigest(aggregate));
+  const corrupt = structuredClone(legacy);
+  corrupt.events.find(e => e.type === "subagent.completed").summary = "Different receipt";
+  assert.equal(runtimeV2.normalizeRuntimeV2Checkpoint(corrupt), null);
+  assert.equal(runtimeV2.normalizeRuntimeV2Checkpoint({ ...legacy, aggregateDigest: "invalid" }), null);
+  assert.ok(aggregate.subagents.every(job => job.firstTokenAt === null && !job.report));
+  assert.equal(aggregate.events.filter(e => e.type === "subagent.completed").length, 1);
+  assert.ok(!aggregate.events.some(e => e.type.startsWith("subagent.handoff")));
+  for (const id of ids) {
+    for (const type of ["subagent.completed", "subagent.closed"]) {
+      assert.equal(durable.runtimeEvents.filter(e => e.type === type && e.subagentId === id).length, 1);
+    }
+  }
+  const { reconcileRuntimeV2SubagentEvents } = loadTranspiledModuleSync(
+    path.join(workspaceRoot, "src/store/runtimeV2/subagentProjection.ts"));
+  const after = reconcileRuntimeV2SubagentEvents(durable.runtimeEvents, aggregate, durable, "zh");
+  assert.deepEqual(after, durable.runtimeEvents);
+});

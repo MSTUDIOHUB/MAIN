@@ -394,11 +394,20 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
           closeNoActiveSubagentWaitCall(input, command);
           return [];
         }
+        // A parent draft can race a preferred review that is already
+        // streaming. Finish that review under its original deadline so its
+        // handoff can invalidate the draft. Never promote a queued request.
+        const finishReviews = command.payload.finalJoin === true && command.payload.finishActiveReviews === true &&
+          command.payload.cancelUnusedProactive !== true && input.context.readOnlyStrategy === "analyze" &&
+          input.context.turnInputContextSignals?.subagentPreference === "preferred" && !signal.aborted;
+        const joiningReview = (job: RuntimeV2SubagentJob) => finishReviews && job.accessMode === "read" &&
+          job.taskKind === "review" && job.proactiveKey && job.status === "running" &&
+          input.live.childTelemetry.get(job.id)?.firstTokenAt != null;
         if (jobIds.length > 0) {
           // While the parent is joining a writer it cannot use the reserved
           // request slot. Release it even on automatic verification/final joins.
           for (const job of runSubagents) {
-            if (!jobIds.includes(job.id) || !(hasToolCallId && job.proactiveKey ||
+            if (!jobIds.includes(job.id) || !(joiningReview(job) || hasToolCallId && job.proactiveKey ||
                 job.accessMode === "write" && !job.sourceToolCallId)) continue;
             const telemetry = input.live.childTelemetry.get(job.id);
             if (telemetry) telemetry.dependencyRequired = true;
@@ -417,7 +426,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         if (command.payload.cancelUnusedProactive === true ||
           (command.payload.finalJoin === true && !command.payload.automaticJoinReason && !command.payload.toolCallId)) {
           for (const job of runSubagents) {
-            if (job.proactiveKey && jobIds.includes(job.id) && input.live.childTelemetry.get(job.id)?.closedAt == null) {
+            if (job.proactiveKey && jobIds.includes(job.id) && !joiningReview(job) && input.live.childTelemetry.get(job.id)?.closedAt == null) {
               input.live.childAbortControllers.get(job.id)?.abort("optional_collaboration_no_longer_needed");
             }
           }

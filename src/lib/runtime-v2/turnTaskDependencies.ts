@@ -9,6 +9,24 @@ export function isActiveTurnTask(task: Task) {
     (task.status === "in_progress" || task.kind === "change" && task.status === "partial");
 }
 
+/** A common inspection can unlock independent contract assignments, but
+ * cannot prove which change owns which file. Keep explicit stops intact. */
+export function readySharedInspections(submitted: readonly Task[], projected: readonly Task[]) {
+  const changes = projected.filter(task => task.kind === "change");
+  const ids = new Set(changes[0]?.depends_on);
+  if (changes.length < 2 || !ids.size) return;
+  const unbound = (task: Task) =>
+    (task.status === "pending" || task.status === "in_progress") &&
+    !task.command && !task.evidenceIds && !task.targets?.length && !task.directories?.length;
+  if (submitted.some(task => !task.kind || task.kind === "change" && !unbound(task)) ||
+      changes.some(task => !unbound(task) || task.dependencyState ||
+        task.depends_on?.length !== ids.size || !task.depends_on.every(id => ids.has(id)))) return;
+  const inputs = projected.filter(task => ids.has(task.id));
+  if (inputs.length !== ids.size || inputs.some(task => task.kind !== "inspect" ||
+      task.status !== "completed" || task.command || task.evidenceIds || !task.targets?.length)) return;
+  return inputs;
+}
+
 interface Evidence {
   sources: TaskSourceIndex;
   delivered: ReadonlySet<string>;

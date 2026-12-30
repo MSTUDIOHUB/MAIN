@@ -1,5 +1,6 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import type { ExecutionReadPressure } from "../../lib/runtime-v2/executionReadPressure";
+import { executionDeliveryProgress } from "../../lib/runtime-v2/executionDeliveryProgress";
 import { sourceProjectionDiagnostic } from "./executionSourceDiagnostics";
 import { executionProgressDiagnostic } from "./executionProgressDiagnostic";
 import type { OpenAiToolChoice, StreamSettings } from "../../lib/streaming";
@@ -110,6 +111,7 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
   } = input;
   const guidanceIds = messages.flatMap(message => "runtimeGuidanceId" in message && message.runtimeGuidanceId ? [message.runtimeGuidanceId] : []);
   const sourceEvidenceCount = (aggregate?.evidence || []).filter((entry) => entry.kind === "source" && Boolean(entry.version)).length;
+  const delivery = aggregate && executionDeliveryProgress(aggregate);
   const editorObservationTools = [...toolNames].filter(name => RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name));
   const projectBaselineFingerprint = ports.context.projectBaselineContext?.fingerprints.overall || null;
   const collaborationAllowed = command.payload.collaborationAllowed === true;
@@ -165,6 +167,7 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
     mode: String(command.payload.mode || ""),
     ...(toolNames.has("read_file") ? { sourceReadAvailable: true } : {}),
     ...(sourceEvidenceCount > 0 ? { sourceEvidenceCount } : {}),
+    ...(delivery && { deliveryProgress: delivery }),
     ...(input.hasMutationTool ? { mutationToolAvailable: true } : {}),
     conversationHistoryMessages: standardConversation.length,
     ...(input.historyTotalMessages !== standardConversation.length ? { unboundedConversationHistoryMessages: input.historyTotalMessages } : {}),
@@ -214,6 +217,8 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
     ...(input.inputBudget !== null ? { inputBudget: input.inputBudget } : {}),
     estimatedInputTokens: input.estimatedInputTokens,
     ...(requestSettings.reasoningRequest ? { reasoningRequest: requestSettings.reasoningRequest } : {}),
+    ...(requestSettings.localReasoningMode && { localReasoningMode: requestSettings.localReasoningMode }),
+    ...(requestSettings.localReasoningEffort && { localReasoningEffort: requestSettings.localReasoningEffort }),
     ...(input.preAcquireReasoningOnlyTimeoutMs != null ? { reasoningOnlyTimeoutMs: input.preAcquireReasoningOnlyTimeoutMs } : {}),
     ...(input.reuseReasoningFallback ? { reuseReasoningFallback: true } : {}),
     ...(input.compilerDiagnosticsRepeated !== null ? { compilerDiagnosticsRepeated: input.compilerDiagnosticsRepeated } : {}),

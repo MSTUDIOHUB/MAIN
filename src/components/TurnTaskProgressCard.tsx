@@ -56,7 +56,7 @@ export default function TurnTaskProgressCard({
   return (
     <div
       data-testid="turn-task-progress-card"
-      className="turn-process-font-scope ml-9 min-w-0 max-w-[calc(100%-2.25rem)] overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)]"
+      className="turn-process-font-scope w-full min-w-0 overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)]"
       style={processFontStyle}
     >
       <button

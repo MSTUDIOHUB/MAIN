@@ -71,6 +71,7 @@ function loadTranspiledModuleSync(sourcePath) {
 const {
   buildEmptySessionRuntimeSnapshot,
   buildSessionRuntimeSnapshotFromStoreState,
+  createSessionRuntimeFromState,
   GLOBAL_CHAT_KEY,
   normalizeInterruptedConversationTurnsForRestore,
   normalizeSessionRuntimeSnapshot,
@@ -3874,6 +3875,72 @@ test("an aborted Run retains its exact settled cancellation after the Session re
     assert.equal(await watcher.waitForTerminal(), true);
   } finally {
     watcher.dispose();
+  }
+});
+
+for (const foreground of [true, false]) test(`Stop settles a serialized ${foreground ? "foreground" : "background"} checkpoint and retains its permission wait`, async t => {
+  const original = useAppStore.getState();
+  const workspace = "/tmp/session-stop-serialized";
+  const sessionId = 555, sessionKey = `${workspace}:${sessionId}`, sessionEpoch = "epoch-555", turnId = "stop-serialized";
+  const turn = { workspaceKey: workspace, sessionKey, sessionEpoch, turnId, clientSubmissionId: "submit" };
+  const run = { sessionKey, sessionEpoch, turnId, runId: "active", parentRunId: null, attemptId: "attempt" };
+  const command = { idempotencyKey: "shell", run, kind: "execute_tool", phase: "observing",
+    payload: { toolName: "run_command", toolCallId: "call", arguments: { command: "check" } } };
+  let aggregate = null;
+  for (const [sequence, event] of [
+    { type: "turn.admitted", turn, strategy: "execute", objective: "Check", constraints: [], acceptanceCriteria: [] },
+    { type: "run.started", run, phase: "observing" },
+    { type: "command.scheduled", run, command },
+  ].entries()) aggregate = runtimeV2Transition(aggregate, {
+    schemaVersion: RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence, eventId: `event-${sequence}`, at: sequence + 1, ...event,
+  });
+  const controller = new AbortController();
+  const runtime = createSessionRuntimeFromState({
+    ...original, currentWorkspace: workspace, currentSessionId: sessionId, currentTurnId: turnId,
+    planLifecycle: createPlanLifecycleState({ sessionKey, sessionEpoch }),
+    runtimeV2Checkpoints: { [turnId]: createRuntimeV2Checkpoint({ revision: 3, aggregate, updatedAt: 3 }) },
+    conversationTurns: [{ id: turnId, userPrompt: "Check", title: "Check", mode: "edit", intent: "execute",
+      status: "executing", summary: "", blockIds: [1], collapsed: false, createdAt: 1 }],
+    taskFlow: [{ id: 1, turnId, type: "user", content: "Check" }],
+    runtimeEvents: [{ schemaVersion: 2, type: "run.started", threadId: sessionKey, turnId, runId: run.runId,
+      parentRunId: null, timestampMs: 2 }],
+    abortController: controller, isGenerating: true, agentStatus: "running",
+  });
+  assert.equal(runtime.runtimeV2Checkpoints[turnId].aggregate, undefined);
+  const { beginCapsuleToolActivity } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/capsuleLiveActivity.ts"));
+  const close = beginCapsuleToolActivity({ run, signal: controller.signal, toolName: "run_command",
+    commandKey: command.idempotencyKey, target: "check" });
+  close.systemPermission(null, 500);
+  const now = Date.now() + 1000;
+  t.mock.method(Date, "now", () => now);
+  const activeId = foreground ? sessionId : 556;
+  try {
+    useAppStore.setState({ ...original, currentWorkspace: workspace, selectedWorkspace: workspace, currentSessionId: activeId,
+      config: { ...original.config, sessionRecordingEnabled: false }, activeSessionByWorkspace: { [workspace]: activeId },
+      sessionsByWorkspace: { [workspace]: [555, 556].map(id => ({ id, active: id === activeId, title: "Test", messages: [],
+        date: "Today", recordingDisabled: true, planLifecycleEpoch: `epoch-${id}` })) },
+      ...(foreground ? runtime : {}), runtimeBySessionKey: { [sessionKey]: runtime },
+    }, true);
+    if (foreground) {
+      useAppStore.getState().stopGeneration();
+      assert.equal((await getPendingSessionCancellation(sessionKey).promise).terminalSettled, true);
+    } else {
+      const result = await useAppStore.getState().cancelWorkspaceSessionTask({
+        workspace, sessionId, callerSessionKey: `${workspace}:556`, expectedTarget: run,
+      });
+      assert.equal(result.ok, true, result.message);
+      assert.equal(result.alreadyIdle, false);
+    }
+    assert.equal(controller.signal.aborted, true);
+    const state = foreground ? useAppStore.getState() : useAppStore.getState().runtimeBySessionKey[sessionKey];
+    assert.equal(state.isGenerating, false);
+    const events = state.runtimeV2Checkpoints[turnId].events;
+    assert.equal(events.find(e => e.type === "command.completed" && e.status === "canceled")?.systemPermissionWaitMs, 500);
+    assert.equal(state.taskFlow.filter(b => b.visibility === "assistant_final").length, 1);
+  } finally {
+    close();
+    await getPendingSessionCancellation(sessionKey)?.promise.catch(() => {});
+    useAppStore.setState(original, true);
   }
 });
 

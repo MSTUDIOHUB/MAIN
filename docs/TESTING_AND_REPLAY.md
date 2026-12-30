@@ -42,12 +42,22 @@
 
 ### 长时间执行与 Capsule 记录
 
+桌面开发模式会在工作流执行及终态落盘期间延迟 Vite 模块热更新。最后一个前台或后台工作流结束后恢复传播。开发服务器重启、原生程序重启和手动刷新不受此保护。保留会话版本冲突检查，不能用覆盖写入修复旧实例的保存失败。见[热更新并发测试](../tests/node/development-run-activity.test.mjs)。
+
+验证通过但无法确认目标范围时，检查 `validation.completed.commandScope` 和当前写入版本。可选脚本或无法证明覆盖目标的包装命令需要补充有效验收，重复同样的调用不会补足证据。见[覆盖缺口测试](../tests/node/runtime-v2-validation-scope-guidance.test.mjs)。
+
+直接修改工作区时，按请求关联 `runtime_v2_context_prepared.deliveryProgress` 的调查阶段 `stage`、阶段首次事件 `stageSequence`、交付计时起点 `boundarySequence` 和累计主请求耗时 `modelMs`。用 `clientStopReason=reasoning_repetition` 和 `reasoningRepetition` 区分单请求循环与跨请求重复。调试不需要思考原文。检查点可以重放阶段、交接与停止回执，无法还原内存中的流式检测过程。分别运行[进度回放](../tests/node/runtime-v2-delivery-progress.test.mjs)、[流式检测](../tests/node/runtime-v2-reasoning-repetition.test.mjs)和[主子请求恢复](../tests/node/runtime-v2-execution-reasoning-repetition.test.mjs)。
+
+`node scripts/replay-reasoning-activity.mjs --run RUN_ID --log FILE` 将可匹配的主请求最终计数送入实际的 Capsule 回调，按单通道、思考持续增长的假设分别估算 Auto 和 xhigh 的超时机会。原始日志不提供逐片段时间，无法确定思考是否一直增长，或中途是否在缓冲工具参数。
+
+在已加载本地模型的环境里，用 `REAL_OMLX_SOURCE_BENCH=pair REAL_OMLX_SOURCE_BENCH_XHIGH=1 REAL_OMLX_PREFER_SUBAGENTS=1 REAL_OMLX_TEST_GREP="source navigation benchmark" npm run test:e2e:real-omlx-plan` 验证两份临时源码的只读分析。核对报告中的 xhigh 请求数、子任务完成数、报告送达与引用事件、最终答案质量。加 `REAL_OMLX_SOURCE_BENCH_REQUIRE_HANDOFF=1` 会要求独立审查并检查带源码版本的派发及送达。再加 `REAL_OMLX_SOURCE_BENCH_STOP=1` 可单独验证子任务运行时点击停止，期望只有一次取消终态。
+
 `node scripts/replay-execution-evidence.mjs --run RUN_ID --progress` 按命令和实际派发序号关联日志与检查点。可用 `--log FILE --db FILE` 指定只读副本。加 `--verify-progress` 会检查包含多次推理超时、混合重读、部分已写入清单及上下文压缩的直接执行案例。其他类型回合只需使用 `--progress`。
 
 - [推理开销](../src/store/runtimeV2/executionReasoningCost.ts)用原请求与重试的耗时、同次尝试的动作回执核对短时复用条件。[混合读取](../src/lib/runtime-v2/executionReadPressure.ts)单独观察重复占比。新窗口仍可用于修复和补读，重复信号不触发强制写入或停止。
 - 每个检查点都从原历史出发。进入验证后先核对未解决目标，再用清单已有的检查命令模拟一次提议，检查调度分类与授权。脚本不会运行这条命令。多个可进入验证的时点不能相加为实际检查次数。
 - 工具对话由回执还原。在相同估算预算下，对照启用与关闭目标提示时的文件数和源码窗口数，并核对调用配对。日志未保存的完整请求无法逐字还原。
-- Capsule 的模型反馈与执行记录分别计数。旧检查点缺少的重试事实由日志匹配后只在内存里补充，脚本核对原反馈、验收证据与终态保持一致。固定历史上的策略差异无法证明实际节省时间或项目验收通过。
+- 回放脚本分别统计模型反馈和执行记录。界面上，Capsule 的 M 按钮可回看模型反馈，执行步骤在聊天区的「本轮活动」中展开。旧检查点缺少的重试事实由日志匹配后只在内存里补充，脚本核对原反馈、验收证据与终态保持一致。固定历史上的策略差异无法证明实际节省时间或项目验收通过。
 
 策略回归可运行 `node --test tests/node/runtime-v2-execution-progress.test.mjs tests/node/runtime-v2-direct-progress.test.mjs`。
 

@@ -1,5 +1,11 @@
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { latestTurnTaskReceipt } from "../../lib/runtime-v2/turnTaskReceipt";
 import { taskSourceIndex } from "../../lib/runtime-v2/turnTaskTargets";
+import { scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
+import { diagnosticSourceHints } from "../../lib/runtime-v2/validationDiagnostics";
+import { pendingValidationFailures } from "../../lib/runtime-v2/validationRetry";
+import { validationDependencyMissing, validationRunnerUnavailable } from "../../lib/runtime-v2/validationRunnerUnavailable";
+import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import type { ProjectBaselineContext } from "../../lib/projectBaseline";
 import { sha256Hex } from "../../lib/sha256";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
@@ -207,6 +213,65 @@ function currentDiagnosticBranches(state: TurnAggregateV1, sources: ReadonlyMap<
     }));
 }
 
+/** A file read shows what the parent knows. For an edit, only a separate
+ * decision about a user condition or an unresolved, file-local check gives
+ * another reader work. Never split the frames of one failure into jobs. */
+function independentEditQuestions(state: TurnAggregateV1, conditionalTargets: readonly string[] = []) {
+  const questions = new Map<string, string>();
+  const workspace = state.turn.workspaceKey;
+  const run = state.run?.identity;
+  if (!run) return questions;
+  for (const target of conditionalTargets) {
+    const path = normalizeValidationWorkspaceCwd(target, workspace);
+    if (path) questions.set(path, "Determine whether the user's condition for changing this file is met.");
+  }
+  const commands = scheduledCommandsByKey(state);
+  for (const failure of pendingValidationFailures(state)) {
+    const command = commands.get(failure.idempotencyKey);
+    if (!isSameCanonicalRunIdentity(failure.run, run) ||
+        command?.kind !== "execute_validation" || command.payload.toolName !== "run_command" ||
+        !isSameCanonicalRunIdentity(command.run, run) ||
+        failure.failureKind !== "assertion_failed" && failure.failureReasonCode !== "command_exit_nonzero") continue;
+    const args = command.payload.arguments as Record<string, unknown> | undefined;
+    const message = failure.presentation?.message;
+    if (!message || !args || validationRunnerUnavailable(message) || validationDependencyMissing(message)) continue;
+    const hints = diagnosticSourceHints(message, workspace, getShellToolCwd(args));
+    const first = hints[0];
+    if (!first || hints.some(hint => hint.target !== first.target)) continue;
+    const path = normalizeValidationWorkspaceCwd(first.target, workspace);
+    if (path) questions.set(path, `Identify the cause of the unresolved validation failure reported at line ${first.line}.`);
+  }
+  return questions;
+}
+
+/** Parallel reads in the same tool batch can cover both inspections before
+ * the scheduler sees the checklist. An open, independent inspection can
+ * still receive a version-bound review. Never infer new scope from its title. */
+function independentReviewSources(state: TurnAggregateV1, sources: RuntimeV2DelegationSourceTarget[]):
+    (RuntimeV2DelegationSourceTarget & { question?: string })[] {
+  const list = latestTurnTaskReceipt(state);
+  const requirement = state.objective.completionRequirement;
+  if (!list && state.strategy === "execute" && requirement?.kind === "workspace_change") {
+    const questions = independentEditQuestions(state, requirement.conditionalTargets);
+    return sources.flatMap(source => {
+      const question = questions.get(source.path);
+      return question ? [{ ...source, question }] : [];
+    });
+  }
+  if (!list) return sources;
+  if (state.strategy !== "analyze" || !state.run || !isSameCanonicalRunIdentity(list.event.run, state.run.identity)) return [];
+  return list.tasks.flatMap(task => {
+    if (task.kind !== "inspect" || (task.status !== "pending" && task.status !== "in_progress") ||
+        task.depends_on?.length || task.command || task.evidenceIds?.length || task.directories?.length ||
+        task.targets?.length !== 1) return [];
+    const path = task.targets[0]!;
+    if (list.tasks.some(other => other !== task && (other.targets?.length || other.directories?.length) &&
+        !scopesDisjoint([path], [...(other.targets ?? []), ...(other.directories ?? [])]))) return [];
+    const source = sources.find(item => item.path === path);
+    return source ? [{ source, active: task.status === "in_progress" }] : [];
+  }).sort((a, b) => Number(b.active) - Number(a.active)).map(item => item.source);
+}
+
 export function deriveProactiveCollaboration(input: {
   readonly state: TurnAggregateV1;
   readonly preference: RuntimeV2DecisionInput["subagentPreference"];
@@ -352,7 +417,7 @@ export function deriveProactiveCollaboration(input: {
   if (input.workspace &&
       (directExecute && !isRuntimeV2EditorDiagnosticRepair(state) || state.strategy === "analyze" && state.phase === "observing")) {
     // A checklist (including blocked dependencies) owns the assignment.
-    // Without one, a current read can support a file-local review only.
+    // A current read can support a file-local review only.
     const sourceTargets: RuntimeV2DelegationSourceTarget[] = [];
     for (const [path, file] of files) {
       if (!file.sourceRead || /[,\r\n`'"]/.test(path) || activeJobs.some(job => !scopesDisjoint(job.allowedPaths, [path]))) continue;
@@ -377,14 +442,14 @@ export function deriveProactiveCollaboration(input: {
     }
     if ((sourceTargets.length > 1 || (activeJobs.length > 0 && sourceTargets.length > 0)) && sourceTargets.some(target => !target.parentOnly)) {
       if (input.preference !== "preferred") return { sourceTargets };
-      if (!latestTurnTaskReceipt(state) && !runtimeV2PendingGuidance(state) &&
-          !runtimeV2WorkspaceChangeReceipts(state).length) {
-        const { currentRunReads } = taskSourceIndex(state);
-        const [parent, ...remaining] = sourceTargets.filter(item => currentRunReads.has(item.path));
+      if (!runtimeV2PendingGuidance(state) && !runtimeV2WorkspaceChangeReceipts(state).length) {
+        const { currentRunReads, currentReads } = taskSourceIndex(state);
+        const [parent, ...remaining] = independentReviewSources(state,
+          sourceTargets.filter(item => currentRunReads.has(item.path) && currentReads.get(item.path) === item.version));
         for (const target of remaining) {
           if (target.parentOnly || !parent || !scopesDisjoint([parent.path], [target.path])) continue;
           add("review", input.language === "zh" ? "文件审查" : "Source review", [target.path],
-            `Review ${target.path} against the requested goal. Use the existing source evidence. Report only file-local findings and their impact. The parent handles ${parent.path} and integration.`,
+            `Review ${target.path} against the requested goal. ${target.question ? target.question + " " : ""}Use the existing source evidence. Report only file-local findings and their impact. The parent handles ${parent.path} and integration.`,
             ["independent_read"], [target.path], [parent.path]);
         }
       }

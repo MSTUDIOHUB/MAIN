@@ -39,6 +39,7 @@ use std::os::unix::process::CommandExt;
 
 mod agent_skills;
 mod canvas_assets;
+mod canvas_model;
 mod canvas_impact;
 #[doc(hidden)]
 pub use canvas_impact::scan_canvas_dependencies;
@@ -15233,6 +15234,7 @@ pub fn run() {
             canvas_store::save_canvas_board,
             canvas_store::delete_canvas_board,
             canvas_store::read_canvas_image,
+            canvas_model::export_canvas_model,
             canvas_assets::ingest_canvas_asset_file,
             canvas_assets::ingest_canvas_asset_bytes,
             canvas_assets::read_canvas_asset_content,

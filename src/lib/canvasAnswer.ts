@@ -5,6 +5,8 @@ import { buildTable, tableToMarkdown } from "./canvasTable";
 import { widgetSource, widgetSummary, type VisualWidget } from "./visualize";
 import { readVisualizeChart } from "./visualizeChart";
 import { isLocalNode, type LocalGraph } from "./canvasCompute";
+import { parseModelRecipe } from "./canvasModelRecipe";
+import { compileModel } from "./canvasModel";
 import { appendExperiment, experimentSnapshot, readComputation, readImpact, readStructure } from "./canvasExperiments";
 import {
   formatValidationVisualFrameMarkdown,
@@ -68,6 +70,7 @@ export type CanvasAnswer =
   | CanvasAnswerTable
   | CanvasMermaid
   | CanvasExperiment
+  | (AnswerBase & { view: "model3d"; model: CanvasBoard })
   | CanvasValidationVisual;
 export interface CanvasAnswerTarget {
   source: CanvasReplySource;
@@ -92,6 +95,13 @@ export function readCanvasAnswer(value: unknown, id: string, language: "zh" | "e
       || (value.summary !== undefined && !text(value.summary, 480))) return null;
   const keys = ["version", "view", "title", "summary"];
   const base = { id, title: value.title.trim(), ...(value.summary ? { summary: value.summary.trim() } : {}) };
+  if (value.view === "model3d") {
+    try {
+      return { ...base, view: "model3d", model: parseModelRecipe(value, language) };
+    } catch {
+      return null; // Leave malformed recipes visible as ordinary Markdown.
+    }
+  }
   if (value.view === "chart") {
     const { version: _version, summary: _summary, ...data } = value;
     const spec = readVisualizeChart(data);
@@ -146,6 +156,11 @@ export function canvasAnswerMarkdown(answer: CanvasAnswer, selected?: number, la
   const parts = [answer.title];
   if (answer.summary && selected === undefined) parts.push(answer.summary);
   switch (answer.view) {
+    case "model3d": {
+      const program = compileModel(answer.model, answer.model.nodes[answer.model.nodes.length - 1].id, language);
+      parts.push(program.error ?? program.code);
+      break;
+    }
     case "compare":
       answer.options.forEach((option, index) => {
         if (selected === undefined || selected === index) {
@@ -218,7 +233,7 @@ export function diagramPositions(diagram: CanvasDiagram, stepX = 338, stepY = 23
 }
 
 export function pinnedAnswerIds(board: CanvasBoard, source: CanvasReplySource, blockId: string): string[] {
-  return board.nodes.filter(node => (node.kind === "note" || node.kind === "table" || node.kind === "asset" || isLocalNode(node)) &&
+  return board.nodes.filter(node => (node.kind === "note" || node.kind === "table" || node.kind === "asset" || node.kind === "model3d" || isLocalNode(node)) &&
     node.source?.sessionKey === source.sessionKey && node.source.turnId === source.turnId &&
     node.source.messageId === source.messageId && node.source.blockId === blockId).map(node => node.id);
 }
@@ -233,6 +248,7 @@ export function pinCanvasAnswer(
   const y = board.nodes.reduce((bottom, node) => Math.max(bottom, node.y + (node.height ?? 320) + 84),
     (64 - board.viewport.y) / board.viewport.zoom);
   if ("graph" in answer) return appendExperiment(board, answer.graph, { x, y }, source);
+  if (answer.view === "model3d") return appendExperiment(board, answer.model, { x, y }, source);
   const added: CanvasNode[] = [];
   let visualEdges = board.visualEdges;
   if (answer.view === "visual" || answer.view === "chart") {

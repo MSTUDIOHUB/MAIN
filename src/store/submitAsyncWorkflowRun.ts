@@ -1,4 +1,5 @@
 import { normalizeAttachedFile, type AttachedFile } from "../lib/attachments";
+import { duringDevelopmentRun } from "../lib/developmentRunActivity";
 import { isCanvasFileReference, isCanvasFileReferenceForWorkspace } from "../lib/canvasFileReference";
 import { computeContextBudgets } from "../lib/contextTrim";
 import { isPlanInterviewMode, parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
@@ -2384,5 +2385,6 @@ export function startSubmitAsyncWorkflowRun<
 >(
   input: StartSubmitAsyncWorkflowRunInput<TState, TAbortController>,
 ): Promise<void> {
-  return runSubmitAsyncWorkflowRun(input);
+  // Includes background sessions and terminal persistence, even on failure.
+  return duringDevelopmentRun(() => runSubmitAsyncWorkflowRun(input));
 }

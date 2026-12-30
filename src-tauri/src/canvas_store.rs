@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager};
 
 const GLOBAL_SCOPE: &str = "__MAIN_GLOBAL_CHAT__";
 const MIN_BOARD_SCHEMA_VERSION: u32 = 1;
-const BOARD_SCHEMA_VERSION: u32 = 4;
+const BOARD_SCHEMA_VERSION: u32 = 5;
 const MAX_NODE_DIMENSION: f64 = 20_000.0;
 const MAX_TABLE_COLUMNS: usize = 64;
 const MAX_TABLE_ROWS: usize = 2000;
@@ -107,6 +107,7 @@ struct Node {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum NodeContent {
+    Model3d(crate::canvas_model::ModelNode),
     Parameter {
         value: f64,
         min: f64,
@@ -534,6 +535,7 @@ fn is_local(node: &NodeContent) -> bool {
     matches!(
         node,
         NodeContent::Parameter { .. }
+            | NodeContent::Model3d(_)
             | NodeContent::Constant { .. }
             | NodeContent::Calculate { .. }
             | NodeContent::Check { .. }
@@ -550,6 +552,13 @@ fn valid_input(source: &NodeContent, target: &NodeContent, port: Option<&str>) -
         Parameter { .. } | Constant { .. } | Calculate { .. } | Impact { .. } | Structure { .. }
     );
     match target {
+        Model3d(node) => port.is_some_and(|key| match source {
+            Model3d(_) => node.accepts(key, true),
+            Asset { asset_kind, .. } => asset_kind == "image" && node.accepts_image(key),
+            File { path, .. } => image_attachment_mime(Path::new(path)).starts_with("image/") && node.accepts_image(key),
+            Parameter { .. } | Constant { .. } | Calculate { .. } => node.accepts(key, false),
+            _ => false,
+        }),
         Parameter { .. } | Constant { .. } => false,
         Calculate { .. } => number && matches!(port, Some("left" | "right")),
         Check { .. } => number && port == Some("value"),
@@ -562,6 +571,11 @@ fn valid_input(source: &NodeContent, target: &NodeContent, port: Option<&str>) -
 
 fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), String> {
     match content {
+        NodeContent::Model3d(node) => {
+            if !node.valid() {
+                return Err(invalid_board("Invalid modeling operation or parameters."));
+            }
+        }
         NodeContent::Parameter {
             value,
             min,
@@ -929,6 +943,7 @@ fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
         }
         if is_local(&node.content)
             && (board.schema_version < 3
+                || (board.schema_version < 5 && matches!(node.content, NodeContent::Model3d(_)))
                 || (board.schema_version < 4
                     && matches!(node.content, NodeContent::Structure { .. }))
                 || node
@@ -1770,6 +1785,118 @@ mod tests {
         }
         value["edges"] = json!([edge("exec", "a", "b"), edge("reverse", "b", "a")]);
         assert!(validate_board(GLOBAL_SCOPE, &value).is_err());
+    }
+
+    #[test]
+    fn house_view_edges_and_alignment_are_typed_and_bounded() {
+        let mut graph = board(
+            vec![
+                asset("a", &"ab".repeat(32)),
+                asset("b", &"bc".repeat(32)),
+                asset("c", &"cd".repeat(32)),
+                json!({"kind":"model3d","id":"h","x":10,"y":0,"title":"多视图房屋","op":"elevations",
+                    "params":{"buildingWidth":8600,"buildingDepth":5800,"wallHeight":3200,"wallThickness":180,
+                        "entryWidth":1200,"doorHeight":2200,"entryCenter":30},"color":"#ded2bb",
+                    "alignment":{"front":[0.1,0.1,0.9,0.12,1,1,0,1]}}),
+            ],
+            vec![
+                json!({"id":"1","source":"a","target":"h","targetHandle":"front"}),
+                json!({"id":"2","source":"b","target":"h","targetHandle":"back"}),
+                json!({"id":"3","source":"c","target":"h","targetHandle":"right"}),
+            ],
+        );
+        graph["schemaVersion"] = json!(5);
+        assert!(validate_board(GLOBAL_SCOPE, &graph).is_ok());
+        graph["edges"][2]["targetHandle"] = json!("left");
+        assert!(validate_board(GLOBAL_SCOPE, &graph).is_ok());
+        for (path, value) in [
+            ("/edges/2/targetHandle", json!("front")),
+            ("/edges/2/targetHandle", json!("image")),
+            ("/nodes/3/alignment", json!({"url":[0,0,1,0,1,1,0,1]})),
+            ("/nodes/3/alignment/front", json!([0,0,1,1,1,0,0,1])),
+            ("/nodes/3/alignment/front", json!([0,0,1,0,1,1,0,1.01])),
+            ("/nodes/3/alignment/front", json!([0,0,1,0])),
+            ("/nodes/3/params/entryCenter", json!(105)),
+        ] {
+            let mut bad = graph.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(validate_board(GLOBAL_SCOPE, &bad).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn model_trace_requires_an_image_for_its_image_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().to_str().unwrap();
+        let make = |input: Value| {
+            let mut graph = board(
+                vec![
+                    input,
+                    json!({"kind":"model3d","id":"t","x":10,"y":0,"title":"轮廓拉伸","op":"trace",
+                        "params":{"traceWidth":80,"thickness":6,"polarity":0,"threshold":128,"simplify":0.8},"color":"#36a28d"}),
+                ],
+                vec![json!({"id":"a","source":"i","target":"t","targetHandle":"image"})],
+            );
+            graph["schemaVersion"] = json!(5);
+            graph
+        };
+        let mut graph = make(asset("i", &"ab".repeat(32)));
+        assert!(validate_board(GLOBAL_SCOPE, &graph).is_ok());
+        assert!(validate_board(scope, &make(file("i", "a.JPG"))).is_ok());
+        assert!(validate_board(scope, &make(file("i", "a.md"))).is_err());
+        assert!(validate_board(scope, &make(note("i"))).is_err());
+        graph["nodes"][1]["params"]["polarity"] = json!(1.1);
+        assert!(validate_board(scope, &graph).is_err());
+        graph["nodes"][1]["params"]["polarity"] = json!(2);
+        graph["edges"][0]["targetHandle"] = json!("thickness");
+        assert!(validate_board(scope, &graph).is_err());
+    }
+
+    #[test]
+    fn model_graphs_preserve_recipes_and_enforce_typed_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = CanvasStore::open(&dir.path().join("state.sqlite3")).unwrap();
+        let mut graph = board(
+            vec![
+                json!({"kind":"parameter","id":"p","x":0,"y":0,"title":"Radius","min":1,"max":40,"step":0.1,"value":6,"unit":"mm"}),
+                json!({"kind":"model3d","id":"s","x":0,"y":0,"title":"Sphere","op":"sphere","params":{"radius":5,"segments":32}}),
+                json!({"kind":"model3d","id":"v","x":1,"y":0,"title":"Surface","op":"material","params":{"metallic":0.2,"roughness":0.5},"color":"#ffcc88"}),
+                json!({"kind":"model3d","id":"o","x":2,"y":0,"title":"View","op":"preview","params":{}}),
+            ],
+            vec![
+                json!({"id":"a","source":"p","target":"s","targetHandle":"radius"}),
+                json!({"id":"b","source":"s","target":"v","targetHandle":"shape"}),
+                json!({"id":"c","source":"v","target":"o","targetHandle":"shape"}),
+            ],
+        );
+        graph["schemaVersion"] = json!(5);
+        store.save(GLOBAL_SCOPE, 0, graph.clone()).unwrap();
+        for (pointer, invalid) in [
+            ("/schemaVersion", json!(4)),
+            ("/nodes/1/op", json!("load")),
+            ("/nodes/1/params/radius", json!(-5)),
+            ("/nodes/1/params/segments", json!(3.5)),
+            ("/nodes/2/color", json!("#f1234z")),
+            ("/nodes/2/params", json!({"metallic":1})),
+            ("/edges/0/targetHandle", json!("shape")),
+            ("/edges/0/targetHandle", json!("dx")),
+            ("/edges/1/source", json!("p")),
+            ("/edges/1/source", json!("o")),
+            ("/edges/1/targetHandle", json!("metallic")),
+        ] {
+            let mut bad = graph.clone();
+            *bad.pointer_mut(pointer).unwrap() = invalid;
+            assert!(store.save(GLOBAL_SCOPE, 1, bad).is_err(), "{pointer}");
+        }
+        let mut bad = graph.clone();
+        bad["nodes"][1]["script"] = json!("ignored?");
+        assert!(store.save(GLOBAL_SCOPE, 1, bad).is_err());
+        let mut bad = graph.clone();
+        bad["edges"].as_array_mut().unwrap().push(
+            json!({"id":"d","source":"s","target":"o","targetHandle":"shape"}),
+        );
+        assert!(store.save(GLOBAL_SCOPE, 1, bad).is_err());
+        assert_eq!(store.load(GLOBAL_SCOPE).unwrap().unwrap().board, graph);
     }
 
     #[test]

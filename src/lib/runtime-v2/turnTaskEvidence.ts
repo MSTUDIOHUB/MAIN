@@ -1,6 +1,6 @@
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { TurnAggregateV1 } from "./aggregate";
-import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets } from "./executionContract";
+import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets, type RuntimeV2ExecutionContract } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import { runtimeV2DirectExecuteReadyForConclusion } from "./executeEvidence";
 import { deriveUnityCompilation, runtimeV2UnityCompilationValidationFallback, unresolvedUnityEditorCheck } from "./unityCompilation";
@@ -11,7 +11,7 @@ import { unresolvedDirectChecks } from "./validationRetry";
 import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "./fileIdentity";
 import { taskSourceIndex, inspectionCoverage, verifiedNoChange, type TaskSourceIndex } from "./turnTaskTargets";
 import { commandTaskProgress, legacyTaskNamesCommand } from "./turnTaskCommands";
-import { projectTaskDependencies, isActiveTurnTask } from "./turnTaskDependencies";
+import { projectTaskDependencies, isActiveTurnTask, readySharedInspections } from "./turnTaskDependencies";
 import { subagentReadCandidates } from "./subagentReadCandidates";
 import {
   pendingTurnTaskTargets, taskChangeTargets, turnTaskReceipts, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
@@ -27,6 +27,16 @@ export function wholeContractTask(tasks: TaskReceipt["tasks"]) {
   const only = changes.length === 1 ? changes[0] : undefined;
   return only?.kind === "change" && !only.command && !only.evidenceIds && !only.targets?.length &&
     !only.directories?.length ? only.id : undefined;
+}
+
+/** An unscoped checklist can be restated verbatim in the contract. Only
+ * credit the group as a whole after every required mutation is proven.
+ * Never infer individual paths or decide authorization from prose. */
+function sameContractGoals(tasks: TaskReceipt["tasks"], contract: RuntimeV2ExecutionContract) {
+  const changes = contract.changes.filter(change => change.operation !== "preserve");
+  if (tasks.length < 2 || tasks.length !== changes.length) return false;
+  const goals = new Set(changes.map(change => change.change));
+  return goals.size === changes.length && tasks.every(task => goals.delete(task.title));
 }
 
 /** Only one active inspection can own a batch of successful companion reads.
@@ -141,12 +151,16 @@ export function projectExecutionTasks(
   const delivered = toSet(settled);
   const required = toSet(contract ? runtimeV2ExecutionContractMutationTargets(contract) : []);
   const targets = [...new Set([...settled, ...coverage.pendingTargets])];
-  const whole = contract && state.run && isSameCanonicalRunIdentity(list.event.run, state.run.identity)
-    ? wholeContractTask(list.tasks) : undefined;
+  const currentContract = contract && state.run && isSameCanonicalRunIdentity(list.event.run, state.run.identity);
+  const whole = currentContract ? wholeContractTask(list.tasks) : undefined;
   // A single general check of the whole change cannot be discharged by
   // matching one word in its title against one of the required checks.
-  const finalChecks = whole && contract?.validations.length ? list.tasks.filter(task =>
-    task.kind === "verify" && task.status !== "skipped" && task.depends_on?.includes(whole)) : [];
+  const changes = list.tasks.filter(task => task.kind === "change" && task.status !== "skipped");
+  const finalChecks = currentContract && contract.validations.length && changes.length ? list.tasks.filter(task =>
+    task.kind === "verify" && task.status !== "skipped" &&
+    changes.every(change => task.depends_on?.includes(change.id))) : [];
+  const groupApplied = currentContract && required.size > 0 && !coverage.pendingTargets.length &&
+    finalChecks.length === 1 && sameContractGoals(changes, contract);
   const legacy = list.tasks.map(task => legacyChangeTarget(task, targets));
   const commandStatus = state.run && isSameCanonicalRunIdentity(list.event.run, state.run.identity)
     ? commandTaskProgress(state, list.tasks, list.event.sequence) : undefined;
@@ -208,7 +222,19 @@ export function projectExecutionTasks(
     if (paths.some(path => targets.some(t => sameRuntimeV2File(path, t, state.turn.workspaceKey)))) candidates.push(index);
     return { ...task, status: task.status === "in_progress" ? "in_progress" : "pending" };
   });
-  projectTaskDependencies(rows, list.tasks, { sources, delivered, inspections, inferred });
+  const evidence = { sources, delivered, inspections, inferred };
+  if (groupApplied) {
+    // Check the original prerequisite graph before crediting the group.
+    // The final projection also updates checks that depend on that group.
+    const prior = rows.slice();
+    projectTaskDependencies(prior, list.tasks, evidence);
+    if (readySharedInspections(list.tasks, prior)) {
+      for (const [i, row] of rows.entries()) {
+        if (row.kind === "change") rows[i] = { ...row, status: succeeded ? "completed" : "applied" };
+      }
+    }
+  }
+  projectTaskDependencies(rows, list.tasks, evidence);
   // Keep a started edit with its owner. Promoting the next untouched row
   // during this batch would hand the parent's remaining files to a child.
   if (running && !rows.some(isActiveTurnTask)) {

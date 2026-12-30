@@ -1118,7 +1118,13 @@ test("checklist receipt links bind to a current attempt and earlier receipts wit
   const ids = [retry.evidence[0].id, consumer.evidence[0].id];
   const row = { title: "Generate sample", status: "completed", evidence_ids: ids };
   const submission = tasks => runtime.validateRuntimeV2TurnTasksSubmission({ tasks });
-  assert.equal(submission([{ ...row, command: "echo done" }]).ok, false);
+  const redundant = submission([{ ...row, command: "echo done", cwd: "." }]);
+  assert.equal(redundant.ok, true, "valid receipt links make a redundant command display-only");
+  assert.deepEqual(redundant.tasks[0].evidenceIds, ids);
+  assert.equal(redundant.tasks[0].command, undefined);
+  assert.equal(redundant.tasks[0].cwd, undefined);
+  assert.match(submission([{ ...row, kind: "change", targets: ["a.ts"] }]).message, /tasks\[0\].*evidence_ids/);
+  assert.match(submission([{ ...row, evidence_ids: ["bad"] }]).message, /tasks\[0\].*evidence_ids/);
   assert.equal(submission([{ ...row, evidence_ids: [ids[0], ids[0]] }]).ok, false);
   const item = submission([row]).tasks[0];
   const status = (task, until, state = f.state) => commandTaskProgress(state, [task], until)(task, 0);

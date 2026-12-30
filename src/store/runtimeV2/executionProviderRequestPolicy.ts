@@ -1,6 +1,5 @@
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import { advanceReasoningCost, hasProductiveAction, shouldReuseReasoningCost } from "./executionReasoningCost";
-import type { ExecutionReadPressure } from "../../lib/runtime-v2/executionReadPressure";
 import type { RuntimeV2NormalizedProviderResult } from "../../lib/runtime-v2/contracts";
 import { isStreamOutputLimited, type OpenAiToolChoice, type StreamResult, type StreamSettings } from "../../lib/streaming";
 import type { ToolDefinition } from "../../lib/toolSchemas";
@@ -26,7 +25,7 @@ export const RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS = 16_384;
 export const RUNTIME_V2_EXECUTION_VALIDATION_MAX_OUTPUT_TOKENS = 16_384;
 export const RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS = 16_384;
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT = 96_000;
-export const RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS = 60_000;
+export { deriveRuntimeV2ReasoningOnlyTimeoutMs, RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS } from "./adaptiveReasoning";
 
 /** Only a stalled local auto request can stop a private-only draft early.
  * Trigger on repeated non-novel or repeated-rejection stalls (reframe /
@@ -44,72 +43,14 @@ export function stalledReasoningCharLimit(pressure: RuntimeV2ProviderRecoveryPre
   return Math.min(RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT, Math.ceil(outputTokens * 2));
 }
 
-export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
-  readonly baseTimeoutMs?: number;
-  readonly readPressure?: ExecutionReadPressure | null;
-  readonly isLocal: boolean;
-  readonly activeLaneRequests?: number;
-  readonly estimatedInputTokens?: number;
-  readonly contextLimit?: number | null;
-  readonly remainingDeadlineMs?: number;
-}): number {
-  const rawBase = input.baseTimeoutMs;
-  const defaultBase =
-    typeof rawBase === "number" && Number.isFinite(rawBase) && rawBase > 0
-      ? rawBase
-      : RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS;
-  // Scale only the local private-only wait. Never cut the output budget,
-  // change the available tools or interrupt a visible action.
-  const reads = input.readPressure;
-  const base = reads && input.isLocal && reads.repeated > 0
-    ? defaultBase * (1 - 0.5 * reads.repeated / (reads.repeated + reads.fresh)) : defaultBase;
-  let derived: number;
-  if (!input.isLocal) {
-    derived = base;
-  } else {
-    const activeLaneRequests =
-      typeof input.activeLaneRequests === "number" && Number.isFinite(input.activeLaneRequests)
-        ? input.activeLaneRequests
-        : 1;
-    const contentionFactor = Math.max(
-      1,
-      Math.min(2.5, 1 + 0.5 * Math.max(0, activeLaneRequests - 1)),
-    );
-    const contextRatio =
-      typeof input.contextLimit === "number" &&
-      Number.isFinite(input.contextLimit) &&
-      input.contextLimit > 0
-        ? Math.min(
-            1,
-            Math.max(
-              0,
-              (typeof input.estimatedInputTokens === "number" &&
-              Number.isFinite(input.estimatedInputTokens)
-                ? input.estimatedInputTokens
-                : 0) / input.contextLimit,
-            ),
-          )
-        : 0;
-    const scaleFactor = 1 + 0.75 * contextRatio;
-    derived = Math.round(Math.min(3 * base, base * contentionFactor * scaleFactor));
-  }
-  const remaining = input.remainingDeadlineMs;
-  if (typeof remaining === "number" && Number.isFinite(remaining) && remaining > 0) {
-    if (remaining < 1_000) {
-      return Math.max(1, Math.floor(remaining));
-    }
-    return Math.max(1_000, Math.min(derived, Math.floor(remaining * 0.8)));
-  }
-  return derived;
-}
-
 export function runtimeV2ProviderWireShape(result: StreamResult, protocolContent: string, reasoningFallbackApplied: boolean) {
   return {
     finishReason: result.finishReason || null, clientStopReason: result.clientStopReason || null,
     rawContentChars: result.content.length,
     actionableContentChars: result.actionableContent?.length || 0,
     semanticContentChars: result.semanticContent?.length || 0,
-    reasoningChars: result.reasoningContent?.length || 0,
+    reasoningChars: result.streamDiagnostics?.reasoningChars ?? result.reasoningContent?.length ?? 0,
+    ...(result.reasoningRepetition && { reasoningRepetition: result.reasoningRepetition }),
     mirrorKind: result.streamDiagnostics?.mirrorKind || null,
     nativeToolCalls: result.toolCalls.length,
     envelopeOpenMarkers: protocolContent.match(/<runtime-v2-tools>/g)?.length || 0,
@@ -134,7 +75,8 @@ export function recordRuntimeV2ReasoningSample(
 ) {
   live.reasoningSample = {
     commandKey,
-    kind: retry?.reason === "reasoning_only_timeout" ? "retry" : reused ? "reuse" : "auto",
+    kind: retry?.reason === "reasoning_only_timeout" || retry?.reason === "reasoning_repetition"
+      ? "retry" : reused ? "reuse" : "auto",
     elapsedMs: Math.max(0, endedAt - startedAt - (retry?.elapsedMs ?? 0)),
     interruptedMs: retry?.elapsedMs,
   };
@@ -155,12 +97,13 @@ export function beginRuntimeV2ActionReasoningScope(input: {
 }) {
   const { live, run, mode, approvalKey, compilerKey, settings, eligible, textEnvelope } = input;
   const guardReasoningOnly = eligible && settings.reasoningRequest === "auto" &&
-    (!settings.localReasoningMode || settings.localReasoningMode === "auto") &&
+    settings.localReasoningMode !== "off" &&
     (mode === "execute" || mode === "validate" || mode === "analyze");
   const direct = !approvalKey && !compilerKey && !!input.directPhase;
   const boundary = approvalKey ? ["approved-plan", approvalKey, mode] : compilerKey ? ["compiler", compilerKey]
     : direct ? ["active-tools", input.directPhase, mode] : undefined;
-  const scope = boundary && guardReasoningOnly ? JSON.stringify([
+  // Explicit reasoning gets a bounded wait, never a learned "off" mode.
+  const scope = boundary && guardReasoningOnly && settings.localReasoningMode !== "on" ? JSON.stringify([
     run.sessionKey, run.sessionEpoch, run.turnId, run.runId, run.parentRunId, run.attemptId, boundary,
     input.guidanceSequence, settings.provider, settings.baseUrl, settings.model, settings.reasoningEffort,
     settings.toolProtocol, settings.localReasoningMode, settings.localReasoningEffort, textEnvelope,
@@ -256,8 +199,9 @@ export function shouldRetryRuntimeV2WithoutReasoning(input: {
 }): boolean {
   // A client guard is authoritative even when the transport elides private
   // reasoning or returns only whitespace. No raw reasoning is required.
-  const boundedReasoningDraft = input.providerSupportsReasoningToggle &&
-    (input.reasoningChars > 0 || input.clientStopReason === "reasoning_only_timeout" || input.clientStopReason === "reasoning_char_limit");
+  const boundedReasoningDraft = input.clientStopReason === "reasoning_repetition" ||
+    input.providerSupportsReasoningToggle && (input.reasoningChars > 0 ||
+      input.clientStopReason === "reasoning_only_timeout" || input.clientStopReason === "reasoning_char_limit");
   const boundedVisibleDraft =
     input.structuredActionRequired === true &&
     Number(input.actionChars) > 0;

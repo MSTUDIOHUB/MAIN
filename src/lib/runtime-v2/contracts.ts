@@ -302,7 +302,7 @@ export interface RuntimeV2NormalizedProviderResult {
   readonly visibleText?: string;
   /** Transport fact recorded by the adapter. Not model content or execution evidence. */
   readonly retry?: {
-    readonly reason: "reasoning_only_timeout" | "output_truncated";
+    readonly reason: "reasoning_only_timeout" | "reasoning_repetition" | "output_truncated";
     readonly at: number;
     readonly elapsedMs: number;
   };

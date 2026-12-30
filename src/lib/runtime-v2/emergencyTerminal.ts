@@ -11,6 +11,37 @@ export type RuntimeV2EmergencyTerminalReasonCode =
   | "checkpoint_size_budget_exceeded"
   | "checkpoint_persist_failed";
 
+export class RuntimeV2CheckpointWriteBoundaryError extends Error {
+  readonly code = "RUNTIME_V2_CHECKPOINT_WRITE_BOUNDARY";
+
+  constructor(
+    readonly reasonCode: RuntimeV2EmergencyTerminalReasonCode,
+  ) {
+    super(reasonCode);
+    this.name = "RuntimeV2CheckpointWriteBoundaryError";
+  }
+}
+
+export function runtimeV2CheckpointWriteFailureReason(
+  error: unknown,
+): RuntimeV2EmergencyTerminalReasonCode | null {
+  if (error instanceof RuntimeV2CheckpointWriteBoundaryError) {
+    return error.reasonCode;
+  }
+  const reasonCode = (
+    error &&
+    typeof error === "object" &&
+    "reasonCode" in error
+  )
+    ? (error as { readonly reasonCode?: unknown }).reasonCode
+    : null;
+  return reasonCode === "checkpoint_event_budget_exceeded" ||
+      reasonCode === "checkpoint_size_budget_exceeded" ||
+      reasonCode === "checkpoint_persist_failed"
+    ? reasonCode
+    : null;
+}
+
 export type RuntimeV2EmergencyTerminalResultKind =
   | "partial"
   | "error"

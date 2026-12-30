@@ -275,6 +275,30 @@ test("local settings resets endpoint/model and provider-neutral auto protocol on
   await expect(firstResponse).toHaveCount(0);
 });
 
+test("local reasoning preview is independent from opt-in oMLX effort fallback", async ({ page }) => {
+  await page.goto("/?e2eScenario=cloud-settings-model-select");
+  await page.getByTestId("settings-tab-local").click();
+  const provider = page.getByTestId("local-provider-select");
+  await provider.selectOption("OMLX");
+  const details = page.getByTestId("local-reasoning-details");
+  const recovery = page.getByTestId("local-adaptive-recovery");
+  const fallback = page.getByTestId("local-effort-fallback");
+  await expect(details).toHaveAttribute("aria-checked", "false");
+  await details.click();
+  await page.getByTestId("local-advanced-compatibility").locator("summary").click();
+  await expect(recovery).toHaveAttribute("aria-checked", "true");
+  await expect(fallback).toHaveAttribute("aria-checked", "false");
+  await recovery.click();
+  await expect(fallback).toBeDisabled();
+  await recovery.click();
+  await fallback.click();
+  await expect(fallback).toHaveAttribute("aria-checked", "true");
+  await provider.selectOption("LM Studio");
+  await expect(recovery).toHaveCount(0);
+  await expect(fallback).toHaveCount(0);
+  await expect(details).toHaveAttribute("aria-checked", "true");
+});
+
 test("local settings omits duplicate reasoning controls and resets reasoning on provider switch", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-settings-model-select");
 

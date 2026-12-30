@@ -1,4 +1,5 @@
 import { taskSourceIndex, verifiedNoChange } from "./turnTaskTargets";
+import { correctedInspectionTasks } from "./inspectionTargetCorrection";
 import type { TurnAggregateV1 } from "./aggregate";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets, scheduledCommandsByKey, normalizeContractTarget, RUNTIME_V2_CONTRACT_LIMITS } from "./executionContract";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
@@ -111,20 +112,27 @@ export function validateRuntimeV2TurnTasksSubmission(
       else files.add(normalizeContractTarget(path));
     }
     if ([...scopes].some(path => files.has(path))) return { ok: false, message: "A file and directory cannot share the same path." };
-    const command = typeof record.command === "string" ? record.command.trim() : "";
-    if (record.command !== undefined && (!command || command.length > RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars)) {
-      return { ok: false, message: `Task at index ${idx} requires a non-empty command within the length limit.` };
-    }
     const ids = record.evidence_ids ?? record.evidenceIds;
-    if (ids !== undefined && (command || kind === "change" || kind === "inspect" ||
-        !Array.isArray(ids) || ids.length < 1 || ids.length > 12 ||
-        ids.some(id => typeof id !== "string" || !/^E[1-9]\d{0,9}$/.test(id)) || new Set(ids).size !== ids.length)) {
-      return { ok: false, message: "Use distinct run_command evidence_ids for a command step, without command or cwd." };
+    // Valid receipt links already identify the executed command. A redundant
+    // command or cwd beside them is display-only, so drop it instead of
+    // rejecting the whole checklist.
+    if (ids !== undefined) {
+      if (kind === "change" || kind === "inspect") {
+        return { ok: false, message: `tasks[${idx}] (${id}): evidence_ids is only allowed for command, compile or verify steps.` };
+      }
+      if (!Array.isArray(ids) || ids.length < 1 || ids.length > 12 ||
+          ids.some(item => typeof item !== "string" || !/^E[1-9]\d{0,9}$/.test(item)) || new Set(ids).size !== ids.length) {
+        return { ok: false, message: `tasks[${idx}] (${id}): evidence_ids must contain 1 to 12 distinct run_command receipt IDs such as E1.` };
+      }
+    }
+    const command = ids !== undefined ? "" : typeof record.command === "string" ? record.command.trim() : "";
+    if (ids === undefined && record.command !== undefined && (!command || command.length > RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars)) {
+      return { ok: false, message: `tasks[${idx}] (${id}): command must be non-empty and within the length limit.` };
     }
     const cwd = normalizeValidationWorkspaceCwd(record.cwd);
-    if (record.cwd !== undefined && (!command || !cwd || typeof record.cwd !== "string" ||
+    if (ids === undefined && record.cwd !== undefined && (!command || !cwd || typeof record.cwd !== "string" ||
         record.cwd.length > RUNTIME_V2_CONTRACT_LIMITS.validationCwdMaxChars)) {
-      return { ok: false, message: `Task at index ${idx} needs a command and workspace-relative cwd.` };
+      return { ok: false, message: `tasks[${idx}] (${id}): cwd needs a command and a workspace-relative path.` };
     }
     tasks.push({
       id,
@@ -210,9 +218,25 @@ export function* turnTaskReceipts(
   }
 }
 
-export function latestTurnTaskReceipt(aggregate: TurnAggregateV1 | null | undefined) {
-  for (const list of turnTaskReceipts(aggregate)) return list;
+function projectLatestReceipt(aggregate: TurnAggregateV1) {
+  for (const list of turnTaskReceipts(aggregate)) {
+    const tasks = correctedInspectionTasks(aggregate, list);
+    return tasks === list.tasks ? list : { ...list, tasks };
+  }
   return null;
+}
+
+// Progress, context and dispatch often query the same immutable ledger.
+const receiptByLedger = new WeakMap<TurnAggregateV1["events"], {
+  state: TurnAggregateV1; list: ReturnType<typeof projectLatestReceipt>;
+}>();
+export function latestTurnTaskReceipt(aggregate: TurnAggregateV1 | null | undefined) {
+  if (!aggregate) return null;
+  const cached = receiptByLedger.get(aggregate.events);
+  if (cached?.state === aggregate) return cached.list;
+  const list = projectLatestReceipt(aggregate);
+  receiptByLedger.set(aggregate.events, { state: aggregate, list });
+  return list;
 }
 
 export function deriveExplicitRuntimeV2TurnTasks(

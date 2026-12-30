@@ -3,6 +3,7 @@ import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTar
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import { sameRuntimeV2File } from "./fileIdentity";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
+import { runtimeV2NaturalConclusionReady } from "./completion";
 import { runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 
@@ -108,6 +109,9 @@ export function formatRuntimeV2TurnTasksAnchor(
   const updateRule = uneditedTargets.length || submitted.tasks.some(t => t.kind === "change" && !t.targets?.length)
     ? "Do not call update_tasks again unless the work, targets, or a task status changes."
     : "Do not call update_tasks again unless the work or a task status changes.";
+  if (!uneditedTargets.length && runtimeV2NaturalConclusionReady(aggregate)) {
+    return `[turn_tasks_v1] ${submission} Current progress from linked receipts: ${JSON.stringify(projected)} Current changes and checks already satisfy completion; do not call update_tasks again unless you perform additional work. Report the verified result directly.`;
+  }
   const boundary = latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? -1;
   const links = runtimeV2CommandResults(aggregate).filter(r => r.evidenceId && r.status === "completed" &&
     r.sequence > boundary).sort((a, b) => a.sequence - b.sequence).slice(-5).map(r => [

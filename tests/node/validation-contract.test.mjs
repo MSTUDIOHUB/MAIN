@@ -395,3 +395,26 @@ test("fail-fast literal status epilogues keep finite validation and source scopi
     assert.equal(commandContainsFiniteValidator(command), false, command);
   }
 });
+
+test("a conditional Node exit status is a decidable inline check, while printed or constant exits are not", () => {
+  const accepted = [
+    `node -e "const ok = data.length > 0; process.exit(ok ? 0 : 1)"`,
+    `node -e "const ok = data.length > 0; process.exit(ok?0:1)" && pnpm --filter pkg typecheck`,
+    `node -e "const ok = check(); process.exitCode = ok ? 0 : 1"`,
+    `node -e "let bad = false; if (x !== y) bad = true; if (bad) process.exitCode = 1"`,
+  ];
+  for (const command of accepted) {
+    const analysis = analyzeValidationCommand(command);
+    assert.equal(analysis.rejectionReason, null, command);
+    assert.equal(analysis.spec?.kind, "finite_command", command);
+  }
+  const rejected = [
+    `node -e "process.exit(true ? 0 : 1)"`,
+    `node -e "process.exit(ok ? 0 : 0)"`,
+    `node -e "process.exit(ok ? 0 : 256)"`,
+    `node -e "console.log('process.exit(ok ? 0 : 1)')"`,
+  ];
+  for (const command of rejected) {
+    assert.equal(analyzeValidationCommand(command).rejectionReason, "inline_assertion_missing_failure_semantics", command);
+  }
+});

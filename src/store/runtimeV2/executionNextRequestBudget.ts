@@ -2,6 +2,9 @@ import { executionRecoveryContext } from "./executionRecoveryContext";
 import { projectProviderToolPrefix } from "./providerToolPrefix";
 import { runtimeV2CommandTaskReadyForConclusion } from "../../lib/runtime-v2/completion";
 import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
+import { taskSourceIndex } from "../../lib/runtime-v2/turnTaskTargets";
+import { executionDeliveryProgress } from "../../lib/runtime-v2/executionDeliveryProgress";
 import { mainOperationProgress } from "../../lib/runtime-v2/mainOperationProgress";
 import { mainOperationTool } from "../../lib/mainOperations";
 import { FILE_EDIT_TOOL_NAMES } from "../../lib/workspaceMutationTools";
@@ -26,6 +29,7 @@ import { latestRuntimeV2WorkspaceChange, runtimeV2DirectExecuteMutationTargets }
 import { pendingRepairLocations, unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import { isolatedTestReminder } from "../../lib/runtime-v2/isolatedTest";
+import { outstandingScopeGuidance } from "./executionValidationScopeGuidance";
 import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback";
 import { runtimeV2DeclaredUnityPlayModeInstruction } from "../../lib/runtime-v2/unityPlayMode";
 import type { ToolDefinition } from "../../lib/toolSchemas";
@@ -162,6 +166,49 @@ export function buildRuntimeV2DecisionInstruction(
   return prepareRuntimeV2DecisionInstruction(input)(input.coverage);
 }
 
+/** Use the existing model requests. Never require a discovery round trip,
+ * a checklist call or another read just to satisfy a progress reminder. */
+function checklistGuidance(state: TurnAggregateV1, zh: boolean, suggestChecklist: boolean) {
+  const run = state.run?.identity;
+  if (!run) return "";
+  const lastResponse = [...state.events].reverse().find(event =>
+    event.type === "provider.responded" && isSameCanonicalRunIdentity(event.run, run));
+  const progress = executionDeliveryProgress(state);
+  // A checkpoint already contains the decision that consumed this milestone.
+  // Rendering another candidate context must not consume or repeat it.
+  if (progress && progress.stage !== "discovering") {
+    if (lastResponse && lastResponse.sequence > progress.stageSequence) return "";
+    if (progress.stage === "stalled") {
+      const target = progress.hasChanges
+        ? zh ? "核对尚未满足的验收项，处理剩余改动或验证已有成果。" : "Check outstanding criteria, finish remaining edits or validate the changes."
+        : zh ? "调查持续推进，但还没有实际修改。优先完成证据支持的最小改动并验证。" : "Investigation has continued without an edit. Prioritize the smallest supported change and verify it.";
+      return [target, zh ? "仅为会改变下一步决定的具体缺口补查。已有阻塞时说明依据。" :
+        "Only investigate a specific missing fact that changes the next decision. Identify any concrete blocker.",
+        suggestChecklist && (zh ? "多步骤工作可用 update_tasks 记录目标与验收项。" :
+          "For multi-step work, record targets and checks in update_tasks.")].filter(Boolean).join(" ");
+    }
+    if (!suggestChecklist) return "";
+    if (progress.stage === "diagnosed") return zh
+      ? "已有失败的验证回执。用它确定下一步修复和复验范围。多步骤工作可用 update_tasks 关联已确认的文件与检查，复用已读内容。"
+      : "Use the failed check to identify the repair and retest scope. For multi-step work, link confirmed targets and checks in update_tasks. Reuse existing reads.";
+    if (progress.stage === "handoff") return zh
+      ? "结合已交接的证据确认剩余改动。多步骤工作可用 update_tasks 记录独立目标和验证，直接推进已明确的部分。"
+      : "Use the delivered findings to identify remaining edits. For multi-step work, record independent targets and checks in update_tasks and proceed with the confirmed work.";
+  } else if (!suggestChecklist || progress && lastResponse) return "";
+  if (!lastResponse && (progress?.stage === "discovering" || !taskSourceIndex(state).currentRunReads.size)) {
+    return zh
+      ? "先明确用户要的结果和验收条件。范围不明时，复用现有证据，做必要的简短调查再列清单。简单任务直接处理。"
+      : "Identify the requested outcome and acceptance criteria. If scope is uncertain, reuse existing evidence and investigate briefly before making a checklist. Handle simple work directly.";
+  }
+  if (!progress) {
+    const sources = taskSourceIndex(state);
+    if (!sources.currentRunReads.size || lastResponse && [...sources.readCalls.values()].some(sequence => sequence < lastResponse.sequence)) return "";
+  }
+  return zh
+    ? "多步骤工作在范围明确后可用 update_tasks 列出可执行的改动和验证，只填已确认的目标与必要依赖。复用已读内容，按新证据调整清单。"
+    : "Once scope is clear for multi-step work, use update_tasks for actionable outcomes and checks with confirmed targets and necessary dependencies. Reuse prior reads and revise the list as evidence changes.";
+}
+
 /** Compaction tries many sets of source pairs against one immutable decision.
  * Derive validation and task status once, then render each proposed coverage. */
 export function prepareRuntimeV2DecisionInstruction(
@@ -254,6 +301,9 @@ export function prepareRuntimeV2DecisionInstruction(
   const lastCheck = needsChecks && requestMode === "validate" && [...aggregate.events].reverse().find(event =>
     event.type === "validation.completed" && !event.reusedValidationEventId);
   const manifests = [...new Set(input.projectValidationCommands.map(item => item.manifestPath))];
+  const limitedScope = needsChecks && !retry.length && !coverageGaps.length && !validationCorrection.active &&
+    !controls.length && !commandReceiptReady && !input.canReportPartial && !compilation
+    ? outstandingScopeGuidance(aggregate, input.phaseLanguage === "zh") : "";
   const workspaceChange = requestMode === "execute" && aggregate?.objective.completionRequirement?.kind === "workspace_change"
     ? lastChange ? "started" : "pending" : undefined;
   const latestResult = aggregate && [...aggregate.events].reverse().find(event =>
@@ -262,6 +312,9 @@ export function prepareRuntimeV2DecisionInstruction(
   const turnTasksAnchor = formatRuntimeV2TurnTasksAnchor(aggregate);
   const suggestChecklist = !controls.length && !commandReceiptReady && (requestMode === "analyze" || requestMode === "execute") &&
     toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) && !turnTasksAnchor && !executionContract && !lastChange;
+  const checklist = aggregate && (suggestChecklist || requestMode === "execute" && !controls.length &&
+      hasMutationTool && !checked && !uncertain.length)
+    ? checklistGuidance(aggregate, input.phaseLanguage === "zh", suggestChecklist) : "";
   const contractCoverage = aggregate?.strategy === "execute" && executionContract
     ? runtimeV2DirectExecuteContractCoverage(aggregate) : null;
   const playMode = requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "";
@@ -291,11 +344,6 @@ export function prepareRuntimeV2DecisionInstruction(
       localCheck,
       playMode,
       recovery,
-      suggestChecklist
-        ? input.phaseLanguage === "zh"
-          ? "对于多步骤工作，首次行动时一并调用 update_tasks，向用户展示简短清单并随进展更新。"
-          : "For multi-step work, share a short checklist with update_tasks alongside the first substantive action and keep it current."
-        : "",
       input.projectValidationReceipt,
       suggestContentCheck
         ? "For a prose deliverable, a finite command can assert expected file contents and exit nonzero on mismatch. File statistics alone cannot establish correctness. Keep any other requested work and checks in scope."
@@ -324,7 +372,8 @@ export function prepareRuntimeV2DecisionInstruction(
       uncertain.length
         ? "Interrupted: " + JSON.stringify(uncertain.slice(-4).map(item => item.payload.toolName)) + ". " + UNCERTAIN_EFFECT_NOTICE
         : "",
-      !uncertain.length && workspaceChange === "pending"
+      !uncertain.length && workspaceChange === "pending" && !input.command.payload.explainImplementationScope &&
+        !(checklist && aggregate && executionDeliveryProgress(aggregate)?.stage === "stalled")
         ? input.phaseLanguage === "zh"
           ? "用户要求的修改还未落地。已有信息足以确定下一步改动时，就动手实施并验证。"
           : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."
@@ -355,6 +404,8 @@ export function prepareRuntimeV2DecisionInstruction(
         editorDiagnosticRepair: input.editorDiagnosticRepair,
         hasMutation: hasMutationTool,
         hasContractTool: toolNames.has(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME),
+        hasChecklistTool: toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME),
+        checklistGuidance: checklist,
         hasCreateFile: toolNames.has("write_file"),
         hasSpawnSubagent: toolNames.has("spawn_subagent"),
         hasWaitSubagents: toolNames.has("wait_subagents"),
@@ -384,7 +435,7 @@ export function prepareRuntimeV2DecisionInstruction(
       retry.length ? `Outstanding failed checks: ${JSON.stringify(retry.map(({ command, cwd }) => ({ command, cwd })))}. Recheck after addressing the cause. An unrelated pass cannot clear a failure.` : "",
       coverageGaps.length ? `Checks exited zero without confirmed coverage: ${JSON.stringify(coverageGaps.map(({ command, cwd }) => ({ command, cwd })))}. Do not repeat them unchanged. Use a scoped required check or an execution contract that covers the affected inputs.` : "",
       pendingLocations.length ? `Other diagnostics refer to unchanged sources already inspected: ${JSON.stringify(pendingLocations)}. Reuse their evidence. Correct remaining causes or run the check directly if an indirect fix addresses them.` : "",
-      hints.length ? `Select finite checks for all changed languages. Prefer existing project commands. These are suggestions only: ${JSON.stringify(hints)}. Syntax checks cannot establish behavior. Correct actual failures and rerun affected checks.` : "",
+      limitedScope || (hints.length ? `Select finite checks for all changed languages. Use required checks that actually cover the changes. If scripts can silently skip work or only launch a probe, use direct inline assertions that exit nonzero on mismatch. These are suggestions only: ${JSON.stringify(hints)}. Syntax checks cannot establish behavior. Correct actual failures and rerun affected checks.` : ""),
       runtimeV2CurrentToolSurfaceInstruction(
         input.tools,
         input.structuredActionRequired,

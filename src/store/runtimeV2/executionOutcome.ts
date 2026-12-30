@@ -1,7 +1,8 @@
 import { runtimeV2ProviderAnswerText } from "../../lib/runtime-v2/providerAnswer";
 import { mainOperationProgress, mainSessionIncomplete, mainSessionWaitBlocker } from "../../lib/runtime-v2/mainOperationProgress";
 import { describeMainControl, MAIN_CONTROL_CATALOG } from "../../lib/mainOperations";
-import { runtimeV2CommandTaskReadyForConclusion } from "../../lib/runtime-v2/completion";
+import { runtimeV2CommandTaskReadyForConclusion, runtimeV2NaturalConclusionReady } from "../../lib/runtime-v2/completion";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2/turnTaskReceipt";
 import {
   RUNTIME_V2_PROVIDER_TOOL_STREAM_REPETITION,
   RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION,
@@ -29,7 +30,7 @@ import { runtimeV2CommandFailureForReport, runtimeV2CommandToolAvailable, unreso
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { currentCSharpPrerequisite, deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, requiresUnityCorrection, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage, unityCompilerLocation } from "../../lib/runtime-v2/unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope } from "../../lib/runtime-v2/editorConsoleEvidence";
-import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractSlots } from "../../lib/runtime-v2/executionContract";
+import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractSlots, scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
 import { runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
 import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
 import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
@@ -44,6 +45,8 @@ import { deriveRuntimeV2ProviderEffectFacts } from "./executionProviderEffectFac
 import { runtimeV2ProviderToolCallIdentity } from "./providerReadReceipts";
 import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
+import { exhaustedReasoningStop } from "../../lib/runtime-v2/executionDeliveryProgress";
+import { runtimeV2SubagentsForCurrentRun } from "../../lib/runtime-v2/subagents";
 
 /** The final C# check already tried its eligible routes. Keep this fallback
  * local to a delivered direct repair with no other acceptance work to run. */
@@ -528,6 +531,90 @@ export function isPostAlternativeRepetitionStall(
   return false;
 }
 
+/** True when the only failures since the latest real progress are rejected or
+ * blocked `update_tasks` submissions. A checklist update has no project effect,
+ * so such a stall cannot make already verified work unverified. A prior
+ * conclude request after that boundary disables this so it cannot loop. */
+export function isUpdateTasksOnlyRecoveryStall(state: TurnAggregateV1): boolean {
+  const run = state.run;
+  if (!run || run.status !== "running" || state.pendingToolCalls.length) return false;
+  const commands = scheduledCommandsByKey(state);
+  let sawChecklistFailure = false;
+  for (let index = state.events.length - 1; index >= 0; index -= 1) {
+    const event = state.events[index]!;
+    if (!("run" in event) || !isSameCanonicalRunIdentity(event.run, run.identity)) continue;
+    switch (event.type) {
+      case "run.started": case "run.resumed": case "guidance.admitted":
+      case "validation.completed": case "subagent.completed":
+        return sawChecklistFailure;
+      case "command.scheduled":
+        if (event.command.kind === "request_model" && event.command.payload.mode === "conclude") return false;
+        break;
+      case "command.completed":
+        if (event.status === "failed") return false;
+        break;
+      case "tool.completed": {
+        const name = commands.get(event.idempotencyKey)?.payload.toolName;
+        if (name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+          if (event.status !== "succeeded") sawChecklistFailure = true;
+          break;
+        }
+        return event.status === "succeeded" ? sawChecklistFailure : false;
+      }
+      case "provider.responded": {
+        const { toolCalls, actionReceipts, diagnostics } = event.result;
+        if (diagnostics.some(item => item.code !== "repeated_action_rejected")) return false;
+        if (!toolCalls.length && !actionReceipts?.length) return false;
+        const rejected = (actionReceipts || []).filter(receipt => receipt.status === "rejected");
+        if (rejected.some(receipt => receipt.call.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME)) return false;
+        if (rejected.length) sawChecklistFailure = true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+/** Verified work that stalls only on checklist bookkeeping is concluded with a
+ * closed-tool report instead of an acceptance pause. */
+export function shouldConcludeInsteadOfStallPause(input: {
+  aggregate: TurnAggregateV1;
+  pressure: ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>;
+  lease: RuntimeV2ProviderRecoveryStallLease | null;
+  now: number;
+}): boolean {
+  const { aggregate, pressure } = input;
+  return !!pressure &&
+    (runtimeV2ProviderRecoveryStallExpired(input.lease, input.now) || isPostAlternativeRepetitionStall(aggregate, pressure)) &&
+    runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
+    runtimeV2NaturalConclusionReady(aggregate) &&
+    !runtimeV2PendingGuidance(aggregate) &&
+    isUpdateTasksOnlyRecoveryStall(aggregate);
+}
+
+export async function concludeRuntimeV2ChecklistStall(
+  controller: Pick<RuntimeV2Controller, "driveOnce">,
+  input: {
+    aggregate: TurnAggregateV1;
+    pressure: ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>;
+    lease: RuntimeV2ProviderRecoveryStallLease | null;
+    now: number;
+    turnId: string;
+    runId: string;
+    logStoreEvent: (event: string, payload: Record<string, unknown>) => void;
+  },
+): Promise<boolean> {
+  if (!shouldConcludeInsteadOfStallPause(input)) return false;
+  input.logStoreEvent("runtime_v2_checklist_stall_conclude", {
+    turnId: input.turnId,
+    runId: input.runId,
+    phase: input.aggregate.phase,
+    reason: input.pressure?.reason,
+    occurrence: input.pressure?.occurrence,
+  });
+  return controller.driveOnce({ forceConclude: true });
+}
+
 export function runtimeV2ExecutionRecoveryBlocker(input: {
   aggregate: TurnAggregateV1;
   pressure: ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>;
@@ -538,6 +625,21 @@ export function runtimeV2ExecutionRecoveryBlocker(input: {
   const { aggregate, pressure } = input;
   const waiting = mainSessionWaitBlocker(aggregate, input.language);
   if (waiting) return { blocker: waiting, reason: waiting.reasonCode };
+  const stop = exhaustedReasoningStop(aggregate);
+  if (stop && !runtimeV2PendingGuidance(aggregate)) {
+    if (runtimeV2SubagentsForCurrentRun(aggregate).some(job => job.status === "running" || job.status === "queued")) return;
+    return { reason: stop, blocker: {
+      reasonCode: "recovery_stalled" as const, evidenceSequence: aggregate.nextSequence - 1,
+      message: stop === "reasoning_only_timeout"
+        ? input.language === "zh"
+          ? "本次推理和恢复已用完共享预算，仍未提交有效动作。已暂停自动重试，可补充指引后继续。"
+          : "The shared reasoning and retry budget ran out without an action. Automatic retries are paused. You can provide guidance and continue."
+        : input.language === "zh"
+        ? "模型在恢复后仍重复推理，没有提交可执行动作。已暂停自动重试，可补充指引后继续。"
+        : "Reasoning repeated after recovery without an action. Automatic retries are paused. You can provide guidance and continue.",
+      ...executionRecoveryOptions(aggregate),
+    } };
+  }
   if (!pressure) return;
   if (!runtimeV2ProviderRecoveryStallExpired(input.lease, input.now) &&
       !isPostAlternativeRepetitionStall(aggregate, pressure)) return;

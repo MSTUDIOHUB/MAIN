@@ -25,6 +25,7 @@ import { useCanvasBoard } from "./components/canvas/useCanvasBoard";
 import CanvasLibraryButton from "./components/canvas/CanvasLibraryButton";
 import type { CanvasAnswerTarget } from "./lib/canvasAnswer";
 import { evaluateCanvas, isLocalNode, localSnapshot } from "./lib/canvasCompute";
+import { modelSnapshot } from "./lib/canvasModel";
 import { addCanvasReply, canvasRelativeFilePath, getCanvasNoteFiles, type CanvasAssetMeta, type CanvasDraftRequest, type CanvasReplySource } from "./lib/canvasBoard";
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "./lib/canvasFileReference";
 import { collectUpstreamContext, collectUpstreamNodesInOrder } from "./lib/canvasGraph";
@@ -970,11 +971,13 @@ export default function App() {
     if (owner.currentWorkspace !== currentWorkspace || owner.currentSessionId !== currentSessionId) return;
     const requestId = ++canvasDraftRequestId.current;
 
-    if (isLocalNode(node)) {
+    if (node.kind === "model3d" || isLocalNode(node)) {
       const frame = evaluateCanvas(board).get(node.id);
-      if (frame) setCanvasDraft({
+      const snapshot = node.kind === "model3d" ? modelSnapshot(board, node, canvasLanguage)
+        : frame && localSnapshot(frame, canvasLanguage);
+      if (snapshot) setCanvasDraft({
         id: String(requestId), workspace: currentWorkspace, sessionId: currentSessionId,
-        prompt: [canvasLanguage === "zh" ? "引用画布" : "Canvas reference", localSnapshot(frame, canvasLanguage)].join("\n"),
+        prompt: [canvasLanguage === "zh" ? "引用画布" : "Canvas reference", snapshot].join("\n"),
         files: [], images: [], unavailable: [], append: true,
       });
       return;
@@ -1319,6 +1322,9 @@ export default function App() {
         continue;
       }
       switch (node.kind) {
+        case "model3d":
+          sections.push(modelSnapshot(board, node, canvasLanguage, frames ?? undefined));
+          break;
         case "note":
           sections.push(`## ${zh ? "笔记" : "Note"}: ${node.title}${node.binding ? ` (${node.binding.path})` : ""}\n${node.markdown.trim() || node.prompt?.trim() || ""}`);
           break;

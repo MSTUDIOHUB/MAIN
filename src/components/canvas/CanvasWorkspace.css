@@ -106,9 +106,9 @@
   background: var(--surface-4);
 }
 .canvas-topbar-actions .canvas-topbar-icon-btn svg { height: 16px; width: 16px; }
-.canvas-topbar-actions .canvas-topbar-icon-btn:nth-child(3) { margin-right: 6px; }
-.canvas-topbar-actions .canvas-topbar-icon-btn:nth-child(4) { position: relative; }
-.canvas-topbar-actions .canvas-topbar-icon-btn:nth-child(4)::before {
+.canvas-topbar-actions .model-entry { margin-right: 6px; }
+.canvas-topbar-actions .model-entry + .canvas-topbar-icon-btn { position: relative; }
+.canvas-topbar-actions .model-entry + .canvas-topbar-icon-btn::before {
   content: "";
   position: absolute;
   inset: 7px auto 7px -4px;

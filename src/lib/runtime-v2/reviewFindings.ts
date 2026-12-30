@@ -473,10 +473,17 @@ export function validateResolveReviewFindingCall(input: {
     const targets = effectiveTargets.length ? effectiveTargets : evidenceIds.map(id => evidenceMap.get(id)!.target);
     for (const path of targets) {
       const mutation = files.get(path)?.mutation;
-      if (mutation && mutation.sequence > finding.reportedAtSequence &&
-          (!evidenceIds.length || evidenceIds.includes(mutation.id))) {
+      if (mutation && mutation.sequence > finding.reportedAtSequence) {
         matchingMutationIds.add(mutation.id);
       }
+    }
+    // An unrelated receipt cannot prove the fix. Point to the actual current
+    // writes so the next decision need not re-read or rewrite a repaired file.
+    if (matchingMutationIds.size && evidenceIds.length && !evidenceIds.some(id => matchingMutationIds.has(id))) {
+      return {
+        ok: false,
+        message: `Disposition "repaired" received stale or unrelated evidence. Current committed change IDs for these target_paths: ${JSON.stringify([...matchingMutationIds])}. Supply matching IDs or omit verification_evidence_ids to bind current changes by path.`,
+      };
     }
     if (matchingMutationIds.size === 0) {
       return {
@@ -492,7 +499,7 @@ export function validateResolveReviewFindingCall(input: {
       summary,
       targetPaths: effectiveTargets,
       criterionIds: effectiveCriteria,
-      verificationEvidenceIds: [...new Set([...evidenceIds, ...matchingMutationIds])],
+      verificationEvidenceIds: evidenceIds.length ? evidenceIds : [...matchingMutationIds],
       targetHashes,
       breaksAcceptance: false,
     };

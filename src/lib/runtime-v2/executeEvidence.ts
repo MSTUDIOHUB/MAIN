@@ -270,7 +270,7 @@ export function checkedMutationTargets(state: TurnAggregateV1,
     !scope || scope.some(file => sameRuntimeV2File(file, path, state.turn.workspaceKey))));
 }
 
-function currentDirectExecuteValidationPasses(
+export function currentDirectExecuteValidationPasses(
   state: TurnAggregateV1,
 ): Extract<RuntimeV2Event, { type: "validation.completed" }>[] {
   const mutationTargets = runtimeV2DirectExecuteMutationTargets(state);

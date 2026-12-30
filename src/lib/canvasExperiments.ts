@@ -120,12 +120,13 @@ export function readComputation(raw: Record<string, unknown>): LocalGraph | null
   return { ...graph, nodes: active };
 }
 
-export function appendExperiment(board: CanvasBoard, graph: LocalGraph, origin: CanvasPoint, source?: CanvasReplySource): CanvasBoard {
+export function appendExperiment(board: CanvasBoard, graph: CanvasBoard, origin: CanvasPoint, source?: CanvasReplySource): CanvasBoard {
   const ids = new Map(graph.nodes.map(node => [node.id, createCanvasNodeId()]));
   const nodes = graph.nodes.map(node => ({ ...node, id: ids.get(node.id)!, x: origin.x + node.x, y: origin.y + node.y,
     ...(source ? { source } : {}) }));
   const edges = graph.edges.map(edge => ({ ...edge, id: createCanvasNodeId(), source: ids.get(edge.source)!, target: ids.get(edge.target)! }));
-  return { ...board, schemaVersion: board.schemaVersion === 4 || graph.schemaVersion === 4 ? 4 : 3, nodes: board.nodes.concat(nodes), edges: board.edges.concat(edges) };
+  return { ...board, schemaVersion: Math.max(board.schemaVersion, graph.schemaVersion, 3) as CanvasBoard["schemaVersion"],
+    nodes: board.nodes.concat(nodes), edges: board.edges.concat(edges) };
 }
 
 export function experimentSnapshot(graph: LocalGraph, language: Language) {

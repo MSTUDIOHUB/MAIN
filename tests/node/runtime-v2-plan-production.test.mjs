@@ -1093,6 +1093,7 @@ async function runProductionPlanScenario(
     ["../../lib/modelLaneCoordinator", {
       ensureFreshModelLaneMemorySnapshot: async () => undefined,
       promoteModelLaneSubagentDependency() {},
+      getModelLaneActiveRequestCount: () => 1,
       acquireModelLane: options.acquireModelLane || (async () => ({
         markFirstToken() {},
         reportFailure() {},
@@ -7148,6 +7149,47 @@ test("oversized WorkPlan gets one compact correction in the same Run, including 
   }
 });
 
+for (const [firstStop, allow, retryEffort] of [
+  ["reasoning_only_timeout", false, "xhigh"],
+  ["reasoning_only_timeout", true, "high"],
+  ["length", true, "xhigh"],
+]) test(`Plan adaptive xhigh recovery for ${firstStop} uses ${retryEffort} with fallback = ${allow}`, async () => {
+  const candidate = simplePlanSubmission();
+  candidate.validations = [{ kind: "advisory", expectedOutcome: "Inspect the result in the editor." }];
+  const requests = [];
+  const completed = await runProductionPlanScenario(async (_messages, settings, _callbacks, _signal, _tools, _maxTokens, options) => {
+    requests.push({ settings, options });
+    if (requests.length === 2 && retryEffort === "high") {
+      const invalid = structuredClone(candidate);
+      invalid.changes[0].dependsOn = [1];
+      return planProviderReply("must-repair-dependency", "submit_runtime_v2_work_plan", invalid);
+    }
+    return requests.length === 1 ? {
+      content: "", reasoningContent: "No action before the output limit.",
+      finishReason: firstStop === "length" ? "length" : null,
+      ...(firstStop === "reasoning_only_timeout" ? { clientStopReason: firstStop } : {}),
+      toolCalls: [], usage: {},
+    } : planProviderReply("bounded-recovery-draft", "submit_runtime_v2_work_plan", candidate);
+  }, planFixtureTool, {
+    config: { language: "zh", activeProfile: "local", allowReasoningEffortFallback: allow,
+      local: { provider: "OMLX", model: "fixture", endpoint: "http://127.0.0.1:8000/v1" } },
+    wireSettings: { reasoningRequest: "auto", localReasoningMode: "on", localReasoningEffort: "xhigh", preserveAssistantReasoning: true },
+    reasoningToggle: true,
+    runtimeContextBudget: { contextLimit: 32768, inputBudget: 24576, outputBudget: 8192, readWindowChars: 16000 },
+  });
+  assert.equal(completed.checkpoint.aggregate.phase, "reviewing");
+  assert.deepEqual(requests.map(r => r.settings.localReasoningEffort),
+    retryEffort === "high" ? ["xhigh", "high", "xhigh"] : ["xhigh", "xhigh"]);
+  assert.ok(requests.every(r => r.settings.reasoningRequest === "auto" && r.settings.preserveAssistantReasoning));
+  assert.equal(requests[0].options.timeoutMs, 90_000);
+  assert.ok(requests[0].options.reasoningOnlyTimeoutMs >= 150_000);
+  assert.ok(requests[1].options.reasoningOnlyTimeoutMs >= (retryEffort === "high" ? 90_000 : 150_000));
+  for (const { options } of requests) {
+    assert.ok(options.bufferedToolTimeoutMs >= options.reasoningOnlyTimeoutMs);
+    assert.equal(options.resolveReasoningOnlyTimeoutMs(), options.reasoningOnlyTimeoutMs);
+  }
+});
+
 for (const firstStop of ["length", "reasoning_only_timeout"]) test(`Plan responds to first pre-action ${firstStop} with bounded recovery and safe reads`, async () => {
   const candidate = simplePlanSubmission();
   candidate.validations = [{ kind: "advisory", expectedOutcome: "Inspect the result in the editor." }];
@@ -7564,6 +7606,57 @@ test("Plan cold history never attaches a future receipt to an interrupted reused
   assert.equal(tools[1].content, "The resumed file's actual source.");
 });
 
+
+test("Plan caps local reasoning to the remaining deadline and exempts custom tools and disabled recovery", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  let active = 1;
+  const requests = [];
+  const { requestPlanModel } = loadTsWithMocks(path.join(workspaceRoot, "src/store/runtimeV2/planProviderPort.ts"), new Map([
+    ["../../lib/streaming", {
+      isStreamOutputLimited,
+      streamChatCompletion: async (_messages, settings, _callbacks, _signal, _tools, _maxTokens, options) => {
+        requests.push({ options, settings });
+        return { content: "", toolCalls: [], usage: {}, finishReason: "stop" };
+      },
+    }],
+    ["../../lib/modelLaneCoordinator", {
+      getModelLaneActiveRequestCount: () => active,
+      acquireModelLane: async () => ({ markFirstToken() {}, reportFailure() {}, release() {}, setPressureHandler() {} }),
+    }],
+  ]));
+  const config = { activeProfile: "local", local: { provider: "OMLX", model: "fixture", endpoint: "http://127.0.0.1:8000/v1",
+    reasoningMode: "on", reasoningEffort: "xhigh" } };
+  const request = (extra = {}) => requestPlanModel({
+    get: () => ({ config }),
+    context: { abortCtrl: new AbortController(), phaseLanguage: "en", runWorkspace: "/fixture", runSessionKey: run.sessionKey },
+    ledger: {
+      snapshot: () => ({ objective: { text: "Revise the reviewed plan" }, evidence: [] }),
+      schedule: async () => ({ idempotencyKey: "revision-request" }),
+      settleCommand: async () => {},
+    },
+    run, messages: [{ role: "user", content: "Review the changed source." }],
+    deadlineAt: Date.now() + 100_000, stage: "discovery", evidence: [], evidenceContents: new Map(),
+    collaboration: {}, submissionRepairPending: false, logStoreEvent() {}, ...extra,
+  });
+  await request();
+  assert.equal(requests[0].options.reasoningOnlyTimeoutMs, 50_000);
+  assert.equal(requests[0].options.bufferedToolTimeoutMs, 100_000);
+  await request({ deadlineAt: Infinity });
+  assert.equal(requests[1].options.reasoningOnlyTimeoutMs, 150_000);
+  active++;
+  assert.equal(requests[1].options.resolveReasoningOnlyTimeoutMs(), 225_000);
+  await request({ customTools: [] });
+  config.adaptiveReasoningRecovery = false;
+  await request({ compactRecovery: true, submissionRepairPending: true });
+  for (const { options, settings } of requests.slice(2)) {
+    assert.equal(options.timeoutMs, 90_000);
+    assert.equal(options.reasoningOnlyTimeoutMs, undefined);
+    assert.equal(options.resolveReasoningOnlyTimeoutMs, undefined);
+    assert.equal(options.bufferedToolTimeoutMs, undefined);
+    assert.equal(settings.localReasoningEffort, "xhigh");
+    assert.equal(settings.reasoningRequest, "auto");
+  }
+});
 
 test("a focused approved-Plan revision advertises exact reads and synthesis without workspace discovery", async () => {
   const requests = [];

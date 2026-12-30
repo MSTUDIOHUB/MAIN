@@ -283,6 +283,30 @@ test("delegating a workspace review uses the same permissions as doing the revie
   assert.equal(result.commandDirective.kind, "none");
 });
 
+test("a workspace investigation rechecks external action once, preserving limits and real connector requirements", async () => {
+  const mixed = candidate({ workType: "investigate", requiredCapabilities: ["workspace_read", "external_interaction"],
+    forbiddenCapabilities: ["workspace_write"], approvalRequiredCapabilities: ["external_interaction"] });
+  for (const [input, confirmed] of [
+    ["Review the two modules with an independent reviewer and combine both reports.", false],
+    ["Inspect the scripts and check the matching scene in the running editor over MCP.", true],
+  ]) {
+    let calls = 0;
+    const preflight = loadPreflight(null, async (messages, _settings, _callbacks, _signal, tools) => {
+      assert.deepEqual(tools, []);
+      if (++calls === 2) assert.match(messages[0].content, /Independent reviewers.*same turn/);
+      const wire = calls === 1 || confirmed ? mixed : candidate({ workType: "investigate",
+        requiredCapabilities: ["workspace_read"], forbiddenCapabilities: [] });
+      return { content: JSON.stringify(wire), finishReason: "stop", toolCalls: [] };
+    });
+    const result = await preflight({ ...params, hasWorkspace: true, input });
+    assert.equal(calls, 2);
+    assert.equal(result.intent, confirmed ? "execute" : "analyze");
+    assert.equal(result.commandDirective.kind, confirmed ? "mcp" : "none");
+    assert.deepEqual(result.semantic.forbiddenCapabilities, ["workspace_write"]);
+    assert.deepEqual(result.semantic.approvalRequiredCapabilities, ["external_interaction"]);
+  }
+});
+
 test("stale legacy preference cannot replace subagent preflight or alter task authority", async () => {
   const wire = candidate({ workType: "implement", requiredCapabilities: ["workspace_read", "workspace_write"] });
   const preflight = loadPreflight(null, async messages => {

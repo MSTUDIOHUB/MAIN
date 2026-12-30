@@ -4,7 +4,8 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
 const runtime = load("src/lib/runtime-v2/index.ts");
-const { buildRuntimeV2UnexecutedActionReceipts: receipts } = load("src/store/runtimeV2/executionProviderFeedback.ts");
+const { buildRuntimeV2UnexecutedActionReceipts: receipts, runtimeV2RepeatedActionFeedback, shouldPruneAlternativeRecoveryExamples } = load("src/store/runtimeV2/executionProviderFeedback.ts");
+const { providerModeInstruction } = load("src/store/runtimeV2/executionProviderInstruction.ts");
 const { runtimeV2ProviderToolCallIdentity: identity, completedRuntimeV2ProviderToolCallIdentities: completed } = load("src/store/runtimeV2/providerReadReceipts.ts");
 const { deriveRuntimeV2ProviderEffectFacts } = load("src/store/runtimeV2/executionProviderEffectFacts.ts");
 const { boundRuntimeV2ProviderToolCalls: select } = load("src/store/runtimeV2/providerToolSurface.ts");
@@ -318,4 +319,79 @@ test("live workbench observations can be repeated without replaying past session
     assert.equal(runtimeV2ProviderCachedReadCanReplay(call), false, name);
     assert.equal(runtimeV2ProviderReusableReadReceipt(call, messages), null, name);
   }
+});
+
+test("update_tasks rejections avoid middle-history pruning and provide targeted validation-ready recovery hints", () => {
+  const f = fixture();
+  const makeRejectedState = (toolName) => {
+    const g = fixture();
+    const key = `req-${g.state.nextSequence}`;
+    g.append("command.scheduled", { run, command: { kind: "request_model", idempotencyKey: key, phase: g.state.phase, run, payload: {} } });
+    g.append("provider.responded", {
+      run,
+      idempotencyKey: key,
+      result: {
+        toolCalls: [],
+        diagnostics: [{ code: "repeated_action_rejected", message: `already_rejected:${toolName}`, retryable: true }],
+        visibleText: "",
+        actionReceipts: [{
+          call: { id: "c-1", name: toolName, arguments: {} },
+          actionIdentity: "id-1",
+          status: "rejected",
+          reasonCode: "already_rejected",
+          feedback: "blocked",
+          priorFeedbackObserved: true,
+        }],
+      },
+    });
+    return g.state;
+  };
+
+  assert.equal(shouldPruneAlternativeRecoveryExamples({
+    recoveryStage: "alternative",
+    aggregate: makeRejectedState("update_tasks"),
+    recoveringFromRejectedAction: true,
+    trailingRepetitionFeedback: false,
+    recoveryReason: "repeated_action_rejected",
+    liveMessages: [{ role: "user", content: "Fix bug" }],
+  }), false, "update_tasks rejection must not prune earlier history and break KV prefix cache");
+
+  assert.equal(shouldPruneAlternativeRecoveryExamples({
+    recoveryStage: "alternative",
+    aggregate: makeRejectedState("replace_in_file"),
+    recoveringFromRejectedAction: true,
+    trailingRepetitionFeedback: false,
+    recoveryReason: "repeated_action_rejected",
+    liveMessages: [{ role: "user", content: "Fix bug" }],
+  }), true, "non-checklist repeated rejections still prune stale examples");
+
+  const feedback = runtimeV2RepeatedActionFeedback({
+    call: { id: "u1", name: "update_tasks", arguments: { tasks: [] } },
+    reason: "already_rejected",
+    workspace: "/fixture",
+    failureDetail: "blocked: turn_tasks_invalid",
+  });
+  assert.match(feedback, /Do not resubmit the same update_tasks payload/);
+  assert.match(feedback, /skip update_tasks/);
+
+  const baseCmd = { kind: "request_model", phase: "validating", payload: {} };
+  const baseSurface = {
+    hasReadFile: true, hasMutation: true, hasCreateFile: true, hasSpawnSubagent: false, hasWaitSubagents: false,
+    validationOutcome: "Checks passed.",
+  };
+  const repeatInstruction = providerModeInstruction(
+    { ...baseCmd, payload: { mode: "validate", recoveryPressure: { reason: "repeated_action_rejected", stage: "alternative", occurrence: 3 } } },
+    "",
+    baseSurface,
+  );
+  assert.match(repeatInstruction, /Checks already cover the current changes/);
+  assert.match(repeatInstruction, /report the verified result directly/);
+
+  const failedInstruction = providerModeInstruction(
+    { ...baseCmd, payload: { mode: "validate", recoveryPressure: { reason: "tool_execution_failed", stage: "reframe", occurrence: 2 } } },
+    "",
+    baseSurface,
+  );
+  assert.match(failedInstruction, /follow-up tool call failed while checks already cover/i);
+  assert.match(failedInstruction, /report the verified result directly/i);
 });

@@ -42,6 +42,7 @@ import {
   isRuntimeV2ValidationPassed,
   runtimeV2ValidationEvidenceVersion,
 } from "./executionEvidence";
+import { childAssignmentInstructions } from "./executionSubagentInstruction";
 import { childToolAllowed } from "./executionSubagentAuthorization";
 import { buildRuntimeV2SubagentContextCapsule } from "./executionSubagentContext";
 import { runtimeV2ProviderReadIsMaterialized } from "./providerReadReceipts";
@@ -143,47 +144,7 @@ async function runRuntimeV2Child(input: {
   const messages: AgentMessage[] = [{
     role: "system",
     content: [
-      input.job.taskKind === "implement"
-        ? "You are a transaction-scoped implementation child of the current MAIN turn."
-        : "You are a read-only child of the current MAIN turn.",
-      `Task kind: ${input.job.taskKind || "explore"}`,
-      `Access mode: ${input.job.accessMode || "read"}`,
-      input.job.role ? `Role: ${input.job.role}` : "",
-      `Allowed paths: ${input.job.allowedPaths.join(", ")}`,
-      input.job.implementationOperation
-        ? `Implementation operation: ${input.job.implementationOperation}`
-        : "",
-      input.job.implementationPlan
-        ? `Parent implementation plan: ${input.job.implementationPlan}`
-        : "",
-      input.job.successCriteria
-        ? `Success criteria: ${input.job.successCriteria}`
-        : "",
-      input.job.expectedOutput
-        ? `Expected output: ${input.job.expectedOutput}`
-        : "",
-      input.job.taskKind === "implement"
-        ? "You may stage coherent mutation calls matching the assigned operation and exclusive allowed_paths (one multi-file patch or one staged call per target file). Runtime stages each transaction without changing the live workspace; once every target is staged after CHILD_MUTATION_STAGED, cite its evidence ids and conclude. Do not broaden or redesign the parent plan."
-        : input.job.taskKind === "review"
-          ? "Read only. Focus on the assigned question in the allowed files. (1) Spec compliance — verify the objective and acceptance criteria against source. (2) Code quality — check relevant contracts, edge cases and test coverage. Prioritize material findings. Give one short line per finding with [BLOCKING] for confirmed contract or acceptance failures, [ADVISORY] otherwise, and cite an exact source path or evidence ID on that line. Flag missing scope or external version checks for the parent. Avoid speculative recommendations."
-          : "Report findings and proposed changes for the parent to act on.",
-      input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN
-        ? "Read the assigned source file yourself before drawing a conclusion and cite its source receipt. Keep findings advisory and scoped to the exact file."
-        : "Use the parent context as current context; do not reread an unchanged fact merely to reconstruct the task.",
-      input.job.taskKind === "validate" && !input.job.proactiveKey
-        ? "You may use the provided finite validation tools. Your result is advisory until the parent validates the final mutation."
-        : input.job.taskKind === "implement"
-          ? [
-              input.job.implementationOperation === "create"
-                ? "Stage the new file directly with write_file at its exact assigned path. Runtime checks that the target is absent."
-                : "Use the exact assigned source for each edit or deletion. Read that file if its current version is missing.",
-              "Stay within the assigned files. Parent directories are outside your scope. The parent owns final validation.",
-            ].join(" ")
-          : "Use only the provided read/search tools.",
-      "When the bounded task is answered, return one concise final summary in ordinary text. Cite supporting sources by their exact file paths or evidence ids. A file path must identify an unambiguous source actually read by this child; cite exact evidence ids for inherited context and other observations.",
-      inheritedEvidence.length
-        ? "For inherited evidence copy the full ID from parentEvidenceCatalog, including the parent: prefix, on every finding it supports. A path alone cannot cite inherited evidence."
-        : "",
+      ...childAssignmentInstructions(input.job, inheritedEvidence.length > 0),
       allowAutomaticWorkspaceContext && input.ports.context.workspaceInstructionContext
         ? [
             "LIVE_WORKSPACE_INSTRUCTIONS:",
@@ -223,13 +184,21 @@ async function runRuntimeV2Child(input: {
   let reportRepairUsed = false;
   let retryWithoutReasoning: RuntimeV2ChildStepResult["retryWithoutReasoning"];
   let outputRecoveryMode: RuntimeV2ChildStepResult["outputRecoveryMode"];
+  let reasoningRecoveryLimitMs: number | undefined;
   let reasoningRetryUsed = false;
+  // Only accepted child evidence, a staged change or new user guidance
+  // renews the reasoning window. A hint or an inherited read cannot.
+  let reasoningBoundary = 0;
+  let readPressure = { repeated: 0, fresh: 0, batches: 0 };
   let reasonCode: RuntimeV2ChildResult["reasonCode"];
   let recoveryLease: RuntimeV2ChildRecoveryStallLease | null = null;
   let recoveryStalled = false;
   const rejectedClosedActionIdentities = new Set<string>();
   const rejectedClosedObservationFingerprints = new Set<string>();
   function appendGuidance(notes: string[]) {
+    reasoningBoundary++;
+    reasoningRecoveryLimitMs = undefined;
+    readPressure = { repeated: 0, fresh: 0, batches: 0 };
     messages.push({ role: "user", content:
       "Apply these user clarifications within your original assignment. Keep its scope, permissions and acceptance criteria. " +
       JSON.stringify(notes) });
@@ -254,9 +223,17 @@ async function runRuntimeV2Child(input: {
           responseMode: "action_or_final",
           retryWithoutReasoning,
           outputRecoveryMode,
+          reasoningRecoveryLimitMs,
+          reasoningBoundary,
+          readPressure: readPressure.batches > 1 && readPressure.repeated >= readPressure.fresh
+            ? readPressure : undefined,
           deadlineAt,
           recoveryOccurrence: recoveryLease?.occurrence || 0,
         });
+        // A citation repair or another action may share the negotiated
+        // transport. Only the actual retry consumes its private allowance.
+        reasoningRecoveryLimitMs = undefined;
+        if (outputRecoveryMode === "lower_reasoning_effort") outputRecoveryMode = "bounded_feedback";
       } catch (error) {
         if (asModelLaneResourceInterruption(error) || classifyProviderRequestFailure(error)?.kind === "rejected") throw error;
         if (
@@ -288,6 +265,7 @@ async function runRuntimeV2Child(input: {
             reasoningRetryUsed = true;
             retryWithoutReasoning = result.retryWithoutReasoning;
             outputRecoveryMode = result.outputRecoveryMode;
+            reasoningRecoveryLimitMs = result.reasoningRecoveryLimitMs;
             input.ports.logStoreEvent("runtime_v2_subagent_reasoning_retry", {
               turnId: input.job.run.turnId, runId: input.job.run.runId, parentRunId: input.job.parentRunId,
               jobId: input.job.id, transport: retryWithoutReasoning.variant, evidenceCount: evidence.length,
@@ -305,8 +283,8 @@ async function runRuntimeV2Child(input: {
             });
             continue;
           }
-          reasonCode = result.truncationReason === "reasoning_only_timeout"
-            ? "reasoning_timeout" : "output_truncated";
+          reasonCode = result.truncationReason === "reasoning_repetition" ? "reasoning_repetition" :
+            result.truncationReason === "reasoning_only_timeout" ? "reasoning_timeout" : "output_truncated";
         }
         break;
       }
@@ -408,6 +386,7 @@ async function runRuntimeV2Child(input: {
           ...(providerToolCallId ? { providerToolCallId } : {}) });
       };
       const parallelReadCount = runtimeV2ParallelReadCount(calls);
+      let repeated = 0, fresh = 0;
       let progressed = false;
       let closedObservationLoopDetected = false;
       for (const call of calls) {
@@ -444,6 +423,7 @@ async function runRuntimeV2Child(input: {
           if (source && proof && observedVersions.get(normalizedRuntimeV2SubagentPath(source.target)) === source.version &&
               await defaultReadWorkspaceFileVersion(source.target, workspace) === source.version) {
             input.signal.throwIfAborted();
+            repeated++;
             const label = runtimeV2ParentEvidenceLabel(proof.id);
             appendToolResult(call.id, `PARENT_EVIDENCE_REUSED: ${label} covers this request in PARENT_CONTEXT_CAPSULE. Cite ${label} for these unchanged lines.`);
             input.ports.logStoreEvent("runtime_v2_subagent_source_reused", {
@@ -498,6 +478,7 @@ async function runRuntimeV2Child(input: {
             }))}`,
           };
           evidence.push(stagedEvidence);
+          reasoningBoundary++;
           fingerprints.add(
             `${stagedEvidence.kind}:${stagedEvidence.target}:${stagedEvidence.version}`,
           );
@@ -590,6 +571,10 @@ async function runRuntimeV2Child(input: {
           // A file version identifies its bytes, not which ranges the child has seen.
           const isNewEvidence = (source && recordReadWindowCoverage(readCoverage, fingerprint, source)) ||
             !fingerprints.has(fingerprint);
+          if (source) {
+            if (isNewEvidence) fresh++;
+            else repeated++;
+          }
           if (
             runtimeV2ChildClosedObservationLoopDetected({
               fingerprint,
@@ -616,6 +601,7 @@ async function runRuntimeV2Child(input: {
             progressed = true;
             fingerprints.add(fingerprint);
             evidence.push(childEvidence);
+            reasoningBoundary++;
             if (source) input.progress.observeSource(source.path);
             if (call.name === "read_file") sourceEvidenceIds.add(childEvidence.id);
             input.ports.logStoreEvent(
@@ -653,6 +639,11 @@ async function runRuntimeV2Child(input: {
           finishTool();
         }
       }
+      if (calls.some(call => MUTATION_CHILD_TOOL_NAMES.has(call.name) || VALIDATION_CHILD_TOOL_NAMES.has(call.name)) ||
+          (!repeated && progressed)) readPressure = { repeated: 0, fresh: 0, batches: 0 };
+      else if (repeated) readPressure = {
+        repeated: readPressure.repeated + repeated, fresh: readPressure.fresh + fresh, batches: readPressure.batches + 1,
+      };
       if (progressed) {
         reasoningRetryUsed = false;
         retryWithoutReasoning = undefined;

@@ -30,7 +30,7 @@ export interface RuntimeV2ExecutionAuthorization {
 }
 
 export interface RuntimeV2ChildResult {
-  readonly reasonCode?: "output_truncated" | "reasoning_timeout";
+  readonly reasonCode?: "output_truncated" | "reasoning_timeout" | "reasoning_repetition";
   readonly resourceInterruption?: "memory" | "provider_capacity";
   readonly resourceInterruptionReason?: RuntimeV2SubagentResourceReason;
   readonly job: RuntimeV2SubagentJob;

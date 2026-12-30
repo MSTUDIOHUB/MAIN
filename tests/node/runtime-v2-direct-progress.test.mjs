@@ -1638,7 +1638,7 @@ test("a rejected checklist cannot poison a verified edit or hide its next comple
   validationReceipt(f, "npm test");
   const pending = [{ title: "Edit", kind: "change", status: "pending", targets: ["src/other.ts"] }];
   f.execute("update_tasks", { tasks: pending }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks: pending }) });
-  const invalid = [{ title: "Build", status: "completed", command: "npm test", evidence_ids: ["E1"] }];
+  const invalid = [{ title: "Build", status: "completed", evidence_ids: ["E1", "E1"] }];
   assert.throws(() => runtime.executeUpdateTurnTasksReceiptJson({ tasks: invalid }), /evidence_ids/);
   f.execute("update_tasks", { tasks: invalid }, { status: "blocked", failureKind: "protocol_invalid",
     failureReasonCode: "turn_tasks_invalid", effectKind: undefined });
@@ -2229,4 +2229,69 @@ test("changing only checklist language cannot create implementation targets or k
     assert.deepEqual(runtime.pendingTurnTaskTargets(f.state), []);
     assert.equal(runtime.hasPendingRuntimeV2ImplementationTasks(f.state), false);
   }
+});
+
+test("verified work that stalls only on rejected checklist updates concludes once instead of pausing, and never loops", () => {
+  const { isUpdateTasksOnlyRecoveryStall, shouldConcludeInsteadOfStallPause } = load("src/store/runtimeV2/executionOutcome.ts");
+  const f = start();
+  const tasks = [{ id: "t1", title: "Edit theme", kind: "change", status: "completed", targets: ["src/theme.ts"] }];
+  f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  f.edit("src/theme.ts", hash("1"));
+  validationReceipt(f, "npm test");
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), true);
+  // Once checks cover the change, the anchor stops inviting more checklist calls.
+  const anchor = runtime.formatRuntimeV2TurnTasksAnchor(f.state);
+  assert.match(anchor, /already satisfy completion/);
+  assert.doesNotMatch(anchor, /Keep other steps current|evidence_ids/);
+  assert.equal(isUpdateTasksOnlyRecoveryStall(f.state), false, "no checklist failure yet");
+
+  const rejected = id => ({ call: { id, name: "update_tasks", arguments: { tasks: [] } }, actionIdentity: "same", status: "rejected",
+    reasonCode: "already_rejected", feedback: "not executed", priorFeedbackObserved: true });
+  const ask = key => f.emit("command.scheduled", { command: { run, phase: f.state.phase, kind: "request_model", idempotencyKey: key,
+    payload: { mode: "validate", recoveryPressure: { reason: "repeated_action_rejected", occurrence: 3, stage: "alternative" } } } });
+  const reply = (key, receipt) => f.emit("provider.responded", { idempotencyKey: key, result: { toolCalls: [], diagnostics: [
+    { code: "repeated_action_rejected", message: "already_rejected:update_tasks", retryable: true }], actionReceipts: [receipt] } });
+  for (const key of ["a", "b"]) { ask(key); reply(key, rejected("call-" + key)); }
+  assert.equal(isUpdateTasksOnlyRecoveryStall(f.state), true);
+  assert.equal(shouldConcludeInsteadOfStallPause({
+    aggregate: f.state,
+    pressure: { reason: "repeated_action_rejected", occurrence: 4, stage: "alternative" },
+    lease: { startedAt: 1, reason: "repeated_action_rejected", latestOccurrence: 4 },
+    now: 100,
+  }), true, "post-alternative repetition stall concludes immediately");
+  assert.equal(shouldConcludeInsteadOfStallPause({
+    aggregate: f.state,
+    pressure: { reason: "tool_execution_failed", occurrence: 2, stage: "reframe" },
+    lease: { startedAt: 1, reason: "tool_execution_failed", latestOccurrence: 2 },
+    now: 100,
+  }), false, "non-alternative non-expired stall must still allow normal recovery");
+  assert.equal(shouldConcludeInsteadOfStallPause({
+    aggregate: f.state,
+    pressure: { reason: "tool_execution_failed", occurrence: 2, stage: "reframe" },
+    lease: { startedAt: 1, reason: "tool_execution_failed", latestOccurrence: 2 },
+    now: 700_000,
+  }), true, "expired lease on checklist-only stall also concludes");
+
+  // The runtime asks for a closed-tool report rather than pausing.
+  const command = runtime.decideNextCommands(f.state, { forceConclude: true })[0];
+  assert.equal(command.kind, "request_model");
+  assert.equal(command.payload.mode, "conclude");
+  assert.equal(runtime.decideNextCommands(f.state, {})[0].payload.mode !== "conclude", true, "only the runner can force a conclusion");
+  f.emit("command.scheduled", { command });
+  assert.equal(isUpdateTasksOnlyRecoveryStall(f.state), false, "a conclusion attempt already ran; fall back to the pause");
+  assert.equal(shouldConcludeInsteadOfStallPause({
+    aggregate: f.state,
+    pressure: { reason: "repeated_action_rejected", occurrence: 4, stage: "alternative" },
+    lease: { startedAt: 1, reason: "repeated_action_rejected", latestOccurrence: 4 },
+    now: 100,
+  }), false);
+
+  // Another failure kind is not checklist bookkeeping.
+  const g = start();
+  g.edit("src/theme.ts", hash("1"));
+  validationReceipt(g, "npm test");
+  g.emit("command.scheduled", { command: { run, phase: g.state.phase, kind: "request_model", idempotencyKey: "x", payload: { mode: "validate" } } });
+  g.emit("provider.responded", { idempotencyKey: "x", result: { toolCalls: [], diagnostics: [
+    { code: "repeated_action_rejected", message: "m", retryable: true }], actionReceipts: [{ ...rejected("c"), call: { id: "c", name: "read_file", arguments: { path: "a" } } }] } });
+  assert.equal(isUpdateTasksOnlyRecoveryStall(g.state), false);
 });

@@ -221,7 +221,7 @@ html[data-theme="black"] .agent-explanation-capsule {
 @container capsule (width < 480px) {
   .agent-explanation-scroll-container > .capsule-stack { padding: 12px; }
 }
-.agent-explanation-capsule :is(.capsule-history, .capsule-collapse), #run-status-popover button {
+.agent-explanation-capsule :is(.capsule-history, .capsule-collapse), #run-status-popover button:not(.main-toggle-switch) {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -236,6 +236,14 @@ html[data-theme="black"] .agent-explanation-capsule {
   color: var(--surface-text);
   background: var(--surface-2);
   overflow-wrap: anywhere;
+}
+#run-status-popover[data-live-details] {
+  max-height: calc(var(--capsule-available-height) * 0.68);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+#run-status-popover[data-live-details] > ol {
+  min-height: min(5rem, calc(var(--capsule-available-height) * 0.18));
 }
 @media (pointer: coarse) {
   .agent-explanation-capsule.collapsed-ring:has(button) {

@@ -56,6 +56,7 @@ export const IconChevronRight = createIcon(<polyline points="9 18 15 12 9 6" />)
 export const IconCode = createIcon(<><polyline points="16 18 22 12 16 6" /><polyline points="8 6 2 12 8 18" /></>);
 export const IconAt = createIcon(<><circle cx="12" cy="12" r="4" /><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94" /></>);
 export const IconPlus = createIcon(<><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></>);
+export const IconCube = createIcon(<path d="M12 2 3 7v10l9 5 9-5V7l-9-5ZM3 7l9 5 9-5M12 12v10" />);
 export const IconEllipsis = createIcon(<><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></>);
 export const IconPin = createIcon(<><path d="m16 3 5 5-3 1-4 4v3l-2 2-6-6 2-2h3l4-4z" /><path d="m9 15-6 6" /></>);
 export const IconArrowUp = createIcon(<path d="M12 20V4m-7 7 7-7 7 7" />);

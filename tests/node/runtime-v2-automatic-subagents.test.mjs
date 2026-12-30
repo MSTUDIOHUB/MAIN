@@ -26,16 +26,22 @@ function fixture(tasks, admission = {}) {
     subagentCapacity: capacity, subagentRequestMode: "parallel", subagentPreference:"preferred",
     proactiveCollaboration: deriveProactiveCollaboration({state, preference:"preferred",
       capacity, requestMode:"parallel", workspace:turn.workspaceKey, now:state.updatedAt}), ...overrides })[0];
-  function tool(name, args, receipt={}) {
-    const request = decide(0);
+  const tool = (name, args, receipt={}) => batch(0, [name, args, receipt]);
+  function batch(capacity, ...items) {
+    const request = decide(capacity);
     assert.equal(request.kind,"request_model");
     schedule(request);
+    const toolCalls = items.map(([name, args], index) => ({id:"call-"+state.nextSequence+"-"+index,name,arguments:args}));
     apply({type:"provider.responded", run, idempotencyKey: request.idempotencyKey,
-      result:{visibleText:"", diagnostics:[], toolCalls:[{id:"call-"+state.nextSequence,name,arguments:args}]}});
-    const command = decide(0);
-    assert.equal(command.kind, "execute_tool");
-    schedule(command);
-    apply({type:"tool.completed",run,idempotencyKey:command.idempotencyKey,status:"succeeded",evidence:[],...receipt});
+      result:{visibleText:"", diagnostics:[], toolCalls}});
+    for (const [name, , receipt] of items) {
+      const command = decide(capacity);
+      assert.equal(command.kind, "execute_tool");
+      assert.equal(command.payload.toolName, name);
+      schedule(command);
+      apply({type:"tool.completed",run,idempotencyKey:command.idempotencyKey,status:"succeeded",evidence:[],...receipt});
+    }
+    return request;
   }
   const register = (capacity, reject=false) => {
     const command=decide(capacity);
@@ -69,7 +75,7 @@ function fixture(tasks, admission = {}) {
     constraints:[],acceptanceCriteria:[],completionRequirement:{kind:"workspace_change"},...admission});
   apply({type:"run.started",run,phase:"observing"});
   if (tasks) tool("update_tasks",{tasks});
-  return {state:()=>state, decide, register, tool, apply, schedule};
+  return {state:()=>state, decide, register, tool, batch, apply, schedule};
 }
 
 test("the scheduler fills the available slots on the first checklist, leaves the parent work and never duplicates after replay",()=>{
@@ -141,15 +147,18 @@ test("a rejected group cannot be retried as overlapping fragments", () => {
 });
 
 function read(f, path, id, receiptOrigin) {
+  f.tool(...sourceRead(path, id, receiptOrigin));
+}
+function sourceRead(path, id, receiptOrigin) {
   const { ensureVersionedReadFileResultForModel } = load("src/lib/readFileWindow.ts");
   const { sha256Hex } = load("src/lib/sha256.ts");
   const body = "export const value = true;";
   const version = "sha256-" + sha256Hex(body);
-  f.tool("read_file", { path }, {
+  return ["read_file", { path }, {
     modelContent: ensureVersionedReadFileResultForModel(path, body, version),
     evidence: [{ id, target: path, kind: "source", version }],
     ...(receiptOrigin ? { receiptOrigin } : {}),
-  });
+  }];
 }
 
 test("an open inspection stays partial while only the evidenced branches fan out, then edits unlock the next layer", () => {
@@ -222,6 +231,130 @@ test("an observed intermediate file does not cancel an unmet transitive dependen
 
 const survey = { id: "scan", title: "Trace input", kind: "inspect", directories: ["src"], status: "in_progress" };
 const consumer = (id, ...targets) => ({ ...task(id, ...targets), depends_on: [survey.id] });
+
+const sharedTasks = targets => [
+  { ...survey, directories: undefined, targets }, consumer("first"), consumer("second"),
+  { id: "verify", title: "Check outcomes", kind: "verify", status: "pending", depends_on: ["first", "second"] },
+];
+
+test("shared evidence yields disjoint, versioned reviews with a live parent and no assumed edit ownership", () => {
+  const files = ["src/host/app.rs", "src/host/util.rs", "src/data/db.rs", "src/io/in.rs", "src/net/out.rs"];
+  const f = fixture(sharedTasks(files));
+  read(f, "unrelated.rs", "E1");
+  files.slice(0, -1).forEach((file, i) => read(f, file, "E" + (i + 2)));
+  assert.equal(f.decide(3).payload.explainImplementationScope, undefined);
+  assert.equal(nextAutomaticSubagent(f.state(), 3), undefined);
+  read(f, files.at(-1), "E6");
+  assert.equal(f.decide(3, {subagentRequestMode:"serialized"}).kind, "request_model");
+  assert.equal(f.decide(3, {subagentPreference:"forbidden"}).kind, "request_model");
+  const commands = files.slice(2).map(() => f.register(3));
+  assert.deepEqual(commands.map(c => c.payload.arguments.required_paths), files.slice(2));
+  for (const {payload} of commands) {
+    assert.equal(payload.arguments.access_mode, "read");
+    assert.deepEqual(payload.reviewVersions.map(entry => entry.path), [payload.arguments.required_paths]);
+    assert.equal(payload.optionalImplementation, undefined);
+  }
+  const parent = f.decide(3);
+  assert.equal(parent.kind, "request_model");
+  assert.equal(parent.payload.parentTask.id, files[0]);
+  assert.equal(parent.payload.explainImplementationScope, true);
+  const { providerModeInstruction } = load("src/store/runtimeV2/executionProviderInstruction.ts");
+  const instruction = providerModeInstruction(parent, "", { hasContractTool: true, hasMutation: true, workspaceChange: "pending" });
+  assert.match(instruction, /record_execution_contract/);
+  assert.match(instruction, /Reuse existing evidence/);
+  assert.ok(runtime.deriveRuntimeV2TurnTasks(f.state()).filter(t => t.kind === "change")
+    .every(t => !t.targets && t.status === "pending"));
+  assert.equal(nextAutomaticSubagent(runtime.replayRuntimeV2Events(f.state().events), 8), undefined);
+});
+
+test("read availability and edit approval are independent for confirmed shared inspections", () => {
+  const paths = ["ui/menu.ts", "shared/options.ts"];
+  for (const gate of ["capabilityRestrictions", "approvalRequiredCapabilities"]) {
+    for (const capability of ["workspace_read", "workspace_write"]) {
+      const f = fixture(sharedTasks(paths), { [gate]: [capability] });
+      paths.forEach((path, i) => read(f, path, "E" + (i + 1)));
+      if (capability === "workspace_write") assert.equal(f.register(1).payload.arguments.access_mode, "read");
+      const parent = f.decide(1);
+      assert.equal(parent.kind, "request_model");
+      assert.equal(parent.payload.explainImplementationScope, undefined);
+      assert.ok(f.state().subagents.every(job => job.accessMode === "read"));
+    }
+  }
+});
+
+test("a larger shared inspection only schedules fresh scope, including after rejected pre-checklist reviews", () => {
+  const [owner, old, extra] = ["lib/a.py", "api/a.py", "api/b.py"];
+  for (const early of [false, true]) {
+    const f = fixture(early ? undefined : sharedTasks([owner, old]), early ? {
+      completionRequirement: {kind:"workspace_change",conditionalTargets:[owner, old]},
+    } : {});
+    read(f, owner, "E1");
+    read(f, old, "E2");
+    const rejected = f.register(2, true);
+    assert.equal(!!rejected.payload.automaticReviewKey, early);
+    assert.equal(rejected.payload.arguments.required_paths, old);
+    f.tool("update_tasks", { tasks: sharedTasks([owner, old, extra]) });
+    assert.equal(f.decide(2).kind, "request_model");
+    read(f, extra, "E3");
+    assert.equal(f.register(2, true).payload.arguments.required_paths, extra);
+    f.tool("update_tasks", { tasks: sharedTasks([owner, extra, old]) });
+    read(f, old, "E4");
+    assert.equal(f.decide(2).kind, "request_model");
+    assert.equal(nextAutomaticSubagent(runtime.replayRuntimeV2Events(f.state().events), 4), undefined);
+  }
+});
+
+test("a contract cannot bypass a stopped sibling, a stale read or an additional unmet dependency", () => {
+  const { RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION: schemaVersion } =
+    load("src/lib/runtime-v2/executionContract.ts");
+  const paths = ["service.go", "handler.go"];
+  for (const reason of ["blocked", "skipped", "stale", "extra"]) {
+    const tasks = sharedTasks(paths);
+    if (reason === "extra") tasks[2].depends_on.push(tasks[1].id);
+    else if (reason !== "stale") tasks[2].status = reason;
+    const f = fixture(tasks);
+    paths.forEach((path, i) => read(f, path, "E" + (i + 1)));
+    if (reason === "stale") f.apply({ type: "observation.recorded", run,
+      evidence: { id: "E3", kind: "source", target: paths[1], version: "a".repeat(64) } });
+    const changes = paths.map(path => ({ operation: "modify", targets: [path], change: path, expectedOutcome: "Pass" }));
+    f.tool("record_execution_contract", {}, {executionContractReceipt: {schemaVersion, revision:1,
+      contract: {summary:"Implement changes", rootCauses:[], revisionReason:null, changes, validations:[]} }});
+    assert.equal(nextAutomaticSubagent(f.state(), 3), undefined, reason);
+  }
+});
+
+test("unscoped progress needs the complete, unambiguous set of delivered goals, independent of order", () => {
+  const { RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION: schemaVersion } =
+    load("src/lib/runtime-v2/executionContract.ts");
+  const { sha256Hex } = load("src/lib/sha256.ts");
+  const paths = ["ui/input.ts", "api/query.ts"];
+  for (const variant of ["reordered", "different", "ambiguous", "blocked"]) {
+    const tasks = sharedTasks(paths);
+    if (variant === "ambiguous") tasks[2].title = tasks[1].title;
+    if (variant === "blocked") tasks[0].status = "blocked";
+    const f = fixture(tasks);
+    paths.forEach((path, i) => read(f, path, "E" + (i + 1)));
+    const changes = paths.map((path, i) => ({
+      operation: "modify", targets: [path], expectedOutcome: "Pass",
+      change: variant === "different" && i === 0 ? "An unrelated goal" : tasks[2 - i].title,
+    }));
+    f.tool("record_execution_contract", {}, {executionContractReceipt: {schemaVersion, revision:1,
+      contract: {summary:"Update modules", rootCauses:[], revisionReason:null, changes,
+        validations:[{kind:"finite_command", command:"npm test", expectedOutcome:"Pass"}]} }});
+    for (const [i, target] of paths.entries()) {
+      const previousVersion = f.state().evidence.find(e => e.target === target).version;
+      f.tool("replace_in_file", {path:target, search_text:"old", replace_text:"new"}, {
+        effectKind:"workspace_change", evidence:[{id:"E"+(i+3), kind:"mutation", target, previousVersion,
+          version:"sha256-"+sha256Hex("changed:"+target)}],
+      });
+      const rows = runtime.deriveRuntimeV2TurnTasks(f.state());
+      assert.ok(rows.slice(1, 3).every(row => !row.targets));
+      const applied = variant === "reordered" && i === paths.length - 1;
+      assert.equal(rows.filter(row => row.status === "applied").length, applied ? changes.length : 0, variant);
+      assert.equal(rows.at(-1).dependencyState === "blocked", !applied, variant);
+    }
+  }
+});
 
 test("read hints follow explicit inspection edges, never manufacture review completion or resolve ambiguity by order", () => {
   const another = { ...survey, id: "extra", directories: ["tests"], status: "pending" };
@@ -372,8 +505,10 @@ test("only a current source can scope an unassigned change, without granting edi
   assert.equal(stale.decide(2).kind, "request_model");
 });
 
-test("without a checklist, exact source evidence can support bounded independent reviews", () => {
-  const f = fixture();
+test("independent user conditions support bounded reviews before a checklist exists", () => {
+  const f = fixture(undefined, {completionRequirement:{
+    kind:"workspace_change", conditionalTargets:["main.ts","panel.ts"],
+  }});
   read(f, "main.ts", "e1");
   assert.equal(f.decide(2).kind, "request_model");
   read(f, "panel.ts", "e2");
@@ -532,42 +667,19 @@ test("startup repair: baseline diagnostics, actual prerequisites, parallel edits
   const signal = new AbortController().signal;
   const terminal = () => runtimeV2ExecuteTerminalDecision({aggregate: f.state(), signal, language: "zh"});
   const progress = () => runtime.deriveRuntimeV2TurnTasks(f.state());
-  const telemetry = (job, phase) => f.apply({ type: "subagent.telemetry", run,
-    telemetry: { jobId: job.id, phase, at: f.state().updatedAt + 1 } });
-  function collect(jobs, report) {
-    const join = f.decide(3, { settledSubagentJobIds: jobs.map(j => j.id) });
-    assert.equal(join.kind, "join_subagents");
-    assert.equal(join.payload.automaticJoinReason, "child_settled");
-    f.schedule(join);
-    f.apply({ type: "command.completed", run, idempotencyKey: join.idempotencyKey, status: "succeeded" });
-    for (const job of jobs) {
-      telemetry(job, "first_token");
-      telemetry(job, "closed");
-      const evidence = [{ ...report(job.allowedPaths[0]), id: runtime.runtimeV2ChildEvidenceId(job, 1) }];
-      const summary = "Checked " + job.allowedPaths[0] + " [" + evidence[0].id + "].";
-      f.apply({ type: "subagent.completed", run, jobId: job.id, status: "completed", summary, evidence,
-        report: runtime.compileRuntimeV2SubagentTextReport({ summary, evidence }) });
-      f.apply({ type: "subagent.handoff_delivered", run, jobId: job.id, contextEntryId: "child:" + job.id, evidenceIds: [evidence[0].id] });
-    }
-  }
+  const {telemetry, collect} = childLifecycle(f);
   const configs = ["package.json", "apps/desktop/package.json", "apps/desktop/vite.config.ts"];
   configs.forEach((target, i) => read(f, target, "E" + (i + 10)));
-  for (const target of configs.slice(1)) {
-    const cmd = f.register(3);
-    assert.equal(cmd.payload.arguments.required_paths, target);
-    assert.ok(cmd.payload.automaticReviewKey);
-  }
-  const reviews = f.state().subagents;
-  assert.deepEqual(reviews.map(job => job.accessMode), ["read", "read"]);
-  reviews.forEach(job => telemetry(job, "request_opened"));
-  collect(reviews, target => f.state().evidence.find(item => item.target === target));
+  assert.equal(f.decide(3).kind, "request_model", "navigation through configuration files does not warrant separate reviews");
+  assert.equal(f.decide(3).payload.implementationScopeStage, "sources");
   assert.equal(terminal(), null);
   f.tool("update_tasks", { tasks });
   entries.forEach((target, i) => read(f, target, "E" + (i + 1)));
   const afterReviews = f.decide(3);
   assert.equal(afterReviews.kind, "request_model");
-  assert.equal(afterReviews.payload.allSubagentsSettled, true);
-  assert.equal(afterReviews.payload.explainImplementationScope, true);
+  assert.equal(f.state().subagents.length, 0);
+  assert.equal(afterReviews.payload.explainImplementationScope, undefined,
+    "do not spend the edit guidance while reproduction still blocks the change");
   const checks = ["pnpm run typecheck", "pnpm --filter @podcraft/desktop typecheck"];
   for (const command of checks) {
     const key = "base-" + f.state().nextSequence;
@@ -617,7 +729,7 @@ test("startup repair: baseline diagnostics, actual prerequisites, parallel edits
     {effectKind:"workspace_change", evidence:[mutation(targets[0])]});
   assert.equal(terminal(), null);
   collect(jobs, mutation);
-  assert.equal(f.state().events.filter(e => e.type === "subagent.handoff_delivered").length, reviews.length + jobs.length);
+  assert.equal(f.state().events.filter(e => e.type === "subagent.handoff_delivered").length, jobs.length);
   assert.equal(progress()[2].status,"applied");
   assert.equal(terminal(),null);
   const phase = runtime.decideRuntimeV2ExecutePhaseTransition(f.state(), {isMutationToolName: n=>n==="replace_in_file"});
@@ -637,6 +749,35 @@ test("startup repair: baseline diagnostics, actual prerequisites, parallel edits
       ...runtime.deriveRuntimeV2ValidationBoundary(f.state(),authority.targetPaths) });
   }
   assert.equal(progress()[3].status, "completed");
+  await verifyTerminal(f, terminal);
+});
+
+
+function childLifecycle(f) {
+  const telemetry = (job, phase) => f.apply({ type: "subagent.telemetry", run,
+    telemetry: { jobId: job.id, phase, at: f.state().updatedAt + 1 } });
+  function collect(jobs, report) {
+    const join = f.decide(3, { settledSubagentJobIds: jobs.map(j => j.id) });
+    assert.equal(join.kind, "join_subagents");
+    assert.equal(join.payload.automaticJoinReason, "child_settled");
+    f.schedule(join);
+    f.apply({ type: "command.completed", run, idempotencyKey: join.idempotencyKey, status: "succeeded" });
+    for (const job of jobs) {
+      telemetry(job, "first_token");
+      telemetry(job, "closed");
+      const evidence = job.allowedPaths.map((path, index) => ({
+        ...report(path), id: runtime.runtimeV2ChildEvidenceId(job, index+1),
+      }));
+      const summary = evidence.map(e => "Checked " + e.target + " [" + e.id + "].").join("\n");
+      f.apply({ type: "subagent.completed", run, jobId: job.id, status: "completed", summary, evidence,
+        report: runtime.compileRuntimeV2SubagentTextReport({ summary, evidence }) });
+      f.apply({ type: "subagent.handoff_delivered", run, jobId: job.id, contextEntryId: "child:" + job.id, evidenceIds: evidence.map(e => e.id) });
+    }
+  }
+  return { telemetry, collect };
+}
+
+async function verifyTerminal(f, terminal) {
   const conclusion = f.decide(3);
   assert.equal(conclusion.payload.mode,"conclude");
   f.schedule(conclusion);
@@ -660,4 +801,111 @@ test("startup repair: baseline diagnostics, actual prerequisites, parallel edits
   await reloaded.resumeTerminalProjection();
   for (const type of ["run.completed","turn.completed"]) assert.equal(checkpoint.events.filter(e=>e.type===type).length,1);
   assert.equal(checkpoint.events.filter(e=>e.type==="projection.published" && e.audience==="final").length,1);
+}
+
+function contractCall(objective, changes, commands) {
+  const { RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION: schemaVersion, parseRuntimeV2ExecutionContractArguments } =
+    load("src/lib/runtime-v2/executionContract.ts");
+  const args = {
+    summary: objective, root_causes: ["Dependent consumers must match the changed public contract"],
+    changes: changes.map(({ targets, title, operation }) => ({
+      operation: operation ?? "modify", targets, change: title, expected_outcome: title,
+    })),
+    validations: commands.map(command => ({kind:"finite_command", command, expected_outcome:"Assertions pass"})),
+  };
+  return ["record_execution_contract", args, { executionContractReceipt: {
+    schemaVersion, revision:1, contract:parseRuntimeV2ExecutionContractArguments(args),
+  } }];
+}
+
+test("a ready implementation gets the last slot ahead of an earlier independent investigation", () => {
+  const tasks = [
+    { ...task("owner","core.rs"), status:"in_progress" },
+    { id:"check",title:"Investigate an independent integration",kind:"inspect",targets:["other.rs"],status:"pending" },
+    task("client","client.rs"),
+  ];
+  const f=fixture(tasks);
+  read(f,"core.rs","E1");
+  read(f,"client.rs","E2");
+  f.tool(...contractCall("Fix clients", [tasks[0],tasks[2]], ["cargo test"]));
+  const first=f.register(1);
+  assert.equal(first.payload.arguments.access_mode,"write");
+  assert.equal(first.payload.arguments.required_paths,"client.rs");
+  assert.equal(f.decide(1).kind,"request_model");
+  const second=f.register(2);
+  assert.equal(second.payload.arguments.required_paths,"other.rs");
+  assert.equal(second.payload.arguments.access_mode,"read");
+  assert.equal(f.decide(3).kind,"request_model");
+});
+
+test("remove presets: discovery, unbound inspection, shared prerequisite, parallel UI + docs, verified handoff and one final projection", async () => {
+  const objective="移除预设的这3个主题和相关的逻辑";
+  const theme="packages/video-template/src/theme.ts", types="packages/shared-types/src/index.ts";
+  const template="packages/video-template/src/index.tsx", panel="apps/desktop/src/components/PreviewInspector.tsx";
+  const rules="AGENTS.md", spec="docs/开发技术规范.md";
+  const tasks=[
+    {id:"t1",kind:"inspect",title:"核对主题引用与验证入口",status:"in_progress"},
+    {...task("t2",types,theme,template),title:"收窄 ThemeId 契约并删预设定义",depends_on:["t1"]},
+    {...task("t3",panel),title:"移除 Inspector 主题预设区块",depends_on:["t2"]},
+    {...task("t4",rules,spec),title:"回写 AGENTS 与技术规范契约",depends_on:["t2"]},
+    {id:"t5",kind:"verify",title:"typecheck 与残留引用验证",status:"pending",depends_on:["t3","t4"]},
+    {id:"t6",kind:"verify",title:"处置阻塞审查发现",status:"pending",depends_on:["t5"]},
+  ];
+  const f=fixture(undefined,{objective,acceptanceCriteria:[objective],acceptanceCriterionIds:["goal"],acceptanceEvidenceRequirements:[null]});
+  const {runtimeV2ExecuteTerminalDecision}=load("src/store/runtimeV2/executionOutcome.ts");
+  const signal=new AbortController().signal;
+  const terminal=()=>runtimeV2ExecuteTerminalDecision({aggregate:f.state(),signal,language:"zh"});
+  const {telemetry,collect}=childLifecycle(f);
+  const progress=()=>runtime.deriveRuntimeV2TurnTasks(f.state());
+  const names=[theme,types,panel,template,"package.json",spec,rules,"docs/M5-推进计划.md",
+    "scripts/verify-design-panel.mjs","packages/video-template/package.json"];
+  const reads=paths=>paths.map(path=>sourceRead(path,"E"+(1+names.indexOf(path))));
+  f.batch(3,...reads(names.slice(0,2)));
+  const first=f.batch(3,...reads(names.slice(2,6)));
+  assert.equal(first.payload.implementationScopeStage,"sources");
+  const more=f.batch(3,...reads(names.slice(6,8)));
+  assert.equal(more.payload.explainImplementationScope,undefined);
+  f.batch(3,["update_tasks",{tasks}],...reads(names.slice(8)));
+  assert.equal(f.state().subagents.length,0);
+  assert.equal(progress()[0].status,"completed");
+  assert.equal(progress()[2].dependencyState,"blocked");
+  assert.deepEqual(runtime.optionalImplementationTargets(f.state()),[]);
+  const checks=["pnpm run typecheck","pnpm run test"];
+  const contract=f.batch(3,contractCall(objective,tasks.slice(1,4),checks));
+  assert.equal(contract.payload.implementationScopeStage,"checklist");
+  assert.equal(f.decide(3).kind,"request_model","writer must not bypass the shared types");
+  const mutation=target=>({id:"M"+f.state().nextSequence+":"+names.indexOf(target),kind:"mutation",target,
+    previousVersion:f.state().evidence.find(e=>e.kind==="source"&&e.target===target).version,
+    version:"sha256-"+load("src/lib/sha256.ts").sha256Hex("changed:"+target)});
+  const patch=path=>["replace_in_file",{path,search_text:"old",replace_text:"new"},
+    {effectKind:"workspace_change",evidence:[mutation(path)]}];
+  f.batch(3,...tasks[1].targets.map(patch));
+  assert.equal(progress()[1].status,"applied");
+  const writer=f.register(3);
+  assert.equal(writer.payload.arguments.task_kind,"implement");
+  assert.deepEqual(writer.payload.arguments.required_paths.split("\n").sort(),[rules,spec].sort());
+  const [job]=f.state().subagents;
+  telemetry(job,"request_opened");
+  assert.equal(f.decide(3).payload.parentTask.id,"t3");
+  f.batch(3,patch(panel));
+  assert.equal(terminal(),null);
+  collect([job],mutation);
+  assert.equal(f.state().events.filter(e=>e.type==="subagent.handoff_delivered").length,1);
+  assert.deepEqual(progress().slice(1,4).map(t=>t.status),["applied","applied","applied"]);
+  assert.equal(nextAutomaticSubagent(runtime.replayRuntimeV2Events(f.state().events),3),undefined);
+  const phase=runtime.decideRuntimeV2ExecutePhaseTransition(f.state(),{isMutationToolName:n=>n==="replace_in_file"});
+  assert.equal(phase?.to,"validating");
+  f.apply({type:"phase.changed",run,phase:phase.to,reason:phase.reason});
+  for (const check of checks) {
+    assert.equal(terminal(),null);
+    const cmd=f.decide(3);
+    assert.equal(cmd.kind,"execute_validation");
+    assert.equal(cmd.payload.arguments.command,check);
+    f.schedule(cmd);
+    const authority=cmd.payload.validationAuthority;
+    f.apply({type:"validation.completed",run,idempotencyKey:cmd.idempotencyKey,passed:true,authority,
+      evidence:[{id:"V"+f.state().nextSequence,kind:"validation",target:check,version:"passed"}],
+      presentation:{toolName:"run_command",target:check},...runtime.deriveRuntimeV2ValidationBoundary(f.state(),authority.targetPaths)});
+  }
+  await verifyTerminal(f,terminal);
 });

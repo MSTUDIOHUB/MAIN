@@ -14,9 +14,10 @@ import {
   normalizeRuntimeV2EmergencyTerminalEnvelope,
   sameRuntimeV2EmergencyTerminalRun,
   type RuntimeV2EmergencyTerminalEnvelopeV1,
-  type RuntimeV2EmergencyTerminalReasonCode,
+  RuntimeV2CheckpointWriteBoundaryError,
 } from "./emergencyTerminal";
 import { tryTransition } from "./reducer";
+export { RuntimeV2CheckpointWriteBoundaryError, runtimeV2CheckpointWriteFailureReason } from "./emergencyTerminal";
 
 /** The durable envelope must support long-running Execute Turns. The former
  * 512-event ceiling could be reached by ordinary provider/tool/projection
@@ -27,37 +28,6 @@ export const RUNTIME_V2_LEGACY_CHECKPOINT_SCHEMA_VERSION =
   "turn-runtime-checkpoint.v3" as const;
 export const RUNTIME_V2_PREVIOUS_CHECKPOINT_SCHEMA_VERSION =
   "turn-runtime-checkpoint.v4" as const;
-
-export class RuntimeV2CheckpointWriteBoundaryError extends Error {
-  readonly code = "RUNTIME_V2_CHECKPOINT_WRITE_BOUNDARY";
-
-  constructor(
-    readonly reasonCode: RuntimeV2EmergencyTerminalReasonCode,
-  ) {
-    super(reasonCode);
-    this.name = "RuntimeV2CheckpointWriteBoundaryError";
-  }
-}
-
-export function runtimeV2CheckpointWriteFailureReason(
-  error: unknown,
-): RuntimeV2EmergencyTerminalReasonCode | null {
-  if (error instanceof RuntimeV2CheckpointWriteBoundaryError) {
-    return error.reasonCode;
-  }
-  const reasonCode = (
-    error &&
-    typeof error === "object" &&
-    "reasonCode" in error
-  )
-    ? (error as { readonly reasonCode?: unknown }).reasonCode
-    : null;
-  return reasonCode === "checkpoint_event_budget_exceeded" ||
-      reasonCode === "checkpoint_size_budget_exceeded" ||
-      reasonCode === "checkpoint_persist_failed"
-    ? reasonCode
-    : null;
-}
 
 export interface RuntimeV2CheckpointV4 {
   readonly schemaVersion: typeof RUNTIME_V2_CHECKPOINT_SCHEMA_VERSION;
@@ -213,6 +183,23 @@ export function replayRuntimeV2Events(events: readonly RuntimeV2Event[]): TurnAg
     state = result.state;
   }
   return state;
+}
+
+/** Earlier v5 Stop receipts left active children unchanged at run.completed.
+ * Verify the exact prior state from the same events before accepting an
+ * events-only checkpoint. Never install the stale children in live state. */
+function verifiedV5CanceledEvents(
+  aggregate: TurnAggregateV1, expectedDigest: unknown,
+): readonly RuntimeV2Event[] | null {
+  if (aggregate.terminalOutcome?.resultKind !== "canceled" || !aggregate.subagents.length) return null;
+  const end = aggregate.events.findIndex(event => event.type === "run.completed");
+  if (end < 1) return null;
+  const before = replayRuntimeV2Events(aggregate.events.slice(0, end));
+  if (!before?.subagents.some(job => job.status === "queued" || job.status === "running")) return null;
+  const previous = { ...aggregate, subagents: before.subagents };
+  return runtimeV2AggregateDigest(previous) === expectedDigest
+    ? aggregate.events
+    : verifiedV5AnswerEvents(previous, expectedDigest);
 }
 
 export function createRuntimeV2Checkpoint(
@@ -541,7 +528,8 @@ export function normalizeRuntimeV2Checkpoint(
   let digest = runtimeV2AggregateDigest(replayed);
   if (value.aggregateDigest !== digest) {
     if (value.aggregate !== undefined || value.scheduledCommands !== undefined) return reject("aggregate_digest_mismatch");
-    const events = verifiedV5AnswerEvents(replayed, value.aggregateDigest);
+    const events = verifiedV5AnswerEvents(replayed, value.aggregateDigest) ??
+      verifiedV5CanceledEvents(replayed, value.aggregateDigest);
     replayed = events && replayRuntimeV2Events(events);
     if (!replayed) return reject("aggregate_digest_mismatch");
     digest = runtimeV2AggregateDigest(replayed);

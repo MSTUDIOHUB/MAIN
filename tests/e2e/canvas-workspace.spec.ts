@@ -368,9 +368,13 @@ test.beforeEach(async ({ page, answerText, userPrompt, globalAnswer, appearance 
                 previewText: text ? text.slice(0, 200) : null,
               };
               const map = readAssetMap();
+              let binary = "";
+              if (isImage && bytes.length < 512 * 1024) {
+                for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.slice(i, i + 8192));
+              }
               map[assetId] = {
                 meta,
-                content: { assetId, assetKind, mime, dataUrl: isImage ? tinyPngDataUrl : null, text, truncated: false },
+                content: { assetId, assetKind, mime, dataUrl: isImage ? (binary ? "data:" + mime + ";base64," + btoa(binary) : tinyPngDataUrl) : null, text, truncated: false },
               };
               writeAssetMap(map);
               return meta;
@@ -401,7 +405,7 @@ test.beforeEach(async ({ page, answerText, userPrompt, globalAnswer, appearance 
             case "start_chat_stream": {
               const body = args.body ? JSON.parse(args.body) : {};
               streamCalls.push(body);
-              const aiTableJson = JSON.stringify({
+              const aiTableJson = (window as any).canvasFixture.modelReplies?.shift() ?? JSON.stringify({
                 title: "Enemy Stats",
                 columns: ["Name", "HP", "Gold"],
                 rows: [
@@ -648,12 +652,12 @@ test("keeps a Canvas draft and its exact file references when changing links and
       text: (button.textContent ?? "").trim(),
       label: button.getAttribute("aria-label") ?? "",
     })));
-  expect(topbarButtons.length).toBe(7);
-  expect(topbarButtons.every(button => button.text === "")).toBe(true);
+  expect(topbarButtons.map(button => button.text)).toEqual(["", "", "", "3D", "", "", "", ""]);
   expect(topbarButtons.map(button => button.label)).toEqual([
     "New note",
     "New table",
     "Interactive nodes",
+    "3D modeling",
     "New external tool",
     "Add asset",
     "Add web",
@@ -1177,7 +1181,8 @@ test.describe("long visual replies", () => {
     await expect(dock).toContainText("Values");
     await expectAtBottom();
     await page.setViewportSize({ width: 2040, height: 720 });
-    await expect.poll(async () => (await dock.boundingBox())!.width).toBeGreaterThan(1000);
+    // Workbench caps the chat column at 736px even on a wide display.
+    await expect.poll(async () => (await dock.boundingBox())!.width).toBeCloseTo(736, 0);
     await expectAtBottom();
     await page.setViewportSize({ width: 1080, height: 720 });
     await expectAtBottom();
@@ -2800,5 +2805,545 @@ test.describe("Visualize incomplete model response", () => {
     await expect(page.getByTestId("visualize-incomplete")).toContainText("/visualize");
     await expect(page.getByTestId("visualize-inline")).toHaveCount(0);
     expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+  });
+});
+
+test.describe("Canvas 3D", () => {
+  test("builds offline, edits a live Sculta solid, saves, restores and exports GLB and STL", async ({ page }, info) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-empty-model").click();
+    await expect(page.locator(".model-examples img")).toHaveCount(4, { timeout: 12000 });
+    await page.screenshot({ path: info.outputPath("model-start.png") });
+    await page.getByTestId("model-template-plate").click();
+    const preview = page.getByTestId("model-preview");
+    await expect(preview).toHaveAttribute("data-ready", "true", { timeout: 12000 });
+    await expect(preview.getByTestId("model-size")).toHaveText("80 × 40 × 8 mm");
+    await expect(preview.locator("canvas")).toBeVisible();
+    await page.screenshot({ path: info.outputPath("model-plate.png") });
+    const length = page.getByTestId("model-field-sizeX");
+    await length.fill("104");
+    await length.press("Enter");
+    await expect(preview.getByTestId("model-size")).toHaveText("104 × 40 × 8 mm");
+    await page.getByRole("button", {name: "Undo 3D edit"}).click();
+    await expect(length).toHaveValue("80");
+    await page.getByRole("button", {name: "Redo 3D edit"}).click();
+    await expect(length).toHaveValue("104");
+    await page.locator('[data-group="preview"]').getByRole("button", {name: "Preview and edit"}).click();
+    const dialog = page.getByTestId("model-editor");
+    await expect(dialog.locator("canvas")).toBeVisible();
+    await dialog.getByRole("button", {name: "Top", exact: true}).click();
+    await dialog.getByRole("button", {name: "Wire"}).click();
+    await expect(dialog.getByRole("button", {name: "Wire"})).toHaveAttribute("aria-pressed", "true");
+    await dialog.getByRole("button", {name: "Wire"}).click();
+    await dialog.getByTestId("model-field-sizeY").fill("52");
+    await dialog.getByTestId("model-field-sizeY").press("Enter");
+    await expect(dialog.getByTestId("model-size")).toHaveText("104 × 52 × 8 mm");
+    await page.screenshot({ path: info.outputPath("model-editor.png") });
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(preview).toHaveAttribute("data-ready", "true");
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board?.schemaVersion).toBe(5);
+    await page.reload();
+    await expect(preview.getByTestId("model-size")).toHaveText("104 × 52 × 8 mm", { timeout: 12000 });
+    for (const format of ["glb", "stl"]) {
+      await preview.getByLabel("Export format").selectOption(format);
+      const download = page.waitForEvent("download");
+      await preview.getByTestId("model-export").click();
+      const file = await download;
+      expect(file.suggestedFilename()).toMatch(new RegExp("\\." + format + "$"));
+      const bytes = await (await import("node:fs/promises")).readFile(await file.path());
+      if (format === "glb") expect(bytes.toString("ascii", 0, 4)).toBe("glTF");
+      else expect(bytes.readUInt32LE(80) * 50 + 84).toBe(bytes.length);
+    }
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+  });
+});
+
+const flangeRecipe = {
+  view: "model3d", title: "Blue flange", nodes: [
+    { id: "a", op: "cylinder", title: "Flange", params: { radius: 40, height: 8, segments: 64 } },
+    { id: "b", op: "cylinder", title: "Bore", params: { radius: 10, height: 16 } },
+    { id: "c", op: "cut", title: "Center bore", shape: "a", tool: "b" },
+    { id: "d", op: "cylinder", title: "Bolt hole", params: { radius: 3, height: 14, segments: 24 } },
+    { id: "e", op: "radial", title: "Bolt circle", shape: "d", count: 6, distance: 28 },
+    { id: "f", op: "cut", title: "Drill", shape: "c", tool: "e" },
+    { id: "g", op: "material", title: "Blue metal", shape: "f", metallic: 1, roughness: .3, color: "#2A6FDB" },
+  ],
+};
+
+test.describe("Canvas 3D wiring", () => {
+  async function wire(page: Page, source: Locator, target: Locator, port: string) {
+    const out = await waitForStableBox(page, source.locator(".react-flow__handle.source"));
+    const socket = await waitForStableBox(page, target.locator('[data-handleid="' + port + '"]'));
+    await page.mouse.move(out.x + out.width / 2, out.y + out.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(socket.x + socket.width / 2, socket.y + socket.height / 2, { steps: 22 });
+    await page.mouse.up();
+  }
+
+  test("connects solids and numeric inputs by dragging, invalidates disconnected outputs, branches and changes a boolean", async ({ page }, info) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByTestId("model-add-box").click();
+    const box = page.getByTestId("model-card-box");
+    const view = page.getByTestId("model-card-preview").first();
+    await expect(view.getByTestId("model-size")).toHaveText("64 × 40 × 24 mm", {timeout: 12000});
+    await view.getByRole("button", { name: "Add next step" }).click();
+    await page.getByTestId("model-add-cut").click();
+    await page.getByTestId("model-extend").click();
+    const cut = page.getByTestId("model-card-cut");
+    await expect(cut).toBeVisible();
+    await expect(view.getByTestId("model-export")).toBeEnabled();
+    await cut.getByRole("button", { name: "Disconnect Tool" }).click();
+    await expect(view.getByRole("alert")).toContainText("Connect Tool");
+    await expect(view.getByTestId("model-export")).toBeDisabled();
+    await wire(page, page.getByTestId("model-card-cylinder"), cut, "tool");
+    await expect(view.getByTestId("model-export")).toBeEnabled();
+    await cut.getByLabel("Boolean operation").selectOption("intersect");
+    await expect(view.getByTestId("model-size")).toHaveText("14 × 14 × 24 mm");
+    await page.getByTestId("canvas-new-compute").click();
+    await page.getByTestId("add-parameter").click();
+    const parameter = page.locator('[data-testid="compute-card"][data-kind="parameter"]');
+    await page.getByRole("button", {name: "Fit canvas", exact: true}).click();
+    await expect(parameter).toBeInViewport();
+    await expect(box).toBeInViewport();
+    await wire(page, parameter, box, "height");
+    await expect(box.locator("output")).toContainText("50mm");
+    await expect(view.getByTestId("model-size")).toHaveText("14 × 14 × 38.4 mm");
+    await parameter.getByRole("slider").press("Home");
+    await expect(view.getByTestId("model-export")).toBeDisabled();
+    await expect(view.getByRole("alert")).toContainText("Height Z");
+    await box.getByRole("button", { name: "Disconnect Height Z" }).click();
+    await expect(view.getByTestId("model-size")).toHaveText("14 × 14 × 24 mm");
+    await view.getByRole("button", { name: "Add next step" }).click();
+    await page.getByTestId("model-add-material").click();
+    await page.getByLabel("Keep preview and branch").check();
+    await page.getByTestId("model-extend").click();
+    await expect(page.getByTestId("model-preview")).toHaveCount(2);
+    await expect(page.locator(".model-preview canvas")).toHaveCount(1);
+    await page.getByRole("button", { name: "Fit canvas", exact: true }).click();
+    await expect(view.getByRole("button", {name: "Activate 3D"})).toBeInViewport();
+    await view.getByRole("button", {name: "Activate 3D"}).click();
+    await expect(view.locator("canvas")).toBeVisible();
+    await page.screenshot({path: info.outputPath("model-branch.png")});
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+  });
+
+  test("generates editable nodes via MAIN streaming, repairs one rejected recipe and never executes model code", async ({page}, info) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.evaluate(recipe => {
+      (window as any).canvasFixture.modelReplies = [JSON.stringify({ ...recipe, code: 'load("/tmp/unsafe")' }), JSON.stringify(recipe)];
+    }, flangeRecipe);
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByRole("button", {name: "Try an example"}).click();
+    await page.getByTestId("model-generate").click();
+    await expect(page.getByTestId("model-card-cylinder")).toHaveCount(3, {timeout: 12000});
+    const preview = page.getByTestId("model-card-preview");
+    await expect(preview.getByTestId("model-size")).toHaveText("80 × 80 × 8 mm", {timeout: 12000});
+    await expect(page.locator(".model-card")).toHaveCount(8);
+    const calls = await page.evaluate(() => (window as any).canvasFixture.streamCalls);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].tools ?? []).toHaveLength(0);
+    expect(JSON.stringify(calls[0])).not.toContain(studio);
+    expect(JSON.stringify(calls[0])).not.toContain(reply);
+    expect(JSON.stringify(calls[0])).toContain("flange");
+    await page.screenshot({ path: info.outputPath("model-flange.png") });
+    await page.getByTestId("model-card-radial").getByTestId("model-field-count").fill("8");
+    await page.getByTestId("model-card-radial").getByTestId("model-field-count").press("Enter");
+    await expect(preview.getByTestId("model-export")).toBeEnabled();
+    await page.reload();
+    await expect(page.getByTestId("model-field-count")).toHaveValue("8");
+    await expect(page.getByTestId("model-card-material").getByLabel("Color", {exact:true})).toHaveValue("#2a6fdb");
+  });
+
+  test("handles manual sockets, narrow screens and a missing WebGL implementation", async ({ page }, info) => {
+    await page.setViewportSize({width: 1090, height: 690});
+    await page.evaluate(() => {
+      const native = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function(type: string, ...args: any[]) {
+        return type === "webgl2" ? null : native.call(this, type, ...args);
+      } as typeof native;
+    });
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByRole("button", {name: "Add nodes", exact: true}).click();
+    await page.getByTestId("model-add-sphere").click();
+    await expect(page.getByTestId("model-card-sphere")).toBeVisible();
+    await expect(page.getByTestId("model-preview")).toHaveCount(0);
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByRole("button", {name: "Add nodes", exact: true}).click();
+    await page.getByTestId("model-add-preview").click();
+    const view = page.getByTestId("model-card-preview");
+    await view.getByLabel("Shape", {exact:true}).selectOption({ label: "Sphere" });
+    await expect(view.getByRole("button", {name: "Static preview · Retry 3D"})).toBeVisible({timeout: 12000});
+    await expect(view.getByTestId("model-export")).toBeEnabled();
+    await page.screenshot({path: info.outputPath("model-fallback.png")});
+  });
+});
+
+test.describe("Canvas 3D answer in chat", () => {
+  test.use({ userPrompt: "/visualize A flange model", answerText: [
+    "An editable model.", "```present_canvas", JSON.stringify(flangeRecipe), "```",
+  ].join("\n") });
+  test("opens the original read-only answer and persists an independently editable draft", async ({ page }) => {
+    await page.getByRole("button", { name: "Preview 3D model" }).click();
+    await expect(page.getByTestId("model-size")).toHaveText("80 × 80 × 8 mm", {timeout: 12000});
+    await expect(page.getByTestId("model-card-preview")).toHaveCount(0);
+    await page.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("model-card-preview")).toHaveCount(1);
+    await expect(page.locator(".model-link")).toHaveCount(7);
+    await page.getByTestId("model-field-distance").fill("30");
+    await page.getByTestId("model-field-distance").press("Enter");
+    await page.reload();
+    await expect(page.getByTestId("model-field-distance")).toHaveValue("30");
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+  });
+});
+
+test.describe("Canvas 3D game assets", () => {
+  test.use({ appearance: "light", viewport: { width: 1330, height: 830 } });
+  test("exports a colored, meter-scale multi-part house for Unity from the same preview, with editable openings", async ({page}, info) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByTestId("model-template-cabin").click();
+    await expect(page.getByTestId("model-size")).toHaveText("8360 × 6200 × 5749 mm", {timeout:12000});
+    await page.getByTestId("model-dock-edit").click();
+    const editor = page.getByTestId("model-editor");
+    await expect(editor.getByTestId("model-size")).toHaveText("8360 × 6200 × 5749 mm");
+    await expect(editor.getByLabel("Export format")).toHaveValue("unitypackage");
+    await page.screenshot({path: info.outputPath("model-cabin-editor.png")});
+    for (const format of ["unitypackage", "dae", "glb", "sculta"]) {
+      await editor.getByLabel("Export format").selectOption(format);
+      const pending = page.waitForEvent("download");
+      await editor.getByTestId("model-export").click();
+      const download = await pending;
+      const path = info.outputPath("Cottage." + format);
+      await download.saveAs(path);
+      if (format === "dae") {
+        const xml = await (await import("node:fs/promises")).readFile(path,"utf8");
+        expect(xml).toContain('meter="1"');
+        expect(xml).toContain("Y_UP");
+        expect(xml).toContain('semantic="TEXCOORD"');
+        expect(xml).toContain('name="Roof"');
+        expect(xml).toContain('name="Frames"');
+      }
+    }
+    const width = editor.getByTestId("model-field-buildingWidth");
+    await width.fill("3200");
+    await width.press("Enter");
+    await expect(editor.getByRole("alert")).toContainText("Reduce door");
+    await expect(editor.getByTestId("model-export")).toBeDisabled();
+    await width.fill("8500");
+    await width.press("Enter");
+    await expect(editor.getByTestId("model-size")).toHaveText("9260 × 6200 × 5749 mm");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("model-size")).toHaveText("9260 × 6200 × 5749 mm");
+    await page.screenshot({path: info.outputPath("model-cabin-board.png")});
+    await page.reload();
+    await expect(page.getByTestId("model-size")).toHaveText("9260 × 6200 × 5749 mm");
+  });
+});
+
+test.describe("Canvas 3D image workflow", () => {
+  test.use({ viewport: { width: 1380, height: 868 } });
+  test("extrudes a local mask, reconnects its image by dragging, restores it and sends only opt-in references to AI", async ({ page }, info) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByRole("button", {name: "Image to 3D"}).click();
+    const png = await page.evaluate(() => {
+      const mask = document.createElement("canvas");
+      mask.width = mask.height = 128;
+      const ctx = mask.getContext("2d")!;
+      ctx.fillStyle = "#1f384b";
+      ctx.beginPath();
+      for (let i = 0; i < 16; i++) {
+        const r = i % 2 === 0 ? 60 : 40;
+        ctx.lineTo(64 + r * Math.cos(i * Math.PI / 8), 64 + r * Math.sin(i * Math.PI / 8));
+      }
+      ctx.fill();
+      ctx.clearRect(48, 48, 32, 32);
+      return mask.toDataURL().split(",")[1];
+    });
+    await page.getByTestId("model-image-file").setInputFiles({
+      name: "private-mask.png", mimeType: "image/png", buffer: Buffer.from(png, "base64"),
+    });
+    await expect(page.getByTestId("model-trace-output").locator("img")).toBeVisible({timeout: 12000});
+    await page.getByLabel("Mask", {exact:true}).selectOption({label:"Opaque"});
+    await page.getByLabel("Threshold", {exact:true}).press("ArrowRight");
+    await expect(page.getByTestId("model-trace-output").locator("img")).toBeVisible();
+    await page.screenshot({path: info.outputPath("model-image-import.png")});
+    await page.getByTestId("model-trace").click();
+    const view = page.getByTestId("model-preview");
+    const trace = page.getByTestId("model-card-trace");
+    const asset = page.getByTestId("canvas-asset-card");
+    await expect(view.getByTestId("model-size")).toHaveText("80 × 80 × 6 mm", {timeout:12000});
+    await expect(trace.getByLabel("Mask", {exact:true})).toHaveValue("3");
+    await expect(trace.getByTestId("model-field-threshold")).toHaveValue("129");
+    await trace.getByTestId("model-field-thickness").fill("14");
+    await trace.getByTestId("model-field-thickness").press("Enter");
+    await expect(view.getByTestId("model-size")).toHaveText("80 × 80 × 14 mm");
+    await trace.getByLabel("Image source").selectOption("");
+    await expect(view.getByRole("alert")).toContainText("Connect an image");
+    await expect(view.getByTestId("model-export")).toBeDisabled();
+    const out = await waitForStableBox(page, asset.locator(".react-flow__handle.source"));
+    const socket = await waitForStableBox(page, trace.locator('[data-handleid="image"]'));
+    await page.mouse.move(out.x + out.width / 2, out.y + out.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(socket.x + socket.width / 2, socket.y + socket.height / 2, { steps: 18 });
+    await page.mouse.up();
+    await expect(view.getByTestId("model-size")).toHaveText("80 × 80 × 14 mm");
+    await page.screenshot({path: info.outputPath("model-image-board.png")});
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board?.edges?.length).toBe(2);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+    await page.reload();
+    await expect(view.getByTestId("model-size")).toHaveText("80 × 80 × 14 mm", {timeout:12000});
+    await asset.click({button: "right"});
+    await page.getByRole("menuitem", {name: "Image to 3D"}).click();
+    await page.getByRole("button", {name: "AI reference"}).click();
+    await expect(page.getByTestId("model-description")).toBeVisible();
+    await page.evaluate(() => {
+      (window as any).canvasFixture.modelReplies = [JSON.stringify({ view: "model3d", title: "Gear", nodes: [
+        {id:"wheel", op:"gear", teeth:8, bore:4, height:6},
+      ]})];
+    });
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+    await page.getByTestId("model-description").fill("Make a gear with eight teeth");
+    await page.getByTestId("model-generate").click();
+    await expect(page.getByTestId("model-card-gear")).toHaveCount(1);
+    await expect(asset).toHaveCount(1);
+    const calls = await page.evaluate(() => (window as any).canvasFixture.streamCalls);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].tools ?? []).toHaveLength(0);
+    expect(JSON.stringify(calls[0])).not.toContain(studio);
+    expect(JSON.stringify(calls[0])).not.toContain("private-mask");
+    const content = calls[0].messages.find((m: {role: string}) => m.role === "user").content;
+    expect(content[0].text).toBe("Make a gear with eight teeth");
+    expect(content[1].image_url.url).toMatch(/^data:image\/png;base64,/);
+  });
+});
+
+test.describe("Canvas 3D lathe", () => {
+  test("builds a round prop from an upright silhouette and reuses the existing image without duplicating it", async ({ page }, info) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByRole("button", {name: "Image to 3D"}).click();
+    const png = await page.evaluate(() => {
+      const mask = document.createElement("canvas");
+      mask.width = 112;
+      mask.height = 140;
+      const ctx = mask.getContext("2d")!;
+      ctx.fillStyle = "#3c829d";
+      for (let i = 0; i < 120; i++) {
+        const r = i < 6 ? 23 : i < 28 ? 18 : i < 55 ? 18 + (i - 28) : i < 92 ? 45 : 45 - Math.floor((i - 92) / 2);
+        ctx.fillRect(56 - r, i + 10, 2 * r, 1);
+      }
+      return mask.toDataURL().split(",")[1];
+    });
+    await page.getByTestId("model-image-file").setInputFiles({
+      name: "vase.png", mimeType: "image/png", buffer: Buffer.from(png, "base64"),
+    });
+    await page.getByRole("button", { name: /Lathe profile/ }).click();
+    await expect(page.getByTestId("model-trace-output").locator("img")).toBeVisible({timeout: 12000});
+    await page.screenshot({path: info.outputPath("model-lathe-import.png")});
+    await page.getByTestId("model-trace").click();
+    await expect(page.getByTestId("model-size")).toHaveText("112.5 × 112.5 × 150 mm", {timeout:12000});
+    const field = page.getByTestId("model-field-profileHeight");
+    await field.fill("200");
+    await field.press("Enter");
+    await expect(page.getByTestId("model-size")).toHaveText("150 × 150 × 200 mm");
+    await page.screenshot({path: info.outputPath("model-lathe-board.png")});
+    const source = page.getByTestId("canvas-asset-card");
+    await source.click({button:"right"});
+    await page.getByRole("menuitem", {name: "Image to 3D"}).click();
+    await page.getByTestId("model-trace").click();
+    await expect(page.getByTestId("model-card-trace")).toHaveCount(1);
+    await expect(page.getByTestId("model-card-lathe")).toHaveCount(1);
+    await expect(source).toHaveCount(1);
+    await expect(page.locator(".model-link-image")).toHaveCount(2);
+    await expect(page.getByTestId("model-size")).toHaveCount(2);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+  });
+});
+
+test.describe("Canvas 3D live editing", () => {
+  test("updates a preview before releasing the slider, records one undo and recovers when the whole model is undone", async ({ page }) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByTestId("model-add-box").click();
+    const preview = page.getByTestId("model-preview");
+    const size = preview.getByTestId("model-size");
+    const field = page.getByTestId("model-field-sizeX");
+    await expect(size).toHaveText("64 × 40 × 24 mm", {timeout:12000});
+    const slider = await waitForStableBox(page,page.locator('input[type=range][data-field=sizeX]'));
+    const y = slider.y + slider.height / 2;
+    await page.mouse.move(slider.x + slider.width * .41, y);
+    await page.mouse.down();
+    await page.mouse.move(slider.x + slider.width * .65, y, {steps:12});
+    await expect.poll(async () => Number(await field.inputValue())).toBeGreaterThan(80);
+    await expect(size).toHaveText((await field.inputValue()) + " × 40 × 24 mm");
+    await page.mouse.move(slider.x + slider.width * .89, y, {steps:12});
+    await page.mouse.up();
+    const final = await field.inputValue();
+    await expect(size).toHaveText(final + " × 40 × 24 mm");
+    await page.getByRole("button", {name: "Undo 3D edit"}).click();
+    await expect(size).toHaveText("64 × 40 × 24 mm");
+    await page.getByTestId("model-dock-edit").click();
+    const editor = page.getByTestId("model-editor");
+    await editor.getByRole("button", {name: "Undo 3D edit"}).click();
+    await expect(editor).toHaveCount(0);
+    await expect(preview).toHaveCount(0);
+    await page.getByRole("button", {name: "Redo 3D edit"}).click();
+    await expect(size).toHaveText("64 × 40 × 24 mm");
+    await expect(page.getByTestId("model-editor")).toHaveCount(0);
+    await expect(preview.getByTestId("model-export")).toBeEnabled();
+  });
+});
+
+test.describe("Canvas 3D text changes", () => {
+  test("compares AI parameter edits before a single undoable commit and preserves all wires", async ({page}, info) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByTestId("model-template-cabin").click();
+    await expect(page.getByTestId("model-size")).toHaveText("8360 × 6200 × 5749 mm", {timeout:12000});
+    await page.getByTestId("model-dock-edit").click();
+    const editor = page.getByTestId("model-editor");
+    const output = editor.getByTestId("model-size");
+    await editor.getByTestId("model-edit-text").click();
+    await page.evaluate(() => {
+      (window as any).canvasFixture.modelReplies = [JSON.stringify({changes:[
+        {step:1,params:{buildingWidth:8000}},{step:3,color:"#ae3929"},
+      ]})];
+    });
+    await editor.getByTestId("model-description").fill("Make it 8 m wide with a red roof");
+    await editor.getByTestId("model-generate").click();
+    await expect(editor.getByTestId("model-changes")).toContainText("#ae3929");
+    await expect(output).toHaveText("8760 × 6200 × 5749 mm");
+    await expect(editor.getByTestId("model-export")).toHaveCount(0);
+    await expect(page.getByTestId("model-card-room").getByTestId("model-field-buildingWidth")).toHaveValue("7600");
+    await editor.getByRole("button",{name:"Original",exact:true}).click();
+    await expect(output).toHaveText("8360 × 6200 × 5749 mm");
+    await editor.getByRole("button",{name:"Proposed",exact:true}).click();
+    await expect(output).toHaveText("8760 × 6200 × 5749 mm");
+    await page.screenshot({path:info.outputPath("model-AI-changes.png")});
+    await editor.getByTestId("model-apply").click();
+    await expect(editor.getByTestId("model-field-buildingWidth")).toHaveValue("8000");
+    await expect(editor.getByLabel("Color",{exact:true}).last()).toHaveValue("#ae3929");
+    await expect(editor.getByTestId("model-export")).toBeEnabled();
+    await editor.getByRole("button",{name:"Undo 3D edit"}).click();
+    await expect(editor.getByTestId("model-field-buildingWidth")).toHaveValue("7600");
+    await expect(output).toHaveText("8360 × 6200 × 5749 mm");
+    await expect(editor.getByLabel("Color",{exact:true}).last()).toHaveValue("#367882");
+    await expect(page.locator(".model-link")).toHaveCount(3);
+  });
+});
+
+test.describe("Canvas 3D multi-view", () => {
+  test.use({ appearance: "light", viewport: { width: 1360, height: 890 } });
+  test("projects five sample elevations, restores references and exports textured game files", async ({ page }, info) => {
+    test.setTimeout(65_000);
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-new-model").click();
+    await page.getByTestId("model-views-tab").click();
+    const dialog = page.getByTestId("multi-view");
+    await expect(dialog.getByTestId("mv-preview")).toBeDisabled();
+    await dialog.getByTestId("mv-example").click();
+    await expect(dialog.getByTestId("mv-preview")).toBeEnabled();
+    await expect(dialog.locator(".mv-slots canvas")).toHaveCount(5);
+    for (const view of ["front", "right", "back", "left", "overhead"]) {
+      const data = await dialog.getByTestId("mv-slot-" + view).locator("canvas").evaluate(c => (c as HTMLCanvasElement).toDataURL());
+      await (await import("node:fs/promises")).writeFile(info.outputPath(view + ".png"), Buffer.from(data.split(",")[1], "base64"));
+    }
+    await page.screenshot({ path: info.outputPath("align.png") });
+    await dialog.getByTestId("mv-preview").click();
+    await expect(dialog.getByTestId("mv-wallHeight")).toHaveValue("3200");
+    await expect(dialog.getByTestId("mv-buildingDepth")).toHaveValue("5800");
+    await dialog.getByTestId("mv-door").check();
+    await expect(dialog.getByTestId("mv-entryCenter")).toHaveValue("30");
+    await expect(dialog.getByTestId("model-size")).toHaveText("9360 × 6600 × 5030 mm", { timeout: 12000 });
+    await expect(dialog.getByTestId("model-preview")).toHaveAttribute("data-renderer", "webgl");
+    await page.screenshot({ path: info.outputPath("preview.png") });
+    await dialog.getByTestId("mv-create").click();
+    const view = page.getByTestId("model-preview");
+    await expect(view.getByTestId("model-size")).toHaveText("9360 × 6600 × 5030 mm", { timeout: 12000 });
+    await expect(page.getByTestId("canvas-asset-card")).toHaveCount(5);
+    await expect(page.locator(".model-link-image")).toHaveCount(5);
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board?.edges?.length).toBe(7);
+    const saved = (await readFixtureBoard(page, studio))!.board;
+    expect(JSON.stringify(saved)).not.toMatch(/data:image|pixels|revision":\d+,.*photo/);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+    await expect(view).toHaveAttribute("data-ready", "true", {timeout: 12000});
+    await page.screenshot({ path: info.outputPath("board.png") });
+    await page.reload();
+    await expect(view.getByTestId("model-size")).toHaveText("9360 × 6600 × 5030 mm", { timeout: 12000 });
+    await page.getByTestId("model-dock-edit").click();
+    const editor = page.getByTestId("model-editor");
+    await expect(editor.getByTestId("model-size")).toHaveText("9360 × 6600 × 5030 mm", { timeout: 12000 });
+    await expect(editor.getByLabel("Export format")).toHaveValue("unitypackage");
+    await page.screenshot({path: info.outputPath("editor.png")});
+    for (const format of ["unitypackage", "godot", "glb", "png"]) {
+      await editor.getByLabel("Export format").selectOption(format);
+      const pending = page.waitForEvent("download");
+      await editor.getByTestId("model-export").click();
+      const download = await pending;
+      if (format === "godot") expect(download.suggestedFilename()).toMatch(/^Godot-.*\.glb$/);
+      await download.saveAs(info.outputPath(format === "godot" ? "Godot-House.glb" : "House." + format));
+    }
+    await editor.getByRole("button", {name: "Back", exact: true}).click();
+    await page.screenshot({path: info.outputPath("rear-inspection.png")});
+    await editor.getByText("Realign images").click();
+    await editor.getByTestId("view-corner-0").press("Shift+ArrowRight");
+    await expect(editor.getByTestId("view-corner-0")).toHaveCSS("left", /[1-9]\d*.*px/);
+    await expect(editor.getByTestId("model-export")).toBeEnabled();
+    await editor.getByLabel("Front source").selectOption("");
+    await expect(editor.getByRole("alert")).toContainText("Connect front");
+    await expect(editor.getByTestId("model-export")).toBeDisabled();
+    await editor.getByLabel("Front source").selectOption({label:"Cottage-front.png"});
+    await expect(editor.getByTestId("model-export")).toBeEnabled({timeout:12000});
+    await expect(editor.getByTestId("view-corner-0")).toHaveCSS("left", "0px");
+    await editor.getByTestId("model-field-buildingWidth").fill("7200");
+    await editor.getByTestId("model-field-buildingWidth").press("Enter");
+    await expect(editor.getByTestId("model-size")).toHaveText("7960 × 6600 × 5030 mm");
+  });
+
+  test("uses local image files, perspective handles and just one side", async ({page}, info) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-empty-model").click();
+    await page.getByTestId("model-views-tab").click();
+    const dialog = page.getByTestId("multi-view");
+    for (const slot of ["front", "back", "left"]) {
+      await dialog.getByTestId("mv-slot-" + slot).click();
+      await expect(dialog.getByTestId("mv-preview")).toBeDisabled();
+      const png = await page.evaluate(view => {
+        const c = document.createElement("canvas");
+        c.width = view === "left" ? 540 : 760;
+        c.height = 320;
+        const ctx = c.getContext("2d")!;
+        ctx.fillStyle = view === "front" ? "#cd654c" : view === "back" ? "#e8b259" : "#74a29e";
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.fillStyle = "white";
+        ctx.fillRect(40, 65, 120, 150);
+        return c.toDataURL().split(",")[1];
+      },slot);
+      await dialog.getByTestId("mv-file").setInputFiles({ name: slot + ".png", mimeType:"image/png", buffer:Buffer.from(png, "base64") });
+      await expect(dialog.getByTestId("mv-slot-" + slot).locator("canvas")).toBeVisible();
+    }
+    const corner = dialog.getByTestId("view-corner-1");
+    const box = (await corner.boundingBox())!;
+    await page.mouse.move(box.x+10,box.y+10);
+    await page.mouse.down();
+    await page.mouse.move(box.x-35,box.y+30,{steps:5});
+    await page.mouse.up();
+    await page.screenshot({path: info.outputPath("three-views.png")});
+    await dialog.getByTestId("mv-preview").click();
+    await expect(dialog.getByTestId("mv-wallHeight")).toHaveValue("3200");
+    await expect(dialog.getByTestId("mv-buildingDepth")).not.toHaveValue("5400");
+    await dialog.getByTestId("mv-buildingDepth").fill("5400");
+    await dialog.getByTestId("mv-create").click();
+    await expect(page.getByTestId("model-size")).toHaveText("8360 × 6200 × 5030 mm", {timeout:12000});
+    await expect(page.locator(".model-link-image")).toHaveCount(3);
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board?.edges?.length).toBe(5);
+    const house = (await readFixtureBoard(page, studio))!.board.nodes.find(n => n.kind === "model3d" && n.op === "elevations");
+    expect(house?.kind === "model3d" && house.alignment!.left![2]).toBeLessThan(1);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
   });
 });

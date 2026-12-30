@@ -4,13 +4,14 @@ import type { SubagentCapacityPolicy, SubagentDelegationPreference } from "../su
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2SubagentJob } from "./contracts";
 import { deriveRuntimeV2ExecutionContract, normalizeContractTarget } from "./executionContract";
+import { executionDeliveryProgress } from "./executionDeliveryProgress";
 import { directInterimCheckMutation } from "./executeEvidence";
 import { runtimeV2PendingGuidance } from "./guidance";
 import { delegableReadyStepsForAggregate, optionalImplementationScope, optionalImplementationTargets } from "./planSubagentAuthorization";
-import { subagentReadCandidates } from "./subagentReadCandidates";
+import { sharedInspectionGroups, subagentReadCandidates } from "./subagentReadCandidates";
 import { areRuntimeV2SubagentWriteScopesDisjoint as separate, runtimeV2SubagentScopeFits, runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { projectExecutionTasks, wholeContractTask } from "./turnTaskEvidence";
-import { isActiveTurnTask } from "./turnTaskDependencies";
+import { isActiveTurnTask, readySharedInspections } from "./turnTaskDependencies";
 import { latestTurnTaskReceipt, pendingTurnTaskTargets, type RuntimeV2TurnTaskItem } from "./turnTaskReceipt";
 import { taskSourceIndex } from "./turnTaskTargets";
 import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
@@ -26,7 +27,7 @@ export function subagentDispatchCapacity(
     ? policy.maxConcurrentChildren ?? policy.maxActiveRequests : policy.maxActiveRequests;
 }
 
-export function automaticSubagentWindow(state: TurnAggregateV1, capacity: number) {
+function automaticRun(state: TurnAggregateV1, capacity: number) {
   if (state.run?.status !== "running" || state.subagentRequirement === "required" ||
       state.pendingToolCalls.length || state.recovery.exhausted || runtimeV2PendingGuidance(state) ||
       state.objective.capabilityRestrictions?.includes("workspace_read") ||
@@ -34,7 +35,12 @@ export function automaticSubagentWindow(state: TurnAggregateV1, capacity: number
       !Number.isSafeInteger(capacity) || capacity <= 0) return;
   const jobs = runtimeV2SubagentsForCurrentRun(state);
   const active = jobs.filter(job => job.status === "running" || job.status === "queued");
-  if (active.length < capacity) return { run: state.run.identity, jobs, active };
+  return { run: state.run.identity, jobs, active };
+}
+
+export function automaticSubagentWindow(state: TurnAggregateV1, capacity: number) {
+  const window = automaticRun(state, capacity);
+  if (window && window.active.length < capacity) return window;
 }
 
 type Work = { id?: string; title: string; paths: string[]; change: boolean; readOnly?: boolean; active?: boolean; expected?: string };
@@ -42,22 +48,34 @@ const open = (task: RuntimeV2TurnTaskItem) =>
   ["pending", "in_progress", "partial", "needs_attention"].includes(task.status);
 const distinct = (paths: readonly string[]) => [...new Set(paths)].sort();
 
-/** The first request (or an early review) can precede any known edit.
- * Explain how to record independent changes once the parent has sources
- * and an open change. This does not select targets or grant authority. */
-export function needsImplementationScopeGuidance(state: TurnAggregateV1, capacity: number) {
+/** A source map and a ready checklist answer different questions. Consuming
+ * the first hint must not suppress the second, or require launching a reader.
+ * Further reads and rewrites of the same checklist do not re-arm either. */
+export function implementationScopeGuidance(state: TurnAggregateV1, capacity: number) {
   if (state.strategy !== "execute" || state.objective.completionRequirement?.kind !== "workspace_change" ||
       state.workPlan || state.sealedWorkPlan || state.objective.capabilityRestrictions?.includes("workspace_write") ||
-      state.objective.approvalRequiredCapabilities?.includes("workspace_write")) return false;
-  const window = automaticSubagentWindow(state, capacity);
-  if (!window || window.active.length || state.events.some(event => event.type === "command.scheduled" &&
-      event.command.kind === "request_model" && event.command.payload.explainImplementationScope === true &&
-      isSameCanonicalRunIdentity(event.command.run, window.run))) return false;
+      state.objective.approvalRequiredCapabilities?.includes("workspace_write")) return;
+  const window = automaticRun(state, capacity);
+  if (!window || window.active.some(job => job.accessMode === "write") ||
+      deriveRuntimeV2ExecutionContract(state) || runtimeV2DeliveredWorkspacePaths(state).length) return;
   const list = latestTurnTaskReceipt(state);
-  return !!list && isSameCanonicalRunIdentity(list.event.run, window.run) &&
-    list.tasks.some(task => task.kind === "change" && open(task)) &&
-    !deriveRuntimeV2ExecutionContract(state) && !runtimeV2DeliveredWorkspacePaths(state).length &&
-    taskSourceIndex(state).currentRunReads.size > 1;
+  const stage = list ? "checklist" : "sources";
+  for (let i = state.events.length - 1; i >= 0; i--) {
+    const event = state.events[i]!;
+    if (event.type === "guidance.admitted" && isSameCanonicalRunIdentity(event.run, window.run)) break;
+    if (event.type !== "command.scheduled" || event.command.kind !== "request_model" ||
+        !isSameCanonicalRunIdentity(event.command.run, window.run)) continue;
+    const payload = event.command.payload;
+    if (payload.explainImplementationScope && (payload.implementationScopeStage === stage ||
+        // Older checkpoints did not distinguish the two milestones.
+        !payload.implementationScopeStage && (!list || event.sequence > list.event.sequence))) return;
+  }
+  if (!list) return (executionDeliveryProgress(state)?.sourceCount ?? 0) > 1 ? stage : undefined;
+  if (!isSameCanonicalRunIdentity(list.event.run, window.run)) return;
+  const sources = taskSourceIndex(state);
+  if (sources.currentRunReads.size > 1 && projectExecutionTasks(state, list, sources)
+    .some((task, i) => task.kind === "change" && open(task) && open(list.tasks[i]!) &&
+      !task.command && !task.evidenceIds && !task.dependencyState)) return stage;
 }
 
 /** A checklist can describe a question but cannot authorize a write. Keep
@@ -92,6 +110,17 @@ function branches(state: TurnAggregateV1, writable: ReturnType<typeof optionalIm
     const sources = taskSourceIndex(state);
     const inferred = subagentReadCandidates(state, list);
     const tasks = projectExecutionTasks(state, list, sources, inferred);
+    // A common prerequisite does not establish which change owns which
+    // file. Keep the two kinds of scope separate even after a review joins.
+    const shared = state.strategy === "execute" && state.objective.completionRequirement?.kind === "workspace_change" &&
+      readySharedInspections(list.tasks, tasks);
+    if (shared) {
+      if (contract) return contractWork();
+      if (!delivered.length) return sharedInspectionGroups(shared, sources).flatMap(({ title, files }) => {
+        const paths = scope(files);
+        return paths.length ? [{ title, paths, change: false, readOnly: true }] : [];
+      });
+    }
     const whole = contract && wholeContractTask(list.tasks);
     const items = tasks.flatMap((task, index): Work[] => {
       if (!open(task) || !open(list.tasks[index]!) || task.command || task.evidenceIds ||
@@ -124,6 +153,18 @@ function branches(state: TurnAggregateV1, writable: ReturnType<typeof optionalIm
   return contractWork();
 }
 
+function implementationFor(
+  state: TurnAggregateV1, item: Work, writable: ReturnType<typeof optionalImplementationTargets>,
+) {
+  if (!item.change || item.readOnly) return;
+  const operation = writable.find(entry => entry.target === item.paths[0])?.operation;
+  if (!operation || !runtimeV2SubagentScopeFits(item.paths, true)) return;
+  if (state.strategy !== "plan" && operation !== "create" &&
+      !item.paths.every(path => taskSourceIndex(state).currentRunReads.has(path))) return;
+  const assignment = optionalImplementationScope(state, item.paths, operation);
+  if (assignment) return { operation, assignment };
+}
+
 /** Recompute the same independent parent assignment at dispatch and wait. */
 export function automaticSubagentWork(state: TurnAggregateV1, active: readonly RuntimeV2SubagentJob[]) {
   const writable = optionalImplementationTargets(state);
@@ -131,8 +172,11 @@ export function automaticSubagentWork(state: TurnAggregateV1, active: readonly R
   const independent = work.map(item => ({
     ...item, paths: item.paths.filter(path => work.every(other => other === item ||
       separate([path], other.paths)) && active.every(job => separate([path], job.allowedPaths))),
-  })).filter(item => item.paths.length);
-  const parent = independent.find(item => item.active) ?? independent[0];
+  })).filter(item => item.paths.length).map(item => ({ ...item, implementation: implementationFor(state, item, writable) }));
+  // Keep work in progress with the parent. Otherwise let it handle missing
+  // inputs so the only ready writer does not lose its slot to a reader.
+  const parent = independent.find(item => item.active) ??
+    independent.find(item => !item.implementation) ?? independent[0];
   return { writable, independent, parent };
 }
 
@@ -147,39 +191,55 @@ export function nextAutomaticSubagent(state: TurnAggregateV1, capacity: number, 
   const window = automaticSubagentWindow(state, capacity);
   if (!window) return;
   const { run, jobs, active } = window;
-  const attempts = state.events.flatMap(e => e.type === "command.scheduled" &&
-    e.command.kind === "schedule_subagents" && e.command.idempotencyKey !== excludeCommand &&
-    isSameCanonicalRunIdentity(e.command.run, run) && typeof e.command.payload.automaticTaskKey === "string"
-    ? [e.command.payload] : []);
-  const { writable, independent, parent } = automaticSubagentWork(state, active);
+  // Retain failed registrations too. A file-local review can precede the
+  // first checklist, so a new checklist must not restart that review.
+  const attemptedKeys = new Set<string>();
+  const attempted = { read: [] as string[], write: [] as string[] };
+  for (const event of state.events) {
+    if (event.type !== "command.scheduled" || event.command.kind !== "schedule_subagents" ||
+        event.command.idempotencyKey === excludeCommand || !isSameCanonicalRunIdentity(event.command.run, run)) continue;
+    const payload = event.command.payload;
+    if (typeof payload.automaticTaskKey === "string") attemptedKeys.add(payload.automaticTaskKey);
+    else if (typeof payload.automaticReviewKey !== "string") continue;
+    const args = payload.arguments as Record<string, unknown> | undefined;
+    if (typeof args?.required_paths === "string") {
+      attempted[args.access_mode === "write" ? "write" : "read"].push(...args.required_paths.split("\n"));
+    }
+  }
+  const { independent, parent } = automaticSubagentWork(state, active);
   if (!parent) return;
   const { currentRunReads, currentReads } = taskSourceIndex(state);
-  for (const item of independent) {
-    if (item === parent) continue;
-    const paths = item.paths;
-    const operation = writable.find(entry => entry.target === paths[0])?.operation;
-    // Use contract / approved step data even if the checklist was rewritten.
-    const assignment = operation && item.change && !item.readOnly && optionalImplementationScope(state, paths, operation);
-    const write = !!assignment && (state.strategy === "plan" ||
-      operation === "create" || paths.every(path => currentRunReads.has(path)));
+  // Bid for each free slot with authorized implementations first, regardless
+  // of checklist order. Recompute after each admission and on restore.
+  const ranked = independent.filter(item => item !== parent)
+    .sort((a, b) => Number(!!b.implementation) - Number(!!a.implementation));
+  for (const item of ranked) {
+    // Inferred read scopes can grow. Review the newly confirmed portion,
+    // without splitting a proposed implementation or discarding new files.
+    const paths = item.readOnly ? item.paths.filter(path =>
+      (!attempted.read.length || separate([path], attempted.read)) &&
+      jobs.every(job => separate(job.allowedPaths, [path]))) : item.paths;
+    if (!paths.length) continue;
+    const { operation, assignment } = item.implementation ?? {};
+    const write = !!assignment;
+    // A fully investigated edit awaiting an explicit operation is a scope
+    // decision for the parent, not a fresh research question for a child.
+    if (!write && item.change && !item.readOnly && !runtimeV2DeliveredWorkspacePaths(state).length &&
+        paths.every(path => currentRunReads.has(path)) &&
+        state.strategy === "execute" && !deriveRuntimeV2ExecutionContract(state) &&
+        !state.objective.capabilityRestrictions?.includes("workspace_write") &&
+        !state.objective.approvalRequiredCapabilities?.includes("workspace_write")) continue;
     if (!runtimeV2SubagentScopeFits(paths, write) ||
         jobs.some(job => (!write || job.accessMode === "write" || job.status === "canceled") &&
           !separate(job.allowedPaths, paths))) continue;
     const key = sha256Hex(JSON.stringify([run.runId, run.attemptId, write ? operation : "read", paths]));
-    // A rejected registration has no job. Remember the attempted paths as
-    // well as the exact key, so splitting or reordering a checklist cannot
-    // repeatedly launch the same operation. A later authorized edit remains
-    // distinct from a preliminary read.
-    if (attempts.some(attempt => {
-      if (attempt.automaticTaskKey === key) return true;
-      const args = attempt.arguments as Record<string, unknown> | undefined;
-      return typeof args?.required_paths === "string" && args.access_mode === (write ? "write" : "read") &&
-        !separate(args.required_paths.split("\n"), paths);
-    })) continue;
+    const prior = attempted[write ? "write" : "read"];
+    if (attemptedKeys.has(key) || prior.length && !separate(paths, prior)) continue;
     const criteria = assignment && assignment.map(entry => entry.assignment?.expectedOutcome).filter(Boolean).join("\n");
     return {
       automaticTaskKey: key,
-      ...(item.readOnly ? { reviewVersions: paths.map(path => ({ path, version: currentReads.get(path)! })) } : {}),
+      ...(!write && paths.every(path => currentRunReads.has(path))
+        ? { reviewVersions: paths.map(path => ({ path, version: currentReads.get(path)! })) } : {}),
       ...(write ? { optionalImplementation: true } : { proactiveKey: key }),
       arguments: {
         task_key: key, name: item.title, required_paths: paths.join("\n"),

@@ -1,5 +1,5 @@
 import type { AgentMessage } from "../../lib/agentMessages";
-import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
+import { capsuleStreamObserver, type beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { acquireModelLane } from "../../lib/modelLaneCoordinator";
 import { isRequiredToolChoiceCompatibilityErrorMessage } from "../../lib/providerCompatibility";
 import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
@@ -50,8 +50,10 @@ export async function executePlanProviderStream(input: {
   readonly responseFormat?: Readonly<Record<string, unknown>>;
   readonly jsonObjectFallbackInstruction?: string;
   readonly reasoningOnlyTimeoutMs?: number;
+  readonly resolveReasoningOnlyTimeoutMs?: () => number;
   readonly transport: PlanProviderTransport;
   readonly allowPublicText: boolean;
+  readonly showLocalReasoningDetails?: () => boolean;
   readonly onPublicText?: (text: string) => void;
   readonly logStoreEvent: (event: string, data?: Record<string, unknown>) => void;
 }): Promise<{ readonly result: StreamResult; readonly metrics: PlanProviderStreamMetrics }> {
@@ -114,6 +116,7 @@ export async function executePlanProviderStream(input: {
                 | "includeThinkingControl"
                 | "includeAssistantReasoningReplay"
               > = {};
+              const observer = capsuleStreamObserver(input.activity, input.showLocalReasoningDetails);
               const dispatch = (
                 toolChoice: OpenAiToolChoice | undefined,
                 responseFormat: Readonly<Record<string, unknown>> | undefined,
@@ -122,6 +125,7 @@ export async function executePlanProviderStream(input: {
                 requestMessages,
                 input.requestSettings,
                 {
+                  ...observer,
                   contextAudit: input.contextAudit && (dispatchCount
                     ? { ...input.contextAudit, attempt: "transport_retry", disposition: "retry", compacted: false }
                     : { ...input.contextAudit, laneWaitMs, attempt: "initial" }),
@@ -141,7 +145,7 @@ export async function executePlanProviderStream(input: {
                     streamId = undefined;
                     promptProgress = undefined;
                     streamedText = "";
-                    const onDecodedOutput = input.activity.requestDispatched();
+                    const onDecodedOutput = observer.onRequestDispatched();
                     return () => {
                       if (dispatchCount !== dispatch) return;
                       firstDecodedMs ??= Date.now() - dispatchedAt;
@@ -198,7 +202,13 @@ export async function executePlanProviderStream(input: {
                   responseFormat,
                   timeoutMs: input.requestTimeoutMs,
                   contextOwnership: "caller",
-                  reasoningOnlyTimeoutMs: input.reasoningOnlyTimeoutMs,
+                  reasoningOnlyTimeoutMs: input.resolveReasoningOnlyTimeoutMs?.() ?? input.reasoningOnlyTimeoutMs,
+                  ...(input.resolveReasoningOnlyTimeoutMs && {
+                    resolveReasoningOnlyTimeoutMs: input.resolveReasoningOnlyTimeoutMs,
+                    // The request and lifecycle guards above remain active.
+                    // Do not treat renewable inactivity as a total time limit.
+                    bufferedToolTimeoutMs: Math.max(1, Math.min(600_000, input.deadlineAt - Date.now())),
+                  }),
                 },
               );
               try {

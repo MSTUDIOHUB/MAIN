@@ -45,7 +45,7 @@ export interface ProviderDispatchTiming {
   reasoningBudgetMs?: number;
   requestTimeoutMs?: number;
   outcome?: "returned" | "retry" | "failed" | "aborted" | "client_stop";
-  stopReason?: "reasoning_char_limit" | "reasoning_only_timeout" | "action_char_limit";
+  stopReason?: "reasoning_char_limit" | "reasoning_only_timeout" | "reasoning_repetition" | "action_char_limit";
 }
 
 function dispatchTimingFields(timing?: ProviderDispatchTiming) {
@@ -56,7 +56,7 @@ function dispatchTimingFields(timing?: ProviderDispatchTiming) {
   return {
     ...Object.fromEntries(Object.entries(durations).filter(([, value]) => value != null && Number.isFinite(value) && value >= 0)),
     ...(outcome && ["returned", "retry", "failed", "aborted", "client_stop"].includes(outcome) && { outcome }),
-    ...(stopReason && ["reasoning_char_limit", "reasoning_only_timeout", "action_char_limit"].includes(stopReason) && { stopReason }),
+    ...(stopReason && ["reasoning_char_limit", "reasoning_only_timeout", "reasoning_repetition", "action_char_limit"].includes(stopReason) && { stopReason }),
   };
 }
 

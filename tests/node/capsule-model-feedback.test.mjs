@@ -551,3 +551,40 @@ test("pendingCapsuleReply and executionBlocker distinguish unsettled follow-up a
   });
   assert.match(createRuntimeV2ExecutionBlockerView(pausedMissing, "zh", 2).block.content, /当前修改仍缺与任务目标对应的自动验收结果/);
 });
+
+test("a stall after passing checks names the rejected checklist and does not claim verification is pending", () => {
+  const runtime = loadTranspiledModuleSync("src/lib/runtime-v2/index.ts");
+  const { createRuntimeV2ExecutionBlockerView } = loadTranspiledModuleSync("src/store/runtimeV2/executionBlocker.ts");
+  const hash = (c) => `sha256-${c.repeat(64)}`;
+  const turn = { workspaceKey: "/repo", sessionKey: "s", sessionEpoch: "e", turnId: "t", clientSubmissionId: "sub" };
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  let state = null;
+  const emit = (type, fields) => {
+    const sequence = state?.nextSequence ?? 0;
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence, eventId: `e${sequence}`, at: sequence + 1,
+      type, ...(state ? { run } : {}), ...fields });
+  };
+  emit("turn.admitted", { turn, strategy: "execute", objective: "Fix alignment", constraints: [], acceptanceCriteria: ["Fix alignment"], acceptanceCriterionIds: ["c1"] });
+  emit("run.started", { phase: "acting" });
+  emit("command.scheduled", { command: { run, kind: "execute_tool", idempotencyKey: "edit", phase: "acting",
+    payload: { toolCallId: "edit", toolName: "replace_in_file", arguments: { path: "app.py" } } } });
+  emit("tool.completed", { idempotencyKey: "edit", status: "succeeded", effectKind: "workspace_change",
+    evidence: [{ id: "m1", kind: "mutation", target: "app.py", version: hash("a") }] });
+  emit("phase.changed", { phase: "validating", reason: "mutation_committed" });
+  const authority = runtime.resolveRuntimeV2DirectExecuteValidationAuthority({ aggregate: state, objective: state.objective, turnId: turn.turnId, validationId: "v1" });
+  emit("command.scheduled", { command: { run, kind: "execute_validation", idempotencyKey: "val", phase: "validating",
+    payload: { toolName: "run_command", arguments: { command: "python3 -m py_compile app.py", cwd: "." }, validationAuthority: authority } } });
+  emit("validation.completed", { idempotencyKey: "val", passed: true, authority, ...runtime.deriveRuntimeV2ValidationBoundary(state, authority.targetPaths),
+    presentation: { toolName: "run_command", target: "python3 -m py_compile app.py" },
+    evidence: [{ id: "val1", kind: "validation", target: "python3 -m py_compile app.py", version: hash("b") }] });
+  emit("command.scheduled", { command: { run, kind: "request_model", idempotencyKey: "ask", phase: "validating", payload: { mode: "validate" } } });
+  emit("provider.responded", { idempotencyKey: "ask", result: { toolCalls: [], diagnostics: [{ code: "repeated_action_rejected", message: "already_rejected:update_tasks", retryable: true }],
+    actionReceipts: [{ call: { id: "c1", name: "update_tasks", arguments: { tasks: [] } }, actionIdentity: "same", status: "rejected", reasonCode: "already_rejected", feedback: "not executed" }] } });
+  emit("run.paused", { blocker: { requestId: "req-1", reasonCode: "recovery_stalled", evidenceSequence: state.nextSequence - 1, message: "stalled",
+    options: ["recheck", "continue", "stop"], independentWork: ["report_pending_validation"] } });
+  const zh = createRuntimeV2ExecutionBlockerView(state, "zh", 1);
+  assert.equal(zh.request.title, "自动检查已通过，收尾停滞");
+  assert.match(zh.block.content, /update_tasks/);
+  assert.doesNotMatch(zh.block.content, /当前修改仍缺与任务目标对应的自动验收结果/);
+  assert.equal(createRuntimeV2ExecutionBlockerView(state, "en", 1).request.title, "Checks passed; follow-up stalled");
+});

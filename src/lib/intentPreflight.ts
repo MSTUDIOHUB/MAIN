@@ -280,9 +280,12 @@ export function normalizePreflightResult(
 export function needsWorkspaceEffectReview(intent: IntentPreflightResult, rawInput: string): boolean {
   const { semantic, commandDirective } = intent;
   if (intent.intent !== "execute" || semantic.workType !== "investigate" || intent.planContinuation || intent.needsUserChoice ||
-      commandDirective?.kind !== "shell" || semantic.mainOperations?.length ||
-      semantic.forbiddenCapabilities.includes("workspace_write") ||
-      semantic.requiredCapabilities.includes("workspace_write")) return false;
+      semantic.mainOperations?.length || semantic.requiredCapabilities.includes("workspace_write")) return false;
+  // A workspace investigation that also requests external interaction needs
+  // an independent operation to justify the external receipt. The model can
+  // confirm it on the single existing review attempt before any tool runs.
+  if (commandDirective?.kind === "mcp") return semantic.requiredCapabilities.includes("workspace_read");
+  if (commandDirective?.kind !== "shell" || semantic.forbiddenCapabilities.includes("workspace_write")) return false;
   const { text } = decodeSkillDraft(rawInput);
   return looksLikeExplicitWorkspaceMutationRequest(semantic.objective) ||
     looksLikeExplicitWorkspaceMutationRequest(text);
@@ -290,8 +293,16 @@ export function needsWorkspaceEffectReview(intent: IntentPreflightResult, rawInp
 
 const REVIEW_WORKSPACE_EFFECT = "Re-evaluate the requested end result from currentRequest alone. Distinguish a command mentioned as context or used for diagnosis from a request for its output only. If the user asks for a working change, return implement with workspace_write and any supporting capabilities. For inspection only keep investigate. Preserve limits and approval requirements. Return only the decision.";
 
+const REVIEW_EXTERNAL_INVESTIGATION = [
+  "Recheck only the external operation required by currentRequest. Keep workType=investigate, workspace_read and the user's limits.",
+  'If the task can be completed by inspecting project files and exchanging reports inside this turn, use requiredCapabilities=["workspace_read"].',
+  "Independent reviewers, internal delegation, waiting for a report and combining results are all part of the same turn.",
+  "Keep external_interaction when an actual browser, editor, MCP service, different workspace session or other external action is also required. Preserve any separate requested capabilities. Return only the decision.",
+].join(" ");
+
 const FIRST_READ_LIMIT = 6;
 export const FIRST_READ_GUIDANCE =
+  "Omit firstReads if the user requires another action first, such as preparing a checklist before opening files. " +
   `Use up to ${FIRST_READ_LIMIT} workspace-relative reads. read_file(path, start_line?, end_line?) and list_directory(path) take exact paths. grep_search(query, path?) searches text by regex. glob_search(pattern) matches one path pattern such as src/**/*.ts.`;
 
 export function firstReadProposals(intent: unknown): StreamedToolCall[] | null {
@@ -388,10 +399,13 @@ export async function runIntentPreflight(params: {
         }
         return options;
       })();
+      const externalReview = review?.requiredCapabilities.includes("external_interaction") &&
+        !review.requiredCapabilities.includes("command") ? review : undefined;
+      const reviewInstructions = externalReview ? REVIEW_EXTERNAL_INVESTIGATION : REVIEW_WORKSPACE_EFFECT;
       const result = await streamChatCompletion([
         { role: "system", content: !attempt && boundWorker ? ASSIGNED_TASK_INSTRUCTIONS :
           repairDecision ? INTENT_DECISION_INSTRUCTIONS :
-            [instructions, review ? REVIEW_WORKSPACE_EFFECT : correction || firstResponseInstructions].filter(Boolean).join("\n") },
+            [instructions, review ? reviewInstructions : correction || firstResponseInstructions].filter(Boolean).join("\n") },
         { role: "user", content: userPrompt },
       ], settings, callbacks, params.signal, [], needsReasoningBudget ? 4096 : 512,
       { ...attemptOptions, ...(needsReasoningBudget ? { reasoningOnlyCharLimit: 12_000 } : {}) });
@@ -430,6 +444,11 @@ export async function runIntentPreflight(params: {
         }
         correction = `Correct ${invalid || "JSON"}. Return {"semantic":{...}} with all six fields. Use a short title without quotations.${invalid === "mainOperations" ? " Include mainOperations beside semantic, with source set to currentRequest, without paraphrasing or repeating it. Never make up ids or excerpts." : ""}`;
         continue;
+      }
+      if (externalReview && (intent.semantic.workType !== "investigate" || intent.semantic.mainOperations?.length ||
+          intent.semantic.requiredCapabilities.some(cap => !externalReview.requiredCapabilities.includes(cap)) ||
+          externalReview.requiredCapabilities.some(cap => cap !== "external_interaction" && !intent.semantic.requiredCapabilities.includes(cap)))) {
+        return reject("invalid_result", "semantic", result);
       }
       if (!attempt && !params.delegatedRequest && needsWorkspaceEffectReview(intent, params.input)) {
         review = intent.semantic;

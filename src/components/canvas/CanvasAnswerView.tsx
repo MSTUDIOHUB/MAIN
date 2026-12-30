@@ -1,3 +1,4 @@
+import { ModelAnswerPreview } from "./model/ModelPreview";
 import {
   Background, BackgroundVariant, Handle, Position, ReactFlow, ReactFlowProvider, useNodesState, useReactFlow,
   type Node, type NodeProps, type OnNodesChange,
@@ -267,6 +268,7 @@ export default function CanvasAnswerView(props: Props) {
           : answer.view === "validation_visual" ? (zh ? "批注仅在当前窗口暂存" : "Annotations stay in this window")
           : answer.view === "table" ? (zh ? "数据表" : "Table")
           : answer.view === "compute" ? (zh ? "本地试算" : "Local calculation")
+          : answer.view === "model3d" ? (zh ? "3D 模型" : "3D model")
           : reviewing ? (zh ? "变更与测试" : "Changes & tests")
           : markdownMap ? (zh ? "文档图谱" : "Document map")
           : gdscriptMap ? (zh ? "GDScript 结构" : "GDScript structure")
@@ -302,6 +304,7 @@ export default function CanvasAnswerView(props: Props) {
         <button type="button" onClick={() => setSelected(undefined)} title={zh ? "取消选择" : "Clear selection"}><IconClose className="size-4" /></button>
       </div>}
     </> : <div className="canvas-answer-scroll">
+      {answer.view === "model3d" && <ModelAnswerPreview board={answer.model} language={language} />}
       {(answer.view === "chart" || answer.view === "visual") && <div className="vz-preview">
         <VisualizeWidget widget={answer} language={language}
           onChange={state => setAnswer(current => current.view === "visual" || current.view === "chart"
@@ -349,6 +352,7 @@ export default function CanvasAnswerView(props: Props) {
           : (currentNotes
             ? (zh ? "批注在本次会话暂存。引用包含全部区域，勾选后附图。" : "Notes stay in this session. Quotes include all regions. Attach the image separately.")
             : (zh ? "勾选后才将当前截图加入下次提问" : "Opt in to attach this single screenshot"))
+        : answer.view === "model3d" ? (zh ? "打开画布草稿可调整参数、连接节点，并导出模型" : "Open the canvas draft to edit parameters, wire nodes and export")
         : interactive && pinned ? (zh ? "打开画布草稿可继续编辑已保存的节点" : "Open the canvas draft to edit your saved nodes")
         : reviewing ? (zh ? "只追踪静态直接调用。测试记录对应扫描快照。" : "Static direct calls only. Results refer to the scanned snapshot.")
         : markdownMap ? (zh ? "只解析本地文档链接与代码引用，点击行号查看原文。" : "Local doc links and code refs only. Select a line to view source.")

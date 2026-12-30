@@ -21,6 +21,7 @@ import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { analyzeValidationCommand } from "../../lib/validationContract";
 import { projectLanguageChecks } from "../../lib/projectValidationOptions";
+import { projectScriptSuggestions } from "./executionValidationScopeGuidance";
 import { runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationHasObservedDrift } from "../../lib/runtime-v2/validationReceipt";
 import { latestRuntimeV2DirectExecuteValidationSequence } from "../../lib/runtime-v2/executeEvidence";
 import { getShellToolCwd } from "../../lib/toolExecutionContract";
@@ -285,12 +286,13 @@ export function projectFiniteValidationCommands(input: Pick<RuntimeV2ExecutionPo
   // because both projects live in the same workspace.
   if (paths.some(path => !/\.(?:[cm]?[jt]sx?|vue|svelte|html|css|sass|scss|less|json|mdx?)$/i.test(path)) ||
       paths.includes("package.json")) return [];
-  return baseline.facts.scripts.flatMap(script => {
+  const scripts = baseline.facts.scripts.flatMap(script => {
     if (!script.invocation || script.provenance.path !== "package.json") return [];
     const spec = analyzeValidationCommand(script.invocation).spec;
     return spec?.kind === "finite_command" ? [{ command: spec.command, capability: spec.capability,
       manifestPath: script.provenance.path, manifestVersion: script.provenance.contentHash }] : [];
   });
+  return state ? projectScriptSuggestions(state, paths, scripts) : scripts;
 }
 
 export function projectValidationRecoveryReceipt(aggregate: TurnAggregateV1 | null): string {

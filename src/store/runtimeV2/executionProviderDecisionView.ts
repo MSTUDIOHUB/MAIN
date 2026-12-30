@@ -652,7 +652,13 @@ export function boundRuntimeV2ProviderConversation(
   const prunedFastMessages = options.pruneStaleExamplesForAlternativeRecovery
     ? pruneAlternativeRecoveryStaleExamplesAndFeedback(fastMessages)
     : fastMessages;
-  if (!options.preferWorkset && measureMessages([...prunedFastMessages]) <= inputBudget) {
+  // A compacted session whose prefix was invalidated must re-compact. Falling
+  // back to the uncompacted history only because it fits would rewrite the
+  // whole prefix and sit at the budget edge.
+  const retainStickyCompaction = Boolean(
+    hasPriorSticky && stickyState && canonicalMessages.length >= stickyState.canonicalLength,
+  );
+  if (!options.preferWorkset && !retainStickyCompaction && measureMessages([...prunedFastMessages]) <= inputBudget) {
     if (stickyState) {
       if (stickyState.canonicalLength > 0) resetExecuteCompactionState(stickyState);
       stickyState.lastDisposition = "under_budget";

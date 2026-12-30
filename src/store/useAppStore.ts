@@ -8679,7 +8679,9 @@ const createAppState = (
     });
 
     let memberStops: Promise<void> | undefined;
-    const canceledPermissionWait = pendingPermissionWait(sessionGet().runtimeV2Checkpoints?.[turnId]?.aggregate.run?.identity,
+    // The session facade may hold the serialized (events-only) checkpoint.
+    const canceledPermissionWait = pendingPermissionWait(
+      normalizeRuntimeV2Checkpoint(sessionGet().runtimeV2Checkpoints?.[turnId], { sessionKey, turnId })?.aggregate.run?.identity,
       Date.now(), getCapsuleLiveActivitySnapshot());
     const cancellationStart = beginSessionCancellation(sessionKey, turnId, async () => {
       if (memberStops) await memberStops;
@@ -17744,7 +17746,8 @@ const createAppState = (
       logStoreEvent,
     });
     let memberStops: Promise<void> | undefined;
-    const canceledPermissionWait = pendingPermissionWait(sessionGet().runtimeV2Checkpoints?.[turnId]?.aggregate.run?.identity,
+    const canceledPermissionWait = pendingPermissionWait(
+      normalizeRuntimeV2Checkpoint(sessionGet().runtimeV2Checkpoints?.[turnId], { sessionKey: targetSessionKey, turnId })?.aggregate.run?.identity,
       Date.now(), getCapsuleLiveActivitySnapshot());
     const cancellationStart = beginSessionCancellation(targetSessionKey, turnId, async () => {
       if (memberStops) await memberStops;
@@ -18093,6 +18096,9 @@ export const useAppStore = create<AppState>()(
           sessionRecordingEnabled: (persistedConfig as any).sessionRecordingEnabled ?? current.config.sessionRecordingEnabled,
           debugRecordFullTurnProcess: (persistedConfig as any).debugRecordFullTurnProcess === true,
           experimentalOmlxFirstResponse: persistedConfig.experimentalOmlxFirstResponse === true,
+          showLocalReasoningDetails: persistedConfig.showLocalReasoningDetails === true,
+          adaptiveReasoningRecovery: persistedConfig.adaptiveReasoningRecovery !== false,
+          allowReasoningEffortFallback: persistedConfig.allowReasoningEffortFallback === true,
           eventStreamMode: normalizeEventStreamMode(
             (persistedConfig as any).eventStreamMode,
             current.config.eventStreamMode,

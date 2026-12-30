@@ -1,7 +1,8 @@
 {
   "context": [
     "allowedToolNames", "projectBaselineFingerprint", "effectPressureActionDecoding", "contextPolicy",
-    "structuredActionRequired", "visibleSkillGuidanceWindows", "priorConversationTurns", "actionOnlyCharLimit", "reasoningRequest"
+    "structuredActionRequired", "visibleSkillGuidanceWindows", "priorConversationTurns", "actionOnlyCharLimit", "reasoningRequest",
+    "localReasoningMode", "localReasoningEffort"
   ],
   "wire": {
     "textEnvelope": false, "protocolViolation": null, "mirrorKind": "none", "clientStopReason": null,

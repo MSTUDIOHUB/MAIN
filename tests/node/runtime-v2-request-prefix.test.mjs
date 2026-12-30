@@ -1551,3 +1551,52 @@ test("read-only run_command with verifiedUnchangedWorkspaceVersions preserves re
   boundRuntimeV2ProviderConversation(messages, opts, touchedEffects);
   assert.equal(stickyState.lastDisposition, "compacted_invalidated:unmaterialized_replay");
 });
+
+test("invalidated sticky execute prefix re-compacts instead of regressing to under_budget when stripped history fits inputBudget", () => {
+  const { boundRuntimeV2ProviderConversation, createExecuteHistoryCompactionState } = loadTs(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderDecisionView.ts"),
+    new Map(),
+  );
+  const inputBudget = 10_000;
+  const stickyState = createExecuteHistoryCompactionState();
+  const postWriteBody = `Updated file.\n${readWindowResult("src/a.ts", "v1", "export const a = " + JSON.stringify("x".repeat(8_000)) + ";")}`;
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2] stable" },
+    { role: "user", runtimeTurnId: "t1", content: "Edit a.ts and verify" },
+    { role: "assistant", content: "", tool_calls: [{ id: "old1", type: "function", function: { name: "run_command", arguments: '{"command":"echo old"}' } }] },
+    { role: "tool", tool_call_id: "old1", content: "exitCode: 0\n" + "y".repeat(2_500) },
+    { role: "assistant", content: "", tool_calls: [{ id: "m1", type: "function", function: { name: "replace_in_file", arguments: '{"path":"src/a.ts"}' } }] },
+    { role: "tool", tool_call_id: "m1", content: postWriteBody },
+  ];
+  const effects = {
+    committedMutationTargetsByToolCallId: new Map([["m1", ["src/a.ts"]]]),
+    replayedToolCallIds: new Set(),
+    sourceReadVersionsByToolCallId: new Map([["m1", { target: "src/a.ts", version: "v1" }]]),
+    invalidatedSourceReadToolCallIds: new Set(),
+    failedValidationToolCallIds: new Set(),
+    correctiveMutationFailureToolCallIds: new Set(),
+    correctiveReplayTargetsByToolCallId: new Map(),
+    rejectedActionIdentities: new Set(),
+  };
+  const opts = { contextLimit: 20_000, reservedOutputTokens: 4_000, inputBudget, stickyState, measureMessages: charMeasure };
+
+  boundRuntimeV2ProviderConversation(messages, opts, effects);
+  assert.equal(stickyState.lastDisposition, "compacted_budget");
+
+  // Invalidating m1 strips its 8K post-write source body so fastMessages drops well below inputBudget,
+  // but an already-compacted session must re-compact instead of flipping back to under_budget.
+  messages.push(
+    { role: "assistant", content: "", tool_calls: [{ id: "cmd1", type: "function", function: { name: "run_command", arguments: '{"command":"node check.mjs"}' } }] },
+    { role: "tool", tool_call_id: "cmd1", content: "exitCode: 0\nok" },
+  );
+  effects.invalidatedSourceReadToolCallIds.add("m1");
+  effects.latestWorkspaceCommand = { id: "cmd1", observed: [{ target: "src/a.ts", version: "v2" }] };
+  const afterCmd = boundRuntimeV2ProviderConversation(messages, opts, effects);
+  assert.equal(stickyState.lastDisposition, "compacted_invalidated:workspace_cmd");
+  assert.equal(stickyState.canonicalLength, messages.length);
+  assert.ok(!afterCmd.some((m) => m.tool_call_id === "old1"), "re-compaction must still trim older non-essential tool pairs");
+
+  // Shrinking canonical history below stickyState.canonicalLength resets cleanly to under_budget when it fits.
+  boundRuntimeV2ProviderConversation(messages.slice(0, 2), opts, effects);
+  assert.equal(stickyState.lastDisposition, "under_budget");
+});

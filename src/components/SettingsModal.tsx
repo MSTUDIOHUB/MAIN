@@ -3459,6 +3459,21 @@ export default function SettingsModal({
                         </button>
                       </div>
                     </div>
+                    <div className="settings-pref">
+                      <div className="settings-pref__info">
+                        <span id="local-reasoning-details-label" className="settings-pref__title">
+                          {language === "zh" ? "显示本地模型思考详情" : "Show local model reasoning"}
+                        </span>
+                        <p className="settings-pref__desc">{language === "zh"
+                          ? "在 Capsule 中查看本地模型本次请求返回的思考内容。仅此设备可见，可能包含敏感信息。"
+                          : "View reasoning returned by the local model for the current request in Capsule. Only on this device. May contain sensitive information."}</p>
+                      </div>
+                      <div className="settings-pref__control">
+                        <ToggleSwitch aria-labelledby="local-reasoning-details-label" data-testid="local-reasoning-details"
+                          checked={config.showLocalReasoningDetails === true}
+                          onCheckedChange={checked => setConfig({ showLocalReasoningDetails: checked })} />
+                      </div>
+                    </div>
                   </section>
                 </div>
 
@@ -3510,6 +3525,40 @@ export default function SettingsModal({
                             </select>
                           </div>
                         </div>
+
+                        {config.local.provider === "OMLX" && (<>
+                          <div className="settings-pref">
+                            <div className="settings-pref__info">
+                              <span id="local-recovery-label" className="settings-pref__title">
+                                {language === "zh" ? "自适应思考超时恢复" : "Adaptive reasoning timeout recovery"}
+                              </span>
+                              <p className="settings-pref__desc">{language === "zh"
+                                ? "主任务和子任务长时间只有思考输出时自动重试。等待时间会随思考强度、上下文和并发量调整。"
+                                : "Retry when the main task or a subagent spends too long reasoning alone. Wait time adjusts to effort, context and concurrent requests."}</p>
+                            </div>
+                            <div className="settings-pref__control">
+                              <ToggleSwitch aria-labelledby="local-recovery-label" data-testid="local-adaptive-recovery"
+                                checked={config.adaptiveReasoningRecovery !== false} disabled={!canChangeCurrentModel}
+                                onCheckedChange={checked => setConfig({ adaptiveReasoningRecovery: checked })} />
+                            </div>
+                          </div>
+                          <div className="settings-pref">
+                            <div className="settings-pref__info">
+                              <span id="local-effort-fallback-label" className="settings-pref__title">
+                                {language === "zh" ? "允许重试时临时降低一档" : "Allow one lower effort level on retry"}
+                              </span>
+                              <p className="settings-pref__desc">{language === "zh"
+                                ? "仅限手动选择中、高或最高强度时。下一次正常请求恢复原强度。"
+                                : "Applies to manually selected medium, high or extra high effort. The next regular request keeps your original setting."}</p>
+                            </div>
+                            <div className="settings-pref__control">
+                              <ToggleSwitch aria-labelledby="local-effort-fallback-label" data-testid="local-effort-fallback"
+                                checked={config.allowReasoningEffortFallback === true}
+                                disabled={!canChangeCurrentModel || config.adaptiveReasoningRecovery === false}
+                                onCheckedChange={checked => setConfig({ allowReasoningEffortFallback: checked })} />
+                            </div>
+                          </div>
+                        </>)}
 
                         {config.local.provider === "OMLX" && (
                           <div className="settings-pref">

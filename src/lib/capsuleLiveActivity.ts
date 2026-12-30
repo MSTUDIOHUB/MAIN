@@ -25,6 +25,13 @@ export type CapsuleLiveActivity = CapsuleActivityBase & (
       readonly context?: CapsuleModelActivityContext;
       readonly promptProgress?: CapsulePromptProgress;
       readonly publicCommentary?: string;
+      readonly localReasoning?: boolean;
+      readonly reasoning?: {
+        readonly chars: number;
+        readonly startedAt: number;
+        readonly lastAt: number;
+        readonly finishedAt?: number;
+      };
       readonly canCallTools?: boolean;
       readonly canConcludeWithProse?: boolean;
     }
@@ -35,6 +42,8 @@ export type CapsuleLiveActivity = CapsuleActivityBase & (
 
 interface ActivityEntry {
   activity: CapsuleLiveActivity;
+  readPreview?: () => string;
+  disposeStream?: () => void;
   close(): void;
 }
 
@@ -50,6 +59,23 @@ export function subscribeCapsuleLiveActivity(listener: () => void): () => void {
 
 export function getCapsuleLiveActivitySnapshot(): readonly CapsuleLiveActivity[] {
   return snapshot;
+}
+
+/** Read the local decoder's existing buffer on demand. Activity snapshots are
+ * shared with other surfaces and must never contain the text or its reader. */
+export function getLocalReasoningPreview(activity: CapsuleLiveActivity | undefined): string {
+  if (activity?.kind !== "model" || !activity.localReasoning) return "";
+  for (const entry of entries.values()) {
+    if (entry.activity !== activity) continue;
+    try {
+      const text = entry.readPreview?.() ?? "";
+      const start = Math.max(0, text.length - 64_000);
+      return text.slice(start + (start && /[\uDC00-\uDFFF]/.test(text[start]) ? 1 : 0));
+    } catch {
+      return "";
+    }
+  }
+  return "";
 }
 
 function publish(): void {
@@ -72,6 +98,7 @@ function openActivity(owner: CapsuleActivityOwner, activity: CapsuleLiveActivity
   const entry: ActivityEntry = { activity, close };
   function close(): void {
     signal.removeEventListener("abort", close);
+    entry.disposeStream?.();
     if (entries.get(slot) !== entry) return;
     entries.delete(slot);
     publish();
@@ -85,6 +112,8 @@ function openActivity(owner: CapsuleActivityOwner, activity: CapsuleLiveActivity
   }
   return {
     close,
+    entry,
+    active: () => !signal.aborted && entries.get(slot) === entry,
     update(update: (current: CapsuleLiveActivity) => CapsuleLiveActivity): void {
       if (signal.aborted || entries.get(slot) !== entry) return;
       const next = update(entry.activity);
@@ -98,7 +127,7 @@ function openActivity(owner: CapsuleActivityOwner, activity: CapsuleLiveActivity
 /** Presentation only. The active Run owns visibility and each transport
  * dispatch owns its first output signal and temporary public prose. */
 export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey: string, signal: AbortSignal) {
-  const entry = openActivity({ run, commandKey, signal }, {
+  const handle = openActivity({ run, commandKey, signal }, {
     kind: "model",
     stage: "preparing",
     run,
@@ -106,33 +135,33 @@ export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey:
     key: newActivityKey(),
     startedAt: Date.now(),
   });
-  const setStage = (stage: CapsuleModelStage) => entry.update((current) =>
+  const setStage = (stage: CapsuleModelStage) => handle.update((current) =>
     current.kind !== "model" || current.stage === stage
       ? current : { ...current, stage, startedAt: Date.now() }
   );
   return {
     retrying(retry: NonNullable<RuntimeV2NormalizedProviderResult["retry"]>) {
-      entry.update(current => current.kind === "model" ? { ...current, retry } : current);
+      handle.update(current => current.kind === "model" ? { ...current, retry } : current);
     },
     setContext(context: CapsuleModelActivityContext | undefined): void {
-      entry.update((current) =>
+      handle.update((current) =>
         current.kind !== "model" ? current : { ...current, context }
       );
     },
     setResponseCapabilities(capabilities: { canCallTools: boolean; canConcludeWithProse: boolean }): void {
-      entry.update((current) =>
+      handle.update((current) =>
         current.kind !== "model" ? current : { ...current, ...capabilities }
       );
     },
     reportPromptProgress(promptProgress: CapsulePromptProgress): void {
-      entry.update((current) =>
+      handle.update((current) =>
         current.kind !== "model" || current.stage === "receiving"
           ? current
           : { ...current, promptProgress }
       );
     },
     reportPublicCommentary(text: string): void {
-      entry.update((current) =>
+      handle.update((current) =>
         current.kind !== "model" || (current.stage !== "waiting" && current.stage !== "receiving") ||
           (current.publicCommentary || "") === text
           ? current
@@ -141,19 +170,81 @@ export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey:
     },
     acquiringLane: () => setStage("acquiring_lane"),
     preparing: () => setStage("preparing"),
-    requestDispatched(): () => void {
+    requestDispatched(showLocalDetails?: () => boolean) {
+      handle.entry.disposeStream?.();
       const key = newActivityKey();
-      entry.update((current) => current.kind === "model"
-        ? { ...current, key, stage: "waiting", startedAt: Date.now(), promptProgress: undefined, publicCommentary: undefined } : current);
+      handle.update((current) => current.kind === "model"
+        ? { ...current, key, stage: "waiting", startedAt: Date.now(), promptProgress: undefined, publicCommentary: undefined,
+          localReasoning: !!showLocalDetails, reasoning: undefined } : current);
       let observed = false;
-      return () => {
+      const receive = () => {
         if (observed) return;
         observed = true;
-        entry.update((current) => current.kind === "model" && current.key === key && current.stage === "waiting"
+        handle.update((current) => current.kind === "model" && current.key === key && current.stage === "waiting"
           ? { ...current, stage: "receiving", startedAt: Date.now(), promptProgress: undefined } : current);
       };
+      const active = () => handle.active() && handle.entry.activity.key === key;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let stats: Extract<CapsuleLiveActivity, { kind: "model" }>["reasoning"];
+      let publishedAt = 0;
+      let actionStarted = false;
+      const discard = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+      };
+      handle.entry.disposeStream = () => {
+        discard();
+        handle.entry.readPreview = undefined;
+      };
+      const flush = () => {
+        discard();
+        if (!active()) return;
+        publishedAt = Date.now();
+        handle.update(current => current.kind === "model" ? { ...current, reasoning: stats } : current);
+      };
+      function endReasoning() {
+        if (!active() || actionStarted) return;
+        actionStarted = true;
+        if (!stats) return;
+        stats = { ...stats, finishedAt: Date.now() };
+        flush();
+      }
+      return Object.assign(receive, {
+        readFrom(read: () => string) {
+          if (active() && showLocalDetails) handle.entry.readPreview = () => showLocalDetails() ? read() : "";
+        },
+        endReasoning,
+        counts({ reasoningChars, answerChars }: { reasoningChars: number; answerChars: number }) {
+          if (!active() || actionStarted) return;
+          if (reasoningChars > (stats?.chars ?? 0)) {
+            receive();
+            const now = Date.now();
+            const first = !stats;
+            stats = { chars: reasoningChars, startedAt: stats?.startedAt ?? now, lastAt: now };
+            const delay = 200 - (now - publishedAt);
+            if (first || delay <= 0) flush();
+            else if (timer === undefined) timer = setTimeout(flush, delay);
+          }
+          if (answerChars > 0) endReasoning();
+        },
+      });
     },
-    finish: entry.close,
+    finish: handle.close,
+  };
+}
+
+/** One observer per wire attempt. A retry replaces the previous dispatch,
+ * including its pending timer, counts and access to the decoder. */
+export function capsuleStreamObserver(activity: ReturnType<typeof beginCapsuleModelActivity>, showLocalDetails?: () => boolean) {
+  let output: ReturnType<typeof activity.requestDispatched> | undefined;
+  return {
+    onRequestDispatched() {
+      output = activity.requestDispatched(showLocalDetails);
+      return output;
+    },
+    onOutputCounts(counts: { reasoningChars: number; answerChars: number }) { output?.counts(counts); },
+    onToolStarted() { output?.endReasoning(); },
+    ...(showLocalDetails ? { onLocalReasoningSource(read: () => string) { output?.readFrom(read); } } : {}),
   };
 }
 

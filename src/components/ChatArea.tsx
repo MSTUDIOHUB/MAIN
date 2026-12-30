@@ -128,7 +128,6 @@ import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { useSubagentDisposition } from "./useSubagentDisposition";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
-import { collectCapsuleExecutionHistory } from "../lib/capsuleExecutionHistory";
 import { SystemPermissionNotice } from "./SystemPermissionNotice";
 import { formatCapsuleModelDetailWithProgress } from "../lib/capsuleModelContext";
 import {
@@ -142,6 +141,8 @@ import {
 } from "../lib/capsuleModelFeedback";
 import { describeCapsuleToolActivity } from "../lib/capsuleToolActivity";
 import CapsuleActivityPopover, { CapsuleActivityText } from "./CapsuleActivityPopover";
+import { CapsuleReasoningStatus, LocalReasoningDetails } from "./CapsuleReasoning";
+import { capsuleReasoningSources } from "./capsuleReasoningSources";
 import { resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import UserQuestionAnswerHistory, { UserQuestionAnswerCard } from "./UserQuestionAnswerHistory";
 import { buildUserQuestionHistory, collectPausedQuestionnaireRequestIds } from "../lib/userQuestionHistory";
@@ -1782,7 +1783,8 @@ function TurnActivityDisclosure({
     ? [...relevantSteps].reverse().find((step) => step.status === "running") ?? relevantSteps[relevantSteps.length - 1]
     : null;
   const summary = (currentStep?.activity?.title || currentStep?.intent)?.replace(/\s+/g, " ").trim();
-  const { failed: failedCount, blocked: blockedCount, label: issues } = summarizeTurnActivityIssues(relevantSteps, language);
+  const { failed: failedCount, unresolvedFailed: unresolvedFailedCount, recoveredFailed: recoveredFailedCount, blocked: blockedCount, label: issues } =
+    summarizeTurnActivityIssues(relevantSteps, language, { validationPassed: validationSummary?.level === "passed" });
   const roundedElapsed = Math.max(0, Math.round(Number(elapsedSeconds) || 0));
   const elapsedText = roundedElapsed >= 60
     ? `${Math.floor(roundedElapsed / 60)}m ${roundedElapsed % 60}s`
@@ -1794,7 +1796,7 @@ function TurnActivityDisclosure({
     currentStep?.status === "running" ||
     (isLive && (turnStatus === "executing" || turnStatus === "planning"));
   const hasFailedState =
-    failedCount > 0 ||
+    unresolvedFailedCount > 0 ||
     validationSummary?.level === "failed" ||
     turnStatus === "error" ||
     turnStatus === "failed";
@@ -1825,7 +1827,7 @@ function TurnActivityDisclosure({
   return (
     <div
       data-testid={isLive ? "live-turn-process-timeline" : "turn-activity-archive"}
-      className="turn-process-font-scope ml-9 min-w-0 max-w-[calc(100%-2.25rem)]"
+      className="turn-process-font-scope w-full min-w-0"
       style={getTurnProcessFontStyle(chatFontSize)}
     >
       <button
@@ -1855,7 +1857,7 @@ function TurnActivityDisclosure({
         {issues && (
           <span className="min-w-0 max-w-[55%] shrink-0 truncate font-medium text-[var(--surface-text-strong)]"
             title={language === "zh" ? `历次尝试累计，含重试前的记录 · ${issues}` : `All attempts, including earlier retries · ${issues}`}>
-            <span className="text-[var(--surface-text-muted)]">{language === "zh" ? "累计 " : "All attempts · "}</span>
+            <span className="text-[var(--surface-text-muted)]">{recoveredFailedCount > 0 && unresolvedFailedCount === 0 && blockedCount === 0 ? "" : language === "zh" ? "累计 " : "All attempts · "}</span>
             <span data-testid="turn-activity-issues">{issues}</span>
           </span>
         )}
@@ -4867,14 +4869,14 @@ export default function ChatArea({
   // Stop showing that command's draft as soon as the decision is committed.
   const modelActivity = currentActivities.find(activity => activity.kind === "model");
   const currentModelRequest = modelActivity?.commandKey === pendingReply?.commandKey ? undefined : modelActivity;
+  const reasoningSources = capsuleIsRunActive && !hasBlockingCapsuleAction && !systemPermission &&
+    activityOwner && runtimeRun?.status === "running"
+    ? capsuleReasoningSources(activityOwner, currentModelRequest, capsuleAggregate.subagents, capsuleActivities, language)
+    : [];
+  const thinking = reasoningSources.find(({ activity }) => activity.reasoning && activity.reasoning.finishedAt === undefined);
   const requestStage = currentModelRequest?.stage;
   const modelRun = currentModelRequest?.run;
   const modelCommandKey = currentModelRequest?.commandKey;
-  const modelRetry = currentModelRequest?.retry;
-  const capsuleExecutionHistory = useMemo(() => showProgressPopover
-    ? collectCapsuleExecutionHistory(capsuleAggregate, language, modelRun && modelCommandKey && modelRetry
-      ? { run: modelRun, commandKey: modelCommandKey, retry: modelRetry } : undefined)
-    : [], [showProgressPopover, capsuleAggregate, language, modelRun, modelCommandKey, modelRetry]);
   const commentaryPresentation = useMemo(() => {
     if (!modelRun || !modelCommandKey) return null;
     const events = capsuleAggregate?.events || [];
@@ -4979,7 +4981,7 @@ export default function ChatArea({
     feedbackHistory: capsuleFeedbackHistory,
     hasActionKind: hasBlockingCapsuleAction,
     hasRunningTool: Boolean(currentTool || legacyTool),
-    showActivityAsPrimary: approvedPlanExecution,
+    showActivityAsPrimary: approvedPlanExecution || (!!thinking && !liveAssistantCommentary),
     pendingReplyStatus: liveAssistantCommentary ? undefined : pendingReply?.statusTitle,
     toolResultStatus: capsuleIsRunActive && activityOwner && !liveAssistantCommentary && !pendingReply
       ? capsuleToolResultStatus(capsuleAggregate, language) : undefined,
@@ -5007,6 +5009,10 @@ export default function ChatArea({
   const inlineCapsuleActivity = compactPlanActivity && requestStage
     ? { ...capsuleDisplay.activityLine, detail: undefined, waitingSince: undefined }
     : capsuleDisplay.activityLine;
+  const reasoningStatus = thinking && <CapsuleReasoningStatus key={thinking.activity.key}
+    source={thinking} language={language} expanded={showProgressPopover} onToggle={() => setShowProgressPopover(!showProgressPopover)} />;
+  const replaceReceiving = reasoningStatus && thinking.activity === currentModelRequest &&
+    !currentTool && !legacyTool && !capsuleDisplay.primaryFeedback;
 
   useEffect(() => {
     setIsCapsuleCollapsed(false);
@@ -5066,6 +5072,7 @@ export default function ChatArea({
     />
   ) : null;
 
+  const historyLabel = language === "zh" ? "查看模型反馈历史" : "View model feedback history";
   const historyButton = (
     <button
       ref={mButtonRef}
@@ -5077,9 +5084,9 @@ export default function ChatArea({
       aria-expanded={showProgressPopover}
       aria-haspopup="dialog"
       aria-controls="run-status-popover"
-      aria-label={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
+      aria-label={historyLabel}
       className="capsule-history shrink-0 mr-2.5 flex items-center justify-center rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
-      title={language === "zh" ? "查看模型反馈历史与执行记录" : "View model feedback history and execution log"}
+      title={historyLabel}
     >
       <IconLogoM className="h-3.5 w-3.5 text-[var(--accent-light)] group-hover:text-[var(--accent-contrast)] pointer-events-none transition-colors" />
     </button>
@@ -5517,8 +5524,9 @@ export default function ChatArea({
               onClose={() => setShowProgressPopover(false)}
               language={language}
               history={capsuleFeedbackHistory}
-              executionHistory={capsuleExecutionHistory}
               activity={compactPlanActivity && requestStage ? capsuleActivityLine : undefined}
+              liveDetails={reasoningSources.some(({ activity }) => activity.localReasoning)
+                ? <LocalReasoningDetails sources={reasoningSources} language={language} /> : undefined}
             />
           )}
           {(() => {
@@ -5575,7 +5583,11 @@ export default function ChatArea({
                               className="min-w-0 text-[var(--surface-text-strong)]">
                               {systemPermission
                                 ? <SystemPermissionNotice area={systemPermission} language={language} />
-                                : <CapsuleActivityText line={inlineCapsuleActivity} feedback={capsuleDisplay.primaryFeedback} language={language} announce compact={compactPlanActivity} />}
+                                : <>
+                                  {!replaceReceiving && reasoningStatus}
+                                  <CapsuleActivityText line={inlineCapsuleActivity} feedback={capsuleDisplay.primaryFeedback}
+                                    activityTitle={replaceReceiving ? reasoningStatus : undefined} language={language} announce compact={compactPlanActivity} />
+                                </>}
                             </div>
                             {showUnityFragmentNotice && (
                               <p role="status" data-testid="capsule-unity-fragment" className="mt-1 text-[11px] text-[var(--surface-text-muted)]">

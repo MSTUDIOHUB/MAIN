@@ -145,8 +145,8 @@ export function reconcileRuntimeV2SubagentEvents(
   state: any,
   language: "zh" | "en",
 ): MainThreadEvent[] {
-  const run = aggregate.run?.identity;
-  if (!run) return [...events];
+  if (!aggregate.run) return [...events];
+  const run = aggregate.run.identity;
   let next = [...events];
   const lane = runtimeV2SubagentLane(state);
   const jobs = new Map(aggregate.subagents.map((job) => [job.id, job] as const));
@@ -306,14 +306,24 @@ export function reconcileRuntimeV2SubagentEvents(
       continue;
     }
 
-    if (runtimeEvent.type !== "subagent.completed") continue;
-    const job = jobs.get(runtimeEvent.jobId);
-    if (!job) continue;
-    const status: Extract<
-      SubagentStatus,
-      "completed" | "degraded" | "failed" | "canceled"
-    > = runtimeEvent.status;
-    const evidenceCount = runtimeEvent.evidence.length;
+    if (runtimeEvent.type === "subagent.completed") {
+      const job = jobs.get(runtimeEvent.jobId);
+      if (job) closeJob(job, runtimeEvent.status, runtimeEvent, runtimeEvent.evidence.length);
+    } else if (runtimeEvent.type === "run.completed" && runtimeEvent.outcome.resultKind === "canceled") {
+      for (const job of jobs.values()) {
+        if (job.parentRunId !== run.runId || (job.status !== "canceled" && job.status !== "failed") ||
+            hasSubagentEvent(next, "subagent.completed", job.id)) continue;
+        const summary = job.status === "failed"
+          ? language === "zh" ? "写入结果未确认，继续前请检查文件。" : "Write outcome unconfirmed. Check files before continuing."
+          : language === "zh" ? "主任务已停止，子任务已取消。" : "Subagent canceled when the parent stopped.";
+        closeJob(job, job.status, { eventId: runtimeEvent.eventId + ":" + job.id, at: runtimeEvent.at, summary }, 0);
+      }
+    }
+  }
+  return next;
+
+  function closeJob(job: TurnAggregateV1["subagents"][number], status: "completed" | "degraded" | "failed" | "canceled",
+    runtimeEvent: { eventId: string; at: number; summary: string }, evidenceCount: number) {
     const closureAudit = runtimeV2SubagentClosure({
       aggregate,
       job,
@@ -392,5 +402,4 @@ export function reconcileRuntimeV2SubagentEvents(
       }));
     }
   }
-  return next;
 }

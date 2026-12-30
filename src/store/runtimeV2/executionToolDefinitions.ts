@@ -129,7 +129,7 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
   function: {
     name: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
     description:
-      "Replace the full checklist (1–10 items, title and status required). Paths are optional and workspace-relative only. Use directories only for kind=inspect. Use targets for specific files. Omit paths for external work.",
+      "Replace the full checklist when the work is understood (1–10 items, title and status required). Paths are optional, confirmed and workspace-relative. Use directories only for kind=inspect. Use targets for specific files. Omit paths for external work.",
     parameters: {
       type: "object",
       properties: {

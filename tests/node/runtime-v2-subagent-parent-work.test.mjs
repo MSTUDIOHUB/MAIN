@@ -21,7 +21,7 @@ const independent = { id: "ux", title: "Evaluate the workflow", status: "pending
 const change = { id: "fix", title: "Change the export", status: "pending", kind: "change", targets: ["api/main.ts"] };
 const waitArgs = { subagent_ids: "child", dependency: "Need the cause to choose an approach" };
 
-function fixture({ tasks = [delegated, independent, change], strategy = "analyze", beforeRead, required = false } = {}) {
+function fixture({ tasks = [delegated, independent, change], strategy = "analyze", beforeRead, required = false, taskKind = "explore", preference = "preferred" } = {}) {
   const live = createRuntimeV2LiveExecutionState();
   let state = null;
   const logs = [];
@@ -66,7 +66,7 @@ function fixture({ tasks = [delegated, independent, change], strategy = "analyze
   const spawn = respond("spawn_subagent", { objective: "Trace the reset", required_paths: "ui/view.ts" });
   schedule({ ...spawn, payload: { ...spawn.payload, proactiveKey } });
   const { jobs } = kernel.scheduleRuntimeV2Subagents({ parentRun: run, maxActiveJobs: 1, requestedAt: state.updatedAt,
-    nextId: () => "child", candidates: [{ scopeKey: "check-ui", taskKind: "explore", accessMode: "read",
+    nextId: () => "child", candidates: [{ scopeKey: "check-ui", taskKind, accessMode: "read",
       sourceToolCallId: spawn.payload.toolCallId, proactiveKey, objective: "Trace the reset", allowedPaths: ["ui/view.ts"] }] });
   const job = jobs[0];
   apply({ type: "subagents.scheduled", run, maxActiveSubagents: 1, jobs });
@@ -86,7 +86,8 @@ function fixture({ tasks = [delegated, independent, change], strategy = "analyze
     };
   }));
   const scheduler = createRuntimeV2SchedulerPort({
-    live, context: { turnId: turn.turnId, runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey, readOnlyStrategy: strategy },
+    live, context: { turnId: turn.turnId, runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey, readOnlyStrategy: strategy,
+      turnInputContextSignals: { subagentPreference: preference } },
     get: () => ({ config: {}, runtimeV2Checkpoints: { [turn.turnId]: kernel.createRuntimeV2Checkpoint({
       aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt,
     }) } }),
@@ -234,5 +235,33 @@ test("a deferred wait neither hides an earlier failed read nor creates another f
     assert.equal(before.pressure.occurrence, 1);
     await f.execute(f.wait());
     assert.deepEqual(kernel.deriveRuntimeV2ProviderRecoveryWindow(f.state()), before);
+  }
+});
+
+test("a ready Analyze draft waits for a preferred streaming review only while still useful", async () => {
+  for (const [strategy, preference, started, outcome, wait] of [
+    ["analyze", "preferred", true, "success", true],
+    ["analyze", "preferred", false, "success", false],
+    ["analyze", "default", true, "success", false],
+    ["analyze", "preferred", true, "error", false],
+    ["execute", "preferred", true, "success", false],
+  ]) {
+    const f = fixture({ strategy, preference, taskKind: "review" });
+    const abort = new AbortController();
+    f.live.childAbortControllers.set("child", abort);
+    if (started) f.telemetry.firstTokenAt = f.state().updatedAt;
+    const join = f.decide({ resultKind: outcome, resultReason: "finish" });
+    const pending = f.execute(join);
+    await new Promise(resolve => setImmediate(resolve));
+    const aborted = abort.signal.aborted;
+    const promoted = f.telemetry.dependencyRequired;
+    f.finish();
+    await pending;
+    assert.equal(aborted, !wait, [strategy, preference, started, outcome].join("/"));
+    assert.equal(!!promoted, wait);
+    if (wait) {
+      assert.equal(f.state().events.filter(e => e.type === "subagent.handoff_delivered").length, 1);
+      assert.equal(f.state().terminalOutcome, null);
+    }
   }
 });

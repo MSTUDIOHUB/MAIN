@@ -1,7 +1,6 @@
 import { buildCommentaryLanguageAnchor, shouldPublishPublicCommentary } from "../../lib/languageContract";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
-import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { buildPlanDecisionJournal } from "../../lib/planDecisionJournal";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
@@ -12,10 +11,11 @@ import { runtimeV2BuiltinCapabilityRestriction } from "./executionCapabilityRest
 import { normalizeTurnCapabilityRestrictions } from "../../lib/turnCapabilities";
 import { normalizeNetworkRead } from "../../lib/networkRead";
 import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
+import { getModelLaneActiveRequestCount } from "../../lib/modelLaneCoordinator";
+import { adaptiveReasoningPolicy, deriveRuntimeV2ReasoningOnlyTimeoutMs, RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS } from "./adaptiveReasoning";
 import { isOpenAiCloudChatCompletions, prefersJsonObjectStructuredOutput } from "../../lib/openAiChatReplay";
 import { mapProviderToolCallIds, providerAssistantHistory } from "./providerChatHistory";
-import { boundReadOnlyHistory, createReadOnlyHistoryCompactionState, referenceDuplicatePlanSourceReceipts, type ReadOnlyHistoryCompactionState } from "./readOnlyHistory";
-import { projectPlanSkillGuidance } from "./planSkillGuidance";
+import { buildPlanRequestHistory } from "./planRequestHistory";
 import { isStreamOutputLimited, omitsStructuredOutputResponseFormat } from "../../lib/streaming";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
@@ -40,7 +40,6 @@ import {
   isPlanSubmissionStage,
   planModelTools,
   planProviderResponseDiagnostics,
-  planTextEnvelopeTranscript,
   selectPlanModelTools,
   synthesisPlanTranscript,
   validationRepairTranscript,
@@ -58,12 +57,11 @@ import { settleFailedPlanProviderRequest } from "./planProviderFailure";
 import { planDelegationOffer } from "./planDelegationOffer";
 type StoreGet = () => any;
 type RuntimeV2PlanLog = (event: string, data?: Record<string, unknown>) => void;
-const PLAN_REASONING_ONLY_TIMEOUT_MS = 60_000;
-const planReadOnlyCompactionByLedger = new WeakMap<PlanLedger, ReadOnlyHistoryCompactionState>();
 export interface RuntimeV2PlanProviderResult extends RuntimeV2NormalizedProviderResult {
   /** Request-local admission surface shared by all provider transports. */
   readonly advertisedToolNames: readonly string[];
   readonly transport: PlanProviderTransport;
+  readonly reasoningTimedOut?: boolean;
   readonly rejectedAdmission?: boolean;
   readonly unexpectedToolNames?: readonly string[];
 }
@@ -80,6 +78,7 @@ export async function requestPlanModel(input: {
   readonly collaboration: Readonly<Record<string, unknown>>;
   readonly submissionRepairPending: boolean;
   readonly compactRecovery?: boolean;
+  readonly retryAfterReasoningTimeout?: boolean;
   readonly transport?: PlanProviderTransport;
   readonly explicitFallback?: boolean;
   readonly repetitionFallback?: boolean;
@@ -105,14 +104,18 @@ export async function requestPlanModel(input: {
     ? input.transport ?? "native_tool"
     : "native_tool";
   const adapterCapabilities = deriveProviderAdapterCapabilities(settings);
+  const recovery = adaptiveReasoningPolicy(config, settings);
+  const retryEffort = input.retryAfterReasoningTimeout && input.compactRecovery && !input.customTools
+    ? recovery.retryEffort : undefined;
   const repairReasoningDisabled = (
     input.submissionRepairPending || input.compactRecovery === true
   ) &&
+    !recovery.manual &&
     !openAiCloudChat &&
     adapterCapabilities.reasoningToggle;
   const requestSettings = repairReasoningDisabled
     ? { ...settings, reasoningRequest: "off" as const, preserveAssistantReasoning: false }
-    : settings;
+    : retryEffort ? { ...settings, localReasoningEffort: retryEffort } : settings;
   const transport =
     requestedTransport === "native_tool" &&
       !adapterCapabilities.nativeToolRoundTrip
@@ -218,7 +221,6 @@ export async function requestPlanModel(input: {
         : PLAN_SYNTHESIS_REQUEST_TIMEOUT_MS
       : PLAN_MODEL_REQUEST_TIMEOUT_MS,
   );
-  const reasoningOnlyTimeoutMs = input.customTools ? undefined : PLAN_REASONING_ONLY_TIMEOUT_MS;
   const activity = beginCapsuleModelActivity(input.run, command.idempotencyKey, requestAbort.signal);
   try {
     appendRuntimeV2GuidanceHistory(input.messages, input.ledger.snapshot(), input.run, command.idempotencyKey);
@@ -243,31 +245,30 @@ export async function requestPlanModel(input: {
     if (!collaborationRequired && advertisedToolNames.includes("spawn_subagent") && delegation.guidance) {
       planRequestMessages.push({ role: "system", content: delegation.guidance });
     }
-    const projectHistory = createTerminalCredentialProjection({ events: input.ledger.snapshot()?.events, agentMessages: planRequestMessages });
-    const safeRequestMessages = projectTerminalCredentialModelMessages(planRequestMessages, projectHistory);
-    const unboundedRequestMessages = textEnvelope
-      ? planTextEnvelopeTranscript(safeRequestMessages, planTools, input.context.phaseLanguage, !allowAnswer)
-      : safeRequestMessages;
     const maxOutputTokens = input.compactRecovery
       ? Math.min(budget?.outputBudget ?? PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS, PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS)
       : budget?.outputBudget ?? (submissionStage ? PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS : undefined);
-    let planCompaction = planReadOnlyCompactionByLedger.get(input.ledger);
-    if (!planCompaction) {
-      planCompaction = createReadOnlyHistoryCompactionState();
-      planReadOnlyCompactionByLedger.set(input.ledger, planCompaction);
-    }
-    const requestMessages = budget
-      ? boundReadOnlyHistory(unboundedRequestMessages, {
-          contextLimit: budget.contextLimit,
-          reservedOutputTokens: maxOutputTokens || budget.outputBudget,
-          tools: offeredTools,
-          preserveUserMessages: true,
-          compactSkillGuidance: true,
-          stickyState: planCompaction,
-        })
-      : projectPlanSkillGuidance(referenceDuplicatePlanSourceReceipts(unboundedRequestMessages));
-    const disposition = input.compactRecovery ? "compacted_recovery" : budget ? planCompaction.lastDisposition : undefined;
+    const { requestMessages, disposition, messagesBeforeBudget } = buildPlanRequestHistory({
+      ledger: input.ledger, context: input.context, compactRecovery: input.compactRecovery, maxOutputTokens,
+      messages: planRequestMessages, offeredTools, envelopeTools: textEnvelope ? planTools : undefined, toolRequired: !allowAnswer,
+    });
     const requestMetrics = planRequestMetrics({ messages: requestMessages, tools: offeredTools, responseFormat });
+    // Keep the existing Plan guard on other profiles. Only a capable local
+    // adapter can negotiate a strength-aware retry. Interviews own their tools.
+    const skipGuard = !!input.customTools || config.activeProfile === "local" &&
+      (config.adaptiveReasoningRecovery === false || requestSettings.reasoningRequest === "off" ||
+        recovery.manual && !recovery.enabled);
+    const resolveReasoningOnlyTimeoutMs = !skipGuard && recovery.enabled
+      ? (queued = false) => deriveRuntimeV2ReasoningOnlyTimeoutMs({
+          isLocal: true, effort: retryEffort ?? recovery.effort,
+          activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(config) + Number(queued)),
+          estimatedInputTokens: requestMetrics.estimatedInputTokens, contextLimit: budget?.contextLimit,
+          remainingDeadlineMs: Math.max(1, input.deadlineAt - Date.now()),
+          reserveRetry: recovery.manual && !input.compactRecovery && !input.submissionRepairPending,
+        })
+      : undefined;
+    const reasoningOnlyTimeoutMs = skipGuard ? undefined
+      : resolveReasoningOnlyTimeoutMs?.(true) ?? RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS;
     const requestTokenBudget = Math.max(2_048, requestMetrics.estimatedInputTokens + (maxOutputTokens || 4_096));
     activity.setContext(buildCapsuleModelActivityContext({
       aggregate: input.ledger.snapshot(),
@@ -302,13 +303,15 @@ export async function requestPlanModel(input: {
       adapterNativeToolRoundTrip:
         adapterCapabilities.nativeToolRoundTrip,
       repairReasoningDisabled,
+      ...(requestSettings.localReasoningMode && { localReasoningMode: requestSettings.localReasoningMode }),
+      ...(requestSettings.localReasoningEffort && { localReasoningEffort: requestSettings.localReasoningEffort }),
       offeredToolCount: offeredTools.length,
       offeredToolNames: offeredTools.map((tool) => tool.function.name),
       editorObservationTools: offeredTools.map(tool => tool.function.name).filter(name => RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name)),
       projectBaselineFingerprint: input.context.projectBaselineContext?.fingerprints.overall || null,
       catalogToolNames: advertisedToolNames,
       promptMessageCount: requestMessages.length,
-      messagesBeforeBudget: unboundedRequestMessages.length,
+      messagesBeforeBudget,
       ...requestMetrics,
       laneTokenBudget: requestTokenBudget,
       contextLimit: budget?.contextLimit ?? null,
@@ -348,8 +351,11 @@ export async function requestPlanModel(input: {
       responseFormat,
       ...(!useJsonObject && jsonObjectFallbackInstruction ? { jsonObjectFallbackInstruction } : {}),
       reasoningOnlyTimeoutMs,
+      resolveReasoningOnlyTimeoutMs,
       transport,
       allowPublicText: !structuredResponse && !textEnvelope && !input.submissionRepairPending,
+      showLocalReasoningDetails: config.activeProfile === "local"
+        ? () => input.get().config.showLocalReasoningDetails === true : undefined,
       onPublicText: (text) => {
         const publicText = !hasRuntimeV2ToolMarkup(text) &&
           shouldPublishPublicCommentary(text, input.context.phaseLanguage).allow
@@ -513,6 +519,7 @@ export async function requestPlanModel(input: {
     }
     return {
       ...admitted,
+      ...(result.clientStopReason === "reasoning_only_timeout" && { reasoningTimedOut: true }),
       advertisedToolNames,
       transport,
       ...(unexpectedToolNames.length > 0 || argumentViolation ? { rejectedAdmission: true, unexpectedToolNames } : {}),

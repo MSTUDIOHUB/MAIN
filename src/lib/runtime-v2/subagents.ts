@@ -241,14 +241,17 @@ export function runtimeV2SubagentFailureSummary(input: {
   if (input.canceled) {
     return `子任务已因父任务取消而停止；未形成带来源的可核验结论。${retained}`;
   }
-  if (input.reasonCode === "reasoning_timeout") {
+  if (input.reasonCode === "reasoning_timeout" || input.reasonCode === "reasoning_repetition") {
+    const repeated = input.reasonCode === "reasoning_repetition";
     if (input.language === "en") {
       const count = input.evidence.length;
       const kept = count
         ? `MAIN retained ${count} ${count === 1 ? "piece" : "pieces"} of evidence${targets.length ? ` from ${targets.join(", ")}` : ""}.`
         : "No evidence was retained.";
+      if (repeated) return `The subagent repeated its reasoning without returning an action or conclusion. ${kept}`;
       return `The subagent timed out during internal reasoning before returning an action or conclusion. ${kept}`;
     }
+    if (repeated) return `子任务重复推理，未能提交有效动作或结论，已停止重试。${retained}`;
     return `子任务在给出有效动作或结论前思考超时，请求已被中止。${retained}`;
   }
   if (input.reasonCode === "output_truncated") {

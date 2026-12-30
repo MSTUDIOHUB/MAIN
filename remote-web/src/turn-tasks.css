@@ -1,8 +1,6 @@
 @import "../../src/components/TurnTaskProgress.css";
-/* The web bundle has no Tailwind. Scope the desktop card's layout to the
-   transcript and follow the ChatArea gutter at the current column width. */
+/* The web bundle has no Tailwind. Match the full-width desktop turn cards. */
 .timeline .turn-tasks {
-  margin-inline-start: var(--agent-offset);
   container-type: inline-size;
   font-variant-numeric: tabular-nums;
   color: var(--surface-text);

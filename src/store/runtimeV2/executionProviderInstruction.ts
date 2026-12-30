@@ -68,6 +68,8 @@ export function providerModeInstruction(
     readonly workspaceChange?: "pending" | "started";
     readonly investigationOnly?: boolean;
     readonly hasContractTool?: boolean;
+    readonly hasChecklistTool?: boolean;
+    readonly checklistGuidance?: string;
     readonly commandOperation?: boolean;
     readonly priorActionBlocked?: boolean;
     readonly milestoneProgressDue?: boolean;
@@ -184,16 +186,25 @@ export function providerModeInstruction(
   const delegationSourceTargets = Array.isArray(command.payload.delegationSourceTargets)
     ? command.payload.delegationSourceTargets.filter(item =>
       item.parentOnly || suggestInvestigation && !visiblePaths.has(item.path)) : [];
+  const explainScope = command.payload.explainImplementationScope && command.payload.automaticDelegation &&
+    toolSurface.hasContractTool && toolSurface.hasMutation && !toolSurface.investigationOnly &&
+    toolSurface.workspaceChange === "pending" && !toolSurface.executionContract && mode === "execute" &&
+    remainingSubagentCapacity > 0 && !command.payload.recoveryPressure;
+  const readyChecklist = command.payload.implementationScopeStage === "checklist";
   const collaborationStatus = [
-    command.payload.explainImplementationScope && command.payload.automaticDelegation &&
-      toolSurface.hasContractTool && toolSurface.hasMutation && !toolSurface.investigationOnly &&
-      toolSurface.workspaceChange === "pending" && !toolSurface.executionContract && mode === "execute" &&
-      freeSlots > 0 && !activeSubagentCount && !command.payload.recoveryPressure
-      ? "If the evidence supports independent edits, record the confirmed target groups and checks in record_execution_contract. Bind prerequisite commands to actual receipts in update_tasks. MAIN schedules eligible changes automatically. Reads alone do not identify edit targets."
-    : command.payload.automaticDelegation === true && !command.payload.schedulingExplained &&
+    explainScope ? [
+      readyChecklist
+        ? "The checklist has actionable work. Reuse existing evidence and its dependencies. Avoid relisting inspections."
+        : "Reuse existing evidence. Separate the requested changes from reference files. Investigate only a missing fact that affects the next edit.",
+      !readyChecklist && toolSurface.hasChecklistTool !== false
+        ? "For multi-step work, use update_tasks now with confirmed targets, real prerequisites and checks. Bind command prerequisites to receipts."
+        : "",
+      "If independent edits are confirmed, use record_execution_contract before editing to specify each group's operation, targets, expected result and checks. Keep shared prerequisites with the parent. MAIN schedules eligible changes automatically. For one indivisible change, proceed directly.",
+    ].filter(Boolean).join(" ") : toolSurface.checklistGuidance,
+    !explainScope && command.payload.automaticDelegation === true && !command.payload.schedulingExplained &&
       freeSlots > 0 && !allSubagentsSettled && !activeSubagentCount &&
       !command.payload.recoveryPressure && mode !== "validate"
-      ? "MAIN schedules independent work from update_tasks. Include targets and depends_on when known. Continue your own work."
+      ? "MAIN schedules independent work automatically. Continue your own work."
       : "",
     failedSubagents.length > 0
       ? `Take over any unfinished work still needed: ${failedSubagents.join("; ")}.`
@@ -210,9 +221,12 @@ export function providerModeInstruction(
       ? [
           `Child work is active:\n${runningSubagents.join("\n")}`,
           command.payload.parentTask && (toolSurface.hasWaitSubagents || command.payload.automaticDelegation)
-            ? `Consider ${JSON.stringify(command.payload.parentTask)} if independent and in scope. Reuse existing evidence and avoid duplicating the child's work. ` +
+            ? `Consider ${JSON.stringify(command.payload.parentTask)} if independent and in scope. Reuse existing evidence. Avoid parallel investigation of the child's scope. Read only missing or stale details needed for your next action. ` +
               (toolSurface.hasWaitSubagents ? "If all remaining work depends on the child, you can set no_independent_work=true."
                 : "MAIN collects the results automatically.")
+            : "",
+          Array.isArray(command.payload.deliveredReviewPaths) && command.payload.deliveredReviewPaths.length
+            ? `New review handoff for ${JSON.stringify(command.payload.deliveredReviewPaths)}. Use relevant findings for your next action. Verify any material gaps.`
             : "",
           toolSurface.hasWaitSubagents
             ? "Continue independent work in parallel. Use wait_subagents only when blocked on an active child. Optional read-only work needs exact subagent_ids and the dependent action in dependency." : "",
@@ -279,7 +293,11 @@ export function providerModeInstruction(
       : recoveryPressure.reason === "non_novel_evidence"
         ? toolSurface.validationOutcome ? "" : "Use the results so far. Check the remaining gap before repeating the last action."
         : mode === "validate" && recoveryPressure.reason === "repeated_action_rejected"
-          ? "The repeated action did not run. Use the existing receipt and address any remaining verification gap."
+          ? toolSurface.validationOutcome
+            ? "The repeated action did not run. Checks already cover the current changes. Do not repeat the rejected tool call; report the verified result directly unless a specific requirement remains unmet."
+            : "The repeated action did not run. Use the existing receipt and address any remaining verification gap."
+        : mode === "validate" && recoveryPressure.reason === "tool_execution_failed" && toolSurface.validationOutcome
+          ? "A follow-up tool call failed while checks already cover the current changes. Fix its arguments if needed, or report the verified result directly without repeating the failed call."
         : mode === "validate" || toolSurface.validationCorrectionActive
           ? ""
           : `Previous action made no progress (${String(recoveryPressure.reason || "non_actionable_response")}, attempt ${recoveryOccurrence}, stage ${recoveryStage || "retry"}). Check the latest tool error or file snippet and try a different approach or smaller edit.`

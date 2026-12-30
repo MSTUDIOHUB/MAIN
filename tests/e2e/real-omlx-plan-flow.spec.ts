@@ -13,6 +13,7 @@ import { isWorkspaceMutationToolName } from "../../src/lib/workspaceMutationTool
 import type { TerminalCommandOutput } from "../../src/lib/ipc";
 import {
   normalizeRuntimeV2Checkpoint,
+  runtimeV2InheritedSubagentAdvice,
   validateWorkPlanDraftV1,
 } from "../../src/lib/runtime-v2";
 import {
@@ -2024,7 +2025,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       (parsedBody?.messages as any[] || []).some(message =>
         message.role === "user" && typeof message.content === "string" && message.content.includes(breakoutTask));
     const responseOrigin = replayConfirmation ? "recorded_breakout_confirmation" : "real_omlx";
-    providerWire.push({ at: new Date().toISOString(), streamId, model,
+    providerWire.push({ at: new Date().toISOString(), streamId, model, effort: parsedBody?.reasoning_effort,
       responseOrigin,
       ...(process.env.REAL_OMLX_CODING_BENCHMARK ? {
         isFirstResponse: parsedBody?.max_tokens === 2048 &&
@@ -2102,14 +2103,14 @@ test.beforeEach(async ({ page }, testInfo) => {
         bodyText.includes("src/main.js") &&
         bodyText.includes("start_line")
       );
-    if (
+    if (!sourceNavigationBenchmark && (
       traceThisContext ||
       bodyText.includes("UNCHANGED_SOURCE_COVERAGE_REUSED") ||
       bodyText.includes("UNCHANGED_SOURCE_REPEAT_REJECTED") ||
       bodyText.includes("UNCHANGED_OBSERVATION_REPEAT_REJECTED") ||
       bodyText.includes("REPEATED_ACTION_REJECTED") ||
       bodyText.includes("ACTION_NOT_EXECUTED")
-    ) {
+    )) {
       const messages = Array.isArray(parsedBody?.messages)
         ? parsedBody.messages as Array<Record<string, unknown>>
         : [];
@@ -2241,7 +2242,8 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (done) {
         await finishStreamEvidence(stream, true, null);
         if (chatStreams.get(String(streamId)) === stream) chatStreams.delete(String(streamId));
-        console.log(`[real-omlx-stream] 200 ${stream.url} model=${stream.model} chars=${stream.capture.chars} ${stream.capture.preview.replace(/\s+/g, " ")}`);
+        const preview = sourceNavigationBenchmark ? "" : stream.capture.preview.replace(/\s+/g, " ");
+        console.log(`[real-omlx-stream] 200 ${stream.url} model=${stream.model} chars=${stream.capture.chars} ${preview}`);
         const toolCalls = summarizeRuntimeV2ToolCalls(
           stream.capture.responseText,
         );
@@ -3733,6 +3735,8 @@ for (const model of models) {
   test(`real OMLX source navigation benchmark with ${model}`, async ({ page }, testInfo) => {
     test.skip(!sourceNavigationBenchmark);
     const large = sourceNavigationBenchmark === "large";
+    const checkThinking = process.env.REAL_OMLX_SOURCE_BENCH_XHIGH === "1";
+    if (checkThinking) test.setTimeout(15 * 60_000);
     const requireHandoff = !large && process.env.REAL_OMLX_SOURCE_BENCH_REQUIRE_HANDOFF === "1";
     const prompt = large
       ? "只读检查 src/DispatchTable.ts。第一步用 read_file 查看这个文件，只传 path。定位 ReleasePending，用两句话告诉我它返回的确切标记和源码行号。"
@@ -3742,6 +3746,12 @@ for (const model of models) {
     await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
     await expect.poll(() => page.evaluate(() => !!(window as any).__CODELY_E2E__?.readOnlySnapshot)).toBe(true);
     await page.evaluate((preferSubagents) => (window as any).__CODELY_E2E__.setPreferSubagents(preferSubagents), !large);
+    if (checkThinking) await page.evaluate(async () => {
+      const { useAppStore } = await import("/src/store/useAppStore.ts");
+      useAppStore.getState().setConfig(prev => ({
+        ...prev, local: { ...prev.local, reasoningMode: "on", reasoningEffort: "xhigh" },
+      }));
+    });
     const counters = async () => {
       const status = new URL("/api/status", omlxEndpoint);
       const response = await fetch(status, { headers: { Authorization: `Bearer ${omlxApiKey}` }, signal: AbortSignal.timeout(5_000) });
@@ -3750,17 +3760,65 @@ for (const model of models) {
     const beforeUsage = await counters().catch(() => null);
     await page.getByTestId("composer-textarea").fill(prompt);
     await page.getByTestId("composer-send-button").click();
+    if (checkThinking) {
+      const stats = page.getByTestId("capsule-reasoning-status").first();
+      await expect(stats).toContainText(/\d[\d,]* 字符/, { timeout: 180_000 });
+      const first = await stats.innerText();
+      await expect(stats).not.toHaveText(first);
+      await stats.click();
+      const toggle = page.getByTestId("capsule-reasoning-toggle");
+      const preview = page.getByTestId("capsule-reasoning-preview");
+      await expect(toggle).toHaveAttribute("aria-checked", "false");
+      await expect(preview).toHaveCount(0);
+      await toggle.click();
+      // Assert that the provider supplied content without exporting any of it.
+      await expect.poll(() => preview.evaluate(el => (el.textContent || "").length)).toBeGreaterThan(32);
+      await toggle.click();
+      await expect(preview).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      console.log("[source-navigation-benchmark] live counts and local preview verified");
+    }
+    if (process.env.REAL_OMLX_SOURCE_BENCH_STOP === "1") {
+      // Exercise the real desktop Stop action while a child is still active.
+      const snapshot = () => page.evaluate(() => (window as any).__CODELY_E2E__.readOnlySnapshot());
+      let runId: string;
+      await expect.poll(async () => {
+        const { aggregate } = await snapshot();
+        if (aggregate?.terminalOutcome) throw new Error("Turn ended before an active child could be stopped");
+        runId = aggregate?.run?.identity?.runId;
+        return aggregate?.subagents.some((job: any) => job.status === "running");
+      }, { timeout: 240_000, intervals: [100] }).toBe(true);
+      const start = Date.now();
+      await page.getByTestId("composer-stop-button").click();
+      await expect.poll(async () => {
+        const { aggregate, isGenerating, agentStatus } = await snapshot();
+        return aggregate?.run?.identity?.runId === runId && aggregate.terminalOutcome?.resultKind === "canceled" &&
+          !isGenerating && agentStatus === "idle";
+      }, { timeout: 30_000, intervals: [100] }).toBe(true);
+      await expect(page.getByTestId("capsule-reasoning-status")).toHaveCount(0);
+      const { aggregate } = await snapshot();
+      const stopped = { model, outcome: aggregate.terminalOutcome.resultKind, stopMs: Date.now() - start,
+        children: aggregate.subagents.map((job: any) => job.status),
+        terminalEvents: aggregate.events.filter((e: any) => e.type === "turn.completed").length };
+      await fs.writeFile(testInfo.outputPath("source-navigation-stop.json"), JSON.stringify(stopped, null, 2));
+      console.log(`[source-navigation-benchmark] ${JSON.stringify(stopped)}`);
+      expect(stopped.terminalEvents).toBe(1);
+      expect(stopped.children).toContain("canceled");
+      expect(stopped.children).not.toContain("running");
+      expect(stopped.children).not.toContain("queued");
+      return;
+    }
     let observed: any;
     await expect.poll(async () => {
       observed = await page.evaluate(() => (window as any).__CODELY_E2E__.readOnlySnapshot());
       return observed.aggregate?.terminalOutcome?.resultKind && !observed.isGenerating;
-    }, { timeout: 420_000, intervals: [250, 500, 1000] }).toBe(true);
+    }, { timeout: checkThinking ? 840_000 : 420_000, intervals: [250, 500, 1000] }).toBe(true);
     const aggregate = observed.aggregate;
     const final = aggregate.events.findLast((event: any) => event.type === "run.completed")?.finalProjection?.markdown ||
       aggregate.terminalOutcome?.finalMarkdown || "";
     const files = aggregate.events.filter((event: any) => event.type === "tool.completed" && typeof event.modelContent === "string");
     const sourceChars = files.reduce((sum: number, event: any) => sum + Number(/\nreturnedChars: (\d+)/.exec(event.modelContent)?.[1] ?? 0), 0);
-    const wire = (page as any).__realOmlxProviderWire as Array<{ usage?: Record<string, number> | null }>;
+    const wire = (page as any).__realOmlxProviderWire as Array<{ usage?: Record<string, number> | null; effort?: string; tools: string[] }>;
     const providerUsage = summarizeBenchmarkUsage(wire.map((entry) => entry.usage || {}));
     const afterUsage = await counters().catch(() => null);
     if (beforeUsage && afterUsage && afterUsage.total_requests - beforeUsage.total_requests === wire.length) {
@@ -3769,13 +3827,38 @@ for (const model of models) {
       providerUsage.outputTokens ??= afterUsage.total_completion_tokens - beforeUsage.total_completion_tokens;
       providerUsage.uncachedInputTokens ??= providerUsage.inputTokens - providerUsage.cachedInputTokens;
     }
+    const deliveries = aggregate.events.filter((e: any) => e.type === "subagent.handoff_delivered");
+    const adviceOnly = deliveries.filter((delivery: any) => {
+      if (delivery.evidenceIds.length) return false;
+      const job = aggregate.subagents.find((job: any) => job.id === delivery.jobId);
+      const completion = aggregate.events.find((e: any) =>
+        e.type === "subagent.completed" && e.jobId === delivery.jobId && e.sequence < delivery.sequence);
+      return job && completion && runtimeV2InheritedSubagentAdvice(aggregate, job, completion).length > 0;
+    });
     const report = { fixture: sourceNavigationBenchmark, model, outcome: aggregate.terminalOutcome.resultKind,
+      strategy: aggregate.strategy, requestedReviewer: requireHandoff, subagentRequirement: aggregate.subagentRequirement,
       providerUsage, providerRequests: wire.length, sourceChars,
       sourceWindows: files.filter((event: any) => event.modelContent.includes("READ_FILE_RESULT")).length,
       navigationReceipts: files.filter((event: any) => event.modelContent.includes('"type":"workspace.source_navigation"')).length,
       childReports: aggregate.subagents.filter((job: any) => job.status === "completed").length,
-      sourceBackedDelegations: aggregate.events.filter((event: any) => event.type === "command.scheduled" &&
-        event.command.kind === "schedule_subagents" && Array.isArray(event.command.payload.optionalSourceVersions)).length,
+      xhighRequests: wire.filter(w => w.effort === "xhigh").length,
+      toolRequestsWithoutXhigh: wire.filter(w => w.tools.length && w.effort !== "xhigh").length,
+      reviewTargets: aggregate.subagents.flatMap((job: any) => job.allowedPaths),
+      checklistBeforeReads: aggregate.events.find((e: any) => e.type === "command.scheduled" &&
+        e.command.kind === "execute_tool")?.command.payload.toolName === "update_tasks",
+      handoffsDelivered: deliveries.length,
+      inheritedAdviceReports: adviceOnly.length,
+      handoffsApplied: aggregate.events.filter((e: any) => e.type === "subagent.handoff_applied").length,
+      automaticReviews: aggregate.events.filter((event: any) => event.type === "command.scheduled" &&
+        event.command.kind === "schedule_subagents" && event.command.payload.automaticReviewKey &&
+        event.command.payload.reviewVersions?.length > 0).length,
+      sourceBackedDelegations: aggregate.events.filter((event: any) => {
+        if (event.type !== "command.scheduled" || event.command.kind !== "schedule_subagents") return false;
+        // Model proposals and automatic scheduled reviews carry versions in different fields.
+        const { optionalSourceVersions, automaticReviewKey, reviewVersions } = event.command.payload;
+        const versions = automaticReviewKey ? reviewVersions : optionalSourceVersions;
+        return Array.isArray(versions) && versions.length > 0 && versions.every(v => v.path && v.version);
+      }).length,
       quality: large ? /BENCH-NAV-742/.test(final) && /\bL?1261\b/.test(final)
         : /Runtime\.cs/.test(final) && /Store\.cs/.test(final) && /(?:除零|除以\s*0|DivideByZero)/i.test(final) && /(?:越界|out of bounds|IndexOutOfRange)/i.test(final),
     };
@@ -3783,10 +3866,21 @@ for (const model of models) {
     console.log(`[source-navigation-benchmark] ${JSON.stringify(report)}`);
     expect(report.outcome).toBe("success");
     expect(report.quality).toBe(true);
-    if (requireHandoff) {
+    if (checkThinking) {
+      expect(report.xhighRequests).toBeGreaterThan(0);
+      expect(report.toolRequestsWithoutXhigh).toBe(0);
+      expect(report.strategy).toBe("analyze");
+    }
+    if (requireHandoff || (checkThinking && !large)) {
       expect(aggregate.subagentRequirement).toBe("optional");
       expect(report.sourceBackedDelegations).toBeGreaterThan(0);
       expect(report.childReports).toBeGreaterThan(0);
+      expect(report.handoffsDelivered).toBeGreaterThan(0);
+      // A report based solely on inherited source is a valid advisory
+      // handoff. It supplies no new evidence IDs that could be cited.
+      for (const delivery of deliveries) {
+        if (!delivery.evidenceIds.length) expect(adviceOnly.includes(delivery)).toBe(true);
+      }
     }
   });
 

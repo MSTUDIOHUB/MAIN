@@ -738,6 +738,24 @@ export function tryTransition(
         disposition: "applied",
         state: append(state, event, {
           phase: "completed",
+          // Stop takes over the checkpoint, so the old scheduler cannot close
+          // its children. Derive their terminal state from the same durable
+          // event on live publication and cold replay, without spending more
+          // terminal event slots or manufacturing a successful child receipt.
+          ...(wasAborted && state.subagents.length > 0 && {
+            subagents: state.subagents.map(job => {
+              if (job.parentRunId !== run.identity.runId || (job.status !== "running" && job.status !== "queued")) return job;
+              // A writer whose join began may already have changed files.
+              // Preserve uncertainty just as on interrupted scheduler recovery.
+              const uncertainWrite = job.accessMode === "write" && state.events.some(item =>
+                item.type === "command.scheduled" && item.command.kind === "join_subagents" &&
+                isSameRun(item.command.run, run.identity) && !item.command.payload.deferredJobIds &&
+                !item.command.payload.optionalJoinRejected && Array.isArray(item.command.payload.jobIds) &&
+                item.command.payload.jobIds.includes(job.id));
+              return { ...job, status: uncertainWrite ? "failed" as const : "canceled" as const,
+                closedAt: job.closedAt ?? event.at };
+            }),
+          }),
           run: {
             ...run,
             phase: "completed",

@@ -4,8 +4,26 @@ import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import { sameRuntimeV2File } from "./fileIdentity";
 import { latestTurnTaskReceipt, type RuntimeV2TurnTaskItem } from "./turnTaskReceipt";
-import { taskSourceIndex } from "./turnTaskTargets";
+import { taskSourceIndex, type TaskSourceIndex } from "./turnTaskTargets";
 import { userWriteDirectoryRejection } from "./userWriteDirectory";
+
+/** Only named, current source files can be reviewed. Keep the first
+ * branch local and split at the first differing path component. */
+export function sharedInspectionGroups(inputs: readonly RuntimeV2TurnTaskItem[], sources: TaskSourceIndex) {
+  const paths = [...new Set(inputs.flatMap(task => task.targets ?? []))]
+    .filter(path => sources.currentRunReads.has(path));
+  const parts = paths.map(path => path.split("/"));
+  const depth = parts[0]?.findIndex((name, index) => parts.some(part => part[index] !== name));
+  if (depth === undefined || depth < 0) return [];
+  const groups = new Map<string, string[]>();
+  for (const [i, path] of paths.entries()) {
+    const root = parts[i]!.slice(0, depth + 1).join("/");
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root)!.push(path);
+  }
+  const goal = inputs.map(task => task.title).join(", ");
+  return [...groups].map(([root, files]) => ({ title: `Review ${root} for ${goal}`, files }));
+}
 
 /** A local inspection can narrow the choices for the following change. It
  * never proves that any of its files need editing. */

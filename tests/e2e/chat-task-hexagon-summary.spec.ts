@@ -86,6 +86,12 @@ test("ChatArea folds process & updates, keeps hexagon tasks above full conclusio
   expect(archiveBox).not.toBeNull();
   expect(taskBox).not.toBeNull();
   expect(finalBox).not.toBeNull();
+  const headerBox = await turn3.getByTestId("turn-state-anchor").boundingBox();
+  expect(headerBox).not.toBeNull();
+  for (const box of [archiveBox!, taskBox!]) {
+    expect(box.x).toBeCloseTo(headerBox!.x, 0);
+    expect(box.x + box.width).toBeCloseTo(headerBox!.x + headerBox!.width, 0);
+  }
   expect(archiveBox!.y + archiveBox!.height).toBeLessThanOrEqual(taskBox!.y + 2);
   expect(taskBox!.y + taskBox!.height).toBeLessThanOrEqual(finalBox!.y + 2);
 

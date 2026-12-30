@@ -189,7 +189,8 @@ export function evaluateCanvas(board: CanvasBoard, previous?: ReadonlyMap<string
   const pending = new Map<string, number>();
   const frames = new Map<string, LocalFrame>();
   for (const { source, target, targetHandle } of board.edges) {
-    if (!targetHandle || !local.has(source) || !local.has(target)) continue;
+    if ((targetHandle !== "left" && targetHandle !== "right" && targetHandle !== "value")
+      || !local.has(source) || !local.has(target)) continue;
     const slots = incoming.get(target) ?? new Map<InputPort, string>();
     slots.set(targetHandle, source);
     incoming.set(target, slots);
