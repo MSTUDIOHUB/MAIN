@@ -14,6 +14,8 @@ const RECOVERY_HOLD_MS = 16_000;
 const RECOVERY_HEALTHY_SAMPLES = 8;
 const STAGGER_ADMISSION_MS = 200;
 const BURST_HEALTH_TTL_MS = 30_000;
+const HEALTHY_MEMORY_SAMPLE_SUMMARY_INTERVAL_MS = 30_000;
+const HEALTHY_MEMORY_SAMPLE_SUMMARY_EVERY = 20;
 // Capability discovery is deliberately provider-neutral. Unknown lanes begin
 // with one established request plus one empirical overlap probe, then expand to
 // memory-estimated concurrency once real first chunks overlap. Local lanes
@@ -79,6 +81,15 @@ interface ModelLaneState {
   drainRequested: boolean;
   safeSubagentOverlapSamples: number;
   lastSafeSubagentOverlapAt: number;
+  lastLoggedMemorySample: {
+    phase: "admission" | "overlap";
+    action: "sample" | "hold" | "step_down" | "degrade";
+    pressureLevel: string;
+    pressureReducedLimit: number | null;
+    at: number;
+  } | null;
+  suppressedHealthyMemorySamples: number;
+  suppressedHealthyMinAvailableBytes: number | null;
   lastQueueReason:
     | "lane_full"
     | "waiting_for_parent"
@@ -500,14 +511,30 @@ async function sampleLaneMemory(
       state.safeSubagentOverlapSamples = 0;
       state.lastSafeSubagentOverlapAt = 0;
     }
-    const shouldLog = phase === "admission" || action !== "sample" ||
-      state.overlapSampleCount === 1 || state.overlapSampleCount % 15 === 0;
-    if (shouldLog) {
+    const pressureLevel = level ?? "unknown";
+    const prev = state.lastLoggedMemorySample;
+    const abnormal = action !== "sample" || pressureLevel === "warning" || pressureLevel === "critical";
+    const transitioned = !prev ||
+      prev.action !== action ||
+      prev.pressureLevel !== pressureLevel ||
+      prev.pressureReducedLimit !== state.pressureReducedLimit ||
+      (phase === "overlap" && state.overlapSampleCount === 1);
+    const periodicSummary = !abnormal && !transitioned && prev !== null && (
+      (now - prev.at >= HEALTHY_MEMORY_SAMPLE_SUMMARY_INTERVAL_MS && state.suppressedHealthyMemorySamples > 0) ||
+      state.suppressedHealthyMemorySamples >= HEALTHY_MEMORY_SAMPLE_SUMMARY_EVERY
+    );
+    const shouldLog = abnormal || transitioned || periodicSummary;
+    if (!shouldLog) {
+      state.suppressedHealthyMemorySamples += 1;
+      state.suppressedHealthyMinAvailableBytes = state.suppressedHealthyMinAvailableBytes === null
+        ? memory.available_bytes
+        : Math.min(state.suppressedHealthyMinAvailableBytes, memory.available_bytes);
+    } else {
       const owner = candidate || state.active[0];
       owner?.onDebugEvent?.("memory_pressure_sample", {
         laneKey: state.laneKey,
         phase,
-        pressureLevel: level ?? "unknown",
+        pressureLevel,
         measuredStreamBytes: state.streamMeasurement?.bytes ?? null,
         availableBytes: memory.available_bytes,
         totalBytes: memory.total_bytes,
@@ -525,6 +552,12 @@ async function sampleLaneMemory(
         safeSubagentOverlapSamples: state.safeSubagentOverlapSamples,
         stableSubagentOverlap,
         action,
+        ...(state.suppressedHealthyMemorySamples > 0
+          ? {
+              suppressedHealthySamples: state.suppressedHealthyMemorySamples,
+              suppressedMinAvailableBytes: state.suppressedHealthyMinAvailableBytes,
+            }
+          : {}),
         activeRequests: state.active.map((entry) => ({
           requestId: entry.id,
           agentKind: entry.agentKind,
@@ -532,6 +565,15 @@ async function sampleLaneMemory(
           firstTokenSeen: entry.firstTokenSeen,
         })),
       });
+      state.suppressedHealthyMemorySamples = 0;
+      state.suppressedHealthyMinAvailableBytes = null;
+      state.lastLoggedMemorySample = {
+        phase,
+        action,
+        pressureLevel,
+        pressureReducedLimit: state.pressureReducedLimit,
+        at: now,
+      };
     }
     if (action === "degrade") {
       degradeLane(state, "critical memory threshold", "memory", { lockToOne: false });
@@ -565,7 +607,15 @@ function stopMonitorIfIdle(state: ModelLaneState): void {
     baselineAvailableBytes: state.overlapBaselineAvailableBytes,
     maxObservedDropBytes: state.maxObservedOverlapDropBytes,
     remainingActiveRequests: state.active.length,
+    ...(state.suppressedHealthyMemorySamples > 0
+      ? {
+          suppressedHealthySamples: state.suppressedHealthyMemorySamples,
+          suppressedMinAvailableBytes: state.suppressedHealthyMinAvailableBytes,
+        }
+      : {}),
   });
+  state.suppressedHealthyMemorySamples = 0;
+  state.suppressedHealthyMinAvailableBytes = null;
   state.lowMemorySamples = 0;
   state.overlapBaselineAvailableBytes = null;
   state.overlapStartedAt = null;
@@ -904,6 +954,9 @@ export async function acquireModelLane(input: {
     drainRequested: false,
     safeSubagentOverlapSamples: 0,
     lastSafeSubagentOverlapAt: 0,
+    lastLoggedMemorySample: null,
+    suppressedHealthyMemorySamples: 0,
+    suppressedHealthyMinAvailableBytes: null,
     lastQueueReason: null,
   };
   state.local = local;

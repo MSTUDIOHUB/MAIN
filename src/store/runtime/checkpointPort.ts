@@ -86,7 +86,13 @@ function requiresImmediateDurableFlush(
 ): boolean {
   if (hasGuidancePatch) return true;
   if (event.type === "subagent.telemetry") return false;
-  if (event.type === "projection.published" && event.audience !== "final") return false;
+  if (
+    event.type === "projection.published" &&
+    event.audience !== "final" &&
+    !event.dispatchCommandKey
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -285,9 +291,15 @@ export function createRuntimeV2CheckpointPort(
         }
         const elapsedMs = Date.now() - startedAt;
         // Fast routine projections have no lifecycle or tool effects. Keep
-        // slow commits and final receipts after durable publication, regardless
-        // of what the presentation port records separately for display.
-        if (event.type === "projection.published" && event.audience !== "final" && elapsedMs < RUNTIME_V2_SLOW_CHECKPOINT_MS) {
+        // dispatch fences, slow commits, and final receipts after durable
+        // publication, regardless of what the presentation port records
+        // separately for display.
+        if (
+          event.type === "projection.published" &&
+          event.audience !== "final" &&
+          !event.dispatchCommandKey &&
+          elapsedMs < RUNTIME_V2_SLOW_CHECKPOINT_MS
+        ) {
           return { disposition: "committed" as const, checkpoint: appended.checkpoint };
         }
         input.logStoreEvent("runtime_v2_ledger_committed", {
@@ -299,13 +311,19 @@ export function createRuntimeV2CheckpointPort(
           elapsedMs,
           preparationElapsedMs,
           commandKey: event.type === "command.scheduled" ? event.command.idempotencyKey
+            : event.type === "projection.published" && event.dispatchCommandKey ? event.dispatchCommandKey
             : "idempotencyKey" in event ? event.idempotencyKey : undefined,
-          sideEffectFence: event.type === "command.scheduled",
+          sideEffectFence: event.type === "command.scheduled" ||
+            (event.type === "projection.published" && Boolean(event.dispatchCommandKey)),
           ...(event.type === "command.scheduled"
             ? { commandKind: event.command.kind }
             : {}),
           ...(event.type === "projection.published"
-            ? { audience: event.audience, projectionId: event.projectionId }
+            ? {
+                audience: event.audience,
+                projectionId: event.projectionId,
+                ...(event.dispatchCommandKey ? { dispatchCommandKey: event.dispatchCommandKey } : {}),
+              }
             : {}),
           ...(event.type === "run.completed" || event.type === "turn.completed"
             ? { resultKind: event.outcome.resultKind }

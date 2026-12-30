@@ -258,6 +258,11 @@ export interface ToolExecutionOptions {
   unityConsoleRepairScope?: true;
   unityConsoleSignal?: AbortSignal;
   isUnityOfficialMcpEnabled?: () => boolean;
+  assertMcpDispatchAllowed?: (target: {
+    readonly serverUrl: string;
+    readonly toolName: string;
+    readonly entry?: import("./toolCatalog").ToolCatalogEntry;
+  }) => void;
   networkRead?: import("./networkRead").NetworkReadPolicy;
   webSearchSignal?: AbortSignal;
   webSearchTimeoutMs?: number;
@@ -357,6 +362,11 @@ export async function executeTool(
         const official = options.workspaceMcpSnapshot?.unityOfficialMcp;
         if (!official || official.workspace !== normalizeMcpWorkspace(workspace)) throw new Error("UNITY_OFFICIAL_MCP_SCOPE_MISMATCH");
         if (options.isUnityOfficialMcpEnabled?.() === false) throw new Error("UNITY_OFFICIAL_MCP_DISABLED");
+        options.assertMcpDispatchAllowed?.({
+          serverUrl: resolution.entry.serverUrl,
+          toolName: resolution.entry.executionName,
+          entry: resolution.entry,
+        });
         return executeUnityOfficialMcp(official, origin.remoteName, args,
           options.unityConsoleSignal ?? new AbortController().signal);
       }
@@ -368,6 +378,13 @@ export async function executeTool(
         resolution.entry.executionName,
         args,
         binding,
+        options.assertMcpDispatchAllowed
+          ? () => options.assertMcpDispatchAllowed!({
+              serverUrl: resolution.entry.serverUrl!,
+              toolName: resolution.entry.executionName,
+              entry: resolution.entry,
+            })
+          : undefined,
       );
     }
     if (resolution.entry.source === "skill") {
@@ -398,7 +415,23 @@ export async function executeTool(
   }
 
   if (executionName === "unity_mcp_scene" || executionName === "unity_mcp_console") {
-    return executeUnityMcpObservation({ snapshot: options.workspaceMcpSnapshot, workspace, name: executionName, args, repairScope: options.unityConsoleRepairScope });
+    return executeUnityMcpObservation({
+      snapshot: options.workspaceMcpSnapshot,
+      workspace,
+      name: executionName,
+      args,
+      repairScope: options.unityConsoleRepairScope,
+      assertDispatchAllowed: options.assertMcpDispatchAllowed
+        ? ({ serverUrl, toolName: remoteToolName }) => {
+            const resolved = options.toolCatalog?.lookup(name);
+            options.assertMcpDispatchAllowed!({
+              serverUrl,
+              toolName: remoteToolName,
+              entry: resolved?.status === "resolved" ? resolved.entry : undefined,
+            });
+          }
+        : undefined,
+    });
   }
   if (executionName === UNITY_OFFICIAL_MCP_CONSOLE_TOOL) {
     const binding = workspaceUnityOfficialConsoleBinding(options.workspaceMcpSnapshot);
@@ -406,6 +439,7 @@ export async function executeTool(
       throw new Error("UNITY_OFFICIAL_MCP_SCOPE_MISMATCH");
     }
     if (options.isUnityOfficialMcpEnabled?.() === false) throw new Error("UNITY_OFFICIAL_MCP_DISABLED");
+    options.assertMcpDispatchAllowed?.({ serverUrl: "stdio:unity-official-mcp", toolName: "console" });
     return executeUnityOfficialMcpConsole(binding, options.unityConsoleSignal ?? new AbortController().signal);
   }
   if (executionName === UNITY_CLI_CONSOLE_TOOL) {
@@ -453,7 +487,15 @@ export async function executeTool(
     if (!serverUrl) {
       throw new Error(`MCP server URL not found for tool "${name}". The server may have been disconnected.`);
     }
-    return await executeMcpTool(serverUrl, name, args);
+    return await executeMcpTool(
+      serverUrl,
+      name,
+      args,
+      undefined,
+      options.assertMcpDispatchAllowed
+        ? () => options.assertMcpDispatchAllowed!({ serverUrl, toolName: name })
+        : undefined,
+    );
   }
 
   name = executionName;

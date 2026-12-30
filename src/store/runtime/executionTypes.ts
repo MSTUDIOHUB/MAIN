@@ -20,6 +20,14 @@ import type { RuntimeV2SubmissionContext } from "./submissionContext";
 export type StoreGet = () => any;
 export type StoreSet = (patchOrUpdater: any) => void;
 
+export interface RuntimeV2McpServerIdentity {
+  readonly name: string;
+  readonly type: import("../../lib/mcpClient").MCPServer["type"];
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly cwd?: string;
+}
+
 export interface RuntimeV2ExecutionAuthorization {
   readonly toolDefinitions: readonly ToolDefinition[];
   readonly toolCatalog: ToolCatalog;
@@ -27,6 +35,9 @@ export interface RuntimeV2ExecutionAuthorization {
   readonly policy: ToolPermissionPolicy;
   /** Deterministic MCP schema-budget policy captured with the Turn catalog. */
   readonly mcpRouting: McpRoutingConfig;
+  readonly initialMcpServersByUrl?: ReadonlyMap<string, RuntimeV2McpServerIdentity>;
+  readonly initialStoreMcpServersByUrl?: ReadonlyMap<string, RuntimeV2McpServerIdentity>;
+  readonly hasWorkspaceMcpSnapshot?: boolean;
 }
 
 export interface RuntimeV2ChildResult {

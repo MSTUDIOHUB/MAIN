@@ -145,6 +145,12 @@ export async function executePlanProviderStream(input: {
                     streamId = undefined;
                     promptProgress = undefined;
                     streamedText = "";
+                    input.logStoreEvent("runtime_v2_provider_request_timing", {
+                      ...input.requestTrace,
+                      stage: "dispatched",
+                      attempt: dispatch === 1 ? "initial" : "transport_retry",
+                      dispatchCount: dispatch,
+                    });
                     const onDecodedOutput = observer.onRequestDispatched();
                     return () => {
                       if (dispatchCount !== dispatch) return;

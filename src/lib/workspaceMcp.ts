@@ -292,6 +292,7 @@ export async function executeUnityMcpObservation(input: {
   name: string;
   args: Record<string, unknown>;
   repairScope?: true;
+  assertDispatchAllowed?: (target: { readonly serverUrl: string; readonly toolName: string }) => void;
 }): Promise<string> {
   const entry = editorObservationBinding(input.snapshot, input.name);
   if (!entry || input.snapshot?.workspace !== normalizeMcpWorkspace(input.workspace) || Object.keys(input.args).length) {
@@ -302,7 +303,10 @@ export async function executeUnityMcpObservation(input: {
     observation.remoteName === "read_console"
       ? input.repairScope ? UNITY_MCP_REPAIR_CONSOLE_ARGS : UNITY_MCP_CONSOLE_ARGS
       : { action: observation.action },
-    binding);
+    binding,
+    input.assertDispatchAllowed
+      ? () => input.assertDispatchAllowed!({ serverUrl: binding.serverUrl, toolName: observation.remoteName })
+      : undefined);
 }
 
 export function normalizeMcpWorkspace(workspace: string): string {

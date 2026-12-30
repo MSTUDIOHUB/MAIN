@@ -9,7 +9,7 @@ import { useStaticCSharpCompiler } from "../../lib/runtime/csharpCompilation";
 import { checkCSharp, CSHARP_TIMEOUT_MS } from "./executionCSharpCompilation";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { authorizeToolForCurrentTurn } from "./executionAuthorization";
-import { authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
+import { assertRuntimeV2McpDispatchAllowed, authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2ToolWithDeadline } from "./executionToolDeadline";
 import { observeBoundUnityMcpDiagnostics } from "./executionUnityMcpDiagnostics";
@@ -44,6 +44,16 @@ export async function confirmRuntimeV2BoundUnityConsole(
         workspaceMcpSnapshot: snapshot,
         unityConsoleSignal: probeSignal,
         isUnityOfficialMcpEnabled: () => ports.get().config.unityOfficialMcpEnabled === true,
+        assertMcpDispatchAllowed: ({ serverUrl, toolName: mcpToolName, entry }) =>
+          assertRuntimeV2McpDispatchAllowed({
+            state: ports.get(),
+            authorization: authorizationFor(ports),
+            serverUrl,
+            toolName: mcpToolName,
+            entry,
+            signal: probeSignal,
+            workspaceMcpSnapshot: snapshot,
+          }),
         skipSessionToolUnlock: true,
       });
       probeSignal.throwIfAborted();

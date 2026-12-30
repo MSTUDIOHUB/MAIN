@@ -43,6 +43,7 @@ import { approvedPlanMutationPostImages, validateRuntimeV2MutationLease } from "
 import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 import { RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME } from "./executionContract";
 import {
+  assertRuntimeV2McpDispatchAllowed,
   authorizationFor,
   isolatedRequestForReview,
   runtimeV2ToolCapabilityRestriction,
@@ -397,6 +398,25 @@ export async function authorizeToolForCurrentTurn(
       reason: `工具 ${name} 的 ${risk} 权限已被当前策略禁用。`,
       allowExternalLocalRead: false,
     };
+  }
+  if (catalogResolution.entry.source === "mcp" && catalogResolution.entry.serverUrl) {
+    try {
+      assertRuntimeV2McpDispatchAllowed({
+        state,
+        authorization,
+        serverUrl: catalogResolution.entry.serverUrl,
+        toolName: catalogResolution.entry.executionName,
+        entry: catalogResolution.entry,
+        risk,
+        workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
+      });
+    } catch (error) {
+      return {
+        allowed: false,
+        reason: error instanceof Error ? error.message : String(error),
+        allowExternalLocalRead: false,
+      };
+    }
   }
   if (exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL && Object.keys(args).length) {
     return { allowed: false, reason: "The Unity Official MCP setting takes no arguments.", allowExternalLocalRead: false };

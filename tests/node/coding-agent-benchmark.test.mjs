@@ -122,3 +122,56 @@ test("Twinny archive fixture replays before bytes into a distinct workspace and 
   await fs.writeFile(file, "newer\n");
   await assert.rejects(prepareTwinnyBenchmarkFixture(archive, parent), /changed/);
 });
+
+test("MAIN benchmark captures subagent-committed mutations, whole-task usage, and Plan dispatch timing", () => {
+  const parentRunId = "run-parent-bench";
+  const childRunId = `${parentRunId}:child:job-1`;
+  const events = [
+    [1000, "execute_admitted", { runId: parentRunId }],
+    [1001, "provider_request_opened", { runId: parentRunId, commandKey: "p1" }],
+    [1001.1, "provider_request_timing", { runId: parentRunId, commandKey: "p1", stage: "dispatched" }],
+    [1002, "provider_context_audit_settled", { runId: parentRunId, commandKey: "p1", inputTokens: 1000, cachedInputTokens: 800, outputTokens: 50 }],
+    [1003, "provider_context_audit", { runId: childRunId, parentRunId, commandKey: "c1" }],
+    [1004, "provider_context_audit_settled", { runId: childRunId, parentRunId, commandKey: "c1", inputTokens: 500, cachedInputTokens: 400, outputTokens: 30 }],
+    [1004.5, "subagent_mutation_staged", { runId: childRunId, parentRunId, jobId: "job-1", evidenceId: "stage-1", toolName: "write_file", targets: ["src/a.ts"] }],
+    [1010, "subagent_mutation_committed", { runId: parentRunId, childRunId, jobId: "job-1", toolName: "write_file", targets: ["src/a.ts"], evidenceIds: ["stage-1"] }],
+    [1015, "projection_published", { runId: parentRunId, audience: "final", resultKind: "success" }],
+  ].map(([timestamp, event, payload]) => ({
+    timestamp: String(timestamp), event: `store.runtime_v2_${event}`, payload,
+  }));
+
+  const [report] = summarizeMainBenchmark(events, { runId: parentRunId, submittedAt: 1_000_000 });
+  assert.equal(report.firstMutationMs, 10_000);
+  assert.equal(report.firstUsefulMs, 10_000);
+  assert.deepEqual(report.mutations, {
+    directCommitted: 0,
+    subagentCommitted: 1,
+    committedTotal: 1,
+    stagedBySubagents: 1,
+    files: ["src/a.ts"],
+    fileCount: 1,
+  });
+  assert.deepEqual(report.task, {
+    childRunCount: 1,
+    parentProviderRequests: 1,
+    subagentProviderRequests: 1,
+    totalProviderRequests: 2,
+    stagedSubagentMutations: 1,
+    committedMutations: 1,
+    committedMutationFiles: ["src/a.ts"],
+    usage: { inputTokens: 1500, cachedInputTokens: 1200, uncachedInputTokens: 300, outputTokens: 80 },
+  });
+
+  const planEvents = [
+    [2000, "plan_admitted", { runId: "plan-1" }],
+    [2002, "plan_provider_request_opened", { runId: "plan-1", commandKey: "pl-1" }],
+    [2002.1, "provider_context_audit", { runId: "plan-1", commandKey: "pl-1" }],
+    [2005, "projection_published", { runId: "plan-1", audience: "final", resultKind: "success" }],
+  ].map(([timestamp, event, payload]) => ({
+    timestamp: String(timestamp), event: `store.runtime_v2_${event}`, payload,
+  }));
+  const [planReport] = summarizeMainBenchmark(planEvents, { runId: "plan-1", submittedAt: 2_000_000 });
+  assert.equal(planReport.strategy, "plan");
+  assert.equal(planReport.firstDispatchMs, 2100);
+  assert.equal(planReport.providerRequests, 1);
+});

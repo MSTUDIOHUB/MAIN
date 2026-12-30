@@ -4,6 +4,7 @@ import type { RuntimeRunSettlement } from "../../lib/runtimeRunSettlement";
 import { isRuntimeV2ProviderTransportsUnavailableError, type RuntimeV2NormalizedProviderResult, type SealedWorkPlanV1 } from "../../lib/runtime";
 import { runtimeV2CheckpointWriteFailureReason } from "../../lib/runtime/checkpoint";
 import { bootstrapRuntimeV2Plan } from "./planBootstrap";
+import { createPlanMcpDispatchGuard } from "./executionAuthorizationContext";
 import { executeReadOnlyPlanTool, settlePlanTool } from "./planEvidencePort";
 import { requestPlanModel } from "./planProviderPort";
 import { withRuntimeV2BudgetSnapshot } from "./contextBudgetRefresh";
@@ -59,6 +60,11 @@ export async function runSubmitRuntimeV2Plan(
   const executablePlanSelected = !!bootstrap.revisionOf || hasExecutablePlanChoice(ledger.snapshot()!);
   const focusedRevision = bootstrap.revisionOf?.focused === true;
   const admittedCriterionIds = objective.acceptanceCriteria.map((_, index) => objective.acceptanceCriterionIds?.[index] || `criterion-${index + 1}`);
+  const assertMcpDispatchAllowed = createPlanMcpDispatchGuard({
+    get: input.get,
+    workspaceMcpSnapshot: input.context.workspaceMcpSnapshot,
+    signal: input.context.abortCtrl.signal,
+  });
   try {
     if (!latestPlanProviderRequestRejected(ledger.snapshot(), identity.run)) await planCollaboration.restoreProactive();
     let sealedPlan: SealedWorkPlanV1 | null = null;
@@ -113,6 +119,7 @@ export async function runSubmitRuntimeV2Plan(
         await replayPendingPlanReadBatch(recoveredReads, {
           context: input.context, ledger, run: identity.run, messages, evidence, evidenceContents,
           isUnityOfficialMcpEnabled: () => input.get().config.unityOfficialMcpEnabled === true,
+          assertMcpDispatchAllowed,
           ...(executablePlanSelected ? { reuseRetainedRead: { historicalReads: bootstrap.historicalReads } } : {}),
           logStoreEvent: input.logStoreEvent,
         });
@@ -520,6 +527,7 @@ export async function runSubmitRuntimeV2Plan(
         }
         await executeReadOnlyPlanTool({ context: input.context, ledger, run: identity.run, call, messages, evidence, evidenceContents, parallelReadCount,
           isUnityOfficialMcpEnabled: () => input.get().config.unityOfficialMcpEnabled === true,
+          assertMcpDispatchAllowed,
           advertisedToolNames: response.advertisedToolNames,
           ...(executablePlanSelected ? { reuseRetainedRead: { historicalReads: bootstrap.historicalReads } } : {}), logStoreEvent: input.logStoreEvent });
       }

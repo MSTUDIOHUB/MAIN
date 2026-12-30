@@ -5,7 +5,7 @@ import type { UnityCompilationResult, UnityEditorCheckKind } from "../../lib/run
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { normalizeMcpWorkspace } from "../../lib/workspaceMcp";
 import { authorizeToolForCurrentTurn } from "./executionAuthorization";
-import { authorizationFor, runtimeV2ToolRiskForCall } from "./executionAuthorizationContext";
+import { assertRuntimeV2McpDispatchAllowed, authorizationFor, runtimeV2ToolRiskForCall } from "./executionAuthorizationContext";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 
 const CONSOLE_ARGS = { action: "get", types: ["error"], format: "json", page_size: 100, cursor: 0 };
@@ -117,12 +117,24 @@ export async function observeBoundUnityMcpDiagnostics(input: {
     ? bindings.find(binding => enabledEntry(binding.serverUrl, "execute_code")) : undefined;
   const server = shaderVerifier ?? bindings.find(binding => names.every(name => enabledEntry(binding.serverUrl, name)));
   if (!server) return;
-  const ensureCurrent = () => {
+  const ensureCurrent = (targetToolName?: string) => {
     signal.throwIfAborted();
     if (Date.now() >= input.deadlineAt) throw new Error("MCP_UNITY_CHECK_DEADLINE");
+    if (server) {
+      const entry = targetToolName ? enabledEntry(server.serverUrl, targetToolName) : undefined;
+      assertRuntimeV2McpDispatchAllowed({
+        state: ports.get(),
+        authorization: auth,
+        serverUrl: server.serverUrl,
+        toolName: targetToolName || "",
+        entry,
+        signal,
+        workspaceMcpSnapshot: snapshot,
+      });
+    }
   };
   const call = async (name: string, args: Record<string, unknown>) => {
-    ensureCurrent();
+    ensureCurrent(name);
     const entry = enabledEntry(server.serverUrl, name)!;
     const permission = await authorizeToolForCurrentTurn(ports, entry.exposedName, args);
     const risk = runtimeV2ToolRiskForCall(auth, entry.exposedName, args, { workspace });
@@ -132,8 +144,8 @@ export async function observeBoundUnityMcpDiagnostics(input: {
     if (!permission.allowed || (name !== "read_console" && !autoAllowed)) {
       throw new Error("MCP_UNITY_CHECK_REQUIRES_APPROVAL");
     }
-    ensureCurrent();
-    return executeMcpTool(server.serverUrl, name, args, server, ensureCurrent);
+    ensureCurrent(name);
+    return executeMcpTool(server.serverUrl, name, args, server, () => ensureCurrent(name));
   };
   const readTargets = async () => {
     const files = [];

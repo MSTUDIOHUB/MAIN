@@ -19,6 +19,7 @@ import { createRuntimeV2PlanCollaboration } from "./planCollaboration";
 import { requestPlanModel } from "./planProviderPort";
 import { derivePlanAdmissionRejectionRecovery, narrowedPlanSubmissionTools } from "./planProviderAdmission";
 import { executeReadOnlyPlanTool, settlePlanTool } from "./planEvidencePort";
+import { createPlanMcpDispatchGuard } from "./executionAuthorizationContext";
 import { priorPlanConversationMessages } from "./planConversationHistory";
 import { DOCUMENT_SAVE_BLOCKER, planDocumentSaveInput, resolvePlanDocumentSaveRecovery, schedulePlanDocumentSave, writePlanDocumentOrPause, pausePlanDocumentSave } from "./planDocumentSavePort";
 import { recoverPlanDocumentInvocations } from "./planDocumentRecovery";
@@ -49,6 +50,11 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
     messages.push({ role: "system", content: `[REVIEWED AGENTS.md BASE]\n${inspection.content}` });
   }
   const deadlineAt = resolveRuntimeV2PlanSubmissionLifecycle({ aggregate: ledger.snapshot()!, run, fallbackStartedAt: Date.now() }).originalDeadlineAt;
+  const assertMcpDispatchAllowed = createPlanMcpDispatchGuard({
+    get: input.get,
+    workspaceMcpSnapshot: input.context.workspaceMcpSnapshot,
+    signal: input.context.abortCtrl.signal,
+  });
   const collaboration = createRuntimeV2PlanCollaboration({ runner: input, ledger, run, messages, evidence, evidenceContents,
     deadlineAt, logStoreEvent: input.logStoreEvent });
   const askOnly = input.context.planInterviewMode === "grill" && !input.context.planPurpose;
@@ -270,6 +276,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
       }
       await executeReadOnlyPlanTool({ context: input.context, ledger, run, call, messages, evidence, evidenceContents,
         isUnityOfficialMcpEnabled: () => input.get().config.unityOfficialMcpEnabled === true,
+        assertMcpDispatchAllowed,
         advertisedToolNames: response.advertisedToolNames,
         logStoreEvent: input.logStoreEvent, parallelReadCount: runtimeV2ParallelReadCount(response.toolCalls) });
     }

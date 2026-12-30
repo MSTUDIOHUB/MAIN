@@ -283,3 +283,181 @@ test('async live appends preserve the replay digest and reject stale writes', as
   assert.strictEqual(encodedAgain, encoded, "unchanged immutable checkpoints reuse the cached serialized entry");
   assert.deepEqual(encodedAgain, encoded);
 });
+
+test('dispatchCommandKey timeline projections flush durably before tool execution and block duplicate replay on crash recovery', async () => {
+  const { mayHaveDispatched, uncertainEffects } = load('src/lib/runtime/effectDispatch.ts');
+  const { serializeRuntimeV2CheckpointMap, normalizeRuntimeV2Checkpoint } = runtime;
+  const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId,
+    runId: 'run-effect-fence', parentRunId: null, attemptId: 'attempt-effect-fence' };
+
+  function createDurableHarness(options = {}) {
+    let persistedJson = null;
+    let crashed = false;
+    let seq = 0;
+    let toolExecutions = 0;
+    const logs = [];
+    let state = {
+      runtimeV2Checkpoints: {},
+      sessionsByWorkspace: { '/fixture': [{ id: 1 }] },
+      config: { sessionRecordingEnabled: true },
+    };
+
+    const makePort = () => createRuntimeV2CheckpointPort({
+      get: () => state,
+      set() {},
+      scopeKey: '/fixture',
+      sessionId: 1,
+      getSessionRevisionToken: () => state,
+      sanitizeTaskBlocksForPersist: blocks => blocks,
+      buildSessionRuntimeSnapshot: candidate =>
+        JSON.parse(JSON.stringify(serializeRuntimeV2CheckpointMap(candidate.runtimeV2Checkpoints, turn))),
+      persistSessionRecord: async (_scope, session) => {
+        const snapshotEvents = session.runtimeSnapshot?.turn?.events || [];
+        const hasDispatchFence = snapshotEvents.some(event => event.type === 'projection.published' && event.dispatchCommandKey);
+        if (options.failOnDispatchFencePersist && hasDispatchFence && !options.allowAfterFail?.()) {
+          throw new Error('simulated_disk_write_failure');
+        }
+        if (crashed) throw new Error('simulated_post_effect_crash');
+        persistedJson = JSON.stringify(session.runtimeSnapshot);
+      },
+      publishOwnerScopedRuntimeProjection: ({ projectedState }) => {
+        state = projectedState;
+        return { published: true };
+      },
+      logStoreEvent: (name, data) => logs.push({ name, data }),
+    });
+
+    const makeController = (snapshot, toolImpl) => new runtime.RuntimeV2Controller({
+      checkpoint: makePort(),
+      tool: {
+        execute: async input => {
+          toolExecutions += 1;
+          return toolImpl(input);
+        },
+      },
+      projection: { publish: async () => {} },
+      clockId: { now: () => 1_000 + seq, nextId: scope => `${scope}-${++seq}` },
+    }, snapshot);
+
+    const coldReloadController = (toolImpl) => {
+      crashed = false;
+      const rawMap = persistedJson ? JSON.parse(persistedJson) : {};
+      const restored = normalizeRuntimeV2Checkpoint(rawMap.turn, turn);
+      assert.ok(restored, 'persisted snapshot must deserialize cleanly on cold recovery');
+      state = {
+        runtimeV2Checkpoints: { turn: restored },
+        sessionsByWorkspace: { '/fixture': [{ id: 1 }] },
+        config: { sessionRecordingEnabled: true },
+      };
+      return { controller: makeController(restored, toolImpl), checkpoint: restored };
+    };
+
+    const effectCommand = {
+      kind: 'execute_tool',
+      phase: 'acting',
+      run,
+      idempotencyKey: 'write-cmd-1',
+      requiresDispatchCommit: true,
+      payload: {
+        toolName: 'write_file',
+        toolCallId: 'call-write-1',
+        target: 'src/demo.ts',
+        arguments: { path: 'src/demo.ts', content: 'export const x = 1;\n' },
+      },
+    };
+
+    return {
+      logs,
+      effectCommand,
+      get toolExecutions() { return toolExecutions; },
+      get persistedSnapshot() { return persistedJson ? JSON.parse(persistedJson) : null; },
+      crash() { crashed = true; },
+      makeController,
+      coldReloadController,
+      async admitAndSchedule() {
+        const ctrl = makeController(undefined, async () => {
+          throw new Error('unexpected immediate execution');
+        });
+        await ctrl.admit({ turn, run, initialPhase: 'acting', strategy: 'execute', objective: 'Write file', acceptanceCriteria: [], constraints: [] });
+        await ctrl.schedule(effectCommand);
+        return ctrl;
+      },
+    };
+  }
+
+  // 1. Crash after command.scheduled, before dispatch: cold resume executes once.
+  {
+    const h = createDurableHarness();
+    await h.admitAndSchedule();
+    assert.equal(h.persistedSnapshot.turn.events.some(e => e.dispatchCommandKey === 'write-cmd-1'), false);
+    const { controller: recovered } = h.coldReloadController(async ({ command }) => ({
+      type: 'tool.completed', run, idempotencyKey: command.idempotencyKey, status: 'succeeded', evidence: [],
+    }));
+    assert.equal(await recovered.resumeScheduled(), true);
+    assert.equal(h.toolExecutions, 1);
+  }
+
+  // 2. Crash AFTER tool side-effect occurs and BEFORE tool.completed receipt is persisted:
+  //    dispatchCommandKey MUST already be in persistedSnapshot so cold recovery refuses replay.
+  {
+    const h = createDurableHarness();
+    const ctrl = await h.admitAndSchedule();
+    await assert.rejects(
+      h.makeController(ctrl.snapshot(), async () => {
+        h.crash();
+        throw new Error('process_died_before_receipt_save');
+      }).resumeScheduled(),
+      /checkpoint_persist_failed|process_died_before_receipt_save/,
+    );
+    assert.equal(h.toolExecutions, 1);
+    assert.ok(
+      h.persistedSnapshot.turn.events.some(
+        e => e.type === 'projection.published' && e.dispatchCommandKey === 'write-cmd-1',
+      ),
+      'dispatchCommandKey timeline projection must be flushed synchronously to disk before tool execution',
+    );
+    const fenceLog = h.logs.find(
+      entry => entry.name === 'runtime_v2_ledger_committed' && entry.data.dispatchCommandKey === 'write-cmd-1',
+    );
+    assert.ok(fenceLog);
+    assert.equal(fenceLog.data.sideEffectFence, true);
+    assert.equal(fenceLog.data.commandKey, 'write-cmd-1');
+
+    const { controller: recovered, checkpoint: reloaded } = h.coldReloadController(async ({ command }) => ({
+      type: 'tool.completed', run, idempotencyKey: command.idempotencyKey, status: 'succeeded', evidence: [],
+    }));
+    assert.equal(mayHaveDispatched(reloaded.aggregate, h.effectCommand), true);
+    assert.equal(await recovered.resumeScheduled(), true);
+    assert.equal(h.toolExecutions, 1, 'cold recovery must not replay an effect whose dispatch fence persisted');
+    assert.equal(uncertainEffects(recovered.snapshot().aggregate).length, 1);
+  }
+
+  // 3. Crash AFTER tool.completed receipt is persisted: cold recovery is a no-op (still 1 execution).
+  {
+    const h = createDurableHarness();
+    const ctrl = await h.admitAndSchedule();
+    await h.makeController(ctrl.snapshot(), async ({ command }) => ({
+      type: 'tool.completed', run, idempotencyKey: command.idempotencyKey, status: 'succeeded', evidence: [],
+    })).resumeScheduled();
+    const { controller: recovered } = h.coldReloadController(async () => {
+      throw new Error('must not re-execute completed command');
+    });
+    assert.equal(await recovered.resumeScheduled(), false);
+    assert.equal(h.toolExecutions, 1);
+  }
+
+  // 4. Failure to persist the dispatchCommandKey projection must abort dispatch BEFORE tool.execute runs.
+  {
+    const h = createDurableHarness({ failOnDispatchFencePersist: true });
+    const ctrl = await h.admitAndSchedule();
+    await ctrl.resumeScheduled();
+    assert.equal(h.toolExecutions, 0, 'tool.execute must never run when persisting dispatchCommandKey fails');
+    assert.ok(
+      h.logs.some(entry => entry.name === 'runtime_v2_checkpoint_persist_failed'),
+      'checkpoint persistence failure must be logged',
+    );
+    const completed = ctrl.snapshot().aggregate.events.find(e => e.type === 'command.completed');
+    assert.equal(completed?.status, 'failed');
+    assert.equal(uncertainEffects(ctrl.snapshot().aggregate).length, 0);
+  }
+});

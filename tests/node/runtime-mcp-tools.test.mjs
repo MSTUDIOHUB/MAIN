@@ -1146,3 +1146,160 @@ test("after an Editor restart neither adapter keeps its old PID or replays the f
   assert.deepEqual(refreshed.mcpDiscoveredTools, []);
   assert.deepEqual(calls, ["unity_cli_catalog", "unity_official_mcp", "unity_cli_console"].map(name => [name, undefined, undefined]));
 });
+
+test("Runtime MCP tool port blocks revoked, removed, replaced, and aborted HTTP MCP calls across preflight and session-recovery retry", async (t) => {
+  t.after(() => {
+    mcpClient.__setMcpInvokeForTests(null);
+    mcpClient.__clearMcpDiscoveryFailureCacheForTests();
+  });
+
+  const makeTool = (url, serverName = "Fixture MCP") => ({
+    name: "remote_search",
+    description: "Search remote index",
+    inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+    _mainMcpOrigin: { serverName, serverUrl: url, remoteName: "remote_search" },
+  });
+
+  const runCmd = (toolName, key) => ({
+    kind: "execute_tool",
+    phase: "observing",
+    run: {
+      sessionKey: "session-mcp",
+      sessionEpoch: "epoch-mcp",
+      turnId: "turn-mcp",
+      runId: "run-mcp-revoke",
+      parentRunId: null,
+      attemptId: "attempt-mcp-revoke",
+    },
+    idempotencyKey: key,
+    payload: { toolCallId: `call-${key}`, toolName, arguments: { query: "abc" } },
+  });
+
+  // 1. Authorized HTTP MCP call executes once and succeeds.
+  {
+    const url = "http://revoke-ok.example/mcp";
+    const tool = makeTool(url);
+    const state = stateForMcp([tool], { remote_search: url }, {
+      mcpServers: [{ name: "Fixture MCP", type: "http", url, enabled: true }],
+    });
+    const ports = portsFor(state);
+    const entry = authorizationContext.authorizationFor(ports).toolCatalog.entries.find(e => e.source === "mcp");
+    let dispatches = 0;
+    mcpClient.__setMcpInvokeForTests(async (_cmd, payload) => {
+      const req = JSON.parse(payload.body);
+      if (req.method === "tools/call") dispatches += 1;
+      const result = req.method === "initialize"
+        ? { protocolVersion: "2025-03-26", capabilities: {} }
+        : req.method === "tools/call"
+          ? { content: [{ type: "text", text: "ok-1" }] }
+          : {};
+      return { status: 200, ok: true, contentType: "application/json", headers: { "mcp-session-id": "ok-1" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) };
+    });
+    const completion = await executionToolPort.createRuntimeV2ToolPort(ports).execute({
+      command: runCmd(entry.exposedName, "ok-1"),
+      signal: new AbortController().signal,
+    });
+    assert.equal(completion.status, "succeeded");
+    assert.equal(dispatches, 1);
+  }
+
+  // 2. Disabled before Turn start -> 0 dispatches.
+  {
+    const url = "http://revoke-before.example/mcp";
+    const tool = makeTool(url);
+    const state = stateForMcp([tool], { remote_search: url }, {
+      mcpServers: [{ name: "Fixture MCP", type: "http", url, enabled: false }],
+    });
+    const ports = portsFor(state);
+    let dispatches = 0;
+    mcpClient.__setMcpInvokeForTests(async (_cmd, payload) => {
+      if (JSON.parse(payload.body).method === "tools/call") dispatches += 1;
+      return { status: 200, ok: true, body: "{}" };
+    });
+    const completion = await executionToolPort.createRuntimeV2ToolPort(ports).execute({
+      command: runCmd("remote_search", "before-start"),
+      signal: new AbortController().signal,
+    });
+    assert.notEqual(completion.status, "succeeded");
+    assert.equal(dispatches, 0);
+  }
+
+  // 3. Declared in Turn catalog while enabled, then disabled / removed / renamed / key-disabled before execution -> 0 dispatches.
+  for (const mutation of ["disable_server", "remove_server", "rename_server", "disable_tool_key"]) {
+    const url = `http://revoke-mid-${mutation}.example/mcp`;
+    const tool = makeTool(url);
+    const state = stateForMcp([tool], { remote_search: url }, {
+      mcpServers: [{ name: "Fixture MCP", type: "http", url, enabled: true }],
+    });
+    const ports = portsFor(state);
+    const entry = authorizationContext.authorizationFor(ports).toolCatalog.entries.find(e => e.source === "mcp");
+    assert.ok(entry);
+
+    if (mutation === "disable_server") state.mcpServers[0].enabled = false;
+    else if (mutation === "remove_server") state.mcpServers = [];
+    else if (mutation === "rename_server") state.mcpServers[0].name = "Replaced MCP";
+    else state.config.mcpRouting.disabledToolKeys = [entry.exposedName];
+
+    let dispatches = 0;
+    mcpClient.__setMcpInvokeForTests(async (_cmd, payload) => {
+      if (JSON.parse(payload.body).method === "tools/call") dispatches += 1;
+      return { status: 200, ok: true, body: "{}" };
+    });
+    const completion = await executionToolPort.createRuntimeV2ToolPort(ports).execute({
+      command: runCmd(entry.exposedName, `mid-${mutation}`),
+      signal: new AbortController().signal,
+    });
+    assert.equal(completion.status, "blocked", mutation);
+    assert.match(completion.modelContent, /MCP_TOOL_REVOKED/, mutation);
+    assert.equal(dispatches, 0, `${mutation} must dispatch 0 times`);
+  }
+
+  // 4. First tools/call encounters invalid session and server is revoked or signal aborted before retry -> only 1 dispatch (no retry).
+  for (const mode of ["revoked", "aborted"]) {
+    const url = `http://revoke-retry-${mode}.example/mcp`;
+    const tool = makeTool(url);
+    const state = stateForMcp([tool], { remote_search: url }, {
+      mcpServers: [{ name: "Fixture MCP", type: "http", url, enabled: true }],
+    });
+    const ports = portsFor(state);
+    const entry = authorizationContext.authorizationFor(ports).toolCatalog.entries.find(e => e.source === "mcp");
+    const abortCtrl = new AbortController();
+    let toolsCallCount = 0;
+    mcpClient.__setMcpInvokeForTests(async (_cmd, payload) => {
+      const req = JSON.parse(payload.body);
+      if (req.method === "initialize") {
+        return {
+          status: 200, ok: true, contentType: "application/json", headers: { "mcp-session-id": `s-${mode}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }),
+        };
+      }
+      if (req.method === "tools/call") {
+        toolsCallCount += 1;
+        if (mode === "revoked") state.mcpServers[0].enabled = false;
+        else abortCtrl.abort();
+        return {
+          status: 404, ok: false, contentType: "application/json", headers: {},
+          body: JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32001, message: "Invalid session" } }),
+        };
+      }
+      return { status: 202, ok: true, headers: {}, body: "" };
+    });
+
+    const toolPort = executionToolPort.createRuntimeV2ToolPort(ports);
+    if (mode === "aborted") {
+      await assert.rejects(
+        toolPort.execute({ command: runCmd(entry.exposedName, `retry-${mode}`), signal: abortCtrl.signal }),
+        (err) => err?.name === "AbortError" || /abort/i.test(String(err)),
+      );
+    } else {
+      const completion = await toolPort.execute({
+        command: runCmd(entry.exposedName, `retry-${mode}`),
+        signal: abortCtrl.signal,
+      });
+      assert.equal(completion.status, "failed");
+      assert.match(completion.modelContent, /MCP_TOOL_REVOKED/);
+    }
+    assert.equal(toolsCallCount, 1, `${mode}: must not retry tools/call after session invalidation`);
+  }
+});

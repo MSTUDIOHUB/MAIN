@@ -13,7 +13,7 @@ import { TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { readOnlyEvidenceVersion, webEvidenceVersions } from "../../lib/runtime/readOnlyProgress";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime/workspaceReadPolicy";
 import { getToolTarget } from "../../lib/toolTarget";
-import { executeTool } from "../../lib/toolExecutor";
+import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isAbsoluteWorkspacePath, workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { extractReadFileWindowMetadata, replayReadFileWindowFromResult } from "../../lib/readFileWindow";
@@ -138,6 +138,7 @@ async function replayRetainedPlanFile(input: {
 export async function executeReadOnlyPlanTool(input: {
   readonly context: RuntimeV2SubmissionContext;
   readonly isUnityOfficialMcpEnabled?: () => boolean;
+  readonly assertMcpDispatchAllowed?: ToolExecutionOptions["assertMcpDispatchAllowed"];
   readonly ledger: PlanLedger;
   readonly run: RuntimeV2RunIdentity;
   readonly call: RuntimeV2NormalizedProviderResult["toolCalls"][number];
@@ -232,6 +233,7 @@ export async function executeReadOnlyPlanTool(input: {
         workspaceMcpSnapshot: input.context.workspaceMcpSnapshot,
         unityConsoleSignal: input.context.abortCtrl?.signal,
         isUnityOfficialMcpEnabled: input.isUnityOfficialMcpEnabled,
+        assertMcpDispatchAllowed: input.assertMcpDispatchAllowed,
         ...(knowledgeTool ? { knowledgeReferences: knowledgeReferences || [] } : {}),
         ...(networkTool || knowledgeTool ? { networkRead } : {}),
         ...(networkTool ? { webSearchSignal: input.context.abortCtrl?.signal } : {}),

@@ -641,3 +641,79 @@ test("pruned Runtime logs with compacted payloads and command diagnostics remain
   assert.equal(run.contextAudit.requests, 1);
   assert.equal(run.contextAudit.cachedInputTokens, 8000);
 });
+
+test("subagent staged vs committed mutations, Plan dispatches, and whole-task rollup are accurately tracked", () => {
+  const turnId = "turn-task";
+  const parentRunId = "run-parent";
+  const childRunId1 = `${parentRunId}:child:job-1`;
+  const childRunId2 = `${parentRunId}:child:job-2`;
+  const events = [
+    { event: "store.runtime_v2_execute_admitted", timestamp: "1000.000", payload: { turnId, runId: parentRunId, strategy: "execute" } },
+    { event: "store.runtime_v2_provider_request_opened", timestamp: "1001.000", payload: { turnId, runId: parentRunId, commandKey: "p1" } },
+    { event: "store.runtime_v2_provider_request_timing", timestamp: "1001.010", payload: { turnId, runId: parentRunId, commandKey: "p1", stage: "dispatched", attempt: "initial", dispatchCount: 1 } },
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "1001.010", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 1, turnId, runId: parentRunId, commandKey: "p1", lane: "main", dispatchedAt: 1001010, previousDispatchSequence: null, prefixChanges: [], estimatedInputTokens: 1000, messageCount: 2, toolCount: 4 } },
+    { event: "store.runtime_v2_provider_context_audit_settled", timestamp: "1002.000", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 1, turnId, runId: parentRunId, inputTokens: 1000, cachedInputTokens: 700, outputTokens: 100, elapsedMs: 990 } },
+    // Child 1 stages two edits and parent commits them (with one duplicate log entry to verify deduplication).
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "1003.000", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 2, turnId, runId: childRunId1, parentRunId, commandKey: "c1-1", lane: "child", dispatchedAt: 1003000, previousDispatchSequence: null, prefixChanges: [], estimatedInputTokens: 500, messageCount: 2, toolCount: 2 } },
+    { event: "store.runtime_v2_provider_context_audit_settled", timestamp: "1004.000", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 2, turnId, runId: childRunId1, inputTokens: 500, cachedInputTokens: 400, outputTokens: 50, elapsedMs: 1000 } },
+    { event: "store.runtime_v2_subagent_mutation_staged", timestamp: "1004.100", payload: { turnId, runId: childRunId1, jobId: "job-1", evidenceId: "E-stage-1", toolName: "write_file", targets: ["src/a.ts"] } },
+    { event: "store.runtime_v2_subagent_mutation_staged", timestamp: "1004.100", payload: { turnId, runId: childRunId1, jobId: "job-1", evidenceId: "E-stage-1", toolName: "write_file", targets: ["src/a.ts"] } },
+    { event: "store.runtime_v2_subagent_mutation_staged", timestamp: "1004.200", payload: { turnId, runId: childRunId1, jobId: "job-1", evidenceId: "E-stage-2", toolName: "replace_in_file", targets: ["src/b.ts"] } },
+    // Child 2 runs 2 model requests and stages without commit.
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "1005.000", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 3, turnId, runId: childRunId2, parentRunId, commandKey: "c2-1", lane: "child", dispatchedAt: 1005000, previousDispatchSequence: null, prefixChanges: [], estimatedInputTokens: 600, messageCount: 2, toolCount: 2 } },
+    { event: "store.runtime_v2_provider_context_audit_settled", timestamp: "1005.500", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 3, turnId, runId: childRunId2, inputTokens: 600, cachedInputTokens: 500, outputTokens: 60, elapsedMs: 500 } },
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "1006.000", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 4, turnId, runId: childRunId2, parentRunId, commandKey: "c2-2", lane: "child", dispatchedAt: 1006000, previousDispatchSequence: 3, prefixChanges: [], estimatedInputTokens: 700, messageCount: 4, toolCount: 2 } },
+    { event: "store.runtime_v2_provider_context_audit_settled", timestamp: "1006.500", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 4, turnId, runId: childRunId2, inputTokens: 700, cachedInputTokens: 600, outputTokens: 70, elapsedMs: 500 } },
+    { event: "store.runtime_v2_subagent_mutation_staged", timestamp: "1006.600", payload: { turnId, runId: childRunId2, jobId: "job-2", evidenceId: "E-stage-3", toolName: "write_file", targets: ["src/c.ts"] } },
+    // Parent commits child-1's two targets.
+    { event: "store.runtime_v2_subagent_mutation_committed", timestamp: "1100.000", payload: { turnId, runId: parentRunId, childRunId: childRunId1, jobId: "job-1", toolName: "write_file", targets: ["src/a.ts"], evidenceIds: ["E-stage-1"] } },
+    { event: "store.runtime_v2_subagent_mutation_committed", timestamp: "1100.000", payload: { turnId, runId: parentRunId, childRunId: childRunId1, jobId: "job-1", toolName: "write_file", targets: ["src/a.ts"], evidenceIds: ["E-stage-1"] } },
+    { event: "store.runtime_v2_subagent_mutation_committed", timestamp: "1101.000", payload: { turnId, runId: parentRunId, childRunId: childRunId1, jobId: "job-1", toolName: "replace_in_file", targets: ["./src/b.ts"], evidenceIds: ["E-stage-1", "E-stage-2"] } },
+  ];
+  const report = analyzeAgentRuntimeEvents(events);
+  const parentRun = report.runs.find((r) => r.runId === parentRunId);
+  assert.equal(parentRun.directCommittedMutations, 0);
+  assert.equal(parentRun.subagentCommittedMutations, 2);
+  assert.equal(parentRun.committedMutations, 2);
+  assert.deepEqual(parentRun.committedMutationFiles, ["src/a.ts", "src/b.ts"]);
+  assert.equal(parentRun.committedMutationFileCount, 2);
+  assert.equal(parentRun.firstMutationElapsedMs, 100_000);
+
+  assert.equal(report.tasks.length, 1);
+  const task = report.tasks[0];
+  assert.equal(task.taskRunId, parentRunId);
+  assert.equal(task.childRunCount, 2);
+  assert.equal(task.parentProviderRequests, 1);
+  assert.equal(task.subagentProviderRequests, 3);
+  assert.equal(task.totalProviderRequests, 4);
+  assert.equal(task.stagedSubagentMutations, 3);
+  assert.equal(task.subagentCommittedMutations, 2);
+  assert.equal(task.committedMutations, 2);
+  assert.deepEqual(task.committedMutationFiles, ["src/a.ts", "src/b.ts"]);
+  assert.equal(task.firstMutationElapsedMs, 100_000);
+  assert.equal(task.usage.inputTokens, 2800);
+  assert.equal(task.usage.cachedInputTokens, 2200);
+  assert.equal(task.usage.uncachedInputTokens, 600);
+  assert.equal(task.usage.outputTokens, 280);
+
+  // Plan runs backfill dispatches from contextAudit when timing(stage="dispatched") is absent, without double-counting when present.
+  const planEvents = [
+    { event: "store.runtime_v2_plan_admitted", timestamp: "2000.000", payload: { turnId: "t-plan", runId: "plan-legacy", strategy: "plan" } },
+    { event: "store.runtime_v2_plan_provider_request_opened", timestamp: "2001.000", payload: { turnId: "t-plan", runId: "plan-legacy", commandKey: "pl-1" } },
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "2001.010", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 10, turnId: "t-plan", runId: "plan-legacy", commandKey: "pl-1", lane: "main", dispatchedAt: 2001010, previousDispatchSequence: null, prefixChanges: [], estimatedInputTokens: 900, messageCount: 2, toolCount: 2 } },
+    { event: "store.runtime_v2_plan_provider_request_opened", timestamp: "2002.000", payload: { turnId: "t-plan", runId: "plan-legacy", commandKey: "pl-2" } },
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "2002.010", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 11, turnId: "t-plan", runId: "plan-legacy", commandKey: "pl-2", lane: "main", dispatchedAt: 2002010, previousDispatchSequence: 10, prefixChanges: [], estimatedInputTokens: 1100, messageCount: 4, toolCount: 2 } },
+    // Modern plan run WITH stage="dispatched" must NOT double-count.
+    { event: "store.runtime_v2_plan_admitted", timestamp: "2100.000", payload: { turnId: "t-plan-2", runId: "plan-modern", strategy: "plan" } },
+    { event: "store.runtime_v2_plan_provider_request_opened", timestamp: "2101.000", payload: { turnId: "t-plan-2", runId: "plan-modern", commandKey: "pm-1" } },
+    { event: "store.runtime_v2_provider_request_timing", timestamp: "2101.005", payload: { turnId: "t-plan-2", runId: "plan-modern", commandKey: "pm-1", stage: "dispatched", attempt: "initial", dispatchCount: 1 } },
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "2101.010", payload: { schemaVersion: 1, processId: "proc", dispatchSequence: 12, turnId: "t-plan-2", runId: "plan-modern", commandKey: "pm-1", lane: "main", dispatchedAt: 2101010, previousDispatchSequence: null, prefixChanges: [], estimatedInputTokens: 900, messageCount: 2, toolCount: 2 } },
+  ];
+  const planReport = analyzeAgentRuntimeEvents(planEvents);
+  const legacyPlan = planReport.runs.find((r) => r.runId === "plan-legacy");
+  const modernPlan = planReport.runs.find((r) => r.runId === "plan-modern");
+  assert.equal(legacyPlan.providerRequests, 2);
+  assert.equal(legacyPlan.providerDispatches, 2);
+  assert.equal(modernPlan.providerRequests, 1);
+  assert.equal(modernPlan.providerDispatches, 1);
+});

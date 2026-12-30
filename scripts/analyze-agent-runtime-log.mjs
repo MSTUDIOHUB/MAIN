@@ -153,7 +153,11 @@ function createRun(event, runIndex) {
     readFileCalls: 0,
     mutationToolCalls: 0,
     committedMutations: 0,
+    directCommittedMutations: 0,
+    stagedSubagentMutations: 0,
+    subagentCommittedMutations: 0,
     committedMutationFiles: [],
+    subagentCommittedMutationFiles: [],
     committedMutationFileCount: 0,
     replayedReadFileCalls: 0,
     repetitionAborts: 0,
@@ -169,6 +173,8 @@ function createRun(event, runIndex) {
     validationToolCalls: 0,
     isolatedTests: localTestMetrics(),
     firstMutationIteration: null,
+    firstMutationTimestamp: null,
+    firstMutationElapsedMs: null,
     noActionStops: 0,
     providerCompatibilityRetries: 0,
     contextPacks: 0,
@@ -353,8 +359,34 @@ function recordProviderLatency(run, { event, payload, timestamp }) {
 
 const committedWriteCommandKeys = new WeakMap();
 const committedMutationFileSets = new WeakMap();
+const stagedSubagentMutationKeys = new WeakMap();
+const subagentCommittedWriteKeys = new WeakMap();
+const subagentCommittedFileSets = new WeakMap();
+const openedPlanDispatchCommands = new WeakMap();
+const childProviderResultCounts = new WeakMap();
 const completedValidationCommands = new WeakMap();
 const completedIsolatedTests = new WeakMap();
+
+function toTimestampMs(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return null;
+  const trimmed = value.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Math.round(Number(trimmed) * 1000);
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function recordCommittedMutationTime(run, timestamp) {
+  const atMs = toTimestampMs(timestamp);
+  if (atMs === null) return;
+  if (run.firstMutationTimestamp === null || atMs < run.firstMutationTimestamp) {
+    run.firstMutationTimestamp = atMs;
+  }
+  const startedMs = toTimestampMs(run.startedAt);
+  if (startedMs !== null && run.firstMutationTimestamp >= startedMs) {
+    run.firstMutationElapsedMs = run.firstMutationTimestamp - startedMs;
+  }
+}
 
 // Count actual process receipts, independently of tool requests, generic
 // completion events and project validators. Older runs lack diagnostics.
@@ -442,6 +474,11 @@ function applyEventToRun(run, event) {
     // A logical command can open several transports. Physical dispatches
     // remain visible in contextAudit. Older logs have no command identity.
     const commandKey = asString(payload.commandKey);
+    if (event.event === "store.runtime_v2_plan_provider_request_opened") {
+      const planOpened = openedPlanDispatchCommands.get(run) || new Set();
+      planOpened.add(commandKey || `${event.timestamp || ""}:${run.eventCount}`);
+      openedPlanDispatchCommands.set(run, planOpened);
+    }
     if (commandKey) {
       const opened = openedProviderCommands.get(run) || new Set();
       if (opened.has(commandKey)) return;
@@ -456,6 +493,9 @@ function applyEventToRun(run, event) {
       run.providerRequestsAfterFailedSubagentJoin += 1;
     }
     run.maxIteration = Math.max(run.maxIteration, run.providerRequests);
+  }
+  if (event.event === "store.runtime_v2_subagent_provider_result") {
+    childProviderResultCounts.set(run, (childProviderResultCounts.get(run) || 0) + 1);
   }
   if (event.event === "store.runtime_v2_provider_protocol_failed") {
     run.providerProtocolFailures += 1;
@@ -643,6 +683,7 @@ function applyEventToRun(run, event) {
       if (!writeKeys.has(writeKey)) {
         writeKeys.add(writeKey);
         committedWriteCommandKeys.set(run, writeKeys);
+        run.directCommittedMutations += 1;
       }
       const fileSet = committedMutationFileSets.get(run) || new Set();
       const evVersions = Array.isArray(payload.evidenceVersions) ? payload.evidenceVersions : [];
@@ -664,6 +705,57 @@ function applyEventToRun(run, event) {
       run.committedMutations = Math.max(run.committedMutations, writeKeys.size);
       run.committedMutationFiles = [...fileSet];
       run.committedMutationFileCount = fileSet.size;
+      recordCommittedMutationTime(run, event.timestamp);
+    }
+  }
+  if (event.event === "store.runtime_v2_subagent_mutation_staged") {
+    const stagedKeys = stagedSubagentMutationKeys.get(run) || new Set();
+    const stagedKey = asString(payload.evidenceId) ||
+      JSON.stringify([asString(payload.jobId), asString(payload.toolName), payload.targets ?? null, event.timestamp]);
+    if (!stagedKeys.has(stagedKey)) {
+      stagedKeys.add(stagedKey);
+      stagedSubagentMutationKeys.set(run, stagedKeys);
+      run.stagedSubagentMutations += 1;
+    }
+  }
+  if (event.event === "store.runtime_v2_subagent_mutation_committed") {
+    const evidenceIds = Array.isArray(payload.evidenceIds)
+      ? payload.evidenceIds.map((id) => asString(id)).filter(Boolean)
+      : [];
+    const targets = Array.isArray(payload.targets) ? payload.targets : [];
+    const commitKey = JSON.stringify([
+      asString(payload.jobId),
+      asString(payload.childRunId),
+      evidenceIds.length > 0 ? evidenceIds : null,
+      targets,
+    ]);
+    const subagentKeys = subagentCommittedWriteKeys.get(run) || new Set();
+    const writeKeys = committedWriteCommandKeys.get(run) || new Set();
+    if (!subagentKeys.has(commitKey)) {
+      subagentKeys.add(commitKey);
+      subagentCommittedWriteKeys.set(run, subagentKeys);
+      run.subagentCommittedMutations += 1;
+      writeKeys.add(`subagent:${commitKey}`);
+      committedWriteCommandKeys.set(run, writeKeys);
+    }
+    const fileSet = committedMutationFileSets.get(run) || new Set();
+    const subagentFileSet = subagentCommittedFileSets.get(run) || new Set();
+    for (const target of targets) {
+      const normalized = normalizeCommittedTarget(target);
+      if (normalized) {
+        fileSet.add(normalized);
+        subagentFileSet.add(normalized);
+      }
+    }
+    committedMutationFileSets.set(run, fileSet);
+    subagentCommittedFileSets.set(run, subagentFileSet);
+    run.committedMutations = Math.max(run.committedMutations, writeKeys.size);
+    run.committedMutationFiles = [...fileSet];
+    run.committedMutationFileCount = fileSet.size;
+    run.subagentCommittedMutationFiles = [...subagentFileSet];
+    recordCommittedMutationTime(run, event.timestamp);
+    if (run.firstMutationIteration === null && run.providerRequests > 0) {
+      run.firstMutationIteration = run.providerRequests;
     }
   }
   if (
@@ -970,6 +1062,9 @@ function buildAggregate(runs) {
     readFileCalls: 0,
     mutationToolCalls: 0,
     committedMutations: 0,
+    directCommittedMutations: 0,
+    stagedSubagentMutations: 0,
+    subagentCommittedMutations: 0,
     committedMutationFiles: [],
     committedMutationFileCount: 0,
     replayedReadFileCalls: 0,
@@ -1079,6 +1174,9 @@ function buildAggregate(runs) {
       "readFileCalls",
       "mutationToolCalls",
       "committedMutations",
+      "directCommittedMutations",
+      "stagedSubagentMutations",
+      "subagentCommittedMutations",
       "committedMutationFileCount",
       "replayedReadFileCalls",
       "repetitionAborts",
@@ -1203,6 +1301,105 @@ function buildAggregate(runs) {
   return aggregate;
 }
 
+function sumNullableMetric(values) {
+  const finiteValues = values.filter((value) => typeof value === "number" && Number.isFinite(value));
+  return finiteValues.length > 0 ? finiteValues.reduce((sum, value) => sum + value, 0) : null;
+}
+
+function rootTaskRunIdFor(run) {
+  if (run.runId && run.runId.includes(":child:")) {
+    return run.runId.slice(0, run.runId.indexOf(":child:"));
+  }
+  if (run.contextAudit?.parentRunId) {
+    return run.contextAudit.parentRunId;
+  }
+  return run.runId || `turn:${run.turnId || run.runIndex}`;
+}
+
+function buildTaskSummaries(runs) {
+  const groups = new Map();
+  for (const run of runs) {
+    const taskRunId = rootTaskRunIdFor(run);
+    if (!groups.has(taskRunId)) groups.set(taskRunId, []);
+    groups.get(taskRunId).push(run);
+  }
+  const tasks = [];
+  for (const [taskRunId, group] of groups) {
+    const parent =
+      group.find((run) => run.runId === taskRunId) ??
+      group.find((run) => !run.runId?.includes(":child:") && !run.contextAudit?.parentRunId) ??
+      null;
+    const children = group.filter((run) => run !== parent);
+    const parentProviderRequests = parent ? (parent.providerRequests || parent.contextAudit?.requests || 0) : 0;
+    const subagentProviderRequests = children.reduce(
+      (sum, child) => sum + Math.max(
+        child.contextAudit?.requests || 0,
+        child.providerDispatches,
+        child.providerRequests,
+        childProviderResultCounts.get(child) || 0,
+      ),
+      0,
+    );
+    const parentProviderDispatches = parent ? parent.providerDispatches : 0;
+    const subagentProviderDispatches = children.reduce(
+      (sum, child) => sum + (child.providerDispatches || child.contextAudit?.requests || 0),
+      0,
+    );
+    const committedFiles = [...new Set(group.flatMap((run) => run.committedMutationFiles))];
+    const earliestMutationAt = group
+      .map((run) => run.firstMutationTimestamp)
+      .filter((ts) => typeof ts === "number" && Number.isFinite(ts))
+      .sort((a, b) => a - b)[0] ?? null;
+    const taskStartedAt = toTimestampMs(parent?.startedAt ?? group[0]?.startedAt);
+    const firstMutationElapsedMs = earliestMutationAt !== null && taskStartedAt !== null && earliestMutationAt >= taskStartedAt
+      ? earliestMutationAt - taskStartedAt
+      : parent?.firstMutationElapsedMs ?? null;
+    const inputTokens = sumNullableMetric(group.map((run) => run.contextAudit?.inputTokens));
+    const cachedInputTokens = sumNullableMetric(group.map((run) => run.contextAudit?.cachedInputTokens));
+    const rawUncached = sumNullableMetric(group.map((run) => run.contextAudit?.uncachedInputTokens));
+    const uncachedInputTokens = rawUncached ??
+      (inputTokens !== null && cachedInputTokens !== null ? Math.max(0, inputTokens - cachedInputTokens) : null);
+    const outputTokens = sumNullableMetric(group.map((run) => run.contextAudit?.outputTokens));
+    const cacheHitRate = inputTokens !== null && inputTokens > 0 && cachedInputTokens !== null
+      ? cachedInputTokens / inputTokens
+      : null;
+
+    tasks.push({
+      taskRunId,
+      turnId: parent?.turnId ?? group.find((run) => run.turnId)?.turnId ?? null,
+      workflowMode: parent?.workflowMode ?? group[0]?.workflowMode ?? null,
+      terminalResultKind: parent?.terminalResultKind ?? null,
+      parentRunId: parent?.runId ?? null,
+      childRunIds: children.map((child) => child.runId).filter(Boolean),
+      childRunCount: children.length,
+      parentProviderRequests,
+      subagentProviderRequests,
+      totalProviderRequests: parentProviderRequests + subagentProviderRequests,
+      parentProviderDispatches,
+      subagentProviderDispatches,
+      totalProviderDispatches: parentProviderDispatches + subagentProviderDispatches,
+      stagedSubagentMutations: group.reduce((sum, run) => sum + run.stagedSubagentMutations, 0),
+      directCommittedMutations: group.reduce((sum, run) => sum + run.directCommittedMutations, 0),
+      subagentCommittedMutations: group.reduce((sum, run) => sum + run.subagentCommittedMutations, 0),
+      committedMutations: group.reduce((sum, run) => sum + run.committedMutations, 0),
+      committedMutationFiles: committedFiles,
+      committedMutationFileCount: committedFiles.length,
+      firstMutationElapsedMs,
+      validationPasses: group.reduce((sum, run) => sum + run.validationPasses, 0),
+      validationFailures: group.reduce((sum, run) => sum + run.validationFailures, 0),
+      finalProjectionCount: parent?.finalProjectionCount ?? group.reduce((sum, run) => sum + run.finalProjectionCount, 0),
+      usage: {
+        inputTokens,
+        cachedInputTokens,
+        uncachedInputTokens,
+        outputTokens,
+        cacheHitRate,
+      },
+    });
+  }
+  return tasks;
+}
+
 export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
   const runs = [];
   let currentRun = null;
@@ -1287,11 +1484,19 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
     finalizeRunWarnings(run);
     const audit = contextAudit.get(run.runId);
     if (audit) run.contextAudit = audit;
+    if (run.providerDispatches === 0) {
+      const planOpenedCount = openedPlanDispatchCommands.get(run)?.size || 0;
+      const fallbackDispatches = audit?.requests || planOpenedCount;
+      if (fallbackDispatches > 0) {
+        run.providerDispatches = fallbackDispatches;
+      }
+    }
   }
 
   return {
     schemaVersion: 2,
     runs,
+    tasks: buildTaskSummaries(runs),
     aggregate: buildAggregate(runs),
   };
 }

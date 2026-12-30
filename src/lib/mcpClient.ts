@@ -632,16 +632,64 @@ function shouldRecoverSession(err: unknown): boolean {
   return msg.includes("missing session") || msg.includes("unknown session") || msg.includes("invalid session");
 }
 
-async function ensureMcpInitialized(server: MCPServer, session: McpSessionState): Promise<void> {
-  if (session.initializing) return session.initializing;
-  if (session.initialized) return;
-  const initializing = initializeMcpSession(server, session);
+function isMcpDispatchAbortOrRevokedError(err: unknown): boolean {
+  if (typeof DOMException !== "undefined" && err instanceof DOMException && err.name === "AbortError") {
+    return true;
+  }
+  if (!(err instanceof Error)) return false;
+  if (err.name === "AbortError" || /\baborted\b/i.test(err.message)) return true;
+  return /^(?:MCP_TOOL_REVOKED|UNITY_OFFICIAL_MCP_DISABLED|MCP_UNITY_CHECK_DEADLINE|MCP_UNITY_WORKSPACE_SCOPE_MISMATCH|MCP_STDIO_APPROVAL_REQUIRED)\b/.test(
+    err.message,
+  );
+}
+
+function createMcpDispatchGate(assertDispatchAllowed?: () => void) {
+  let gateFailure: unknown = null;
+  let failed = false;
+  const check = assertDispatchAllowed
+    ? () => {
+        try {
+          assertDispatchAllowed();
+        } catch (err) {
+          failed = true;
+          gateFailure = err;
+          throw err;
+        }
+      }
+    : undefined;
+  return {
+    check,
+    isGateError: (err: unknown) =>
+      (failed && err === gateFailure) || isMcpDispatchAbortOrRevokedError(err),
+  };
+}
+
+async function ensureMcpInitialized(
+  server: MCPServer,
+  session: McpSessionState,
+  assertDispatchAllowed?: () => void,
+): Promise<void> {
+  if (session.initializing) {
+    await session.initializing;
+    assertDispatchAllowed?.();
+    return;
+  }
+  if (session.initialized) {
+    assertDispatchAllowed?.();
+    return;
+  }
+  assertDispatchAllowed?.();
+  const initializing = initializeMcpSession(server, session, assertDispatchAllowed);
   session.initializing = initializing;
   try { await initializing; }
   finally { if (session.initializing === initializing) delete session.initializing; }
 }
 
-async function initializeMcpSession(server: MCPServer, session: McpSessionState): Promise<void> {
+async function initializeMcpSession(
+  server: MCPServer,
+  session: McpSessionState,
+  assertDispatchAllowed?: () => void,
+): Promise<void> {
   const initializeRequest: JsonRpcRequest = {
     jsonrpc: "2.0",
     id: ++rpcIdCounter,
@@ -656,7 +704,10 @@ async function initializeMcpSession(server: MCPServer, session: McpSessionState)
     },
   };
 
-  const runInitialize = async () => sendJsonRpcRequest(server.url, initializeRequest, session);
+  const runInitialize = async () => {
+    assertDispatchAllowed?.();
+    return sendJsonRpcRequest(server.url, initializeRequest, session);
+  };
 
   let initialized = false;
   try {
@@ -666,6 +717,7 @@ async function initializeMcpSession(server: MCPServer, session: McpSessionState)
     if (protocolVersion) session.protocolVersion = protocolVersion;
     initialized = true;
   } catch (err) {
+    if (isMcpDispatchAbortOrRevokedError(err)) throw err;
     if (err instanceof MCPRequestError && err.sessionId && !session.sessionId) {
       session.sessionId = err.sessionId;
       const initJson = await runInitialize();
@@ -683,11 +735,13 @@ async function initializeMcpSession(server: MCPServer, session: McpSessionState)
 
   // Best-effort notification for streamable MCP initialization lifecycle.
   try {
+    assertDispatchAllowed?.();
     await sendJsonRpcRequest(server.url, {
       jsonrpc: "2.0",
       method: "notifications/initialized",
     }, session);
-  } catch {
+  } catch (err) {
+    if (isMcpDispatchAbortOrRevokedError(err)) throw err;
     // Some servers ignore or reject this notification; discovery can still proceed.
   }
 }
@@ -1098,6 +1152,7 @@ async function selectUnityMcpWorkspace(
   session: McpSessionState,
   assertDispatchAllowed?: () => void,
 ) {
+  assertDispatchAllowed?.();
   const instances = await unityMcpInstances(binding.serverUrl, session);
   const matches = instances.filter(instance =>
     instance.hash === binding.projectHash && instance.id === binding.instanceId &&
@@ -1120,7 +1175,8 @@ async function callStdioMcpTool(
   args: Record<string, unknown>,
   assertDispatchAllowed?: () => void,
 ): Promise<string> {
-  assertDispatchAllowed?.();
+  const gate = createMcpDispatchGate(assertDispatchAllowed);
+  gate.check?.();
   const server = stdioServerRegistry.get(serverUrl);
   if (!server) {
     throw new Error(`MCP_CALL_FAILURE[unreachable] Stdio MCP server "${serverUrl}" is not registered.`);
@@ -1136,7 +1192,7 @@ async function callStdioMcpTool(
   if (!invoke) {
     throw new Error("MCP_CALL_FAILURE[unreachable] Stdio MCP runner unavailable in current runtime.");
   }
-  assertDispatchAllowed?.();
+  gate.check?.();
   let result: unknown;
   try {
     result = await invoke("mcp_stdio_call_tool", {
@@ -1146,6 +1202,7 @@ async function callStdioMcpTool(
       arguments: args,
     });
   } catch (err) {
+    if (gate.isGateError(err)) throw err;
     const message = err instanceof Error && err.message ? err.message : String(err);
     if (/MCP_STDIO_APPROVAL_REQUIRED/.test(message)) throw new Error(message);
     const diagnostic = toMcpDiagnostic(toStdioInvokeError(err, serverUrl));
@@ -1188,11 +1245,12 @@ async function serializeUnityMcpRequest<T>(serverUrl: string, task: () => Promis
 
 export function readBoundUnityMcpEditorState(binding: UnityMcpWorkspaceBinding, assertDispatchAllowed?: () => void): Promise<unknown> {
   return serializeUnityMcpRequest(binding.serverUrl, async () => {
-    assertDispatchAllowed?.();
+    const gate = createMcpDispatchGate(assertDispatchAllowed);
+    gate.check?.();
     const session = getSession(binding.serverUrl);
-    await ensureMcpInitialized({ name: "MCP", type: "http", url: binding.serverUrl }, session);
-    await selectUnityMcpWorkspace(binding, session, assertDispatchAllowed);
-    assertDispatchAllowed?.();
+    await ensureMcpInitialized({ name: "MCP", type: "http", url: binding.serverUrl }, session, gate.check);
+    await selectUnityMcpWorkspace(binding, session, gate.check);
+    gate.check?.();
     const response = await sendJsonRpcRequest(binding.serverUrl, {
       jsonrpc: "2.0", id: ++rpcIdCounter, method: "resources/read",
       params: { uri: "mcpforunity://editor/state" },
@@ -1208,9 +1266,10 @@ async function callMcpTool(
   binding?: UnityMcpWorkspaceBinding,
   assertDispatchAllowed?: () => void,
 ): Promise<string> {
-  assertDispatchAllowed?.();
+  const gate = createMcpDispatchGate(assertDispatchAllowed);
+  gate.check?.();
   const session = getSession(serverUrl);
-  await ensureMcpInitialized({ name: "MCP", type: "http", url: serverUrl }, session);
+  await ensureMcpInitialized({ name: "MCP", type: "http", url: serverUrl }, session, gate.check);
 
   const request: JsonRpcRequest = {
     jsonrpc: "2.0",
@@ -1221,19 +1280,21 @@ async function callMcpTool(
 
   let json: JsonRpcResponse;
   try {
-    if (binding) await selectUnityMcpWorkspace(binding, session, assertDispatchAllowed);
-    assertDispatchAllowed?.();
+    if (binding) await selectUnityMcpWorkspace(binding, session, gate.check);
+    gate.check?.();
     json = await sendJsonRpcRequest(serverUrl, request, session);
   } catch (err) {
     try {
-      if (!shouldRecoverSession(err)) throw err;
+      if (gate.isGateError(err) || !shouldRecoverSession(err)) throw err;
+      gate.check?.();
       resetSession(serverUrl);
       const refreshed = getSession(serverUrl);
-      await ensureMcpInitialized({ name: "MCP", type: "http", url: serverUrl }, refreshed);
-      if (binding) await selectUnityMcpWorkspace(binding, refreshed, assertDispatchAllowed);
-      assertDispatchAllowed?.();
+      await ensureMcpInitialized({ name: "MCP", type: "http", url: serverUrl }, refreshed, gate.check);
+      if (binding) await selectUnityMcpWorkspace(binding, refreshed, gate.check);
+      gate.check?.();
       json = await sendJsonRpcRequest(serverUrl, request, refreshed);
     } catch (finalErr) {
+      if (gate.isGateError(finalErr)) throw finalErr;
       const diagnostic = toMcpDiagnostic(finalErr);
       const category = /session/i.test(diagnostic.message) ? "session" : diagnostic.category;
       throw new Error(`MCP_CALL_FAILURE[${category}] ${diagnostic.message}`);

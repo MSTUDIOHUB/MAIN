@@ -132,3 +132,67 @@ test("MCP SSE notifications and mismatched ids cannot consume a Coplay response"
   assert.deepEqual(routes, ["initialize", "notifications/initialized", "tools/list", "resources/read",
     "resources/read", "tools/call", "tools/call"]);
 });
+
+test("executeMcpTool enforces assertDispatchAllowed before initial dispatch and before session-recovery retry", async (t) => {
+  __clearMcpDiscoveryFailureCacheForTests();
+  t.after(() => {
+    __clearMcpDiscoveryFailureCacheForTests();
+    __setMcpInvokeForTests(null);
+  });
+
+  // Scenario A: revoked or aborted before session recovery retry must not re-initialize or dispatch a 2nd tools/call.
+  for (const mode of ["revoked", "aborted"]) {
+    const url = `http://127.0.0.1:18762/${mode}/mcp`;
+    const methods = [];
+    let allow = true;
+    __setMcpInvokeForTests(async (_command, args) => {
+      const req = JSON.parse(args.body);
+      methods.push(req.method);
+      if (req.method === "initialize") {
+        return {
+          status: 200,
+          ok: true,
+          contentType: "application/json",
+          headers: { "mcp-session-id": "s-1" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }),
+        };
+      }
+      if (req.method === "notifications/initialized") {
+        return { status: 202, ok: true, headers: {}, body: "" };
+      }
+      if (req.method === "tools/call") {
+        // Simulate server returning an invalid session error while client revokes/aborts before retry.
+        allow = false;
+        return {
+          status: 404,
+          ok: false,
+          contentType: "application/json",
+          headers: {},
+          body: JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32001, message: "Invalid session" } }),
+        };
+      }
+      return { status: 200, ok: true, contentType: "application/json", headers: {}, body: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }) };
+    });
+
+    const controller = new AbortController();
+    const check = () => {
+      if (!allow) {
+        if (mode === "aborted") {
+          controller.abort("canceled_mid_call");
+          controller.signal.throwIfAborted();
+        }
+        throw new Error("MCP_TOOL_REVOKED: server disabled mid-call");
+      }
+    };
+
+    await assert.rejects(
+      executeMcpTool(url, "demo_tool", { q: 1 }, undefined, check),
+      mode === "aborted" ? (err) => err === "canceled_mid_call" : /MCP_TOOL_REVOKED/,
+    );
+    assert.deepEqual(
+      methods,
+      ["initialize", "notifications/initialized", "tools/call"],
+      `${mode}: retry must be blocked before resetSession/re-initialize and second tools/call`,
+    );
+  }
+});

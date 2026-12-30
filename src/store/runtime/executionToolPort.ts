@@ -34,6 +34,7 @@ import {
 import { executeResolveReviewFindingReceiptJson } from "./executionPlanAuthorization";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, isMainSelfControlToolName, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL, UNITY_GAME_VIEW_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime/workspaceReadPolicy";
 import { enableRuntimeV2UnityOfficialMcp, recoverRuntimeV2UnityConsole, runtimeV2WorkspaceMcpSnapshot, runtimeV2ConnectorForCall } from "./executionUnityOfficialMcp";
+import { assertRuntimeV2McpDispatchAllowed } from "./executionAuthorizationContext";
 import { executeRuntimeV2MainSelfControlTool } from "./executionMainSelfControl";
 import {
   RUNTIME_V2_VALIDATION_TOOL_NAMES,
@@ -229,6 +230,16 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
           ...(toolName === UNITY_MCP_CONSOLE_TOOL && isRuntimeV2EditorDiagnosticRepair(aggregateForCurrentTurn(input)) ? { unityConsoleRepairScope: true } : {}),
           unityConsoleSignal: signal,
           isUnityOfficialMcpEnabled: () => input.get().config.unityOfficialMcpEnabled === true,
+          assertMcpDispatchAllowed: ({ serverUrl, toolName: mcpToolName, entry }) =>
+            assertRuntimeV2McpDispatchAllowed({
+              state: input.get(),
+              authorization: authorizationFor(input),
+              serverUrl,
+              toolName: mcpToolName,
+              entry,
+              signal,
+              workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
+            }),
           skillCatalog: input.context.skillCatalog,
           knowledgeReferences: input.context.knowledgeContext?.references || [],
           ...(toolName === "knowledge_search" ? {
@@ -339,7 +350,11 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
                     commandStartedAtMs = input.now();
                   }
                   const result = await executeTool(toolName, executionArgs, nativeRoot, input.context.runSessionKey, options);
-                  if (commandPermissionWatch || toolName === "web_search" || toolName === "web_fetch") signal.throwIfAborted();
+                  const catalogSource = runtimeV2CatalogToolSource(authorizationFor(input), toolName);
+                  if (commandPermissionWatch || toolName === "web_search" || toolName === "web_fetch" ||
+                      catalogSource === "mcp" || toolName === UNITY_MCP_CONSOLE_TOOL || toolName === "unity_mcp_scene") {
+                    signal.throwIfAborted();
+                  }
                   if (verifyWrite && parseResultRecord(result)?.success === true) verifiedMcpWriteVersions = await verifyWrite();
                   return result;
                 },

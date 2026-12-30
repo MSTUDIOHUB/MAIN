@@ -183,7 +183,7 @@
 
 模型没有提供公开进展时，Capsule 只使用真实的工具状态与受阻原因。局部测试显示实际尝试序号和可识别的诊断。清理未确认时立即提示。最终结果按复制的源码和版本汇总，保留失败、正常退出、已核对输出和清理情况。进程输出只能解释本次检查，不能单独确认项目缺陷或项目验收通过。
 
-[事件和检查点](../src/lib/runtime/checkpoint.ts)承载可重放的事实。按工作区、Session 代次、Turn、Run、attempt 和命令身份核对。v5 检查点只持久化一份事件记录，消费者通过统一规范化与重放恢复聚合状态。UI、日志和评测工具都不需要另存第二套任务状态。纯遥测心跳（`subagent.telemetry`）和非终态展示投影（`projection.published` 且 `audience !== "final"`）仅推进内存检查点并同步发布给界面，跳过冗余全量快照落盘；下一个副作用栅栏、引导、终态投影或结束事件会连同先前缓冲事件一并同步持久化（[检查点端口](../src/store/runtime/checkpointPort.ts)）。单会话作用域绑定（[会话动作端口](../src/store/sessionActionPort.ts)）执行跨会话操作时须先校验调用方代次再委托根 Store，且创建/派发后核验目标会话与运行所有权已注册（[Store 启动入口](../src/store/useAppStore.ts)）。
+[事件和检查点](../src/lib/runtime/checkpoint.ts)承载可重放的事实。按工作区、Session 代次、Turn、Run、attempt 和命令身份核对。v5 检查点只持久化一份事件记录，消费者通过统一规范化与重放恢复聚合状态。UI、日志和评测工具都不需要另存第二套任务状态。纯遥测心跳（`subagent.telemetry`）和无派发标记的非终态展示投影（`projection.published` 且 `audience !== "final"` 且无 `dispatchCommandKey`）仅推进内存检查点并同步发布给界面，跳过冗余全量快照落盘；带有 `dispatchCommandKey` 的副作用派发标记以及下一个副作用栅栏、引导、终态投影或结束事件会连同先前缓冲事件一并同步持久化（[检查点端口](../src/store/runtime/checkpointPort.ts)）。单会话作用域绑定（[会话动作端口](../src/store/sessionActionPort.ts)）执行跨会话操作时须先校验调用方代次再委托根 Store，且创建/派发后核验目标会话与运行所有权已注册（[Store 启动入口](../src/store/useAppStore.ts)）。
 
 - 在有权限的执行和验证阶段，模型可以直接调用 `update_tasks`，是否列清单由模型决定。执行清单从当前回合的 `update_tasks`、执行约定或已批准计划生成。显式任务可用 `kind` 和工作区相对路径 `targets` 关联读写回执。命令步骤可以用 `command` 和 `cwd` 关联[同一 Run 的实际命令回执](../src/lib/runtime/turnTaskCommands.ts)，默认目录为工作区根目录。清单不授予权限，也不会触发命令。没有文件修改的命令任务单独展示已执行的检查，不能把中间步骤当成整个请求已经完成。普通直接执行仍有明确的待改目标时，中途测试通过不能结案。模型可根据新证据用 `update_tasks` 调整清单。完成数与已写入数分列。工具历史保留全部尝试，最终验证只看当前版本。
 - 有权限的工作区分析也可以使用 `update_tasks`。没有父任务清单时，[任务投影](../src/lib/runtime/turnTasks.ts)可直接显示本次 Run 中模型委派的子任务，无需再发一次工具调用。展示委派进度不产生验收证据。

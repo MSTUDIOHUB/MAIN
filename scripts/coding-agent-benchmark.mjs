@@ -104,17 +104,49 @@ function uniqueCommandRecords(events) {
   });
 }
 
+function normalizeCommittedTarget(value) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  return raw ? raw.replace(/\\/g, "/").replace(/^\.\//, "") : "";
+}
+
+function uniqueSubagentCommitRecords(events) {
+  const seen = new Set();
+  return events.filter(entry => {
+    const p = entry.payload || {};
+    const evidenceIds = Array.isArray(p.evidenceIds) ? p.evidenceIds.filter(Boolean) : [];
+    const key = JSON.stringify([p.jobId ?? null, p.childRunId ?? null, evidenceIds.length ? evidenceIds : null, p.targets ?? []]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function uniqueSubagentStagedRecords(events) {
+  const seen = new Set();
+  return events.filter(entry => {
+    const p = entry.payload || {};
+    const key = p.evidenceId || JSON.stringify([p.jobId ?? null, p.toolName ?? null, p.targets ?? [], entry.timestamp ?? null]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 /** Summarize by canonical Run. When the submit timestamp is absent, report
  * timing from run admission separately. Avoid guessing the UI send time. */
 export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
-  const byRun = new Map();
+  const allByRun = new Map();
   for (const event of events) {
     const id = event.payload.runId;
-    if (!event.event.startsWith("store.runtime_v2_") || !id || (runId && id !== runId)) continue;
-    if (!byRun.has(id)) byRun.set(id, []);
-    byRun.get(id).push(event);
+    if (!event.event.startsWith("store.runtime_v2_") || !id) continue;
+    if (!allByRun.has(id)) allByRun.set(id, []);
+    allByRun.get(id).push(event);
   }
-  return [...byRun].map(([runId, run]) => {
+  const targetEntries = runId
+    ? (allByRun.has(runId) ? [[runId, allByRun.get(runId)]] : [])
+    : [...allByRun];
+
+  return targetEntries.map(([currentRunId, run]) => {
     const timeOf = event => event ? nativeTime(event.timestamp) : NaN;
     const admission = run.find(entry => /(?:chat|workspace_read|execute|plan)_admitted$/.test(entry.event))
       ?? run.find(entry => entry.payload.eventType === "run.started");
@@ -125,14 +157,47 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
     const opened = uniqueCommandRecords(run.filter(entry => /_provider_request_opened$/.test(entry.event)));
     const timedDispatches = uniqueCommandRecords(run.filter(entry => entry.event.endsWith("_provider_request_timing") &&
       entry.payload.stage === "dispatched"));
-    const dispatch = timedDispatches[0] ?? opened[0];
+    const auditDispatches = uniqueCommandRecords(run.filter(entry => entry.event.endsWith("_provider_context_audit")));
+    const dispatch = timedDispatches[0] ?? auditDispatches[0] ?? opened[0];
     const result = uniqueCommandRecords(run.filter(entry => /_(?:provider_wire_shape|plan_provider_response_shape)$/.test(entry.event)));
+    const settledAudit = uniqueCommandRecords(run.filter(entry => entry.event.endsWith("_provider_context_audit_settled")));
     const receipt = run.find(entry =>
       /_(?:plan_read_completed|tool_execution_completed)$/.test(entry.event) &&
       READ_FILE_TOOL_NAMES.has(entry.payload.toolName) &&
       (entry.event.endsWith("_plan_read_completed") || entry.payload.status === "succeeded"));
-    const mutation = run.find(entry => entry.event.endsWith("_tool_execution_completed") &&
-      entry.payload.mutationCommitted === true);
+    const directMutations = uniqueCommandRecords(run.filter(entry => entry.event.endsWith("_tool_execution_completed") &&
+      entry.payload.mutationCommitted === true));
+    const subagentCommits = uniqueSubagentCommitRecords(run.filter(entry =>
+      entry.event.endsWith("_subagent_mutation_committed")));
+    const subagentStaged = uniqueSubagentStagedRecords(run.filter(entry =>
+      entry.event.endsWith("_subagent_mutation_staged")));
+    const allCommittedMutations = [...directMutations, ...subagentCommits].sort((a, b) => timeOf(a) - timeOf(b));
+    const mutation = allCommittedMutations[0];
+    const committedFiles = new Set();
+    for (const entry of directMutations) {
+      const evVersions = Array.isArray(entry.payload.evidenceVersions) ? entry.payload.evidenceVersions : [];
+      let addedFromEvidence = false;
+      for (const ev of evVersions) {
+        if (ev?.kind === "mutation") {
+          const normalized = normalizeCommittedTarget(ev.target);
+          if (normalized) {
+            committedFiles.add(normalized);
+            addedFromEvidence = true;
+          }
+        }
+      }
+      if (!addedFromEvidence) {
+        const fallback = normalizeCommittedTarget(entry.payload.target);
+        if (fallback) committedFiles.add(fallback);
+      }
+    }
+    for (const entry of subagentCommits) {
+      const targets = Array.isArray(entry.payload.targets) ? entry.payload.targets : [];
+      for (const target of targets) {
+        const normalized = normalizeCommittedTarget(target);
+        if (normalized) committedFiles.add(normalized);
+      }
+    }
     const validation = uniqueCommandRecords(run.filter(entry => entry.event.endsWith("_tool_execution_completed") &&
       typeof entry.payload.validationPassed === "boolean"));
     const firstRawText = result.find(entry => finite(entry.payload.firstPublicTextMs ??
@@ -147,9 +212,16 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
       entry.payload.stage === "first_public_text");
     const firstMilestone = run.find(entry => entry.event.endsWith("_projection_published") &&
       entry.payload.audience === "chat_milestone" && entry.payload.storeDisposition !== "ignored");
-    const started = finite(submittedAt) && byRun.size === 1 ? submittedAt : timeOf(admission);
-    const startedFrom = finite(submittedAt) && byRun.size === 1 ? "submitted" : "run_admission";
-    const usage = summarizeBenchmarkUsage(result.map(entry => entry.payload.providerUsage ?? entry.payload));
+    const started = finite(submittedAt) && targetEntries.length === 1 ? submittedAt : timeOf(admission);
+    const startedFrom = finite(submittedAt) && targetEntries.length === 1 ? "submitted" : "run_admission";
+    const usageRowsForRun = (runEvents) => {
+      const wire = uniqueCommandRecords(runEvents.filter(entry =>
+        /_(?:provider_wire_shape|plan_provider_response_shape)$/.test(entry.event)));
+      if (wire.length > 0) return wire.map(entry => entry.payload.providerUsage ?? entry.payload);
+      return uniqueCommandRecords(runEvents.filter(entry =>
+        entry.event.endsWith("_provider_context_audit_settled"))).map(entry => entry.payload);
+    };
+    const usage = summarizeBenchmarkUsage(usageRowsForRun(run));
     const official = summary?.payload;
     const inputTokens = official?.providerInputTokens ?? usage.inputTokens;
     const cachedInputTokens = official?.providerCachedInputTokens ?? usage.cachedInputTokens;
@@ -161,8 +233,47 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
       ? "plan" : admission?.payload.strategy ??
       ({ runtime_v2_chat_admitted: "chat", runtime_v2_workspace_read_admitted: "analyze",
          runtime_v2_execute_admitted: "execute", runtime_v2_plan_admitted: "plan" }[admission?.event.replace("store.", "")]) ?? null;
+    const providerRequests = official?.modelRequestCount ??
+      (timedDispatches.length || auditDispatches.length || opened.length);
+
+    const childEntries = [...allByRun].filter(([candidateRunId, candidateEvents]) =>
+      candidateRunId !== currentRunId && (
+        candidateRunId.startsWith(`${currentRunId}:child:`) ||
+        candidateEvents.some(entry => entry.payload.parentRunId === currentRunId)
+      ),
+    );
+    const subagentProviderRequests = sum(childEntries.map(([, childEvents]) => {
+      const childAudit = uniqueCommandRecords(childEvents.filter(entry => entry.event.endsWith("_provider_context_audit")));
+      const childDispatches = uniqueCommandRecords(childEvents.filter(entry =>
+        entry.event.endsWith("_provider_request_timing") && entry.payload.stage === "dispatched"));
+      const childResults = childEvents.filter(entry => entry.event.endsWith("_subagent_provider_result"));
+      return childAudit.length || childDispatches.length || childResults.length;
+    }));
+    const childStaged = uniqueSubagentStagedRecords(childEntries.flatMap(([, childEvents]) =>
+      childEvents.filter(entry => entry.event.endsWith("_subagent_mutation_staged"))));
+    const allStaged = uniqueSubagentStagedRecords([...subagentStaged, ...childStaged]);
+    const taskUsage = childEntries.length === 0
+      ? {
+          inputTokens,
+          cachedInputTokens,
+          uncachedInputTokens: finite(inputTokens) && finite(cachedInputTokens) ? inputTokens - cachedInputTokens : null,
+          outputTokens: official?.providerOutputTokens ?? usage.outputTokens,
+        }
+      : (() => {
+          const combined = summarizeBenchmarkUsage([
+            ...usageRowsForRun(run),
+            ...childEntries.flatMap(([, childEvents]) => usageRowsForRun(childEvents)),
+          ]);
+          return {
+            inputTokens: combined.inputTokens,
+            cachedInputTokens: combined.cachedInputTokens,
+            uncachedInputTokens: combined.uncachedInputTokens,
+            outputTokens: combined.outputTokens,
+          };
+        })();
+
     return {
-      application: "main", runId, strategy, resultKind, timingOrigin: startedFrom,
+      application: "main", runId: currentRunId, strategy, resultKind, timingOrigin: startedFrom,
       firstDispatchMs: elapsed(started, timeOf(dispatch)),
       firstProviderTextMs: elapsed(started, rawTextAt),
       firstVisibleMs: elapsed(started, firstVisibleAt),
@@ -170,7 +281,7 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
       firstFileReadMs: elapsed(started, timeOf(receipt)),
       firstMutationMs: elapsed(started, timeOf(mutation)),
       elapsedMs: elapsed(started, timeOf(final)) ?? (startedFrom === "run_admission" ? official?.elapsedMs ?? null : null),
-      providerRequests: official?.modelRequestCount ?? (timedDispatches.length || opened.length),
+      providerRequests,
       providerWallMs: official?.modelRequestToResponseMs ??
         (result.length && result.every(entry => finite(entry.payload.dispatchElapsedMs))
           ? sum(result.map(entry => entry.payload.dispatchElapsedMs)) : null),
@@ -178,6 +289,24 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
         uncachedInputTokens: finite(inputTokens) && finite(cachedInputTokens) ? inputTokens - cachedInputTokens : null },
       validation: { passed: validation.filter(entry => entry.payload.validationPassed).length,
         failed: validation.filter(entry => !entry.payload.validationPassed).length },
+      mutations: {
+        directCommitted: directMutations.length,
+        subagentCommitted: subagentCommits.length,
+        committedTotal: directMutations.length + subagentCommits.length,
+        stagedBySubagents: allStaged.length,
+        files: [...committedFiles],
+        fileCount: committedFiles.size,
+      },
+      task: {
+        childRunCount: childEntries.length,
+        parentProviderRequests: providerRequests,
+        subagentProviderRequests,
+        totalProviderRequests: providerRequests + subagentProviderRequests,
+        stagedSubagentMutations: allStaged.length,
+        committedMutations: directMutations.length + subagentCommits.length,
+        committedMutationFiles: [...committedFiles],
+        usage: taskUsage,
+      },
     };
   });
 }
