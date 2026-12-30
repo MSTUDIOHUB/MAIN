@@ -9,7 +9,7 @@ import { useStaticCSharpCompiler } from "../../lib/runtime/csharpCompilation";
 import { checkCSharp, CSHARP_TIMEOUT_MS } from "./executionCSharpCompilation";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { authorizeToolForCurrentTurn } from "./executionAuthorization";
-import { assertRuntimeV2McpDispatchAllowed, authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
+import { assertRuntimeV2McpDispatchAllowed, authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction, runtimeV2ToolRiskForCall } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2ToolWithDeadline } from "./executionToolDeadline";
 import { observeBoundUnityMcpDiagnostics } from "./executionUnityMcpDiagnostics";
@@ -44,16 +44,29 @@ export async function confirmRuntimeV2BoundUnityConsole(
         workspaceMcpSnapshot: snapshot,
         unityConsoleSignal: probeSignal,
         isUnityOfficialMcpEnabled: () => ports.get().config.unityOfficialMcpEnabled === true,
-        assertMcpDispatchAllowed: ({ serverUrl, toolName: mcpToolName, entry }) =>
+        assertMcpDispatchAllowed: ({ serverUrl, toolName: mcpToolName, entry }) => {
+          const liveState = ports.get();
+          const liveAuth = authorizationFor(ports);
+          const riskContext = {
+            workspace,
+            workspaceMcpSnapshot: snapshot,
+            approvedLocalFileReadPaths: liveState.approvedLocalFileReadPaths,
+          };
+          const risk =
+            (entry ? runtimeV2ToolRiskForCall(liveAuth, entry.exposedName, {}, riskContext) : null) ??
+            runtimeV2ToolRiskForCall(liveAuth, toolName, {}, riskContext) ??
+            null;
           assertRuntimeV2McpDispatchAllowed({
-            state: ports.get(),
-            authorization: authorizationFor(ports),
+            state: liveState,
+            authorization: liveAuth,
             serverUrl,
             toolName: mcpToolName,
             entry,
+            risk,
             signal: probeSignal,
             workspaceMcpSnapshot: snapshot,
-          }),
+          });
+        },
         skipSessionToolUnlock: true,
       });
       probeSignal.throwIfAborted();

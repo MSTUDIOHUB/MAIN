@@ -17,15 +17,16 @@ export function needsEffectDispatch(command: RuntimeV2Command) {
     !["assert_workspace_files", "record_execution_contract", "update_tasks", "resolve_review_finding", "ask_user_questions"].includes(name);
 }
 
-/** Only a schedule requiring an explicit handoff AND a missing handoff
- * proves non-dispatch. A historical schedule by itself proves nothing. */
+/** Only a schedule requiring a durable explicit handoff AND a missing handoff
+ * proves non-dispatch. Historical schedules without `dispatchFenceDurable`
+ * may have buffered the fence in memory and therefore prove nothing. */
 export function mayHaveDispatched(state: TurnAggregateV1, command: RuntimeV2Command) {
   if (!needsEffectDispatch(command)) return false;
   for (let index = state.events.length - 1; index >= 0; index--) {
     const event = state.events[index]!;
     if (event.type === "projection.published" && event.dispatchCommandKey === command.idempotencyKey) return true;
     if (event.type === "command.scheduled" && event.command.idempotencyKey === command.idempotencyKey) {
-      return event.requiresDispatchCommit !== true;
+      return event.requiresDispatchCommit !== true || event.dispatchFenceDurable !== true;
     }
   }
   return true;

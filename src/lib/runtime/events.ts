@@ -124,6 +124,11 @@ export type RuntimeV2Event =
       readonly type: "command.scheduled";
       /** Set by the controller only, never by provider tool arguments. */
       readonly requiresDispatchCommit?: true;
+      /** Proves the producer durably flushed the pre-dispatch fence before
+       * entering the effect port. Older checkpoints carrying only
+       * `requiresDispatchCommit` may have buffered the timeline fence in memory
+       * and cannot prove non-dispatch on cold recovery. */
+      readonly dispatchFenceDurable?: true;
       readonly run: RuntimeV2RunIdentity;
       readonly command: RuntimeV2Command;
     })

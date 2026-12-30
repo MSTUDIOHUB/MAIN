@@ -34,7 +34,7 @@ import {
 import { executeResolveReviewFindingReceiptJson } from "./executionPlanAuthorization";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, isMainSelfControlToolName, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL, UNITY_GAME_VIEW_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime/workspaceReadPolicy";
 import { enableRuntimeV2UnityOfficialMcp, recoverRuntimeV2UnityConsole, runtimeV2WorkspaceMcpSnapshot, runtimeV2ConnectorForCall } from "./executionUnityOfficialMcp";
-import { assertRuntimeV2McpDispatchAllowed } from "./executionAuthorizationContext";
+import { assertRuntimeV2McpDispatchAllowed, runtimeV2ToolRiskForCall } from "./executionAuthorizationContext";
 import { executeRuntimeV2MainSelfControlTool } from "./executionMainSelfControl";
 import {
   RUNTIME_V2_VALIDATION_TOOL_NAMES,
@@ -230,16 +230,31 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
           ...(toolName === UNITY_MCP_CONSOLE_TOOL && isRuntimeV2EditorDiagnosticRepair(aggregateForCurrentTurn(input)) ? { unityConsoleRepairScope: true } : {}),
           unityConsoleSignal: signal,
           isUnityOfficialMcpEnabled: () => input.get().config.unityOfficialMcpEnabled === true,
-          assertMcpDispatchAllowed: ({ serverUrl, toolName: mcpToolName, entry }) =>
+          assertMcpDispatchAllowed: ({ serverUrl, toolName: mcpToolName, entry }) => {
+            const liveState = input.get();
+            const liveAuth = authorizationFor(input);
+            const mcpSnapshot = runtimeV2WorkspaceMcpSnapshot(input);
+            const riskContext = {
+              workspace: input.context.runWorkspace,
+              workspaceMcpSnapshot: mcpSnapshot,
+              approvedLocalFileReadPaths: liveState.approvedLocalFileReadPaths,
+            };
+            const risk =
+              (entry ? runtimeV2ToolRiskForCall(liveAuth, entry.exposedName, args, riskContext) : null) ??
+              runtimeV2ToolRiskForCall(liveAuth, toolName, args, riskContext) ??
+              authorization.risk ??
+              null;
             assertRuntimeV2McpDispatchAllowed({
-              state: input.get(),
-              authorization: authorizationFor(input),
+              state: liveState,
+              authorization: liveAuth,
               serverUrl,
               toolName: mcpToolName,
               entry,
+              risk,
               signal,
-              workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
-            }),
+              workspaceMcpSnapshot: mcpSnapshot,
+            });
+          },
           skillCatalog: input.context.skillCatalog,
           knowledgeReferences: input.context.knowledgeContext?.references || [],
           ...(toolName === "knowledge_search" ? {

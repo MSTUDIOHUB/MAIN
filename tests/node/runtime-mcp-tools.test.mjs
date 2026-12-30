@@ -1303,3 +1303,178 @@ test("Runtime MCP tool port blocks revoked, removed, replaced, and aborted HTTP 
     assert.equal(toolsCallCount, 1, `${mode}: must not retry tools/call after session invalidation`);
   }
 });
+
+test("Runtime MCP tool port enforces live risk-level revocation (external_read / external_write / unity_official) before dispatch, during initialize, and before session-recovery retry", async (t) => {
+  t.after(() => {
+    mcpClient.__setMcpInvokeForTests(null);
+    mcpClient.__clearMcpDiscoveryFailureCacheForTests();
+  });
+
+  const makeTool = (url, name, description, serverName = "Fixture Risk MCP") => ({
+    name,
+    description,
+    inputSchema: { type: "object", properties: { input: { type: "string" } }, required: ["input"] },
+    _mainMcpOrigin: { serverName, serverUrl: url, remoteName: name },
+  });
+
+  const runCmd = (toolName, key, phase = "observing") => ({
+    kind: "execute_tool",
+    phase,
+    run: {
+      sessionKey: "session-mcp",
+      sessionEpoch: "epoch-mcp",
+      turnId: "turn-mcp",
+      runId: "run-mcp-risk",
+      parentRunId: null,
+      attemptId: "attempt-mcp-risk",
+    },
+    idempotencyKey: key,
+    payload: { toolCallId: `call-${key}`, toolName, arguments: { input: "abc" } },
+  });
+
+  // 1. external_read disabled BEFORE call -> 0 dispatches.
+  {
+    const url = "http://risk-read-before.example/mcp";
+    const tool = makeTool(url, "docs_search", "Search external docs");
+    const state = stateForMcp([tool], { docs_search: url }, {
+      mcpServers: [{ name: "Fixture Risk MCP", type: "http", url, enabled: true }],
+    });
+    state.config.toolPermissionPolicy = { disabledRiskLevels: ["external_read"] };
+    const ports = portsFor(state);
+    const entry = authorizationContext.authorizationFor(ports).toolCatalog.entries.find(e => e.source === "mcp");
+    let toolsCallCount = 0;
+    mcpClient.__setMcpInvokeForTests(async (_cmd, payload) => {
+      if (JSON.parse(payload.body).method === "tools/call") toolsCallCount += 1;
+      return { status: 200, ok: true, body: "{}" };
+    });
+    const completion = await executionToolPort.createRuntimeV2ToolPort(ports).execute({
+      command: runCmd(entry.exposedName, "risk-read-before"),
+      signal: new AbortController().signal,
+    });
+    assert.notEqual(completion.status, "succeeded");
+    assert.equal(toolsCallCount, 0);
+  }
+
+  // 2. external_read disabled DURING initialize -> 0 dispatches.
+  {
+    const url = "http://risk-read-init.example/mcp";
+    const tool = makeTool(url, "docs_search", "Search external docs");
+    const state = stateForMcp([tool], { docs_search: url }, {
+      mcpServers: [{ name: "Fixture Risk MCP", type: "http", url, enabled: true }],
+    });
+    const ports = portsFor(state);
+    const entry = authorizationContext.authorizationFor(ports).toolCatalog.entries.find(e => e.source === "mcp");
+    let toolsCallCount = 0;
+    mcpClient.__setMcpInvokeForTests(async (_cmd, payload) => {
+      const req = JSON.parse(payload.body);
+      if (req.method === "initialize") {
+        state.config.toolPermissionPolicy = { disabledRiskLevels: ["external_read"] };
+        return {
+          status: 200, ok: true, contentType: "application/json", headers: { "mcp-session-id": "s-init" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }),
+        };
+      }
+      if (req.method === "tools/call") toolsCallCount += 1;
+      return { status: 202, ok: true, headers: {}, body: "" };
+    });
+    const completion = await executionToolPort.createRuntimeV2ToolPort(ports).execute({
+      command: runCmd(entry.exposedName, "risk-read-init"),
+      signal: new AbortController().signal,
+    });
+    assert.equal(completion.status, "failed");
+    assert.match(completion.modelContent, /MCP_TOOL_REVOKED.*external_read/);
+    assert.equal(toolsCallCount, 0);
+  }
+
+  // 3. external_read disabled AFTER first tools/call invalid session, BEFORE retry -> 1 dispatch.
+  {
+    const url = "http://risk-read-retry.example/mcp";
+    const tool = makeTool(url, "docs_search", "Search external docs");
+    const state = stateForMcp([tool], { docs_search: url }, {
+      mcpServers: [{ name: "Fixture Risk MCP", type: "http", url, enabled: true }],
+    });
+    const ports = portsFor(state);
+    const entry = authorizationContext.authorizationFor(ports).toolCatalog.entries.find(e => e.source === "mcp");
+    let toolsCallCount = 0;
+    mcpClient.__setMcpInvokeForTests(async (_cmd, payload) => {
+      const req = JSON.parse(payload.body);
+      if (req.method === "initialize") {
+        return {
+          status: 200, ok: true, contentType: "application/json", headers: { "mcp-session-id": "s-retry" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }),
+        };
+      }
+      if (req.method === "tools/call") {
+        toolsCallCount += 1;
+        state.config.toolPermissionPolicy = { disabledRiskLevels: ["external_read"] };
+        return {
+          status: 404, ok: false, contentType: "application/json", headers: {},
+          body: JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32001, message: "Invalid session" } }),
+        };
+      }
+      return { status: 202, ok: true, headers: {}, body: "" };
+    });
+    const completion = await executionToolPort.createRuntimeV2ToolPort(ports).execute({
+      command: runCmd(entry.exposedName, "risk-read-retry"),
+      signal: new AbortController().signal,
+    });
+    assert.equal(completion.status, "failed");
+    assert.match(completion.modelContent, /MCP_TOOL_REVOKED.*external_read/);
+    assert.equal(toolsCallCount, 1);
+  }
+
+  // 4. external_write (with Turn consent) disabled during initialize -> 0 dispatches; before retry -> 1 dispatch.
+  for (const stage of ["init", "retry"]) {
+    const url = `http://risk-write-${stage}.example/mcp`;
+    const tool = makeTool(url, "github_create_comment", "Create a comment on an issue");
+    const state = stateForMcp([tool], { github_create_comment: url }, {
+      mcpServers: [{ name: "Fixture Risk MCP", type: "http", url, enabled: true }],
+      currentTurnExecutionConsent: { turnId: "turn-mcp", granted: true },
+    });
+    const ports = portsFor(state);
+    const entry = authorizationContext.authorizationFor(ports).toolCatalog.entries.find(e => e.source === "mcp");
+    let toolsCallCount = 0;
+    mcpClient.__setMcpInvokeForTests(async (_cmd, payload) => {
+      const req = JSON.parse(payload.body);
+      if (req.method === "initialize") {
+        if (stage === "init") state.config.toolPermissionPolicy = { disabledRiskLevels: ["external_write"] };
+        return {
+          status: 200, ok: true, contentType: "application/json", headers: { "mcp-session-id": `sw-${stage}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }),
+        };
+      }
+      if (req.method === "tools/call") {
+        toolsCallCount += 1;
+        if (stage === "retry") state.config.toolPermissionPolicy = { disabledRiskLevels: ["external_write"] };
+        return {
+          status: 404, ok: false, contentType: "application/json", headers: {},
+          body: JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32001, message: "Invalid session" } }),
+        };
+      }
+      return { status: 202, ok: true, headers: {}, body: "" };
+    });
+    const completion = await executionToolPort.createRuntimeV2ToolPort(ports).execute({
+      command: runCmd(entry.exposedName, `risk-write-${stage}`, "acting"),
+      signal: new AbortController().signal,
+    });
+    assert.equal(completion.status, "failed", stage);
+    assert.match(completion.modelContent, /MCP_TOOL_REVOKED.*external_write/, stage);
+    assert.equal(toolsCallCount, stage === "init" ? 0 : 1, stage);
+  }
+
+  // 5. unity_official enforces disabledRiskLevels (and disabledToolKeys) before returning early.
+  assert.throws(
+    () => authorizationContext.assertRuntimeV2McpDispatchAllowed({
+      state: {
+        config: {
+          unityOfficialMcpEnabled: true,
+          toolPermissionPolicy: { disabledRiskLevels: ["external_read"] },
+        },
+      },
+      serverUrl: "stdio:unity-official-mcp",
+      toolName: "console",
+      risk: "external_read",
+    }),
+    /MCP_TOOL_REVOKED.*external_read/,
+  );
+});

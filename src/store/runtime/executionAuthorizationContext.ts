@@ -4,6 +4,7 @@ import { isChatContext, isReadOnlyContext, readOnlyNetworkPolicy, runtimeV2ChatT
 import { runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions, runtimeV2ForbiddenToolCapability } from "./executionCapabilityRestrictions";
 import {
   buildToolCapabilityRegistry,
+  classifyMcpTool,
   getToolRiskLevelForCall,
   normalizeMcpRoutingConfig,
   normalizeToolPermissionPolicy,
@@ -218,11 +219,10 @@ export function assertRuntimeV2McpDispatchAllowed(input: {
 }): void {
   input.signal?.throwIfAborted();
   const origin = input.entry?.mcpTool && getMcpToolOrigin(input.entry.mcpTool);
-  if (origin?.connector === "unity_official" || input.serverUrl === "stdio:unity-official-mcp") {
-    if (input.state?.config?.unityOfficialMcpEnabled === false) {
-      throw new Error("MCP_TOOL_REVOKED: Unity Official MCP is disabled.");
-    }
-    return;
+  const isUnityOfficial =
+    origin?.connector === "unity_official" || input.serverUrl === "stdio:unity-official-mcp";
+  if (isUnityOfficial && input.state?.config?.unityOfficialMcpEnabled === false) {
+    throw new Error("MCP_TOOL_REVOKED: Unity Official MCP is disabled.");
   }
 
   const disabledToolKeys = normalizeMcpRoutingConfig(input.state?.config?.mcpRouting).disabledToolKeys;
@@ -250,6 +250,8 @@ export function assertRuntimeV2McpDispatchAllowed(input: {
       throw new Error(`MCP_TOOL_REVOKED: Risk level "${input.risk}" is disabled by current policy.`);
     }
   }
+
+  if (isUnityOfficial) return;
 
   const initial = input.authorization?.initialMcpServersByUrl?.get(input.serverUrl);
   const initialStore = input.initialStoreMcpServersByUrl ?? input.authorization?.initialStoreMcpServersByUrl;
@@ -303,16 +305,25 @@ export function createPlanMcpDispatchGuard(input: {
     readonly serverUrl: string;
     readonly toolName: string;
     readonly entry?: ToolCatalogEntry;
-  }) => assertRuntimeV2McpDispatchAllowed({
-    state: input.get(),
-    serverUrl,
-    toolName,
-    entry,
-    signal: input.signal,
-    workspaceMcpSnapshot: input.workspaceMcpSnapshot,
-    initialStoreMcpServersByUrl,
-    hasWorkspaceMcpSnapshot,
-  });
+  }) => {
+    const origin = entry?.mcpTool && getMcpToolOrigin(entry.mcpTool);
+    const risk: ToolRiskLevel = entry?.mcpTool
+      ? (origin?.connector === "unity" || origin?.connector === "unity_official"
+        ? "external_read"
+        : classifyMcpTool(entry.mcpTool))
+      : "external_read";
+    return assertRuntimeV2McpDispatchAllowed({
+      state: input.get(),
+      serverUrl,
+      toolName,
+      entry,
+      risk,
+      signal: input.signal,
+      workspaceMcpSnapshot: input.workspaceMcpSnapshot,
+      initialStoreMcpServersByUrl,
+      hasWorkspaceMcpSnapshot,
+    });
+  };
 }
 
 /** Keep the native provider schema bounded while retaining every MCP tool the

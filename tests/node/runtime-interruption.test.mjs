@@ -105,6 +105,23 @@ test("legacy schedule without dispatch metadata is unknown, even without a timel
   assert.equal(f.writes(), "");
 });
 
+test("pre-fix schedule with requiresDispatchCommit but without dispatchFenceDurable is treated as unknown", async t => {
+  const f = fixture(t, "scheduled");
+  let sawScheduled = false;
+  f.replace(f.original.events.map(event => {
+    if (event.type !== "command.scheduled" || event.command?.idempotencyKey !== "write") return event;
+    sawScheduled = true;
+    assert.equal(event.requiresDispatchCommit, true);
+    assert.equal(event.dispatchFenceDurable, true);
+    const { dispatchFenceDurable: _removed, ...legacy } = event;
+    return legacy;
+  }));
+  assert.equal(sawScheduled, true);
+  await f.controller().resumeScheduled();
+  assert.equal(uncertainEffects(f.current().aggregate).length, 1);
+  assert.equal(f.writes(), "");
+});
+
 test("an aborted owner and an already canceled run never reopen a scheduled effect", async t => {
   const f = fixture(t, "scheduled");
   const signal = AbortSignal.abort();

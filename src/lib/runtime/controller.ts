@@ -253,7 +253,7 @@ export class RuntimeV2Controller {
     const scheduledEvent = asEvent({
       ...this.eventBase(),
       type: "command.scheduled",
-      ...(needsEffectDispatch(command) ? { requiresDispatchCommit: true as const } : {}),
+      ...(needsEffectDispatch(command) ? { requiresDispatchCommit: true as const, dispatchFenceDurable: true as const } : {}),
       run: state.run.identity,
       command,
     });

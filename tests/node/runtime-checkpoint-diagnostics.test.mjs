@@ -460,4 +460,35 @@ test('dispatchCommandKey timeline projections flush durably before tool executio
     assert.equal(completed?.status, 'failed');
     assert.equal(uncertainEffects(ctrl.snapshot().aggregate).length, 0);
   }
+
+  // 5. Pre-fix checkpoint carrying requiresDispatchCommit without dispatchFenceDurable
+  //    and without a persisted dispatchCommandKey must be treated as effect_outcome_unknown
+  //    (0 duplicate replays on cold recovery).
+  {
+    const h = createDurableHarness();
+    const ctrl = await h.admitAndSchedule();
+    const rawMap = h.persistedSnapshot;
+    const strippedEvents = rawMap.turn.events.map(event => {
+      if (event.type !== 'command.scheduled' || event.command?.idempotencyKey !== 'write-cmd-1') return event;
+      assert.equal(event.requiresDispatchCommit, true);
+      assert.equal(event.dispatchFenceDurable, true);
+      const { dispatchFenceDurable: _removed, ...legacyScheduled } = event;
+      return legacyScheduled;
+    });
+    const legacyCheckpoint = runtime.createRuntimeV2Checkpoint({
+      revision: ctrl.snapshot().revision,
+      aggregate: runtime.replayRuntimeV2Events(strippedEvents),
+      updatedAt: Date.now(),
+    });
+    const serializedLegacy = serializeRuntimeV2CheckpointMap({ turn: legacyCheckpoint }, turn);
+    const reloaded = normalizeRuntimeV2Checkpoint(serializedLegacy.turn, turn);
+    assert.ok(reloaded);
+    assert.equal(mayHaveDispatched(reloaded.aggregate, h.effectCommand), true);
+    const recovered = h.makeController(reloaded, async () => {
+      throw new Error('must not replay pre-fix checkpoint effect');
+    });
+    assert.equal(await recovered.resumeScheduled(), true);
+    assert.equal(h.toolExecutions, 0, 'pre-fix checkpoint without dispatchFenceDurable must not replay');
+    assert.equal(uncertainEffects(recovered.snapshot().aggregate).length, 1);
+  }
 });

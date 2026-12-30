@@ -1,6 +1,7 @@
 import { readFileWindow } from "../../lib/ipc";
 import { executeMcpTool, readBoundUnityMcpEditorState } from "../../lib/mcpClient";
 import { isAllowedBySessionAutoApprove } from "../../lib/runtimeTools";
+import type { ToolRiskLevel } from "../../lib/toolCapabilities";
 import type { UnityCompilationResult, UnityEditorCheckKind } from "../../lib/runtime/unityCompilation";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { normalizeMcpWorkspace } from "../../lib/workspaceMcp";
@@ -117,24 +118,39 @@ export async function observeBoundUnityMcpDiagnostics(input: {
     ? bindings.find(binding => enabledEntry(binding.serverUrl, "execute_code")) : undefined;
   const server = shaderVerifier ?? bindings.find(binding => names.every(name => enabledEntry(binding.serverUrl, name)));
   if (!server) return;
-  const ensureCurrent = (targetToolName?: string) => {
+  const ensureCurrent = (
+    targetToolName?: string,
+    targetArgs: Record<string, unknown> = {},
+    explicitRisk?: ToolRiskLevel | null,
+  ) => {
     signal.throwIfAborted();
     if (Date.now() >= input.deadlineAt) throw new Error("MCP_UNITY_CHECK_DEADLINE");
     if (server) {
+      const liveState = ports.get();
       const entry = targetToolName ? enabledEntry(server.serverUrl, targetToolName) : undefined;
+      const risk = explicitRisk !== undefined
+        ? explicitRisk
+        : entry
+          ? runtimeV2ToolRiskForCall(auth, entry.exposedName, targetArgs, {
+              workspace,
+              workspaceMcpSnapshot: snapshot,
+              approvedLocalFileReadPaths: liveState.approvedLocalFileReadPaths,
+            })
+          : null;
       assertRuntimeV2McpDispatchAllowed({
-        state: ports.get(),
+        state: liveState,
         authorization: auth,
         serverUrl: server.serverUrl,
         toolName: targetToolName || "",
         entry,
+        risk,
         signal,
         workspaceMcpSnapshot: snapshot,
       });
     }
   };
   const call = async (name: string, args: Record<string, unknown>) => {
-    ensureCurrent(name);
+    ensureCurrent(name, args);
     const entry = enabledEntry(server.serverUrl, name)!;
     const permission = await authorizeToolForCurrentTurn(ports, entry.exposedName, args);
     const risk = runtimeV2ToolRiskForCall(auth, entry.exposedName, args, { workspace });
@@ -144,8 +160,8 @@ export async function observeBoundUnityMcpDiagnostics(input: {
     if (!permission.allowed || (name !== "read_console" && !autoAllowed)) {
       throw new Error("MCP_UNITY_CHECK_REQUIRES_APPROVAL");
     }
-    ensureCurrent(name);
-    return executeMcpTool(server.serverUrl, name, args, server, () => ensureCurrent(name));
+    ensureCurrent(name, args);
+    return executeMcpTool(server.serverUrl, name, args, server, () => ensureCurrent(name, args));
   };
   const readTargets = async () => {
     const files = [];
@@ -205,7 +221,7 @@ export async function observeBoundUnityMcpDiagnostics(input: {
   let completed = kind === "shader_import" && refresh.resulting_state === "idle";
   while (!completed && Date.now() < input.deadlineAt) {
     ensureCurrent();
-    const state = await readBoundUnityMcpEditorState(server, ensureCurrent).catch(error => {
+    const state = await readBoundUnityMcpEditorState(server, () => ensureCurrent(undefined, {}, "external_read")).catch(error => {
       if (error instanceof Error && error.message === "MCP_UNITY_WORKSPACE_UNAVAILABLE") return null;
       throw error;
     }) as {
