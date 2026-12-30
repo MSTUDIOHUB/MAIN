@@ -193,15 +193,15 @@ function commitArtifact(artifact) {
 
 test("new, restored, and refreshed Plan reviews share one typed identity boundary", () => {
   const planRunnerSource = fs.readFileSync(
-    path.join(workspaceRoot, "src/store/runtimeV2/planRunner.ts"),
+    path.join(workspaceRoot, "src/store/runtime/planRunner.ts"),
     "utf8",
   );
   const planCompletionSource = fs.readFileSync(
-    path.join(workspaceRoot, "src/store/runtimeV2/planCompletion.ts"),
+    path.join(workspaceRoot, "src/store/runtime/planCompletion.ts"),
     "utf8",
   );
   const workPlanAdapterSource = fs.readFileSync(
-    path.join(workspaceRoot, "src/store/runtimeV2/workPlanAdapter.ts"),
+    path.join(workspaceRoot, "src/store/runtime/workPlanAdapter.ts"),
     "utf8",
   );
   assert.match(planRunnerSource, /completeRuntimeV2Plan/);

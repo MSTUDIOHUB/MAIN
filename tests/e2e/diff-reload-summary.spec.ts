@@ -312,7 +312,7 @@ test("changed files distinguish a failed check from a newer edit awaiting valida
       const storeUrl = performance.getEntriesByType("resource")
         .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
       const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
-      const runtime = await import("/src/lib/runtime-v2/index.ts");
+      const runtime = await import("/src/lib/runtime/index.ts");
       const { currentWorkspace, currentTurnId, planLifecycle } = useAppStore.getState();
       const turn = { workspaceKey: currentWorkspace, turnId: currentTurnId!, clientSubmissionId: "changes",
         sessionKey: planLifecycle.sessionKey!, sessionEpoch: planLifecycle.sessionEpoch! };
@@ -463,7 +463,7 @@ test("partial compiler handoff keeps one expanded, attributable report across pe
     const storeUrl = performance.getEntriesByType("resource")
       .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
     const store = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
-    const runtime = await import("/src/lib/runtime-v2/index.ts");
+    const runtime = await import("/src/lib/runtime/index.ts");
     const state = store.useAppStore.getState();
     const turn = { workspaceKey: state.currentWorkspace!, turnId: state.currentTurnId!, clientSubmissionId: "report",
       sessionKey: state.planLifecycle.sessionKey!, sessionEpoch: state.planLifecycle.sessionEpoch! };

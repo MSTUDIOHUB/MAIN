@@ -21,10 +21,10 @@ const refs = load("src/lib/knowledgeReferences.ts", {
 const picker = load("src/lib/knowledgePicker.ts");
 const source = { kind: "source", kbId: "kb-1", sourceId: "source-1", sourceRevision: "rev-1", label: "项目约定" };
 const { prepareKnowledgeContext } = load("src/store/prepareKnowledgeContext.ts", { "../lib/knowledgeReferences": refs });
-const { runtimeV2ChatToolNames } = load("src/store/runtimeV2/readOnlyPolicy.ts", {
+const { runtimeV2ChatToolNames } = load("src/store/runtime/readOnlyPolicy.ts", {
   "../../lib/networkRead": load("src/lib/networkRead.ts"),
   "../../lib/runtimeEngineSelection": load("src/lib/runtimeEngineSelection.ts"),
-  "../../lib/runtime-v2/workspaceReadPolicy": load("src/lib/runtime-v2/workspaceReadPolicy.ts", { "../mainOperations": load("src/lib/mainOperations.ts") }),
+  "../../lib/runtime/workspaceReadPolicy": load("src/lib/runtime/workspaceReadPolicy.ts", { "../mainOperations": load("src/lib/mainOperations.ts") }),
 });
 
 test("message scope is explicit, versioned, copied and never falls back to enabled bases", () => {
@@ -106,7 +106,7 @@ test("a canceled retrieval cannot settle into the next owner's context", async (
   }), error => error.name === "AbortError");
 });
 
-const receipt = load("src/store/runtimeV2/readOnlyToolReceipt.ts", {
+const receipt = load("src/store/runtime/readOnlyToolReceipt.ts", {
   "../../lib/knowledgeReferences": refs,
   "../../lib/webSearchReceipt": load("src/lib/webSearchReceipt.ts"),
   "../../lib/sourceNavigation": load("src/lib/sourceNavigation.ts"),
@@ -367,13 +367,13 @@ test("a manually selected engine manual reaches read-only API questions, Chat, E
     "../lib/runtimeEngineSelection": { resolveRuntimeEngineVersion: value => value, resolveRuntimeV2VisibleRunnerKind: ({ runtimeIntent }) => runtimeIntent },
     "../lib/modelLaneCoordinator": { refreshModelLaneMemorySnapshot: async () => null },
     "../lib/runtimeContextBudget": { resolveRuntimeContextBudget: async () => null },
-    "./runtimeV2/chatRunner": { runSubmitRuntimeV2Chat: returnContext },
-    "./runtimeV2/executeRunner": { runSubmitRuntimeV2Execute: returnContext },
-    "./runtimeV2/planRunner": { runSubmitRuntimeV2Plan: returnContext },
-    "./runtimeV2/workspaceReadRunner": { runSubmitRuntimeV2WorkspaceRead: returnContext },
-    "./runtimeV2/submissionContext": { withRuntimeV2ContextBudget: context => context },
-    "./runtimeV2/contextBudgetRefresh": { createRuntimeV2BudgetRefresh: () => undefined },
-    "./runtimeV2/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
+    "./runtime/chatRunner": { runSubmitRuntimeV2Chat: returnContext },
+    "./runtime/executeRunner": { runSubmitRuntimeV2Execute: returnContext },
+    "./runtime/planRunner": { runSubmitRuntimeV2Plan: returnContext },
+    "./runtime/workspaceReadRunner": { runSubmitRuntimeV2WorkspaceRead: returnContext },
+    "./runtime/submissionContext": { withRuntimeV2ContextBudget: context => context },
+    "./runtime/contextBudgetRefresh": { createRuntimeV2BudgetRefresh: () => undefined },
+    "./runtime/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
     "./prepareKnowledgeContext": { prepareKnowledgeContext },
     "../lib/contextTrim": { estimateMessagesTokens: () => 0 },
     "../lib/knowledgeReferences": refs,

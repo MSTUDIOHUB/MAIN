@@ -98,7 +98,7 @@ Choose the checks that cover the change. Run these commands from the repository 
 | --- | --- |
 | Native archive and resource handling | `cargo test --manifest-path src-tauri/Cargo.toml --lib skill_packages::tests` checks integrity, confinement, migration and duplicate imports. The separate live GitHub smoke test is opt-in. |
 | Registration, updates and scope | `node --test tests/node/global-skill-packages.test.mjs tests/node/github-skill-updates.test.mjs tests/node/agent-skills.test.mjs` checks registration identity, user preferences and catalog visibility. |
-| Guidance under context pressure or resume | `node --test tests/node/runtime-v2-skill-pressure.test.mjs tests/node/runtime-v2-skill-guidance-replay.test.mjs` checks retained instructions and recovery. |
+| Guidance under context pressure or resume | `node --test tests/node/runtime-skill-pressure.test.mjs tests/node/runtime-skill-guidance-replay.test.mjs` checks retained instructions and recovery. |
 | Picker behavior | `npx playwright test tests/e2e/skill-picker.spec.ts` covers the picker. Verify the affected states and themes. |
 
 Keep installation, actual use of instructions and the outcome of the user task

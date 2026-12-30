@@ -3,7 +3,7 @@ import { useUnityEditorReconnect } from "./useUnityEditorReconnect";
 import TurnOutputs from "./TurnOutputs";
 import { BookmarkList, ReplyActions, TurnTiming, turnTag, useTurnBookmarks } from "./TurnActions";
 import { normalizeChatWidth } from "../lib/chatLayout";
-import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
+import { runtimeV2GuidanceDelivery } from "../lib/runtime/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconSidebar, IconCode, IconCanvas, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconTerminal, IconGuide, IconQueue, IconRecall } from "./Icons";
@@ -59,14 +59,14 @@ import { deriveTurnProgressItems } from "../lib/turnProgress";
 import { logStoreEvent, useAppStore } from "../store/useAppStore";
 import { capsuleFeedbackDiagnostic } from "../lib/capsuleFeedbackDiagnostic";
 import { useEffectiveThemeMode } from "./useThemePalette";
-import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
+import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtime/workPlanAdapter";
 import { turnValidationSummary as summarizeTurnChecks, type TurnValidationSummary } from "../lib/chat/turnValidationSummary";
 import { turnVerificationDraft } from "../lib/chat/turnVerificationDraft";
-import { deriveRuntimeV2TurnTasks, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
-import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../lib/runtime-v2/interimCommentary";
-import { hasRuntimeV2UnityProjectFragment } from "../lib/runtime-v2/unityCompilation";
-import { runtimeV2CompletedTurnElapsedSeconds } from "../lib/runtime-v2/terminal";
-import { turnPermissionWaitMs } from "../lib/runtime-v2/turnTiming";
+import { deriveRuntimeV2TurnTasks, normalizeRuntimeV2Checkpoint } from "../lib/runtime";
+import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../lib/runtime/interimCommentary";
+import { hasRuntimeV2UnityProjectFragment } from "../lib/runtime/unityCompilation";
+import { runtimeV2CompletedTurnElapsedSeconds } from "../lib/runtime/terminal";
+import { turnPermissionWaitMs } from "../lib/runtime/turnTiming";
 import {
   deriveTurnElapsedSeconds,
   resolveTurnRunTimeWindow,
@@ -2221,6 +2221,7 @@ const TurnTimer = memo(function TurnTimer({
 
 export default function ChatArea({
   onExpandSidebar,
+  sidebarDrawerOpen = false,
   taskFlow,
   t,
   config,
@@ -5100,6 +5101,7 @@ export default function ChatArea({
     <div
       ref={chatAreaRef}
       data-workbench-panel="chat"
+      inert={sidebarDrawerOpen}
       className="relative flex min-w-0 flex-1 flex-col main-chat-pane"
       style={{ "--chat-content-width": chatWidth === "auto"
         ? "var(--chat-column-width)"

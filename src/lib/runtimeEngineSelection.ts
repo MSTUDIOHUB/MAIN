@@ -1,10 +1,10 @@
 import type { ResolvedRunIntent } from "./runIntent";
-import type { RuntimeEngineVersion } from "./runtime-v2/contracts";
+import type { RuntimeEngineVersion } from "./runtime/contracts";
 import type { TurnCapability } from "./turnCapabilities";
 
 /**
  * The kernel is selected once at Turn admission and never inferred from
- * provider prose. Every agentic Turn is admitted to Runtime v2.
+ * provider prose. "v2" is the persisted admission marker across releases.
  */
 export function selectRuntimeEngineVersionForNewTurn(
   intent: ResolvedRunIntent | null | undefined,

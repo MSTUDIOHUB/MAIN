@@ -1,6 +1,6 @@
 import { parsePlanJobs, type PlanJobItem } from "./planProposal";
 
-export type TurnProgressStatus = import("./runtime-v2/turnTaskReceipt").RuntimeV2TurnTaskStatus;
+export type TurnProgressStatus = import("./runtime/turnTaskReceipt").RuntimeV2TurnTaskStatus;
 
 export interface TurnProgressItem {
   id: string;

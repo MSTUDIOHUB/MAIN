@@ -52,7 +52,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { isMcpTool, executeMcpTool, getMcpServerUrl, getMcpToolOrigin } from "./mcpClient";
 import { executeUnityMcpObservation, normalizeMcpWorkspace, workspaceUnityCliConsoleBinding, workspaceUnityOfficialConsoleBinding } from "./workspaceMcp";
 import { executeUnityOfficialMcp, executeUnityOfficialMcpConsole } from "./unityOfficialMcp";
-import { UNITY_CLI_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime-v2/workspaceReadPolicy";
+import { UNITY_CLI_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime/workspaceReadPolicy";
 import { isBuiltInToolName, type ToolCatalog } from "./toolCatalog";
 import { normalizeLocalFileReadPath } from "./toolCapabilities";
 import { getShellToolCwd } from "./toolExecutionContract";

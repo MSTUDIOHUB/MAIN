@@ -1,7 +1,7 @@
 import { sameMainSessionRun, type MainOperationReceipt } from "./mainOperations";
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
 import { redactPendingReviewSecrets, redactTerminalCredentials } from "./terminalCredentials";
-import { normalizeRuntimeV2Checkpoint } from "./runtime-v2/checkpoint";
+import { normalizeRuntimeV2Checkpoint } from "./runtime/checkpoint";
 import { sha256Hex } from "./sha256";
 import { resolveSessionRuntimeKey } from "./sessionTypes";
 import type { TaskBlock } from "./taskTypes";
@@ -17,7 +17,7 @@ export type ManagedSkillMode = "auto" | "manual";
 export type WorkspaceSessionLiveStatus = "running" | "awaiting_approval" | "error" | "idle";
 
 export interface WorkspaceSessionRuntimeLike {
-  readonly runtimeV2Checkpoints?: Readonly<Record<string, import("./runtime-v2/checkpoint").RuntimeV2CheckpointV4 | import("./runtime-v2/checkpoint").RuntimeV2PersistedCheckpointV5>>;
+  readonly runtimeV2Checkpoints?: Readonly<Record<string, import("./runtime/checkpoint").RuntimeV2CheckpointV4 | import("./runtime/checkpoint").RuntimeV2PersistedCheckpointV5>>;
   readonly planLifecycle?: { readonly sessionKey: string; readonly sessionEpoch: string };
   readonly currentTurnId?: string | null;
   readonly agentStatus?: string;

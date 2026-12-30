@@ -8,7 +8,7 @@ import { IconCanvas, IconChevronDown, IconFileText, IconImageIcon } from "./Icon
 import { SnapshotDownload } from "./SnapshotDownload";
 import { ExtractedTable } from "./DocumentPreview";
 import { turnQueryResults } from "../lib/chat/turnQueryResults";
-import type { RuntimeV2Event } from "../lib/runtime-v2/events";
+import type { RuntimeV2Event } from "../lib/runtime/events";
 import "./TurnOutputs.css";
 
 type Lang = "zh" | "en";

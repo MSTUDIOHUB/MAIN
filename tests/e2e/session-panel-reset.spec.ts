@@ -182,11 +182,15 @@ test("switching sessions closes the currently open right and file panels", async
   await expect(page.getByTestId("diff-panel")).toHaveCount(0);
   await expect(page.getByTestId("file-panel")).toHaveCount(0);
   await page.locator('button[aria-label="变更比对"]').click();
-  await page.locator('button[aria-label="文件"]').click();
+  await expect(page.getByTestId("diff-panel")).toBeVisible();
+  // A plain click switches panels. Shift keeps both open for the session reset.
+  await page.locator('button[aria-label="文件"]').click({ modifiers: ["Shift"] });
   await expect(page.getByTestId("diff-panel")).toBeVisible();
   await expect(page.getByTestId("file-panel")).toBeVisible();
 
-  await page.getByText("Second Session").click();
+  const nextSession = page.getByTestId("session-item-1002");
+  await nextSession.click();
+  await expect(nextSession).toHaveAttribute("aria-current", "page");
 
   await expect(page.getByTestId("diff-panel")).toHaveCount(0);
   await expect(page.getByTestId("file-panel")).toHaveCount(0);
@@ -194,4 +198,34 @@ test("switching sessions closes the currently open right and file panels", async
 
   await page.locator('button[aria-label="变更比对"]').click();
   await expect(page.getByTestId("diff-panel")).toBeVisible();
+});
+
+test("narrow sessions keep the full chat height and preserve the docked sidebar", async ({ page }) => {
+  await page.goto("/");
+  const sidebar = page.getByTestId("workspace-sidebar");
+  const expand = page.getByTestId("expand-sidebar");
+  const chat = page.locator('[data-workbench-panel="chat"]');
+  await expect(page.getByTestId("session-item-1001")).toHaveAttribute("aria-current", "page");
+  const dockedWidth = await sidebar.evaluate(el => el.clientWidth);
+
+  await page.setViewportSize({ width: 440, height: 690 });
+  await expect(sidebar).toBeHidden();
+  await expect(chat).toBeInViewport({ ratio: 1 });
+  await expect(page.getByTestId("composer-shell")).toBeInViewport({ ratio: 1 });
+  await expand.click();
+  await expect(sidebar).toBeInViewport({ ratio: 1 });
+  await expect(chat).toHaveAttribute("inert", "");
+  await expect(page.getByTestId("collapse-sidebar")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(expand).toBeFocused();
+
+  await expand.click();
+  const nextSession = page.getByTestId("session-item-1002");
+  await nextSession.click();
+  await expect(nextSession).toHaveAttribute("aria-current", "page");
+  await expect(sidebar).toBeHidden();
+  await page.getByTestId("composer-textarea").click();
+  await page.setViewportSize({ width: 1500, height: 900 });
+  await expect(sidebar).toBeVisible();
+  expect(await sidebar.evaluate(el => el.clientWidth)).toBe(dockedWidth);
 });

@@ -1,7 +1,7 @@
 import type { CapsuleModelFeedbackItem } from "./capsuleModelFeedback";
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
 import { isSameCanonicalRunIdentity } from "./turnRuntimeContract";
-import { publicInterimDraft, runtimeV2PublicProgressCommentary } from "./runtime-v2/projection";
+import { publicInterimDraft, runtimeV2PublicProgressCommentary } from "./runtime/projection";
 
 /** Snapshot of committed UI data, not a read receipt. An empty history can
  * be normal while a projection is pending. Never log prose or live deltas. */

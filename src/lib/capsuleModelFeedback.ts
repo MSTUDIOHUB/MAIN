@@ -1,18 +1,18 @@
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
-import type { RuntimeV2Strategy } from "./runtime-v2/contracts";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
+import type { RuntimeV2Strategy } from "./runtime/contracts";
 import type { TaskBlock } from "./taskTypes";
 import { isSameCanonicalRunIdentity } from "./turnRuntimeContract";
-import { isRuntimeV2ProviderAnswerHandoff } from "./runtime-v2/providerAnswer";
-import { publicInterimDraft } from "./runtime-v2/projection";
+import { isRuntimeV2ProviderAnswerHandoff } from "./runtime/providerAnswer";
+import { publicInterimDraft } from "./runtime/projection";
 import { shouldPublishPublicCommentary } from "./languageContract";
 import { executionTextQuestions } from "./userQuestionHistory";
 import { describeCapsuleToolActivity } from "./capsuleToolActivity";
 import { describeWorkspaceToolFailure } from "./workspaceToolFailure";
-import { playModeIssueDescription } from "./runtime-v2/unityVerificationGuidance";
-import { isIsolatedTestAttempt } from "./runtime-v2/validationAttempt";
+import { playModeIssueDescription } from "./runtime/unityVerificationGuidance";
+import { isIsolatedTestAttempt } from "./runtime/validationAttempt";
 import { isolatedTestStatus } from "./isolatedTest";
-import { runtimeV2DirectExecuteReadyForConclusion } from "./runtime-v2/executeEvidence";
-import { runtimeV2PostValidationActions } from "./runtime-v2/completion";
+import { runtimeV2DirectExecuteReadyForConclusion } from "./runtime/executeEvidence";
+import { runtimeV2PostValidationActions } from "./runtime/completion";
 
 export interface CapsuleActivityLine {
   title: string;

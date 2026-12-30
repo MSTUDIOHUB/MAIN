@@ -11,11 +11,11 @@ import {
 import { describeCapsuleToolActivity } from "../capsuleToolActivity";
 import { getHarnessActionRunId } from "../harnessCrashTelemetry";
 import { resolveConversationTurnIntent } from "../runIntent";
-import type { TurnAggregateV1 } from "../runtime-v2/aggregate";
-import { normalizeRuntimeV2Checkpoint } from "../runtime-v2/checkpoint";
-import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../runtime-v2/interimCommentary";
-import { parseExplicitTextToolEnvelope } from "../runtime-v2/providerLane";
-import { hasRuntimeV2UnityProjectFragment } from "../runtime-v2/unityCompilation";
+import type { TurnAggregateV1 } from "../runtime/aggregate";
+import { normalizeRuntimeV2Checkpoint } from "../runtime/checkpoint";
+import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../runtime/interimCommentary";
+import { parseExplicitTextToolEnvelope } from "../runtime/providerLane";
+import { hasRuntimeV2UnityProjectFragment } from "../runtime/unityCompilation";
 import { sanitizeAssistantDisplayContent } from "../sanitize";
 import { resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../sessionTypes";
 import type { TaskBlock } from "../taskTypes";

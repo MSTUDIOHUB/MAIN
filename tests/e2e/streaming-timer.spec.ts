@@ -515,12 +515,13 @@ test("composer subagent preference toggle activates after the current run stops"
 
   const subagentToggle = page.getByTestId("composer-subagent-preference-toggle");
   await expect(subagentToggle).toBeDisabled();
+  await expect(subagentToggle).toHaveAttribute("title", /本轮执行结束后/);
   await page.evaluate(() => (window as any).__CODELY_E2E__?.clearModelRuntimeLock?.());
   await expect(subagentToggle).toBeEnabled();
   await expect(subagentToggle).toHaveAttribute("title", /开启子智能体.*独立调查.*获准的独立代码修改/);
   await subagentToggle.click();
   await expect(subagentToggle).toHaveAttribute("aria-pressed", "true");
-  await expect(subagentToggle).toHaveAttribute("title", /优先分工.*简单任务/);
+  await expect(subagentToggle).toHaveAttribute("title", /已开启子智能体.*任务范围.*可用容量.*整合与验证/);
   await expect(page.getByTestId("composer-subagent-preference-status")).toHaveText("子智能体");
   const autoReviewToggle = page.getByTestId("composer-auto-review-toggle");
   await autoReviewToggle.click();
@@ -700,7 +701,7 @@ test("chat history stays in place while reading and returns to the latest reply 
   await expect(jumpToLatest).toHaveCount(0);
 });
 
-test("queued plain text is shown as waiting and can guide the exact v2 Turn", async ({ page }, testInfo) => {
+test("queued plain text is shown as waiting and can guide the exact Turn", async ({ page }, testInfo) => {
   await openWorkspaceWithHeldModel(page);
   const textarea = page.getByTestId("composer-textarea");
   await textarea.fill("请给我一句简短问候。");

@@ -80,7 +80,7 @@ export interface WorkspaceMutationPreflightInput {
   /** Check the exact occurrence selected by the patch engine, including
    * its end-of-file fallback and changes from preceding hunks. */
   acceptPatchMatch?: (path: string, staged: string, matchedText: string) => boolean;
-  /** Runtime v2 delivers source through an authorized read_file receipt. */
+  /** Runtime delivers source through an authorized read_file receipt. */
   includeRecoverySource?: boolean;
   readFileMetadata?: (
     path: string,

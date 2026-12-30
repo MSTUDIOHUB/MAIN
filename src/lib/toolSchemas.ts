@@ -3,7 +3,7 @@
 // This is what Ollama / LM Studio / OpenAI expect in the `tools` parameter.
 // ────────────────────────────────────────────────────────────────────
 
-import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime-v2/contracts";
+import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime/contracts";
 import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS, MAIN_PANELS, MAIN_PREFERENCES } from "./mainOperations";
 import type { Skill } from "./appTypes";
 import type { MCPTool } from "./mcpClient";

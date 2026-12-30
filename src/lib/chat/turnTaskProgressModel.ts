@@ -1,4 +1,4 @@
-import type { RuntimeV2TurnTaskStatus } from "../runtime-v2/turnTaskReceipt";
+import type { RuntimeV2TurnTaskStatus } from "../runtime/turnTaskReceipt";
 
 export type TurnTaskChecklistStatus = RuntimeV2TurnTaskStatus;
 

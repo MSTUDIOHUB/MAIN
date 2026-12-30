@@ -31,8 +31,8 @@ function loadTs(sourcePath) {
   return module.exports;
 }
 
-const runtime = loadTs(path.join(root, "src/lib/runtime-v2/index.ts"));
-const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, "src/store/runtimeV2/submissionContext.ts"));
+const runtime = loadTs(path.join(root, "src/lib/runtime/index.ts"));
+const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, "src/store/runtime/submissionContext.ts"));
 
 test("manual capability review survives canonical admission and cold replay without granting scope", async () => {
   let checkpoint = null; let ordinal = 0;

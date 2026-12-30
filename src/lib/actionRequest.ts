@@ -86,7 +86,7 @@ const settledPlanToolPermissionInvalidations = new WeakSet<object>();
 
 export interface PlanReviewActionRequest extends ActionRequestBase {
   kind: "plan_review";
-  /** Runtime v2 owner epoch. Legacy requests omit it and can only resolve
+  /** Runtime owner epoch. Legacy requests omit it and can only resolve
    * through the legacy authority path. */
   sessionEpoch?: string;
   planRevision: number;

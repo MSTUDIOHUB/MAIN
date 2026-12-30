@@ -102,7 +102,7 @@ test("local, cloud and OMLX preflight cannot consume a visualization as a prepar
 });
 
 test("visual decisions remain available after investigation, independently of the slash command or initial format", () => {
-  const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+  const { providerHistory } = load("src/store/runtime/executionProviderHistory.ts");
   const { AUTO_VISUALIZE_INSTRUCTION } = load("src/lib/visualizeInstruction.ts");
   const { CANVAS_ANSWER_INSTRUCTION } = load("src/lib/canvasAnswerInstruction.ts");
   const turn = { id: "design", userPrompt: "重新设计面板的层级和操作路径，分析切换选项后需要哪些字段。" };
@@ -131,7 +131,7 @@ test("visual decisions remain available after investigation, independently of th
 });
 
 test("the current explicit request takes precedence over optional visuals across runtime strategies", () => {
-  const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+  const { providerHistory } = load("src/store/runtime/executionProviderHistory.ts");
   const { VISUALIZE_INSTRUCTION } = load("src/lib/visualizeInstruction.ts");
   const { CANVAS_ANSWER_INSTRUCTION } = load("src/lib/canvasAnswerInstruction.ts");
   const ordinary = buildIntentPreflightPrompt({ input: "Show this as an interactive chart", language: "en", mainModeKey: "main_mode" });

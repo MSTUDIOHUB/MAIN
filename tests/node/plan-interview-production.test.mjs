@@ -25,7 +25,7 @@ function loader(mocks = new Map()) {
     return module.exports;
   };
 }
-const runtime = loader()("src/lib/runtime-v2/index.ts");
+const runtime = loader()("src/lib/runtime/index.ts");
 const { formatReadFileWindowPayloadForModel } = loader()("src/lib/readFileWindow.ts");
 const sha = value => createHash("sha256").update(value).digest("hex");
 const questionCall = () => ({ content: "", toolCalls: [{ id: "ask", name: "ask_plan_questions", arguments: JSON.stringify({ title: "Choose a method", questions: [{ id: "method", prompt: "Which tradeoff should guide the design?", selectionMode: "multiple", required: true, options: [{ id: "simple", label: "Simple" }, { id: "offline", label: "Offline" }] }] }) }], protocolViolation: null });
@@ -90,14 +90,14 @@ function harness({ workspace = "", purpose = "plan", responses = [questionCall()
   ]);
   const load = loader(mocks);
   if (legacyDraftFixture) {
-    const questions = load("src/store/runtimeV2/planQuestionTool.ts");
+    const questions = load("src/store/runtime/planQuestionTool.ts");
     const legacyTurnId = context.turnId;
     mocks.set("./planQuestionTool", { ...questions,
       // Create a historical terminal draft using the previous runner policy.
       hasExecutablePlanChoice: aggregate => aggregate.turn.turnId !== legacyTurnId && questions.hasExecutablePlanChoice(aggregate) });
   }
-  const runner = load("src/store/runtimeV2/planRunner.ts");
-  const controls = load("src/store/runtimeV2/executionBlocker.ts");
+  const runner = load("src/store/runtime/planRunner.ts");
+  const controls = load("src/store/runtime/executionBlocker.ts");
   const args = { get, set, context, getSessionRevisionToken: () => 1, sanitizeTaskBlocksForPersist: x => x, buildSessionRuntimeSnapshot: x => x, publishOwnerScopedRuntimeProjection: () => ({ published: true }), persistSessionRecord: async () => undefined, logStoreEvent(event, data) { logs.push({ event, data }); } };
   return { get, set, context, input: args, calls, saves, reads, effects, projections, inspections, stored, logs, load,
     setSaveFault(value) { saveFault = value; },
@@ -328,7 +328,7 @@ test("/问我 carries an early clarification into an interview and returns a cha
     kind: "missing_input", field: "goal", evidence: "把系统做得更好",
     question: "你希望优先改进什么？",
   } };
-  const { handleRuntimeV2IntentClarification } = h.load("src/store/runtimeV2/intentClarification.ts");
+  const { handleRuntimeV2IntentClarification } = h.load("src/store/runtime/intentClarification.ts");
   assert.equal((await handleRuntimeV2IntentClarification(h.input, "plan")).outcome.status, "paused");
   const paused = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
   assert.equal(paused.planPurpose, undefined);
@@ -403,7 +403,7 @@ test("an executable Plan requires the interview, saves a unique bound document, 
   const commit = checkpoint.aggregate.planReviewCommit;
   assert.match(checkpoint.aggregate.sealedWorkPlan.decisionJournal, /> Simple\n> Offline/);
   assert.ok(commit.artifact.content.endsWith(checkpoint.aggregate.sealedWorkPlan.decisionJournal));
-  const adapter = h.load("src/store/runtimeV2/workPlanAdapter.ts");
+  const adapter = h.load("src/store/runtime/workPlanAdapter.ts");
   assert.equal(adapter.validateSealedWorkPlanV1Integrity({ ...checkpoint.aggregate.sealedWorkPlan, decisionJournal: "forged confirmation" }).ok, false);
   assert.equal(adapter.validateSealedWorkPlanV1Integrity({ ...checkpoint.aggregate.sealedWorkPlan, decisionJournal: undefined }).ok, false);
   assert.deepEqual(commit.artifact.documentRef, ref);
@@ -411,13 +411,13 @@ test("an executable Plan requires the interview, saves a unique bound document, 
   const sealEvent = checkpoint.aggregate.events.find(event => event.type === "work_plan.sealed");
   const saveCommand = checkpoint.aggregate.events.find(event => event.type === "command.scheduled" && event.command.payload.toolName === "save_plan_document");
   const beforeSeal = runtime.replayRuntimeV2Events(checkpoint.aggregate.events.filter(event => event.sequence < sealEvent.sequence));
-  const authorityGuard = h.load("src/lib/runtime-v2/reducerGuards.ts").hasMatchingRuntimeV2SealedPlanAuthority;
+  const authorityGuard = h.load("src/lib/runtime/reducerGuards.ts").hasMatchingRuntimeV2SealedPlanAuthority;
   assert.equal(authorityGuard({ event: sealEvent, state: { ...beforeSeal, events: beforeSeal.events.filter(event => event.type !== "run.decision_recorded") } }), false, "new admitted Plan cannot seal an executable artifact without actual information confirmation");
   assert.equal(authorityGuard({ event: sealEvent, state: { ...beforeSeal, planPurpose: "rules" } }), false, "rules drafting never seals executable WorkPlan authority");
   assert.equal(authorityGuard({ event: { ...sealEvent, sealedPlan: { ...sealEvent.sealedPlan, decisionJournal: "invented choices" } }, state: beforeSeal }), false, "only the canonical answer journal can be sealed");
   const beforeSave = runtime.replayRuntimeV2Events(checkpoint.aggregate.events.filter(event => event.sequence < saveCommand.sequence));
   assert.equal(runtime.tryTransition(beforeSave, { ...sealEvent, sequence: beforeSave.nextSequence }).disposition, "rejected", "a document reference without its actual saved receipt cannot seal a new Plan");
-  const approval = h.load("src/store/runtimeV2/planApproval.ts");
+  const approval = h.load("src/store/runtime/planApproval.ts");
   let appended = 0;
   const port = { append: async input => { appended++; return runtime.appendRuntimeV2Checkpoint({ checkpoint, ...input }); } };
   const args = { checkpoint, request, port, now: Date.now(), eventId: "explicit-plan-approval" };
@@ -428,7 +428,7 @@ test("an executable Plan requires the interview, saves a unique bound document, 
   assert.equal(result.ok, true);
   assert.equal(result.checkpoint.aggregate.workPlan.status, "approved");
   assert.equal(appended, 1);
-  const binding = h.load("src/lib/runtime-v2/workPlan.ts").isWorkPlanArtifactProjectionBound;
+  const binding = h.load("src/lib/runtime/workPlan.ts").isWorkPlanArtifactProjectionBound;
   for (const change of [
     { contentHash: "0".repeat(64) }, { path: "another-document.md" }, { kind: "rules_draft" },
     { owner: { ...ref.owner, workspace: "/foreign" } }, { owner: { ...ref.owner, sessionEpoch: "old-epoch" } }, { owner: { ...ref.owner, turnId: "another-turn" } },
@@ -1144,7 +1144,7 @@ for (const spawnFirst of [false, true]) test(`ordinary Plan pauses once for a va
 });
 
 test("question priority does not select invalid, mixed-control, or required-child batches", () => {
-  const { planQuestionForProviderCalls } = loader()("src/store/runtimeV2/planQuestionControl.ts");
+  const { planQuestionForProviderCalls } = loader()("src/store/runtime/planQuestionControl.ts");
   const ask = { id: "ask", name: "ask_plan_questions", arguments: JSON.parse(questionCall().toolCalls[0].arguments) };
   const spawn = { id: "subagent", name: "spawn_subagent", arguments: {} };
   const submit = { id: "submit", name: "submit_runtime_v2_work_plan", arguments: {} };
@@ -1454,7 +1454,7 @@ test("a historical pending document save retains its exact original title for lo
       planDocumentSaveInput: { ...event.command.payload.planDocumentSaveInput, title: legacyTitle } } } };
   });
   const replay = runtime.replayRuntimeV2Events(JSON.parse(JSON.stringify(events)));
-  const recovery = h.load("src/store/runtimeV2/planDocumentSavePort.ts").resolvePlanDocumentSaveRecovery(replay);
+  const recovery = h.load("src/store/runtime/planDocumentSavePort.ts").resolvePlanDocumentSaveRecovery(replay);
   assert.equal(recovery.pending, true);
   assert.equal(recovery.saveInput.title, legacyTitle, "new metadata formatting must not rewrite persisted idempotency input");
   assert.equal(recovery.saveInput.markdown, h.saves[0].markdown);

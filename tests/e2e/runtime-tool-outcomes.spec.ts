@@ -17,7 +17,7 @@ for (const theme of ["light", "dark", "black"]) {
       const storeUrl = performance.getEntriesByType("resource")
         .filter((entry) => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
       const store = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
-      const runtime = await import("/src/lib/runtime-v2/index.ts");
+      const runtime = await import("/src/lib/runtime/index.ts");
       const { formatReadFileWindowForModel } = await import("/src/lib/readFileWindow.ts");
       const { diagnosticPreview } = await import("/src/lib/commandDiagnostics.ts");
       window.history.replaceState(null, "", "/?e2eScenario=runtime-tool-outcomes");

@@ -1,4 +1,4 @@
-import type { RuntimeV2Event } from "../runtime-v2/events";
+import type { RuntimeV2Event } from "../runtime/events";
 import type { SubagentRunSnapshot } from "../subagents";
 
 export interface TurnInterval {

@@ -1,5 +1,5 @@
-import type { RuntimeV2RunIdentity } from "./runtime-v2/contracts";
-import type { RuntimeV2TurnTaskItem } from "./runtime-v2/turnTaskTypes";
+import type { RuntimeV2RunIdentity } from "./runtime/contracts";
+import type { RuntimeV2TurnTaskItem } from "./runtime/turnTaskTypes";
 import { resolveSessionRuntimeKey } from "./sessionTypes";
 
 /** Historical multi-session data is retained only for read-only previews,

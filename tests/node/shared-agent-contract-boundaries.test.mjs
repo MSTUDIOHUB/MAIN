@@ -33,14 +33,14 @@ test("legacy orchestrator facades have been removed", () => {
   );
 });
 
-test("Runtime v2 consumers bypass the legacy orchestrator facade", () => {
+test("Runtime consumers bypass the legacy orchestrator facade", () => {
   for (const name of [
     "executionPorts.ts",
     "planRunner.ts",
     "projectionPort.ts",
   ]) {
     const source = fs.readFileSync(
-      path.join(process.cwd(), "src/store/runtimeV2", name),
+      path.join(process.cwd(), "src/store/runtime", name),
       "utf8",
     );
     assert.doesNotMatch(

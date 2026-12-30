@@ -7,9 +7,9 @@ import { createHash } from "node:crypto";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const runtime = load("src/lib/runtime-v2/index.ts");
-const adapter = load("src/store/runtimeV2/workPlanAdapter.ts");
-const approval = load("src/store/runtimeV2/planApproval.ts");
+const runtime = load("src/lib/runtime/index.ts");
+const adapter = load("src/store/runtime/workPlanAdapter.ts");
+const approval = load("src/store/runtime/planApproval.ts");
 const review = load("src/lib/pendingToolReview.ts");
 const { validateRealOmlxPlannedPermission: validate } = load("tests/e2e/realOmlxPlanPermission.ts");
 
@@ -138,7 +138,7 @@ async function actualBrowserAdapter(f) {
   assert.ok(declaration);
   const actual = declaration.getText(ast)
     .replace('await import("/src/store/useAppStore.ts")', "({ useAppStore: store })")
-    .replace('await import("/src/lib/runtime-v2/checkpoint.ts")', "({ normalizeRuntimeV2Checkpoint: normalize })");
+    .replace('await import("/src/lib/runtime/checkpoint.ts")', "({ normalizeRuntimeV2Checkpoint: normalize })");
   const compiled = ts.transpileModule(actual, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
   const observed = f.observed;
   let callbacks = 0;

@@ -101,8 +101,8 @@ test("a burst of routine diagnostics reads the browser ring once and flushes in 
 });
 
 test("Plan and Execute measure publication time separately from the scheduling receipt", async t => {
-  const runtime = load("src/lib/runtime-v2/index.ts");
-  const { PlanLedger } = load("src/store/runtimeV2/planLedger.ts");
+  const runtime = load("src/lib/runtime/index.ts");
+  const { PlanLedger } = load("src/store/runtime/planLedger.ts");
   let clock = 1000;
   t.mock.method(Date, "now", () => clock);
   const turn = { turnId: "turn", sessionKey: "/fixture:1", sessionEpoch: "epoch", workspaceKey: "/fixture", clientSubmissionId: "input" };
@@ -158,7 +158,7 @@ function captureDebugLog(t) {
   };
 }
 
-test("isRoutineDebugEntry filters routine Runtime v2 noise while preserving slow, error, analyzer, and replay events", (t) => {
+test("isRoutineDebugEntry filters routine Runtime noise while preserving slow, error, analyzer, and replay events", (t) => {
   const log = captureDebugLog(t);
 
   // Model scheduling
@@ -240,7 +240,7 @@ test("isRoutineDebugEntry filters routine Runtime v2 noise while preserving slow
 });
 
 test("buildRuntimeV2ContextPreparedEvent compacts defaults while keeping test-required and caller-added keys", (t) => {
-  const { buildRuntimeV2ContextPreparedEvent } = load("src/store/runtimeV2/executionProviderRequestTelemetry.ts");
+  const { buildRuntimeV2ContextPreparedEvent } = load("src/store/runtime/executionProviderRequestTelemetry.ts");
   const tools = [{ type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: {} } } }];
   const userMsg = { role: "user", content: "hi" };
   const baseInput = {
@@ -351,10 +351,10 @@ test("buildRuntimeV2ContextPreparedEvent compacts defaults while keeping test-re
 
 test("executionToolPort logs exitCode, workspace-relative cwd, and bounded sanitized errorExcerpt for run_command and execute_validation", async (t) => {
   const executor = load("src/lib/toolExecutor.ts");
-  const runtime = load("src/lib/runtime-v2/index.ts");
-  const authorization = load("src/store/runtimeV2/executionAuthorization.ts");
-  const { createRuntimeV2ToolPort } = load("src/store/runtimeV2/executionToolPort.ts");
-  const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
+  const runtime = load("src/lib/runtime/index.ts");
+  const authorization = load("src/store/runtime/executionAuthorization.ts");
+  const { createRuntimeV2ToolPort } = load("src/store/runtime/executionToolPort.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtime/executionTypes.ts");
 
   const workspace = "/fixture/project";
   const turn = { turnId: "t", sessionKey: `${workspace}:1`, sessionEpoch: "epoch", workspaceKey: workspace, clientSubmissionId: "s" };

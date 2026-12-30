@@ -12,6 +12,12 @@
   border-color: var(--surface-border-soft);
   color: var(--surface-text);
 }
+.sidebar-shell[data-drawer] {
+  position: absolute;
+  inset: 0 auto 0 0;
+  max-width: calc(100% - 2.75rem);
+  z-index: 41;
+}
 [data-theme="light"] .sidebar-shell { background: var(--surface-0); }
 .sidebar-shell[data-drop-active] { border-color: var(--accent); }
 .sidebar-topbar { min-height: var(--workbench-header-height); padding-block: 4px; }

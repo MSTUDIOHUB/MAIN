@@ -1,5 +1,5 @@
 import type { CapsuleLiveActivity } from "../lib/capsuleLiveActivity";
-import type { RuntimeV2RunIdentity, RuntimeV2SubagentJob } from "../lib/runtime-v2/contracts";
+import type { RuntimeV2RunIdentity, RuntimeV2SubagentJob } from "../lib/runtime/contracts";
 import { isSameCanonicalRunIdentity } from "../lib/turnRuntimeContract";
 
 type ModelActivity = Extract<CapsuleLiveActivity, { kind: "model" }>;

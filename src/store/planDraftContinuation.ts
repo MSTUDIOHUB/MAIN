@@ -2,7 +2,7 @@ import { readPlanDocument } from "../lib/ipc";
 import { normalizePlanDraftRecord, type PlanDraftRecord } from "../lib/planDrafts";
 import { samePlanDocumentRef, type PlanDocumentRef } from "../lib/planDocuments";
 import { resolvePlanDraftFromAggregate } from "../lib/planDocumentRecords";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime";
 import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import { sha256Hex } from "../lib/sha256";
 import type { ConversationTurn } from "../lib/workflowModels";

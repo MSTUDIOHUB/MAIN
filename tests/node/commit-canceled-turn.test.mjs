@@ -45,10 +45,10 @@ const { createSubmitSessionRuntimeController } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/store/submitSessionRuntimeController.ts"),
 );
 const runtimeV2 = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"),
+  path.join(workspaceRoot, "src/lib/runtime/index.ts"),
 );
 const { createRuntimeV2CheckpointPort } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/checkpointPort.ts"),
+  path.join(workspaceRoot, "src/store/runtime/checkpointPort.ts"),
 );
 const { createProjectSessionMutationCoordinator } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/lib/projectSessionMutationCoordinator.ts"),
@@ -256,7 +256,7 @@ test("Stop retains only the matching interrupted shell's Mac pause on its cancel
   }
 });
 
-test("late Stop replays an existing successful v2 conclusion without cancellation events", async () => {
+test("late Stop replays an existing successful conclusion without cancellation events", async () => {
   let checkpoint = runtimeCheckpoint();
   const append = (type, fields) => {
     const event = { schemaVersion: runtimeV2.RUNTIME_V2_EVENT_SCHEMA_VERSION,
@@ -427,7 +427,7 @@ test("Stop persists one controller-owned canceled ledger and final that survive 
   assert.equal(durable.agentStatus, "idle");
 });
 
-test("Stop between admission and Run start closes the admitted v2 ledger", async () => {
+test("Stop between admission and Run start closes the admitted ledger", async () => {
   const active = runtimeCheckpoint();
   const aggregate = runtimeV2.transition(null, active.aggregate.events[0]);
   const checkpoint = runtimeV2.createRuntimeV2Checkpoint({ revision: 1, aggregate, updatedAt: aggregate.updatedAt });
@@ -1628,7 +1628,7 @@ test("parent Stop settles live children on replay, keeps settled work and flags 
     }
   }
   const { reconcileRuntimeV2SubagentEvents } = loadTranspiledModuleSync(
-    path.join(workspaceRoot, "src/store/runtimeV2/subagentProjection.ts"));
+    path.join(workspaceRoot, "src/store/runtime/subagentProjection.ts"));
   const after = reconcileRuntimeV2SubagentEvents(durable.runtimeEvents, aggregate, durable, "zh");
   assert.deepEqual(after, durable.runtimeEvents);
 });

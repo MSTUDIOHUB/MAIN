@@ -2,7 +2,7 @@ import { MAIN_CONTROL_TOOLS } from "./mainOperations";
 import { summarizeApplyPatchTarget } from "./applyPatchTool";
 import { formatPtyInputTarget } from "./ptyCommandRuntime";
 import { resolveWorkspaceMutationTargets } from "./workspaceMutationTools";
-import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "./runtime-v2/workspaceReadPolicy";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "./runtime/workspaceReadPolicy";
 
 /** Derive a short display target from tool arguments. */
 export function getToolTarget(name: string, args: Record<string, unknown>): string {

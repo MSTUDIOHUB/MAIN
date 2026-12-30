@@ -3,8 +3,8 @@ import test from "node:test";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const { bindIsolatedTestRequest, isolatedTestLines } = load("src/lib/runtime-v2/isolatedTest.ts");
-const { isolatedFixtureId } = load("src/lib/runtime-v2/isolatedTestFixture.ts");
+const { bindIsolatedTestRequest, isolatedTestLines } = load("src/lib/runtime/isolatedTest.ts");
+const { isolatedFixtureId } = load("src/lib/runtime/isolatedTestFixture.ts");
 const { isolatedTestDiagnostic } = load("src/lib/isolatedTestDiagnostic.ts");
 const { isolatedTestStatus } = load("src/lib/isolatedTest.ts");
 const turn = { workspaceKey: "/sandbox", sessionKey: "s", sessionEpoch: "e", clientSubmissionId: "submit", turnId: "turn" };
@@ -118,7 +118,7 @@ test("history groups attempts by actual scope, keeps earlier failures, stale ver
 
 test("a constant stderr warning cannot erase new local failures and regenerated directories are not evidence of progress", () => {
   const { isolatedFailureSignal } = load("src/lib/isolatedTestDiagnostic.ts");
-  const { runtimeV2ValidationEvidenceVersion } = load("src/store/runtimeV2/executionEvidence.ts");
+  const { runtimeV2ValidationEvidenceVersion } = load("src/store/runtime/executionEvidence.ts");
   const request = bindIsolatedTestRequest(fixture().state, inputs);
   const warning = "Workload check unavailable";
   function fingerprint(stdout, stderr = warning) {

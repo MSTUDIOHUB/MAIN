@@ -1,4 +1,4 @@
-import type { RuntimeV2RunIdentity } from "./runtime-v2/contracts";
+import type { RuntimeV2RunIdentity } from "./runtime/contracts";
 import type { SubagentRunSnapshot } from "./subagents";
 
 export interface SubagentLiveTool {

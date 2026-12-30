@@ -12,8 +12,8 @@ import {
   type TurnPresentationModel,
 } from "../lib/turnPresentation";
 import { buildTypedPlanApprovalIdentity } from "../lib/planApprovalIdentity";
-import { RUNTIME_V2_PLAN_ARTIFACT_PATH, type RuntimeV2PlanPanelProjection } from "../lib/runtime-v2";
-import type { RuntimeV2PlanProgressPresentation } from "../lib/runtime-v2/planProgressPresentation";
+import { RUNTIME_V2_PLAN_ARTIFACT_PATH, type RuntimeV2PlanPanelProjection } from "../lib/runtime";
+import type { RuntimeV2PlanProgressPresentation } from "../lib/runtime/planProgressPresentation";
 import "./PlanPanel.css";
 
 interface PlanPanelProps {
@@ -42,7 +42,7 @@ interface PlanPanelProps {
   onContinueApprovedWorkPlan?: () => Promise<boolean>;
   onReviseApprovedWorkPlan?: () => Promise<boolean>;
   continuationIssues?: readonly string[];
-  executionRepair?: import("../lib/runtime-v2/unityCompilation").ApprovedPlanExecutionRepair;
+  executionRepair?: import("../lib/runtime/unityCompilation").ApprovedPlanExecutionRepair;
   onSaveDocument?: (document: { title: string; suggestedFileName: string; content: string; sourcePath?: string }) => Promise<boolean> | boolean;
   onClose: () => void;
 }

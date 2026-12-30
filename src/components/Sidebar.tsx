@@ -93,6 +93,8 @@ interface SidebarProps {
   currentSessionId: number | null;
   activeSessionByWorkspace?: Record<string, number | null>;
   sidebarWidth: number;
+  drawer?: boolean;
+  onFocusWithinChange?: (focused: boolean) => void;
   collapsed?: boolean;
   onCollapse?: () => void;
   canvasMode?: boolean;
@@ -189,6 +191,8 @@ export default function Sidebar({
   currentSessionId = null,
   activeSessionByWorkspace = {},
   sidebarWidth = 260,
+  drawer = false,
+  onFocusWithinChange,
   collapsed = false,
   onCollapse,
   canvasMode = false,
@@ -1243,6 +1247,17 @@ export default function Sidebar({
         fontSize: normalizeSidebarFontSize(config.sidebarFontSize),
       }}
       data-workbench-panel="sidebar"
+      data-drawer={drawer || undefined}
+      // React focus events also cover menus portaled outside the sidebar DOM.
+      onFocusCapture={() => onFocusWithinChange?.(true)}
+      onBlurCapture={() => onFocusWithinChange?.(false)}
+      onKeyDown={event => {
+        if (drawer && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing &&
+            event.currentTarget.contains(event.target as Node)) {
+          event.stopPropagation();
+          onCollapse?.();
+        }
+      }}
       data-drop-active={isWorkspaceDropActive || undefined}
       data-testid="workspace-sidebar"
     >
@@ -1992,13 +2007,13 @@ export default function Sidebar({
         ), document.body);
       })()}
 
-      <div
+      {!drawer && <div
         onMouseDown={onStartResizing}
         className="absolute right-0 top-0 z-20 h-full w-1 cursor-col-resize group"
         style={{ marginRight: "-0.5px" }}
       >
         <div className="h-full w-full bg-transparent transition-colors group-hover:bg-[#3f3f46]" />
-      </div>
+      </div>}
     </div>
   );
 }

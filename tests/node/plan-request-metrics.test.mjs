@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTsModuleLoader } from './tsModuleLoader.mjs';
 const load = createTsModuleLoader();
-const { planRequestMetrics } = load('src/store/runtimeV2/planRequestMetrics.ts');
+const { planRequestMetrics } = load('src/store/runtime/planRequestMetrics.ts');
 const { estimateMessagesTokens, estimateTokens } = load('src/lib/contextTrim.ts');
 
 test('plan request metrics account for repeated submission arguments and declaration schemas', () => {

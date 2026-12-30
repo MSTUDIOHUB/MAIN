@@ -138,9 +138,9 @@ test("provider, child tool and join keep safe progress until the whole batch ret
   const provider = load("src/lib/streaming.ts");
   const lane = load("src/lib/modelLaneCoordinator.ts");
   const { ensureVersionedReadFileResultForModel } = load("src/lib/readFileWindow.ts");
-  const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
-  const { startRuntimeV2Child } = load("src/store/runtimeV2/executionSubagentRunner.ts");
-  const { createRuntimeV2SchedulerPort } = load("src/store/runtimeV2/executionSchedulerPort.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtime/executionTypes.ts");
+  const { startRuntimeV2Child } = load("src/store/runtime/executionSubagentRunner.ts");
+  const { createRuntimeV2SchedulerPort } = load("src/store/runtime/executionSchedulerPort.ts");
   const history = [];
   const unsubscribe = api.subscribeSubagentLiveProgress(() => history.push(api.getSubagentLiveProgressSnapshot()));
   t.after(unsubscribe);
@@ -191,8 +191,8 @@ test("provider, child tool and join keep safe progress until the whole batch ret
 
 test("child handles queued guidance once at the next boundary including during a final, without expanding its tools", async t => {
   const { guideSubagentRun, cancelSubagentRun } = load("src/lib/subagentControl.ts");
-  const { startRuntimeV2Child } = load("src/store/runtimeV2/executionSubagentRunner.ts");
-  const live = load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const { startRuntimeV2Child } = load("src/store/runtime/executionSubagentRunner.ts");
+  const live = load("src/store/runtime/executionTypes.ts").createRuntimeV2LiveExecutionState();
   const config = { activeProfile: "local", local: { provider: "LM Studio", model: "fixture", endpoint: "http://fixture.invalid/v1" } };
   const logs = [];
   const ports = { live, get: () => ({ config, runtimeV2Checkpoints: {} }), now: Date.now, nextId: () => "id",
@@ -252,8 +252,8 @@ test("ambiguous attempts never attach another epoch to an older panel row", () =
 for (const origin of ["parent", "panel"]) test(`child cancellation from ${origin} ignores late output and clears both live records before the request drains`, async t => {
   const api = load("src/lib/subagentLiveProgress.ts");
   const capsule = load("src/lib/capsuleLiveActivity.ts");
-  const { startRuntimeV2Child } = load("src/store/runtimeV2/executionSubagentRunner.ts");
-  const live = load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const { startRuntimeV2Child } = load("src/store/runtime/executionSubagentRunner.ts");
+  const live = load("src/store/runtime/executionTypes.ts").createRuntimeV2LiveExecutionState();
   const config = { activeProfile: "local", local: { provider: "LM Studio", model: "fixture", endpoint: "http://fixture.invalid/v1" } };
   const ports = { live, get: () => ({ config, runtimeV2Checkpoints: {} }), now: Date.now, nextId: () => "call", logStoreEvent() {},
     context: { phaseLanguage: "en", runtimeRunIntent: "analyze", turnId: run.turnId, runWorkspace: "/fixture", runSessionKey: run.sessionKey } };

@@ -332,7 +332,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
 
   // Real runtime receipts, with no jobList or tool output in the transcript.
   // A checkpoint-only update must reach the phone that stayed on session 1.
-  const runtime = load(path("src/lib/runtime-v2/index.ts"));
+  const runtime = load(path("src/lib/runtime/index.ts"));
   const turn = { workspaceKey: workspace, sessionKey, sessionEpoch: "v1", turnId: "checks", clientSubmissionId: "submit" };
   const run = { ...turn, runId: "run", parentRunId: null, attemptId: "attempt" };
   let aggregate = null;

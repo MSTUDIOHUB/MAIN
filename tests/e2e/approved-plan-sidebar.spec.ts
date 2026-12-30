@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
-import type { RuntimeV2EventDraft, RuntimeV2RunIdentity, RuntimeV2TurnIdentity, TurnAggregateV1 } from "../../src/lib/runtime-v2";
+import type { RuntimeV2EventDraft, RuntimeV2RunIdentity, RuntimeV2TurnIdentity, TurnAggregateV1 } from "../../src/lib/runtime";
 
 test("approved plan sidebar keeps progress compact and sends the exact review authority to continuation and revision", async ({ page }) => {
   await installCapsuleFixtureStartup(page);
@@ -13,8 +13,8 @@ test("approved plan sidebar keeps progress compact and sends the exact review au
       .at(-1)?.name ?? "/src/store/useAppStore.ts";
     const [store, runtime, adapter, { sha256Hex }] = await Promise.all([
       import(storeUrl) as Promise<typeof import("/src/store/useAppStore.ts")>,
-      import("/src/lib/runtime-v2/index.ts"),
-      import("/src/store/runtimeV2/workPlanAdapter.ts"),
+      import("/src/lib/runtime/index.ts"),
+      import("/src/store/runtime/workPlanAdapter.ts"),
       import("/src/lib/sha256.ts"),
     ]);
     const state = store.useAppStore.getState();

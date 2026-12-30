@@ -7,8 +7,8 @@ const { createRemoteTurnTaskResolver } = load("src/lib/remoteControl/turnTasks.t
 const { projectHistoryPage } = load("src/lib/remoteControl/projector.ts");
 const { GLOBAL_CHAT_KEY } = load("src/lib/sessionTypes.ts");
 const { extractPlanTasks } = load("src/lib/workflowModels.ts");
-const kernel = load("src/lib/runtime-v2/index.ts");
-const { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, executeUpdateTurnTasksReceiptJson } = load("src/lib/runtime-v2/turnTasks.ts");
+const kernel = load("src/lib/runtime/index.ts");
+const { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, executeUpdateTurnTasksReceiptJson } = load("src/lib/runtime/turnTasks.ts");
 
 const owner = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "epoch", turnId: "turn", clientSubmissionId: "submission" };
 const turn = { id: "turn", mode: "edit", intent: "execute", status: "executing", clientSubmissionId: owner.clientSubmissionId };

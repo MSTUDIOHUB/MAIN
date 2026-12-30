@@ -136,6 +136,7 @@ const MIN_CENTER_WIDTH = 368;
 const MIN_SIDEBAR_WIDTH = 220;
 const MIN_RIGHT_PANEL_WIDTH = 340;
 const MIN_FILE_PANEL_WIDTH = 260;
+const DOCKED_SIDEBAR_MIN_WIDTH = 768;
 const DOCKED_PANELS_MIN_WIDTH = 1220;
 
 // Both dragging and window resize must allow the file panel to yield space down to its minimum.
@@ -1527,10 +1528,19 @@ export default function App() {
   // ── Layout State ──────────────────────────────────────────────────────
   const rightPanelWidth = useAppStore((s) => s.rightPanelWidth);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // A stacked sidebar would push the transcript and its approval controls below the viewport.
+  // Keep the narrow drawer independent of the user's docked width and collapse preference.
+  const [narrowWindow, setNarrowWindow] = useState(() => window.innerWidth < DOCKED_SIDEBAR_MIN_WIDTH);
+  const [dockedSidebarCollapsed, setDockedSidebarCollapsed] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const sidebarOwnsFocus = useRef(false);
+  const sidebarDrawer = narrowWindow && !canvasMode;
+  const sidebarCollapsed = sidebarDrawer ? !drawerOpen : dockedSidebarCollapsed;
+  useEffect(() => setDrawerOpen(false), [activeSessionKey, canvasMode]);
   const activeSidebarWidth = canvasMode ? CANVAS_SIDEBAR_WIDTH : sidebarCollapsed ? 0 : sidebarWidth;
   const toggleSidebar = () => {
-    setSidebarCollapsed(!sidebarCollapsed);
+    if (sidebarDrawer) setDrawerOpen(!drawerOpen);
+    else setDockedSidebarCollapsed(!dockedSidebarCollapsed);
     requestAnimationFrame(() => layoutRef.current?.querySelector<HTMLButtonElement>(
       sidebarCollapsed ? '[data-testid="collapse-sidebar"]' : '[data-testid="expand-sidebar"]',
     )?.focus({ preventScroll: true }));
@@ -1885,7 +1895,7 @@ export default function App() {
     if (admissionPersistencePending) {
       return;
     }
-    // Runtime v2's checkpoint port already owns durable persistence for active runs.
+    // Runtime's checkpoint port already owns durable persistence for active runs.
     // Avoid racing its bounded mutation lease with redundant full-snapshot debounced saves.
     if (
       harnessRunMarker?.sessionKey === autosaveSessionKey &&
@@ -4281,6 +4291,13 @@ export default function App() {
 
     const clampLayout = () => {
       const totalWidth = window.innerWidth;
+      const narrow = totalWidth < DOCKED_SIDEBAR_MIN_WIDTH;
+      if (narrow !== narrowWindow) {
+        setNarrowWindow(narrow);
+        // Keep the focus target available when resizing with a sidebar menu open.
+        setDrawerOpen(narrow && sidebarOwnsFocus.current);
+      }
+      if (narrow) return;
       if (totalWidth < DOCKED_PANELS_MIN_WIDTH) {
         const nextSidebar = Math.min(sidebarWidth, Math.max(MIN_SIDEBAR_WIDTH, totalWidth - MIN_CENTER_WIDTH));
         if (nextSidebar !== sidebarWidth) setSidebarWidth(nextSidebar);
@@ -4304,6 +4321,7 @@ export default function App() {
     return () => window.removeEventListener("resize", clampLayout);
   }, [
     canvasMode,
+    narrowWindow,
     isFilePanelVisible,
     isRightPanelVisible,
     rightPanelWidth,
@@ -4447,13 +4465,17 @@ export default function App() {
       data-workbench-surface={canvasMode ? "canvas" : "main"}
       data-os={navigator.platform.startsWith("Mac") ? "mac" : undefined}
       data-canvas-focused={focused || undefined}
-      className="flex h-screen w-full bg-[#000000] text-[#e4e4e7] font-sans text-sm overflow-clip md:flex-row flex-col relative"
+      className="flex h-screen w-full bg-[#000000] text-[#e4e4e7] font-sans text-sm overflow-clip relative"
       style={canvasMode ? {
         "--canvas-chat-ratio": canvasChatRatio,
         "--canvas-sidebar-width": `${activeSidebarWidth}px`,
       } as CSSProperties : undefined}
     >
       <ThemeStyles />
+      {sidebarDrawer && drawerOpen && (
+        <button type="button" className="absolute inset-0 z-40 bg-black/30" tabIndex={-1}
+          aria-label={config.language === "en" ? "Close sidebar" : "关闭侧边栏"} onClick={toggleSidebar} />
+      )}
       <Sidebar
         config={{
           ...config,
@@ -4472,6 +4494,8 @@ export default function App() {
         currentSessionId={currentSessionId}
         activeSessionByWorkspace={activeSessionByWorkspace}
         sidebarWidth={canvasMode ? activeSidebarWidth : sidebarWidth}
+        drawer={sidebarDrawer}
+        onFocusWithinChange={focused => { sidebarOwnsFocus.current = focused; }}
         collapsed={sidebarCollapsed}
         onCollapse={toggleSidebar}
         canvasMode={canvasMode}
@@ -4508,6 +4532,7 @@ export default function App() {
         isForkingSession={isForkingSession}
       />
       <ChatArea
+        sidebarDrawerOpen={sidebarDrawer && drawerOpen}
         onExpandSidebar={sidebarCollapsed && !canvasMode ? toggleSidebar : undefined}
         taskFlow={taskFlow}
         t={t}

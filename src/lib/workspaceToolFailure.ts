@@ -1,4 +1,4 @@
-import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime-v2/contracts";
+import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime/contracts";
 
 export type WorkspaceToolFailureCode =
   | "workspace_rollback_incomplete"

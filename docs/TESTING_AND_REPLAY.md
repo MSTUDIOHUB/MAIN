@@ -6,13 +6,14 @@
 
 | 要回答的问题 | 从哪里看 | 可以先跑什么 |
 | --- | --- | --- |
-| 任务为何过早结束、反复读文件或失去结论 | `src/lib/runtime-v2/` 的事件与阶段决策、`src/store/runtimeV2/` 的请求和回执 | `node --test tests/node/runtime-v2-direct-progress.test.mjs tests/node/runtime-v2-provider-conclusion-recovery.test.mjs` |
-| 修复后有没有验证最新改动 | 对照每次修改的文件版本、失败命令及重跑结果，区分工具不可用和测试失败 | `node --test tests/node/runtime-v2-automatic-validation.test.mjs tests/node/project-validation-options.test.mjs` |
-| 冷恢复、队列或取消是否串到别的回合 | [生命周期](RUNTIME_LIFECYCLE.md)和[会话持久化](SESSION_PERSISTENCE.md) | `node --test tests/node/session-runtime-restore.test.mjs tests/node/runtime-v2-cross-turn-and-resilience.test.mjs` |
+| Runtime 目录和接口是否保持兼容 | [内核与适配层](ARCHITECTURE.md#如何识别运行时与协议版本)、旧会话接纳标记、事件版本和检查点摘要 | `node --test tests/node/runtime-boundaries.test.mjs tests/node/runtime-checkpoint-diagnostics.test.mjs` |
+| 任务为何过早结束、反复读文件或失去结论 | `src/lib/runtime/` 的事件与阶段决策、`src/store/runtime/` 的请求和回执 | `node --test tests/node/runtime-direct-progress.test.mjs tests/node/runtime-provider-conclusion-recovery.test.mjs` |
+| 修复后有没有验证最新改动 | 对照每次修改的文件版本、失败命令及重跑结果，区分工具不可用和测试失败 | `node --test tests/node/runtime-automatic-validation.test.mjs tests/node/project-validation-options.test.mjs` |
+| 冷恢复、队列或取消是否串到别的回合 | [生命周期](RUNTIME_LIFECYCLE.md)和[会话持久化](SESSION_PERSISTENCE.md) | `node --test tests/node/session-runtime-restore.test.mjs tests/node/runtime-cross-turn-and-resilience.test.mjs` |
 | 聊天里看到的进度是否符合真实执行 | 对照当前回合的事件、Capsule、模型说明、最终回复及复制内容，检查会话恢复和受影响主题 | `MAIN_FROZEN_RUNTIME_E2E=1 npx playwright test tests/e2e/{capsule-live-activity,diff-reload-summary}.spec.ts` |
 | 不启动 Unity Editor 能否检出脚本错误 | [Unity 验证路径](UNITY_CLI_SKILL_WORKFLOW.md)中的独立 Roslyn 编译测试 | `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib unity_editor::dotnet_compile::tests -- --include-ignored`，需要本机 .NET SDK |
-| 临时测试是否越权、残留或冒充项目验收 | 查看版本绑定、重试输入、命令批准、进程树回收、恢复和局部输出断言 | `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib isolated_test::`，以及 `node --test tests/node/{shell-auto-approval,isolated-test-retry,runtime-v2-automatic-validation}.test.mjs` |
-| 编译受阻时的交付与反馈 | 回放包含子任务采纳、未完成修改和不同连接状态的事件 | `node --test tests/node/{runtime-v2-compiler-handoff,workspace-mcp,capsule-model-feedback}.test.mjs` |
+| 临时测试是否越权、残留或冒充项目验收 | 查看版本绑定、重试输入、命令批准、进程树回收、恢复和局部输出断言 | `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib isolated_test::`，以及 `node --test tests/node/{shell-auto-approval,isolated-test-retry,runtime-automatic-validation}.test.mjs` |
+| 编译受阻时的交付与反馈 | 回放包含子任务采纳、未完成修改和不同连接状态的事件 | `node --test tests/node/{runtime-compiler-handoff,workspace-mcp,capsule-model-feedback}.test.mjs` |
 
 同一入口应能覆盖“有进展就继续”和“证据齐全就交付”两面。验收任务结果、权限、文件版本和最终状态，给模型保留不同工具顺序、轮数和表述的空间。只有在验证某个协议、边界或特定预算本身时，才把对应的固定序列、数字或提示文本当成断言。
 
@@ -44,9 +45,9 @@
 
 桌面开发模式会在工作流执行及终态落盘期间延迟 Vite 模块热更新。最后一个前台或后台工作流结束后恢复传播。开发服务器重启、原生程序重启和手动刷新不受此保护。保留会话版本冲突检查，不能用覆盖写入修复旧实例的保存失败。见[热更新并发测试](../tests/node/development-run-activity.test.mjs)。
 
-验证通过但无法确认目标范围时，检查 `validation.completed.commandScope` 和当前写入版本。可选脚本或无法证明覆盖目标的包装命令需要补充有效验收，重复同样的调用不会补足证据。见[覆盖缺口测试](../tests/node/runtime-v2-validation-scope-guidance.test.mjs)。
+验证通过但无法确认目标范围时，检查 `validation.completed.commandScope` 和当前写入版本。可选脚本或无法证明覆盖目标的包装命令需要补充有效验收，重复同样的调用不会补足证据。见[覆盖缺口测试](../tests/node/runtime-validation-scope-guidance.test.mjs)。
 
-直接修改工作区时，按请求关联 `runtime_v2_context_prepared.deliveryProgress` 的调查阶段 `stage`、阶段首次事件 `stageSequence`、交付计时起点 `boundarySequence` 和累计主请求耗时 `modelMs`。用 `clientStopReason=reasoning_repetition` 和 `reasoningRepetition` 区分单请求循环与跨请求重复。调试不需要思考原文。检查点可以重放阶段、交接与停止回执，无法还原内存中的流式检测过程。分别运行[进度回放](../tests/node/runtime-v2-delivery-progress.test.mjs)、[流式检测](../tests/node/runtime-v2-reasoning-repetition.test.mjs)和[主子请求恢复](../tests/node/runtime-v2-execution-reasoning-repetition.test.mjs)。
+直接修改工作区时，按请求关联 `runtime_v2_context_prepared.deliveryProgress` 的调查阶段 `stage`、阶段首次事件 `stageSequence`、交付计时起点 `boundarySequence` 和累计主请求耗时 `modelMs`。用 `clientStopReason=reasoning_repetition` 和 `reasoningRepetition` 区分单请求循环与跨请求重复。调试不需要思考原文。检查点可以重放阶段、交接与停止回执，无法还原内存中的流式检测过程。分别运行[进度回放](../tests/node/runtime-delivery-progress.test.mjs)、[流式检测](../tests/node/runtime-reasoning-repetition.test.mjs)和[主子请求恢复](../tests/node/runtime-execution-reasoning-repetition.test.mjs)。
 
 `node scripts/replay-reasoning-activity.mjs --run RUN_ID --log FILE` 将可匹配的主请求最终计数送入实际的 Capsule 回调，按单通道、思考持续增长的假设分别估算 Auto 和 xhigh 的超时机会。原始日志不提供逐片段时间，无法确定思考是否一直增长，或中途是否在缓冲工具参数。
 
@@ -54,14 +55,14 @@
 
 `node scripts/replay-execution-evidence.mjs --run RUN_ID --progress` 按命令和实际派发序号关联日志与检查点。可用 `--log FILE --db FILE` 指定只读副本。加 `--verify-progress` 会检查包含多次推理超时、混合重读、部分已写入清单及上下文压缩的直接执行案例。其他类型回合只需使用 `--progress`。
 
-- [推理开销](../src/store/runtimeV2/executionReasoningCost.ts)用原请求与重试的耗时、同次尝试的动作回执核对短时复用条件。[混合读取](../src/lib/runtime-v2/executionReadPressure.ts)单独观察重复占比。新窗口仍可用于修复和补读，重复信号不触发强制写入或停止。
+- [推理开销](../src/store/runtime/executionReasoningCost.ts)用原请求与重试的耗时、同次尝试的动作回执核对短时复用条件。[混合读取](../src/lib/runtime/executionReadPressure.ts)单独观察重复占比。新窗口仍可用于修复和补读，重复信号不触发强制写入或停止。
 - 每个检查点都从原历史出发。进入验证后先核对未解决目标，再用清单已有的检查命令模拟一次提议，检查调度分类与授权。脚本不会运行这条命令。多个可进入验证的时点不能相加为实际检查次数。
 - 工具对话由回执还原。在相同估算预算下，对照启用与关闭目标提示时的文件数和源码窗口数，并核对调用配对。日志未保存的完整请求无法逐字还原。
 - 回放脚本分别统计模型反馈和执行记录。界面上，Capsule 的 M 按钮可回看模型反馈，执行步骤在聊天区的「本轮活动」中展开。旧检查点缺少的重试事实由日志匹配后只在内存里补充，脚本核对原反馈、验收证据与终态保持一致。固定历史上的策略差异无法证明实际节省时间或项目验收通过。
 
-策略回归可运行 `node --test tests/node/runtime-v2-execution-progress.test.mjs tests/node/runtime-v2-direct-progress.test.mjs`。
+策略回归可运行 `node --test tests/node/runtime-execution-progress.test.mjs tests/node/runtime-direct-progress.test.mjs`。
 
-对有单文件补丁或局部替换被源码校验拦截的记录，可运行 `node scripts/replay-execution-evidence.mjs --run RUN_ID --verify-source-reuse`。脚本用调试日志核对拒绝，用检查点恢复原提议和此前的工具回执。按日志估算预算逐轮重建上下文，分别启用、关闭片段复核，并在相同请求上单独撤销片段资格。检查先前成功修改的源码覆盖和原提议的只读预检，再移除读页正文或改动目标行，核对两种情况都被拦截。脚本需要至少一个可复现的受阻案例，不调用模型、不读写目标工程，也不执行语法检查或验收。独立边界测试见[源码回放测试](../tests/node/runtime-v2-source-replay.test.mjs)。
+对有单文件补丁或局部替换被源码校验拦截的记录，可运行 `node scripts/replay-execution-evidence.mjs --run RUN_ID --verify-source-reuse`。脚本用调试日志核对拒绝，用检查点恢复原提议和此前的工具回执。按日志估算预算逐轮重建上下文，分别启用、关闭片段复核，并在相同请求上单独撤销片段资格。检查先前成功修改的源码覆盖和原提议的只读预检，再移除读页正文或改动目标行，核对两种情况都被拦截。脚本需要至少一个可复现的受阻案例，不调用模型、不读写目标工程，也不执行语法检查或验收。独立边界测试见[源码回放测试](../tests/node/runtime-source-replay.test.mjs)。
 
 下文的 Trace、Golden 和 Eval 用于 Rust 测试设施。排查桌面应用的 TypeScript 回合时先看上述生产证据，无需先生成 Rust Trace。
 
@@ -168,7 +169,7 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin main -- eval
 
 - **前端与运行时**　`npm run lint` 执行 TypeScript 检查，`npm run build` 检查并打包前端，`npm run test:workflow-assets` 执行 `tests/node/*.test.mjs`。查看跳过项，明确哪些需要真实工具或外部夹具。
 - **Rust**　先用 `cargo test --manifest-path src-tauri/Cargo.toml --lib <筛选词>` 检查相关边界。涉及共享接口或多个模块时，可扩大到全部库测试、`cargo check --all-targets --manifest-path src-tauri/Cargo.toml` 及 `cargo fmt --check --manifest-path src-tauri/Cargo.toml`。单独选择确需执行的忽略测试，其中有些会启动 Editor 或访问网络。
-- **跨语言工具链**　需要验证原生失败回执和恢复时，先构建 `cargo build --locked --manifest-path src-tauri/Cargo.toml --example runtime_tool_bridge`，再运行 `MAIN_NATIVE_TOOL_BRIDGE_TEST=1 node --test tests/node/runtime-v2-structured-tool-outcome.test.mjs`。测试开关只属于测试进程。
+- **跨语言工具链**　需要验证原生失败回执和恢复时，先构建 `cargo build --locked --manifest-path src-tauri/Cargo.toml --example runtime_tool_bridge`，再运行 `MAIN_NATIVE_TOOL_BRIDGE_TEST=1 node --test tests/node/runtime-structured-tool-outcome.test.mjs`。测试开关只属于测试进程。
 - **前端交互**　Playwright 默认使用 `127.0.0.1:4173`。复用服务前确认它指向本次检出。代码替换了 IPC 的用例只能说明模拟路径通过。涉及安装包、真实模型或引擎的结论，另查对应环境下的实际结果。
 - **真实模型**　针对 oMLX 的 `npm run test:e2e:real-omlx-plan` 与 `npm run test:e2e:real-omlx-chat` 使用专用脚本核对已加载模型。先核对具体用例和其外部访问范围，涉及写入时使用隔离副本。指定 `REAL_OMLX_WORKSPACE` 时传入预先准备好的非空副本。记录实际模型、运行条件及是否核查了任务结果。结构测试通过本身不足以声称任务语义或性能达标。
 
@@ -176,7 +177,7 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin main -- eval
 
 [本地对照夹具](../tests/fixtures/runtime-comparison/README.md)说明了如何在相同权限、模型、初始文件和时限下重建两组测试。只对测试树中的样本和会话计数。只读任务要核对答案与源文件，修改任务要独立检查交付物，Unity 要核对新生成的 Play Mode 报告。保留超时、用户等待和未通过的样本。模型自报成功、工具命令正常退出和编译通过都不能替代行为检查。
 
-[进程中断测试](../tests/node/runtime-v3-interruption.test.mjs)分别切在排程后、写入后和回执提交后。启用 `MAIN_NATIVE_TOOL_BRIDGE_TEST=1` 时，[失败日志用例](../tests/node/runtime-v3-command-diagnostics.test.mjs)还会跨进程检查采集、保存、权限和读取。[输入超限用例](../tests/node/runtime-v3-input-recovery.test.mjs)在本地模拟接入协议和拒绝响应，不消耗云端额度。
+[进程中断测试](../tests/node/runtime-interruption.test.mjs)分别切在排程后、写入后和回执提交后。启用 `MAIN_NATIVE_TOOL_BRIDGE_TEST=1` 时，[失败日志用例](../tests/node/runtime-command-diagnostics.test.mjs)还会跨进程检查采集、保存、权限和读取。[输入超限用例](../tests/node/runtime-input-recovery.test.mjs)在本地模拟接入协议和拒绝响应，不消耗云端额度。
 
 ### 仅在对照模型或缓存行为时核对 oMLX 状态
 

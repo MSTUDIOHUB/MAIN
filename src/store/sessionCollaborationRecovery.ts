@@ -1,10 +1,10 @@
 import { logCollaboration } from "../lib/sessionCollaborationLog";
 import { hasOutstandingSessionWork, type SessionCollaboration } from "../lib/sessionCollaboration";
-import { runtimeV2DeliveredWorkspacePaths } from "../lib/runtime-v2/validationReceipt";
-import { effectIdentityDigest, mayHaveDispatched, uncertainEffects } from "../lib/runtime-v2/effectDispatch";
-import { sameRuntimeV2File } from "../lib/runtime-v2/fileIdentity";
+import { runtimeV2DeliveredWorkspacePaths } from "../lib/runtime/validationReceipt";
+import { effectIdentityDigest, mayHaveDispatched, uncertainEffects } from "../lib/runtime/effectDispatch";
+import { sameRuntimeV2File } from "../lib/runtime/fileIdentity";
 import { resolveWorkspaceMutationTargets } from "../lib/workspaceMutationTools";
-import type { TurnAggregateV1 } from "../lib/runtime-v2/aggregate";
+import type { TurnAggregateV1 } from "../lib/runtime/aggregate";
 
 export function restoredCollaboration(batch: SessionCollaboration | undefined, aggregate?: TurnAggregateV1) {
   if (!batch || !["active","stopping"].includes(batch.state)) return batch;

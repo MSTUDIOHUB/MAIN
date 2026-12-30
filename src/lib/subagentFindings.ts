@@ -1,11 +1,11 @@
-import type { RuntimeV2CheckpointV4 } from "./runtime-v2/checkpoint";
+import type { RuntimeV2CheckpointV4 } from "./runtime/checkpoint";
 import {
   isRuntimeV2AdvisoryDirectReviewJob,
   type RuntimeV2EvidenceReference,
   type RuntimeV2SubagentJob,
-} from "./runtime-v2/contracts";
-import type { RuntimeV2Event } from "./runtime-v2/events";
-import { runtimeV2SubagentFindingRef } from "./runtime-v2/subagentHandoff";
+} from "./runtime/contracts";
+import type { RuntimeV2Event } from "./runtime/events";
+import { runtimeV2SubagentFindingRef } from "./runtime/subagentHandoff";
 import type { SubagentFinding, SubagentRunRecord } from "./subagents";
 
 // Ordinary child receipts mix file observations, directory listings and other

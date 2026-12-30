@@ -1,0 +1,151 @@
+import type { AppConfig } from "../../lib/appTypes";
+import type { LocalReasoningEffort } from "../../lib/cloudProtocol";
+import { deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
+import type { ExecutionReadPressure } from "../../lib/runtime/executionReadPressure";
+import { RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS } from "../../lib/runtime/lifecycle";
+import type { StreamSettings } from "../../lib/streaming";
+
+export const RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS = 60_000;
+const initialDecisionShare = 0.8;
+const effortScale = { auto: 1, low: 0.75, medium: 1, high: 1.5, xhigh: 2.5 };
+const lowerEffort: Partial<Record<LocalReasoningEffort, LocalReasoningEffort>> = {
+  medium: "low", high: "medium", xhigh: "high",
+};
+
+/** Both automatic and explicitly enabled thinking use reasoningRequest=auto.
+ * Only automatic decisions may learn to turn it off after repeated stalls. */
+export function adaptiveReasoningPolicy(
+  config: Pick<AppConfig, "activeProfile" | "adaptiveReasoningRecovery" | "allowReasoningEffortFallback">,
+  settings: StreamSettings,
+) {
+  const enabled = config.activeProfile === "local" && config.adaptiveReasoningRecovery !== false &&
+    settings.reasoningRequest === "auto" && settings.localReasoningMode !== "off" &&
+    deriveProviderAdapterCapabilities(settings).reasoningToggle;
+  const manual = settings.localReasoningMode === "on";
+  const effort = settings.localReasoningEffort ?? "auto";
+  const retryEffort = enabled && manual && config.allowReasoningEffortFallback === true ? lowerEffort[effort] : undefined;
+  return { enabled, manual, effort, retryEffort };
+}
+
+export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
+  readonly baseTimeoutMs?: number;
+  readonly readPressure?: Pick<ExecutionReadPressure, "repeated" | "fresh"> | null;
+  readonly effort?: LocalReasoningEffort;
+  readonly reserveRetry?: boolean;
+  readonly isLocal: boolean;
+  readonly activeLaneRequests?: number;
+  readonly estimatedInputTokens?: number;
+  /** Settled parent decision time since direct execution last advanced. */
+  readonly deliveryModelMs?: number;
+  readonly contextLimit?: number | null;
+  readonly outputBudgetTokens?: number | null;
+  readonly observedDecodeTokensPerSec?: number | null;
+  readonly remainingDeadlineMs?: number;
+}): number {
+  const rawBase = input.baseTimeoutMs;
+  const defaultBase =
+    typeof rawBase === "number" && Number.isFinite(rawBase) && rawBase > 0
+      ? rawBase
+      : RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS;
+  // Scale only the local private-only wait. Never cut the output budget,
+  // change the available tools or interrupt a visible action.
+  const reads = input.readPressure;
+  const effortBase = defaultBase * (input.isLocal ? effortScale[input.effort ?? "auto"] : 1);
+  const base = reads && input.isLocal && reads.repeated > 0
+    ? effortBase * (1 - 0.5 * reads.repeated / (reads.repeated + reads.fresh)) : effortBase;
+  let derived: number;
+  if (!input.isLocal) {
+    derived = base;
+  } else {
+    const activeLaneRequests =
+      typeof input.activeLaneRequests === "number" && Number.isFinite(input.activeLaneRequests)
+        ? input.activeLaneRequests
+        : 1;
+    const contentionFactor = Math.max(
+      1,
+      Math.min(2.5, 1 + 0.5 * Math.max(0, activeLaneRequests - 1)),
+    );
+    const contextRatio =
+      typeof input.contextLimit === "number" &&
+      Number.isFinite(input.contextLimit) &&
+      input.contextLimit > 0
+        ? Math.min(
+            1,
+            Math.max(
+              0,
+              (typeof input.estimatedInputTokens === "number" &&
+              Number.isFinite(input.estimatedInputTokens)
+                ? input.estimatedInputTokens
+                : 0) / input.contextLimit,
+            ),
+          )
+        : 0;
+    const scaleFactor = 1 + 0.75 * contextRatio;
+    derived = Math.round(Math.min(3 * base, base * contentionFactor * scaleFactor));
+    if (!reads?.repeated && typeof input.outputBudgetTokens === "number" &&
+        Number.isFinite(input.outputBudgetTokens) && input.outputBudgetTokens > 8_192) {
+      // Scale local reasoning allowance with authorized output budget and measured
+      // decode speed so larger thinking budgets are not cut short on slower hardware.
+      const maxAdaptiveMs = Math.round(RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS / 2);
+      const targetPrivateTokens = Math.min(input.outputBudgetTokens * 0.75 * effortScale[input.effort ?? "auto"], 32_000);
+      if (typeof input.observedDecodeTokensPerSec === "number" &&
+          Number.isFinite(input.observedDecodeTokensPerSec) && input.observedDecodeTokensPerSec > 0) {
+        const throughputMs = Math.round((targetPrivateTokens / input.observedDecodeTokensPerSec) * 1_000 * contentionFactor);
+        derived = Math.max(derived, Math.min(maxAdaptiveMs, throughputMs));
+      } else {
+        const outputScale = Math.min(2.5, input.outputBudgetTokens / 8_192);
+        derived = Math.max(derived, Math.round(Math.min(maxAdaptiveMs, base * outputScale * contentionFactor * scaleFactor)));
+      }
+    }
+    // Wind down only the contention and context allowance. Preserve the
+    // ordinary single-request budget even after a long investigation.
+    const elapsed = input.deliveryModelMs;
+    if (elapsed !== undefined && Number.isFinite(elapsed) && elapsed > 0) {
+      derived = Math.min(derived, Math.max(Math.round(base), RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS - elapsed));
+    }
+  }
+  const remaining = input.remainingDeadlineMs;
+  if (typeof remaining === "number" && Number.isFinite(remaining) && remaining > 0) {
+    // When retrying at a user-selected strength we need room for a second
+    // thinking pass. Automatic recovery can use the faster direct response.
+    if (input.reserveRetry) return Math.max(1, Math.min(derived, Math.floor(remaining / 2)));
+    if (remaining < 1_000) {
+      return Math.max(1, Math.floor(remaining));
+    }
+    return Math.max(1_000, Math.min(derived, Math.floor(remaining * initialDecisionShare)));
+  }
+  return derived;
+}
+
+/** One adaptive decision can include a second private decode. Reserve the
+ * tail of the ordinary allowance even without a separate lifecycle deadline.
+ * The timer resamples lane contention during the first pass. Freeze its last
+ * allowance at handoff so more siblings or a longer retry prompt cannot buy
+ * extra time. A late private delta can spend part or all of the reserve. */
+export function createReasoningOnlyBudget(
+  current: () => Parameters<typeof deriveRuntimeV2ReasoningOnlyTimeoutMs>[0],
+  recoveryLimitMs?: number,
+) {
+  let elapsedMs = 0;
+  let totalMs: number | undefined;
+  let reservedMs = 0;
+  function resolveReasoningOnlyTimeoutMs() {
+    const input = current();
+    const timeoutMs = deriveRuntimeV2ReasoningOnlyTimeoutMs(input);
+    if (recoveryLimitMs !== undefined) return Math.min(timeoutMs, recoveryLimitMs);
+    if (!input.reserveRetry) return timeoutMs;
+    totalMs = deriveRuntimeV2ReasoningOnlyTimeoutMs({ ...input, remainingDeadlineMs: undefined });
+    const initialMs = Math.max(1, Math.floor(totalMs * initialDecisionShare));
+    reservedMs = totalMs - initialMs;
+    return Math.min(initialMs, timeoutMs);
+  }
+  return {
+    options: {
+      reasoningOnlyTimeoutMs: resolveReasoningOnlyTimeoutMs(),
+      resolveReasoningOnlyTimeoutMs,
+      onReasoningOnlyElapsedMs: (deltaMs: number) => { elapsedMs += deltaMs; },
+    },
+    recoveryMs: () => totalMs === undefined ? undefined :
+      Math.max(0, Math.floor(Math.min(reservedMs, totalMs - elapsedMs))),
+  };
+}

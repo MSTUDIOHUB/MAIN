@@ -44,12 +44,12 @@ import {
   type SubmitAttachmentContextInput,
 } from "./submitAttachmentContext";
 import { buildSubmitPromptContext } from "./submitPromptContext";
-import { unityEditorPreference } from "./runtimeV2/submissionContext";
-import { resolveRuntimeV2SessionEpoch } from "./runtimeV2/sessionIdentity";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
-import { resolveBoundPlanDraftCheckpoint } from "./runtimeV2/planDraftSource";
-import { hasExecutablePlanChoice } from "./runtimeV2/planQuestionTool";
-import { resolveApprovedWorkPlanContinuation } from "./runtimeV2/approvedPlanContinuation";
+import { unityEditorPreference } from "./runtime/submissionContext";
+import { resolveRuntimeV2SessionEpoch } from "./runtime/sessionIdentity";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime/checkpoint";
+import { resolveBoundPlanDraftCheckpoint } from "./runtime/planDraftSource";
+import { hasExecutablePlanChoice } from "./runtime/planQuestionTool";
+import { resolveApprovedWorkPlanContinuation } from "./runtime/approvedPlanContinuation";
 import {
   inferExplicitWorkspaceReadGuardsFromText,
   normalizeTurnApprovalCapabilities,
@@ -279,7 +279,7 @@ function resolveApprovedProposal(input: {
 }
 
 /**
- * Submission setup happens before Runtime v2 owns the run. Any exception
+ * Submission setup happens before Runtime owns the run. Any exception
  * in that window still has to produce one visible conclusion and close the
  * logical turn; otherwise the UI can remain generating forever.
  */
@@ -1039,7 +1039,7 @@ export type ProjectedRuntimePauseSettlementDisposition =
   | "runtime_owner_lost";
 
 /**
- * A Runtime v2 review/input pause is a completed provider lease, even though
+ * A Runtime review/input pause is a completed provider lease, even though
  * the logical Turn remains open. The submission layer owns that outer lease,
  * so it must quiesce and persist it after the runtime has durably published
  * the pending action. Runtime runners do not get to leave `isGenerating`
@@ -2037,7 +2037,7 @@ export async function runSubmitAsyncWorkflowRun<
     }
   }
 
-  // Runtime v2 consumes the typed baseline. Keep the legacy tree only as a
+  // Runtime consumes the typed baseline. Keep the legacy tree only as a
   // compatibility fallback when baseline construction was unavailable.
   let workspaceTree: string | null = null;
   if (prepareWorkspace && !deferWorkspaceReads && includeProjectBaseline && !projectBaselineSnapshot) {

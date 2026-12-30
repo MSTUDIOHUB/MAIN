@@ -215,7 +215,7 @@ test("v2 counts opened Plan and Execute commands once across transports, dispatc
   assert.equal(report.aggregate.providerRequests, 5);
 });
 
-test("runtime log analysis reconstructs Runtime v2 tools, children, projections, and terminal truth", () => {
+test("runtime log analysis reconstructs Runtime tools, children, projections, and terminal truth", () => {
   const events = parseAgentRuntimeLog([
     '[1785135799.722] [info] [store.runtime_v2_execute_admitted] {"turnId":"turn-v2","runId":"run-v2","strategy":"execute"}',
     '[1785135800.000] [info] [store.runtime_v2_provider_request_opened] {"turnId":"turn-v2","runId":"run-v2","phase":"acting"}',
@@ -608,7 +608,7 @@ test("retry latency is paired by command and excludes missing usage and incomple
   }
 });
 
-test("pruned Runtime v2 logs with compacted payloads and command diagnostics remain analyzable", () => {
+test("pruned Runtime logs with compacted payloads and command diagnostics remain analyzable", () => {
   const turnId = "turn-pruned";
   const runId = "run-pruned";
   const cmdKey = `${runId}:validating:request_model:attempt-1:k1`;

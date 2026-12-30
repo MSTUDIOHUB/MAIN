@@ -682,11 +682,11 @@ test("MD Viewer typed oracle accepts an evidence-bound caller fix and executable
   assert.deepEqual(getMdViewerTypedPlanGaps(goodCandidate()), []);
 });
 
-test("MD Viewer Runtime v2 WorkPlan oracle accepts the evidence-bound repair graph", () => {
+test("MD Viewer Runtime WorkPlan oracle accepts the evidence-bound repair graph", () => {
   assert.deepEqual(getMdViewerWorkPlanGaps(goodWorkPlan()), []);
 });
 
-test("MD Viewer Runtime v2 WorkPlan oracle rejects missing owner and validation edges", () => {
+test("MD Viewer Runtime WorkPlan oracle rejects missing owner and validation edges", () => {
   const plan = goodWorkPlan();
   plan.evidence = plan.evidence.filter((entry) => entry.id !== "E-rust");
   plan.draft.validations[0].stepIndexes = [];

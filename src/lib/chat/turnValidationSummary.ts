@@ -1,7 +1,7 @@
-import type { TurnAggregateV1 } from "../runtime-v2/aggregate";
-import { deriveRuntimeV2TerminalAcceptanceFacts, runtimeV2UnityVerificationStages, unityAcceptanceGap, type RuntimeV2TerminalAcceptanceFacts } from "../runtime-v2/terminalFacts";
-import { isRuntimeV2ValidationAttempt } from "../runtime-v2/validationAttempt";
-import { runtimeV2CommandResults } from "../runtime-v2/turnTaskCommands";
+import type { TurnAggregateV1 } from "../runtime/aggregate";
+import { deriveRuntimeV2TerminalAcceptanceFacts, runtimeV2UnityVerificationStages, unityAcceptanceGap, type RuntimeV2TerminalAcceptanceFacts } from "../runtime/terminalFacts";
+import { isRuntimeV2ValidationAttempt } from "../runtime/validationAttempt";
+import { runtimeV2CommandResults } from "../runtime/turnTaskCommands";
 
 export type TurnValidationSummary = {
   level: "passed" | "failed" | "pending";

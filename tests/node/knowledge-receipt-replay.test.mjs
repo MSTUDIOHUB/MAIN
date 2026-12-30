@@ -20,14 +20,14 @@ function load(file) {
   });
   cache.set(filename, module.exports); return module.exports;
 }
-const runtime = load("src/lib/runtime-v2/index.ts");
-const context = load("src/store/runtimeV2/executionContext.ts");
-const requests = load("src/store/runtimeV2/executionProviderRequest.ts");
-const provider = load("src/store/runtimeV2/executionProviderPort.ts");
-const types = load("src/store/runtimeV2/executionTypes.ts");
-const tools = load("src/store/runtimeV2/executionToolPort.ts");
+const runtime = load("src/lib/runtime/index.ts");
+const context = load("src/store/runtime/executionContext.ts");
+const requests = load("src/store/runtime/executionProviderRequest.ts");
+const provider = load("src/store/runtime/executionProviderPort.ts");
+const types = load("src/store/runtime/executionTypes.ts");
+const tools = load("src/store/runtime/executionToolPort.ts");
 const executor = load("src/lib/toolExecutor.ts");
-const authorization = load("src/store/runtimeV2/executionAuthorization.ts");
+const authorization = load("src/store/runtime/executionAuthorization.ts");
 const definitions = load("src/lib/toolSchemas.ts").buildToolDefinitions([]);
 const references = [{ kind: "source", kbId: "kb-1", sourceId: "source-1", sourceRevision: "v1" }];
 const call = index => ({ id: `wire-${index}`, name: "knowledge_get_excerpt", arguments: { source_id: "source-1", chunk_id: `source-1:${index}` } });
@@ -83,7 +83,7 @@ test("real provider/tool boundaries reopen an omitted parallel excerpt only when
 
 
 test("knowledge receipt reopening requires unchanged frozen scope, larger capacity, and no later authoritative denial", () => {
-  const receipts = load("src/store/runtimeV2/providerReadReceipts.ts");
+  const receipts = load("src/store/runtime/providerReadReceipts.ts");
   const knowledge = load("src/lib/knowledgeReferences.ts");
   const item = call(0);
   const result = { text: "文".repeat(2800), citation: { kbId: "kb-1", sourceId: "source-1", sourceRevision: "v1", chunkId: "source-1:0" } };
@@ -100,7 +100,7 @@ test("knowledge receipt reopening requires unchanged frozen scope, larger capaci
 });
 
 test("knowledge network tiers respect the sealed network and external-interaction restrictions", () => {
-  const { runtimeV2KnowledgeMayFetch } = load("src/store/runtimeV2/executionCapabilityRestrictions.ts");
+  const { runtimeV2KnowledgeMayFetch } = load("src/store/runtime/executionCapabilityRestrictions.ts");
   assert.equal(runtimeV2KnowledgeMayFetch([], []), true);
   assert.equal(runtimeV2KnowledgeMayFetch(["network"], []), false);
   assert.equal(runtimeV2KnowledgeMayFetch(["external_interaction"], []), false);

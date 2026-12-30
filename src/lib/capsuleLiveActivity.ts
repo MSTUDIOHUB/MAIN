@@ -1,4 +1,4 @@
-import type { RuntimeV2NormalizedProviderResult, RuntimeV2RunIdentity } from "./runtime-v2/contracts";
+import type { RuntimeV2NormalizedProviderResult, RuntimeV2RunIdentity } from "./runtime/contracts";
 import type { CapsuleModelActivityContext, CapsulePromptProgress } from "./capsuleModelContext";
 import type { SystemPermissionArea } from "./systemPermission";
 

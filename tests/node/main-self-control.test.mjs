@@ -55,19 +55,19 @@ function createMockableTsLoader({ tauriInvoke = async () => null, moduleByPath =
 
 const loadTs = createMockableTsLoader();
 
-const workspaceReadPolicy = loadTs(path.join(root, "src/lib/runtime-v2/workspaceReadPolicy.ts"));
-const contracts = loadTs(path.join(root, "src/lib/runtime-v2/contracts.ts"));
-const checkpoint = loadTs(path.join(root, "src/lib/runtime-v2/checkpoint.ts"));
-const completionRequirement = loadTs(path.join(root, "src/lib/runtime-v2/completionRequirement.ts"));
-const completion = loadTs(path.join(root, "src/lib/runtime-v2/completion.ts"));
-const reducer = loadTs(path.join(root, "src/lib/runtime-v2/reducer.ts"));
+const workspaceReadPolicy = loadTs(path.join(root, "src/lib/runtime/workspaceReadPolicy.ts"));
+const contracts = loadTs(path.join(root, "src/lib/runtime/contracts.ts"));
+const checkpoint = loadTs(path.join(root, "src/lib/runtime/checkpoint.ts"));
+const completionRequirement = loadTs(path.join(root, "src/lib/runtime/completionRequirement.ts"));
+const completion = loadTs(path.join(root, "src/lib/runtime/completion.ts"));
+const reducer = loadTs(path.join(root, "src/lib/runtime/reducer.ts"));
 const mainSelfControl = loadTs(path.join(root, "src/lib/mainSelfControl.ts"));
 const sessionTypes = loadTs(path.join(root, "src/lib/sessionTypes.ts"));
 const toolSearch = loadTs(path.join(root, "src/lib/toolSearch.ts"));
-const authContext = loadTs(path.join(root, "src/store/runtimeV2/executionAuthorizationContext.ts"));
-const executionAuth = loadTs(path.join(root, "src/store/runtimeV2/executionAuthorization.ts"));
-const executionProviderTools = loadTs(path.join(root, "src/store/runtimeV2/executionProviderTools.ts"));
-const executionToolOutcome = loadTs(path.join(root, "src/store/runtimeV2/executionToolOutcome.ts"));
+const authContext = loadTs(path.join(root, "src/store/runtime/executionAuthorizationContext.ts"));
+const executionAuth = loadTs(path.join(root, "src/store/runtime/executionAuthorization.ts"));
+const executionProviderTools = loadTs(path.join(root, "src/store/runtime/executionProviderTools.ts"));
+const executionToolOutcome = loadTs(path.join(root, "src/store/runtime/executionToolOutcome.ts"));
 const submitRuntimeFacade = loadTs(path.join(root, "src/store/submitRuntimeFacade.ts"));
 
 function makeCheckpointAggregate({
@@ -385,7 +385,7 @@ test("2. create_skill always requires per-call approval, validates inputs, write
       [path.join(root, "src/lib/ipc.ts")]: mockIpc,
     },
   });
-  const selfControlExec = mockedLoader(path.join(root, "src/store/runtimeV2/executionMainSelfControl.ts"));
+  const selfControlExec = mockedLoader(path.join(root, "src/store/runtime/executionMainSelfControl.ts"));
   const agentSkills = mockedLoader(path.join(root, "src/lib/agentSkills.ts"));
 
   const selections = [];
@@ -458,7 +458,7 @@ test("2. create_skill always requires per-call approval, validates inputs, write
   assert.equal(wsUpdated.ok, true);
   assert.equal(wsUpdated.overwritten, true);
 
-  const { captureMainReviewTarget } = mockedLoader(path.join(root, "src/store/runtimeV2/executionMainReview.ts"));
+  const { captureMainReviewTarget } = mockedLoader(path.join(root, "src/store/runtime/executionMainReview.ts"));
   const replacement = { name: "pr-review", scope: "workspace", overwrite: true, description: "review", content: "after" };
   const reviewed = await captureMainReviewTarget("create_skill", replacement, "/repo", ports.get);
   const key = "/repo:" + wsCreated.relativePath;
@@ -566,7 +566,7 @@ test("3. workspace session list/read/search supports disk pagination, wildcard s
   const mockedLoader = createMockableTsLoader({
     moduleByPath: { [path.join(root, "src/lib/ipc.ts")]: mockIpc },
   });
-  const selfControlExec = mockedLoader(path.join(root, "src/store/runtimeV2/executionMainSelfControl.ts"));
+  const selfControlExec = mockedLoader(path.join(root, "src/store/runtime/executionMainSelfControl.ts"));
 
   const currentKey100 = sessionTypes.resolveSessionRuntimeKey("/repo-a", 100);
   const storeState = {
@@ -734,7 +734,7 @@ test("4. multi-session orchestration preserves runtime isolation, monitors wait_
     async discoverPersonalAgentSkills() { return []; },
   };
   const monitorLoader = createMockableTsLoader({ moduleByPath: { [path.join(root, "src/lib/ipc.ts")]: mockIpc } });
-  const monitorExec = monitorLoader(path.join(root, "src/store/runtimeV2/executionMainSelfControl.ts"));
+  const monitorExec = monitorLoader(path.join(root, "src/store/runtime/executionMainSelfControl.ts"));
   const monitorPorts = { ...makePorts({ state: mockMonitorState, sessionKey: parentKey1, sessionId: 1 }), get: () => mockMonitorState };
   const finishTimer = setTimeout(() => {
     mockMonitorState.runtimeBySessionKey[bgKey2] = {
@@ -1057,7 +1057,7 @@ test("4. multi-session orchestration preserves runtime isolation, monitors wait_
 });
 
 test("declared external work can create a Skill without promising an unrelated project edit", () => {
-  const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, "src/store/runtimeV2/submissionContext.ts"));
+  const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, "src/store/runtime/submissionContext.ts"));
   const input = "请在 MAIN 中创建一个名为 doc-format 的技能，用来规范中英文排版。";
   const mainOperations = [{ operation: "create_skill", excerpt: input }];
   const admission = semanticIntent => resolveRuntimeV2ObjectiveAdmission({
@@ -1070,7 +1070,7 @@ test("declared external work can create a Skill without promising an unrelated p
   assert.equal(completionRequirement.requestedRuntimeV2SelfControlOperation(undefined), undefined);
 });
 
-test("5. Runtime v2 completion settles succeeded self-control operations with 0 file mutations and classifies failures", () => {
+test("5. Runtime completion settles succeeded self-control operations with 0 file mutations and classifies failures", () => {
   // decideRuntimeV2TerminalOutcome settles cleanly on external_operation receipt with mutationCount === 0.
   const sessionKey = sessionTypes.resolveSessionRuntimeKey("/repo", 1);
   const runIdentity = { sessionKey, sessionEpoch: "epoch-1", turnId: "turn-1", runId: "run-1", parentRunId: null, attemptId: "attempt-1" };
@@ -1147,7 +1147,7 @@ test("5. Runtime v2 completion settles succeeded self-control operations with 0 
 });
 
 test("6. combined new-session + task prompt resolves self-control completion and exposes session tools without mutating session unlocks", () => {
-  const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, "src/store/runtimeV2/submissionContext.ts"));
+  const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, "src/store/runtime/submissionContext.ts"));
   const prompt = "OK 请在工作区开启新的会话执行M5-推进计划";
   const mainOperations = [{ operation: "create_workspace_session", excerpt: prompt, mode: "execute" }];
   assert.deepEqual(
@@ -1303,7 +1303,7 @@ test("real MAIN tool host creates a durable empty session, verifies owner and ap
     return null;
   } });
   const { useAppStore, buildNewSessionRecord, createSessionRuntimeFromState } = load(path.join(root, "src/store/useAppStore.ts"));
-  const { executeRuntimeV2MainSelfControlTool: invoke } = load(path.join(root, "src/store/runtimeV2/executionMainSelfControl.ts"));
+  const { executeRuntimeV2MainSelfControlTool: invoke } = load(path.join(root, "src/store/runtime/executionMainSelfControl.ts"));
   const workspace = "/tool-host";
   const initial = useAppStore.getState();
   const parent = buildNewSessionRecord({ state: initial, scopeKey: workspace, language: "en", affinity: "main_mode" });
@@ -1468,8 +1468,8 @@ test("the workbench exposes actions by scope and enforces exact caller, target a
 
 test("parent waits only for an observed child approval with the exact admitted identity, then rechecks without losing the launch", () => {
   const { mainSessionWaitBlocker: waiting, mainOperationProgress: progress, mainSessionIncomplete: incomplete, mainMonitorTargets: scope } =
-    loadTs(path.join(root, "src/lib/runtime-v2/mainOperationProgress.ts"));
-  const { mainToolReceipts: observe } = loadTs(path.join(root, "src/store/runtimeV2/executionMainPolicy.ts"));
+    loadTs(path.join(root, "src/lib/runtime/mainOperationProgress.ts"));
+  const { mainToolReceipts: observe } = loadTs(path.join(root, "src/store/runtime/executionMainPolicy.ts"));
   const launch = "create_workspace_session";
   const monitor = "monitor_workspace_sessions";
   const mainOperations = [{ operation: launch, mode: "execute", excerpt: "Delegate", waitForResult: true }];
@@ -1540,7 +1540,7 @@ test("parent waits only for an observed child approval with the exact admitted i
 });
 
 test("delegation binds the user's source before identity, review and dispatch, never the model's replacement", () => {
-  const { bindMainLaunch, mainToolPolicy } = loadTs(path.join(root, "src/store/runtimeV2/executionMainPolicy.ts"));
+  const { bindMainLaunch, mainToolPolicy } = loadTs(path.join(root, "src/store/runtime/executionMainPolicy.ts"));
   const { parseMainOperations } = loadTs(path.join(root, "src/lib/mainOperations.ts"));
   const request = "请安排另一个会话调查构建记录并报告。";
   const start = { operation: "new_session", source: "currentRequest", mode: "analyze", waitForResult: true };
@@ -1584,7 +1584,7 @@ test("MAIN receipt projection requires an applied action, matching destination a
 });
 
 test("a rejected assignment never becomes a parent shell or indefinite monitor request", () => {
-  const { mainSessionIncomplete } = loadTs(path.join(root, "src/lib/runtime-v2/mainOperationProgress.ts"));
+  const { mainSessionIncomplete } = loadTs(path.join(root, "src/lib/runtime/mainOperationProgress.ts"));
   const toolName = "create_workspace_session";
   const mainOperations = [{ operation: toolName, mode: "execute", excerpt: "Run the build" }];
   const state = makeCheckpointAggregate({ mainOperations });
@@ -1650,7 +1650,7 @@ test("GitHub skill packages need approval, respect network restrictions and regi
     return { packageId: "a".repeat(64), entryPoint, files: [entryPoint], entryPoints: [entryPoint],
       githubSource: { repository: "0x0funky/agent-sprite-forge", branch: "main" } };
   } });
-  const { handleCreateSkill } = load("src/store/runtimeV2/executionManagedSkill.ts");
+  const { handleCreateSkill } = load("src/store/runtime/executionManagedSkill.ts");
   const install = (input = args) => handleCreateSkill(ports, input, new AbortController().signal);
   for (const patch of [{ mode: "auto" }, { scope: "workspace" }, { overwrite: true }, { content: "side load" }]) {
     assert.equal((await install({ ...args, ...patch })).errorCode, "INVALID_GITHUB_SKILL");

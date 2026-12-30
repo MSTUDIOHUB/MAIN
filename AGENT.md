@@ -2,7 +2,7 @@
 
 MAIN 是本地优先的桌面编码工作台，支持本地与云端模型，通用软件和 Unity 开发并重。用户决定目标与范围，模型根据证据选择行动。运行时核对权限、执行操作、保存事实，让用户能跟踪进度、随时干预、核实结果。
 
-[生产架构](docs/ARCHITECTURE.md)只有一套 TypeScript Runtime v3。[执行适配层](src/store/runtimeV2/)和[内核](src/lib/runtime-v2/)沿用旧目录名，会话标记仍为 `v2`。Rust 校验本机操作，管理进程和存储。
+[生产架构](docs/ARCHITECTURE.md)只有一套 TypeScript Runtime，由[内核](src/lib/runtime/)和[执行适配层](src/store/runtime/)组成。目录和测试按职责命名。为兼容已有会话，保留 `v2` 接纳标记、`RuntimeV2` 接口和既有协议字段。Rust 校验本机操作，管理进程和存储。
 
 先看任务能否自主完成并通过验收。维护原则无需逐条写进产品提示词或设为前置检查。
 

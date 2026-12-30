@@ -5,8 +5,8 @@ import {
 } from "../lib/canceledTurnProjection";
 import type { HarnessRunMarker } from "../lib/harnessCrashTelemetry";
 import type { ProjectSessionSaveOptions } from "../lib/projectSessionMutationCoordinator";
-import { projectRuntimeV2CanceledTurn } from "./runtimeV2/cancelProjection";
-import type { PendingPermissionWait } from "../lib/runtime-v2/turnTiming";
+import { projectRuntimeV2CanceledTurn } from "./runtime/cancelProjection";
+import type { PendingPermissionWait } from "../lib/runtime/turnTiming";
 import type {
   SubmitOwnerScopedRuntimeProjectionInput,
   SubmitOwnerScopedRuntimePublicationResult,

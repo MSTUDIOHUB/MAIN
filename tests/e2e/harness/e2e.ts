@@ -84,7 +84,7 @@ import {
   type RuntimeV2Event,
   type RuntimeV2EventDraft,
   type TurnAggregateV1,
-} from "../../../src/lib/runtime-v2";
+} from "../../../src/lib/runtime";
 
 const PLAN_FLOW_SCENARIO = "plan-flow";
 const PLAN_QUICK_REPLY_APPROVAL_SCENARIO = "plan-quick-reply-approval";
@@ -5324,7 +5324,7 @@ function seedPlanReplaceRefreshScenario() {
         },
         // This fixture exercises the legacy artifact-rendering seam. Task
         // completion still reconciles against its independent tool receipts;
-        // it does not create a Runtime v2 WorkPlan or renew approval.
+        // it does not create a Runtime WorkPlan or renew approval.
         onPlanTasksUpdated: (content) => useAppStore.getState().setPlanTasks(extractPlanTasks(content)),
       },
       {
@@ -9570,7 +9570,7 @@ function seedRealOmlxPlanFlowScenario() {
         ];
       })
       .slice(-300);
-    // E2E observes the durable Runtime v2 ledger, not provider prose or raw
+    // E2E observes the durable Runtime ledger, not provider prose or raw
     // tool output. This keeps real-model acceptance aligned with production
     // ownership: the checkpoint is the source of truth for commands, child
     // jobs, validation, and terminal order.

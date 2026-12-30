@@ -1,8 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolPermissionActionRequest, ToolPermissionResolutionIdentity } from "../../src/lib/actionRequest";
-import type { TurnAggregateV1, RuntimeV2PlanReviewCommit, SealedWorkPlanV1 } from "../../src/lib/runtime-v2";
-import { resolveApprovedRuntimeV2WorkPlanFromAggregate } from "../../src/store/runtimeV2/workPlanAdapter";
+import type { TurnAggregateV1, RuntimeV2PlanReviewCommit, SealedWorkPlanV1 } from "../../src/lib/runtime";
+import { resolveApprovedRuntimeV2WorkPlanFromAggregate } from "../../src/store/runtime/workPlanAdapter";
 import { derivePendingReviewTarget } from "../../src/lib/pendingToolReview";
 import { parseApplyPatch } from "../../src/lib/applyPatchTool";
 import { isFinitePlanValidationCommand } from "../../src/lib/workflowModels";

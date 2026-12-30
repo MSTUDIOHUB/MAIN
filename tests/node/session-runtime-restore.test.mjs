@@ -86,11 +86,11 @@ const {
   serializeRuntimeV2CheckpointMap,
   transition: runtimeV2Transition,
   WORK_PLAN_V1_SCHEMA_VERSION,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime/index.ts"));
 const {
   createRuntimeV2PlanReviewCommit,
   toRuntimeV2WorkPlanReference,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/workPlanAdapter.ts"));
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/workPlanAdapter.ts"));
 const { createSubmitSessionRuntimeFacade } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/store/submitRuntimeFacade.ts"),
 );
@@ -102,7 +102,7 @@ const { beginSessionCancellation, getPendingSessionCancellation } = loadTranspil
   path.join(workspaceRoot, "src/store/sessionCancellationBarrier.ts"),
 );
 const { watchRuntimeV2ExecutionCancellation } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/executionCancellation.ts"),
+  path.join(workspaceRoot, "src/store/runtime/executionCancellation.ts"),
 );
 const actionRequests = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/actionRequest.ts"));
 const pendingToolReview = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/pendingToolReview.ts"));
@@ -123,7 +123,7 @@ const { hashPlanCandidate, hashPlanProjection } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/lib/planContract.ts"),
 );
 const runtimeV2 = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"),
+  path.join(workspaceRoot, "src/lib/runtime/index.ts"),
 );
 
 const exactPlanSessionKey = "plan-session";
@@ -228,7 +228,7 @@ test("cold restore can reproject a missing completed workspace tail without revi
 });
 
 test("global Execute preserves its admitted checkpoint through Session normalization before starting the Run", () => {
-  const { createRuntimeV2RunnerIdentity } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/executionRunnerIdentity.ts"));
+  const { createRuntimeV2RunnerIdentity } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/executionRunnerIdentity.ts"));
   const sessionId = 1788619431453;
   const sessionKey = `${GLOBAL_CHAT_KEY}:${sessionId}`;
   const sessionEpoch = "global-execute-session-epoch";
@@ -263,8 +263,8 @@ test("global Execute preserves its admitted checkpoint through Session normaliza
 
 test("the first Run after restoring a metadata-only Session keeps its canonical epoch across persistence", () => {
   const { buildPersistedAppState } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/persistState.ts"));
-  const { createRuntimeV2RunnerIdentity } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/executionRunnerIdentity.ts"));
-  const { buildRuntimeV2ReadOnlyIdentities } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/readOnlyRunner.ts"));
+  const { createRuntimeV2RunnerIdentity } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/executionRunnerIdentity.ts"));
+  const { buildRuntimeV2ReadOnlyIdentities } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/readOnlyRunner.ts"));
   const workspace = "/tmp/metadata-only-session";
   const sessionId = 731;
   const sessionKey = `${workspace}:${sessionId}`;
@@ -299,7 +299,7 @@ test("the first Run after restoring a metadata-only Session keeps its canonical 
 });
 
 test("runtime Session admission rejects stale exact-turn receipts and ignores foreign owners", () => {
-  const { resolveRuntimeV2SessionEpoch } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/sessionIdentity.ts"));
+  const { resolveRuntimeV2SessionEpoch } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/sessionIdentity.ts"));
   const context = { runSessionKey: "/tmp/owner:9", runScopeKey: "/tmp/owner", runSessionId: 9 };
   const turn = { id: "owned-turn", clientSubmissionId: "owned-submission", workspaceInstructionReceiptId: "owned-receipt" };
   const receipt = { ...turn, turnId: turn.id, receiptId: turn.workspaceInstructionReceiptId,
@@ -454,7 +454,7 @@ test("only completed, bounded chat artifacts survive session persistence", () =>
   assert.equal(invalid.artifact, undefined);
 });
 
-test("Runtime v2 tool timeline ownership and diff survive session persistence", () => {
+test("Runtime tool timeline ownership and diff survive session persistence", () => {
   const [persisted] = sanitizeTaskBlocksForPersist([
     {
       id: 42,
@@ -2453,7 +2453,7 @@ test("cold restore rehydrates a sanitized Plan questionnaire block from its exac
     assert.equal(committed.disposition, "committed");
     checkpoint = committed.checkpoint;
   }
-  const { createRuntimeV2ExecutionBlockerView } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/executionBlocker.ts"));
+  const { createRuntimeV2ExecutionBlockerView } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/executionBlocker.ts"));
   const view = createRuntimeV2ExecutionBlockerView(checkpoint.aggregate, "zh", 301);
   const taskFlow = sanitizeTaskBlocksForPersist([view.block]);
   assert.equal(taskFlow[0].choiceRequest.questionnaire, undefined);

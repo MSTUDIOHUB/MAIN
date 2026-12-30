@@ -1274,7 +1274,7 @@ test("a warm lane admits an optionalOverlap subagent even when the parent buffer
 
 test("executionProviderStream marks first token on completed prompt_progress without logging first_model_progress early", () => {
   const { createRuntimeV2WireCallbacks, isPromptPrefillComplete } = loadTs(
-    path.join(workspaceRoot, "src/store/runtimeV2/executionProviderStream.ts"),
+    path.join(workspaceRoot, "src/store/runtime/executionProviderStream.ts"),
   );
   assert.equal(isPromptPrefillComplete({ processedTokens: 50, totalTokens: 100 }), false);
   assert.equal(isPromptPrefillComplete({ processedTokens: 100, totalTokens: 100 }), true);

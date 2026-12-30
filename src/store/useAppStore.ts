@@ -17,9 +17,9 @@ import {
   getApprovedWorkPlanContinuationCandidates,
   resolveApprovedWorkPlanContinuation,
   sameWorkPlanAuthority,
-} from "./runtimeV2/approvedPlanContinuation";
-import type { ApprovedWorkPlanContinuationReference } from "../lib/runtime-v2/contracts";
-import type { RuntimeV2PlanAuthority } from "../lib/runtime-v2/workPlan";
+} from "./runtime/approvedPlanContinuation";
+import type { ApprovedWorkPlanContinuationReference } from "../lib/runtime/contracts";
+import type { RuntimeV2PlanAuthority } from "../lib/runtime/workPlan";
 import { normalizeKnowledgeReferences } from "../lib/knowledgeReferences";
 import { getWorkspaceEngineManualBinding } from "../lib/engineManualBinding";
 import { retireRemovedFeatures } from "../lib/retiredFeatureMigration";
@@ -41,10 +41,10 @@ import {
   type WebSearchServiceStatus,
 } from "../lib/networkRead";
 import { MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS } from "../lib/mainSelfControl";
-import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, resolveRuntimeV2StructuredUserChoice, runtimeV2BlockerResumeIntent } from "./runtimeV2/executionBlocker";
-import { installRuntimeV2ExecutionDecisionReplay } from "./runtimeV2/executionDecisionReplay";
-import { reconcileRuntimeV2TimelineBlocks } from "./runtimeV2/projectionTimeline";
-import { restoreCompletedTranscriptTail } from "./runtimeV2/restoreCompletedTranscript";
+import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, resolveRuntimeV2StructuredUserChoice, runtimeV2BlockerResumeIntent } from "./runtime/executionBlocker";
+import { installRuntimeV2ExecutionDecisionReplay } from "./runtime/executionDecisionReplay";
+import { reconcileRuntimeV2TimelineBlocks } from "./runtime/projectionTimeline";
+import { restoreCompletedTranscriptTail } from "./runtime/restoreCompletedTranscript";
 import { deriveStreamSettings } from "../lib/providerLaneSettings";
 import { buildOpenAiCompatibleReasoningRequestExtras, extractProviderTokenUsage } from "../lib/streaming";
 import { beginProviderUsageAttempt, type ProviderUsageOwner } from "../lib/providerTokenUsage";
@@ -198,24 +198,24 @@ import {
   normalizeRuntimeV2CheckpointMap,
   serializeRuntimeV2CheckpointMap,
   type RuntimeV2CheckpointMap,
-} from "../lib/runtime-v2/checkpoint";
+} from "../lib/runtime/checkpoint";
 import {
   normalizeRuntimeV2EmergencyTerminalEnvelopeMap,
   type RuntimeV2EmergencyTerminalEnvelopeMap,
-} from "../lib/runtime-v2/emergencyTerminal";
-import { createRuntimeV2CheckpointPort, withRuntimeV2SessionWriter } from "./runtimeV2/checkpointPort";
-import { RUNTIME_V2_EVENT_SCHEMA_VERSION } from "../lib/runtime-v2/contracts";
-import { recoverRuntimeV2TerminalCheckpoint, runtimeV2CompletedTurnElapsedSeconds, runtimeV2TerminalProjection } from "../lib/runtime-v2/terminal";
-import { pendingPermissionWait, turnPermissionWaitMs } from "../lib/runtime-v2/turnTiming";
+} from "../lib/runtime/emergencyTerminal";
+import { createRuntimeV2CheckpointPort, withRuntimeV2SessionWriter } from "./runtime/checkpointPort";
+import { RUNTIME_V2_EVENT_SCHEMA_VERSION } from "../lib/runtime/contracts";
+import { recoverRuntimeV2TerminalCheckpoint, runtimeV2CompletedTurnElapsedSeconds, runtimeV2TerminalProjection } from "../lib/runtime/terminal";
+import { pendingPermissionWait, turnPermissionWaitMs } from "../lib/runtime/turnTiming";
 import { getCapsuleLiveActivitySnapshot } from "../lib/capsuleLiveActivity";
-import { localizedRuntimeV2FinalProjection } from "./runtimeV2/projectionTerminal";
+import { localizedRuntimeV2FinalProjection } from "./runtime/projectionTerminal";
 import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible, isWorkspaceGuidanceText } from "./workspaceGuidance";
-import { createRuntimeV2ProjectionPort } from "./runtimeV2/projectionPort";
+import { createRuntimeV2ProjectionPort } from "./runtime/projectionPort";
 import {
   approveAndDispatchRuntimeV2Plan,
-} from "./runtimeV2/planHandoff";
-import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
-import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtimeV2/workPlanAdapter";
+} from "./runtime/planHandoff";
+import { matchesRuntimeV2PlanReviewRequest } from "./runtime/planApproval";
+import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtime/workPlanAdapter";
 import {
   normalizeSubagentClosureReceiptLedger,
   type SubagentClosureReceiptLedger,
@@ -960,7 +960,7 @@ export interface SessionRuntimeSnapshot {
   rulesDraftReview?: import("../lib/projectInit").RulesDraftReview | null;
   /** Versioned, JSON-only canonical Turn + collaboration checkpoints. */
   turnRuntimeCheckpoints?: TurnRuntimeCheckpointMap;
-  /** Event-sourced v3 checkpoints for Turns owned by Runtime v2. */
+  /** Event-sourced checkpoints keyed by Turn. Keep the persisted field name. */
   runtimeV2Checkpoints?: RuntimeV2CheckpointMap;
   /** Minimal terminal facts used only when the canonical v5 ledger cannot persist. */
   runtimeV2EmergencyTerminalEnvelopes?:
@@ -4283,7 +4283,7 @@ export function normalizeSessionRuntimeSnapshot(
 
     // A valid emergency terminal is projected through the same canonical
     // restore transaction as ordinary terminal events. It is not replayed as
-    // a Runtime v2 aggregate and cannot revive the old running checkpoint.
+    // a Runtime aggregate and cannot revive the old running checkpoint.
     restoredRuntimeEvents = restoredRuntimeEvents.filter((event) =>
       !(
         event.type === "run.paused" &&
@@ -12137,8 +12137,8 @@ const createAppState = (
                       ...turn,
                       status: "executing" as const,
                       summary: current.config.language === "en"
-                        ? "The Runtime v2 WorkPlan is approved and sealed as the execution input."
-                        : "Runtime v2 WorkPlan 已批准，并已封存为后续执行输入。",
+                        ? "The WorkPlan is approved and sealed as the execution input."
+                        : "工作计划已批准，并已封存为后续执行输入。",
                     }
                   : turn
               ),
@@ -12161,8 +12161,8 @@ const createAppState = (
                 skipAutoPlanHydration: true,
                 runIdOverride: runId,
                 intentSummary: sessionGet().config.language === "en"
-                  ? "Execute the approved Runtime v2 WorkPlan."
-                  : "执行已批准的 Runtime v2 WorkPlan。",
+                  ? "Execute the approved WorkPlan."
+                  : "执行已批准的工作计划。",
               },
             ),
           log: logStoreEvent,

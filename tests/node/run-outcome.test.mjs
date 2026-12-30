@@ -135,9 +135,9 @@ test("canonical completed values and genuine pause leases survive normalization"
 test("finishPendingExecutionVerification preserves model handoff past trailing rejected duplicates and validation recovery pauses after alternative stage", async () => {
   const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
   const load = createTsModuleLoader();
-  const runtime = load("src/lib/runtime-v2/index.ts");
-  const { finishPendingExecutionVerification } = load("src/store/runtimeV2/executionBlocker.ts");
-  const { runtimeV2ValidationRecoveryDecision } = load("src/store/runtimeV2/executionOutcome.ts");
+  const runtime = load("src/lib/runtime/index.ts");
+  const { finishPendingExecutionVerification } = load("src/store/runtime/executionBlocker.ts");
+  const { runtimeV2ValidationRecoveryDecision } = load("src/store/runtime/executionOutcome.ts");
 
   const turn = { workspaceKey: "/fixture", sessionKey: "s", sessionEpoch: "e", clientSubmissionId: "c", turnId: "t" };
   const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };

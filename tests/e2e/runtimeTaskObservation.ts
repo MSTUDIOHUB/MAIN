@@ -1,6 +1,6 @@
 import { isConversationTurnRuntimeClosed } from "../../src/lib/workflowModels";
 import { isRunTerminalEvent, isTerminalTurnEvent } from "../../src/lib/turnEvents";
-import { normalizeRuntimeV2Checkpoint } from "../../src/lib/runtime-v2/checkpoint";
+import { normalizeRuntimeV2Checkpoint } from "../../src/lib/runtime/checkpoint";
 
 /** Observe the app's canonical conclusion, including admission-only Runs.
  * Cleanup eligibility is separate from task success and never inferred from idle. */

@@ -1,6 +1,6 @@
 import type { AttachedFile } from "../lib/attachments";
 import type { KnowledgeReference } from "../lib/knowledgeReferences";
-import { isRuntimeV2ReadOnlyToolName } from "../lib/runtime-v2/workspaceReadPolicy";
+import { isRuntimeV2ReadOnlyToolName } from "../lib/runtime/workspaceReadPolicy";
 import type { TaskBlock } from "../lib/taskTypes";
 import { normalizeSubagentDelegationPreference } from "../lib/turnIntake";
 import { resolveTurnPresentationLifecycle } from "../lib/turnPresentation";

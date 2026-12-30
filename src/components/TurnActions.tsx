@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { createIcon, IconClose } from "./Icons";
 import { sha256Hex } from "../lib/sha256";
 import { turnIntervals } from "../lib/chat/turnTiming";
-import type { RuntimeV2Event } from "../lib/runtime-v2/events";
+import type { RuntimeV2Event } from "../lib/runtime/events";
 import type { SubagentRunSnapshot } from "../lib/subagents";
 import type { ChatLanguage } from "../types/chat";
 

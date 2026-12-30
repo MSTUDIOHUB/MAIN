@@ -4,9 +4,9 @@
 
 | 问题 | 责任位置 |
 | --- | --- |
-| 此回合是否允许执行 | TypeScript 的 [调用授权](../src/store/runtimeV2/executionAuthorization.ts) 结合当前任务、可用能力、用户限制及具体审批判断 |
+| 此回合是否允许执行 | TypeScript 的 [调用授权](../src/store/runtime/executionAuthorization.ts) 结合当前任务、可用能力、用户限制及具体审批判断 |
 | 这个操作实际能否安全执行 | [Rust 受信任执行](../src-tauri/src/trusted_execution.rs)、[网络检查](../src-tauri/src/network_guard.rs)、[命令权限](../src-tauri/src/harness/permissions.rs) 和 [原生入口](../src-tauri/src/lib.rs) 核对具体参数及运行环境 |
-| 结果是否满足任务 | [验证契约](../src/lib/validationContract.ts) 和 [运行时验收](../src/lib/runtime-v2/terminalFacts.ts) 按真实结果、目标和版本核对 |
+| 结果是否满足任务 | [验证契约](../src/lib/validationContract.ts) 和 [运行时验收](../src/lib/runtime/terminalFacts.ts) 按真实结果、目标和版本核对 |
 
 修复误拒绝时先定位返回原因的那一层。已有权限覆盖某项动作时，避免在其他层重复询问。用户明确要求逐次审批的操作仍单独确认。桌面控制和破坏性操作需要逐次审批。依据[调用风险](../src/lib/toolCapabilities.ts)判断实际操作，补丁中删除文件或移动源文件也适用。单次批准只对相应调用有效，不能跳过原生检查。执行许可也不能证明验证通过。
 
@@ -25,7 +25,7 @@
 
 ### 会话完全访问
 
-用户在桌面端为项目会话或全局聊天确认完全访问后，本机提交的任务才可使用此权限。授权只保存在会话内存中。[执行层](../src/store/runtimeV2/executionFullAccess.ts)核对提交时的权限、当前会话及运行归属，独立于模型参数向原生工具传递 `fullAccess`。恢复持久化状态、远程提交和计划编写不会取得这项权限。
+用户在桌面端为项目会话或全局聊天确认完全访问后，本机提交的任务才可使用此权限。授权只保存在会话内存中。[执行层](../src/store/runtime/executionFullAccess.ts)核对提交时的权限、当前会话及运行归属，独立于模型参数向原生工具传递 `fullAccess`。恢复持久化状态、远程提交和计划编写不会取得这项权限。
 
 全局聊天保留原有全局会话标识和空的项目路径。经授权的本机文件任务通过 `get_chat_temp_root` 取得会话专属临时目录，作为文件工具和一次性命令的默认工作目录。普通问答不加载这个目录。只读调查可以列目录、搜索和读取文件，执行任务才可写入或请求删除、运行命令。项目索引、项目会话管理和交互式终端等项目工具仍需要工作区。
 
@@ -37,15 +37,15 @@
 
 桌面运行时执行普通 `run_command` 时，[原生观察器](../src-tauri/src/command_permission/macos.rs)在进程运行数秒后按需查看近期系统授权事件。必须能把同一系统进程、同一请求的调用来源和弹窗配对，确认负责应用是本次 MAIN，实际访问者仍属于这条命令的进程组。系统日志格式和可见性可能变化。单凭命令耗时、输出文字或其他应用的弹窗均不会暂停计时。交互式终端、独立文件工具和外部 MCP 服务不在观察范围内。
 
-等待期间保留原命令。[运行时](../src/store/runtimeV2/commandPermissionWait.ts)与[原生进程](../src-tauri/src/command_permission.rs)只从本次执行预算中扣除有持续观测支持的等待时间。系统答复后继续使用剩余时间，最终依据真实的进程结果验收。拒绝不会自动重放命令。观察中断时回到有界超时，用户停止和明确的运行总时限仍生效。观察器不写系统授权，不向模型或手机发送原始系统日志、进程号或请求标识。
+等待期间保留原命令。[运行时](../src/store/runtime/commandPermissionWait.ts)与[原生进程](../src-tauri/src/command_permission.rs)只从本次执行预算中扣除有持续观测支持的等待时间。系统答复后继续使用剩余时间，最终依据真实的进程结果验收。拒绝不会自动重放命令。观察中断时回到有界超时，用户停止和明确的运行总时限仍生效。观察器不写系统授权，不向模型或手机发送原始系统日志、进程号或请求标识。
 
 mutation-adjacent revalidation 能显著缩窄 symlink/rename 竞态窗口，但在没有 OS capability 的情况下不能数学上消除外部 TOCTOU。文件删除等高风险操作仍需要自己的最终目标复核。没有迁移到统一入口的功能也不能仅凭模块名称宣称受到同等约束。
 
 ## 一次性测试
 
-普通工作区 Execute 可以直接选择 `run_isolated_test`。[调用侧](../src/lib/runtime-v2/isolatedTest.ts)用本轮真实的读取或写入回执给每个源文件绑定版本。测试文件只在临时目录内创建。要求长期保留的回归文件继续使用工作区编辑工具。
+普通工作区 Execute 可以直接选择 `run_isolated_test`。[调用侧](../src/lib/runtime/isolatedTest.ts)用本轮真实的读取或写入回执给每个源文件绑定版本。测试文件只在临时目录内创建。要求长期保留的回归文件继续使用工作区编辑工具。
 
-源码按工作区相对路径复制，测试工程中的文件引用要按工程文件的位置解析。首次调用提供 `files` 或 `sources`。继续修正时，`retry_from` 可引用同一次运行和尝试中已完成检查的 `test_id`。MAIN 从[已核对的输入](../src/lib/runtime-v2/isolatedTestFixture.ts)重建临时文件，先按 `files` 新建或替换文件，再按 `edits` 的顺序逐处替换唯一匹配的文本。源码路径、输出预期和超时可以沿用或更新。命令和目的每次都要明确提供。用户审批看到的是本次完整输入。
+源码按工作区相对路径复制，测试工程中的文件引用要按工程文件的位置解析。首次调用提供 `files` 或 `sources`。继续修正时，`retry_from` 可引用同一次运行和尝试中已完成检查的 `test_id`。MAIN 从[已核对的输入](../src/lib/runtime/isolatedTestFixture.ts)重建临时文件，先按 `files` 新建或替换文件，再按 `edits` 的顺序逐处替换唯一匹配的文本。源码路径、输出预期和超时可以沿用或更新。命令和目的每次都要明确提供。用户审批看到的是本次完整输入。
 
 重试重新核对源码版本、命令和权限，使用新目录。上次进程对文件的修改、构建产物和批准不会随输入恢复。输入记录缺失、归属不符、摘要不同或替换位置不唯一时，不执行该次命令。可以重新提供明确的输入。
 
@@ -68,7 +68,7 @@ Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下
 
 [工具说明](../src/lib/toolSchemas.ts)在调用前给出可用写法。查工作区路径用 `glob_search(pattern)`，每次传一个相对模式。搜索内容用 `grep_search(query, path?)`。Shell 检查单个文件可用 `test -f src/a.ts`。需要程序匹配模式时，用 `find src -name '*.ts'` 或 `grep -r --include='*.ts' 'TODO' src`。引号使程序收到模式原文，`ls '*.ts'` 不会列出匹配文件。
 
-创建 JSON、脚本或测试数据文件时，直接向 `write_file(path, content)` 提交完整文本。修改已有文件的一处或多处内容可分别用 `replace_in_file` 或 `apply_patch`。程序需要多行标准输入时，用 `run_command.input` 传入，命令本身保持单行。将 heredoc 拆成多条命令会丢失输入关系。[当前工具列表](../src/store/runtimeV2/executionProviderRequestPolicy.ts)按本次可用的工具提示选择，文件写入和程序运行各自经过授权与校验。
+创建 JSON、脚本或测试数据文件时，直接向 `write_file(path, content)` 提交完整文本。修改已有文件的一处或多处内容可分别用 `replace_in_file` 或 `apply_patch`。程序需要多行标准输入时，用 `run_command.input` 传入，命令本身保持单行。将 heredoc 拆成多条命令会丢失输入关系。[当前工具列表](../src/store/runtime/executionProviderRequestPolicy.ts)按本次可用的工具提示选择，文件写入和程序运行各自经过授权与校验。
 
 普通重定向目标须为工作区相对路径。标准输出和标准错误之间的复制（如 `2>&1`）以及当前平台的空设备（Unix 的 `/dev/null`、Windows 的 `NUL`）有专门处理。Unix 的 `NUL` 仍是普通工作区文件。允许一种重定向不代表管道能证明上游测试成功。
 
@@ -80,7 +80,7 @@ Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下
 
 ## 专用检查与通用命令
 
-[Unity C# 静态检查](../src/store/runtimeV2/executionCSharpCompilation.ts) 可在允许工作区读取和编译、但不允许启动 Editor 的情况下使用。[原生检查](../src-tauri/src/unity_dotnet_compile.rs) 先核对工作区和实际工程根目录的权限，解析本地程序集和源码，在临时目录用已安装的 SDK 调用 Roslyn。它不运行项目 MSBuild 任务、分析器、生成器或产物。普通 `dotnet build` 仍作为实际项目命令独立判断。
+[Unity C# 静态检查](../src/store/runtime/executionCSharpCompilation.ts) 可在允许工作区读取和编译、但不允许启动 Editor 的情况下使用。[原生检查](../src-tauri/src/unity_dotnet_compile.rs) 先核对工作区和实际工程根目录的权限，解析本地程序集和源码，在临时目录用已安装的 SDK 调用 Roslyn。它不运行项目 MSBuild 任务、分析器、生成器或产物。普通 `dotnet build` 仍作为实际项目命令独立判断。
 
 引擎离线不自动阻止不依赖 Editor 的操作。反过来，静态编译通过不能证明 Editor 或 Play Mode 行为。工具链缺失、引用不可用和执行时版本变化都不能作为通过依据。
 
@@ -92,7 +92,7 @@ Unix 下命令在独立进程组中运行。超时时 Rust 终止完整进程组
 
 [普通命令采集](../src-tauri/src/command_capture.rs)按输出流保留完整行。超限时优先保留开头、部分诊断及其后续行、结尾，并标出缺口。无法安全保留的超长单行可以整行舍弃。采集阶段遮盖可识别的凭据，遇到无法安全分段的敏感记录可拒绝返回整条流。专用检查继续使用其原有精确输出和版本校验。
 
-对于较长的失败输出，模型可以从短预览取得结果编号，再通过 [`read_command_output`](../src/store/runtimeV2/executionCommandDiagnostics.ts) 按流、字面量和 UTF-16 偏移查询保留的部分。身份由运行时从当前会话、回合、主运行及对应命令回执中解析。读取前后复核权限。读取正文不授予源码可见范围或写入权，不改变命令退出状态和验证结论。相同内容不能靠更换编号重复计入新进展。保存范围和清理时间见[会话持久化](SESSION_PERSISTENCE.md#失败命令的短期记录)。
+对于较长的失败输出，模型可以从短预览取得结果编号，再通过 [`read_command_output`](../src/store/runtime/executionCommandDiagnostics.ts) 按流、字面量和 UTF-16 偏移查询保留的部分。身份由运行时从当前会话、回合、主运行及对应命令回执中解析。读取前后复核权限。读取正文不授予源码可见范围或写入权，不改变命令退出状态和验证结论。相同内容不能靠更换编号重复计入新进展。保存范围和清理时间见[会话持久化](SESSION_PERSISTENCE.md#失败命令的短期记录)。
 
 命令非零退出、超时或 MCP permission failure 都是操作级证据。MCP 权限拒绝保留为 `success=false, resultKind=blocked` 的结构化结果和 Trace。TypeScript 必须把它纳入恢复或 `completed(resultKind=error|partial|blocked)`，不能创建应用级 `run.failed`。
 

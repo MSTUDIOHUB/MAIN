@@ -56,37 +56,37 @@ const {
 const {
   providerModeInstruction,
 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/executionProviderInstruction.ts"),
+  path.join(workspaceRoot, "src/store/runtime/executionProviderInstruction.ts"),
 );
 
 const {
   buildRuntimeV2ConcludePrompt,
 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/executionProviderRequestPolicy.ts"),
+  path.join(workspaceRoot, "src/store/runtime/executionProviderRequestPolicy.ts"),
 );
 
 const {
   buildRuntimeV2FinalProjection,
   buildRuntimeV2MilestoneProjection,
 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/runtime-v2/projection.ts"),
+  path.join(workspaceRoot, "src/lib/runtime/projection.ts"),
 );
 
 const {
   buildInterimCommentaryHistory,
   trimRepeatedInterimCommentary,
 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/runtime-v2/interimCommentary.ts"),
+  path.join(workspaceRoot, "src/lib/runtime/interimCommentary.ts"),
 );
 
 const { normalizeProviderResponseV1 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/runtime-v2/providerLane.ts"),
+  path.join(workspaceRoot, "src/lib/runtime/providerLane.ts"),
 );
 
 const {
   runtimeV2ClarificationMessage,
 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/clarificationHistory.ts"),
+  path.join(workspaceRoot, "src/store/runtime/clarificationHistory.ts"),
 );
 
 test("detectDominantLanguage handles mixed Chinese/English technical prompts without flipping to English", () => {
@@ -96,7 +96,7 @@ test("detectDominantLanguage handles mixed Chinese/English technical prompts wit
     "运行 npm run test:workflow-assets 看看结果",
     "分析下 codex app 和 deepseek harness app 的反馈格式",
     "帮我看下 src/components/ChatArea.tsx 中的 TurnChangesCard 与 assistant_update",
-    "/plan 修复 runtime-v2-core.test.mjs 里的 buildRuntimeV2FinalProjection 逻辑",
+    "/plan 修复 runtime-core.test.mjs 里的 buildRuntimeV2FinalProjection 逻辑",
   ];
   for (const prompt of mixedChinesePrompts) {
     assert.equal(

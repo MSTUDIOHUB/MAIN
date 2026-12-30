@@ -143,8 +143,8 @@ const requireTaskQuality =
   );
 console.log(
   requireTaskQuality
-    ? "[real-omlx-plan] 验收模式：Runtime v2 结构一致性 + 强制任务语义质量门禁"
-    : "[real-omlx-plan] 验收模式：Runtime v2 结构一致性（任务语义质量仅记录，不决定成败）",
+    ? "[real-omlx-plan] 验收模式：Runtime 结构一致性 + 强制任务语义质量门禁"
+    : "[real-omlx-plan] 验收模式：Runtime 结构一致性（任务语义质量仅记录，不决定成败）",
 );
 
 const cli = path.resolve("node_modules/@playwright/test/cli.js");

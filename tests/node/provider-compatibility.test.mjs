@@ -55,8 +55,8 @@ function loadTranspiledModuleSync(sourcePath) {
 
 const providerCompatibility = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/providerCompatibility.ts"));
 const toolFeedbackEnvelope = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/toolFeedbackEnvelope.ts"));
-const { normalizeProviderResponseV1 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime-v2/providerLane.ts"));
-const { runtimeV2ProviderToolArgumentViolation } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderToolSchema.ts"));
+const { normalizeProviderResponseV1 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime/providerLane.ts"));
+const { runtimeV2ProviderToolArgumentViolation } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/executionProviderToolSchema.ts"));
 
 const {
   NATIVE_TOOL_HISTORY_RESULT_BUDGET_CHARS,

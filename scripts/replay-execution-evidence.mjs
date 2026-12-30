@@ -42,8 +42,8 @@ try {
   }
 } finally { store.close(); }
 const load = createTsModuleLoader();
-const lib = name => load("src/lib/runtime-v2/" + name + ".ts");
-const port = name => load("src/store/runtimeV2/" + name + ".ts");
+const lib = name => load("src/lib/runtime/" + name + ".ts");
+const port = name => load("src/store/runtime/" + name + ".ts");
 const { normalizeRuntimeV2Checkpoint, createRuntimeV2Checkpoint, replayRuntimeV2Events } = lib("checkpoint");
 const checked = saved && normalizeRuntimeV2Checkpoint(saved, { turnId });
 if (!checked || checked.aggregate.run?.identity.runId !== run) throw Error("Missing or invalid run checkpoint.");

@@ -476,8 +476,8 @@ test("shows current approved Plan execution activity with earlier feedback kept 
 });
 
 test("pendingCapsuleReply and executionBlocker distinguish unsettled follow-up actions from missing verification", () => {
-  const runtime = loadTranspiledModuleSync("src/lib/runtime-v2/index.ts");
-  const { createRuntimeV2ExecutionBlockerView, finishPendingExecutionVerification } = loadTranspiledModuleSync("src/store/runtimeV2/executionBlocker.ts");
+  const runtime = loadTranspiledModuleSync("src/lib/runtime/index.ts");
+  const { createRuntimeV2ExecutionBlockerView, finishPendingExecutionVerification } = loadTranspiledModuleSync("src/store/runtime/executionBlocker.ts");
   const hash = (c) => `sha256-${c.repeat(64)}`;
   const turn = { workspaceKey: "/repo", sessionKey: "s", sessionEpoch: "e", turnId: "t", clientSubmissionId: "sub" };
   const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
@@ -553,8 +553,8 @@ test("pendingCapsuleReply and executionBlocker distinguish unsettled follow-up a
 });
 
 test("a stall after passing checks names the rejected checklist and does not claim verification is pending", () => {
-  const runtime = loadTranspiledModuleSync("src/lib/runtime-v2/index.ts");
-  const { createRuntimeV2ExecutionBlockerView } = loadTranspiledModuleSync("src/store/runtimeV2/executionBlocker.ts");
+  const runtime = loadTranspiledModuleSync("src/lib/runtime/index.ts");
+  const { createRuntimeV2ExecutionBlockerView } = loadTranspiledModuleSync("src/store/runtime/executionBlocker.ts");
   const hash = (c) => `sha256-${c.repeat(64)}`;
   const turn = { workspaceKey: "/repo", sessionKey: "s", sessionEpoch: "e", turnId: "t", clientSubmissionId: "sub" };
   const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };

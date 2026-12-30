@@ -31,14 +31,14 @@ test("validation visual registry projects multiple browser/desktop screenshots w
     },
   });
 
-  const runtime = load("src/lib/runtime-v2/index.ts");
-  const live = load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const runtime = load("src/lib/runtime/index.ts");
+  const live = load("src/store/runtime/executionTypes.ts").createRuntimeV2LiveExecutionState();
   const {
     captureRuntimeV2ValidationVisual,
     runtimeV2TurnVisualAttachments,
     runtimeV2ValidationVisualMessage,
-  } = load("src/store/runtimeV2/executionValidationVisual.ts");
-  const { createRuntimeV2ProjectionPort } = load("src/store/runtimeV2/projectionPort.ts");
+  } = load("src/store/runtime/executionValidationVisual.ts");
+  const { createRuntimeV2ProjectionPort } = load("src/store/runtime/projectionPort.ts");
   const {
     extractValidationVisualFromBlock,
     extractValidationVisualModelObservation,
@@ -325,15 +325,15 @@ test("run_command captures fresh workspace screenshots (including paths with spa
     },
   });
 
-  const runtime = load("src/lib/runtime-v2/index.ts");
-  const live = load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const runtime = load("src/lib/runtime/index.ts");
+  const live = load("src/store/runtime/executionTypes.ts").createRuntimeV2LiveExecutionState();
   const {
     captureRuntimeV2CommandVisuals,
     captureRuntimeV2ValidationVisual,
     runtimeV2TurnVisualAttachments,
     runtimeV2ValidationVisualMessage,
-  } = load("src/store/runtimeV2/executionValidationVisual.ts");
-  const { createRuntimeV2ProjectionPort } = load("src/store/runtimeV2/projectionPort.ts");
+  } = load("src/store/runtime/executionValidationVisual.ts");
+  const { createRuntimeV2ProjectionPort } = load("src/store/runtime/projectionPort.ts");
   const { extractCandidateWorkspaceImagePaths, sanitizeValidationVisualForPersist } = load("src/lib/validationVisual.ts");
 
   const extracted = extractCandidateWorkspaceImagePaths(
@@ -452,10 +452,10 @@ test("run_command captures fresh workspace screenshots (including paths with spa
 
 test("requiredCapabilities external_interaction exposes browser_evaluate after core tools without adding it to CORE_DEFAULT_TOOL_NAMES", () => {
   const load = createTsModuleLoader();
-  const runtime = load("src/lib/runtime-v2/index.ts");
-  const auth = load("src/store/runtimeV2/executionAuthorizationContext.ts");
+  const runtime = load("src/lib/runtime/index.ts");
+  const auth = load("src/store/runtime/executionAuthorizationContext.ts");
   const discovery = load("src/lib/toolSearch.ts");
-  const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtime/executionTypes.ts");
 
   assert.equal(discovery.CORE_DEFAULT_TOOL_NAMES.has("browser_evaluate"), false);
   assert.equal(discovery.CORE_DEFAULT_TOOL_NAMES.has("computer_use"), false);
@@ -551,9 +551,9 @@ test("command screenshots require new stable output, never an unrelated file lis
     } },
     "../../utils/imageUtils": { createPersistedImageThumbnail: async () => THUMB_A },
   });
-  const { observeCommandImages } = load("src/store/runtimeV2/executionCommandVisuals.ts");
-  const { captureRuntimeV2CommandVisuals } = load("src/store/runtimeV2/executionValidationVisual.ts");
-  const live = load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const { observeCommandImages } = load("src/store/runtime/executionCommandVisuals.ts");
+  const { captureRuntimeV2CommandVisuals } = load("src/store/runtime/executionValidationVisual.ts");
+  const live = load("src/store/runtime/executionTypes.ts").createRuntimeV2LiveExecutionState();
   const ports = { live, now: () => 11000, context: { runWorkspace: workspace, phaseLanguage: "en" } };
   const signal = new AbortController().signal;
   const output = { stdout: "   " + path, exitCode: 0, success: true };

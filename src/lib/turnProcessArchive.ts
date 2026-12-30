@@ -1807,7 +1807,7 @@ function attachActivityToStep(step: TurnArchiveStep, language: ToolPresentationL
 
 function canMergeCodexActivityStep(current: TurnArchiveStep | null, next: TurnArchiveStep): boolean {
   if (!current?.activity || !next.activity) return false;
-  // Runtime v2 emits one durable progress record per concrete command. Those
+  // Runtime emits one durable progress record per concrete command. Those
   // rows are historical facts, not a replaceable "current phase" summary.
   if (isDurableRuntimeV2TimelineStep(current) || isDurableRuntimeV2TimelineStep(next)) {
     return false;

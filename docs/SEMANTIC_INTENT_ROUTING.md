@@ -19,14 +19,14 @@
 
 1. [Composer 接纳](../src/store/workspaceComposerIntentAdmission.ts) 固定显式选择和提交内容。[turnSubmission.ts](../src/lib/submit/turnSubmission.ts) 协调分发。普通请求的语义预检属于已接纳的 Turn。队列凭证、会话代际、提交内容和控制器须仍然匹配。取消后、切换或恢复前的迟到结果不能跨身份使用。
 2. [intentPreflight.ts](../src/lib/intentPreflight.ts) 对本地和云端采用共同的结构化语义。用户原文保留为本轮目标。上一条请求、近期问答或指定调查可帮助理解指代。历史意图、权限、限制和结论不会自动沿用。引用上轮调查时用运行时提供的候选，再核实会话、工作区和文件版本。
-3. [提交分流](../src/store/submitRuntimeRunner.ts) 按已接纳的策略进入对应 runner。[执行目标](../src/store/runtimeV2/submissionContext.ts) 保留所需效果。命令、外部操作和文件修改有各自的证据。查阅资料、请求生成方案或要求执行方案不能互相替代。
+3. [提交分流](../src/store/submitRuntimeRunner.ts) 按已接纳的策略进入对应 runner。[执行目标](../src/store/runtime/submissionContext.ts) 保留所需效果。命令、外部操作和文件修改有各自的证据。查阅资料、请求生成方案或要求执行方案不能互相替代。
 4. 每个实际动作都要经过本轮权限、必要的用户审批和执行器检查。已有足够证据时直接答复。只有存在影响范围、方法或成功条件的实质歧义，才需要澄清相应决定。后续收口见 [运行时生命周期](RUNTIME_LIFECYCLE.md)。
 
 ### 如何读预检结果
 
 - `semantic` 包含 `objective`、`workType`、`answerFormat`、`requiredCapabilities`、`forbiddenCapabilities` 和 `approvalRequiredCapabilities`。后面三个列表分别表示需要、禁止和调用前询问。即便没有对应项也传空数组。可选的 `confidence` 和 `needsUserChoice` 不决定权限，缺省置信度记录为零。明确缺口需与输入关联。
 - `operate` 只需要工作区读取时可走 Analyze，没有能力需求时可走 Respond。常规 `implement` 未声明其他操作时指向文件修改。一个命令出现在问题、引用或禁止执行的说明中，不足以证明用户要求运行它。词法判断和二级元数据不能替代顶层语义。
-- 仅交付可下载对话附件时，`answerFormat="artifact"` 进入 Execute，按本回合 [create_artifact](../src/lib/chatArtifact.ts) 的成功回执、文件名和内容摘要验收。附件可用已接纳的 Skill 指引和资料，在内存中生成 PNG、SVG、文本、Markdown、JSON 或 CSV。PixelSpec v1 每次渲染一个帧和配色，默认使用基础图层和调色板，最长边 256 像素，单次输入和输出各限 128 KiB。运行时不会为此执行 Skill 脚本、打开 Shell 或写入项目。保存到指定路径、修改项目、命令和外部操作仍按各自证据验收。[回归测试](../tests/node/runtime-v2-chat-artifact.test.mjs) 覆盖模型纠错、真实像素解码与回执校验。
+- 仅交付可下载对话附件时，`answerFormat="artifact"` 进入 Execute，按本回合 [create_artifact](../src/lib/chatArtifact.ts) 的成功回执、文件名和内容摘要验收。附件可用已接纳的 Skill 指引和资料，在内存中生成 PNG、SVG、文本、Markdown、JSON 或 CSV。PixelSpec v1 每次渲染一个帧和配色，默认使用基础图层和调色板，最长边 256 像素，单次输入和输出各限 128 KiB。运行时不会为此执行 Skill 脚本、打开 Shell 或写入项目。保存到指定路径、修改项目、命令和外部操作仍按各自证据验收。[回归测试](../tests/node/runtime-chat-artifact.test.mjs) 覆盖模型纠错、真实像素解码与回执校验。
 - 自然语言请求计划或修订计划时，用 `planRequestExcerpt` 关联本轮原文。已有计划的讨论、修订和续接要区分，`planContinuation` 只能选择提供的候选。批准与续接另有身份和版本校验。显式模式限定能力上界，允许实施的模式也可只回答。主模式下的 `/计划`、`/问我` 和 `/规则` 等正文仍保留本轮限制。明确的用户选择、调试命令和受信任的内部恢复走各自的控制路径。
 - 模型可自行选择可视化。预检选中 `answerFormat: "canvas"` 时加载完整画布说明，`/可视化` 和 `/visualize` 显式要求交互回复。普通对话、分析和执行的用户答复只带[简短说明](../src/lib/visualizeInstruction.ts)，便于模型根据后续证据选择表达方式。用户指定输出格式时优先遵守，普通问答仍可直接返回。
 - 界面根据最终回复里的完整 `present_visual` 或 `present_canvas` 块展示预览。普通代码示例和文字树保持原样。图示不增加权限，不能代替用户要求的文件修改或验证，也不会因为缺少图示而重试已完成的任务。
@@ -46,12 +46,12 @@
 
 ## 工具可见性与授权
 
-[tool_search](../src/lib/toolSearch.ts) 可按需发现核心工具之外的能力。指定工具名或有针对性的搜索可让合格定义进入后续请求。`all` 只预览名称。每次仍按 [当前工具目录](../src/store/runtimeV2/executionProviderTools.ts) 和实际权限过滤。有资格的普通工作区分析、直接执行与验证可以直接提供 `update_tasks`。模型按需使用，列清单、主动提问和记录实施约定都不构成普通实施的统一前置条件。
+[tool_search](../src/lib/toolSearch.ts) 可按需发现核心工具之外的能力。指定工具名或有针对性的搜索可让合格定义进入后续请求。`all` 只预览名称。每次仍按 [当前工具目录](../src/store/runtime/executionProviderTools.ts) 和实际权限过滤。有资格的普通工作区分析、直接执行与验证可以直接提供 `update_tasks`。模型按需使用，列清单、主动提问和记录实施约定都不构成普通实施的统一前置条件。
 
-执行和验证的首批工具包含 `ask_user_questions`。遇到影响交付的选择，模型可单独调用它，给出建议和备选项。[提问策略](../src/store/runtimeV2/executionQuestionPolicy.ts)区分“有不清楚的地方就问”和“先问我再做”。前者由模型按需决定，后者在直接执行前等待同一 Run 的有效答复，预读取也需等待。只有用户邀请提问时，执行阶段暂缓发布的简短公开问句才可转入填写式问答。恢复时保留原问题和答案。答复不批准工具、计划或新的操作范围。
+执行和验证的首批工具包含 `ask_user_questions`。遇到影响交付的选择，模型可单独调用它，给出建议和备选项。[提问策略](../src/store/runtime/executionQuestionPolicy.ts)区分“有不清楚的地方就问”和“先问我再做”。前者由模型按需决定，后者在直接执行前等待同一 Run 的有效答复，预读取也需等待。只有用户邀请提问时，执行阶段暂缓发布的简短公开问句才可转入填写式问答。恢复时保留原问题和答案。答复不批准工具、计划或新的操作范围。
 
 - 工作区会话本身不授予读取权。没有能力需求的回答可省去项目准备。要求每次先询问时，预读取、缓存、MCP 自动发现和子任务都不能绕过审批。无法满足限制的操作保持不可用。用户明确要求的唯一操作不可用时说明冲突，其他授权路径仍可推进。
 - `load_skill`、工具搜索和连接发现提供上下文。MCP 查阅结果需对应已调用的目录操作、真实内容和成功回执。创建 Skill 仍需单次审批。禁止项目写入时只能明确选择可用的全局作用域。
 - 用户特别要求的逐次审批随 Run、恢复和子任务传递。即使开启自动审核，批准也只适用于对应的执行归属、目标与参数，不能消除已有禁止事项。详见 [受信任执行](TRUSTED_EXECUTION.md)。
 
-改动路由时可选用 [意图与权限测试](../tests/node/intent-preflight-authority.test.mjs)、[提交分流测试](../tests/node/submit-intent-routing.test.mjs) 和 [工具目录测试](../tests/node/runtime-v2-workspace-tool-availability.test.mjs)。重点对照仅更换回答格式与真正改变授权的两类输入。
+改动路由时可选用 [意图与权限测试](../tests/node/intent-preflight-authority.test.mjs)、[提交分流测试](../tests/node/submit-intent-routing.test.mjs) 和 [工具目录测试](../tests/node/runtime-workspace-tool-availability.test.mjs)。重点对照仅更换回答格式与真正改变授权的两类输入。

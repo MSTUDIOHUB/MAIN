@@ -7,8 +7,8 @@
 | 内容 | 入口与职责 |
 | --- | --- |
 | 提交与分发 | [workspaceTurnQueue.ts](../src/store/workspaceTurnQueue.ts) 与 [useAppStore.ts](../src/store/useAppStore.ts) 校验提交身份、接纳凭证、队列顺序和恢复条件 |
-| 尝试身份与可见状态 | [submitRunLease.ts](../src/store/submitRunLease.ts) 与 [投影](../src/store/runtimeV2/projectionPort.ts) 绑定当前会话代际、Turn、Run 和尝试，防止旧回调覆盖新状态 |
-| 运行事实 | [checkpoint.ts](../src/lib/runtime-v2/checkpoint.ts) 回放事件，[checkpointPort.ts](../src/store/runtimeV2/checkpointPort.ts) 协调内存更新和持久化 |
+| 尝试身份与可见状态 | [submitRunLease.ts](../src/store/submitRunLease.ts) 与 [投影](../src/store/runtime/projectionPort.ts) 绑定当前会话代际、Turn、Run 和尝试，防止旧回调覆盖新状态 |
+| 运行事实 | [checkpoint.ts](../src/lib/runtime/checkpoint.ts) 回放事件，[checkpointPort.ts](../src/store/runtime/checkpointPort.ts) 协调内存更新和持久化 |
 | 会话保存 | [ipc.ts](../src/lib/ipc.ts) 和 [保存协调器](../src/lib/projectSessionMutationCoordinator.ts) 在队头合并分页历史，处理同一会话的写入顺序 |
 | SQLite | [session_store.rs](../src-tauri/src/session_store.rs) 和 [Tauri 命令](../src-tauri/src/lib.rs) 负责存储版本、比较后写入、分页及旧数据迁移。Rust 不重判队列、执行权、审批和任务结果 |
 
@@ -30,19 +30,19 @@
 
 普通模型请求使用 `runtimeSnapshot.runtimeV2Checkpoints[turnId]`。务必区分数据库 schema、Session 的 `storageVersion`、快照 `storageRevision` 以及单个检查点的格式和修订号。一次会话保存可以包含多个 Turn。
 
-1. [v2 检查点](../src/lib/runtime-v2/checkpoint.ts) 的当前落盘格式为 `turn-runtime-checkpoint.v5`。它保存版本、归属、顺序事件、摘要和更新时间。可选迁移信息用于兼容。不另外持久化可由事件重建的 `aggregate` 和 `scheduledCommands`。
+1. [运行时检查点](../src/lib/runtime/checkpoint.ts) 的当前落盘格式为 `turn-runtime-checkpoint.v5`。它保存版本、归属、顺序事件、摘要和更新时间。可选迁移信息用于兼容。不另外持久化可由事件重建的 `aggregate` 和 `scheduledCommands`。
 2. 读取原始 JSON 时用 `normalizeRuntimeV2Checkpoint` 或 `normalizeRuntimeV2CheckpointMap` 校验归属、版本、顺序和摘要并回放。只有规范化后才能读取 `.aggregate`。保存时用 `serializeRuntimeV2CheckpointMap`。调试器和测试也要走同一转换。
 3. `subagents.scheduled`、`subagent.completed`、`subagent.handoff_delivered` 和 `subagent.handoff_applied` 分别记录调度、结算、报告交付和证据采纳。报告交付不证明采纳，暂存修改不证明已落盘。恢复后不能凭排队记录重建曾经运行的进程。
-4. 旧 `turnRuntimeCheckpoints` 由 [turnRuntimeCheckpoint.ts](../src/lib/turnRuntimeCheckpoint.ts) 单独处理。旧的委派登记、`subagentClosureReceiptLedger` 及其预算用于校验对应格式，不能变成所有 v2 任务都要先建立的记录，也不能为当前 Run 补造证据。
+4. 旧 `turnRuntimeCheckpoints` 由 [turnRuntimeCheckpoint.ts](../src/lib/turnRuntimeCheckpoint.ts) 单独处理。旧的委派登记、`subagentClosureReceiptLedger` 及其预算只用于校验对应格式的历史任务，不能为当前 Run 补造证据。
 
 ### 冷恢复规则
 
-- 会话读取时先校验工作区、Session、代际及 Turn。使用 [restoreCompletedTranscriptTail](../src/store/runtimeV2/restoreCompletedTranscript.ts) 补齐合格的已结束回合。若结论已经提交而展示未完成，按 [终态记录](../src/lib/runtime-v2/terminal.ts) 补齐缺失部分，不重跑工具。
-- 应用重启不恢复进程内的控制器。旧的运行标记可投影为 `application_restarted` 暂停。不能据此把所有 v2 事件改成暂停，或在新尝试下重复执行尚未确认结果的操作。
+- 会话读取时先校验工作区、Session、代际及 Turn。使用 [restoreCompletedTranscriptTail](../src/store/runtime/restoreCompletedTranscript.ts) 补齐合格的已结束回合。若结论已经提交而展示未完成，按 [终态记录](../src/lib/runtime/terminal.ts) 补齐缺失部分，不重跑工具。
+- 应用重启不恢复进程内的控制器。旧的运行标记可投影为 `application_restarted` 暂停。不能据此把所有运行时事件改成暂停，或在新尝试下重复执行尚未确认结果的操作。
 - 待审计划按原计划版本、文档摘要、请求和 Run 身份校验，恢复为 `pending_review / awaiting_approval`。失效控件应清除。只有旧文件名或界面状态时不授予执行权。
-- 遇到事件容量、序列化或写入失败时，检查 `runtimeV2EmergencyTerminalEnvelopes`、最后一次有效检查点以及 [执行恢复](../src/store/runtimeV2/executeCheckpointRecovery.ts) 或 [规划恢复](../src/store/runtimeV2/planCheckpointRecovery.ts) 的处理。区分已交付、未验证和未能持久化的内容，不能靠丢弃检查点后重新提交掩盖故障。
+- 遇到事件容量、序列化或写入失败时，检查 `runtimeV2EmergencyTerminalEnvelopes`、最后一次有效检查点以及 [执行恢复](../src/store/runtime/executeCheckpointRecovery.ts) 或 [规划恢复](../src/store/runtime/planCheckpointRecovery.ts) 的处理。区分已交付、未验证和未能持久化的内容，不能靠丢弃检查点后重新提交掩盖故障。
 
-可能产生副作用的调用在 `command.scheduled` 写入 `requiresDispatchCommit`。控制器用已有时间线事件的 `dispatchCommandKey` 持久化派发边界。两个事件都要通过版本和所有权检查。进程丢失后按[派发判定](../src/lib/runtime-v2/effectDispatch.ts)处理。
+可能产生副作用的调用在 `command.scheduled` 写入 `requiresDispatchCommit`。控制器用已有时间线事件的 `dispatchCommandKey` 持久化派发边界。两个事件都要通过版本和所有权检查。进程丢失后按[派发判定](../src/lib/runtime/effectDispatch.ts)处理。
 
 | 最后可证明的事实 | 恢复行为 |
 | --- | --- |
@@ -84,7 +84,7 @@
 
 工作区排队产生可独立执行的新 Turn。全局聊天的 `queuedUserMessage` 是独立的单槽队列，使用最新排队消息。工作区不向该字段写入新指令。
 
-Runtime v2 的引导通过 `guideWorkspaceRun` 写入当前 Run 的 `guidance.admitted`，并在同一 Turn 显示带 `runtimeGuidance` 标记的用户消息。它没有独立执行权。[guidance.ts](../src/lib/runtime-v2/guidance.ts) 按事件顺序把它带入后续模型请求，再根据模型响应、审核或终态投影为 `waiting`、`applied` 或 `unapplied`。兼容字段 `activeGuidance` 不能代替 v2 账本。
+用户引导通过 `guideWorkspaceRun` 写入当前 Run 的 `guidance.admitted`，并在同一 Turn 显示带 `runtimeGuidance` 标记的用户消息。它没有独立执行权。[guidance.ts](../src/lib/runtime/guidance.ts) 按事件顺序把它带入后续模型请求，再根据模型响应、审核或终态投影为 `waiting`、`applied` 或 `unapplied`。兼容字段 `activeGuidance` 不能代替事件账本。
 
 用户主动将可引导的纯文本排队项转交给当前 Run 时，检查目标身份、排队内容和检查点修订。工作区通过 `promote_to_guidance` 移除原待分发项及对应的占位回合。全局聊天只清除精确匹配的消息槽。转交失败不能吞掉新消息，恢复时不能重复执行已转交的指令。
 
@@ -150,7 +150,7 @@ persisting -> queued -> dispatching
 
 ## 恢复验收
 
-按本次改动选择有代表性的正常和异常路径。可从 [会话恢复](../tests/node/session-runtime-restore.test.mjs)、[排队与引导](../tests/node/runtime-v2-queued-guidance.test.mjs) 和 [检查点诊断](../tests/node/runtime-v2-checkpoint-diagnostics.test.mjs) 开始。
+按本次改动选择有代表性的正常和异常路径。可从 [会话恢复](../tests/node/session-runtime-restore.test.mjs)、[排队与引导](../tests/node/runtime-queued-guidance.test.mjs) 和 [检查点诊断](../tests/node/runtime-checkpoint-diagnostics.test.mjs) 开始。
 
 | 变更点 | 要核对的情形 |
 | --- | --- |

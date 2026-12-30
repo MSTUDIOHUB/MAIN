@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const kernel = load("src/lib/runtime-v2/index.ts");
+const kernel = load("src/lib/runtime/index.ts");
 const { projectRemoteCapsule: project } = load("src/lib/remoteControl/capsule.ts");
 const { beginCapsuleModelActivity, beginCapsuleToolActivity } = load("src/lib/capsuleLiveActivity.ts");
 const { GLOBAL_CHAT_KEY } = load("src/lib/sessionTypes.ts");

@@ -56,15 +56,15 @@ const providerSettings = loadTs(path.join(
 ));
 const executionText = loadTs(path.join(
   workspaceRoot,
-  "src/store/runtimeV2/executionText.ts",
+  "src/store/runtime/executionText.ts",
 ));
 const submissionContext = loadTs(path.join(
   workspaceRoot,
-  "src/store/runtimeV2/submissionContext.ts",
+  "src/store/runtime/submissionContext.ts",
 ));
 const providerRequest = loadTs(path.join(
   workspaceRoot,
-  "src/store/runtimeV2/executionProviderRequest.ts",
+  "src/store/runtime/executionProviderRequest.ts",
 ));
 
 const GIB = 1024 ** 3;
@@ -472,7 +472,7 @@ test("one resolved Run budget drives provider settings and read_file windows", (
   assert.equal(
     settings.reasoningRequest,
     "auto",
-    "Runtime v2 must preserve the local provider/model reasoning default",
+    "Runtime must preserve the local provider/model reasoning default",
   );
   assert.equal(settings.preserveAssistantReasoning, true);
   assert.deepEqual(
@@ -555,7 +555,7 @@ test("small and parallel Skill reads cannot exceed the admitted Run window", () 
   assert.deepEqual(executionText.runtimeV2ContextBoundToolArguments("load_skill", listing, resolved), listing);
 });
 
-test("Runtime v2 preserves a complete admitted read window instead of truncating it again", () => {
+test("Runtime preserves a complete admitted read window instead of truncating it again", () => {
   const resolved = budget.computeRuntimeContextBudget({
     configuredContextLimit: 32_768,
     providerContextLimit: 262_144,

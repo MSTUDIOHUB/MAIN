@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
 import { toUserChoiceResolutionIdentity } from "../lib/actionRequest";
 import { runUnityEditorOperation } from "../lib/ipc";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
-import { readyUnityEditorRoute, retryableUnityEditorCheck } from "../lib/runtime-v2/unityCompilation";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime/checkpoint";
+import { readyUnityEditorRoute, retryableUnityEditorCheck } from "../lib/runtime/unityCompilation";
 import { logStoreEvent, useAppStore } from "../store/useAppStore";
 
 export function useUnityEditorReconnect() {

@@ -1,6 +1,6 @@
 /// <reference lib="es2022.intl" />
 import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS } from "./mainOperations";
-import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime-v2/workspaceReadPolicy";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime/workspaceReadPolicy";
 import { FILE_EDIT_TOOL_NAMES } from "./workspaceMutationTools";
 import type { UnityCliCatalog } from "./unityCli";
 import type { ToolCatalog } from "./toolCatalog";

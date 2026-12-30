@@ -17,8 +17,8 @@ async function fixture({ omitAdmissionSource = false, purpose = "plan", includeW
     },
     readPlanDocument: async ref => { reads.push(structuredClone(ref)); return stored.get(ref.documentId); },
   } });
-  const runtime = load("src/lib/runtime-v2/index.ts");
-  const { PlanLedger } = load("src/store/runtimeV2/planLedger.ts");
+  const runtime = load("src/lib/runtime/index.ts");
+  const { PlanLedger } = load("src/store/runtime/planLedger.ts");
   const owner = turnId => ({ workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "epoch-1", clientSubmissionId: `${turnId}-submission`, turnId });
   const run = turn => ({ sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: `${turn.turnId}-run`, parentRunId: null, attemptId: `${turn.turnId}-run` });
   const createLedger = async (turn, sourcePlanDraft) => {
@@ -72,23 +72,23 @@ async function fixture({ omitAdmissionSource = false, purpose = "plan", includeW
   const journal = load("src/lib/planDecisionJournal.ts").buildPlanDecisionJournal(source.ledger.snapshot());
   const sourceRunner = { context: { phaseLanguage: "en", runSessionKey: sourceOwner.sessionKey, harnessRunId: source.run.runId,
     turnId: sourceOwner.turnId, abortCtrl: new AbortController() }, get: () => ({}), set() {}, logStoreEvent() {} };
-  await load("src/store/runtimeV2/planDraftRunner.ts").saveRuntimeV2PlanDraft({ runner: sourceRunner, ledger: source.ledger, run: source.run, call, candidate, decisionJournal: journal,
+  await load("src/store/runtime/planDraftRunner.ts").saveRuntimeV2PlanDraft({ runner: sourceRunner, ledger: source.ledger, run: source.run, call, candidate, decisionJournal: journal,
     diagnostics: [{ code: "plan_validation_missing", fieldPath: "validations", criterionIds: ["criterion-user-objective"], message: "Complete executable validation." }] });
   const record = load("src/lib/planDocumentRecords.ts").resolvePlanDraftFromAggregate(source.ledger.snapshot());
   assert.ok(record);
   const nextOwner = owner("next-turn");
   const next = await createLedger(nextOwner, record);
   const runner = { context: { sourcePlanDraft: record, runWorkspace: "/fixture", turnId: nextOwner.turnId, phaseLanguage: "en" }, get: () => ({ runtimeV2Checkpoints: checkpoints }) };
-  const collect = () => load("src/store/runtimeV2/planDraftSource.ts").collectPlanDraftSource(runner, next.ledger, next.run);
+  const collect = () => load("src/store/runtime/planDraftSource.ts").collectPlanDraftSource(runner, next.ledger, next.run);
   const prepareSeal = async () => {
     const decisionJournal = load("src/lib/planDecisionJournal.ts").buildPlanDecisionJournal(next.ledger.snapshot());
-    const assessment = load("src/store/runtimeV2/planSubmissionAssessment.ts").assessPlanSubmission({ candidate: { ...candidate,
+    const assessment = load("src/store/runtime/planSubmissionAssessment.ts").assessPlanSubmission({ candidate: { ...candidate,
       validations: [{ kind: "finite_command", command: "npm test", expectedOutcome: "Collector assertions pass." }] }, evidence: [],
       objective: next.ledger.snapshot().objective.text, criterionIds: ["criterion-user-objective"], aggregate: next.ledger.snapshot(), decisionJournal });
     assert.equal(assessment.kind, "reviewable");
     const plan = assessment.sealedPlan;
-    const documentRef = await load("src/store/runtimeV2/planReviewProjection.ts").writeReviewArtifact({ context: runner.context, ledger: next.ledger, run: next.run, plan });
-    const adapter = load("src/store/runtimeV2/workPlanAdapter.ts");
+    const documentRef = await load("src/store/runtime/planReviewProjection.ts").writeReviewArtifact({ context: runner.context, ledger: next.ledger, run: next.run, plan });
+    const adapter = load("src/store/runtime/workPlanAdapter.ts");
     const commit = adapter.createRuntimeV2PlanReviewCommit({ plan, turn: nextOwner, run: next.run, requestId: "next-review", createdAt: Date.now(), documentRef });
     return { type: "work_plan.sealed", run: next.run, workPlan: adapter.toRuntimeV2WorkPlanReference(plan), sealedPlan: plan, reviewCommit: commit };
   };
@@ -123,14 +123,14 @@ test("a source binding without a verified observation cannot seal, even without 
     const f = await fixture({ purpose });
     const seal = await f.prepareSeal();
     const state = f.next.ledger.snapshot();
-    assert.equal(f.load("src/lib/runtime-v2/reducerGuards.ts").hasMatchingRuntimeV2SealedPlanAuthority({ state, event: seal }), false);
+    assert.equal(f.load("src/lib/runtime/reducerGuards.ts").hasMatchingRuntimeV2SealedPlanAuthority({ state, event: seal }), false);
   }
 });
 
 test("a historical draft reuses only its versioned workspace reads, without granting current source authority", async () => {
   const f = await fixture({ includeWorkspaceEvidence: true });
   await f.collect();
-  const { collectPlanDraftWorkspaceEvidence, restorePlanDraftWorkspaceEvidence } = f.load("src/store/runtimeV2/planDraftSource.ts");
+  const { collectPlanDraftWorkspaceEvidence, restorePlanDraftWorkspaceEvidence } = f.load("src/store/runtime/planDraftSource.ts");
   const source = f.source.ledger.snapshot();
   const reads = collectPlanDraftWorkspaceEvidence({ source, beforeSequence: f.record.source.providerSequence });
   assert.deepEqual(reads.map(read => read.arguments.path), ["Packages/manifest.json", "Assets/Scenes/CollectorTest.unity"]);
@@ -202,7 +202,7 @@ test("a derived review cannot seal against a missing or unrelated saved-artifact
   const saved = structuredClone(f.next.ledger.snapshot());
   const command = saved.events.find(event => event.type === "command.scheduled" && event.command.payload.runtimeOwnedPlanArtifact);
   const receipt = saved.events.find(event => event.type === "tool.completed" && event.idempotencyKey === command.command.idempotencyKey);
-  const guard = f.load("src/lib/runtime-v2/reducerGuards.ts").hasMatchingRuntimeV2SealedPlanAuthority;
+  const guard = f.load("src/lib/runtime/reducerGuards.ts").hasMatchingRuntimeV2SealedPlanAuthority;
   assert.equal(guard({ state: saved, event: seal }), true);
   const record = JSON.parse(receipt.modelContent);
   delete record.derivedFrom; receipt.modelContent = JSON.stringify(record);

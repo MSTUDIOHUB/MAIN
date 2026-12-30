@@ -11,13 +11,13 @@ import {
 } from "../lib/runtimeEngineSelection";
 import { computeRuntimeContextBudget, resolveRuntimeContextBudget } from "../lib/runtimeContextBudget";
 import { refreshModelLaneMemorySnapshot } from "../lib/modelLaneCoordinator";
-import { runSubmitRuntimeV2Chat } from "./runtimeV2/chatRunner";
-import { runSubmitRuntimeV2Execute } from "./runtimeV2/executeRunner";
-import { runSubmitRuntimeV2Plan } from "./runtimeV2/planRunner";
-import { runSubmitRuntimeV2WorkspaceRead } from "./runtimeV2/workspaceReadRunner";
-import { withRuntimeV2ContextBudget } from "./runtimeV2/submissionContext";
-import { createRuntimeV2BudgetRefresh } from "./runtimeV2/contextBudgetRefresh";
-import { handleRuntimeV2IntentClarification } from "./runtimeV2/intentClarification";
+import { runSubmitRuntimeV2Chat } from "./runtime/chatRunner";
+import { runSubmitRuntimeV2Execute } from "./runtime/executeRunner";
+import { runSubmitRuntimeV2Plan } from "./runtime/planRunner";
+import { runSubmitRuntimeV2WorkspaceRead } from "./runtime/workspaceReadRunner";
+import { withRuntimeV2ContextBudget } from "./runtime/submissionContext";
+import { createRuntimeV2BudgetRefresh } from "./runtime/contextBudgetRefresh";
+import { handleRuntimeV2IntentClarification } from "./runtime/intentClarification";
 import { prepareKnowledgeContext } from "./prepareKnowledgeContext";
 import { estimateMessagesTokens } from "../lib/contextTrim";
 import { normalizeKnowledgeReferences } from "../lib/knowledgeReferences";
@@ -41,7 +41,7 @@ export interface RunSubmitRuntimeInput extends SubmitRuntimePortInputs {
   get: SubmitRuntimeStoreGet;
   set: SubmitRuntimeStoreSet;
   context: SubmissionRuntimeContext;
-  /** Injection seam shared by submission and Runtime v2 checkpoint persistence. */
+  /** Injection seam shared by submission and Runtime checkpoint persistence. */
   persistSessionRecord?: SubmissionRuntimeStorePorts["persistSessionRecord"];
 }
 

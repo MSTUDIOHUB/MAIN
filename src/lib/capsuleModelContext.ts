@@ -1,6 +1,6 @@
 import { parseGrillMeCommand } from "./grillMe";
 import { subagentDisplayName } from "./subagentDisplayName";
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
 
 export interface CapsulePromptProgress {
   readonly processedTokens?: number;

@@ -746,8 +746,8 @@ test("typed Console repair requests admit Editor tools when preflight only names
 });
 
 test("a natural repair includes its exact prior investigation and omits the duplicate transcript", async () => {
-  const { createRuntimeV2Checkpoint, replayRuntimeV2Events } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
-  const { providerHistory } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderHistory.ts"));
+  const { createRuntimeV2Checkpoint, replayRuntimeV2Events } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime/index.ts"));
+  const { providerHistory } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/executionProviderHistory.ts"));
   const prior = { workspaceKey: "/tmp/workspace", sessionKey: "workspace::7", sessionEpoch: "runtime-v2:turn-1",
     clientSubmissionId: "investigation", turnId: "investigation" };
   const run = { sessionKey: prior.sessionKey, sessionEpoch: prior.sessionEpoch, turnId: prior.turnId,
@@ -836,7 +836,7 @@ test("composite workspace admission freezes one baseline and skips the legacy tr
 });
 
 test("an exact executable Plan resume refreshes permissions and Skills without a second project baseline", async () => {
-  const runtime = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
+  const runtime = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime/index.ts"));
   const turn = { workspaceKey: "/tmp/workspace", sessionKey: "workspace::7", sessionEpoch: "runtime-v2:turn-1",
     clientSubmissionId: "submission-1", turnId: "turn-1" };
   const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId,
@@ -955,7 +955,7 @@ test("manual command review does not suppress unrelated workspace admission", as
 });
 
 test("an admitted Canvas file reaches the provider history from its captured workspace", async () => {
-  const { providerHistory } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderHistory.ts"));
+  const { providerHistory } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/executionProviderHistory.ts"));
   const reference = Object.freeze({
     id: "canvas-file:design/source.md", path: "design/source.md", sourcePath: "design/source.md",
     displayName: "source.md", kind: "text", workspace: "/tmp/workspace", readable: true,
@@ -1009,7 +1009,7 @@ test("an admitted Canvas file reaches the provider history from its captured wor
 
 for (const constraint of ["approvalRequiredCapabilities", "capabilityRestrictions"]) {
   test(`restored ${constraint} controls bootstrap before empty semantic context`, async () => {
-    const runtime = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
+    const runtime = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime/index.ts"));
     const turn = { workspaceKey: "/tmp/workspace", sessionKey: "workspace::7", sessionEpoch: "runtime-v2:turn-1", clientSubmissionId: "submission-1", turnId: "turn-1" };
     const aggregate = runtime.transition(null, { schemaVersion: "runtime-v2-event.v1", type: "turn.admitted", sequence: 0, eventId: "admission", at: 1, turn, strategy: "execute", objective: "Existing request", constraints: [], acceptanceCriteria: [], [constraint]: ["workspace_read"] });
     const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate, revision: 1, updatedAt: 1 });
@@ -1035,7 +1035,7 @@ for (const constraint of ["approvalRequiredCapabilities", "capabilityRestriction
 
 for (const corrupted of [false, true]) {
   test(`${corrupted ? "invalid" : "legacy"} restored bootstrap cannot borrow replacement authority`, async () => {
-    const runtime = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
+    const runtime = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime/index.ts"));
     const turn = { workspaceKey: "/tmp/workspace", sessionKey: "workspace::7", sessionEpoch: "runtime-v2:turn-1", clientSubmissionId: "submission-1", turnId: "turn-1" };
     const aggregate = runtime.transition(null, { schemaVersion: "runtime-v2-event.v1", type: "turn.admitted", sequence: 0, eventId: "admission", at: 1, turn, strategy: "execute", objective: "Existing request", constraints: [], acceptanceCriteria: [] });
     const checkpoint = JSON.parse(JSON.stringify(runtime.createRuntimeV2Checkpoint({ aggregate, revision: 1, updatedAt: 1 })));

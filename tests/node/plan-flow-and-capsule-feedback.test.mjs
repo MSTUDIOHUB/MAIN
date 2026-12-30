@@ -72,7 +72,7 @@ test("Capsule model activity builds prompt-digest context and preserves it throu
 
 test("Failed card presentation avoids duplicate 执行失败 badge, explains missing targets & subagent limits, and uses typed path limits", () => {
   const { buildLiveTurnProcessTimelineModel } = load("src/lib/turnProcessArchive.ts");
-  const { reconcileRuntimeV2TimelineBlocks } = load("src/store/runtimeV2/projectionTimeline.ts");
+  const { reconcileRuntimeV2TimelineBlocks } = load("src/store/runtime/projectionTimeline.ts");
   const { TOOL_DEFINITIONS } = load("src/lib/toolSchemas.ts");
 
   const run = { turnId: "turn-1", runId: "run-1" };
@@ -143,9 +143,9 @@ test("Failed card presentation avoids duplicate 执行失败 badge, explains mis
 
 test("/问我 and /grill-me enforce interview while ordinary workspace /plan allows voluntary questions", async () => {
   const { parseGrillMeCommand, requestsExplicitPlanInterview } = load("src/lib/grillMe.ts");
-  const { planModelTools } = load("src/store/runtimeV2/planModelProtocol.ts");
+  const { planModelTools } = load("src/store/runtime/planModelProtocol.ts");
   const { buildWorkspaceComposerIntentDispatchHints } = load("src/store/workspaceComposerIntentAdmission.ts");
-  const { runRuntimeV2PlanInterview } = load("src/store/runtimeV2/planInterview.ts");
+  const { runRuntimeV2PlanInterview } = load("src/store/runtime/planInterview.ts");
 
   assert.deepEqual(parseGrillMeCommand("/grill-me 设计缓存方案"), { kind: "grill_me", command: "/grill-me", request: "设计缓存方案" });
   assert.deepEqual(parseGrillMeCommand("/问我\n设计缓存方案"), { kind: "grill_me", command: "/问我", request: "设计缓存方案" });
@@ -213,7 +213,7 @@ test("/问我 and /grill-me enforce interview while ordinary workspace /plan all
   });
   assert.equal(interviewBypassed, null);
 
-  const runtimeLib = load("src/lib/runtime-v2/index.ts");
+  const runtimeLib = load("src/lib/runtime/index.ts");
   const turnId = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "e1", clientSubmissionId: "s1", turnId: "t-vol" };
   const runId = { sessionKey: "/fixture:1", sessionEpoch: "e1", turnId: "t-vol", runId: "r-vol", parentRunId: null, attemptId: "a1" };
   let resumedAgg = runtimeLib.transition(null, { schemaVersion: runtimeLib.RUNTIME_V2_EVENT_SCHEMA_VERSION, eventId: "e1", sequence: 0, at: 1, type: "turn.admitted", turn: turnId, strategy: "plan", objective: "/计划 分析项目", constraints: [], acceptanceCriteria: [] });
@@ -426,8 +426,8 @@ test("planDocumentRunner does not inject duplicate prose on rejectedAdmission wa
       createRuntimeV2ProjectionPort: () => ({ publish: async () => undefined }),
     },
   });
-  runtimeLib = customLoad("src/lib/runtime-v2/index.ts");
-  const { runRuntimeV2PlanInterview } = customLoad("src/store/runtimeV2/planInterview.ts");
+  runtimeLib = customLoad("src/lib/runtime/index.ts");
+  const { runRuntimeV2PlanInterview } = customLoad("src/store/runtime/planInterview.ts");
 
   const settlement = await runRuntimeV2PlanInterview({
     get: () => state,
@@ -677,8 +677,8 @@ test("requestsExplicitPlanInterview matches 先询问我几个关键问题 and G
       createRuntimeV2ProjectionPort: () => ({ publish: async () => undefined }),
     },
   });
-  runtimeLib = customLoad("src/lib/runtime-v2/index.ts");
-  const { runRuntimeV2PlanInterview } = customLoad("src/store/runtimeV2/planInterview.ts");
+  runtimeLib = customLoad("src/lib/runtime/index.ts");
+  const { runRuntimeV2PlanInterview } = customLoad("src/store/runtime/planInterview.ts");
 
   const ctx = {
     turnId: "t-global-restore",
@@ -807,8 +807,8 @@ test("WorkPlan planRunner switches to narrowed synthesis after repeated wait_sub
       createRuntimeV2ProjectionPort: () => ({ publish: async () => undefined }),
     },
   });
-  runtimeLib = customLoad("src/lib/runtime-v2/index.ts");
-  const { runSubmitRuntimeV2Plan } = customLoad("src/store/runtimeV2/planRunner.ts");
+  runtimeLib = customLoad("src/lib/runtime/index.ts");
+  const { runSubmitRuntimeV2Plan } = customLoad("src/store/runtime/planRunner.ts");
 
   const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "e1", clientSubmissionId: "s-wp", turnId: "t-wp-loop" };
   const run = { sessionKey: "/fixture:1", sessionEpoch: "e1", turnId: "t-wp-loop", runId: "r-wp", parentRunId: null, attemptId: "r-wp" };
@@ -866,8 +866,8 @@ test("WorkPlan planRunner switches to narrowed synthesis after repeated wait_sub
 });
 
 test("normalizeRuntimeV2ProviderToolCalls recovers spilled parameter JSON and strips pseudo closing tags", () => {
-  const { normalizeRuntimeV2ProviderToolCalls } = load("src/store/runtimeV2/executionProviderToolSchema.ts");
-  const { SUBMIT_WORK_PLAN_TOOL } = load("src/store/runtimeV2/planModelProtocol.ts");
+  const { normalizeRuntimeV2ProviderToolCalls } = load("src/store/runtime/executionProviderToolSchema.ts");
+  const { SUBMIT_WORK_PLAN_TOOL } = load("src/store/runtime/planModelProtocol.ts");
   const spilledChanges = [{
     title: "修复对象池核心实现",
     operation: "modify",
@@ -1004,10 +1004,10 @@ test("ordinary workspace Plan with advisory validations seals directly, repairs 
       }),
     },
   });
-  runtimeLib = customLoad("src/lib/runtime-v2/index.ts");
-  const { runSubmitRuntimeV2Plan } = customLoad("src/store/runtimeV2/planRunner.ts");
-  const { createRuntimeV2ProjectionPort } = customLoad("src/store/runtimeV2/projectionPort.ts");
-  const { prepareAdaptiveWorkPlanCandidate } = load("src/store/runtimeV2/planVerificationControl.ts");
+  runtimeLib = customLoad("src/lib/runtime/index.ts");
+  const { runSubmitRuntimeV2Plan } = customLoad("src/store/runtime/planRunner.ts");
+  const { createRuntimeV2ProjectionPort } = customLoad("src/store/runtime/projectionPort.ts");
+  const { prepareAdaptiveWorkPlanCandidate } = load("src/store/runtime/planVerificationControl.ts");
   const explicitHard = prepareAdaptiveWorkPlanCandidate({
     candidate: {
       planMarkdown: "## Plan",
@@ -1096,7 +1096,7 @@ test("ordinary workspace Plan with advisory validations seals directly, repairs 
 });
 
 test("providerPlanMessages and requestPlanModel emit opening guidance once on discovery turn 1 without mutating input messages or toolChoice, and omit it under exclusions", async () => {
-  const protocol = load("src/store/runtimeV2/planModelProtocol.ts");
+  const protocol = load("src/store/runtime/planModelProtocol.ts");
   const baseMessages = protocol.providerPlanMessages({
     turn: { userPrompt: "/计划 拆解执行模块重构方案，不改动现有接口" },
     context: {
@@ -1182,10 +1182,10 @@ test("providerPlanMessages and requestPlanModel emit opening guidance once on di
       }),
     },
   });
-  runtimeLib = customLoad("src/lib/runtime-v2/index.ts");
-  const { PlanLedger } = customLoad("src/store/runtimeV2/planLedger.ts");
-  const { requestPlanModel } = customLoad("src/store/runtimeV2/planProviderPort.ts");
-  const { createRuntimeV2ProjectionPort } = customLoad("src/store/runtimeV2/projectionPort.ts");
+  runtimeLib = customLoad("src/lib/runtime/index.ts");
+  const { PlanLedger } = customLoad("src/store/runtime/planLedger.ts");
+  const { requestPlanModel } = customLoad("src/store/runtime/planProviderPort.ts");
+  const { createRuntimeV2ProjectionPort } = customLoad("src/store/runtime/projectionPort.ts");
   const { collectTurnModelFeedbackHistory, buildCapsuleDisplayProjection } = load("src/lib/capsuleModelFeedback.ts");
 
   const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "e1", clientSubmissionId: "s-open", turnId: "t-plan-open" };

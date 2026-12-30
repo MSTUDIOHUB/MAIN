@@ -8,6 +8,8 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black", language
   await installCapsuleFixtureStartup(page);
   await page.goto("/");
   const sidebar = page.getByTestId("workspace-sidebar");
+  await expect(sidebar).toBeAttached();
+  if (await sidebar.isHidden()) await page.getByTestId("expand-sidebar").click();
   await expect(sidebar).toBeVisible();
   await page.evaluate(async ({ language, themeMode, relayUrl, fingerprint }) => {
     const url = performance.getEntriesByType("resource")

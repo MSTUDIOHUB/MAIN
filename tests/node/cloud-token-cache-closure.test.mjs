@@ -7,13 +7,13 @@ const root = process.cwd();
 const loadTs = createTsModuleLoader();
 const cloudProtocol = loadTs(path.join(root, "src/lib/cloudProtocol.ts"));
 const streaming = loadTs(path.join(root, "src/lib/streaming.ts"));
-const authContext = loadTs(path.join(root, "src/store/runtimeV2/executionAuthorizationContext.ts"));
-const providerTools = loadTs(path.join(root, "src/store/runtimeV2/executionProviderTools.ts"));
+const authContext = loadTs(path.join(root, "src/store/runtime/executionAuthorizationContext.ts"));
+const providerTools = loadTs(path.join(root, "src/store/runtime/executionProviderTools.ts"));
 const toolSearch = loadTs(path.join(root, "src/lib/toolSearch.ts"));
-const workspaceReadPolicy = loadTs(path.join(root, "src/lib/runtime-v2/workspaceReadPolicy.ts"));
-const contracts = loadTs(path.join(root, "src/lib/runtime-v2/contracts.ts"));
-const reducer = loadTs(path.join(root, "src/lib/runtime-v2/reducer.ts"));
-const checkpoint = loadTs(path.join(root, "src/lib/runtime-v2/checkpoint.ts"));
+const workspaceReadPolicy = loadTs(path.join(root, "src/lib/runtime/workspaceReadPolicy.ts"));
+const contracts = loadTs(path.join(root, "src/lib/runtime/contracts.ts"));
+const reducer = loadTs(path.join(root, "src/lib/runtime/reducer.ts"));
+const checkpoint = loadTs(path.join(root, "src/lib/runtime/checkpoint.ts"));
 
 const sampleTools = [
   {

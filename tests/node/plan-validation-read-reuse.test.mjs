@@ -27,7 +27,7 @@ for (const [name, origin, modifiedMs, requestedLine, expectedReplay] of [
       "../../lib/toolExecutor": { executeTool: async (...args) => { effects.push(args); return "Fresh workspace read."; } },
       "./sourceEvidenceVersion": { resolveRuntimeV2SourceEvidenceVersion: async () => "sha256-" + "2".repeat(64) },
     });
-    const { executeReadOnlyPlanTool } = load("src/store/runtimeV2/planEvidencePort.ts");
+    const { executeReadOnlyPlanTool } = load("src/store/runtime/planEvidencePort.ts");
     const run = { turnId: "turn", runId: "run" };
     const events = origin === "current" ? [
       { type: "command.scheduled", sequence: 0, run, command: { kind: "execute_tool", idempotencyKey: "old", run,

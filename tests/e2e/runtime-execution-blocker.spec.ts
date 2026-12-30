@@ -16,8 +16,8 @@ for (const theme of ["light", "dark", "black"]) {
     const verification = scenario === "verification" || dotnet;
     await page.evaluate(async ({ appearance, clarification, verification, dotnet, blockedEditor }) => {
       const store = await import("/src/store/useAppStore.ts");
-      const runtime = await import("/src/lib/runtime-v2/index.ts");
-      const { executionRecoveryOptions } = await import("/src/store/runtimeV2/executionBlocker.ts");
+      const runtime = await import("/src/lib/runtime/index.ts");
+      const { executionRecoveryOptions } = await import("/src/store/runtime/executionBlocker.ts");
       // Disable the old presentation-only choice fixture's click shortcut.
       window.history.replaceState(null, "", "/?e2eScenario=runtime-execution-blocker");
       const state = store.useAppStore.getState();

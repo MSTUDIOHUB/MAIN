@@ -4,7 +4,7 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
 const { projectSubagentRuns } = load("src/lib/subagents.ts");
-const { reconcileRuntimeV2SubagentEvents } = load("src/store/runtimeV2/subagentProjection.ts");
+const { reconcileRuntimeV2SubagentEvents } = load("src/store/runtime/subagentProjection.ts");
 
 const parent = { sessionKey: "thread", sessionEpoch: "epoch", turnId: "turn", runId: "parent", parentRunId: null, attemptId: "1" };
 const job = {

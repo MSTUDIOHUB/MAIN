@@ -167,8 +167,8 @@ test("the desktop isolated-test approval and receipt agree with the native runne
   assert.equal((await fs.readdir(workspace)).includes("probe.js"), false);
   await assert.rejects(runIsolatedTest(workspace, { ...request, expectedStdout: "5" }, approval, signal), /APPROVAL_REQUIRED/);
 
-  const { isolatedFixtureId } = load("src/lib/runtime-v2/isolatedTestFixture.ts");
-  const { bindIsolatedTestRequest } = load("src/lib/runtime-v2/isolatedTest.ts");
+  const { isolatedFixtureId } = load("src/lib/runtime/isolatedTestFixture.ts");
+  const { bindIsolatedTestRequest } = load("src/lib/runtime/isolatedTest.ts");
   const run = { sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", runId: "run", attemptId: "attempt", parentRunId: null };
   const state = { turn: { ...run, workspaceKey: workspace }, run: { identity: run, status: "running" }, events: [
     { type: "tool.completed", sequence: 0, run, status: "succeeded", presentation: { toolName: "read_file" },

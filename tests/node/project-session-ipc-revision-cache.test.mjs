@@ -403,7 +403,7 @@ test("queued Project Session saves resolve the latest SQLite revision at queue h
 });
 
 test("queued stale autosave cannot erase turn.completed or replace the same Turn with a fork", async () => {
-  const runtime = createTsModuleLoader()("src/lib/runtime-v2/index.ts");
+  const runtime = createTsModuleLoader()("src/lib/runtime/index.ts");
   const workspace = "/workspace/terminal-prefix", sessionId = 52, turnId = "turn-52";
   const owner = { workspaceKey: workspace, sessionKey: `${workspace}:${sessionId}`, sessionEpoch: "epoch", clientSubmissionId: "submission", turnId };
   const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId, runId: "run", attemptId: "attempt", parentRunId: null };
@@ -461,7 +461,7 @@ test("queued stale autosave cannot erase turn.completed or replace the same Turn
 });
 
 test("a nonempty stale transcript cannot discard newer completed workspace rows when only the checkpoint cache survived", async () => {
-  const rt = createTsModuleLoader()("src/lib/runtime-v2/index.ts");
+  const rt = createTsModuleLoader()("src/lib/runtime/index.ts");
   const workspace = "/workspace/stale-tail";
   const owner = { workspaceKey: workspace, sessionKey: workspace + ":35", sessionEpoch: "e", clientSubmissionId: "edit", turnId: "last" };
   const run = { ...owner, runId: "run", attemptId: "a", parentRunId: null };

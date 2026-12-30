@@ -9,9 +9,9 @@ import type { PlanDocumentRef, SavePlanDocumentInput } from "./planDocuments";
 export type { PlanDocumentOwner, PlanDocumentRef, PlanDocumentScope, SavePlanDocumentInput } from "./planDocuments";
 import type { GithubSkillSource } from "./githubSkillSource";
 import type { WebSearchProvider, WebSearchServiceStatus } from "./networkRead";
-import { normalizeRuntimeV2Checkpoint, serializeRuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
-import { isRuntimeV2TurnTerminallyClosed } from "./runtime-v2/terminal";
-import { mergeRuntimeV2CheckpointMaps } from "./runtime-v2/checkpointMerge";
+import { normalizeRuntimeV2Checkpoint, serializeRuntimeV2CheckpointMap } from "./runtime/checkpoint";
+import { isRuntimeV2TurnTerminallyClosed } from "./runtime/terminal";
+import { mergeRuntimeV2CheckpointMaps } from "./runtime/checkpointMerge";
 import { redactTerminalCredentials } from "./terminalCredentials";
 import type { CommandJobOwner, CommandJobSnapshot } from "./commandJobs";
 import { resolveSessionWorkspaceKey } from "./sessionTypes";
@@ -2377,7 +2377,7 @@ export function shellPermissionPreflight(
 
 export function assertWorkspaceFiles(
   workspace: string,
-  assertions: readonly import("./runtime-v2/executionContract").RuntimeV2FileAssertion[],
+  assertions: readonly import("./runtime/executionContract").RuntimeV2FileAssertion[],
 ): Promise<readonly { readonly path: string; readonly operator: string; readonly status: "passed" | "failed" | "unavailable"; readonly version?: string }[]> {
   return invoke("assert_workspace_files", { workspace, assertions });
 }

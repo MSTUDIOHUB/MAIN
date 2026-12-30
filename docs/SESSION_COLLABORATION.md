@@ -8,20 +8,20 @@
 
 同一回复中的两个只读调查可以共用明确列出的辅助文件。两边的必查目标、父任务保留范围和写入范围继续互斥。已有作业与后续清单共用调度和去重。用户明确要求委派的直接执行需要本轮子报告完成交接，缺少交接时保留主任务成果并标注部分完成。
 
-[决策入口](../src/lib/runtime-v2/decision.ts)先处理待执行工具并收集已就绪报告，再检查工作范围和模型容量。每次登记后立即重新计算剩余名额，无需等待下一次主模型回复。
+[决策入口](../src/lib/runtime/decision.ts)先处理待执行工具并收集已就绪报告，再检查工作范围和模型容量。每次登记后立即重新计算剩余名额，无需等待下一次主模型回复。
 
-- [任务范围](../src/lib/runtime-v2/automaticSubagents.ts)取自当前运行的有效清单、实施约定或已批准计划中依赖已满足的步骤。`depends_on` 引用清单中排在前面的任务 ID。主会话保留独立工作，共享目标不分派。一次实现可以覆盖同一操作的多个获准文件。
-- [依赖判断](../src/lib/runtime-v2/turnTaskDependencies.ts)由进度、派发和等待共用。目录检查可以保持部分完成。分支范围内的目标文件都有本次尝试的有效读取回执后，该分支就能先做只读分析。其他前置修改和验证仍需对应回执。已开始的一组修改保留原有分工，直接执行在阶段性验证期间也能派发新解锁的独立工作。
-- [缺失目标](../src/lib/runtime-v2/subagentReadCandidates.ts)只能用本次运行仍有效的实际读取辅助定位。多个任务可能匹配同一文件时暂不补全。搜索、目录列表、缓存重放和过期版本不能证明当前读取。清单和推断都不能单独授权修改。
-- [只读审查](../src/store/runtimeV2/proactiveSubagents.ts)核对问题、来源和版本。直接修改工作区时，单纯读过不同文件不会触发逐文件审查。清单前可独立确认的用户条件、不同未解决验证的明确诊断可支持分工。此外，在直接执行进入 `validating` 阶段后，若出现收敛压力（同一目标反复修改、修改后验证未通过或真实运行但未计入自动验收的诊断命令或隔离测试），运行时会自动派发针对当前改动后版本文件的只读建议性复核，并要求子任务亲自重读与引用当前源码。普通浏览、被拦截的命令和重放结果不算验证。主任务随后验证通过且子任务仍在运行时，可由 `finalJoin` 取消。显式委派、只读分析和已声明的调查沿用各自的授权。计划批准前只允许调查。
-- [实施分工](../src/lib/runtime-v2/automaticSubagents.ts)在已有多个当前来源时提示确认实际改动和检查。清单中的前置条件满足后，若仍缺实施约定，再提示记录操作、目标和验收。当存在多个互不重叠改动目标但 `record_execution_contract` 被 `execution_contract_invalid` 拒绝时，运行时还会区分原因：若因未读取目标文件而被拒，先提示补读再重提契约；若目标已读完，则触发一次性 `contract_retry` 修复重提引导，避免跳过契约而丧失并行写派发。各阶段按已调度请求去重，新增读取和重复提交同一清单不会重新触发。已有授权、版本有效且范围独立的实现任务优先使用可用名额，保留主会话正在处理的工作。简单修改可以直接执行。
+- [任务范围](../src/lib/runtime/automaticSubagents.ts)取自当前运行的有效清单、实施约定或已批准计划中依赖已满足的步骤。`depends_on` 引用清单中排在前面的任务 ID。主会话保留独立工作，共享目标不分派。一次实现可以覆盖同一操作的多个获准文件。
+- [依赖判断](../src/lib/runtime/turnTaskDependencies.ts)由进度、派发和等待共用。目录检查可以保持部分完成。分支范围内的目标文件都有本次尝试的有效读取回执后，该分支就能先做只读分析。其他前置修改和验证仍需对应回执。已开始的一组修改保留原有分工，直接执行在阶段性验证期间也能派发新解锁的独立工作。
+- [缺失目标](../src/lib/runtime/subagentReadCandidates.ts)只能用本次运行仍有效的实际读取辅助定位。多个任务可能匹配同一文件时暂不补全。搜索、目录列表、缓存重放和过期版本不能证明当前读取。清单和推断都不能单独授权修改。
+- [只读审查](../src/store/runtime/proactiveSubagents.ts)核对问题、来源和版本。直接修改工作区时，单纯读过不同文件不会触发逐文件审查。清单前可独立确认的用户条件、不同未解决验证的明确诊断可支持分工。此外，在直接执行进入 `validating` 阶段后，若出现收敛压力（同一目标反复修改、修改后验证未通过或真实运行但未计入自动验收的诊断命令或隔离测试），运行时会自动派发针对当前改动后版本文件的只读建议性复核，并要求子任务亲自重读与引用当前源码。普通浏览、被拦截的命令和重放结果不算验证。主任务随后验证通过且子任务仍在运行时，可由 `finalJoin` 取消。显式委派、只读分析和已声明的调查沿用各自的授权。计划批准前只允许调查。
+- [实施分工](../src/lib/runtime/automaticSubagents.ts)在已有多个当前来源时提示确认实际改动和检查。清单中的前置条件满足后，若仍缺实施约定，再提示记录操作、目标和验收。当存在多个互不重叠改动目标但 `record_execution_contract` 被 `execution_contract_invalid` 拒绝时，运行时还会区分原因：若因未读取目标文件而被拒，先提示补读再重提契约；若目标已读完，则触发一次性 `contract_retry` 修复重提引导，避免跳过契约而丧失并行写派发。各阶段按已调度请求去重，新增读取和重复提交同一清单不会重新触发。已有授权、版本有效且范围独立的实现任务优先使用可用名额，保留主会话正在处理的工作。简单修改可以直接执行。
 - [请求通道](../src/lib/modelLaneCoordinator.ts)结合服务端限制、内存压力和并发观测决定实际请求数。登记的作业数可以高于当前探测中的并行请求数。子任务可以在主请求间隙运行，保留主请求名额。发生限流或内存压力时可以降并发或由主会话接手。
 
 ## 等待与交接
 
-主会话和每个子任务各自管理[单次决策的纯思考预算](../src/store/runtimeV2/adaptiveReasoning.ts)。需要再次推理时，首次请求与恢复共享预算，首段超额占用会扣减后续可用时间。已经出现工具调用或正文时按正常输出规则处理。重复思考和无动作超时共享同一进展窗口的恢复机会。耗尽后先收集进行中的工作，没有新证据时暂停自动重试。
+主会话和每个子任务各自管理[单次决策的纯思考预算](../src/store/runtime/adaptiveReasoning.ts)。需要再次推理时，首次请求与恢复共享预算，首段超额占用会扣减后续可用时间。已经出现工具调用或正文时按正常输出规则处理。重复思考和无动作超时共享同一进展窗口的恢复机会。耗尽后先收集进行中的工作，没有新证据时暂停自动重试。
 
-[子任务上下文](../src/store/runtimeV2/executionSubagentContext.ts)优先保留分配范围内仍然有效的源码片段。仅引用父级证据的报告可以作为建议交回，不计作新增验证。依赖已有读取而派发的分析任务在启动前和交接时核对目标版本。版本不符时由主会话接手，原范围不会循环重派。
+[子任务上下文](../src/store/runtime/executionSubagentContext.ts)优先保留分配范围内仍然有效的源码片段。仅引用父级证据的报告可以作为建议交回，不计作新增验证。依赖已有读取而派发的分析任务在启动前和交接时核对目标版本。版本不符时由主会话接手，原范围不会循环重派。
 
 模型派出的只读调查在报告交接后，可以用带文件版本的精确读取回执更新具名检查项。仅有文件名、搜索结果、未交接的报告和版本冲突不能记为已查。清单没有标明任务类型时，只有子报告覆盖了其中的文件，且每个目标都能对应到实际读取，才将这类非修改项认作检查。明确要求修改的项目继续核对写入。子任务的读取不替代父级写租约，也不能支持父级的 `no_change`。
 
@@ -29,7 +29,7 @@
 
 ## 如何查证
 
-按 `turnId`、`runId` 和 `jobId` 关联同一轮的日志与事件。事件名和检查点见[调度端口](../src/store/runtimeV2/executionSchedulerPort.ts)和[交接](../src/lib/runtime-v2/subagentHandoff.ts)。
+按 `turnId`、`runId` 和 `jobId` 关联同一轮的日志与事件。事件名和检查点见[调度端口](../src/store/runtime/executionSchedulerPort.ts)和[交接](../src/lib/runtime/subagentHandoff.ts)。
 
 | 要核对的问题 | 证据 |
 | --- | --- |
@@ -40,4 +40,4 @@
 | 是否成功交接 | `subagent.completed`、`subagent.handoff_delivered` 和 `subagent.handoff_applied`。分别核对报告引用、实际提交的目标和最终验证 |
 | 是否重复收尾 | 检查活动作业、`finalize_turn`、`run.completed` 和 `turn.completed`。暂停、取消和失败需要分开判断 |
 
-[调度规则](../tests/node/runtime-v2-automatic-subagents.test.mjs)、[写入与恢复](../tests/node/runtime-v2-grouped-writers.test.mjs)、[等待](../tests/node/runtime-v2-subagent-parent-work.test.mjs)和[界面模拟](../tests/e2e/automaticSubagentFlow.ts)使用隔离数据。使用已加载的本地模型运行 `REAL_OMLX_TEST_GREP="preferred Execute delegates" npm run test:e2e:real-omlx-plan` 可验证按钮偏好。这个场景使用临时 CSV 工程，提示不要求派发，检查首批分工、子模型输出、报告交接、实际测试及最终文件行为。
+[调度规则](../tests/node/runtime-automatic-subagents.test.mjs)、[写入与恢复](../tests/node/runtime-grouped-writers.test.mjs)、[等待](../tests/node/runtime-subagent-parent-work.test.mjs)和[界面模拟](../tests/e2e/automaticSubagentFlow.ts)使用隔离数据。使用已加载的本地模型运行 `REAL_OMLX_TEST_GREP="preferred Execute delegates" npm run test:e2e:real-omlx-plan` 可验证按钮偏好。这个场景使用临时 CSV 工程，提示不要求派发，检查首批分工、子模型输出、报告交接、实际测试及最终文件行为。

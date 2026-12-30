@@ -36,11 +36,11 @@ import {
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
 import { isPlanCandidateBlock, isReviewablePlanBlock, selectLatestPlanCandidatePreview } from "../lib/chat/chatBlockVisibility";
 import { isPlanApprovalLeaseBoundToState } from "../lib/planLifecycle";
-import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
-import { getApprovedWorkPlanContinuationIssues, getApprovedWorkPlanExecutionRepair, getContinuableApprovedWorkPlan } from "../store/runtimeV2/approvedPlanContinuation";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
+import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtime/workPlanAdapter";
+import { getApprovedWorkPlanContinuationIssues, getApprovedWorkPlanExecutionRepair, getContinuableApprovedWorkPlan } from "../store/runtime/approvedPlanContinuation";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime";
 import { useSubagentDisposition } from "./useSubagentDisposition";
-import { projectRuntimeV2PlanProgress } from "../lib/runtime-v2/planProgressPresentation";
+import { projectRuntimeV2PlanProgress } from "../lib/runtime/planProgressPresentation";
 
 const IntegratedTerminal = React.lazy(() => import("./IntegratedTerminal"));
 const CODE_FONT_FAMILY = "'JetBrains Mono', 'Fira Code', Menlo, Monaco, 'Courier New', monospace";

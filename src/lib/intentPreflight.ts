@@ -23,7 +23,7 @@ import { buildRuntimeLanguageDirective } from "./languageContract";
 import { normalizeConversationDisplayTitle } from "./workflowModels";
 import { shouldUseRustProxyForLocalProvider } from "./localProviderRouting";
 import { TURN_CAPABILITIES, type SemanticCapability } from "./turnCapabilities";
-import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime-v2/workspaceReadPolicy";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime/workspaceReadPolicy";
 import { normalizeTurnClarification } from "./turnClarification";
 import { decodeSkillDraft } from "./skillMentions";
 import { hasVisualizePrefix } from "./visualizeCommand";

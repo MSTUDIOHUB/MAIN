@@ -1,7 +1,7 @@
 import type { AppState, Session } from "./useAppStore";
 import { parseSessionRuntimeKey, resolveSessionRuntimeKey } from "../lib/sessionTypes";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
-import type { RuntimeV2RunIdentity } from "../lib/runtime-v2/contracts";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime/checkpoint";
+import type { RuntimeV2RunIdentity } from "../lib/runtime/contracts";
 import type { TurnCapability } from "../lib/turnCapabilities";
 
 export interface ManagedSessionCaller {

@@ -1,0 +1,182 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { inflateSync } from "node:zlib";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
+
+const load = createTsModuleLoader();
+const { createChatArtifact, isChatArtifact } = load("src/lib/chatArtifact.ts");
+const { normalizePreflightResult } = load("src/lib/intentPreflight.ts");
+const { resolveRuntimeV2ObjectiveAdmission } = load("src/store/runtime/submissionContext.ts");
+const spec = {
+  schema: "codeart2d.pixelspec.v1", canvas: [16, 16],
+  palette: { r: "#d13258", w: "#fff", b: "#111", x: "fff0" }, variants: { ocean: { r: "#1e5" } },
+  layers: [
+    { name: "body", origin: [6, 6], rows: ["rrr", "rrr", "rrr"] },
+    { name: "detail", origin: [6, 6], rows: ["w..", ".x."] },
+  ], outline: { mode: "solid", color: "b" },
+};
+const request = "Create a 16 by 16 red pixel token";
+const semantic = { objective: request, workType: "implement", answerFormat: "artifact",
+  requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [] };
+
+function unpack(artifact) {
+  const png = Buffer.from(artifact.dataUrl.split(",")[1], "base64");
+  assert.equal(png.length, artifact.byteLength);
+  assert.deepEqual([...png.slice(0, 8)], [137,80,78,71,13,10,26,10]);
+  const w = png.readUInt32BE(16), h = png.readUInt32BE(20);
+  assert.deepEqual([w, h, png[24], png[25]], [artifact.width, artifact.height, 8, 6]);
+  assert.equal(png.toString("ascii", 37, 41), "IDAT");
+  const rows = inflateSync(png.slice(41, 41 + png.readUInt32BE(33)));
+  assert.equal(rows.length, (1 + w * 4) * h);
+  for (let i = 0; i < rows.length; i += 1 + w * 4) {
+    assert.equal(rows[i], 1);
+    for (let x = 5; x <= w * 4; x++) rows[i + x] += rows[i + x - 4];
+  }
+  return (x, y) => rows.toString("hex", y * (1 + w * 4) + 1 + x * 4, y * (1 + w * 4) + 5 + x * 4);
+}
+
+test("static PixelSpec renders RGBA bytes with layers, variants, transparency and four-way outline", () => {
+  const { artifact, receipt } = createChatArtifact({ name: "item.png", content: JSON.stringify(spec), variant: "ocean" });
+  assert.equal(receipt.artSource, "code");
+  assert.equal(isChatArtifact(artifact), true);
+  const at = unpack(artifact);
+  assert.equal(at(6, 6), "ffffffff");
+  assert.equal(at(7, 6), "11ee55ff");
+  assert.equal(at(7, 7), "111111ff");
+  assert.equal(at(5, 6), "111111ff");
+  assert.equal(at(5, 5), "00000000");
+  assert.equal(unpack(createChatArtifact({ name: "bare.png", content: { ...spec, outline: {} } }).artifact)(7, 7), "00000000");
+});
+
+test("poses, bounded segments and optional frames preserve alignment after flip", () => {
+  const content = { ...spec, layers: [{ name: "body", rows: "pose", origin: [1, 1] }],
+    poses: { pose: { segments: ["2rw", "2r."] } }, frames: [{ name: "right", flip_x: true, dy: 1 }] };
+  const at = unpack(createChatArtifact({ name: "flipped.png", content, frame: "right" }).artifact);
+  assert.equal(at(12, 2), "ffffffff");
+  assert.equal(at(14, 2), "d13258ff");
+});
+
+test("invalid pixels, path-like filenames, huge segments and active URL schemes never produce a receipt", () => {
+  for (const changes of [{ canvas: [257, 1] }, { layers: [{ name: "a", segments: ["999999a"] }] },
+    { layers: [{ name: "body", rows: ["?"] }] }, { layers: [{ name: "a", rows: ["r"] }] },
+    { layers: [{ name: "a", rows: ["w"], origin: [16, 1] }] }, { layers: [{ name: "a", rows: ["."] }] }]) {
+    assert.throws(() => createChatArtifact({ name: "file.png", content: { ...spec, ...changes } }));
+  }
+  for (const name of ["../../bad.txt", "C:\\evil.txt", "data:text/plain,foo.txt", ".txt", "start.app", "test\u202etxt.txt"]) {
+    assert.throws(() => createChatArtifact({ name, content: "sample" }));
+  }
+  assert.throws(() => createChatArtifact({ name: "bad.json", content: "invalid" }));
+  assert.throws(() => createChatArtifact({ name: "bad.md", content: "测".repeat(50_000) }));
+  for (const [name, content] of [["图标.svg", "<svg/>"], ["data.csv", "a,b\n1,2"], ["one.json", "{}"], ["one.md", "测试"]]) {
+    const { artifact, receipt } = createChatArtifact({ name, content });
+    assert.equal(Buffer.from(artifact.dataUrl.split(",")[1], "base64").toString(), content);
+    assert.equal(isChatArtifact(artifact), true);
+    assert.equal(isChatArtifact({ ...artifact, dataUrl: "javascript:alert()" }), false);
+    assert.ok(!JSON.stringify(receipt).includes("base64"));
+  }
+});
+
+test("preflight and acceptance distinguish a standalone attachment from a requested edit", () => {
+  const normalized = normalizePreflightResult({ semantic }, "en", undefined, undefined, request);
+  assert.equal(normalized.intent, "execute");
+  assert.equal(normalized.commandDirective.requiresWorkspace, false);
+  const admission = data => resolveRuntimeV2ObjectiveAdmission({ runtimeRunIntent: "execute", semanticIntent: data }, request);
+  assert.equal(admission(normalized.semantic).completionRequirement.channel, "artifact");
+  assert.equal(admission({ ...semantic, requiredCapabilities: ["workspace_write"] }).completionRequirement.kind, "workspace_change");
+  assert.equal(admission({ ...semantic, requiredCapabilities: ["command"] }).completionRequirement.channel, "command");
+  assert.equal(normalizePreflightResult({ semantic }, "en", "analyze", undefined, request).intent, "analyze");
+});
+
+async function runAttachmentTurn() {
+  const calls = [
+    ["load_skill", { skill_id: "panel:pixel" }],
+    ["create_artifact", { name: "token.png", content: "{}" }],
+    ["create_artifact", { name: "token.png", content: JSON.stringify(spec) }],
+  ];
+  const scope = "__MAIN_GLOBAL_CHAT__", sessionKey = scope + ":1";
+  const abort = new AbortController(), requests = [];
+  const settings = () => ({ provider: "OMLX", apiProtocol: "openai", toolProtocol: "native", model: "fixture", contextLimit: 32768 });
+  const modules = createTsModuleLoader({
+    "../../lib/providerLaneSettings": { deriveStreamSettings: settings, deriveBudgetedStreamSettings: settings,
+      deriveProviderAdapterCapabilities: () => ({ nativeToolRoundTrip: true, reasoningToggle: false }) },
+    "../../lib/modelLaneCoordinator": {
+      getModelLaneActiveRequestCount: () => 1,
+      acquireModelLane: async () => ({ markFirstToken() {}, reportFailure() {}, release() {}, setPressureHandler() {} }),
+    },
+    "../../lib/streaming": {
+      isLocalProfile: () => true, isStreamOutputLimited: () => false,
+      streamChatCompletion: async (messages, settings, callbacks, signal, tools) => {
+        const next = calls[requests.length];
+        requests.push({ tools: tools.map(tool => tool.function.name), messages: JSON.stringify(messages) });
+        if (requests.length > calls.length + 1) abort.abort();
+        if (!next) {
+          const content = "The code-drawn token.png is attached.";
+          callbacks.onToken(content);
+          return { content, semanticContent: content, toolCalls: [], finishReason: "stop", usage: {} };
+        }
+        return { content: "", toolCalls: [{ id: "call-" + requests.length, name: next[0], arguments: JSON.stringify(next[1]) }],
+          finishReason: "tool_calls", usage: {} };
+      },
+    },
+  });
+  let id = 0;
+  let state = { config: { activeProfile: "local", language: "en", local: { provider: "OMLX", model: "fixture", toolProtocol: "native" }, sessionRecordingEnabled: false },
+    currentWorkspace: "", currentSessionId: 1, webSearchEnabled: false,
+    sessionsByWorkspace: { [scope]: [{ id: 1, planLifecycleEpoch: "epoch", recordingDisabled: true, messages: [] }] },
+    conversationTurns: [{ id: "turn", title: "Pixel sprite", userPrompt: request, status: "executing", blockIds: [] }],
+    runtimeV2Checkpoints: {}, currentTurnId: "turn", taskFlow: [], runtimeEvents: [], agentMessages: [], _nextTaskId: () => ++id,
+    harnessRunMarker: { sessionKey, turnId: "turn", runId: "run", status: "running" },
+    currentTurnExecutionConsent: { turnId: "turn", granted: false }, autoApproveTools: false, skills: [],
+  };
+  const skillCatalog = { entries: [{ id: "panel:pixel", name: "pixel", description: "Pixel drawings", content: "Render PixelSpec.", source: "panel",
+    version: "cafe1234", entryPath: null, basePath: null, supportingFiles: [], allowImplicitInvocation: false }],
+    explicitSkillIds: ["panel:pixel"], warnings: [], loadedAt: 1 };
+  const context = { turnId: "turn", uiDisplayTurnId: "turn", runWorkspace: "", runScopeKey: scope, runSessionKey: sessionKey, runSessionEpoch: "epoch", runSessionId: 1,
+    harnessRunId: "run", abortCtrl: abort, runtimeRunIntent: "execute", effectiveRunIntent: "execute", phaseLanguage: "en", semanticIntent: semantic, skillCatalog,
+    turnInputContextSignals: { imageParts: 0, mentionedFilePaths: [], attachedFilePaths: [], subagentPreference: "unspecified" },
+    runtimeContextBudget: { contextLimit: 32768, inputBudget: 28672, outputBudget: 4096, readWindowChars: 18000 } };
+  await modules("src/store/runtime/executeRunner.ts").runSubmitRuntimeV2Execute({
+    get: () => state, set: patch => { state = { ...state, ...(typeof patch === "function" ? patch(state) : patch) }; },
+    context, getSessionRevisionToken: () => state, sanitizeTaskBlocksForPersist: blocks => blocks,
+    buildSessionRuntimeSnapshot: current => ({ runtimeV2Checkpoints: current.runtimeV2Checkpoints }),
+    persistSessionRecord: async () => { throw new Error("Recording disabled"); },
+    publishOwnerScopedRuntimeProjection: ({ projectedState }) => { state = projectedState; return { published: true, disposition: "published" }; },
+    logStoreEvent() {},
+  });
+  return { requests, state, aggregate: state.runtimeV2Checkpoints.turn.aggregate };
+}
+
+test("Global Chat Execute loads an explicit skill, repairs invalid input and delivers one verified attachment", async () => {
+  const { requests, state, aggregate } = await runAttachmentTurn();
+  const events = aggregate.events.filter(event => event.type === "tool.completed");
+  assert.equal(aggregate.objective.completionRequirement.channel, "artifact");
+  assert.ok(requests[0].tools.includes("create_artifact"));
+  assert.ok(requests.every(req => !req.tools.includes("run_command") && !req.tools.includes("write_file") &&
+    !req.tools.includes("read_file") && !req.messages.includes("data:image/png")));
+  assert.deepEqual(events.map(e => [e.presentation?.toolName, e.status]), [
+    ["load_skill", "succeeded"], ["create_artifact", "failed"], ["create_artifact", "succeeded"],
+  ]);
+  assert.equal(aggregate.terminalOutcome?.resultKind, "success");
+  assert.equal(requests.length, 4);
+  const attachments = state.taskFlow.filter(block => block.artifact);
+  assert.equal(attachments.length, 1);
+  assert.deepEqual(attachments[0].artifact, events[2].presentation.artifact);
+  assert.equal(unpack(attachments[0].artifact)(6, 6), "ffffffff");
+  assert.equal(events[2].effectKind, "observation");
+  assert.deepEqual(events[1].evidence, []);
+  assert.match(events[1].modelContent, /Expected schema codeart2d\.pixelspec\.v1/);
+  assert.equal(events[2].evidence[0].kind, "tool");
+  assert.ok(!events[2].modelContent.includes("base64"));
+  const { runtimeV2CommandTaskReadyForConclusion } = load("src/lib/runtime/completion.ts");
+  assert.ok(runtimeV2CommandTaskReadyForConclusion(aggregate));
+  assert.equal(runtimeV2CommandTaskReadyForConclusion({ ...aggregate, objective: {
+    ...aggregate.objective, completionRequirement: { kind: "workspace_change" },
+  } }), false, "a PNG cannot prove that a project file was written");
+  for (const change of [
+    { receiptOrigin: "replayed" }, { evidence: [] }, { presentation: undefined },
+    { evidence: [{ ...events[2].evidence[0], version: "sha256-" + "0".repeat(64) }] },
+  ]) {
+    const invalid = { ...aggregate, events: aggregate.events.map(e => e === events[2] ? { ...e, ...change } : e) };
+    assert.equal(runtimeV2CommandTaskReadyForConclusion(invalid), false, "a missing, replayed or altered attachment is insufficient");
+  }
+});

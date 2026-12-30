@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime/checkpoint";
 import { dispositionForRun } from "../lib/subagentPresentation";
 
 export function useSubagentDisposition(

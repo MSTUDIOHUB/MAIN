@@ -1,10 +1,10 @@
 import type { CapsuleLiveActivity } from "./capsuleLiveActivity";
 import { capsuleReceiptStatus } from "./capsuleModelFeedback";
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
-import type { RuntimeV2NormalizedProviderResult } from "./runtime-v2/contracts";
-import { normalizeRuntimeV2FileIdentity } from "./runtime-v2/fileIdentity";
-import { hasRuntimeV2ValidationVerdict, isIsolatedTestAttempt } from "./runtime-v2/validationAttempt";
-import { runtimeV2WorkspaceChangeReceipts } from "./runtime-v2/validationReceipt";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
+import type { RuntimeV2NormalizedProviderResult } from "./runtime/contracts";
+import { normalizeRuntimeV2FileIdentity } from "./runtime/fileIdentity";
+import { hasRuntimeV2ValidationVerdict, isIsolatedTestAttempt } from "./runtime/validationAttempt";
+import { runtimeV2WorkspaceChangeReceipts } from "./runtime/validationReceipt";
 import { isSameCanonicalRunIdentity } from "./turnRuntimeContract";
 
 export interface CapsuleExecutionItem {

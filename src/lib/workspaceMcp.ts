@@ -8,11 +8,11 @@ import {
 } from "./mcpClient";
 import type { ToolCatalogEntry } from "./toolCatalog";
 import type { ToolDefinition } from "./toolSchemas";
-import { UNITY_CLI_CONSOLE_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime-v2/workspaceReadPolicy";
+import { UNITY_CLI_CONSOLE_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime/workspaceReadPolicy";
 import { discoverUnityOfficialMcp, UNITY_OFFICIAL_MCP_SERVER, type UnityOfficialMcpBinding } from "./unityOfficialMcp";
 import type { UnityCliCatalog } from "./unityCli";
 import { runUnityEditorOperation } from "./ipc";
-import type { UnityEditorAvailability } from "./runtime-v2/unityCompilationContract";
+import type { UnityEditorAvailability } from "./runtime/unityCompilationContract";
 
 interface UnityCliConsoleBinding {
   readonly instanceId: string;

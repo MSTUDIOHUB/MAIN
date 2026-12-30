@@ -209,13 +209,15 @@ test("the production preflight and excerpt executor use only the message's froze
   await seedKnowledge(page);
   const result = await page.evaluate(async () => {
     const { prepareKnowledgeContext } = await import("/src/store/prepareKnowledgeContext.ts");
+    const { knowledgeSearch } = await import("/src/lib/ipc.ts");
     const { executeTool } = await import("/src/lib/toolExecutor.ts");
     const signal = new AbortController().signal;
     const budget = { inputBudget: 16000, readWindowChars: 12000 } as any;
-    const empty = await prepareKnowledgeContext({ references: [], query: "未选", budget, reservedInputTokens: 0, signal });
+    const dependencies = { search: knowledgeSearch };
+    const empty = await prepareKnowledgeContext({ references: [], query: "未选", budget, reservedInputTokens: 0, signal }, dependencies);
     const before = (window as any).__KNOWLEDGE_E2E__.calls.filter((entry: any) => entry.command === "knowledge_search").length;
     const references = [{ kind: "source", kbId: "kb-cn", sourceId: "source-cn", sourceRevision: "source-v1" }] as const;
-    const packet = await prepareKnowledgeContext({ references, query: "总结这份资料", budget, reservedInputTokens: 0, signal });
+    const packet = await prepareKnowledgeContext({ references, query: "总结这份资料", budget, reservedInputTokens: 0, signal }, dependencies);
     const next = await executeTool("knowledge_get_excerpt", { source_id: "source-cn", chunk_id: "source-cn:1", kb_ids: ["foreign"] }, "", "__MAIN_GLOBAL_CHAT__:fixture", { knowledgeReferences: references });
     return { empty: empty ?? null, before, packet, next, calls: (window as any).__KNOWLEDGE_E2E__.calls };
   });
@@ -223,7 +225,9 @@ test("the production preflight and excerpt executor use only the message's froze
   expect(result.before).toBe(0);
   expect(result.packet?.hits[0]?.retrievalKind).toBe("source_overview");
   expect(result.packet?.hits[0]?.sourceOverview?.nextChunkId).toBe("source-cn:1");
-  for (const entry of result.calls.filter((item: any) => ["knowledge_search", "knowledge_get_excerpt"].includes(item.command))) expect(entry.args.references).toEqual([{ kind: "source", kbId: "kb-cn", sourceId: "source-cn", sourceRevision: "source-v1" }]);
+  const retrievals = result.calls.filter((item: any) => ["knowledge_search", "knowledge_get_excerpt"].includes(item.command));
+  expect(retrievals.map((entry: any) => entry.command)).toEqual(["knowledge_search", "knowledge_get_excerpt"]);
+  for (const entry of retrievals) expect(entry.args.references).toEqual([{ kind: "source", kbId: "kb-cn", sourceId: "source-cn", sourceRevision: "source-v1" }]);
 });
 
 test("global first-request wire includes selected evidence and the next Turn inherits no retrieval grant", async ({ page }) => {
@@ -242,7 +246,7 @@ test("global first-request wire includes selected evidence and the next Turn inh
   });
   await expect.poll(() => page.evaluate(async () => {
     const { useAppStore } = await import("/src/store/useAppStore.ts");
-    const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+    const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
     const state = useAppStore.getState();
     return Object.values(state.runtimeV2Checkpoints).filter(checkpoint => normalizeRuntimeV2Checkpoint(checkpoint)?.aggregate.terminalOutcome).length;
   }), { timeout: 20000 }).toBe(1);
@@ -256,7 +260,7 @@ test("global first-request wire includes selected evidence and the next Turn inh
   await expect(evidence.getByTestId("knowledge-next-chunk")).toContainText("source-cn:1");
   const canonical = await page.evaluate(async () => {
     const { useAppStore } = await import("/src/store/useAppStore.ts");
-    const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+    const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
     return Object.values(useAppStore.getState().runtimeV2Checkpoints).map(checkpoint => normalizeRuntimeV2Checkpoint(checkpoint)?.aggregate.knowledgeContext)[0];
   });
   expect(canonical?.references).toEqual([{ kind: "source", kbId: "kb-cn", sourceId: "source-cn", sourceRevision: "source-v1" }]);
@@ -266,7 +270,7 @@ test("global first-request wire includes selected evidence and the next Turn inh
   });
   await expect.poll(() => page.evaluate(async () => {
     const { useAppStore } = await import("/src/store/useAppStore.ts");
-    const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+    const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
     return Object.values(useAppStore.getState().runtimeV2Checkpoints).filter(checkpoint => normalizeRuntimeV2Checkpoint(checkpoint)?.aggregate.terminalOutcome).length;
   }), { timeout: 20000 }).toBe(2);
   const snapshot = await page.evaluate(async () => {

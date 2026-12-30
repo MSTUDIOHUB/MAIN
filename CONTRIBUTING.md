@@ -32,7 +32,7 @@ npm run tauri dev
 | 变更 | 可以先验证 | 何时扩大验证 |
 | --- | --- | --- |
 | 说明、手册、示例 | 核对链接、命令、菜单和生产入口，运行 `git diff --check` | 调整手册导航或打包资源时，检查对应索引、加载与显示 |
-| TypeScript 与运行时 | 例如 `node --test tests/node/runtime-v2-direct-progress.test.mjs` | 影响共享逻辑时运行相关集成测试，必要时跑完整 Node 回归 |
+| TypeScript 与运行时 | 例如 `node --test tests/node/runtime-direct-progress.test.mjs` | 影响共享逻辑时运行相关集成测试，必要时跑完整 Node 回归 |
 | Provider 和工具 | 覆盖受影响的本地或云端协议、流式响应、参数与失败回执 | 涉及真实模型质量、并发或缓存时，按声明做真实对照 |
 | Rust 与桌面能力 | `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` 可加测试名过滤 | 跨 IPC、原生权限或安装包的问题要复核对应环境 |
 | UI | 例如 `npm run test:e2e -- tests/e2e/capsule-live-activity.spec.ts` | 核对受影响的亮色、暗色和纯黑主题，以及相关焦点、禁用、悬停和终态 |

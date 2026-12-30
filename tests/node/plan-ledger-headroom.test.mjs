@@ -3,8 +3,8 @@ import test from "node:test";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const runtime = load("src/lib/runtime-v2/index.ts");
-const { PlanLedger } = load("src/store/runtimeV2/planLedger.ts");
+const runtime = load("src/lib/runtime/index.ts");
+const { PlanLedger } = load("src/store/runtime/planLedger.ts");
 const turn = {
   workspaceKey: "/fixture",
   sessionKey: "/fixture:1",

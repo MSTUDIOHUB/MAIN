@@ -41,9 +41,9 @@ test("shared Plan recovery guidance delegates wire format to the latest authorin
 
 test("shared Plan recovery modules do not independently hard-code the envelope transport", () => {
   const recoveryModules = [
-    "src/lib/runtime-v2/controller.ts",
-    "src/lib/runtime-v2/decision.ts",
-    "src/lib/runtime-v2/recovery.ts",
+    "src/lib/runtime/controller.ts",
+    "src/lib/runtime/decision.ts",
+    "src/lib/runtime/recovery.ts",
     "src/store/submitPromptContext.ts",
   ];
 
