@@ -24,7 +24,7 @@ export const CHAT_ARTIFACT_TOOL: ToolDefinition = {
       type: "object",
       properties: {
         name: { type: "string", description: "Filename only with .png, .txt, .md, .csv, .json or .svg extension." },
-        content: { type: "string", description: 'Raw text. For .png use JSON like {"schema":"codeart2d.pixelspec.v1","canvas":[3,3],"palette":{"a":"#fff"},"layers":[{"name":"body","rows":[".a.","aaa","a.a"]}]}. Max 256x256. Dot or space is transparent.' },
+        content: { type: "string", description: 'Raw text. For .png use JSON like {"schema":"codeart2d.pixelspec.v1","canvas":[3,3],"palette":{"a":"#fff"},"layers":[{"name":"body","rows":[".a.","aaa","a.a"]}]}. Max 256x256. Dot or space is transparent. Omit outline when drawing to the edges. An automatic outline requires a transparent margin on all four sides.' },
         variant: { type: "string", description: "Optional named PixelSpec palette variant." },
         frame: { type: "string", description: "Optional named PixelSpec frame." },
       },
@@ -71,7 +71,7 @@ function dataUrl(mimeType: string, bytes: Uint8Array): string {
 }
 
 /** Emit only metadata to the model. Bytes live in the bounded UI receipt. */
-export function createChatArtifact(args: Record<string, unknown>): { artifact: ChatArtifact; receipt: string } {
+export function createChatArtifact(args: Record<string, unknown>): { artifact: ChatArtifact; receipt: Record<string, unknown> } {
   const { name, content } = args;
   const mimeType = contentType(name);
   if (typeof name !== "string" || !mimeType) throw Error("Use a filename without directories, ending in .png, .txt, .md, .csv, .json or .svg.");
@@ -90,10 +90,10 @@ export function createChatArtifact(args: Record<string, unknown>): { artifact: C
   const bytes = image?.bytes ?? source;
   const metadata = { name, mimeType, byteLength: bytes.length, ...(image && { width: image.width, height: image.height }) };
   const artifact = { ...metadata, dataUrl: dataUrl(mimeType, bytes) };
-  const receipt = JSON.stringify({
+  const receipt = {
     type: "chat.artifact", success: true, ...metadata, dataUrlDigest: sha256Hex(artifact.dataUrl),
     ...(image && { renderer: "PixelSpec", artSource: "code", variant, frame }),
     delivery: "Attached to this turn. No disk file was written. Refer to the attachment by filename.",
-  });
+  };
   return { artifact, receipt };
 }

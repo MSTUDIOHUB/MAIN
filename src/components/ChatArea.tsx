@@ -1,5 +1,7 @@
 // @ts-nocheck
 import { useUnityEditorReconnect } from "./useUnityEditorReconnect";
+import TurnOutputs from "./TurnOutputs";
+import { BookmarkList, ReplyActions, TurnTiming, turnTag, useTurnBookmarks } from "./TurnActions";
 import { normalizeChatWidth } from "../lib/chatLayout";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -18,7 +20,7 @@ import Composer from "./Composer";
 import InterruptedMessage from "./InterruptedMessage";
 import { isInterruptedMessage } from "../store/interruptedMessage";
 import JobListCard from "./JobListCard";
-import MarkdownRenderer from "./MarkdownRenderer";
+import MarkdownRenderer, { SqlDraftContext } from "./MarkdownRenderer";
 import StreamingCursor from "./StreamingCursor";
 import ExecutionCapsule from "./ExecutionCapsule";
 import TurnChangeEntry from "./TurnChangeEntry";
@@ -2462,6 +2464,12 @@ export default function ChatArea({
 
   const chatAreaRef = useRef<HTMLDivElement>(null);
   const restoreComposerDraft = useRef<((text: string) => void) | null>(null);
+  const appendSql = useCallback((sql: string) => {
+    let length = 3;
+    for (const match of sql.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
+    const fence = "`".repeat(length);
+    restoreComposerDraft.current?.(fence + "sql\n" + sql + "\n" + fence);
+  }, []);
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const chatHistoryRef = useRef<HTMLDivElement>(null);
   const liveOutputRef = useRef<HTMLDivElement>(null);
@@ -2478,6 +2486,9 @@ export default function ChatArea({
   const [isAutoScroll, setIsAutoScroll] = useState(true);
   const [activeVisibleTurnId, setActiveVisibleTurnId] = useState<string | null>(null);
   const [olderHistoryLoading, setOlderHistoryLoading] = useState(false);
+  const bookmarks = useTurnBookmarks(activeSessionKey);
+  const [jump, setJump] = useState<{ session: string; id?: string; tag?: string; first?: string }>();
+  const jumpToTurn = (id: string) => setJump({ session: activeSessionKey, id });
   // region: 输入区上方执行胶囊状态
   const [previewImageItem, setPreviewImageItem] = useState<UserContextItem | null>(null);
   const [approvalDialogRequest, setApprovalDialogRequest] = useState<PlanReviewActionRequest | null>(null);
@@ -2568,6 +2579,7 @@ export default function ChatArea({
     [conversationTurns],
   );
 
+  const tags = useMemo(() => new Map(visibleConversationTurns.map(t => [turnTag(t.id), t.id])), [visibleConversationTurns]);
   const groupedTurns = useMemo(() => {
     if (visibleConversationTurns.length === 0) {
       return blocksByTurnId.legacyBlocks.length > 0
@@ -2605,6 +2617,30 @@ export default function ChatArea({
     });
     return () => window.cancelAnimationFrame(rafId);
   }, [activeSessionKey, visibleConversationTurns]);
+
+  useEffect(() => {
+    if (!jump || olderHistoryLoading) return;
+    if (jump.session !== activeSessionKey) { setJump(undefined); return; }
+    const id = jump.id ?? (jump.tag && tags.get(jump.tag));
+    const turn = id ? turnRefs.current[id] : null;
+    if (turn) {
+      pauseAutoScrollUntilRef.current = performance.now() + 450;
+      setIsAutoScroll(false);
+      const container = chatContainerRef.current;
+      if (container) container.scrollTop += turn.getBoundingClientRect().top - container.getBoundingClientRect().top - 16;
+      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        turn.animate?.([{ backgroundColor: "var(--accent-subtle)" }, { backgroundColor: "transparent" }], { duration: 1100 });
+      }
+      setJump(undefined);
+      return;
+    }
+    const first = visibleConversationTurns[0]?.id;
+    if (!onLoadOlderSessionHistory || jump.first === first) { setJump(undefined); return; }
+    setJump({ ...jump, first });
+    setOlderHistoryLoading(true);
+    setIsAutoScroll(false);
+    Promise.resolve(onLoadOlderSessionHistory()).catch(() => setJump(undefined)).finally(() => setOlderHistoryLoading(false));
+  }, [activeSessionKey, jump, olderHistoryLoading, onLoadOlderSessionHistory, tags, visibleConversationTurns]);
 
   const activeTurn = useMemo(() => {
     return resolveActiveConversationTurn(visibleConversationTurns, activeVisibleTurnId, isAutoScroll);
@@ -3007,6 +3043,19 @@ export default function ChatArea({
     onChatNeedsAttention?.(Boolean(shouldShowMainCapsule || pendingRunDecision));
   }, [onChatNeedsAttention, shouldShowMainCapsule, pendingRunDecision]);
   const lastGroup = groupedTurns[groupedTurns.length - 1];
+  // Share the parsed document between the inline message and its output list.
+  // Only live block objects keep a cache entry, so changing sessions releases it.
+  const documentCache = useMemo(() => new WeakMap<object, {
+    content: string; requested: boolean; document: ReturnType<typeof canvasReplyDocument>;
+  }>(), [activeSessionKey, language]);
+  const documentFor = useCallback((block: { content?: string }, requested: boolean) => {
+    const content = String(block.content || "");
+    const cached = documentCache.get(block);
+    if (cached && cached.content === content && cached.requested === requested) return cached.document;
+    const document = canvasReplyDocument(content, language, requested);
+    documentCache.set(block, { content, requested, document });
+    return document;
+  }, [language, documentCache]);
   const canvasFinals = useMemo(() => {
     const finals = new Map();
     if (!onOpenCanvasAnswer || !activeSessionKey) return finals;
@@ -3028,8 +3077,7 @@ export default function ChatArea({
   }, [activeSessionKey, groupedTurns, onOpenCanvasAnswer]);
   const lastCanvasBlock = canvasFinals.get(lastGroup?.turn?.id);
   const latestRequested = hasVisualizePrefix(lastGroup?.turn?.userPrompt || "");
-  const recentVisual = useMemo(() => lastCanvasBlock
-    ? canvasReplyDocument(String(lastCanvasBlock.content || ""), language, latestRequested) : null, [lastCanvasBlock, language, latestRequested]);
+  const recentVisual = lastCanvasBlock ? documentFor(lastCanvasBlock, latestRequested) : null;
   const [dismissedVisual, setDismissedVisual] = useState("");
   const visualKey = lastCanvasBlock && JSON.stringify([activeSessionKey, lastCanvasBlock.turnId, String(lastCanvasBlock.id)]);
   // Preserve the chosen page when the card is opened or moved back to the reply.
@@ -3062,6 +3110,7 @@ export default function ChatArea({
       const compare = canvasReturn.answer.view === "validation_visual" && canvasReturn.answer.initialMode === "compare"
         ? target.querySelector<HTMLButtonElement>("[data-testid=compare-validation-visual-canvas]") : null;
       const trigger = table ?? compare
+        ?? target.querySelector<HTMLButtonElement>("[data-testid=attachment-canvas]")
         ?? target.querySelector<HTMLButtonElement>("[data-testid=open-canvas-answer]")
         ?? target.querySelector<HTMLButtonElement>("[data-testid=open-validation-visual-canvas]")
         ?? target.querySelector<HTMLButtonElement>("[data-testid=turn-change-impact]");
@@ -3277,7 +3326,15 @@ export default function ChatArea({
                   lineHeight: `${Math.max(22, Math.round(resolvedChatFontSize * 1.7))}px`,
                 }}
               >
-                {renderChatFileReferences(displaySkillMentions(userText), currentWorkspace)}
+                {displaySkillMentions(userText).split(/(^> (?:引用|Quote) · #[a-f0-9]{10}$)/gm).map((part, i) => {
+                  const tag = i % 2 ? part.slice(-10) : "";
+                  const target = tag && tags.get(tag);
+                  return tag && (target || onLoadOlderSessionHistory) && target !== block.turnId
+                    ? <button key={i} type="button" className="text-[var(--accent-light)] hover:underline"
+                      data-testid="jump-to-quote" onClick={() => setJump({ session: activeSessionKey, tag })}>
+                      {language === "zh" ? "↖ 回到原回复" : "↖ Original reply"}</button>
+                    : <React.Fragment key={i}>{renderChatFileReferences(part, currentWorkspace)}</React.Fragment>;
+                })}
               </div>
             )}
             <UserContextPillRow
@@ -3519,30 +3576,32 @@ export default function ChatArea({
           !item.streaming && !item.hiddenProcess && hasRenderableAgentBlock(item)) === block;
       const canSaveCanvasReply = onSaveCanvasReply && activeSessionKey && !block.streaming &&
         (block.visibility === "assistant_final" || legacyFinal) && hasRenderableAgentBlock(block);
+      const requested = block === lastCanvasBlock ? latestRequested : !!canvasFinals.get(block.turnId) &&
+        hasVisualizePrefix(conversationTurns.find(turn => turn.id === block.turnId)?.userPrompt || "");
       return (
-        <AgentContentBlock
-          key={`${block.id}-${index}`}
-          block={finalDraft ? { ...block, content: formatSavedPlanDraftForDisplay(block.content, finalDraft) } : block}
-          language={language}
-          chatFontSize={resolvedChatFontSize}
-          canvasSource={!finalDraft && canvasFinals.get(block.turnId) === block
-            ? { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) }
-            : undefined}
-          onOpenCanvasAnswer={onOpenCanvasAnswer ? openVisual : undefined}
-          onQuoteVisual={onQuoteVisual}
-          visualizeRequested={block === lastCanvasBlock ? latestRequested : !!canvasFinals.get(block.turnId) &&
-            hasVisualizePrefix(conversationTurns.find(turn => turn.id === block.turnId)?.userPrompt || "")}
-          dockedCanvas={dockedCanvas && block === lastCanvasBlock}
-          canvasDocument={block === lastCanvasBlock ? recentVisual : undefined}
-          canvasPage={block === lastCanvasBlock ? currentVisualId : undefined}
-          onCanvasPage={block === lastCanvasBlock ? selectVisualPage : undefined}
-          activeCanvasBlockId={activeCanvasAnswer?.source.turnId === block.turnId &&
-            activeCanvasAnswer?.source.messageId === String(block.id) ? activeCanvasAnswer.answer.id : undefined}
-          onSaveToCanvas={canSaveCanvasReply ? markdown => onSaveCanvasReply({
-            markdown,
-            source: { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) },
-          }) : undefined}
-        />
+        <SqlDraftContext.Provider key={`${block.id}-${index}`} value={block.streaming ? undefined : appendSql}>
+          <AgentContentBlock
+            block={finalDraft ? { ...block, content: formatSavedPlanDraftForDisplay(block.content, finalDraft) } : block}
+            language={language}
+            chatFontSize={resolvedChatFontSize}
+            canvasSource={!finalDraft && canvasFinals.get(block.turnId) === block
+              ? { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) }
+              : undefined}
+            onOpenCanvasAnswer={onOpenCanvasAnswer ? openVisual : undefined}
+            onQuoteVisual={onQuoteVisual}
+            visualizeRequested={requested}
+            dockedCanvas={dockedCanvas && block === lastCanvasBlock}
+            canvasDocument={canvasFinals.get(block.turnId) === block ? documentFor(block, requested) : undefined}
+            canvasPage={block === lastCanvasBlock ? currentVisualId : undefined}
+            onCanvasPage={block === lastCanvasBlock ? selectVisualPage : undefined}
+            activeCanvasBlockId={activeCanvasAnswer?.source.turnId === block.turnId &&
+              activeCanvasAnswer?.source.messageId === String(block.id) ? activeCanvasAnswer.answer.id : undefined}
+            onSaveToCanvas={canSaveCanvasReply ? markdown => onSaveCanvasReply({
+              markdown,
+              source: { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) },
+            }) : undefined}
+          />
+        </SqlDraftContext.Provider>
       );
     }
 
@@ -3648,6 +3707,9 @@ export default function ChatArea({
       turnStatus: turn.status,
       isPlanExecutionVisible,
     });
+    const outputBlock = canvasFinals.get(turn.id);
+    const outputDocument = !outputBlock ? null : outputBlock === lastCanvasBlock ? recentVisual
+      : documentFor(outputBlock, hasVisualizePrefix(turn.userPrompt || ""));
     const turnPresentation = buildTurnPresentationModel({
       turn,
       language,
@@ -4386,6 +4448,11 @@ export default function ChatArea({
             </details>
           )}
 
+          <TurnOutputs key="turn-outputs" sessionKey={activeSessionKey} turnId={turn.id} language={language}
+            blocks={blocks} events={turnCheckpointAggregate?.events} changes={turnChangeEntries} frames={turnValidationVisualEntries.map(item => item.frame)}
+            answers={outputDocument && [...outputDocument.blocks, ...(outputDocument.tables?.map(item => item.answer) ?? [])] || undefined}
+            messageId={outputBlock && String(outputBlock.id)}
+            onOpen={onOpenCanvasAnswer ? openVisual : undefined}>
           {(shouldShowTurnChanges || !!turnValidationSummary?.stages.length) && (
             <TurnChangesCard
               key="turn-changes-card"
@@ -4407,6 +4474,7 @@ export default function ChatArea({
               validationSummary={turnValidationSummary}
             />
           )}
+          </TurnOutputs>
           {isTurnExpanded && turnSubagentRuns.length > 0 && (
             <SubagentActivityNotice
               key="subagent-activity-notice"
@@ -4476,6 +4544,10 @@ export default function ChatArea({
                   language={language}
                 />
               )}
+              {canCopyTurn && activeSessionKey && <ReplyActions turnId={turn.id} text={turnConclusionCopyText}
+                language={language} saved={bookmarks.ids.includes(turn.id)} onSave={() => bookmarks.toggle(turn.id)}
+                getTurn={() => turnRefs.current[turn.id]} append={text => restoreComposerDraft.current?.(text)} />}
+              <TurnTiming events={turnCheckpointAggregate?.events} runs={turnSubagentRuns} language={language} />
               {canForkTurn && (
                 <button
                   type="button"
@@ -5064,6 +5136,8 @@ export default function ChatArea({
         </button>
 
         <div className="main-conversation-tools flex min-w-0 items-center gap-2 overflow-x-auto">
+          <BookmarkList key={activeSessionKey} ids={bookmarks.ids} turns={visibleConversationTurns}
+            toggle={bookmarks.toggle} language={language} jump={jumpToTurn} />
 
           {hasLivePlanWorkspaceContent && (
             <button

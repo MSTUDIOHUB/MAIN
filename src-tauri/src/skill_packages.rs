@@ -657,7 +657,8 @@ pub async fn fetch_and_install_github_skill_package_at(
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(90))
+        .read_timeout(std::time::Duration::from_secs(45))
+        .timeout(std::time::Duration::from_secs(240))
         .build()
         .map_err(|error| format!("Cannot create Skill download client: {error}"))?;
     let mut response = client
@@ -968,7 +969,18 @@ mod tests {
         let meta = install_github_skill_archive_at(root.path(), &zip, src).unwrap();
         assert_eq!(meta.files.len(), 2);
         assert_eq!(meta.name, "repo");
-        assert_eq!(meta.entry_points, ["repo-main/skills/code/SKILL.md"]);
+        assert_eq!(meta.entry_points, ["skills/code/SKILL.md"]);
+        let offline = root.path().join("skills.zip");
+        archive(
+            &offline,
+            &[
+                ("skills/code/SKILL.md", b"# Draw"),
+                ("skills/code/palette.json", b"{}"),
+            ],
+        );
+        let imported = extract_global_skill_package_at(root.path(), &offline).unwrap();
+        assert!(imported.reused);
+        assert_eq!(imported.package_id, meta.package_id);
     }
 
     #[test]
@@ -979,14 +991,21 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let meta = runtime
-            .block_on(fetch_and_install_github_skill_package_at(
+        let url = "https://github.com/0x0funky/agent-sprite-forge#quickstart";
+        let meta = if let Some(zip) = std::env::var_os("MAIN_TEST_SPRITE_FORGE_ARCHIVE") {
+            install_github_skill_archive_at(
                 root.path(),
-                "https://github.com/0x0funky/agent-sprite-forge#quickstart",
-                None,
-            ))
-            .unwrap();
+                Path::new(&zip),
+                github_skill_source(url, None).unwrap(),
+            )
+            .unwrap()
+        } else {
+            runtime
+                .block_on(fetch_and_install_github_skill_package_at(root.path(), url, None))
+                .unwrap()
+        };
         let verified = inspect_global_skill_package_at(root.path(), &meta.package_id).unwrap();
+        eprintln!("Verified package: {}", verified.package_id);
         eprintln!("Verified entries: {:?}", verified.entry_points);
         assert!(verified
             .entry_points

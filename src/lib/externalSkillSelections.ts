@@ -39,8 +39,7 @@ export function normalizeExternalSkillSelections(value: unknown): ExternalSkillS
   return [...selections.values()];
 }
 
-/** Project overrides are exact, not ancestor matches. Missing means discovered
- * but never added; explicit invocation cannot grant admission. */
+/** Project overrides are exact, not ancestor matches. This reads saved settings only. */
 export function resolveExternalSkillMode(
   selections: readonly ExternalSkillSelection[] | null | undefined,
   entryPath: string,
@@ -57,4 +56,20 @@ export function resolveExternalSkillMode(
     else if (scope && selection.workspaceScope === scope) project = selection.mode;
   }
   return project ?? global;
+}
+
+/** Only the native agent roots support direct, manual use. A custom path,
+ * unknown origin or glob result still needs its own registration. */
+export function directInvocationMode(
+  document: { entryPath: string; platformSource?: string; scope?: string; registeredPath?: boolean; pathUnavailable?: boolean },
+  workspace: string | null | undefined,
+): "manual" | undefined {
+  if (!absolutePath(document.entryPath) || document.registeredPath || document.pathUnavailable ||
+      (document.scope === "workspace" && !absolutePath(workspace))) return;
+  switch (document.platformSource) {
+    case "codex":
+    case "claude":
+    case "gemini":
+      return "manual";
+  }
 }

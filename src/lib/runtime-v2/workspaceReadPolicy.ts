@@ -90,9 +90,9 @@ export const RUNTIME_V2_SOURCE_READ_TOOL_NAMES = new Set([
 
 /** A conversation-only deliverable can use admitted sources but never grants
  * a project write, external operation, script or shell. */
-export function supportsChatArtifact(name: string) {
+export function supportsChatArtifact(name: string, hasSource: boolean) {
   return name === CREATE_ARTIFACT_TOOL_NAME || name === "ask_user_questions" || name === "update_tasks" ||
-    RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(name) ||
+    RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) || (hasSource && RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(name)) ||
     RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES.has(name) || RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name);
 }
 

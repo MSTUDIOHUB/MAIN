@@ -2,6 +2,7 @@ import type { CanvasAnswer } from "../../lib/canvasAnswer";
 import { IconArrowRight, IconPlus } from "../Icons";
 
 const labels = {
+  attachment: ["产物预览", "Output preview"],
   validation_visual: ["截图批注", "Screenshot review"],
   chart: ["交互预览", "Interactive preview"],
   visual: ["交互预览", "Interactive preview"],

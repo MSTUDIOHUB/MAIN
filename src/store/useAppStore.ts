@@ -2,6 +2,7 @@ import { normalizeTurnCapabilityRestrictions, normalizeTurnApprovalCapabilities 
 import { admittedSessionRun, captureSessionCaller, managedCaller, isCompleteSessionBase, sameSessionRun, sessionControlFailure,
   sessionRequiresHydration, staleCaller, staleTarget, type ManagedSessionCaller, type MainControlRequest, type SessionRunTarget } from "./managedSessionControl";
 import { isStoredSessionRecord } from "../lib/sessionTypes";
+import { isChatArtifact } from "../lib/chatArtifact";
 import { stopCollaborationForTurn } from "./sessionCollaborationStop";
 import { restoredCollaboration } from "./sessionCollaborationRecovery";
 import { archiveEditedCancellation } from "./interruptedMessage";
@@ -7070,6 +7071,8 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
         return {
           id: b.id, turnId: b.turnId, ...persistedTurnPhase(b), type: "tool" as const,
           toolName: String(b.toolName), target: String(b.target),
+          ...(b.toolName === "create_artifact" && b.toolStatus === "executed" && isChatArtifact(b.artifact)
+            ? { artifact: b.artifact } : {}),
           ...(b.executionName ? { executionName: String(b.executionName) } : {}),
           status: String(b.status),
           toolStatus: b.toolStatus,

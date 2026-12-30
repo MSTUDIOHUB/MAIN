@@ -806,7 +806,11 @@ test.describe("Touch and keyboard annotations", () => {
       await expect(card).toHaveCSS("font-size", "20px");
       await expect(card.locator(".validation-visual-target")).toContainText("name-without-spaces");
       for (const width of [1000, 960, 880, 729, 660, 535, 480, 450, 344, 320, 280]) {
-        await body.evaluate((element, w) => { element.style.width = w + "px"; }, width);
+        // Exercise the capture at each requested width independently of the chat reading column.
+        await body.evaluate((element, w) => {
+          element.style.maxWidth = "none";
+          element.style.width = w + "px";
+        }, width);
         const outer = (await body.boundingBox())!;
         const box = (await card.boundingBox())!;
         expect(outer.width).toBeCloseTo(width, 0);

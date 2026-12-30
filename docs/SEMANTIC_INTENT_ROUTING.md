@@ -25,7 +25,8 @@
 ### 如何读预检结果
 
 - `semantic` 包含 `objective`、`workType`、`answerFormat`、`requiredCapabilities`、`forbiddenCapabilities` 和 `approvalRequiredCapabilities`。后面三个列表分别表示需要、禁止和调用前询问。即便没有对应项也传空数组。可选的 `confidence` 和 `needsUserChoice` 不决定权限，缺省置信度记录为零。明确缺口需与输入关联。
-- `operate` 只需要工作区读取时可走 Analyze，没有能力需求时可走 Respond。`implement` 未声明其他操作时指向文件修改。一个命令出现在问题、引用或禁止执行的说明中，不足以证明用户要求运行它。词法判断和二级元数据不能替代顶层语义。
+- `operate` 只需要工作区读取时可走 Analyze，没有能力需求时可走 Respond。常规 `implement` 未声明其他操作时指向文件修改。一个命令出现在问题、引用或禁止执行的说明中，不足以证明用户要求运行它。词法判断和二级元数据不能替代顶层语义。
+- 仅交付可下载对话附件时，`answerFormat="artifact"` 进入 Execute，按本回合 [create_artifact](../src/lib/chatArtifact.ts) 的成功回执、文件名和内容摘要验收。附件可用已接纳的 Skill 指引和资料，在内存中生成 PNG、SVG、文本、Markdown、JSON 或 CSV。PixelSpec v1 每次渲染一个帧和配色，默认使用基础图层和调色板，最长边 256 像素，单次输入和输出各限 128 KiB。运行时不会为此执行 Skill 脚本、打开 Shell 或写入项目。保存到指定路径、修改项目、命令和外部操作仍按各自证据验收。[回归测试](../tests/node/runtime-v2-chat-artifact.test.mjs) 覆盖模型纠错、真实像素解码与回执校验。
 - 自然语言请求计划或修订计划时，用 `planRequestExcerpt` 关联本轮原文。已有计划的讨论、修订和续接要区分，`planContinuation` 只能选择提供的候选。批准与续接另有身份和版本校验。显式模式限定能力上界，允许实施的模式也可只回答。主模式下的 `/计划`、`/问我` 和 `/规则` 等正文仍保留本轮限制。明确的用户选择、调试命令和受信任的内部恢复走各自的控制路径。
 - 模型可自行选择可视化。预检选中 `answerFormat: "canvas"` 时加载完整画布说明，`/可视化` 和 `/visualize` 显式要求交互回复。普通对话、分析和执行的用户答复只带[简短说明](../src/lib/visualizeInstruction.ts)，便于模型根据后续证据选择表达方式。用户指定输出格式时优先遵守，普通问答仍可直接返回。
 - 界面根据最终回复里的完整 `present_visual` 或 `present_canvas` 块展示预览。普通代码示例和文字树保持原样。图示不增加权限，不能代替用户要求的文件修改或验证，也不会因为缺少图示而重试已完成的任务。

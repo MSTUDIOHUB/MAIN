@@ -40,7 +40,7 @@ export function isInvestigationOnlyExecute(aggregate: TurnAggregateV1 | null | u
   if (aggregate?.strategy !== "execute" || aggregate.workPlan || aggregate.sealedWorkPlan) return false;
   const req = aggregate.objective.completionRequirement;
   return Boolean(
-    (req?.kind === "open_workspace" || (req?.kind === "requested_operation" && req.channel !== "network")) &&
+    req && "investigationOnly" in req &&
     req.investigationOnly === true,
   );
 }

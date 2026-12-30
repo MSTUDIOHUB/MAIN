@@ -1,6 +1,7 @@
 import { mainToolPolicy } from "./executionMainPolicy";
+import { isInvestigationOnlyExecute } from "../../lib/runtime-v2/completionRequirement";
 import { fullAccessCriticalShellDecision, resolveRuntimeV2FullAccessBuiltIn, resolveRuntimeV2ShellTarget } from "./executionFullAccess";
-import { isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
+import { artifactHasFileSource, isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import {
   getLocalFileReadPathForToolCall,
   isLocalFileReadApproved,
@@ -79,6 +80,22 @@ export {
 } from "./executionValidationCommand";
 export { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 
+function artifactScopeDenial(
+  ports: RuntimeV2ExecutionPortsInput, toolName: string, source: string | null, command?: RuntimeV2Command,
+): string | undefined {
+  const aggregate = aggregateForCurrentTurn(ports);
+  const requirement = aggregate?.objective.completionRequirement;
+  if (requirement?.kind === "requested_operation" && requirement.channel === "artifact" &&
+      (source !== "built_in" || !supportsChatArtifact(toolName, artifactHasFileSource(ports)))) {
+    if (toolName === "read_file") return "No local input files in this turn. Read Skill references with load_skill using skill_id and resource.";
+    return "A conversation attachment cannot perform project writes, run scripts or control external services.";
+  }
+  if (toolName === CREATE_ARTIFACT_TOOL_NAME && (source !== "built_in" || command?.kind !== "execute_tool" ||
+      aggregate?.strategy !== "execute" || aggregate.workPlan || aggregate.sealedWorkPlan || isInvestigationOnlyExecute(aggregate))) {
+    return "Creating an attachment requires a direct execution turn.";
+  }
+}
+
 export function validateToolAgainstPhaseAndPlan(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly command: RuntimeV2Command;
@@ -109,15 +126,8 @@ export function validateToolAgainstPhaseAndPlan(input: {
     authorization,
     input.toolName,
   );
-  const requirement = aggregate?.objective.completionRequirement;
-  if ((requirement?.kind === "requested_operation" && requirement.channel === "artifact" &&
-      (catalogSource !== "built_in" || !supportsChatArtifact(input.toolName))) ||
-      (input.toolName === CREATE_ARTIFACT_TOOL_NAME && (catalogSource !== "built_in" ||
-        aggregate?.strategy !== "execute" || aggregate.workPlan || aggregate.sealedWorkPlan ||
-        input.command.kind !== "execute_tool" || (requirement && "investigationOnly" in requirement && requirement.investigationOnly)))) {
-    return { allowed: false, reason: "Conversation attachments are local data only. They cannot perform workspace or external operations.",
-      failureKind: "not_authorized", reasonCode: "chat_artifact_scope" };
-  }
+  const denial = artifactScopeDenial(input.ports, input.toolName, catalogSource, input.command);
+  if (denial) return { allowed: false, reason: denial, failureKind: "not_authorized", reasonCode: "chat_artifact_scope" };
   const catalogRisk = runtimeV2ToolRiskForCall(
     authorization,
     input.toolName,
@@ -351,6 +361,8 @@ export async function authorizeToolForCurrentTurn(
     };
   }
   const exposedName = catalogResolution.entry.exposedName;
+  const denial = artifactScopeDenial(input, exposedName, catalogResolution.entry.source, scopedCall?.command);
+  if (denial) return { allowed: false, reason: denial, allowExternalLocalRead: false };
   const main = mainToolPolicy(aggregateForCurrentTurn(input), exposedName, args, catalogResolution.entry.source, input);
   if (main.denial) return { allowed: false, allowExternalLocalRead: false, reason: main.denial };
   if (exposedName === "computer_use") {

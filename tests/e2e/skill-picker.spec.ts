@@ -13,7 +13,7 @@ async function seedPicker(page: Page, theme = "dark", empty = false) {
       entryPath: `/home/skills/${name}/SKILL.md`, basePath: `/home/skills/${name}`, platformSource, scope: "personal",
       content: `---\nname: ${name}\ndescription: External ${name} instructions.\n---\n${name} body`, openaiYaml: null, supportingFiles: [],
     });
-    const docs = [personal("external-auto"), personal("external-manual", "claude"), personal("external-disabled"), personal("external-unadded")];
+    const docs = [personal("external-auto"), personal("external-manual", "claude"), personal("external-disabled"), personal("external-direct")];
     const panel = (id: string, name: string, manual = false, active = true) => ({ id, name, desc: `${name} release checklist`, content: `${name} exact instructions`, type: "instruction", active, allowImplicitInvocation: !manual });
     localStorage.setItem("local-agent-ide", JSON.stringify({ version: 2, state: {
       config: { language: "zh", themeMode: theme, sessionRecordingEnabled: false, activeProfile: "local", workflowMode: "chat", local: { provider: "LM Studio", endpoint: "http://127.0.0.1:1234/v1", model: "test-model", contextLimit: 16384, apiKey: "" } },
@@ -77,10 +77,11 @@ test("dollar opens only admitted auto and manual Skills, filters locally, and su
   const input = page.getByTestId("composer-textarea");
   await input.fill("$");
   const menu = page.getByRole("listbox", { name: "MAIN 技能", exact: true });
-  await expect(menu.getByRole("option")).toHaveCount(7);
+  await expect(menu.getByRole("option")).toHaveCount(8);
   await expect(menu.getByText("beta-review", { exact: true })).toBeVisible();
   await expect(menu.getByText("external-manual", { exact: true })).toBeVisible();
-  for (const name of ["inactive-review", "external-disabled", "external-unadded"]) await expect(menu.getByText(name, { exact: true })).toHaveCount(0);
+  await expect(menu.getByText("external-direct", { exact: true })).toBeVisible();
+  for (const name of ["inactive-review", "external-disabled"]) await expect(menu.getByText(name, { exact: true })).toHaveCount(0);
   const calls = await page.evaluate(() => (window as any).__SKILL_PICKER_E2E__.discoveryCalls.length);
   await input.pressSequentially("review");
   await expect(menu.getByRole("option")).toHaveCount(2);
@@ -306,7 +307,7 @@ for (const theme of ["light", "dark", "black"] as const) {
     await seedPicker(page, theme);
     await page.getByTestId("composer-textarea").fill("$");
     const menu = page.getByTestId("skill-picker-menu");
-    await expect(menu.getByRole("option")).toHaveCount(7);
+    await expect(menu.getByRole("option")).toHaveCount(8);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await menu.screenshot({ path: testInfo.outputPath(`skill-picker-${theme}.png`), animations: "disabled" });
     await page.getByTestId("composer-textarea").press("Escape");

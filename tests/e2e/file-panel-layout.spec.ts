@@ -166,6 +166,13 @@ test.beforeEach(async ({ page }) => {
         if (Object.prototype.hasOwnProperty.call(files, path)) return files[path];
         throw new Error(`ENOENT: ${path}`);
       }
+      if (cmd === "read_document") {
+        (window as any).__previewRequest = args;
+        return { content: "Quarter 1", blocks: [
+          { sourceLabel: "Page 1", text: "Quarter 1" },
+          { sourceLabel: "Page 2", text: "Quarter 2" },
+        ] };
+      }
       if (cmd === "get_file_metadata") {
         const requestedPath = String(args?.path ?? "");
         const path = requestedPath.startsWith("/") ? requestedPath : `${args?.workspace}/${requestedPath}`;
@@ -405,7 +412,7 @@ test("large file viewer renders a bounded window and loads the next window on de
   await expect(page.getByText("line 241")).toBeVisible();
 });
 
-test("office files recommend opening with the system default app", async ({ page }) => {
+test("office preview reads only on request and still offers the system default app", async ({ page }) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
   await page.locator('button[aria-label="文件"]').click();
   const reportPath = await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.addRootFile(
@@ -415,7 +422,15 @@ test("office files recommend opening with the system default app", async ({ page
 
   await page.getByRole("button", { name: /quarterly-report\.docx/ }).click();
 
-  await expect(page.getByText(/Office 文件更适合使用系统默认应用/)).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__previewRequest)).toBeUndefined();
+  await page.getByTestId("file-preview-content").click();
+  const document = page.getByTestId("file-document-preview");
+  await expect(document).toContainText("Quarter 1");
+  await document.getByRole("combobox").selectOption("1");
+  await expect(document).toContainText("Quarter 2");
+  expect(await page.evaluate(() => (window as any).__previewRequest)).toMatchObject({
+    path: reportPath, workspace: "/tmp/e2e-diff-reload", maxChars: 20_000, maxBlocks: 100,
+  });
   await page.getByRole("button", { name: "使用系统默认应用打开文件" }).first().click();
   await expect.poll(() => page.evaluate(() => (window as any).__FILE_PANEL_TEST__.openExternalCalls())).toContain(reportPath);
 });

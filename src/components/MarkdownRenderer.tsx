@@ -9,6 +9,7 @@ import { IconCanvas, IconClose, IconExpand } from "./Icons";
 import type { CanvasAnswerTable } from "../lib/canvasAnswer";
 import type { CanvasDocument } from "../lib/canvasAnswerMarkdown";
 import ChatFileLink from "./ChatFileLink";
+import InteractiveTable from "./InteractiveTable";
 import MermaidBlock from "./MermaidBlock";
 import { linkWorkspaceFilesInMarkdown } from "../lib/chat/rehypeWorkspaceFileLinks";
 import { useAppStore } from "../store/useAppStore";
@@ -96,9 +97,12 @@ function MathBlock({ value, baseFontSize }: { value: string; baseFontSize: numbe
   );
 }
 
+export const SqlDraftContext = React.createContext<((sql: string) => void) | undefined>(undefined);
+
 function CodeBlock({ inline = true, className, children, baseFontSize = 13, ...rest }: any) {
   const [copied, setCopied] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
+  const appendSql = React.useContext(SqlDraftContext);
   const [isCodeExpanded, setIsCodeExpanded] = useState(false);
   const [isWrapped, setIsWrapped] = useState(false);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
@@ -300,6 +304,10 @@ function CodeBlock({ inline = true, className, children, baseFontSize = 13, ...r
             )}
           </div>
           <div className={actionGroupClass}>
+            {appendSql && ["sql", "postgresql", "mysql", "sqlite"].includes(resolvedLang) && (
+              <button type="button" data-testid="sql-to-draft" className={ghostActionButtonClass}
+                onClick={() => appendSql(codeStr)}>{uiLanguage === "zh" ? "插入草稿" : "Insert in draft"}</button>
+            )}
             {isHtmlPreviewable && (
               <button
                 type="button"
@@ -549,6 +557,10 @@ interface TableActions {
   onOpenTable?: (answer: CanvasAnswerTable) => void;
 }
 
+function childElements(node: React.ReactNode) {
+  return React.Children.toArray(node).filter(React.isValidElement) as React.ReactElement<{ children?: React.ReactNode }>[];
+}
+
 function TableBlock({
   children,
   node,
@@ -577,10 +589,19 @@ function TableBlock({
     ? uiLanguage === "zh" ? "已复制" : "Copied"
     : uiLanguage === "zh" ? "复制" : "Copy";
 
-  const copyTable = async () => {
+  const grid = useMemo(() => {
+    const [head, body] = childElements(children);
+    const headerRow = childElements(head?.props.children)[0];
+    const headings = childElements(headerRow?.props.children).map(h => h.props.children);
+    const entries = childElements(body?.props.children);
+    if (!headings.length || entries.length < 1 || headings.length > 64 || entries.length * headings.length > 20_000) return null;
+    const rows = entries.map(node => ({ node, values: childElements(node.props.children).map(collectText) }));
+    return { headings, rows, labels: headings.map(collectText) };
+  }, [children]);
+  const copyTable = async (view: string[][] | null) => {
     try {
       const content = tableMarkdown || markdownTableToTsv(collectText(children));
-      await navigator.clipboard.writeText(markdownTableToTsv(content) || content);
+      await navigator.clipboard.writeText(view ? view.map(row => row.join("\t")).join("\n") : markdownTableToTsv(content) || content);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1200);
     } catch {
@@ -588,13 +609,7 @@ function TableBlock({
     }
   };
 
-  return (
-    <div
-      data-testid="markdown-table"
-      className="group/table relative my-4 overflow-x-auto rounded-lg border"
-      style={{ borderColor: "var(--surface-border)", backgroundColor: "var(--surface-2)", color: "var(--surface-text)" }}
-    >
-      <div className="absolute right-2 top-2 z-10 flex gap-1 opacity-0 transition-opacity group-hover/table:opacity-100 group-focus-within/table:opacity-100">
+  const actions = (view: string[][] | null) => <>
         {match && onOpenTable && (
           <button type="button" title={openLabel} aria-label={openLabel}
             data-testid="markdown-table-canvas" data-block-id={match.id}
@@ -605,7 +620,7 @@ function TableBlock({
         )}
         <button
           type="button"
-          onClick={copyTable}
+          onClick={() => copyTable(view)}
           data-testid="markdown-table-copy"
           className="rounded-md border px-2 py-1 text-[10px] shadow-sm transition-colors"
           style={{
@@ -616,8 +631,15 @@ function TableBlock({
         >
           {copyLabel}
         </button>
-      </div>
-      <table className="min-w-full" style={{ fontSize: `${Math.max(12, baseFontSize - 1)}px` }}>{children}</table>
+
+    </>;
+  const size = Math.max(12, baseFontSize - 1);
+  return (
+    <div data-testid="markdown-table" className="group/table relative my-4 min-w-0 overflow-hidden rounded-lg border"
+      style={{ borderColor: "var(--surface-border)", backgroundColor: "var(--surface-2)", color: "var(--surface-text)" }}>
+      {grid ? <InteractiveTable {...grid} size={size} language={uiLanguage} actions={actions} /> :
+        <><div className="chat-table-tools justify-end">{actions(null)}</div>
+        <div className="overflow-x-auto"><table className="min-w-full" style={{ fontSize: size }}>{children}</table></div></>}
     </div>
   );
 }

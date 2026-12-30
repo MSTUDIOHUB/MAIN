@@ -6,7 +6,7 @@ import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { isGlobalFileTool } from "../../lib/workspaceToolScope";
-import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
+import { artifactHasFileSource, isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
 import { compilerRepairCandidates } from "../../lib/runtime-v2/compilerRepairScope";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import { READ_ONLY_SUBAGENT_ACCESS_MODES, READ_ONLY_SUBAGENT_TASK_KINDS, type ToolDefinition } from "../../lib/toolSchemas";
@@ -357,7 +357,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
     if (managed && MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(name)) return false;
-    if (attachment && !supportsChatArtifact(name)) return false;
+    if (attachment && !supportsChatArtifact(name, artifactHasFileSource(input.ports))) return false;
     if (name === CREATE_ARTIFACT_TOOL_NAME) return !investigationOnly && aggregate?.strategy === "execute" && !aggregate.workPlan;
     if (requestedControls.length && !supportsMainOperation(requestedControls, name, launched)) return false;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
@@ -467,7 +467,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && "record_execution_contract defines checks and changes for staged delegation",
         deferred("main_new_session") && "inspect_main and main_* control MAIN conversations, preferences, models, panels and installed tools",
         deferred("create_workspace_session") && "create_workspace_session/send_workspace_session_message/cancel_workspace_session/list_workspace_sessions create and manage independent parallel workspace sessions in MAIN",
-        deferred(CREATE_SKILL_TOOL_NAME) && "create_skill saves a reusable MAIN skill",
+        deferred(CREATE_SKILL_TOOL_NAME) && "create_skill installs a GitHub skill package or saves a reusable MAIN skill",
         directCli && "connected Unity CLI commands searchable by name or function without rescanning",
         deferred(ENABLE_UNITY_OFFICIAL_MCP_TOOL) && "Unity Official MCP activation with approval",
         deferred("browser_evaluate") && "browser_evaluate runs local Playwright UI checks with optional managed start_command server and screenshots",

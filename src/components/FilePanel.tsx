@@ -25,6 +25,7 @@ import {
   IconTrash,
   IconWrapText,
 } from "./Icons";
+import DocumentPreview from "./DocumentPreview";
 import MarkdownRenderer from "./MarkdownRenderer";
 import WorkspaceTreePanel from "./WorkspaceTreePanel";
 import { useAppStore } from "../store/useAppStore";
@@ -697,10 +698,12 @@ function FileViewerPanel({
             {zh ? "加载中..." : "Loading..."}
           </div>
         ) : fileCategory === "binary" ? (
-          <div className="flex h-full flex-col items-center justify-center gap-3 px-6 py-16 text-[var(--surface-text-muted)]">
+          <DocumentPreview key={JSON.stringify([workspace, filePath])} path={filePath} workspace={workspace}
+            language={uiLanguage} fallback={<>
             <IconFileText className="h-11 w-11 opacity-35" aria-hidden="true" />
             <div className="max-w-[320px] text-center text-[13px] leading-relaxed">{externalOnlyText}</div>
             <div className="font-mono text-[11.5px] opacity-70">{fileName}</div>
+            </>}>
             <button
               type="button"
               onClick={() => void externalOpen.openExternalFile()}
@@ -712,7 +715,7 @@ function FileViewerPanel({
               <IconExternalLink className="h-4 w-4" aria-hidden="true" />
               <span>{openButtonLabel}</span>
             </button>
-          </div>
+          </DocumentPreview>
         ) : fileError ? (
           <div role="alert" className="workbench-panel-banner" data-tone="danger">
             {fileError}

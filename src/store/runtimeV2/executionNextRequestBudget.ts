@@ -233,6 +233,8 @@ export function prepareRuntimeV2DecisionInstruction(
   const uncertain = uncertainEffects(aggregate);
   const checked = direct && !uncertain.length && runtimeV2DirectExecuteReadyForConclusion(aggregate);
   const lastChange = aggregate && latestRuntimeV2WorkspaceChange(aggregate);
+  const attachment = direct && aggregate.objective.completionRequirement?.kind === "requested_operation" &&
+    aggregate.objective.completionRequirement.channel === "artifact";
   // A single successful shell receipt can be only a prerequisite. Without
   // edits, validation mode still serves the user's full operation request.
   const commandOperation = direct && !lastChange &&
@@ -410,7 +412,12 @@ export function prepareRuntimeV2DecisionInstruction(
     content: [
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
-      input.fullAccess ? [
+      attachment && toolNames.has("create_artifact")
+        ? runtimeV2CommandTaskReadyForConclusion(aggregate)
+          ? "Verified conversation attachment available. Refer to it by filename. Mention any code-drawn image is rendered locally without an image model. Finish when all requested outputs are attached."
+          : "Deliver the attachment using create_artifact. No project writes, shell or Python. Read Skill references via load_skill(skill_id, resource). For pixel art send one static PixelSpec JSON string in content and a .png name. Omit optional fields unless needed. Correct errors from the renderer. A text block alone cannot deliver a file."
+        : "",
+      input.fullAccess && !attachment ? [
         input.globalChatRoot
           ? "Full Access is on in Global Chat. There is no project. Use absolute local paths for files on this computer. Relative paths and the default command cwd refer to this session's temporary folder " + JSON.stringify(input.globalChatRoot) + "."
           : "Full Access is on for this session. Available file tools accept literal absolute local paths outside the workspace. Relative paths and apply_patch stay workspace-scoped.",
@@ -463,7 +470,7 @@ export function prepareRuntimeV2DecisionInstruction(
               : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."
         : "",
       modeInstruction,
-      !controls.length && !commandReceiptReady && !canReportValidation && !checked && input.projectValidationCommands.length
+      !attachment && !controls.length && !commandReceiptReady && !canReportValidation && !checked && input.projectValidationCommands.length
         ? `Project validation commands from ${manifests.join(", ")}: ${input.projectValidationCommands.map((option) => JSON.stringify(option.command)).join(", ")}. Call run_command with a command that covers the outstanding check, then continue from its result.`
         : "",
       retry.length ? `Outstanding failed checks: ${JSON.stringify(retry.map(({ command, cwd }) => ({ command, cwd })))}. Recheck after addressing the cause. An unrelated pass cannot clear a failure.` : "",

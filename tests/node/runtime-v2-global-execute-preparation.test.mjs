@@ -19,6 +19,7 @@ async function runPreparation(workspace, { coldPreparing = false } = {}) {
     },
     "../../lib/modelLaneCoordinator": { acquireModelLane: async () => ({ markFirstToken() {}, reportFailure() {}, release() {}, setPressureHandler() {} }) },
     "../../lib/streaming": {
+      isLocalProfile: () => true,
       isStreamOutputLimited: () => false,
       streamChatCompletion: async (messages, settings, callbacks, signal, tools) => {
         requests.push({ messages, tools, aggregate: JSON.parse(JSON.stringify(state.runtimeV2Checkpoints.turn.aggregate)) });

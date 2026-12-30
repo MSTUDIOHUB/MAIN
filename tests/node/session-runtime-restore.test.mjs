@@ -440,6 +440,20 @@ test("runtime guidance user records preserve their stable identity across persis
   ]);
 });
 
+test("only completed, bounded chat artifacts survive session persistence", () => {
+  const artifact = { name: "table.csv", mimeType: "text/csv", dataUrl: "data:text/csv;base64,YSxi", byteLength: 3 };
+  const block = { id: 42, turnId: "turn-v2", type: "tool", toolName: "create_artifact",
+    target: artifact.name, status: "done", toolStatus: "executed", toolCallId: "call", runId: "run", artifact };
+  const [saved, failed, foreign, invalid] = sanitizeTaskBlocksForPersist([
+    block, { ...block, toolStatus: "failed" }, { ...block, toolName: "web_fetch" },
+    { ...block, artifact: { ...artifact, dataUrl: "https://invalid" } },
+  ]);
+  assert.deepEqual(saved.artifact, artifact);
+  assert.equal(failed.artifact, undefined);
+  assert.equal(foreign.artifact, undefined);
+  assert.equal(invalid.artifact, undefined);
+});
+
 test("Runtime v2 tool timeline ownership and diff survive session persistence", () => {
   const [persisted] = sanitizeTaskBlocksForPersist([
     {

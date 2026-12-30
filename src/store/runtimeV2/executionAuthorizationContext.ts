@@ -389,6 +389,7 @@ export function runtimeV2ToolCapabilityRestriction(
   // The built-in global destination stores an instruction in MAIN settings.
   // Omitted or unknown scopes use the workspace writer. Both still need review.
   const globalSkill = source === "built_in" && name === CREATE_SKILL_TOOL_NAME && args.scope === "global";
+  if (globalSkill && args.github_repository != null && restrictions.includes("network")) return "network" as const;
   return runtimeV2ForbiddenToolCapability({
     restrictions: globalSkill ? restrictions.filter(item => item !== "workspace_write") : restrictions,
     toolName: name,
@@ -426,7 +427,7 @@ export function filterRuntimeV2CapabilityRestrictedTools(
     if (!globalOnly || tool.function.name !== CREATE_SKILL_TOOL_NAME) return tool;
     const { parameters } = tool.function;
     return { ...tool, function: { ...tool.function,
-      description: "Save a global Skill in MAIN settings. Requires approval for this call.",
+      description: "Install a public GitHub skill package with scope=global and github_repository only, or save a global skill with name, description and content. Requires approval for this call.",
       parameters: { ...parameters, required: [...parameters.required, "scope"],
         properties: { ...parameters.properties, scope: { type: "string", enum: ["global"] } } },
     } };

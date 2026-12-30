@@ -7,6 +7,8 @@ import "./CanvasAnswerCapsule.css";
 function describe(answer: CanvasAnswer, zh: boolean) {
   if (answer.summary && answer.view !== "impact" && answer.view !== "structure") return answer.summary;
   switch (answer.view) {
+    case "attachment":
+      return answer.artifact.name;
     case "model3d":
       return zh ? "旋转预览，创建画布草稿后可调整参数与连线。" : "Orbit the preview. Create a draft to edit parameters and connections.";
     case "chart":

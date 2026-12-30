@@ -1389,7 +1389,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "create_skill",
-      description: "在 MAIN 中创建可复用的 Skill（每次需用户批准）。默认写入工作区 `.agents/skills/<slug>/SKILL.md` 并注册，来源关闭时保持未激活。scope='global' 可注册为全局面板 Skill。",
+      description: "在 MAIN 中创建可复用的 Skill（每次需用户批准）。安装 GitHub 技能包只传 github_repository 和 scope='global'，可选 github_branch，无需 shell、预先下载或生成正文。自编技能需 name、description、content，默认写入工作区 `.agents/skills/<slug>/SKILL.md` 并注册，来源关闭时保持未激活。scope='global' 可注册为全局面板 Skill。",
       parameters: {
         type: "object",
         properties: {
@@ -1397,6 +1397,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           name: {
             type: "string",
             description: "Skill 名称（如 code-review-checklist，不允许包含路径分隔符或 .system）",
+          },
+          github_repository: {
+            type: "string",
+            description: "Install the original public GitHub skills package using owner/repo or a github.com repository URL. Only global, manual activation. No inline content or overwrite.",
+          },
+          github_branch: {
+            type: "string",
+            description: "Optional GitHub branch (default main)",
           },
           description: {
             type: "string",
@@ -1426,7 +1434,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             description: "同名 Skill 已存在时是否允许覆盖更新（默认 false）",
           },
         },
-        required: ["name", "description", "content"],
+        required: [],
       },
     },
   },

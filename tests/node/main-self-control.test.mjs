@@ -1626,3 +1626,47 @@ test("a delegated command preview stays bound to one terminal attempt, redacts s
   for (const change of [{ sessionId: 8 }, { sessionEpoch: "other" }, { attemptId: "other" }, { runId: "other" },
     { turnId: "other" }, { mode: "analyze" }]) assert.equal(preview({ ...expected, ...change }), undefined);
 });
+
+test("GitHub skill packages need approval, respect network restrictions and register only on the reviewed state", async () => {
+  const args = { scope: "global", github_repository: "https://github.com/0x0funky/agent-sprite-forge#quickstart" };
+  const options = { workspace: "", objectiveText: "create_skill", mainOperations: [{ operation: "create_skill", excerpt: "install GitHub skills" }] };
+  const denied = await executionAuth.authorizeToolForCurrentTurn(makePorts({ ...options, capabilityRestrictions: ["network"] }), "create_skill", args);
+  assert.equal(denied.allowed, false);
+  assert.match(denied.reason, /TURN_CAPABILITY_RESTRICTED: network/);
+  const ports = makePorts({ ...options, state: { skills: [] } });
+  const pending = await executionAuth.authorizeToolForCurrentTurn(ports, "create_skill", args);
+  assert.equal(pending.approvalRequired, true);
+  const state = ports.get();
+  const { upsertGlobalSkillRegistration } = loadTs("src/lib/globalSkillPackages.ts");
+  state.addSkill = skill => { state.skills = upsertGlobalSkillRegistration(state.skills, { ...skill, id: "local", active: true }); };
+  const entryPoint = "skills/codeart2d/SKILL.md";
+  let requests = 0;
+  let changed = false;
+  const load = createMockableTsLoader({ tauriInvoke: async (cmd, request) => {
+    assert.equal(cmd, "fetch_and_install_github_skill_package");
+    assert.equal(request.repoOrUrl, args.github_repository);
+    requests++;
+    if (changed) state.skills = [...state.skills];
+    return { packageId: "a".repeat(64), entryPoint, files: [entryPoint], entryPoints: [entryPoint],
+      githubSource: { repository: "0x0funky/agent-sprite-forge", branch: "main" } };
+  } });
+  const { handleCreateSkill } = load("src/store/runtimeV2/executionManagedSkill.ts");
+  const install = (input = args) => handleCreateSkill(ports, input, new AbortController().signal);
+  for (const patch of [{ mode: "auto" }, { scope: "workspace" }, { overwrite: true }, { content: "side load" }]) {
+    assert.equal((await install({ ...args, ...patch })).errorCode, "INVALID_GITHUB_SKILL");
+  }
+  assert.equal(requests, 0);
+  changed = true;
+  assert.equal((await install()).errorCode, "REVIEW_TARGET_CHANGED");
+  assert.equal(state.skills.length, 0);
+  changed = false;
+  const result = await install();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.mode, "manual");
+  assert.equal(state.skills[0].allowImplicitInvocation, false);
+  state.skills[0].active = false;
+  const repeated = await install();
+  assert.equal(repeated.reused, true);
+  assert.equal(repeated.active, false);
+  assert.equal(state.skills.length, 1);
+});

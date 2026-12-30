@@ -65,6 +65,8 @@ export interface CanvasValidationVisual extends AnswerBase {
 }
 export type CanvasAnswer =
   | VisualWidget
+  // Constructed by the host from a completed receipt, never parsed from Markdown.
+  | (AnswerBase & { view: "attachment"; artifact: import("./chatArtifact").ChatArtifact; assetMeta?: CanvasAssetMeta })
   | CanvasComparison
   | CanvasDiagram
   | CanvasAnswerTable
@@ -156,6 +158,11 @@ export function canvasAnswerMarkdown(answer: CanvasAnswer, selected?: number, la
   const parts = [answer.title];
   if (answer.summary && selected === undefined) parts.push(answer.summary);
   switch (answer.view) {
+    case "attachment":
+      if (answer.artifact.mimeType !== "image/png") {
+        parts.push(new TextDecoder().decode(Uint8Array.from(atob(answer.artifact.dataUrl.split(",")[1]), c => c.charCodeAt(0))));
+      }
+      break;
     case "model3d": {
       const program = compileModel(answer.model, answer.model.nodes[answer.model.nodes.length - 1].id, language);
       parts.push(program.error ?? program.code);
@@ -251,7 +258,13 @@ export function pinCanvasAnswer(
   if (answer.view === "model3d") return appendExperiment(board, answer.model, { x, y }, source);
   const added: CanvasNode[] = [];
   let visualEdges = board.visualEdges;
-  if (answer.view === "visual" || answer.view === "chart") {
+  if (answer.view === "attachment") {
+    const meta = answer.assetMeta;
+    if (!meta) throw new Error("Import the attachment before saving this draft.");
+    added.push({ kind: "asset", id: createCanvasNodeId(), source, title: answer.title, x, y,
+      width: 380, height: 320, assetId: meta.assetId, fileName: meta.fileName, mime: meta.mime,
+      assetKind: meta.assetKind, sizeBytes: meta.sizeBytes, previewText: meta.previewText ?? null });
+  } else if (answer.view === "visual" || answer.view === "chart") {
     added.push({ kind: "note", id: createCanvasNodeId(), source, title: answer.title, x, y, width: 570, height: 530,
       markdown: widgetSource(answer), visualizeState: answer.state ?? {} });
   } else if (answer.view === "table") {

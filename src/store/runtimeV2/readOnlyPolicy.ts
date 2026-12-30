@@ -7,6 +7,14 @@ export function isReadOnlyContext(input: Pick<RuntimeV2ExecutionPortsInput, "con
   return isRuntimeV2ChatIntent(input.context.runtimeRunIntent);
 }
 
+/** A selected Skill has its own confined resource reader. It does not make
+ * an otherwise file-free Global Chat attachment a local path operation. */
+export function artifactHasFileSource({ context }: Pick<RuntimeV2ExecutionPortsInput, "context">) {
+  return Boolean(context.runWorkspace || context.turnInputContextSignals?.attachedFilePaths?.length ||
+    context.turnInputContextSignals?.mentionedFilePaths?.length ||
+    (context.semanticIntent?.requiredCapabilities ?? context.requiredCapabilities)?.includes("workspace_read"));
+}
+
 /** The runner resolves this from the admission ledger on restore. */
 export function readOnlyNetworkPolicy(input: Pick<RuntimeV2ExecutionPortsInput, "context">) {
   return normalizeNetworkRead(input.context.networkRead);

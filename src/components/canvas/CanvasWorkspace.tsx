@@ -73,7 +73,7 @@ import {
 } from "../Icons";
 import MarkdownRenderer from "../MarkdownRenderer";
 import { useEffectiveThemeMode } from "../useThemePalette";
-import AssetNodeCard, { formatAssetBytes, loadCachedAssetContent } from "./AssetNodeCard";
+import AssetNodeCard, { CanvasAssetImage, formatAssetBytes, loadCachedAssetContent } from "./AssetNodeCard";
 import CanvasContextMenu, {
   type CanvasContextMenuAction, type CanvasContextMenuTarget,
 } from "./CanvasContextMenu";
@@ -1519,7 +1519,7 @@ function AssetPreviewDialog({ node, initialContent, copy, onClose }: {
     <CanvasDialog title={node.title} copy={copy} onClose={onClose} wide>
       <div className="canvas-preview-modal-body">
         {node.assetKind === "image" && content?.dataUrl ? (
-          <img src={content.dataUrl} alt={node.title} className="canvas-preview-modal-img" />
+          <CanvasAssetImage node={node} dataUrl={content.dataUrl} expanded />
         ) : (
           <pre className="canvas-preview-modal-text">
             {content?.text || node.previewText || copy.emptyMarkdown}

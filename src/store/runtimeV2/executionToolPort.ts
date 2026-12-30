@@ -367,8 +367,8 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
                       artifact = created.artifact;
                       return created.receipt;
                     } catch (error) {
-                      return JSON.stringify({ success: false, error: "Invalid attachment. Correct the input and try again.",
-                        detail: String(error instanceof Error ? error.message : error).slice(0, 240) });
+                      const detail = String(error instanceof Error ? error.message : error).slice(0, 240);
+                      return { success: false, error: "Invalid attachment. " + detail + " Correct the input and try again." };
                     }
                   }
                   if (toolName === UNITY_GAME_VIEW_TOOL && runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "built_in")

@@ -114,6 +114,7 @@ pub mod web_search_config;
 mod workspace_engine;
 mod workspace_file_assertions;
 mod workspace_image;
+mod workspace_media;
 #[doc(hidden)]
 pub use workspace_file_assertions::{check_workspace_files, FileAssertion, FileAssertionResult};
 
@@ -12261,7 +12262,9 @@ fn extract_package_archive(
             // Only select a single, conventional repository wrapper. Do not
             // split small packages or fall back to importing unrelated files.
             if let Some((wrapper, path)) = name.split_once('/') {
-                if path.starts_with("skills/") || matches!(path, "LICENSE" | "LICENSE.md" | "LICENSE.txt") {
+                if path.starts_with("skills/")
+                    || matches!(path, "LICENSE" | "LICENSE.md" | "LICENSE.txt")
+                {
                     if root.get_or_insert_with(|| wrapper.to_owned()) != wrapper {
                         return Err("GitHub Skill archive contains multiple roots".into());
                     }
@@ -12360,6 +12363,16 @@ fn extract_package_archive(
             {
                 return Err(format!("ZIP 条目路径或链接不受支持: {entry_name}"));
             }
+            // Keep the same payload identity as a ZIP containing skills/ and
+            // LICENSE. GitHub's wrapper changes with the selected branch.
+            let enclosed = if selected_only {
+                enclosed
+                    .strip_prefix(root.as_deref().ok_or("Missing GitHub archive root")?)
+                    .map_err(|_| "Unexpected GitHub archive root")?
+                    .to_path_buf()
+            } else {
+                enclosed.to_path_buf()
+            };
             let entry_identity = enclosed.to_string_lossy().to_lowercase();
             if !entry_paths.insert(entry_identity) {
                 return Err(format!("ZIP 条目路径重复: {entry_name}"));
@@ -15326,6 +15339,7 @@ pub fn run() {
             ingest_attachment_bytes,
             read_attachment_image_data_url,
             read_workspace_image,
+            workspace_media::read_workspace_media,
             list_project_sessions,
             rebuild_project_sessions_index,
             save_project_session,

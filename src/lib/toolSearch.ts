@@ -111,7 +111,7 @@ const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   wait_subagents: ["subagent", "wait", "join", "子智能体", "等待"],
   web_search: ["web", "search", "internet", "google", "bing", "联网", "搜索"],
   web_fetch: ["web", "fetch", "url", "http", "抓取", "网页"],
-  create_skill: ["skill", "create_skill", "save_skill", "workflow", "技能", "创建技能", "保存技能"],
+  create_skill: ["skill", "create_skill", "save_skill", "install_skill", "github_repository", "workflow", "技能", "创建技能", "保存技能", "安装技能", "导入技能包"],
   list_workspace_sessions: ["session", "conversation", "history", "summarize", "对话", "会话", "历史", "列表", "总结"],
   inspect_main: ["MAIN", "workbench", "status", "preferences", "工作台", "状态", "设置"],
   read_workspace_session: ["session", "conversation", "history", "turn", "transcript", "summarize", "对话", "会话", "记录", "读取", "总结"],
