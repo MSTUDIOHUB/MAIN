@@ -14,8 +14,8 @@ const RECOVERY_HOLD_MS = 16_000;
 const RECOVERY_HEALTHY_SAMPLES = 8;
 const STAGGER_ADMISSION_MS = 200;
 const BURST_HEALTH_TTL_MS = 30_000;
-const HEALTHY_MEMORY_SAMPLE_SUMMARY_INTERVAL_MS = 30_000;
-const HEALTHY_MEMORY_SAMPLE_SUMMARY_EVERY = 20;
+const HEALTHY_MEMORY_SAMPLE_SUMMARY_INTERVAL_MS = 120_000;
+const HEALTHY_MEMORY_SAMPLE_SUMMARY_EVERY = 60;
 // Capability discovery is deliberately provider-neutral. Unknown lanes begin
 // with one established request plus one empirical overlap probe, then expand to
 // memory-estimated concurrency once real first chunks overlap. Local lanes
@@ -183,6 +183,32 @@ export async function ensureFreshModelLaneMemorySnapshot(
   if (!config || config.activeProfile === "cloud") return;
   if (freshMemorySnapshot()) return;
   await refreshModelLaneMemorySnapshot().catch(() => {});
+}
+
+/** Return the active memory headroom constraint for a local lane, if any.
+ * Used by the subagent scheduler to skip optional child spawns before dispatch. */
+export function getModelLaneMemoryHeadroomHold(
+  config: AppConfig | null | undefined,
+): MemoryHoldReason | null {
+  if (!config || config.activeProfile === "cloud") return null;
+  const state = lanes.get(resolveRuntimeLaneKey(config));
+  if (state?.memoryHold) return state.memoryHold;
+  const memory = freshMemorySnapshot();
+  if (!memory) return null;
+  if (memory.pressure_level === "critical") return "memory_pressure_critical";
+  if (memory.pressure_level === "warning") return "memory_pressure_warning";
+  const contextLimit = state?.contextLimit ??
+    (typeof config.local?.contextLimit === "number" &&
+      Number.isFinite(config.local.contextLimit) &&
+      config.local.contextLimit > 0
+      ? config.local.contextLimit
+      : null);
+  const estimate = estimateLocalConcurrencyFromMemory({
+    totalBytes: memory.total_bytes,
+    availableBytes: memory.available_bytes,
+    contextLimit,
+  });
+  return memory.available_bytes < estimate.memoryReserveBytes ? "memory_reserve" : null;
 }
 
 /** Return the current number of active in-flight requests on the resolved lane. */
@@ -517,8 +543,7 @@ async function sampleLaneMemory(
     const transitioned = !prev ||
       prev.action !== action ||
       prev.pressureLevel !== pressureLevel ||
-      prev.pressureReducedLimit !== state.pressureReducedLimit ||
-      (phase === "overlap" && state.overlapSampleCount === 1);
+      prev.pressureReducedLimit !== state.pressureReducedLimit;
     const periodicSummary = !abnormal && !transitioned && prev !== null && (
       (now - prev.at >= HEALTHY_MEMORY_SAMPLE_SUMMARY_INTERVAL_MS && state.suppressedHealthyMemorySamples > 0) ||
       state.suppressedHealthyMemorySamples >= HEALTHY_MEMORY_SAMPLE_SUMMARY_EVERY

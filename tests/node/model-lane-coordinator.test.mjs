@@ -1462,8 +1462,8 @@ test("healthy repeated memory samples are suppressed until state transition or p
     assert.equal(await lanes.sampleModelLaneMemoryForTests(parentLease.laneKey, 10_000), true);
   }
   const healthySamplesBeforeTransition = events.filter(e => e.event === "memory_pressure_sample");
-  // Expect at most 2: initial admission + first overlap sample; the remaining 8 overlap samples are suppressed.
-  assert.equal(healthySamplesBeforeTransition.length, 2);
+  // D-4: Only initial admission logs; all 10 healthy overlap samples remain suppressed until threshold/transition.
+  assert.equal(healthySamplesBeforeTransition.length, 1);
 
   // Pressure transition immediately logs with suppressedHealthySamples summary.
   fixture.state.level = "warning";
@@ -1473,7 +1473,7 @@ test("healthy repeated memory samples are suppressed until state transition or p
   const warningSample = events.filter(e => e.event === "memory_pressure_sample").at(-1);
   assert.equal(warningSample.data.pressureLevel, "warning");
   assert.equal(warningSample.data.action, "hold");
-  assert.equal(warningSample.data.suppressedHealthySamples, 8);
+  assert.equal(warningSample.data.suppressedHealthySamples, 9);
   assert.equal(warningSample.data.suppressedMinAvailableBytes, 28 * gib);
 
   // Recovery back to normal also logs immediately.

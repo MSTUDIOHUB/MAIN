@@ -1323,3 +1323,24 @@ test("repeated parent-evidence reuse closes observation loop for implement child
   });
   assert.match(allStagedPivot, /All assigned targets are already staged; return your concise final summary/);
 });
+
+test("D-3a: buildRuntimeV2SubagentReportRepairPrompt lists every uncited tagged finding with excerpt", () => {
+  const { buildRuntimeV2SubagentReportRepairPrompt } = loadWorkspaceTs("src/lib/runtime/subagentReport.ts");
+  const ownEvidence = [
+    { id: "child:1:E1", kind: "source", target: "src/PodcastStage.tsx", version: "sha256-" + "1".repeat(64) },
+  ];
+  const prompt = buildRuntimeV2SubagentReportRepairPrompt({
+    evidence: ownEvidence,
+    inheritedEvidence: [],
+    sourceEvidenceIds: new Set(["child:1:E1"]),
+    hasPreviousSummary: true,
+    previousSummary: [
+      "- [ADVISORY] src/PodcastStage.tsx:10 valid cited note",
+      "- [ADVISORY] missing path on second finding about glow animation",
+      "- [BLOCKING] missing path on third finding about speaker direction",
+    ].join("\n"),
+    rejectionReason: "RUNTIME_V2_SUBAGENT_REPORT_INVALID:finding_incomplete:1",
+  });
+  assert.match(prompt, /Uncited findings to fix: #2 \("\[ADVISORY\] missing path on second finding about glow animation"\), #3 \("\[BLOCKING\] missing path on third finding about speaker direction"\)/);
+  assert.match(prompt, /Keep each finding concise on a single line and omit uncited headings or wrap-up lines/);
+});

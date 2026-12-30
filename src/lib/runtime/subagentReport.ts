@@ -330,6 +330,7 @@ export function buildRuntimeV2SubagentReportRepairPrompt(input: {
   readonly inheritedEvidence: readonly RuntimeV2EvidenceReference[];
   readonly sourceEvidenceIds: ReadonlySet<string>;
   readonly hasPreviousSummary: boolean;
+  readonly previousSummary?: string;
   readonly rejectionReason?: string;
 }): string {
   // One usable reference per receipt. Preserve complete paths and IDs in
@@ -347,6 +348,29 @@ export function buildRuntimeV2SubagentReportRepairPrompt(input: {
     else add(ids, item.id);
   }
   for (const item of input.inheritedEvidence) add(ids, runtimeV2ParentEvidenceLabel(item.id));
+  const sourceEvidence = input.evidence.filter((item) => input.sourceEvidenceIds.has(item.id));
+  const uncitedItems: string[] = [];
+  if (input.previousSummary) {
+    const taggedLines = input.previousSummary
+      .split("\n")
+      .map((line) => line.replace(/^\s*(?:[-*]|\d+\.)\s*/, "").trim())
+      .filter((line) => /\[(?:BLOCKING|ADVISORY)\]/i.test(line));
+    taggedLines.forEach((line, index) => {
+      const sourceIds = citedSourceEvidenceIds({
+        summary: line,
+        evidence: input.evidence,
+        sourceEvidence,
+      });
+      const hasOwn = input.evidence.some((item) =>
+        sourceIds.has(item.id) || explicitlyReferencesEvidenceId(line, item.id));
+      const hasInherited = input.inheritedEvidence.some((item) =>
+        explicitlyReferencesEvidenceId(line, runtimeV2ParentEvidenceLabel(item.id)));
+      if (!hasOwn && !hasInherited && uncitedItems.length < 4) {
+        const excerpt = line.replace(/\s+/g, " ").slice(0, 90);
+        uncitedItems.push(`#${index + 1} ("${excerpt}${line.length > 90 ? "..." : ""}")`);
+      }
+    });
+  }
   const incomplete = input.rejectionReason?.match(/:finding_incomplete:(\d+)$/);
   const statusLine = input.hasPreviousSummary
     ? `Your previous final summary was rejected because ${incomplete ? "finding " + (Number(incomplete[1]) + 1) : "a finding"} did not cite retained evidence.`
@@ -355,10 +379,11 @@ export function buildRuntimeV2SubagentReportRepairPrompt(input: {
     ? "Preserve your findings and return your final summary without calling new tools."
     : "Return a concise final summary of your findings without calling new tools.";
   const citationLine = paths.size > 0
-    ? "Cite an exact workspace-relative path or evidence ID on each finding line. Repeat the full path on each line even for the same file. Omit headings."
-    : "Cite an exact evidence ID on each finding line.";
+    ? "Cite an exact workspace-relative path or evidence ID on each finding line. Repeat the full path on each line even for the same file. Keep each finding concise on a single line and omit uncited headings or wrap-up lines."
+    : "Cite an exact evidence ID on each finding line. Keep each finding concise on a single line and omit uncited headings or wrap-up lines.";
   return [
     `${statusLine} ${actionLine} ${citationLine}`,
+    uncitedItems.length > 0 ? `Uncited findings to fix: ${uncitedItems.join(", ")}` : "",
     input.inheritedEvidence.length
       ? "Check every [ADVISORY] and [BLOCKING] line. For inherited evidence copy the exact ID including the parent: prefix from parentEvidenceCatalog on that same line. A path alone is insufficient."
       : "",

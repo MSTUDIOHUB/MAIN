@@ -818,4 +818,16 @@ test("whole-task rollup aggregates deduplicated approvals, questions, plan appro
   assert.equal(partialCacheReport.tasks[0].usage.cachedInputTokens, null);
   assert.equal(partialCacheReport.tasks[0].usage.uncachedInputTokens, null);
   assert.equal(partialCacheReport.tasks[0].usage.cacheHitRate, null);
+
+  // D-2: client_stop settled request with null tokens marks outputComplete=false, outputTokens=null, and records stopReason.
+  const stoppedReport = analyzeAgentRuntimeEvents([
+    { event: "store.runtime_v2_execute_admitted", timestamp: "6000.000", payload: { turnId: "t-d2", runId: "r-d2", strategy: "execute" } },
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "6001.000", payload: { schemaVersion: 1, processId: "proc-d2", dispatchSequence: 1, turnId: "t-d2", runId: "r-d2", commandKey: "d2-1", lane: "main", dispatchedAt: 6001000, previousDispatchSequence: null, prefixChanges: [], estimatedInputTokens: 900, messageCount: 2, toolCount: 2 } },
+    { event: "store.runtime_v2_provider_context_audit_settled", timestamp: "6002.000", payload: { schemaVersion: 1, processId: "proc-d2", dispatchSequence: 1, turnId: "t-d2", runId: "r-d2", inputTokens: 900, cachedInputTokens: 600, outputTokens: 80, elapsedMs: 1000 } },
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "6003.000", payload: { schemaVersion: 1, processId: "proc-d2", dispatchSequence: 2, turnId: "t-d2", runId: "r-d2", commandKey: "d2-2", lane: "main", dispatchedAt: 6003000, previousDispatchSequence: 1, prefixChanges: [], estimatedInputTokens: 950, messageCount: 3, toolCount: 2 } },
+    { event: "store.runtime_v2_provider_context_audit_settled", timestamp: "6004.000", payload: { schemaVersion: 1, processId: "proc-d2", dispatchSequence: 2, turnId: "t-d2", runId: "r-d2", inputTokens: null, cachedInputTokens: null, outputTokens: null, stopReason: "reasoning_only_timeout", outcome: "client_stop", elapsedMs: 169000 } },
+  ]);
+  assert.equal(stoppedReport.tasks[0].usageCoverage.outputComplete, false);
+  assert.equal(stoppedReport.tasks[0].usage.outputTokens, null);
+  assert.deepEqual(stoppedReport.tasks[0].usageCoverage.incompleteUsageStopReasons, { reasoning_only_timeout: 1 });
 });

@@ -227,11 +227,18 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
     const started = finite(submittedAt) && targetEntries.length === 1 ? submittedAt : timeOf(admission);
     const startedFrom = finite(submittedAt) && targetEntries.length === 1 ? "submitted" : "run_admission";
     const usageRowsForRun = (runEvents) => {
+      const settled = uniqueCommandRecords(runEvents.filter(entry =>
+        entry.event.endsWith("_provider_context_audit_settled"))).map(entry => entry.payload);
       const wire = uniqueCommandRecords(runEvents.filter(entry =>
         /_(?:provider_wire_shape|plan_provider_response_shape)$/.test(entry.event)));
-      if (wire.length > 0) return wire.map(entry => entry.payload.providerUsage ?? entry.payload);
-      return uniqueCommandRecords(runEvents.filter(entry =>
-        entry.event.endsWith("_provider_context_audit_settled"))).map(entry => entry.payload);
+      if (wire.length > 0) {
+        const wireRows = wire.map(entry => entry.payload.providerUsage ?? entry.payload);
+        // Preserve client-stopped / incomplete audit settlements that never emitted a wire shape.
+        const incompleteSettled = settled.filter(row =>
+          !finite(row?.inputTokens) || !finite(row?.cachedInputTokens) || !finite(row?.outputTokens));
+        return incompleteSettled.length > 0 ? [...wireRows, ...incompleteSettled] : wireRows;
+      }
+      return settled;
     };
     const usage = summarizeBenchmarkUsage(usageRowsForRun(run));
     const official = summary?.payload;
@@ -276,6 +283,26 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
       row.cachedInputTokens <= row.inputTokens
     ).length;
     const outputCoveredRequests = allUsageRows.filter(row => finite(row?.outputTokens)).length;
+    const incompleteUsageStopReasons = {};
+    const recordIncompleteReason = (reason) => {
+      incompleteUsageStopReasons[reason] = (incompleteUsageStopReasons[reason] || 0) + 1;
+    };
+    for (const row of allUsageRows) {
+      const inputOk = finite(row?.inputTokens);
+      const cacheOk = inputOk && finite(row?.cachedInputTokens) && row.cachedInputTokens <= row.inputTokens;
+      const outputOk = finite(row?.outputTokens);
+      if (!inputOk || !cacheOk || !outputOk) {
+        const stopReason = typeof row?.stopReason === "string" && row.stopReason.trim()
+          ? row.stopReason.trim()
+          : "missing_usage";
+        recordIncompleteReason(stopReason);
+      }
+    }
+    if (allUsageRows.length < totalRequestsForCoverage) {
+      for (let i = 0; i < totalRequestsForCoverage - allUsageRows.length; i += 1) {
+        recordIncompleteReason("unsettled");
+      }
+    }
     const usageCoverage = {
       totalRequests: totalRequestsForCoverage,
       inputCoveredRequests,
@@ -287,6 +314,7 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
         inputCoveredRequests === totalRequestsForCoverage &&
         cachedCoveredRequests === totalRequestsForCoverage,
       outputComplete: totalRequestsForCoverage > 0 && outputCoveredRequests === totalRequestsForCoverage,
+      ...(Object.keys(incompleteUsageStopReasons).length > 0 ? { incompleteUsageStopReasons } : {}),
     };
     const taskUsage = childEntries.length === 0
       ? {

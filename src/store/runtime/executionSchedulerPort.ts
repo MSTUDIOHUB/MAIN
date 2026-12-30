@@ -41,7 +41,7 @@ import {
 import { runtimeV2ParentOverlapDiagnostics } from "./executionSubagentOverlap";
 import { directExecuteScopeForSubagent } from "./executionSubagentStaging";
 import type { RuntimeV2ChildResult } from "./executionTypes";
-import { ensureFreshModelLaneMemorySnapshot, promoteModelLaneSubagentDependency } from "../../lib/modelLaneCoordinator";
+import { ensureFreshModelLaneMemorySnapshot, getModelLaneMemoryHeadroomHold, promoteModelLaneSubagentDependency } from "../../lib/modelLaneCoordinator";
 import { canonicalJson } from "../../lib/canonicalJson";
 import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
@@ -131,12 +131,25 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
       const scheduledTask = command.payload.automaticTaskKey !== undefined;
       if (!scheduledTask && !automaticReview && command.payload.proactiveKey && !command.payload.toolCallId) return null;
       const taskCapacity = scheduledTask
-        ? (await ensureFreshModelLaneMemorySnapshot(input.get().config), admitTask(command)) : undefined;
+        ? await (async () => {
+            await ensureFreshModelLaneMemorySnapshot(input.get().config);
+            if (!command.payload.toolCallId && getModelLaneMemoryHeadroomHold(input.get().config)) {
+              rejectOptional(command, "memory_pressure_constrained");
+            }
+            return admitTask(command);
+          })()
+        : undefined;
       if (scheduledTask && !taskCapacity) rejectOptional(command, "automatic_task_unavailable");
       if (typeof command.payload.optionalDelegationRejected === "string") rejectOptional(command, command.payload.optionalDelegationRejected);
       assertRuntimeV2SubagentScheduleRunway(input, command);
       const automatic = automaticReview
-        ? (await ensureFreshModelLaneMemorySnapshot(input.get().config), automaticReviewAdmission(input, command))
+        ? await (async () => {
+            await ensureFreshModelLaneMemorySnapshot(input.get().config);
+            if (!command.payload.toolCallId && getModelLaneMemoryHeadroomHold(input.get().config)) {
+              rejectOptional(command, "memory_pressure_constrained");
+            }
+            return automaticReviewAdmission(input, command);
+          })()
         : undefined;
       if (automaticReview && !automatic) rejectOptional(command, "automatic_review_unavailable");
       const existingJobs = (aggregateForCurrentTurn(input)?.subagents || []).filter((job) =>

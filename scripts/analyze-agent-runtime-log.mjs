@@ -1524,8 +1524,22 @@ function buildTaskSummaries(runs, turnScopedInterventions = new Map()) {
     };
     const runHasCompleteOutput = (run) => {
       const audit = run.contextAudit;
-      return Boolean(audit && Number.isFinite(audit.outputTokens));
+      if (!audit || !Number.isFinite(audit.outputTokens)) return false;
+      if (Number.isFinite(audit.requests) && audit.requests > 0 && Number.isFinite(audit.reportedOutputRequests)) {
+        return audit.reportedOutputRequests === audit.requests;
+      }
+      return true;
     };
+    const incompleteUsageStopReasons = {};
+    for (const run of requestRuns) {
+      const reasons = run.contextAudit?.incompleteUsageStopReasons;
+      if (!reasons || typeof reasons !== "object") continue;
+      for (const [reason, count] of Object.entries(reasons)) {
+        if (Number.isFinite(count) && count > 0) {
+          incompleteUsageStopReasons[reason] = (incompleteUsageStopReasons[reason] || 0) + count;
+        }
+      }
+    }
     const inputCoveredRuns = requestRuns.filter(runHasCompleteInput).length;
     const cachedCoveredRuns = requestRuns.filter(runHasCompleteCache).length;
     const outputCoveredRuns = requestRuns.filter(runHasCompleteOutput).length;
@@ -1540,6 +1554,7 @@ function buildTaskSummaries(runs, turnScopedInterventions = new Map()) {
         inputCoveredRuns === requestRuns.length &&
         cachedCoveredRuns === requestRuns.length,
       outputComplete: requestRuns.length > 0 && outputCoveredRuns === requestRuns.length,
+      ...(Object.keys(incompleteUsageStopReasons).length > 0 ? { incompleteUsageStopReasons } : {}),
     };
     const inputTokens = usageCoverage.inputComplete
       ? sumNullableMetric(requestRuns.map((run) => run.contextAudit?.inputTokens))

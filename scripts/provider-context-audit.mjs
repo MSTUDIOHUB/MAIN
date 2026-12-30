@@ -129,6 +129,7 @@ function summarizeRun(rows) {
       }),
       messageCount: row.messageCount, toolCount: row.toolCount, mcpSchemaCount: row.mcpSchemaCount,
       mcpSchemasWithoutCall: row.mcpSchemasWithoutCall, estimatedMcpTokensWithoutCall: row.estimatedMcpTokensWithoutCall,
+      stopReason: row.stopReason ?? null, outcome: row.outcome ?? null,
       prefixChanges, cacheCliff, cacheComparability: configurationChanged ? "configuration_changed" : comparable ? "same_configuration" : "unknown",
     };
   });
@@ -139,11 +140,20 @@ function summarizeRun(rows) {
     const total = sumKnown(measured.map(step => step.estimatedInputTokens));
     return [section, { estimatedTokens: tokens, estimatedInputShare: total > 0 ? tokens / total : null, requests: measured.length }];
   }));
+  const incompleteUsageStopReasons = {};
+  for (const step of steps) {
+    if (step.inputTokens === null || step.cachedInputTokens === null || step.outputTokens === null) {
+      const reason = step.stopReason || (step.settled ? "missing_usage" : "unsettled");
+      incompleteUsageStopReasons[reason] = (incompleteUsageStopReasons[reason] || 0) + 1;
+    }
+  }
   return {
     parentRunId: rows.find(row => row.parentRunId)?.parentRunId ?? null,
     requests: steps.length,
     reportedInputRequests: steps.filter(step => step.inputTokens !== null).length,
     reportedCacheRequests: steps.filter(step => step.cachedInputTokens !== null).length,
+    reportedOutputRequests: steps.filter(step => step.outputTokens !== null).length,
+    incompleteUsageStopReasons,
     inputTokens: sumKnown(steps.map(step => step.inputTokens)),
     cachedInputTokens: sumKnown(steps.map(step => step.cachedInputTokens)),
     uncachedInputTokens: sumKnown(steps.map(step => step.uncachedInputTokens)),
@@ -206,6 +216,8 @@ export function analyzeProviderContextAudit(events, logText) {
       messageCount: count(p.messageCount), toolCount: count(p.toolCount), mcpSchemaCount: count(p.mcpSchemaCount),
       mcpSchemasWithoutCall: count(settlement?.mcpSchemasWithoutCall), estimatedMcpTokensWithoutCall: count(settlement?.estimatedMcpTokensWithoutCall),
       settled: !!settlement,
+      outcome: typeof settlement?.outcome === "string" && settlement.outcome.trim() ? settlement.outcome.trim() : null,
+      stopReason: typeof settlement?.stopReason === "string" && settlement.stopReason.trim() ? settlement.stopReason.trim() : null,
       previousDispatchSequence: count(p.previousDispatchSequence),
       prefixChanges: changes, disposition, attempt, historyChange: p.historyChange,
       timing: { ...Object.fromEntries(timingFields.map(field => [field, count(settlement?.[field])])),

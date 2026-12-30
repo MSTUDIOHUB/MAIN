@@ -1137,6 +1137,7 @@ test("B-2: automatic read-only explore skips absent new-file targets while keepi
     "./executionAggregate": { aggregateForCurrentTurn: f.state, approvedPlanForCurrentTurn: () => null },
     "../../lib/modelLaneCoordinator": {
       ensureFreshModelLaneMemorySnapshot: async () => {},
+      getModelLaneMemoryHeadroomHold: () => null,
       promoteModelLaneSubagentDependency: () => {},
     },
   });
@@ -1231,4 +1232,97 @@ test("B-3: automatic direct review omits full user prompt duplicate and capsule 
   const parsed = JSON.parse(context);
   assert.equal(parsed.userObjective, longObjective);
   assert.deepEqual(parsed.acceptanceCriteria, [{ id: "criterion-user-objective", sameAsUserObjective: true }]);
+});
+
+test("D-3b: scheduler skips optional automatic task cleanly when local memory headroom is constrained", async () => {
+  const f = fixture([
+    { id: "t1", kind: "inspect", title: "Inspect references", targets: ["src/index.tsx"], status: "completed" },
+    task("t2", "src/owner.ts"),
+    task("t3", "src/helper.ts"),
+  ]);
+  const command = f.decide(3);
+  assert.equal(command.kind, "schedule_subagents");
+  f.schedule(command);
+  const logs = [];
+  const scoped = createTsModuleLoader({
+    "./executionAggregate": { aggregateForCurrentTurn: f.state, approvedPlanForCurrentTurn: () => null },
+    "../../lib/modelLaneCoordinator": {
+      ensureFreshModelLaneMemorySnapshot: async () => {},
+      getModelLaneMemoryHeadroomHold: () => "memory_reserve",
+      promoteModelLaneSubagentDependency: () => {},
+    },
+  });
+  const { createRuntimeV2SchedulerPort } = scoped("src/store/runtime/executionSchedulerPort.ts");
+  const scheduler = createRuntimeV2SchedulerPort({
+    get: () => ({
+      config: {
+        activeProfile: "local",
+        local: { provider: "omlx", model: "fixture", endpoint: "http://127.0.0.1:8000/v1" },
+        preferSubagents: true,
+        subagentParallelRequests: 3,
+        subagentMaxActive: 3,
+      },
+    }),
+    context: {
+      runWorkspace: turn.workspaceKey,
+      turnInputContextSignals: { subagentPreference: "preferred" },
+    },
+    live: { messages: [], childRuns: new Map(), childWriteScopes: new Map(), childTelemetry: new Map(), childAbortControllers: new Map() },
+    now: () => 10_000,
+    nextId: (scope) => `${scope}:1`,
+    logStoreEvent: (name, payload) => logs.push({ name, payload }),
+  });
+  await assert.rejects(
+    scheduler.prepareSchedule({ run, command, signal: new AbortController().signal }),
+    /memory headroom is constrained/,
+  );
+  assert.ok(logs.some(entry => entry.name === "runtime_v2_subagent_schedule_rejected" && entry.payload.reason === "memory_pressure_constrained"));
+});
+
+test("D-3c: abortStaleAutomaticReviewsForMutations aborts only matching in-flight automatic read-only reviews", () => {
+  const { abortStaleAutomaticReviewsForMutations } = load("src/store/runtime/executionToolPort.ts");
+  const configAbort = new AbortController();
+  const mainAbort = new AbortController();
+  const manualAbort = new AbortController();
+  const logs = [];
+  const f = fixture([]);
+  const state = {
+    ...f.state(),
+    subagents: [
+      { id: "rev-config", parentRunId: run.runId, status: "running", taskKind: "review", accessMode: "read", proactiveKey: "pk-1", allowedPaths: ["src/config.ts"] },
+      { id: "rev-main", parentRunId: run.runId, status: "running", taskKind: "review", accessMode: "read", proactiveKey: "pk-2", allowedPaths: ["src/Main.tsx"] },
+      { id: "rev-manual", parentRunId: run.runId, status: "running", taskKind: "review", accessMode: "read", allowedPaths: ["src/config.ts"] },
+    ],
+  };
+  const aborted = abortStaleAutomaticReviewsForMutations({
+    input: {
+      get: () => ({
+        runtimeV2Checkpoints: {
+          [turn.turnId]: runtime.createRuntimeV2Checkpoint({
+            revision: state.nextSequence,
+            aggregate: state,
+            updatedAt: Date.now(),
+          }),
+        },
+      }),
+      context: { runWorkspace: turn.workspaceKey, turnId: turn.turnId, currentRunId: run.runId },
+      live: {
+        childAbortControllers: new Map([
+          ["rev-config", configAbort],
+          ["rev-main", mainAbort],
+          ["rev-manual", manualAbort],
+        ]),
+      },
+      logStoreEvent: (name, payload) => logs.push({ name, payload }),
+    },
+    parentRunId: run.runId,
+    turnId: turn.turnId,
+    mutatedPaths: ["src/config.ts"],
+  });
+  assert.deepEqual(aborted, ["rev-config"]);
+  assert.equal(configAbort.signal.aborted, true);
+  assert.equal(configAbort.signal.reason, "stale_review_target_mutated");
+  assert.equal(mainAbort.signal.aborted, false);
+  assert.equal(manualAbort.signal.aborted, false);
+  assert.ok(logs.some(entry => entry.name === "runtime_v2_subagent_stale_review_aborted" && entry.payload.jobId === "rev-config"));
 });

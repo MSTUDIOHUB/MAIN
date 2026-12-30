@@ -31,6 +31,7 @@ import {
   type ToolPort,
   type RuntimeV2EventDraft,
 } from "../../lib/runtime";
+import { sameRuntimeV2File } from "../../lib/runtime/fileIdentity";
 import { executeResolveReviewFindingReceiptJson } from "./executionPlanAuthorization";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, isMainSelfControlToolName, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL, UNITY_GAME_VIEW_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime/workspaceReadPolicy";
 import { enableRuntimeV2UnityOfficialMcp, recoverRuntimeV2UnityConsole, runtimeV2WorkspaceMcpSnapshot, runtimeV2ConnectorForCall } from "./executionUnityOfficialMcp";
@@ -72,6 +73,42 @@ import { getValidationVisualSourceByTool } from "../../lib/validationVisual";
 import { captureRuntimeV2CommandVisuals, captureRuntimeV2ValidationVisual } from "./executionValidationVisual";
 import { runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
+
+/** Abort in-flight automatic read-only reviews whose target file was just
+ * mutated by the parent so the child does not waste tokens on a stale version. */
+export function abortStaleAutomaticReviewsForMutations(params: {
+  readonly input: RuntimeV2ExecutionPortsInput;
+  readonly parentRunId: string;
+  readonly turnId: string;
+  readonly mutatedPaths: readonly string[];
+}): string[] {
+  const { input, parentRunId, turnId, mutatedPaths } = params;
+  if (!mutatedPaths.length) return [];
+  const aggregate = aggregateForCurrentTurn(input);
+  const workspace = input.context.runWorkspace || aggregate?.turn.workspaceKey || "";
+  if (!aggregate?.subagents?.length || !workspace) return [];
+  const aborted: string[] = [];
+  for (const job of aggregate.subagents) {
+    if (job.parentRunId !== parentRunId) continue;
+    if (job.status !== "queued" && job.status !== "running") continue;
+    if (job.taskKind !== "review" || job.accessMode !== "read" || !job.proactiveKey) continue;
+    const touchesMutated = job.allowedPaths.some((allowed) =>
+      mutatedPaths.some((mutated) => sameRuntimeV2File(allowed, mutated, workspace)),
+    );
+    if (!touchesMutated) continue;
+    const controller = input.live.childAbortControllers.get(job.id);
+    if (!controller || controller.signal.aborted) continue;
+    controller.abort("stale_review_target_mutated");
+    aborted.push(job.id);
+    input.logStoreEvent("runtime_v2_subagent_stale_review_aborted", {
+      turnId,
+      runId: parentRunId,
+      jobId: job.id,
+      mutatedPaths: [...mutatedPaths],
+    });
+  }
+  return aborted;
+}
 import { executeRuntimeV2UnityTool } from "./executionUnityRepair";
 import { ASK_USER_QUESTIONS, settleExecutionQuestion } from "./executionQuestionControl";
 import { boundRuntimeV2UnityPlayMode, executeManagedUnityPlayMode, rejectedUnityPlayModeBinding, unityPlayModeConsoleFailure } from "./executionUnityPlayMode";
@@ -516,6 +553,17 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
           ? completion.evidence.map(({ kind, target, version }) => ({ kind, target, version }))
           : [];
         const mutationCommitted = effectCommitted && effectKind === "workspace_change";
+        if (mutationCommitted && completion.type === "tool.completed") {
+          const mutatedPaths = completion.evidence
+            .filter((item) => item.kind === "mutation" && item.target)
+            .map((item) => item.target);
+          abortStaleAutomaticReviewsForMutations({
+            input,
+            parentRunId: command.run.runId,
+            turnId: command.run.turnId,
+            mutatedPaths,
+          });
+        }
         const validationPassed = completion.type === "validation.completed" ? completion.passed : null;
         const executionContractRevision = recordedContract?.receipt.revision ?? null;
         input.logStoreEvent("runtime_v2_tool_execution_completed", {

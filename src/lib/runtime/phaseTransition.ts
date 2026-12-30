@@ -205,7 +205,8 @@ export function decideRuntimeV2ExecutePhaseTransition(
       return { from: "validating", to: "acting", reason: "checklist_targets_pending" };
     }
     if (validation && !validation.passed &&
-        (validation.failureKind !== "not_executed" || !deriveRuntimeV2ExecutionContract(state))) {
+        (validation.failureKind !== "not_executed" || !deriveRuntimeV2ExecutionContract(state)) &&
+        !(state.strategy === "execute" && !state.workPlan && runtimeV2DirectExecuteReadyForConclusion(state))) {
       return {
         from: "validating",
         to: "acting",

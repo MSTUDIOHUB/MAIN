@@ -19,6 +19,7 @@ import { deriveRuntimeV2ExecutionContract, RUNTIME_V2_FILE_ASSERTION_TOOL_NAME, 
 import { getShellToolCwd } from "../toolExecutionContract";
 import { analyzeValidationCommand, checkedSourceFiles, unityValidationInvocations } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { validationRunnerUnavailable } from "./validationRunnerUnavailable";
 import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
 import { hasPendingRuntimeV2ImplementationTasks, latestTurnTaskReceipt, pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { sameRuntimeV2File } from "./fileIdentity";
@@ -254,6 +255,18 @@ function validationAuthorityWasAdmitted(
 
 const validationCommands = new WeakMap<TurnAggregateV1, ReturnType<typeof scheduledCommandsByKey>>();
 
+function isValidationRunnerUnavailableAttempt(
+  state: TurnAggregateV1,
+  event: Extract<RuntimeV2Event, { type: "validation.completed" }>,
+): boolean {
+  if (event.failureKind !== "execution_failed") return false;
+  const commands = validationCommands.get(state) ?? scheduledCommandsByKey(state);
+  validationCommands.set(state, commands);
+  const args = commands.get(event.idempotencyKey)?.payload.arguments as Record<string, unknown> | undefined;
+  const command = typeof args?.command === "string" ? args.command.trim() : "";
+  return validationRunnerUnavailable(event.presentation?.message || "", command);
+}
+
 /** A validator's authority defines an upper bound. Its actual checked
  * inputs and any observed manifest scope may only narrow that set. */
 export function checkedMutationTargets(state: TurnAggregateV1,
@@ -320,7 +333,9 @@ export function currentDirectExecuteValidationPasses(
   );
   if (
     validations.some((event) =>
-      event.sequence > latestPassSequence && !event.passed
+      event.sequence > latestPassSequence &&
+      !event.passed &&
+      !isValidationRunnerUnavailableAttempt(state, event)
     )
   ) {
     return [];

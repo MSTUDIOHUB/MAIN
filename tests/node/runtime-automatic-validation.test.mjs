@@ -1330,3 +1330,40 @@ test("executionRecoveryContext surfaces bounded replayedTargets on reframe/alter
     assert.doesNotMatch(context, /SECRET_FILE_BODY/);
   }
 });
+
+test("D-1: validationRunnerUnavailable does not revoke an already-passing boundary or bounce validating->acting", () => {
+  const f = fixture();
+  f.edit("packages/video-template/src/a.ts", hash("1"));
+  f.request("run_command", { command: "node --test packages/video-template/test/", cwd: "." });
+  const prePassFail = f.next();
+  assert.equal(prePassFail.kind, "execute_validation");
+  f.validate(prePassFail, false, "exitCode: 1\nnode:internal/modules/cjs/loader:1478\nError: Cannot find module '/sandbox/packages/video-template/test'");
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false, "no valid pass yet must remain blocked");
+  const preCorr = deriveRuntimeV2ValidationCorrectionWindow(f.state);
+  assert.equal(preCorr.active, true);
+  assert.equal(preCorr.validationCommandUnavailable, true);
+
+  f.request("run_command", { command: "pnpm --filter @podcraft/video-template typecheck", cwd: "." });
+  const passCmd = f.next();
+  f.validate(passCmd, true, "exitCode: 0");
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+
+  // A subsequent Node 26 directory-as-module failure must not revoke the valid pass or bounce phase.
+  f.request("run_command", { command: "node --test packages/video-template/test", cwd: "." });
+  const postPassUnavail = f.next();
+  f.validate(postPassUnavail, false, "exitCode: 1\nnode:internal/modules/cjs/loader:1478\nError: Cannot find module '/sandbox/packages/video-template/test'");
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+  assert.equal(deriveRuntimeV2ValidationCorrectionWindow(f.state).active, false);
+  assert.equal(runtime.decideRuntimeV2ExecutePhaseTransition(f.state, { isMutationToolName: name => name === "write_file" }), null);
+
+  // A genuine test failure after the pass MUST still revoke readiness.
+  f.request("run_command", { command: "pnpm --filter @podcraft/video-template test", cwd: "." });
+  const realFail = f.next();
+  f.validate(realFail, false, "exitCode: 1\nAssertionError: expected 1 === 2");
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  assert.equal(deriveRuntimeV2ValidationCorrectionWindow(f.state).active, true);
+});

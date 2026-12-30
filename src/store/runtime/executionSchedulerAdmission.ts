@@ -58,6 +58,8 @@ export function optionalDelegationFeedback(reason: string, rejectedPlanOffer: bo
       return "The assignment is no longer ready. Continue the parent task with current permissions and evidence.";
     case "explore_targets_absent":
       return "The target paths do not exist on disk yet, so read-only exploration was skipped. Create or modify them directly or via an authorized implementation contract.";
+    case "memory_pressure_constrained":
+      return "Local memory headroom is constrained, so this optional child task was skipped to keep the parent run responsive. Continue the parent task directly.";
     case "proposal_scope_mismatch":
       if (rejectedPlanOffer) return "The requested paths, task kind or evidence did not match an offered planning scope. Continue the parent task directly and use authorized reads for any missing facts.";
       return "No child started. Match one current suggestion's task_kind, required_paths and evidence_refs exactly. Omit allowed_paths or include all required_paths within that suggestion. You can continue directly.";

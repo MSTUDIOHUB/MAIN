@@ -305,4 +305,21 @@ test("summarizeMainBenchmark counts deduplicated interventions and summarizeTask
   const partialEval = summarizeTaskEvaluation(partialReport, { label: "partial", acceptance: true, scopeOk: true });
   assert.equal(partialEval.usage.cacheHitRate, null);
   assert.equal(partialEval.usage.cachedInputTokens, null);
+
+  // D-2: client_stop settled audit missing usage reports outputComplete=false and incompleteUsageStopReasons.
+  const stoppedEvents = [
+    [3000, "execute_admitted", { turnId: "t-d2", runId: "r-d2" }],
+    [3001, "provider_request_opened", { turnId: "t-d2", runId: "r-d2", commandKey: "p1" }],
+    [3002, "provider_context_audit_settled", { turnId: "t-d2", runId: "r-d2", commandKey: "p1", inputTokens: 800, cachedInputTokens: 500, outputTokens: 40 }],
+    [3003, "provider_request_opened", { turnId: "t-d2", runId: "r-d2", commandKey: "p2" }],
+    [3004, "provider_context_audit_settled", { turnId: "t-d2", runId: "r-d2", commandKey: "p2", inputTokens: null, cachedInputTokens: null, outputTokens: null, stopReason: "reasoning_only_timeout" }],
+    [3005, "projection_published", { turnId: "t-d2", runId: "r-d2", audience: "final", resultKind: "success" }],
+  ].map(([timestamp, event, payload]) => ({ timestamp: String(timestamp), event: `store.runtime_v2_${event}`, payload }));
+  const [stoppedReport] = summarizeMainBenchmark(stoppedEvents, { runId: "r-d2", submittedAt: 3_000_000 });
+  assert.equal(stoppedReport.usageCoverage.outputComplete, false);
+  assert.equal(stoppedReport.task.usage.outputTokens, null);
+  assert.deepEqual(stoppedReport.usageCoverage.incompleteUsageStopReasons, { reasoning_only_timeout: 1 });
+  const stoppedEval = summarizeTaskEvaluation(stoppedReport, { label: "stopped", acceptance: true, scopeOk: true });
+  assert.equal(stoppedEval.usage.outputTokens, null);
+  assert.deepEqual(stoppedEval.usageCoverage.incompleteUsageStopReasons, { reasoning_only_timeout: 1 });
 });

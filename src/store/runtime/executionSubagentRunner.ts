@@ -379,6 +379,7 @@ async function runRuntimeV2Child(input: {
                 inheritedEvidence,
                 sourceEvidenceIds,
                 hasPreviousSummary: Boolean(summary.trim()),
+                previousSummary: summary,
                 rejectionReason: reason,
               }),
             });
