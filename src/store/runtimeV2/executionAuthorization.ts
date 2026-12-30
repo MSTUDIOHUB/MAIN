@@ -27,6 +27,7 @@ import {
 } from "../../lib/runtime-v2";
 import {
   ENABLE_UNITY_OFFICIAL_MCP_TOOL, CREATE_SKILL_TOOL_NAME,
+  CREATE_ARTIFACT_TOOL_NAME, supportsChatArtifact,
   isRuntimeV2ReadOnlyToolName,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { aggregateForCurrentTurn } from "./executionAggregate";
@@ -108,6 +109,15 @@ export function validateToolAgainstPhaseAndPlan(input: {
     authorization,
     input.toolName,
   );
+  const requirement = aggregate?.objective.completionRequirement;
+  if ((requirement?.kind === "requested_operation" && requirement.channel === "artifact" &&
+      (catalogSource !== "built_in" || !supportsChatArtifact(input.toolName))) ||
+      (input.toolName === CREATE_ARTIFACT_TOOL_NAME && (catalogSource !== "built_in" ||
+        aggregate?.strategy !== "execute" || aggregate.workPlan || aggregate.sealedWorkPlan ||
+        input.command.kind !== "execute_tool" || (requirement && "investigationOnly" in requirement && requirement.investigationOnly)))) {
+    return { allowed: false, reason: "Conversation attachments are local data only. They cannot perform workspace or external operations.",
+      failureKind: "not_authorized", reasonCode: "chat_artifact_scope" };
+  }
   const catalogRisk = runtimeV2ToolRiskForCall(
     authorization,
     input.toolName,

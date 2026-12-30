@@ -3,7 +3,15 @@ import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { SubagentCapacityPolicy, SubagentDelegationPreference } from "../subagents";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2SubagentJob } from "./contracts";
-import { deriveRuntimeV2ExecutionContract, normalizeContractTarget } from "./executionContract";
+import {
+  RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
+  deriveRuntimeV2ExecutionContract,
+  normalizeContractTarget,
+  parseRuntimeV2ExecutionContractArguments,
+  scheduledCommandsByKey,
+  versionedSourceEvidenceBefore,
+} from "./executionContract";
+import { sameRuntimeV2File } from "./fileIdentity";
 import { executionDeliveryProgress } from "./executionDeliveryProgress";
 import { directInterimCheckMutation } from "./executeEvidence";
 import { runtimeV2PendingGuidance } from "./guidance";
@@ -48,6 +56,98 @@ const open = (task: RuntimeV2TurnTaskItem) =>
   ["pending", "in_progress", "partial", "needs_attention"].includes(task.status);
 const distinct = (paths: readonly string[]) => [...new Set(paths)].sort();
 
+function hasMultipleDisjointScopes(groups: readonly (readonly string[])[]): boolean {
+  for (let i = 0; i < groups.length; i++) {
+    const left = groups[i]!;
+    if (!left.length) continue;
+    for (let j = i + 1; j < groups.length; j++) {
+      const right = groups[j]!;
+      if (right.length && separate(left, right)) return true;
+    }
+  }
+  return false;
+}
+
+export interface RuntimeV2RejectedExecutionContract {
+  readonly rejectedSequence: number;
+  readonly multiScope: boolean;
+  readonly unreadTargets: readonly string[];
+  readonly isImmediateFailure: boolean;
+}
+
+/**
+ * Derive structured recovery state from the latest invalid direct-execute
+ * contract submission in the current run since the last user guidance.
+ */
+export function latestRejectedExecutionContract(
+  state: TurnAggregateV1,
+): RuntimeV2RejectedExecutionContract | null {
+  const run = state.run?.identity;
+  if (!run || state.run?.status !== "running" || state.strategy !== "execute" ||
+      state.objective.completionRequirement?.kind !== "workspace_change" ||
+      state.workPlan || state.sealedWorkPlan ||
+      deriveRuntimeV2ExecutionContract(state) ||
+      runtimeV2DeliveredWorkspacePaths(state).length > 0) {
+    return null;
+  }
+  const commands = scheduledCommandsByKey(state);
+  let rejectedEvent: Extract<TurnAggregateV1["events"][number], { type: "tool.completed" }> | null = null;
+  let rejectedArgs: Readonly<Record<string, unknown>> | null = null;
+  for (let i = state.events.length - 1; i >= 0; i--) {
+    const event = state.events[i]!;
+    if (event.type === "guidance.admitted" && isSameCanonicalRunIdentity(event.run, run)) break;
+    if (event.type !== "tool.completed" || !isSameCanonicalRunIdentity(event.run, run)) continue;
+    if (event.failureReasonCode !== "execution_contract_invalid") continue;
+    const command = commands.get(event.idempotencyKey);
+    if (command?.payload.toolName !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) continue;
+    const rawArgs = command.payload.arguments;
+    rejectedEvent = event;
+    rejectedArgs = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+      ? rawArgs as Readonly<Record<string, unknown>>
+      : {};
+    break;
+  }
+  if (!rejectedEvent || !rejectedArgs) return null;
+
+  const parsed = parseRuntimeV2ExecutionContractArguments(rejectedArgs);
+  const contractGroups = parsed.changes
+    .filter(change => change.operation !== "preserve")
+    .map(change => distinct(change.targets.map(target => normalizeContractTarget(target)).filter(Boolean)))
+    .filter(group => group.length > 0);
+  const list = latestTurnTaskReceipt(state);
+  const checklistGroups = list && isSameCanonicalRunIdentity(list.event.run, run)
+    ? list.tasks
+        .filter(task => task.kind === "change" && open(task) && !task.command && !task.evidenceIds)
+        .map(task => distinct((task.targets ?? []).map(target => normalizeContractTarget(target)).filter(Boolean)))
+        .filter(group => group.length > 0)
+    : [];
+  const multiScope = hasMultipleDisjointScopes(contractGroups) || hasMultipleDisjointScopes(checklistGroups);
+
+  const sourceEvidence = versionedSourceEvidenceBefore(state);
+  const unreadTargets = distinct(
+    parsed.changes
+      .filter(change => change.operation !== "create")
+      .flatMap(change => change.targets.map(target => normalizeContractTarget(target)).filter(Boolean))
+      .filter(target => !sourceEvidence.some(evidence =>
+        sameRuntimeV2File(evidence.target, target, state.turn.workspaceKey),
+      )),
+  );
+
+  const isImmediateFailure = !state.events.some(event =>
+    event.sequence > rejectedEvent.sequence &&
+    "run" in event &&
+    isSameCanonicalRunIdentity(event.run, run) &&
+    (event.type === "tool.completed" || event.type === "validation.completed" || event.type === "guidance.admitted"),
+  );
+
+  return {
+    rejectedSequence: rejectedEvent.sequence,
+    multiScope,
+    unreadTargets,
+    isImmediateFailure,
+  };
+}
+
 /** A source map and a ready checklist answer different questions. Consuming
  * the first hint must not suppress the second, or require launching a reader.
  * Further reads and rewrites of the same checklist do not re-arm either. */
@@ -58,6 +158,18 @@ export function implementationScopeGuidance(state: TurnAggregateV1, capacity: nu
   const window = automaticRun(state, capacity);
   if (!window || window.active.some(job => job.accessMode === "write") ||
       deriveRuntimeV2ExecutionContract(state) || runtimeV2DeliveredWorkspacePaths(state).length) return;
+  const rejected = latestRejectedExecutionContract(state);
+  if (rejected) {
+    if (!rejected.multiScope || rejected.unreadTargets.length > 0) return;
+    for (let i = state.events.length - 1; i >= 0; i--) {
+      const event = state.events[i]!;
+      if (event.type === "guidance.admitted" && isSameCanonicalRunIdentity(event.run, window.run)) break;
+      if (event.type !== "command.scheduled" || event.command.kind !== "request_model" ||
+          !isSameCanonicalRunIdentity(event.command.run, window.run)) continue;
+      if (event.command.payload.implementationScopeStage === "contract_retry") return;
+    }
+    return "contract_retry";
+  }
   const list = latestTurnTaskReceipt(state);
   const stage = list ? "checklist" : "sources";
   for (let i = state.events.length - 1; i >= 0; i--) {

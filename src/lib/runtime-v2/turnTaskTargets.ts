@@ -29,15 +29,37 @@ function buildSourceIndex(state: TurnAggregateV1) {
   // Narrower than historical inspection coverage. Only the current attempt's
   // own, still current file reads can supply evidence for a subagent.
   const currentRunReads = new Set<string>();
+  // A handed-off, versioned file window counts towards a named inspection.
+  // Keep it out of parent source coverage, no_change, leases and redispatch.
+  const reportedReads = new Map<string, string>();
+  const deliveries = new Map<string, readonly string[]>();
+  if (state.run && state.subagents?.length) {
+    for (const event of state.events) {
+      if (event.type === "subagent.handoff_delivered" && isSameCanonicalRunIdentity(event.run, state.run.identity)) {
+        deliveries.set(event.jobId, event.evidenceIds);
+      }
+    }
+  }
   const writes = new Set(runtimeV2WorkspaceChangeReceipts(state));
   const observe = (target: string, version: string | null) => {
     const path = identity(target, workspace);
+    if (path && reportedReads.get(path) !== comparableMutationVersion(version)) reportedReads.delete(path);
     if (path && currentReads.get(path) !== comparableMutationVersion(version)) {
       currentReads.delete(path);
       currentRunReads.delete(path);
     }
   };
   for (const event of state.events) {
+    if (event.type === "subagent.completed" && event.status === "completed" && state.run &&
+        isSameCanonicalRunIdentity(event.run, state.run.identity) && deliveries.has(event.jobId)) {
+      const ids = deliveries.get(event.jobId)!;
+      for (const item of event.evidence) {
+        if (item.kind !== "subagent" || !ids.includes(item.id) || !isRuntimeV2FileVersion(item.childReadVersion ?? null)) continue;
+        const path = identity(item.target, workspace);
+        const version = comparableMutationVersion(item.childReadVersion);
+        if (path && version && version !== "deleted") reportedReads.set(path, version);
+      }
+    }
     if (event.type === "observation.recorded" && event.evidence.kind === "source" &&
         isRuntimeV2FileVersion(event.evidence.version)) observe(event.evidence.target, event.evidence.version);
     if ((event.type === "tool.completed" || event.type === "subagent.completed") && writes.has(event)) {
@@ -81,7 +103,7 @@ function buildSourceIndex(state: TurnAggregateV1) {
       directories.set(prefix, (directories.get(prefix) || 0) + 1);
     }
   }
-  return { sources, currentReads, currentRunReads, directories, readCalls };
+  return { sources, currentReads, currentRunReads, reportedReads, directories, readCalls };
 }
 
 export type TaskSourceIndex = ReturnType<typeof taskSourceIndex>;
@@ -92,9 +114,10 @@ export function inspectionCoverage(task: RuntimeV2TurnTaskItem, index: TaskSourc
     if (index.directories.has(path) && !index.sources.has(path)) scopes.add(path);
     else fileTargets.add(path);
   }
-  const unread = [...fileTargets].filter(path => !index.sources.has(path));
+  const inspected = (path: string) => index.sources.has(path) || index.reportedReads.has(path);
+  const unread = [...fileTargets].filter(path => !inspected(path));
   const openScopes: string[] = [];
-  const inspectedFiles = new Set([...fileTargets].filter(path => index.sources.has(path)));
+  const inspectedFiles = new Set([...fileTargets].filter(inspected));
   for (const path of scopes) {
     const prefix = path + "/";
     // A finite scope is the named files in that directory. An open scope

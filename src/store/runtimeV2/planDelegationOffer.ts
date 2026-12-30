@@ -31,6 +31,11 @@ export function planDelegationOffer(
   const spawnAllowed = !rejected && runtimeV2CanAdvertiseSubagentSpawn({ ...collaboration, delegationHints: hints });
   const scopes = delegationScopeArguments(hints);
   const guidance = !spawnAllowed ? "" : [
+    collaboration.collaborationPreferred === true && collaboration.modelDelegationAllowed === true &&
+      !collaboration.schedulingExplained && !collaboration.settledSubagentCount &&
+      !(Array.isArray(collaboration.activeSubagents) && collaboration.activeSubagents.length)
+      ? "Proactively delegate independent read-only research with spawn_subagent now when useful. Keep the critical planning question local."
+      : "",
     scopes.length ? `Optional planning scopes for spawn_subagent: ${JSON.stringify(scopes)}. To select a suggestion, use its task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work within the listed scope.` : "",
     collaboration.modelDelegationAllowed === true
       ? "You may also propose your own read-only investigation before reading the files yourself. Use narrow workspace-relative required_paths and omit evidence_refs for a fresh investigation."

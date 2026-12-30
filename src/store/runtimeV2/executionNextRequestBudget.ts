@@ -1,3 +1,4 @@
+import { buildCommentaryLanguageAnchor } from "../../lib/languageContract";
 import { executionRecoveryContext } from "./executionRecoveryContext";
 import { projectProviderToolPrefix } from "./providerToolPrefix";
 import { runtimeV2CommandTaskReadyForConclusion } from "../../lib/runtime-v2/completion";
@@ -95,6 +96,7 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly structuredActionRequired: boolean;
   readonly textEnvelope?: boolean;
   readonly phaseLanguage: "zh" | "en";
+  readonly commentaryLanguageReminder?: boolean;
   readonly gameViewInstruction: () => string;
   readonly canReportValidation?: boolean;
   readonly canReportPartial?: boolean;
@@ -331,7 +333,78 @@ export function prepareRuntimeV2DecisionInstruction(
     phaseLanguage: input.phaseLanguage,
     canReportValidation: Boolean(canReportValidation),
   });
-  return coverage => ({
+  const needsChecklistReminder = Boolean(
+    aggregate?.run && aggregate.turn?.workspaceKey &&
+    !checklist &&
+    !turnTasksAnchor &&
+    !executionContract &&
+    toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) &&
+    taskSourceIndex(aggregate).currentRunReads.size >= 2,
+  );
+  const canRecordParallelContract =
+    needsChecklistReminder &&
+    input.command.payload.automaticDelegation === true &&
+    Number(input.command.payload.remainingSubagentCapacity) > 0 &&
+    input.command.payload.collaborationRequestMode !== "serialized" &&
+    toolNames.has(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME);
+  const commentaryLanguageHint = input.phaseLanguage
+    ? buildCommentaryLanguageAnchor(input.phaseLanguage)
+    : "";
+  return coverage => {
+    const modeInstruction = controls.length ? [
+      "MAIN control receipts: " + JSON.stringify(controlStatus),
+      controls.some(item => !item.receipt && !item.rejection) ? "Use the requested tool for each pending goal. Do not repeat an accepted call." : "",
+      controls.some(item => item.receipt && item.goal.waitForResult && !item.result)
+        ? "Call monitor_workspace_sessions with session_ids and a positive wait_ms to collect outstanding results. Surface any approval or blocker."
+        : controls.every(item => !!item.receipt)
+          ? "Report verified outcomes directly. Distinguish accepted work from completed results. For requested command output, use the matching lastCommand receipt to check the worker summary." : "",
+      turnTasksAnchor,
+    ].filter(Boolean).join("\n") : providerModeInstruction(input.command, input.preferredValidation, {
+      phaseLanguage: input.phaseLanguage,
+      workspaceChange,
+      commandOperation,
+      investigationOnly: isInvestigationOnlyExecute(aggregate),
+      priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
+        : latestResult?.type === "validation.completed" && !latestResult.passed,
+      openingProgressDue: (requestMode === "execute" || requestMode === "analyze") && !validationOutcome &&
+        !input.textEnvelope && input.tools.length > 0 && isRuntimeV2OpeningCommentaryDue(aggregate),
+      milestoneProgressDue: (requestMode === "execute" || requestMode === "validate") && !validationOutcome &&
+        isRuntimeV2MilestoneCommentaryDue(aggregate),
+      validationOutcome,
+      missingDocuments: documentReadback?.missingTargets,
+      documentReadbackTargets: toolNames.has("read_file") ? documentReadback?.pendingTargets : undefined,
+      hasReadFile: toolNames.has("read_file"),
+      hasProjectSkeleton: toolNames.has("get_project_skeleton"),
+      hasBaselineTopology: input.hasBaselineTopology,
+      editorDiagnosticRepair: input.editorDiagnosticRepair,
+      hasMutation: hasMutationTool,
+      hasContractTool: toolNames.has(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME),
+      hasChecklistTool: toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME),
+      checklistGuidance: checklist,
+      hasCreateFile: toolNames.has("write_file"),
+      hasSpawnSubagent: toolNames.has("spawn_subagent"),
+      hasWaitSubagents: toolNames.has("wait_subagents"),
+      hasMaterializedSourceEvidence: coverage.length > 0,
+      sourceOnlyFrontier: input.sourceOnlyFrontier && coverage.length > 0,
+      materializedSourceCoverage: [...coverage],
+      workspaceKey: aggregate?.turn?.workspaceKey,
+      actionWindow: input.actionWindow,
+      executionContract: validationCorrection.active ? null : executionContract,
+      executionContractAdvanceRequired: executionContractAdvance.required,
+      executionContractPendingTargets: executionContractAdvance.pendingTargets,
+      validationCorrectionActive: validationCorrection.active && !(input.canReportPartial && commandOperation),
+      validationDependencyMissing: validationCorrection.validationDependencyMissing,
+      automaticDiagnostic: validationCorrection.automaticDiagnostic,
+      diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
+      validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
+      failedValidationCommand: validationCorrection.failedValidationCommand,
+      failedValidationCwd: validationCorrection.failedValidationCwd,
+      turnTasksAnchor,
+      unityProjectFragment:
+        compilation?.receipt?.result.status === "project_fragment" &&
+        input.projectValidationCommands.length === 0,
+    });
+    return {
     role: "system" as const,
     runtimeSystemOrigin: "main_runtime_v2" as const,
     content: [
@@ -375,64 +448,21 @@ export function prepareRuntimeV2DecisionInstruction(
         ? "Interrupted: " + JSON.stringify(uncertain.slice(-4).map(item => item.payload.toolName)) + ". " + UNCERTAIN_EFFECT_NOTICE
         : "",
       !uncertain.length && workspaceChange === "pending" && !input.command.payload.explainImplementationScope &&
+        input.command.payload.contractRejectionRepair !== "read_unread_then_retry" &&
         !(checklist && aggregate && executionDeliveryProgress(aggregate)?.stage === "stalled")
-        ? input.phaseLanguage === "zh"
-          ? "用户要求的修改还未落地。已有信息足以确定下一步改动时，就动手实施并验证。"
-          : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."
+        ? canRecordParallelContract
+          ? input.phaseLanguage === "zh"
+            ? "用户要求的修改还未落地。已有信息足以确定改动时，若涉及多步骤或多文件，先用 update_tasks 列出目标与验收项（需并行修改多个独立文件时先调用 record_execution_contract），再动手实施并验证；单一简单改动可直接修改。"
+            : "The requested workspace change is still pending. Once you have enough evidence, for multi-step or multi-file work record targets and checks with update_tasks first (and call record_execution_contract before editing independent files in parallel), then implement and verify; for a single simple edit, proceed directly."
+          : needsChecklistReminder
+            ? input.phaseLanguage === "zh"
+              ? "用户要求的修改还未落地。已有信息足以确定改动时，若涉及多步骤或多文件，先用 update_tasks 列出目标与验收项再动手实施并验证；单一简单改动可直接修改。"
+              : "The requested workspace change is still pending. Once you have enough evidence, for multi-step or multi-file work record targets and checks with update_tasks first, then implement and verify; for a single simple edit, proceed directly."
+            : input.phaseLanguage === "zh"
+              ? "用户要求的修改还未落地。已有信息足以确定下一步改动时，就动手实施并验证。"
+              : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."
         : "",
-      controls.length ? [
-        "MAIN control receipts: " + JSON.stringify(controlStatus),
-        controls.some(item => !item.receipt && !item.rejection) ? "Use the requested tool for each pending goal. Do not repeat an accepted call." : "",
-        controls.some(item => item.receipt && item.goal.waitForResult && !item.result)
-          ? "Call monitor_workspace_sessions with session_ids and a positive wait_ms to collect outstanding results. Surface any approval or blocker."
-          : controls.every(item => !!item.receipt)
-            ? "Report verified outcomes directly. Distinguish accepted work from completed results. For requested command output, use the matching lastCommand receipt to check the worker summary." : "",
-        turnTasksAnchor,
-      ].filter(Boolean).join("\n") : providerModeInstruction(input.command, input.preferredValidation, {
-        phaseLanguage: input.phaseLanguage,
-        workspaceChange,
-        commandOperation,
-        investigationOnly: isInvestigationOnlyExecute(aggregate),
-        priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
-          : latestResult?.type === "validation.completed" && !latestResult.passed,
-        openingProgressDue: (requestMode === "execute" || requestMode === "analyze") && !validationOutcome &&
-          !input.textEnvelope && input.tools.length > 0 && isRuntimeV2OpeningCommentaryDue(aggregate),
-        milestoneProgressDue: (requestMode === "execute" || requestMode === "validate") && !validationOutcome &&
-          isRuntimeV2MilestoneCommentaryDue(aggregate),
-        validationOutcome,
-        missingDocuments: documentReadback?.missingTargets,
-        documentReadbackTargets: toolNames.has("read_file") ? documentReadback?.pendingTargets : undefined,
-        hasReadFile: toolNames.has("read_file"),
-        hasProjectSkeleton: toolNames.has("get_project_skeleton"),
-        hasBaselineTopology: input.hasBaselineTopology,
-        editorDiagnosticRepair: input.editorDiagnosticRepair,
-        hasMutation: hasMutationTool,
-        hasContractTool: toolNames.has(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME),
-        hasChecklistTool: toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME),
-        checklistGuidance: checklist,
-        hasCreateFile: toolNames.has("write_file"),
-        hasSpawnSubagent: toolNames.has("spawn_subagent"),
-        hasWaitSubagents: toolNames.has("wait_subagents"),
-        hasMaterializedSourceEvidence: coverage.length > 0,
-        sourceOnlyFrontier: input.sourceOnlyFrontier && coverage.length > 0,
-        materializedSourceCoverage: [...coverage],
-        workspaceKey: aggregate?.turn?.workspaceKey,
-        actionWindow: input.actionWindow,
-        executionContract: validationCorrection.active ? null : executionContract,
-        executionContractAdvanceRequired: executionContractAdvance.required,
-        executionContractPendingTargets: executionContractAdvance.pendingTargets,
-        validationCorrectionActive: validationCorrection.active && !(input.canReportPartial && commandOperation),
-        validationDependencyMissing: validationCorrection.validationDependencyMissing,
-        automaticDiagnostic: validationCorrection.automaticDiagnostic,
-        diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
-        validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
-        failedValidationCommand: validationCorrection.failedValidationCommand,
-        failedValidationCwd: validationCorrection.failedValidationCwd,
-        turnTasksAnchor,
-        unityProjectFragment:
-          compilation?.receipt?.result.status === "project_fragment" &&
-          input.projectValidationCommands.length === 0,
-      }),
+      modeInstruction,
       !controls.length && !commandReceiptReady && !canReportValidation && !checked && input.projectValidationCommands.length
         ? `Project validation commands from ${manifests.join(", ")}: ${input.projectValidationCommands.map((option) => JSON.stringify(option.command)).join(", ")}. Call run_command with a command that covers the outstanding check, then continue from its result.`
         : "",
@@ -459,8 +489,16 @@ export function prepareRuntimeV2DecisionInstruction(
           ) : "",
       verification,
       input.gameViewInstruction(),
+      input.commentaryLanguageReminder &&
+        !canReportValidation &&
+        (requestMode === "execute" || requestMode === "validate") &&
+        commentaryLanguageHint &&
+        !modeInstruction.includes(commentaryLanguageHint)
+        ? commentaryLanguageHint
+        : "",
     ].filter(Boolean).join("\n") + citations,
-  });
+    };
+  };
 }
 
 function resolveWorstCaseNextToolDefinitions(input: {

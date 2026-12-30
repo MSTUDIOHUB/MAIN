@@ -23,6 +23,7 @@ const TOOL_VERB_LABELS: Record<string, { zh: string; en: string }> = {
   repo_map_impact: { zh: "分析影响范围", en: "Analyze impact" },
   read_file: { zh: "读取文件", en: "Read file" },
   load_skill: { zh: "读取技能", en: "Read Skill" },
+  create_artifact: { zh: "生成附件", en: "Create attachment" },
   read_document: { zh: "读取文档", en: "Read document" },
   analyze_tabular_document: { zh: "分析表格", en: "Analyze table" },
   query_tabular_document: { zh: "查询表格", en: "Query table" },

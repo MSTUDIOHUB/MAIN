@@ -267,7 +267,7 @@ test("analyze defers a premature wait, does independent work, auto-joins once an
   assert.equal(result.resultKind, "success");
   assert.equal(h.requests.length, 4);
   assert.equal(h.requests[0].payload.automaticDelegation, true);
-  assert.equal(h.requests[0].payload.modelDelegationAllowed, false);
+  assert.equal(h.requests[0].payload.modelDelegationAllowed, true);
   assert.equal(h.requests[1].payload.parentTask.title, "Assess error messages");
   assert.equal(h.requests[2].payload.recoveryPressure, undefined);
   assert.deepEqual(reads, ["ui/errors.ts"]);

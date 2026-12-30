@@ -19,6 +19,7 @@ export function getToolTarget(name: string, args: Record<string, unknown>): stri
       (args.collaboration_task_ids as string) || "all subagents";
     case "cancel_subagent": return (args.subagent_id as string) ||
       (args.collaboration_task_id as string) || "subagent";
+    case "create_artifact": return typeof args.name === "string" ? args.name.slice(0, 120) : "";
     case "load_skill": return args.operation === "list"
       ? `Skills: ${(args.query as string) || (args.cursor as string) || "catalog"}`
       : args.resource

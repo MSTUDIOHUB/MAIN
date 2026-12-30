@@ -30,6 +30,18 @@ export function runtimeV2SubagentHandoffRequiresChildCitations(job: RuntimeV2Sub
     job.scopeKey.startsWith("proactive-v2:") || job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN);
 }
 
+/** Explicit delegation is part of the requested deliverable. Neither an
+ * available tool nor a queued/failed job proves another agent participated.
+ * Plan has its own submission gate, possibly in an earlier run. */
+export function missingRequiredExecutionHandoff(state: TurnAggregateV1): boolean {
+  if (state.strategy !== "execute" || state.subagentRequirement !== "required" || !state.run) return false;
+  const runId = state.run.identity.runId;
+  const completed = new Set(state.subagents.filter(job =>
+    job.parentRunId === runId && job.status === "completed" && job.report).map(job => job.id));
+  return !state.events.some(event => event.type === "subagent.handoff_delivered" &&
+    event.run.runId === runId && completed.has(event.jobId));
+}
+
 /** The append-only parent schedule fixes names before any child finishes.
  * Failed jobs keep their slot, including across later dispatch batches. */
 export function runtimeV2SubagentCitationPrefix(

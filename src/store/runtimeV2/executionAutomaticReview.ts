@@ -2,6 +2,7 @@ import { canonicalJson } from "../../lib/canonicalJson";
 import {
   areRuntimeV2SubagentWriteScopesDisjoint as disjoint,
   comparableMutationVersion,
+  RUNTIME_V2_ADVISORY_REVIEW_SCOPE_PREFIX,
   RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
   runtimeV2DirectContractReviews,
   runtimeV2JobMatchesSchedule,
@@ -130,6 +131,26 @@ export async function verifyAutomaticReviewResult(input: RuntimeV2ExecutionPorts
     } else if (payload?.automaticReviewKey) {
       const versions = Array.isArray(payload.reviewVersions)
         ? payload.reviewVersions.filter(item => result.job.allowedPaths.includes(item?.path)) : [];
+      if (result.job.scopeKey.startsWith(RUNTIME_V2_ADVISORY_REVIEW_SCOPE_PREFIX)) {
+        const targetVersion = versions.length === 1 ? versions[0] : undefined;
+        const reads = new Set(result.evidence.filter(evidence => evidence.kind === "source" &&
+          normalizeValidationWorkspaceCwd(evidence.target, workspace) === targetVersion?.path &&
+          comparableMutationVersion(evidence.version) === targetVersion?.version).map(evidence => evidence.id));
+        const report = result.report;
+        const findings = report?.findings.flatMap(finding => {
+          const evidenceIds = finding.evidenceIds.filter(id => reads.has(id));
+          return evidenceIds.length ? [{ ...finding, evidenceIds }] : [];
+        });
+        if (targetVersion && workspace && report && findings?.length &&
+            await defaultReadWorkspaceFileVersion(targetVersion.path, workspace) === targetVersion.version) {
+          return { ...result, report: { ...report, findings } };
+        }
+        input.logStoreEvent("runtime_v2_subagent_review_discarded", {
+          turnId: result.job.run.turnId, runId: result.job.parentRunId, jobId: result.job.id,
+          reason: reads.size ? "source_version_unconfirmed" : "current_child_citation_missing",
+        });
+        return { ...result, status: "canceled", summary: "只读审查缺少当前版本的源码证据，父任务继续处理。", report: null, inheritedEvidence: [], evidence: [] };
+      }
       if (workspace && versions.length && await versionsCurrent(workspace, versions)) return result;
     } else return result;
     input.logStoreEvent("runtime_v2_subagent_review_discarded", {

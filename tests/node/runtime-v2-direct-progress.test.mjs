@@ -203,6 +203,28 @@ test("direct writes without a formal contract advance a targeted checklist and s
   assert.equal(statuses(f.state)[2], "in_progress");
 });
 
+test("a parent read alone cannot silently clear an untyped sibling edit after a write", () => {
+  const f = start();
+  const [edited, reader] = targets;
+  const tasks = [
+    { id: "fix", title: "Implement", targets: [edited], status: "completed" },
+    { id: "audit", title: "Consumers", targets: [reader], status: "completed" },
+  ];
+  f.execute("read_file", { path: reader }, {
+    evidence: [{ id: "read", kind: "source", target: reader, version: hash("c") }],
+  }, "read-consumer");
+  f.edit(edited, hash("a"));
+  f.execute("update_tasks", { tasks });
+  for (const state of [f.state, runtime.replayRuntimeV2Events(f.state.events)]) {
+    assert.deepEqual(runtime.deriveExplicitRuntimeV2TurnTasks(state).map(item => item.kind), ["change", "change"]);
+    assert.deepEqual(runtime.pendingTurnTaskTargets(state), [reader]);
+  }
+  for (const patch of [{ kind: "change" }, { status: "pending" }, { targets: [reader, "unread.ts"] }]) {
+    f.execute("update_tasks", { tasks: [tasks[0], { ...tasks[1], ...patch }] });
+    assert.ok(runtime.pendingTurnTaskTargets(f.state).includes(reader));
+  }
+});
+
 test("a pending checklist never authorizes writes or defers the compiler after a no-action response", () => {
   const f = start();
   directChecklist(f);

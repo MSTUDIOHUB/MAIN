@@ -1,15 +1,11 @@
 //! Persist a declarative graph only. Sculta runs in a disposable web worker.
 //! A local export requires the native save dialog, never a path from the graph.
+use crate::snapshot_export::suggested_stem;
+#[cfg(test)]
+use crate::snapshot_export::write_selected;
 use serde::Deserialize;
-use std::{
-    collections::HashMap,
-    fs,
-    io::{Read, Write},
-    path::Path,
-    sync::LazyLock,
-};
+use std::{collections::HashMap, io::Read, sync::LazyLock};
 use tauri::ipc::{InvokeBody, Request};
-use tauri_plugin_dialog::DialogExt;
 
 #[derive(Deserialize)]
 struct Spec {
@@ -271,53 +267,6 @@ fn valid_export(format: &str, bytes: &[u8]) -> bool {
     }
 }
 
-fn write_selected(path: &Path, format: &str, data: &[u8]) -> Result<(), String> {
-    if !path.is_absolute()
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(format))
-    {
-        return Err(format!("Choose a file with the .{format} extension."));
-    }
-    let parent = path.parent().ok_or("Invalid export path")?;
-    let exists = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => true,
-        Ok(_) => return Err("Choose a regular file, not a directory or symbolic link.".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.to_string()),
-    };
-    // Never truncate a previous export on a short write or a full disk.
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    tmp.write_all(data)
-        .and_then(|_| tmp.as_file().sync_all())
-        .map_err(|e| e.to_string())?;
-    if exists {
-        tmp.persist(path)
-    } else {
-        tmp.persist_noclobber(path)
-    }
-    .map(|_| ())
-    .map_err(|e| e.error.to_string())
-}
-
-fn suggested_stem(encoded: &str) -> String {
-    let value = url::form_urlencoded::parse(encoded.as_bytes());
-    let mut parts = value.into_owned();
-    if let Some((name, rest)) = parts.next() {
-        if !name.is_empty()
-            && name.chars().count() <= 48
-            && rest.is_empty()
-            && parts.next().is_none()
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-        {
-            return name;
-        }
-    }
-    "model".into()
-}
-
 #[tauri::command]
 pub(crate) async fn export_canvas_model(
     app: tauri::AppHandle,
@@ -340,29 +289,13 @@ pub(crate) async fn export_canvas_model(
         .and_then(|v| v.to_str().ok())
         .map(suggested_stem)
         .unwrap_or_else(|| "model".into());
-    let default_name = format!("{name}.{format}");
-    let (format, data) = (format.to_owned(), data.clone());
-    tauri::async_runtime::spawn_blocking(move || {
-        let Some(file) = app
-            .dialog()
-            .file()
-            .add_filter(format.to_uppercase(), &[&format])
-            .set_file_name(default_name)
-            .blocking_save_file()
-        else {
-            return Ok(None);
-        };
-        let path = file.into_path().map_err(|e| e.to_string())?;
-        write_selected(&path, &format, &data)?;
-        Ok(Some(path.to_string_lossy().into_owned()))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    crate::snapshot_export::save(app, name, format, data).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io::Write, path::Path};
 
     fn test_package(path: &str, body: &str, include_meta: bool) -> Vec<u8> {
         let id = "abcdef0123456789abcdef0123456789";

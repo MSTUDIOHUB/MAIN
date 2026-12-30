@@ -1,4 +1,4 @@
-import { semanticOperationKind, explicitShellRequest, inferCommandDirective, isEditorDiagnosticRepairRequest, looksLikeExplicitWorkspaceMutationRequest, type CommandDirective, type ResolvedRunIntent, type SemanticTaskIntent } from "../../lib/runIntent";
+import { isStandaloneChatArtifact, semanticOperationKind, explicitShellRequest, inferCommandDirective, isEditorDiagnosticRepairRequest, looksLikeExplicitWorkspaceMutationRequest, type CommandDirective, type ResolvedRunIntent, type SemanticTaskIntent } from "../../lib/runIntent";
 import type { RuntimeV2CompletionRequirement } from "../../lib/runtime-v2/contracts";
 import {
   requestedRuntimeV2NetworkRead,
@@ -189,6 +189,10 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   const investigationScope = investigationOnly ? { investigationOnly: true as const } : {};
   if (selfControlOp) {
     return selfControlOp;
+  }
+  if (isStandaloneChatArtifact(context.semanticIntent) && !context.executeAdmission &&
+      !editorDiagnostics && !shellRequest && !directive?.exactCommand && !explicitWriteDirectory(request)) {
+    return { kind: "requested_operation", channel: "artifact" };
   }
   if (workspaceChange || (!context.semanticIntent && looksLikeExplicitWorkspaceMutationRequest(request))) {
     const conditionalTargets = !editorDiagnostics && !context.executeAdmission && context.semanticIntent?.conditionalTargets;

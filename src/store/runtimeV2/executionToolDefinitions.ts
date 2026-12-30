@@ -1,4 +1,5 @@
 import { TOOL_DEFINITIONS, type ToolDefinition } from "../../lib/toolSchemas";
+import { CHAT_ARTIFACT_TOOL } from "../../lib/chatArtifact";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
 import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
@@ -129,7 +130,7 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
   function: {
     name: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
     description:
-      "Replace the full checklist when the work is understood (1–10 items, title and status required). Paths are optional, confirmed and workspace-relative. Use directories only for kind=inspect. Use targets for specific files. Omit paths for external work.",
+      "Replace the full checklist when the work is understood (1–10 items, title and status required). For file targets use kind=inspect for reads, kind=change for edits. Paths are optional, confirmed and workspace-relative. Use directories only for kind=inspect. Use targets for specific files. Omit paths for external work.",
     parameters: {
       type: "object",
       properties: {
@@ -200,6 +201,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   ASK_USER_QUESTIONS,
   "load_skill",
+  CHAT_ARTIFACT_TOOL.function.name,
   "tool_search",
   ...WORKSPACE_SESSION_READ_TOOL_NAMES,
   ...MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
@@ -246,6 +248,7 @@ export function runtimeV2ToolDefinitions(
     ...(state?.unityGameViewSupported ? [UNITY_GAME_VIEW_DEFINITION] : []),
     ...(state?.unityOfficialMcpOfferVersion && !state.config?.unityOfficialMcpEnabled ? [ENABLE_UNITY_OFFICIAL_MCP_DEFINITION] : []),
     UNITY_SCENE_DEFINITION,
+    CHAT_ARTIFACT_TOOL,
     RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL,
     RESOLVE_REVIEW_FINDING_TOOL,
     UPDATE_TURN_TASKS_TOOL,

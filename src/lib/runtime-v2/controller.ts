@@ -13,7 +13,8 @@ import {
   type RuntimeV2RunIdentity,
   type RuntimeV2TerminalOutcome,
 } from "./contracts";
-import { decideNextCommands, type RuntimeV2DecisionInput } from "./decision";
+import { concurrentReadPrefix, decideNextCommands, type RuntimeV2DecisionInput } from "./decision";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./workspaceReadPolicy";
 import type { RuntimeV2Event, RuntimeV2EventDraft } from "./events";
 import { RuntimeV2GuidancePendingError, runtimeV2PendingGuidance } from "./guidance";
 import { bindRuntimeV2Cleanup } from "./lifecycle";
@@ -34,7 +35,7 @@ import {
   shouldRecordRuntimeV2SoftSignal,
   waitForRuntimeV2ProviderDispatch,
 } from "./controllerRecovery";
-import { runtimeV2SubagentHandoffApplicationDrafts } from "./subagentHandoff";
+import { missingRequiredExecutionHandoff, runtimeV2SubagentHandoffApplicationDrafts } from "./subagentHandoff";
 import { executeRuntimeV2SchedulerLifecycle, restoreRuntimeV2ProactiveSchedules } from "./schedulerLifecycle";
 export interface RuntimeV2ControllerSnapshot {
   readonly aggregate: TurnAggregateV1 | null;
@@ -292,6 +293,20 @@ export class RuntimeV2Controller {
     const state = this.requireAggregate();
     const next = decideNextCommands(state, input)[0];
     if (!next) return false;
+    const reads: RuntimeV2Command[] = [];
+    if (next.kind === "execute_tool" && this.ports.tool?.canOverlapRead) {
+      for (const command of concurrentReadPrefix(state, input, next)) {
+        if (needsEffectDispatch(command) || repeatsUncertainEffect(state, command)) break;
+        try {
+          if (!await this.ports.tool.canOverlapRead(command)) break;
+        } catch {
+          // Preflight is only an optimization. The ordinary gate must handle
+          // this call in isolation, with its own durable failure or approval.
+          break;
+        }
+        reads.push(command);
+      }
+    }
     const retry = next.kind === "request_model" ? runtimeV2ProviderRetryState(state) : null;
     if (retry) {
       const readiness = await waitForRuntimeV2ProviderDispatch({ aggregate: state, command: next, retry,
@@ -324,11 +339,44 @@ export class RuntimeV2Controller {
       await this.handleCommandFailure(next, error);
       return true;
     }
-    await this.execute(next);
+    if (reads.length < 2) await this.execute(next);
+    else await this.executeReadBatch(reads);
     return true;
   }
 
-  private async execute(command: RuntimeV2Command): Promise<void> {
+  private async executeReadBatch(commands: readonly RuntimeV2Command[]): Promise<void> {
+    // The first command is already durable. No native work is started until
+    // each additional command has its own checkpoint and timeline identity.
+    const signal = this.abortSignal ?? new AbortController().signal;
+    const scheduled = [commands[0]];
+    for (const command of commands.slice(1)) {
+      if (signal.aborted || runtimeV2PendingGuidance(this.requireAggregate())) break;
+      await this.schedule(command);
+      scheduled.push(command);
+    }
+    let previous: Promise<void> | undefined;
+    const results = await Promise.allSettled(scheduled.map(command => {
+      const earlierRead = previous;
+      const pending = Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return this.ports.tool.execute({ run: command.run, command, signal, earlierRead });
+      });
+      previous = pending.then(() => {}, () => {});
+      return pending;
+    }));
+    for (const [index, command] of scheduled.entries()) {
+      if (this.requireAggregate().terminalOutcome) break;
+      await this.execute(command, results[index]);
+    }
+    this.options?.logEvent?.("runtime_v2_parallel_reads_completed", {
+      turnId: commands[0].run.turnId, runId: commands[0].run.runId,
+      count: scheduled.length, aborted: signal.aborted,
+      failedCount: results.filter(r => r.status === "rejected" ||
+        (r.value.type === "tool.completed" && r.value.status !== "succeeded")).length,
+    });
+  }
+
+  private async execute(command: RuntimeV2Command, read?: PromiseSettledResult<RuntimeV2EventDraft>): Promise<void> {
     let cleanupProviderPresentation: (() => void) | undefined;
     try {
       const signal = this.abortSignal || new AbortController().signal;
@@ -394,7 +442,8 @@ export class RuntimeV2Controller {
         return;
       }
       case "execute_tool": {
-        const event = await this.ports.tool.execute({ run: command.run, command, signal });
+        if (read?.status === "rejected") throw read.reason;
+        const event = read ? read.value : await this.ports.tool.execute({ run: command.run, command, signal });
         const rebased = this.rebasePortEvent(event);
         const repeatedSourceEvidence =
           (
@@ -496,7 +545,8 @@ export class RuntimeV2Controller {
     }
   }
 
-  /** Resume one durable in-flight command without inventing a new decision. */
+  /** Resume a durable command or the unfinished suffix of a local read batch.
+   * Restore sequentially, rechecking current authority for every remaining read. */
   async resumeScheduled(): Promise<boolean> {
     if (this.abortSignal?.aborted && this.options?.isExternalCancellationPending?.()) {
       throw new Error("RUNTIME_V2_EXTERNAL_CANCELLATION_PENDING");
@@ -515,6 +565,13 @@ export class RuntimeV2Controller {
       return true;
     }
     await this.execute(command);
+    if (command.kind === "execute_tool" && PREPARED_WORKSPACE_READ_TOOLS.has(String(command.payload.toolName))) {
+      for (const remaining of state.scheduledCommands.slice(1)) {
+        if (remaining.kind !== "execute_tool" || !PREPARED_WORKSPACE_READ_TOOLS.has(String(remaining.payload.toolName)) ||
+            needsEffectDispatch(remaining) || this.requireAggregate().terminalOutcome) break;
+        await this.execute(remaining);
+      }
+    }
     return true;
   }
 
@@ -734,6 +791,13 @@ export class RuntimeV2Controller {
       }));
     }
     const latest = this.requireAggregate();
+    if (resultKind === "success" && missingRequiredExecutionHandoff(latest)) {
+      resultKind = "partial";
+      reason = this.options?.language === "en"
+        ? "The parent finished its work, but the requested subagent report was not delivered."
+        : "主任务已完成，但本轮未收到用户明确要求的子智能体报告。";
+      finalMarkdown = finalMarkdown ? `> ${reason}\n\n${finalMarkdown}` : reason;
+    }
     const uncertain = uncertainEffects(latest);
     if ((resultKind === "success" || resultKind === "partial") && uncertain.length) {
       resultKind = latest.evidence.some(item => item.kind === "mutation") ? "partial" : "blocked";

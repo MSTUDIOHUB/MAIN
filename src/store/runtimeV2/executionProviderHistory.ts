@@ -1,7 +1,11 @@
 import { managedCaller } from "../managedSessionControl";
 import { mainOperationTool } from "../../lib/mainOperations";
 import { EFFECT_OUTCOME_UNKNOWN, UNCERTAIN_EFFECT_NOTICE } from "../../lib/runtime-v2/effectDispatch";
-import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
+import {
+  buildCommentaryLanguageAnchor,
+  buildRuntimeLanguageDirective,
+  shouldPublishPublicCommentary,
+} from "../../lib/languageContract";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { isRuntimeV2ProviderAnswerHandoff } from "../../lib/runtime-v2/providerAnswer";
 import { runtimeV2PublicProgressCommentary } from "../../lib/runtime-v2/projection";
@@ -46,7 +50,7 @@ import type {
 import { stripResidueToolMarkup } from "../../lib/runtime-v2/providerAnswer";
 import { providerAssistantHistory, providerToolResultId } from "./providerChatHistory";
 import { restoredSubagentReceipt, runtimeV2ChildHistoryRestorer } from "./executionSubagentHandoff";
-import { hasSentProviderBoundary } from "./executionProviderAnchors";
+import { hasSentProviderBoundary, upsertRuntimeV2ContextAnchor } from "./executionProviderAnchors";
 export { upsertRuntimeV2ContextAnchor } from "./executionProviderAnchors";
 
 /** Restore actual receipts, never execute tools to reconstruct context. */
@@ -245,23 +249,57 @@ export function recordLiveRuntimeV2ProviderResult(
   reporting?: boolean | "partial",
   responseChars = result.visibleText?.length ?? 0,
 ): RuntimeV2NormalizedProviderResult {
+  const rawPublicCommentary = runtimeV2PublicProgressCommentary(result);
+  const phaseLanguage = ports.context?.phaseLanguage;
+  const hasOutputTruncation = result.diagnostics.some(item => item.code === "output_truncated");
+  const commentaryCheck =
+    result.toolCalls.length > 0 && rawPublicCommentary && phaseLanguage && !hasOutputTruncation
+      ? shouldPublishPublicCommentary(rawPublicCommentary, phaseLanguage)
+      : null;
+  const commentarySuppressed =
+    commentaryCheck !== null &&
+    !commentaryCheck.allow &&
+    commentaryCheck.reason === "language_mismatch";
+  if (commentarySuppressed && phaseLanguage) {
+    ports.logStoreEvent("runtime_v2_commentary_language_suppressed", {
+      turnId: command.run.turnId,
+      runId: command.run.runId,
+      phase: command.phase,
+      audience: "chat_milestone",
+      targetLanguage: phaseLanguage,
+      detectedLanguage: commentaryCheck.detectedLanguage,
+      hanCount: commentaryCheck.hanCount,
+      latinWords: commentaryCheck.latinWords,
+      toolCount: result.toolCalls.length,
+    });
+    upsertRuntimeV2ContextAnchor(ports.live, {
+      key: "language-contract",
+      content: buildCommentaryLanguageAnchor(phaseLanguage),
+    });
+  }
   const withheldReason = rememberRuntimeV2ProviderResult(ports, result, command, tools, reporting);
-  const normalizedChars = result.visibleText?.length ?? 0;
-  const commentaryChars = runtimeV2PublicProgressCommentary(result).length;
+  const ledgerResult = commentarySuppressed
+    ? { ...result, visibleText: "", commentary: "" }
+    : result;
+  const normalizedChars = ledgerResult.visibleText?.length ?? 0;
+  const commentaryChars = runtimeV2PublicProgressCommentary(ledgerResult).length;
   ports.logStoreEvent("runtime_v2_provider_result", {
     turnId: command.run.turnId, runId: command.run.runId,
     commandKey: command.idempotencyKey, transport,
-    toolNames: result.toolCalls.map(call => call.name),
+    toolNames: ledgerResult.toolCalls.map(call => call.name),
     responseChars, visibleChars: ports.live.latestVisibleText.length,
     ...((responseChars || normalizedChars || commentaryChars || withheldReason) && {
       normalizedChars, ...(commentaryChars && { commentaryChars }),
-      feedbackRoute: withheldReason ? "withheld" : result.toolCalls.length ?
+      feedbackRoute: withheldReason ? "withheld" : ledgerResult.toolCalls.length ?
         commentaryChars ? "tool_commentary" : "filtered" :
         ports.live.latestVisibleText ? "answer" : "filtered",
     }),
     ...(withheldReason ? { withheldReason } : {}),
   });
-  return withheldReason ? { ...result, withheldReason } : result;
+  const response = withheldReason ? { ...ledgerResult, withheldReason } : ledgerResult;
+  if (command.payload.automaticDelegation !== true || command.payload.modelDelegationAllowed !== true) return response;
+  return { ...response, delegationToolOffered: tools.some(tool =>
+    (tool as { function?: { name?: string } } | null)?.function?.name === "spawn_subagent") };
 }
 
 export function rememberRuntimeV2ProviderResult(
@@ -604,16 +642,16 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput, userPrompt: stri
       : null,
     undefined, includeTopology,
   );
-  // Optional delegation belongs to the current tool surface. Cached system
-  // history outlives a child and can also be used when no slot is available.
+  // Only the user's stable intent belongs here. Actual tool availability,
+  // free slots and active scopes are reported at the decision boundary.
   const signals = input.context.turnInputContextSignals;
-  const collaborationGuidance = !readOnlyTurn &&
-      (signals?.subagentPreference === "forbidden" || signals?.subagentRequirement === "required")
+  const collaborationGuidance = (!readOnlyTurn || input.context.readOnlyStrategy === "analyze") &&
+      (signals?.subagentPreference === "preferred" || signals?.subagentPreference === "forbidden" || signals?.subagentRequirement === "required")
     ? buildSubagentDelegationGuidance({
         preference: signals.subagentPreference,
         requirement: signals.subagentRequirement,
         language: input.context.phaseLanguage,
-        scope: "execution",
+        scope: readOnlyTurn ? "read_only" : "execution",
       })
     : "";
   return [

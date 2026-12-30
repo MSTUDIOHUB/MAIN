@@ -9,6 +9,8 @@ import { handleRuntimeV2ToolExecutionFailure } from "./executionToolFailure";
 import { captureCommandFailure, commandReceiptLimit, executeCommandLookup } from "./executionCommandDiagnostics";
 import { executeIsolatedTest } from "./executionIsolatedTest";
 import { sha256Hex } from "../../lib/sha256";
+import { createChatArtifact, type ChatArtifact } from "../../lib/chatArtifact";
+import { CREATE_ARTIFACT_TOOL_NAME } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { withToolPresentation } from "./executionEvidence";
 import { knowledgeSearchTraceFields } from "../../lib/knowledgeReferences";
 import {
@@ -17,6 +19,8 @@ import {
 import { withRuntimeV2ModelReceipt, runtimeV2ToolModelContent } from "./readOnlyToolReceipt";
 import { isReadOnlyContext, readOnlyNetworkPolicy, runtimeV2WebToolOptions } from "./readOnlyPolicy";
 import { getToolTarget } from "../../lib/toolTarget";
+import { authorizeToolForCurrentTurn, validateToolAgainstPhaseAndPlan } from "./executionAuthorization";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { ensureVersionedReadFileResultForModel, extractReadFileWindowMetadata } from "../../lib/readFileWindow";
 import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, parseSourceNavigationReceipt, sourceReadIntent } from "../../lib/sourceNavigation";
@@ -84,7 +88,35 @@ import { preflightRuntimeV2ContractValidators } from "./executionValidationComma
 import { buildCommandLogDiagnostics } from "./executionCommandLog";
 
 export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
+  const direct = createDirectToolPort(ports);
   return withRuntimeV2ModelReceipt(ports, {
+    async canOverlapRead(command) {
+      const toolName = String(command.payload.toolName);
+      if (!ports.context.runWorkspace || command.kind !== "execute_tool" ||
+          !PREPARED_WORKSPACE_READ_TOOLS.has(toolName) ||
+          runtimeV2CatalogToolSource(authorizationFor(ports), toolName) !== "built_in" ||
+          ports.live.coveredReadToolResults.has(String(command.payload.toolCallId))) return false;
+      const args = command.payload.arguments as Record<string, unknown>;
+      const target = getToolTarget(toolName, args);
+      if (!validateToolAgainstPhaseAndPlan({ ports, command, toolName, args, target }).allowed) return false;
+      const check = await authorizeToolForCurrentTurn(ports, toolName, args, { command, target });
+      return check.allowed && !check.allowExternalLocalRead && !check.approvalRequired;
+    },
+    async execute(request) {
+      if (!request.earlierRead) return direct.execute(request);
+      const pendingReadHistory: Array<() => void> = [];
+      try {
+        return await createDirectToolPort({ ...ports, pendingReadHistory }).execute(request);
+      } finally {
+        await request.earlierRead;
+        if (!request.signal.aborted) for (const publish of pendingReadHistory) publish();
+      }
+    },
+  });
+}
+
+function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
+  return {
     async execute({ command, signal }) {
       signal.throwIfAborted();
       const budget = ports.live.parentDecisionBudget;
@@ -313,6 +345,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         let postPlayModeConsole: RuntimeV2PipelineConsoleSample | undefined;
         let commandStartedAtMs = ioStartedAt;
         let imageBaseline: CommandImageBaseline | undefined;
+        let artifact: ChatArtifact | undefined;
         const rawOutput =
           recordedContract
             ? recordedContract.modelContent
@@ -328,6 +361,16 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
                 onPermissionWait: ms => { systemPermissionWaitMs = ms; },
                 ...deadline(toolName),
                 task: async (deadlineUnixMs, commandPermissionWatch) => {
+                  if (toolName === CREATE_ARTIFACT_TOOL_NAME) {
+                    try {
+                      const created = createChatArtifact(executionArgs);
+                      artifact = created.artifact;
+                      return created.receipt;
+                    } catch (error) {
+                      return JSON.stringify({ success: false, error: "Invalid attachment. Correct the input and try again.",
+                        detail: String(error instanceof Error ? error.message : error).slice(0, 240) });
+                    }
+                  }
                   if (toolName === UNITY_GAME_VIEW_TOOL && runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "built_in")
                     return captureRuntimeV2UnityGameView(input, command, executionArgs, signal);
                   if (toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL)
@@ -423,6 +466,9 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           outcome.status, outcome.failureKind, sourceVersion, diffPreview, outcome.failureReasonCode,
         ), toolName, content, input.context.phaseLanguage, !!connectorTool?.observation, failure);
         if (finishObservation) completion = await finishObservation(completion, nativeCommand);
+        if (artifact && completion.type === "tool.completed" && completion.status === "succeeded" && completion.presentation) {
+          completion = { ...completion, presentation: { ...completion.presentation, artifact } };
+        }
         if (completion.type === "tool.completed" && completion.status === "succeeded" &&
             isMainSelfControlToolName(toolName) && runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "built_in") {
           completion = { ...completion, ...mainToolReceipts(toolName, executionArgs, rawOutput) };
@@ -538,5 +584,5 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         return timed(await handleRuntimeV2ToolExecutionFailure({ input, command, toolName, args, target, failureContextTarget, playMode, signal, error }));
       }
     },
-  });
+  };
 }

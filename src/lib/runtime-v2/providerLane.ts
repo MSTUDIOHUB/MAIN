@@ -59,6 +59,17 @@ export class RuntimeV2ProviderProtocolError extends Error {
   }
 }
 
+/** A local adapter fault before dispatch cannot be repaired by resending
+ * the same request. Never infer this from an HTTP or streaming failure. */
+export class RuntimeV2ProviderSetupError extends Error {
+  readonly failureReasonCode = "provider_request_setup_failed";
+
+  constructor(readonly cause: Error) {
+    super("Local provider request preparation failed: " + cause.message);
+    this.name = "RuntimeV2ProviderSetupError";
+  }
+}
+
 /**
  * The production provider adapter raises this only when structured capability
  * state proves that it has no compatible request candidate. It is not inferred

@@ -48,6 +48,7 @@ import { runtimeV2TurnVisualRequestContext } from "./executionValidationVisual";
 import { runtimeV2VerificationObstacleHandoffReady } from "./executionVerificationGuidance";
 import {
   RuntimeV2ProviderProtocolError,
+  RuntimeV2ProviderSetupError,
   type RuntimeV2NormalizedProviderResult,
   type RuntimeV2ProviderRecoveryPressure,
 } from "../../lib/runtime-v2";
@@ -304,6 +305,12 @@ async function performRuntimeV2ProviderRequest(
     projectValidationCommands,
     textEnvelope: input.textEnvelope,
     phaseLanguage: input.ports.context.phaseLanguage,
+    commentaryLanguageReminder: input.live.messages.some(
+      message =>
+        message.role === "system" &&
+        typeof message.content === "string" &&
+        message.content.startsWith("[runtime-v2 context: language-contract]"),
+    ),
     gameViewInstruction: visualContext.instruction,
   };
   const decisionInstructionFor = prepareRuntimeV2DecisionInstruction({
@@ -563,37 +570,20 @@ async function performRuntimeV2ProviderRequest(
       }),
   });
   const laneWaitMs = Math.max(0, Date.now() - laneStartedAt);
-  logRequestTiming("lane_acquired", { elapsedMs: laneWaitMs });
   const streamWallStartedAt = Date.now();
   const remainingDeadlineMs = () => typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
     ? Math.max(1, input.timeoutMs - (Date.now() - laneStartedAt)) : input.timeoutMs;
-  const reasoningBudget = budgetForLane(false, remainingDeadlineMs);
   let result: Awaited<ReturnType<typeof streamChatCompletion>>;
   let reasoningFallbackApplied = false;
   let privateRecoveryExhausted = false;
   let retryFact: RuntimeV2NormalizedProviderResult["retry"];
   let carryReasoningFallback = reuseReasoningFallback;
-  const rebuildRetryMessages = createRuntimeV2RetryMessageRebuilder({
-    live: input.live,
-    ports: input.ports,
-    initialMessages: preparedMessages,
-    canonicalDecisionConversation,
-    initialLiveMessageCount: input.live.messages.length,
-    readOnly,
-    budget,
-    maxOutputTokens,
-    providerTools,
-    providerEffectFacts,
-    assembleExecuteRequest: activeExecuteRequestAssembler,
-    projectMessages,
-    measureMessages,
-  });
   let responseStarted = false;
   let attemptStartedAt = 0;
   let attemptDecodeStartedAt = 0;
   let dispatchCount = 0;
-  const recordObservedDecodeThroughput = (sampleResult: Awaited<ReturnType<typeof streamChatCompletion>>) => {
-    if (!isLocalProfile(requestSettings) || input.signal.aborted) return;
+  const recordObservedDecodeThroughput = (sampleResult: Awaited<ReturnType<typeof streamChatCompletion>>, local: boolean) => {
+    if (!local || input.signal.aborted) return;
     const decodeStart = attemptDecodeStartedAt || attemptStartedAt;
     if (!decodeStart) return;
     const decodeMs = Math.max(0, Date.now() - decodeStart);
@@ -645,17 +635,40 @@ async function performRuntimeV2ProviderRequest(
       streamedText += token;
     },
   });
+  let sending = false;
   try {
+    logRequestTiming("lane_acquired", { elapsedMs: laneWaitMs });
+    // Resolve adapter settings before sending. Sampling throughput after a
+    // completed stream must not redispatch that model request on setup failure.
+    const local = isLocalProfile(requestSettings);
+    const reasoningBudget = budgetForLane(false, remainingDeadlineMs);
+    const rebuildRetryMessages = createRuntimeV2RetryMessageRebuilder({
+      live: input.live,
+      ports: input.ports,
+      initialMessages: preparedMessages,
+      canonicalDecisionConversation,
+      initialLiveMessageCount: input.live.messages.length,
+      readOnly,
+      budget,
+      maxOutputTokens,
+      providerTools,
+      providerEffectFacts,
+      assembleExecuteRequest: activeExecuteRequestAssembler,
+      projectMessages,
+      measureMessages,
+    });
     activity.preparing();
+    const callbacks = wireCallbacks(rebuild ? "input_retry" : "initial");
     if (nativeDecision) {
       commitProviderToolPrefix(input.live, input.command.run, wireTools);
       if (executing) input.live.lastExecutedProviderTools = [...wireTools];
     }
     markRuntimeV2AnchorSent(input.live);
+    sending = true;
     result = await streamChatCompletion(
       messages,
       requestSettings,
-      wireCallbacks(rebuild ? "input_retry" : "initial"),
+      callbacks,
       input.signal,
       wireTools,
       maxOutputTokens,
@@ -672,7 +685,7 @@ async function performRuntimeV2ProviderRequest(
         ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
       },
     );
-    recordObservedDecodeThroughput(result);
+    recordObservedDecodeThroughput(result, local);
     const repeatedReasoning = result.clientStopReason === "reasoning_repetition";
     const reasoningOnly = isPrivateReasoningTruncation(result);
     const recoveryLimitMs = reasoningOnly ? reasoningBudget?.recoveryMs() : undefined;
@@ -728,7 +741,7 @@ async function performRuntimeV2ProviderRequest(
         structuredActionRequired, canConcludeWithProse, canReportPartial,
         rebuildRetryMessages, wireCallbacks,
       });
-      recordObservedDecodeThroughput(retry.result);
+      recordObservedDecodeThroughput(retry.result, local);
       streamedText = "";
       carryReasoningFallback = retry.carryReasoningFallback;
       result = retry.result;
@@ -737,11 +750,14 @@ async function performRuntimeV2ProviderRequest(
       input.live.consecutiveReasoningTruncations = 0;
     }
   } catch (error) {
-    lane.reportFailure(error);
     if (measureActionCost) delete input.live.reasoningCost;
     input.live.latestProviderRequestSourceCoverage = [];
     input.live.latestProviderRequestSkillGuidanceWindows = [];
     input.signal.throwIfAborted();
+    if (!sending && (error instanceof TypeError || error instanceof ReferenceError)) {
+      throw new RuntimeV2ProviderSetupError(error);
+    }
+    lane.reportFailure(error);
     const rejection = explicitProviderInputOverflow(error);
     if (rejection === null) throw error;
     if (rebuild || input.allowInputRebuild === false || readOnly || responseStarted || dispatchCount > 1 ||

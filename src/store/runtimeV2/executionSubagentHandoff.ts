@@ -1,5 +1,5 @@
 import {
-  RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+  isRuntimeV2AdvisoryDirectReviewJob,
   runtimeV2InheritedSubagentAdvice,
   runtimeV2SubagentFindingRef,
   runtimeV2SubagentHandoffRequiresChildCitations,
@@ -86,7 +86,7 @@ export function recordRuntimeV2JoinedChildAnchor(
   const proposed = runtimeV2SubagentHandoffRequiresChildCitations(job);
   const advice = proposed && aggregate && result.inheritedEvidence.length
     ? runtimeV2InheritedSubagentAdvice(aggregate, job, result) : [];
-  const automaticReview = job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
+  const automaticReview = isRuntimeV2AdvisoryDirectReviewJob(job);
   const findings = result.status === "completed" ? result.report?.findings ?? [] : [];
   const cited = new Set(findings.flatMap(finding => finding.evidenceIds));
   const deliveredIds = new Set(result.evidence.map(item => item.id).filter(id => !proposed || cited.has(id)));

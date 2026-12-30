@@ -149,9 +149,9 @@ export function buildSubagentDelegationGuidance(input: {
   }
   if (input.preference === "preferred" && input.requirement !== "required") {
     return input.language === "en"
-      ? "MAIN schedules independent subagents. Each checks one goal within its assigned files. The parent verifies external documentation and versions. Continue independent work, use returned evidence and wait only for dependencies." +
+      ? "The user enabled proactive delegation. When available, delegate independent questions at the outset. Choose the split, keep the critical path local and wait only for dependencies. Each child checks one goal in its assigned files. The parent verifies external documentation and versions. Handle indivisible tasks directly." +
         (input.scope === "execution" ? " Staged edits require an execution contract or approved plan." : " Planning is read-only.")
-      : "MAIN 自动调度独立子任务。每个子任务核对一个目标，范围限于指定文件，父线程核对外部文档和版本。继续推进独立工作，复用交接证据，仅在依赖结果时等待。" +
+      : "用户开启了主动分工。条件允许时，一开始就将独立问题交给子智能体，具体分工由你决定。每个子任务核对一个指定文件范围内的目标，父线程核对外部文档和版本。自己推进主线，仅在依赖结果时等待。不可拆分的任务直接完成。" +
         (input.scope === "execution" ? "暂存修改需要实施约定或已批准计划。" : "计划阶段只读。");
   }
   const availability = input.requirement === "required"

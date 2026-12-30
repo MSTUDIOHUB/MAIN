@@ -113,6 +113,11 @@ export function localizedRuntimeV2FinalProjection(
         ].join("\n");
     return { ...projection, markdown };
   }
+  if (aggregate.terminalOutcome?.reason === "provider_request_setup_failed") {
+    return { ...projection, markdown: language === "en"
+      ? "MAIN could not prepare the next model request locally. Earlier changes and tool results are preserved."
+      : "MAIN 在本地准备下一次模型请求时遇到错误，已保留此前的修改和工具结果。" };
+  }
   if (
     aggregate.terminalOutcome?.reason ===
       "provider_transports_unavailable" ||

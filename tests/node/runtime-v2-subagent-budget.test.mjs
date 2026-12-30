@@ -2406,7 +2406,7 @@ test("explicit optional delegation and planning accept bounded reads before pare
     };
     const preferred = runtime.decideNextCommands(state, decide({ preference: "preferred" }))[0];
     assert.equal(preferred.kind, "request_model", "without a scope there is no runtime assignment");
-    assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(preferred.payload), false);
+    assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(preferred.payload), true, strategy);
     const [request] = runtime.decideNextCommands(state, decide());
     assert.equal(request.kind, "request_model");
     assert.deepEqual(request.payload.delegationHints, []);
@@ -2554,7 +2554,7 @@ test("preferred Direct Execute reviews the committed version automatically and p
   assert.equal(early.kind, "schedule_subagents");
   assert.equal(early.payload.arguments.access_mode, "read", "an unread modify target does not authorize an automatic writer");
   assert.equal(early.payload.arguments.required_paths, remaining);
-  assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(runtime.runtimeV2CollaborationPayload(state, preferred)), false);
+  assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(runtime.runtimeV2CollaborationPayload(state, preferred)), true);
   const [writeOffer] = runtime.decideNextCommands(state, withRoom);
   assert.equal(writeOffer.payload.modelImplementationAllowed, true, "a recorded contract enables an independent implementation");
   const held = runtime.runtimeV2CollaborationPayload(state, { ...withRoom, subagentCapacity: 0,

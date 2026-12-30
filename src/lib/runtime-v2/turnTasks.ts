@@ -104,7 +104,7 @@ export function formatRuntimeV2TurnTasksAnchor(
     ? ` Unedited change targets kept pending (${uneditedTargets.join("; ")}). ` +
       (contract || aggregate.strategy !== "execute"
         ? "Follow the approved scope and required changes."
-        : "You can verify existing edits now. Reconcile remaining targets with the request. If no edit is needed, record a separate no_change with the inspected paths and a reason. Keep required edits open.")
+        : "You can verify existing edits now. Reconcile remaining targets with the request. Use kind=inspect for read-only checks. If a planned edit is unnecessary, record a separate no_change with the inspected paths, kind=change and a reason. Keep required edits open.")
     : "";
   const updateRule = uneditedTargets.length || submitted.tasks.some(t => t.kind === "change" && !t.targets?.length)
     ? "Do not call update_tasks again unless the work, targets, or a task status changes."

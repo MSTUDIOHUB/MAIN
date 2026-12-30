@@ -5727,6 +5727,50 @@ test(`real OMLX starts semantic collaboration after runtime admission with ${sub
   }, { timeout: 60_000 }).toBe(true);
 });
 
+test(`real OMLX preferred Execute delegates from the button alone with ${subagentModel}`, async ({ page }, testInfo) => {
+  test.skip(!runRealOmlx || realOmlxFixture !== "csv" || !!process.env.REAL_OMLX_WORKSPACE);
+  test.setTimeout(480_000);
+  const workspace = (page as any).__realOmlxWorkspace as string;
+  const protectedFiles = ["src/hooks/useChartData.ts", "tests/creator-mapping.test.mjs", "package.json"];
+  const readProtected = () => Promise.all(protectedFiles.map(file => fs.readFile(path.join(workspace, file), "utf8")));
+  const before = await readProtected();
+  await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(subagentModel)}`);
+  await page.evaluate(() => {
+    const bridge = (window as any).__CODELY_E2E__;
+    bridge.setPreferSubagents(true);
+    void bridge.sendRealMessage(
+      "直接修复 src/hooks/useCsvParser.ts 的 CSV 创建者映射，保留 creator，同时正确返回 creatorName。核对 src/hooks/useChartData.ts 的消费逻辑和 tests/creator-mapping.test.mjs 的边界用例，说明兼容性。只改解析器，运行 npm test 验证。",
+      { resolvedIntent: "execute", runtimeIntentOverride: "execute", skipIntentResolution: true },
+    );
+  });
+  let runtime: any;
+  try {
+    await expect.poll(async () => {
+      const snapshot = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
+      runtime = snapshot.runtimeV2;
+      return !!runtime?.terminalOutcome && !snapshot.isGenerating;
+    }, { timeout: 440_000, intervals: [1_000] }).toBe(true);
+    expect((await createCsvCreatorMappingOracle()(workspace)).passed).toBe(true);
+    expect(await readProtected()).toEqual(before);
+    expect(runtime.strategy).toBe("execute");
+    expect(runtime.terminalOutcome.resultKind).toBe("success");
+    expect(runtime.terminal.exactlyOnce).toBe(true);
+    expect(runtime.events.some((e: any) => e.type === "validation.completed" && e.passed &&
+      e.evidence.some((item: any) => item.target === "npm test"))).toBe(true);
+    const firstDispatch = runtime.commands.findIndex((c: any) => c.kind === "schedule_subagents");
+    expect(firstDispatch).toBeGreaterThan(0);
+    expect(runtime.commands.slice(0, firstDispatch).filter((c: any) => c.kind === "request_model")).toHaveLength(1);
+    expect(runtime.subagents.some((job: any) => job.sourceToolCallId &&
+      job.parentRunId === runtime.runId && job.accessMode === "read" &&
+      job.status === "completed" && Number.isFinite(job.firstTokenAt) &&
+      runtime.events.some((e: any) => e.type === "subagent.handoff_delivered" &&
+        e.jobId === job.id && e.evidenceIds.length))).toBe(true);
+  } finally {
+    await fs.writeFile(testInfo.outputPath("button-execute.json"), JSON.stringify(runtime || {}, null, 2));
+    await page.evaluate(() => (window as any).__CODELY_E2E__.stopGeneration());
+  }
+});
+
 test(`real OMLX single-chain Execute keeps known version facts in the parent with ${subagentModel}`, async ({ page }, testInfo) => {
   test.skip(realOmlxFixture !== "csv");
   test.skip(!!process.env.REAL_OMLX_WORKSPACE, "Single-chain collaboration regression uses its own disposable project.");

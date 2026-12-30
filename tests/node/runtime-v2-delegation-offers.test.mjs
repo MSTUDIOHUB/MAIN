@@ -42,7 +42,7 @@ test("explicitly permitted read tools stay stable without a second assignment pr
   assert.match(instruction({ remainingSubagentCapacity: 3, activeSubagents: [{ id: "reader" }] }), /2 free child request slots/i);
 });
 
-test("automatic scheduling hides manual proposals throughout execution and planning", () => {
+test("automatic-only receipts stay closed while a current model grant permits proposals", () => {
   const payload = { collaborationPreferred: true, collaborationAllowed: true, automaticDelegation: true,
     modelDelegationAllowed: false, remainingSubagentCapacity: 3, collaborationRequestMode: "parallel", mode: "execute" };
   const prompt = patch => providerModeInstruction({ payload: { ...payload, ...patch } }, "", {
@@ -60,7 +60,7 @@ test("automatic scheduling hides manual proposals throughout execution and plann
     { activeSubagents: [{ id: "reader" }] },
   ]) assert.doesNotMatch(prompt(override), /MAIN schedules|spawn_subagent/);
   assert.equal(planDelegationOffer(null, "run", payload).guidance, "");
-  assert.equal(planDelegationOffer(null, "run", { ...payload, modelDelegationAllowed: true }).spawnAllowed, false);
+  assert.equal(planDelegationOffer(null, "run", { ...payload, modelDelegationAllowed: true }).spawnAllowed, true);
 });
 
 const first = {

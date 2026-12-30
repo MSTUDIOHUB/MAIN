@@ -40,6 +40,7 @@ use std::os::unix::process::CommandExt;
 mod agent_skills;
 mod canvas_assets;
 mod canvas_model;
+mod snapshot_export;
 mod canvas_impact;
 #[doc(hidden)]
 pub use canvas_impact::scan_canvas_dependencies;
@@ -12220,6 +12221,14 @@ fn extract_package_archive_in_workspace(
     workspace: &Path,
     zip: &Path,
 ) -> Result<ExtractedPackageArchive, String> {
+    extract_package_archive(workspace, zip, false)
+}
+
+fn extract_package_archive(
+    workspace: &Path,
+    zip: &Path,
+    from_github: bool,
+) -> Result<ExtractedPackageArchive, String> {
     const MAX_PROTOCOL_PACKAGE_ENTRIES: usize = 2_048;
     const MAX_PROTOCOL_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -12236,6 +12245,10 @@ fn extract_package_archive_in_workspace(
         ));
     }
     let mut declared_bytes = 0_u64;
+    let mut skill_tree_bytes = 0_u64;
+    let mut skill_tree = HashSet::new();
+    let mut has_skill = false;
+    let mut root = None;
     for index in 0..archive.len() {
         let entry = archive
             .by_index(index)
@@ -12243,12 +12256,28 @@ fn extract_package_archive_in_workspace(
         declared_bytes = declared_bytes
             .checked_add(entry.size())
             .ok_or_else(|| "协议包解压大小溢出".to_string())?;
-        if declared_bytes > MAX_PROTOCOL_PACKAGE_BYTES {
-            return Err(format!(
-                "协议包解压后不得超过 {} MiB",
-                MAX_PROTOCOL_PACKAGE_BYTES / 1024 / 1024
-            ));
+        if from_github {
+            let name = entry.name().map_err(|e| e.to_string())?;
+            // Only select a single, conventional repository wrapper. Do not
+            // split small packages or fall back to importing unrelated files.
+            if let Some((wrapper, path)) = name.split_once('/') {
+                if path.starts_with("skills/") || matches!(path, "LICENSE" | "LICENSE.md" | "LICENSE.txt") {
+                    if root.get_or_insert_with(|| wrapper.to_owned()) != wrapper {
+                        return Err("GitHub Skill archive contains multiple roots".into());
+                    }
+                    has_skill |= path.ends_with("/SKILL.md");
+                    skill_tree.insert(index);
+                    skill_tree_bytes += entry.size();
+                }
+            }
         }
+    }
+    let selected_only = declared_bytes > MAX_PROTOCOL_PACKAGE_BYTES;
+    if selected_only && (!has_skill || skill_tree_bytes > MAX_PROTOCOL_PACKAGE_BYTES) {
+        return Err(format!(
+            "协议包解压后不得超过 {} MiB。大型 GitHub 仓库需将独立技能放在 skills/ 目录。",
+            MAX_PROTOCOL_PACKAGE_BYTES / 1024 / 1024
+        ));
     }
 
     // Derive package name from the ZIP filename (without extension)
@@ -12308,6 +12337,9 @@ fn extract_package_archive_in_workspace(
         let mut written_bytes = 0_u64;
         let mut entry_paths = HashSet::new();
         for i in 0..archive.len() {
+            if selected_only && !skill_tree.contains(&i) {
+                continue;
+            }
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
@@ -15235,6 +15267,7 @@ pub fn run() {
             canvas_store::delete_canvas_board,
             canvas_store::read_canvas_image,
             canvas_model::export_canvas_model,
+            snapshot_export::export_chat_snapshot,
             canvas_assets::ingest_canvas_asset_file,
             canvas_assets::ingest_canvas_asset_bytes,
             canvas_assets::read_canvas_asset_content,

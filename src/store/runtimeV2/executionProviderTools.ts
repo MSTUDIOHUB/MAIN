@@ -21,6 +21,8 @@ import {
 } from "../../lib/runtime-v2";
 import {
   CREATE_SKILL_TOOL_NAME,
+  CREATE_ARTIFACT_TOOL_NAME,
+  supportsChatArtifact,
   MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
   supportsMainOperation,
   ENABLE_UNITY_OFFICIAL_MCP_TOOL,
@@ -152,7 +154,8 @@ function runtimeV2CollaborationProviderToolNames(input: {
   if (mode === "chat" || !hasWorkspace || isChatContext(input.ports)) {
     return names;
   }
-  if (input.command.payload.automaticDelegation === true) {
+  if (input.command.payload.automaticDelegation === true && input.command.payload.modelDelegationAllowed !== true &&
+      input.command.payload.schedulingExplained !== true) {
     if (active.length || input.command.payload.settledSubagentCount) names.add("wait_subagents");
     return names;
   }
@@ -286,9 +289,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       collaboration.has("wait_subagents")
     );
   }
-  // The scheduler opens wait_subagents only after the first admission.
-  // Keep it out of the fixed core on both read and execution requests.
-  const autoWait = input.command.payload.automaticDelegation === true && collaboration.has("wait_subagents");
+  const autoWait = input.command.payload.automaticDelegation === true && !collaboration.has("spawn_subagent") &&
+    collaboration.has("wait_subagents");
   const coreCollaboration = autoWait ? [] : collaboration;
   if (mode === "analyze") {
     const readCandidates = !hasWorkspace
@@ -347,6 +349,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const hasWaitCommandJob = hasRunCommand && (hasActiveCommandJobs || Boolean(admittedDynamic?.has(WAIT_COMMAND_JOB)));
   const hasReadCommandOutput = hasCurrentCommandDiagnostics;
   const requirement = aggregate?.objective.completionRequirement;
+  const attachment = requirement?.kind === "requested_operation" && requirement.channel === "artifact";
   const requestedControls = requirement?.kind === "requested_operation" && requirement.channel === "external"
     ? requirement.mainOperations || [] : [];
   const launched = !!(requestedControls.length && aggregate && mainOperationProgress(aggregate).some(item => item.receipt?.runId));
@@ -354,6 +357,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
     if (managed && MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(name)) return false;
+    if (attachment && !supportsChatArtifact(name)) return false;
+    if (name === CREATE_ARTIFACT_TOOL_NAME) return !investigationOnly && aggregate?.strategy === "execute" && !aggregate.workPlan;
     if (requestedControls.length && !supportsMainOperation(requestedControls, name, launched)) return false;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
     if (name === ASK_USER_QUESTIONS) return (mode === "execute" || mode === "validate") &&
@@ -421,6 +426,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     sessionKey,
     prompt: objectiveText,
     alwaysInclude: new Set([...coreCollaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ASK_USER_QUESTIONS, ...planTools,
+      ...(attachment ? [CREATE_ARTIFACT_TOOL_NAME] : []),
       ...(contract || canDelegateDirectExecuteWrites ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(!investigationOnly && requestedControls.length
         ? [...requestedControls.map(goal => mainOperationTool(goal.operation)), "list_workspace_sessions", "inspect_main",

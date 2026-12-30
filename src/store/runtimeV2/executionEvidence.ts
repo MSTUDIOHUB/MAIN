@@ -62,12 +62,14 @@ export function recordToolResultHistory(input: {
   readonly runtimeToolReceipt?: import("../../lib/agentMessages").AgentMessage["runtimeToolReceipt"];
 }): void {
   const toolCallId = String(input.command.payload.toolCallId || "");
-  appendRuntimeV2ToolResultHistory(
+  const publish = () => appendRuntimeV2ToolResultHistory(
     input.ports.live,
     toolCallId,
     input.status === "succeeded" ? input.content : `[runtime-v2 failed action: ${runtimeV2ProviderToolCallIdentity({ name: input.toolName, arguments: input.command.payload.arguments as Record<string, unknown> || {} })}]\n${input.content}`,
     input.status === "succeeded" ? input.runtimeToolReceipt : undefined,
   );
+  if (input.ports.pendingReadHistory) input.ports.pendingReadHistory.push(publish);
+  else publish();
 }
 
 export function toolDefinitionExists(

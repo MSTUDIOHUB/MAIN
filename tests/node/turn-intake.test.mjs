@@ -248,7 +248,7 @@ test("preferred subagent collaboration serves the requested outcome without maxi
   });
 
   assert.match(block, /subagentPreference: preferred/);
-  assert.match(block, /MAIN 自动调度独立子任务.*依赖结果时等待/);
+  assert.match(block, /用户开启了主动分工.*具体分工由你决定.*依赖结果时等待/);
   assert.match(block, /暂存修改需要实施约定或已批准计划/);
   assert.doesNotMatch(block, /spawn_subagent|尽可能多|至少两个|本轮必须启动/);
 });

@@ -108,6 +108,7 @@ export type TaskBlock =
     })
   | (TaskBlockBase & {
       type: "tool";
+      artifact?: import("./chatArtifact").ChatArtifact;
       /** Provider-facing name retained for display and lifecycle matching. */
       toolName: string;
       /** Canonical runtime capability used for semantic UI classification. */

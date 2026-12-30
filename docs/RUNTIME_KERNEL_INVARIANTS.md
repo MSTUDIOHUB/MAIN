@@ -87,6 +87,8 @@
 
 ## 推进、停滞和结束
 
+同一模型回复中连续的内置工作区读取可由[控制器](../src/lib/runtime-v2/controller.ts)每批并发至多四项。仅限 `read_file`、`grep_search`、`glob_search` 和 `list_directory`。先逐项检查并持久化调度，执行时再核对权限。审批、外部读取、写入、验证和其他工具保留顺序边界。原生调用可以乱序返回，模型历史和完成回执按调用顺序提交。恢复只重跑未结算的读取，副作用仍须单独落盘派发栅栏。见[并发和恢复测试](../tests/node/runtime-v2-concurrent-reads.test.mjs)。
+
 一次运行可以直接回答，也可以多次往返于观察、修改和验证。阶段描述工作重点。[阶段判断](../src/lib/runtime-v2/phaseTransition.ts)和[下一动作](../src/lib/runtime-v2/decision.ts)根据记录推导，验证期间仍可补查和提交有依据的修复。新修改会使旧版本的验收失效。只读取了源码时，`source_only_frontier` 可以提示用户目标和缺少的结果，不能强制写入。
 
 | 信号 | 如何解释 |
@@ -161,7 +163,7 @@
 
 自动只读调查可在建立清单前开始。调度时记录主会话保留的版本化文件，恢复后重新核对版本和范围隔离。主会话复用交接结果，优先推进自己的独立工作。只读调查不会授予修改权限，开发任务仍核对确认的目标、依赖和写入授权。见[只读分工与交接回归](../tests/node/runtime-v2-review-parent-work.test.mjs)。
 
-[协作决策](../src/lib/runtime-v2/decision.ts)区分本轮允许、偏好、明确要求和禁止。开启子智能体后，由[调度器](../src/lib/runtime-v2/automaticSubagents.ts)依据清单、实施约定和已批准计划分派独立范围，[只读审查](../src/lib/runtime-v2/automaticReview.ts)需要可核验的来源。调度器给主会话保留独立工作。按运行身份、操作和目标去重，不从清单推导写权限。明确的用户委派要求仍单独验收。
+[协作决策](../src/lib/runtime-v2/decision.ts)区分本轮允许、偏好、明确要求和禁止。开启子智能体后，模型可在首个可用请求中直接提出独立分工。[调度器](../src/lib/runtime-v2/automaticSubagents.ts)依据清单、实施约定和已批准计划补派尚未覆盖的独立范围。[只读审查](../src/lib/runtime-v2/automaticReview.ts)需要可核验的来源。调度器给主会话保留独立工作。按运行身份、操作和目标去重，不从清单推导写权限。明确的用户委派要求仍单独验收。
 
 - **并发**　[通道管理](../src/lib/modelLaneCoordinator.ts)按实际容量安排请求。已排队、任务运行中、两个模型请求确有进展重叠分别记录。产品名称、子任务数量或空闲内存不能证明已经并行。容量限制约束同时运行的请求，避免把它解释为整个回合的子任务总数。
 - **等待**　自动派出调查或实现子任务后，[调度器](../src/lib/runtime-v2/subagentParentWork.ts)对照本次运行的清单、子任务范围和新增证据。主会话尚未推进且仍有可能独立处理的事项时，对同一子任务最多暂缓一次显式等待，记录 `runtime_v2_subagent_wait_deferred`。主会话可以用 `no_independent_work=true` 直接确认依赖，也可以收到提醒后用原参数再次等待，无需补读。暂缓回执不计进展或停滞。已就绪报告、必需任务、显式委派的写入和最终汇合沿用各自的处理路径。详见[调度与恢复测试](../tests/node/runtime-v2-subagent-parent-work.test.mjs)。

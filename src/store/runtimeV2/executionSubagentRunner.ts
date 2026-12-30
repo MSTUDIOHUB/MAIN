@@ -17,7 +17,7 @@ import { getToolTarget } from "../../lib/toolTarget";
 import {
   advanceRuntimeV2ChildRecoveryStallLease,
   buildRuntimeV2SubagentReportRepairPrompt,
-  RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+  isRuntimeV2AdvisoryDirectReviewJob,
   runtimeV2ChildRecoveryStallExpired,
   runtimeV2ChildEvidenceId,
   runtimeV2EvidenceVersion,
@@ -415,7 +415,7 @@ async function runRuntimeV2Child(input: {
         // never a child citation, a write lease or a fresh progress event.
         const workspace = ports.context.runWorkspace;
         if (call.name === "read_file" && workspace && sourceCoverage?.length &&
-            input.job.scheduleOrigin !== RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN &&
+            !isRuntimeV2AdvisoryDirectReviewJob(input.job) &&
             !call.arguments.selector && !call.arguments.__raw) {
           const source = sourceCoverage.find(item => runtimeV2ProviderReadIsMaterialized(call, [item], workspace));
           const proof = source && inheritedEvidence.find(item => item.kind === "source" &&
@@ -561,7 +561,7 @@ async function runRuntimeV2Child(input: {
           const readWindow = call.name === "read_file" ? extractExactReadFileWindow(output) : null;
           const source = readWindow && normalizedRuntimeV2SubagentPath(readWindow.metadata.path) === normalizedRuntimeV2SubagentPath(target)
             ? readWindow.metadata : null;
-          const sourceVersion = input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN
+          const sourceVersion = isRuntimeV2AdvisoryDirectReviewJob(input.job)
             ? source?.contentVersion : null;
           const version = isValidation
             ? runtimeV2ValidationEvidenceVersion(rawOutput)
@@ -595,6 +595,8 @@ async function runRuntimeV2Child(input: {
                   kind: sourceVersion ? "source" : "subagent",
                   target,
                   version,
+                  ...(source?.contentVersion && input.job.accessMode === "read" && input.job.scopeKey?.startsWith("model-read:")
+                    ? { childReadVersion: source.contentVersion } : {}),
                 }
               : null;
           if (childEvidence) {

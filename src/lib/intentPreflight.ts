@@ -6,6 +6,7 @@ import { resolveJsonObjectOutputOptions, streamChatCompletion, type StreamResult
 import {
   excerptInvestigationFindings,
   getIntentPolicy,
+  isStandaloneChatArtifact,
   looksLikeExplicitWorkspaceMutationRequest,
   SEMANTIC_ANSWER_FORMATS,
   SEMANTIC_WORK_TYPES,
@@ -184,8 +185,9 @@ export function normalizePreflightResult(
   const planExcerpt = typeof candidate.planRequestExcerpt === "string" && candidate.planRequestExcerpt.trim();
   const explicitPlanRequest = !!planExcerpt && currentInput.includes(planExcerpt);
   const required = semantic.requiredCapabilities;
-  const operation = semantic.mainOperations?.length ? "mcp" : semanticOperationKind(semantic.workType, required);
-  const operationRequired = operation !== "none";
+  const attachment = isStandaloneChatArtifact(semantic);
+  const operation = attachment ? "none" : semantic.mainOperations?.length ? "mcp" : semanticOperationKind(semantic.workType, required);
+  const operationRequired = attachment || operation !== "none";
   const inferredIntent = semantic.workType === "plan"
     ? explicitPlanRequest ? "plan" : required.includes("workspace_read") ? "analyze" : "respond"
     : operationRequired ? "execute"
@@ -503,7 +505,8 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt.",
-    'Choose answerFormat="canvas" for a requested visual or when an interactive preview, chart or diagram would explain the result better, even without a slash command. Respect text-only and exact formats. Presentation alone needs no tools or MAIN operation. Preserve the underlying work and its permissions.',
+    'Choose answerFormat="artifact" for a standalone downloadable chat attachment (pixel sprite, SVG, text, Markdown, JSON or CSV), workType="implement", requiredCapabilities=[] unless separate access is requested. Preserve workspace_write for project changes, edits or saving to a local path. An attachment is not a MAIN control or a shell command.',
+    'Choose answerFormat="canvas" for an inline visualization or when an interactive preview, chart or diagram would explain the result better, even without a slash command. Respect text-only and exact formats. Presentation alone needs no tools or MAIN operation. Preserve the underlying work and its permissions.',
     ...(hasVisualizePrefix(currentRequest) ? [
       'The leading slash command requests answerFormat="canvas" in chat. Creating a self-contained HTML widget here is workType="answer" with requiredCapabilities=[]. Preserve any separate request to inspect files, save or modify files (workspace_write), run commands, and all user restrictions.',
     ] : []),

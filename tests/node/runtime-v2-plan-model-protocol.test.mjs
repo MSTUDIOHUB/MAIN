@@ -86,7 +86,7 @@ test("plan intent analysis receives the collaboration method before decompositio
   assert.equal(messages[0]?.role, "system",
     "the initial planning request receives the method before the user's decomposition begins");
   assert.match(system, /\[COLLABORATION METHOD\]/);
-  assert.match(system, /MAIN schedules independent subagents.*Planning is read-only/i);
+  assert.match(system, /user enabled proactive delegation.*Planning is read-only/i);
   assert.equal(messages[1]?.content, "Repair the multi-file open flow.");
   assert.doesNotMatch(system, /spawn_subagent|Delegate implementation/);
   assert.match(system, /wait only for dependencies/);

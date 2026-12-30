@@ -2,6 +2,7 @@ export const RUNTIME_V2_ENGINE_VERSION = "v2" as const;
 export const RUNTIME_V2_EVENT_SCHEMA_VERSION = "runtime-v2-event.v1" as const;
 export const RUNTIME_V2_CHECKPOINT_SCHEMA_VERSION = "turn-runtime-checkpoint.v5" as const;
 export const RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN = "runtime_direct_contract_review" as const;
+export const RUNTIME_V2_ADVISORY_REVIEW_SCOPE_PREFIX = "proactive-v2:advisory-review:" as const;
 export const RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT = 32_000;
 
 export const RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS = 4_000;
@@ -110,7 +111,7 @@ export type RuntimeV2CompletionRequirement =
   | { readonly kind: "workspace_change"; readonly conditionalTargets?: readonly string[]; readonly editorDiagnostics?: true; readonly waitForEditorVerification?: true; readonly avoidUnityEditor?: true; readonly requireUnityEditor?: true;
       readonly repairCompilation?: true; readonly fixedChangeScope?: true; readonly writeDirectory?: string;
       readonly documentTargets?: readonly (string | null)[] }
-  | { readonly kind: "requested_operation"; readonly channel: "command" | "external";
+  | { readonly kind: "requested_operation"; readonly channel: "command" | "external" | "artifact";
       readonly exactCommand?: string; readonly exactCwd?: string; readonly toolName?: string; readonly action?: string;
       readonly mainOperations?: readonly import("../mainOperations").MainOperationGoal[];
       readonly investigationOnly?: true }
@@ -147,6 +148,8 @@ export interface RuntimeV2EvidenceReference {
   readonly kind: "source" | "tool" | "mutation" | "validation" | "subagent" | "user";
   readonly target: string;
   readonly version: string | null;
+  /** An exact child read can document inspection, never a parent edit lease. */
+  readonly childReadVersion?: string;
   /** Mutation baseline captured at the write boundary; 'deleted' means absent. */
   readonly previousVersion?: string | null;
 }
@@ -180,6 +183,7 @@ export interface RuntimeV2ExecutionValidationAuthority {
  * generic progress prose after the fact.
  */
 export interface RuntimeV2ToolPresentation {
+  readonly artifact?: import("../chatArtifact").ChatArtifact;
   readonly toolName: string;
   readonly target: string;
   readonly message?: string;
@@ -311,6 +315,8 @@ export interface RuntimeV2NormalizedProviderResult {
   readonly withheldReason?: "awaiting_verification" | "awaiting_execution_evidence";
   /** Set by MAIN when adopting intake firstReads without a live execution/analyze model call. */
   readonly preparedWorkspaceRead?: true;
+  /** Whether the admitted proposal actually survived tool-surface filtering. */
+  readonly delegationToolOffered?: boolean;
   readonly toolCalls: readonly RuntimeV2NormalizedToolCall[];
   readonly diagnostics: readonly RuntimeV2ProviderDiagnostic[];
   /** Provider-only continuation for this response's existing event owner. */
@@ -390,6 +396,13 @@ export interface RuntimeV2SubagentJob {
   readonly closedAt: number | null;
   readonly summary: string | null;
   readonly report?: import("./subagentReport").RuntimeV2SubagentReportV1 | null;
+}
+
+export function isRuntimeV2AdvisoryDirectReviewJob(
+  job: Pick<RuntimeV2SubagentJob, "scheduleOrigin" | "scopeKey">,
+): boolean {
+  return job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN ||
+    job.scopeKey?.startsWith(RUNTIME_V2_ADVISORY_REVIEW_SCOPE_PREFIX) === true;
 }
 
 export interface RuntimeV2SubagentTelemetry {

@@ -2,6 +2,8 @@ import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { latestTurnTaskReceipt } from "../../lib/runtime-v2/turnTaskReceipt";
 import { taskSourceIndex } from "../../lib/runtime-v2/turnTaskTargets";
 import { scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
+import { isReadOnlyShellInspectionToolCall } from "../../lib/repetitionGuard";
+import { hasRuntimeV2ValidationVerdict, isIsolatedTestAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { diagnosticSourceHints } from "../../lib/runtime-v2/validationDiagnostics";
 import { pendingValidationFailures } from "../../lib/runtime-v2/validationRetry";
 import { validationDependencyMissing, validationRunnerUnavailable } from "../../lib/runtime-v2/validationRunnerUnavailable";
@@ -18,9 +20,14 @@ import { runtimeV2UnityRepairContext } from "../../lib/runtime-v2/unityRepairLoo
 import { extractExactReadFileWindow, type ExactReadFileWindow } from "../../lib/readFileWindow";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import {
+  hasPendingDirectExecutionContractTargets,
+  runtimeV2DirectExecuteReadyForConclusion,
+} from "../../lib/runtime-v2/executeEvidence";
+import {
   areRuntimeV2SubagentWriteScopesDisjoint as scopesDisjoint,
   deriveRuntimeV2PlanExecutionCoverage,
   deriveRuntimeV2PlanExecutionFrontier,
+  RUNTIME_V2_ADVISORY_REVIEW_SCOPE_PREFIX,
   runtimeV2SubagentScopeFits,
   runtimeV2JobMatchesSchedule,
   type RuntimeV2Command,
@@ -354,6 +361,7 @@ export function deriveProactiveCollaboration(input: {
     primaryPaths = paths,
     parentPaths: readonly string[] = [],
     dependencyVersions: readonly [string, string][] = [],
+    scopePrefix?: string,
   ) => {
     const allowedPaths = [...new Set(paths)].sort();
     if (!allowedPaths.length || !runtimeV2SubagentScopeFits(allowedPaths) ||
@@ -370,7 +378,7 @@ export function deriveProactiveCollaboration(input: {
       if (versions.has(path) && versions.get(path) !== version) return;
       versions.set(path, version);
     }
-    const scopeKey = `proactive-v2:${taskKind}:${sha256Hex(JSON.stringify([purpose, scopeVersion]))}`;
+    const scopeKey = `${scopePrefix ?? `proactive-v2:${taskKind}:`}${sha256Hex(JSON.stringify([purpose, scopeVersion]))}`;
     const proactiveKey = sha256Hex(JSON.stringify([runId, scopeKey]));
     if (attempts.has(proactiveKey) || jobs.some(job => job.scopeKey === scopeKey) ||
       [...activeJobs, ...jobs.filter(job => !job.proactiveKey && job.taskKind === taskKind)].some(job => !scopesDisjoint(job.allowedPaths, allowedPaths))) return;
@@ -452,6 +460,124 @@ export function deriveProactiveCollaboration(input: {
             `Review ${target.path} against the requested goal. ${target.question ? target.question + " " : ""}Use the existing source evidence. Report only file-local findings and their impact. The parent handles ${parent.path} and integration.`,
             ["independent_read"], [target.path], [parent.path]);
         }
+      }
+    }
+  }
+  if (
+    state.strategy === "execute" &&
+    !approved &&
+    input.preference === "preferred" &&
+    state.phase === "validating" &&
+    !runtimeV2PendingGuidance(state) &&
+    !isRuntimeV2EditorDiagnosticRepair(state) &&
+    !runtimeV2DirectExecuteReadyForConclusion(state) &&
+    (!contract || !hasPendingDirectExecutionContractTargets(state))
+  ) {
+    const mutationInfo = new Map<string, { count: number; firstSequence: number; latestSequence: number }>();
+    for (const receipt of runtimeV2WorkspaceChangeReceipts(state)) {
+      if (!("run" in receipt) || receipt.run.runId !== runId) continue;
+      for (const evidence of receipt.evidence) {
+        if (evidence.kind !== "mutation") continue;
+        const path = normalizeValidationWorkspaceCwd(evidence.target, workspace);
+        if (!path || path === "." || /[,\r\n`'"]/.test(path) || !files.has(path)) continue;
+        if (!evidence.version || !isRuntimeV2FileVersion(evidence.version) || evidence.version.startsWith("deleted")) continue;
+        const existing = mutationInfo.get(path);
+        if (!existing) {
+          mutationInfo.set(path, { count: 1, firstSequence: receipt.sequence, latestSequence: receipt.sequence });
+        } else {
+          existing.count += 1;
+          existing.latestSequence = Math.max(existing.latestSequence, receipt.sequence);
+        }
+      }
+    }
+    if (mutationInfo.size > 0) {
+      const firstMutationSequence = Math.min(...[...mutationInfo.values()].map(item => item.firstSequence));
+      const latestAllMutationSeq = Math.max(...[...mutationInfo.values()].map(item => item.latestSequence));
+      let latestValidatingPhaseSeq = 0;
+      let latestPostMutationFailureSeq = 0;
+      let latestPostMutationPassSeq = 0;
+      for (const event of state.events) {
+        if (!("run" in event) || event.run.runId !== runId) continue;
+        if (event.type === "phase.changed" && event.phase === "validating") {
+          latestValidatingPhaseSeq = Math.max(latestValidatingPhaseSeq, event.sequence);
+        }
+        if (event.sequence <= firstMutationSequence || event.type !== "validation.completed" ||
+            !hasRuntimeV2ValidationVerdict(event)) continue;
+        if (event.passed) {
+          latestPostMutationPassSeq = Math.max(latestPostMutationPassSeq, event.sequence);
+        } else {
+          latestPostMutationFailureSeq = Math.max(latestPostMutationFailureSeq, event.sequence);
+        }
+      }
+      const postEditVerificationFrontierSeq = Math.max(latestAllMutationSeq, latestValidatingPhaseSeq);
+      const commands = scheduledCommandsByKey(state);
+      // A diagnostic command may run outside the acceptance contract. Reads,
+      // permission denials and replayed receipts are not verification attempts.
+      const hasDiagnosticAttempt = state.events.some(event => {
+        if (event.sequence <= postEditVerificationFrontierSeq || event.type !== "tool.completed" ||
+            event.run.runId !== runId || event.receiptOrigin === "replayed" || event.status === "blocked") return false;
+        if (isIsolatedTestAttempt(event)) return true;
+        const command = commands.get(event.idempotencyKey);
+        return command?.kind === "execute_tool" && command.payload.toolName === "run_command" &&
+          (event.status === "succeeded" || event.failureKind === "execution_failed") &&
+          !isReadOnlyShellInspectionToolCall("run_command", (command.payload.arguments ?? {}) as Record<string, unknown>);
+      });
+      const sortedTargets = [...mutationInfo.entries()].sort((a, b) => b[1].latestSequence - a[1].latestSequence);
+      for (const [path, info] of sortedTargets) {
+        if (latestPostMutationPassSeq > info.latestSequence && latestPostMutationFailureSeq <= latestPostMutationPassSeq) {
+          continue;
+        }
+        const hasValidationFailure = latestPostMutationFailureSeq > Math.max(info.firstSequence, latestPostMutationPassSeq);
+        const hasIterativeRevision = info.count >= 2;
+        if (!hasValidationFailure && !hasIterativeRevision && !hasDiagnosticAttempt) continue;
+
+        let priorScheduledSeq = 0;
+        for (const job of jobs) {
+          if (!job.scopeKey.startsWith(RUNTIME_V2_ADVISORY_REVIEW_SCOPE_PREFIX) ||
+              !job.allowedPaths.includes(path) ||
+              job.status !== "completed") continue;
+          let seq = job.proactiveKey ? (attempts.get(job.proactiveKey)?.sequence ?? 0) : 0;
+          if (!seq) {
+            const matchingSchedule = state.events.find(event =>
+              event.type === "command.scheduled" &&
+              event.command.kind === "schedule_subagents" &&
+              event.run.runId === runId &&
+              runtimeV2JobMatchesSchedule(job, event.command),
+            );
+            seq = matchingSchedule?.sequence ?? 0;
+          }
+          priorScheduledSeq = Math.max(priorScheduledSeq, seq);
+        }
+        if (priorScheduledSeq > 0 &&
+            !(latestPostMutationFailureSeq > priorScheduledSeq && info.latestSequence > priorScheduledSeq)) {
+          continue;
+        }
+
+        const contractItem = contract?.changes.find(change =>
+          change.operation !== "preserve" && change.targets.includes(path),
+        );
+        const scopeContext = contractItem
+          ? `Contract change: ${contractItem.change}\nExpected outcome: ${contractItem.expectedOutcome}`
+          : `Requested objective: ${state.objective.text}`;
+        const objective = [
+          `Read the current post-mutation version of ${path} and conduct an independent advisory code review.`,
+          scopeContext,
+          hasValidationFailure
+            ? "A post-mutation verification check has failed in this run; inspect for subtle logic bugs, off-by-one/indexing errors, edge cases, and spec mismatches."
+            : "Inspect spec compliance, edge cases, boundary conditions, and subtle regressions.",
+          "Cite exact file paths and line evidence from your own read_file receipt. Keep findings advisory and do not run acceptance checks.",
+        ].join("\n");
+        add(
+          "review",
+          input.language === "zh" ? "改动独立复核" : "Independent change review",
+          [path],
+          objective,
+          ["direct_post_mutation_review", path],
+          [path],
+          [],
+          [],
+          RUNTIME_V2_ADVISORY_REVIEW_SCOPE_PREFIX,
+        );
       }
     }
   }

@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
-function fixture({ intent = "execute", workspace = "", policy = { enabled: true, provider: "bing" }, liveEnabled = true } = {}) {
+function fixture({ intent = "execute", workspace = "", policy = { enabled: true, provider: "bing" }, liveEnabled = true, failSetup = false } = {}) {
   const calls = [];
   const requests = [];
   const abort = new AbortController();
+  const lanes = { acquired: 0, released: 0 };
   let state;
   let id = 0;
   const load = createTsModuleLoader({
@@ -17,8 +18,19 @@ function fixture({ intent = "execute", workspace = "", policy = { enabled: true,
       deriveBudgetedStreamSettings: () => ({ provider: "OMLX", apiProtocol: "openai", toolProtocol: "native", model: "fixture", contextLimit: 32768 }),
       deriveProviderAdapterCapabilities: () => ({ nativeToolRoundTrip: true, reasoningToggle: false }),
     },
-    "../../lib/modelLaneCoordinator": { acquireModelLane: async () => ({ markFirstToken() {}, reportFailure() {}, release() {}, setPressureHandler() {} }) },
+    "../../lib/modelLaneCoordinator": {
+      getModelLaneActiveRequestCount: () => 1,
+      acquireModelLane: async () => {
+        lanes.acquired++;
+        if (failSetup && lanes.acquired > 1) abort.abort();
+        return { markFirstToken() {}, reportFailure() {}, release() { lanes.released++; }, setPressureHandler() {} };
+      },
+    },
     "../../lib/streaming": {
+      isLocalProfile: settings => {
+        if (failSetup && lanes.acquired) throw new TypeError("invalid local stream configuration");
+        return settings.provider === "OMLX";
+      },
       isStreamOutputLimited: () => false,
       streamChatCompletion: async (messages, settings, callbacks, signal, tools) => {
         requests.push({ tools: tools.map(tool => tool.function.name), aggregate: JSON.parse(JSON.stringify(state.runtimeV2Checkpoints.turn.aggregate)) });
@@ -54,7 +66,7 @@ function fixture({ intent = "execute", workspace = "", policy = { enabled: true,
   const live = load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState();
   const ports = { get: () => state, set: patch => { state = { ...state, ...(typeof patch === "function" ? patch(state) : patch) }; }, context, live,
     now: () => 3, nextId: kind => `${kind}-${++id}`, logStoreEvent() {} };
-  return { calls, requests, context, runtime, load, run, turn, abort, ports, get state() { return state; },
+  return { calls, requests, lanes, context, runtime, load, run, turn, abort, ports, get state() { return state; },
     async search(args = { query: "service status" }) {
       const command = { kind: "execute_tool", phase: "observing", run, idempotencyKey: "search", payload: { toolName: "web_search", toolCallId: "search-call", arguments: args } };
       live.messages.push({ role: "assistant", content: "", tool_calls: [{ id: "search-call", type: "function", function: { name: "web_search", arguments: JSON.stringify(args) } }] });
@@ -111,6 +123,17 @@ test("disabled or missing historical network policy cannot be enabled by the liv
     assert.deepEqual(f.calls, []);
     assert.equal(f.load("src/store/runtimeV2/executionAuthorizationContext.ts").authorizationFor(f.ports).toolCatalog.lookup("web_search").status, "unknown");
   }
+});
+
+test("a local adapter error after lane acquisition releases the lane and settles without a wire retry", async () => {
+  const f = fixture({ failSetup: true });
+  f.context.capabilityRestrictions = ["workspace_read"];
+  await f.runActualRunner({ fresh: true });
+  assert.deepEqual(f.lanes, { acquired: 1, released: 1 });
+  assert.equal(f.requests.length, 0);
+  const state = f.state.runtimeV2Checkpoints.turn.aggregate;
+  assert.equal(state.terminalOutcome.reason, "provider_request_setup_failed");
+  assert.equal(state.events.filter(event => event.type === "turn.completed").length, 1);
 });
 
 test("fresh Execute seals the Turn's network selection before a real provider/tool roundtrip", async () => {

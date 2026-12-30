@@ -190,6 +190,8 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
     ...(proactiveCollaborationCandidateCount > 0 ? { proactiveCollaborationCandidateCount } : {}),
     ...(proactiveCollaborationSourceTargetCount > 0 ? { proactiveCollaborationSourceTargetCount } : {}),
     ...(hasCollaborationSignal ? {
+      automaticDelegation: command.payload.automaticDelegation === true,
+      modelDelegationAllowed: command.payload.modelDelegationAllowed === true,
       collaborationRequestMode: String(command.payload.collaborationRequestMode || "serialized"),
       remainingSubagentCapacity: Math.max(0, Math.floor(Number(command.payload.remainingSubagentCapacity) || 0)),
     } : {}),

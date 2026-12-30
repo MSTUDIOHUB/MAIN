@@ -194,6 +194,8 @@ export interface RuntimeV2LiveExecutionState {
 }
 
 export interface RuntimeV2ExecutionPortsInput {
+  /** Call-local, never persisted. Only used for the unsent suffix of a read batch. */
+  readonly pendingReadHistory?: Array<() => void>;
   readonly recordUserWait?: (commandKey: string, requestId: string, waiting: boolean) => Promise<void>;
   readonly get: StoreGet;
   readonly set?: StoreSet;

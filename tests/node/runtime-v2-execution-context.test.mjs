@@ -7272,7 +7272,7 @@ test("preferred collaboration keeps the user's deliverable authoritative instead
   assert.doesNotMatch(prompt, /prioritize issuing|up to 2 spawn_subagent calls|as many|must delegate/i);
 });
 
-test("the assembled execution request describes optional delegation only through currently available tools", () => {
+test("the assembled request keeps user preference stable and offers concrete delegation only when available", () => {
   const system = (subagentPreference, subagentRequirement = "optional") => {
     const live = executionTypes.createRuntimeV2LiveExecutionState();
     return providerHistory.providerHistory(live, {
@@ -7291,7 +7291,10 @@ test("the assembled execution request describes optional delegation only through
   const surface = { hasReadFile: true, hasMutation: true, hasWaitSubagents: false };
   const prompt = (extra, available) => base + providerRequest.providerModeInstruction(
     { payload: { ...payload, ...extra } }, "", { ...surface, hasSpawnSubagent: available });
-  assert.doesNotMatch(prompt({}, false), /prefers parallel|prefers collaboration|spawn_subagent|COLLABORATION METHOD/i);
+  assert.match(base, /user enabled proactive delegation/i);
+  assert.doesNotMatch(prompt({}, false), /spawn_subagent/i);
+  assert.match(prompt({ automaticDelegation: true }, true), /call spawn_subagent now/i);
+  assert.doesNotMatch(prompt({ automaticDelegation: true, schedulingExplained: true }, true), /call spawn_subagent now/i);
   assert.match(prompt({ automaticDelegation: true, modelDelegationAllowed: false }, false), /MAIN schedules independent work/i);
   assert.doesNotMatch(prompt({ allSubagentsSettled: true, automaticDelegation: true }, false), /MAIN schedules|spawn_subagent/i);
   assert.match(system("forbidden"), /explicitly disabled subagents/i);

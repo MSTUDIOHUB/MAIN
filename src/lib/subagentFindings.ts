@@ -1,6 +1,6 @@
 import type { RuntimeV2CheckpointV4 } from "./runtime-v2/checkpoint";
 import {
-  RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+  isRuntimeV2AdvisoryDirectReviewJob,
   type RuntimeV2EvidenceReference,
   type RuntimeV2SubagentJob,
 } from "./runtime-v2/contracts";
@@ -64,7 +64,7 @@ export function projectSubagentFindings(record: SubagentRunRecord, checkpoint: R
     for (const [index, finding] of completed.report.findings.entries()) {
       const ids = finding.evidenceIds.filter(id => delivered.has(id));
       if (!ids.length) continue;
-      const severity = job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN ? "advisory" : finding.severity;
+      const severity = isRuntimeV2AdvisoryDirectReviewJob(job) ? "advisory" : finding.severity;
       findings.push({
         ...(event.citationPrefix ? { ref: runtimeV2SubagentFindingRef(event.citationPrefix, index) } : {}),
         statement: finding.statement,

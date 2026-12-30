@@ -78,6 +78,204 @@ function fixture(tasks, admission = {}) {
   return {state:()=>state, decide, register, tool, batch, apply, schedule};
 }
 
+test("preferred gives the first real decision a scoped model choice, then the checklist cannot duplicate that child", () => {
+  const f = fixture();
+  const prepared = f.decide(2);
+  f.schedule(prepared);
+  f.apply({ type: "provider.responded", run, idempotencyKey: prepared.idempotencyKey, result: {
+    preparedWorkspaceRead: true, visibleText: "", diagnostics: [],
+    toolCalls: [{ id: "intake", name: "list_directory", arguments: { path: "src" } }],
+  } });
+  const list = f.decide(2);
+  f.schedule(list);
+  f.apply({ type: "tool.completed", run, idempotencyKey: list.idempotencyKey, status: "succeeded", evidence: [] });
+  const first = f.decide(2);
+  assert.equal(first.payload.schedulingExplained, false);
+  assert.equal(first.payload.modelDelegationAllowed, true);
+  assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(first.payload), true);
+  f.schedule(first);
+  const args = { objective: "Check the consumer contract", required_paths: "src/view.ts" };
+  f.apply({ type: "provider.responded", run, idempotencyKey: first.idempotencyKey, result: {
+    visibleText: "", diagnostics: [], toolCalls: [{ id: "child", name: "spawn_subagent", arguments: args }],
+  } });
+  const proposal = f.decide(2);
+  assert.equal(proposal.kind, "schedule_subagents");
+  assert.equal(proposal.payload.toolCallId, "child");
+  assert.equal(proposal.payload.arguments.access_mode, "read");
+  assert.ok(proposal.payload.proactiveKey);
+  assert.equal(f.decide(0).payload.optionalDelegationRejected, "no_parallel_capacity");
+  f.schedule(proposal);
+  const { jobs } = runtime.scheduleRuntimeV2Subagents({ parentRun: run, maxActiveJobs: 2,
+    requestedAt: f.state().updatedAt, nextId: () => "child-1", existingJobs: [],
+    candidates: [runtimeV2ModelSelectedSubagentCandidate(proposal)] });
+  assert.equal(jobs.length, 1);
+  f.apply({ type: "subagents.scheduled", run, maxActiveSubagents: 2, jobs });
+  f.apply({ type: "command.completed", run, idempotencyKey: proposal.idempotencyKey, status: "succeeded" });
+  assert.equal(f.decide(2).payload.schedulingExplained, true);
+  f.batch(2, ["update_tasks", { tasks: [task("parser", "src/parser.ts"), task("view", "src/view.ts")] }]);
+  assert.equal(f.decide(2).kind, "request_model");
+  assert.equal(nextAutomaticSubagent(runtime.replayRuntimeV2Events(f.state().events), 2), undefined);
+});
+
+test("a delivered child read can settle a mixed inspection, never a write lease or an explicit change", () => {
+  const { taskSourceIndex } = load("src/lib/runtime-v2/turnTaskTargets.ts");
+  const f = fixture();
+  const parser = "src/parser.ts", view = "src/view.ts", tests = "tests/order.mjs";
+  const request = f.decide(2);
+  f.schedule(request);
+  f.apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey, result: {
+    visibleText: "", diagnostics: [], toolCalls: [{ id: "child", name: "spawn_subagent", arguments: {
+      objective: "Check consumer compatibility", required_paths: view,
+    } }],
+  } });
+  const proposal = f.decide(2);
+  f.schedule(proposal);
+  const { jobs } = runtime.scheduleRuntimeV2Subagents({ parentRun: run, maxActiveJobs: 2,
+    requestedAt: f.state().updatedAt, nextId: () => "child-1", existingJobs: [],
+    candidates: [runtimeV2ModelSelectedSubagentCandidate(proposal)] });
+  f.apply({ type: "subagents.scheduled", run, maxActiveSubagents: 2, jobs });
+  f.apply({ type: "command.completed", run, idempotencyKey: proposal.idempotencyKey, status: "succeeded" });
+  const childReadVersion = "sha256-" + "c".repeat(64);
+  childLifecycle(f).telemetry(jobs[0], "request_opened");
+  childLifecycle(f).collect(jobs, target => ({ kind: "subagent", target, version: "sha256-" + "d".repeat(64), childReadVersion }));
+  const delivered = f.state().events.findIndex(e => e.type === "subagent.handoff_delivered");
+  assert.ok(delivered > 0);
+  assert.equal(taskSourceIndex(runtime.replayRuntimeV2Events(f.state().events.slice(0, delivered))).reportedReads.size, 0);
+  read(f, tests, "E1");
+  f.tool("write_file", { path: parser }, { effectKind: "workspace_change", evidence: [
+    { id: "E2", kind: "mutation", target: parser, previousVersion: "deleted", version: "sha256-" + "a".repeat(64) },
+  ] });
+  const tasks = [
+    { id: "fix", title: "Fix mapping", status: "completed", targets: [parser] },
+    { id: "check", title: "Check consumers", status: "completed", targets: [view, tests] },
+  ];
+  f.tool("update_tasks", { tasks });
+  for (const state of [f.state(), runtime.replayRuntimeV2Events(f.state().events)]) {
+    const index = taskSourceIndex(state);
+    assert.ok(index.reportedReads.has(view));
+    assert.ok(!index.currentReads.has(view) && !index.currentRunReads.has(view));
+    assert.equal(runtime.deriveExplicitRuntimeV2TurnTasks(state)[1].kind, "inspect");
+    assert.equal(runtime.deriveRuntimeV2TurnTasks(state)[1].status, "completed");
+    assert.deepEqual(runtime.pendingTurnTaskTargets(state), []);
+  }
+  f.tool("update_tasks", { tasks: [tasks[0], { ...tasks[1], kind: "change" }] });
+  assert.ok(runtime.pendingTurnTaskTargets(f.state()).includes(view));
+  f.tool("update_tasks", { tasks: [tasks[0], { ...tasks[1], kind: "change", status: "no_change", reason: "See child report" }] });
+  assert.ok(runtime.pendingTurnTaskTargets(f.state()).includes(view));
+  read(f, view, "E3");
+  assert.equal(taskSourceIndex(f.state()).reportedReads.has(view), false);
+});
+
+test("two sibling investigations may share optional reads but never their targets or a writer", () => {
+  const f = fixture();
+  const request = f.decide(3);
+  f.schedule(request);
+  const parser = "src/hooks/useCsvParser.ts";
+  const types = "src/types/order.ts";
+  const consumer = "src/hooks/useChartData.ts";
+  const tests = "tests/creator-mapping.test.mjs";
+  const calls = [consumer, tests].map((target, i) => ({
+    id: "inspect-" + i, name: "spawn_subagent", arguments: {
+      task_kind: "explore", objective: "Check " + target, required_paths: target,
+      allowed_paths: [target, parser, types].join(","),
+    },
+  }));
+  f.apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey, result: {
+    visibleText: "", diagnostics: [], toolCalls: calls,
+  } });
+  const first = f.decide(3);
+  f.schedule(first);
+  const { jobs } = runtime.scheduleRuntimeV2Subagents({
+    parentRun: run, maxActiveJobs: 3, existingJobs: [], requestedAt: f.state().updatedAt,
+    nextId: () => "consumer", candidates: [runtimeV2ModelSelectedSubagentCandidate(first)],
+  });
+  assert.equal(jobs.length, 1);
+  f.apply({ type: "subagents.scheduled", run, maxActiveSubagents: 3, jobs });
+  f.apply({ type: "command.completed", run, idempotencyKey: first.idempotencyKey, status: "succeeded" });
+  const second = f.decide(3);
+  assert.equal(second.kind, "schedule_subagents");
+  assert.equal(second.payload.optionalDelegationRejected, undefined);
+  const candidate = runtimeV2ModelSelectedSubagentCandidate(second);
+  assert.deepEqual(candidate.allowedPaths, [tests, parser, types]);
+  assert.equal(candidate.accessMode, "read");
+  assert.notEqual(first.payload.proactiveKey, second.payload.proactiveKey);
+  const reject = (args, job = jobs[0]) => runtime.runtimeV2OptionalDelegationProposal({
+    state: { ...f.state(), subagents: [job] }, collaboration: { reason: "no_independent_scope" },
+    toolCallId: calls[1].id, arguments: { ...calls[1].arguments, ...args },
+  }).optionalDelegationRejected;
+  assert.equal(reject({ required_paths: types }), "overlapping_scope");
+  assert.equal(reject({ allowed_paths: [tests, consumer].join(",") }), "overlapping_scope");
+  assert.equal(reject({ allowed_paths: [tests, "src/types"].join(",") }), "overlapping_scope");
+  assert.equal(reject({}, { ...jobs[0], accessMode: "write" }), "overlapping_scope");
+  assert.equal(reject({}, { ...jobs[0], sourceToolCallId: undefined }), "overlapping_scope");
+  assert.equal(reject({ required_paths: consumer, allowed_paths: consumer }), "already_delegated");
+});
+
+test("a request whose tool filter removed spawn does not consume the first active offer", () => {
+  const f = fixture();
+  const first = f.decide(2);
+  f.schedule(first);
+  f.apply({ type: "provider.responded", run, idempotencyKey: first.idempotencyKey, result: {
+    delegationToolOffered: false, visibleText: "", diagnostics: [],
+    toolCalls: [{ id: "inspect", name: "list_directory", arguments: { path: "src" } }],
+  } });
+  const list = f.decide(2);
+  f.schedule(list);
+  f.apply({ type: "tool.completed", run, idempotencyKey: list.idempotencyKey, status: "succeeded", evidence: [] });
+  assert.equal(f.decide(2).payload.schedulingExplained, false);
+});
+
+test("post-edit reads, denied commands and replayed receipts are not fresh reasons for advisory review", () => {
+  const path = "src/main.ts";
+  const f = fixture();
+  read(f, path, "E1");
+  f.tool("replace_in_file", { path, search_text: "true", replace_text: "false" }, {
+    effectKind: "workspace_change",
+    evidence: [{ id: "E2", kind: "mutation", target: path, previousVersion: f.state().evidence[0].version,
+      version: "sha256-" + "b".repeat(64) }],
+  });
+  f.apply({ type: "phase.changed", run, phase: "validating", reason: "Check the edited source" });
+  for (const args of [
+    ["list_directory", { path: "src" }],
+    sourceRead("README.md", "E3"),
+    ["run_command", { command: "cat README.md" }],
+    ["run_command", { command: "node repro.mjs" }, { status: "blocked", failureKind: "not_authorized" }],
+    ["run_command", { command: "node repro.mjs" }, { receiptOrigin: "replayed" }],
+  ]) {
+    f.tool(...args);
+    assert.equal(f.decide(2).kind, "request_model", JSON.stringify(args));
+  }
+  f.tool("run_command", { command: "node repro.mjs" });
+  assert.equal(f.decide(2).kind, "schedule_subagents");
+});
+
+test("Execute never reports an explicitly required missing handoff as success, including after restore", async () => {
+  for (const requirement of ["optional", "required"]) {
+    const f = fixture(undefined, { subagentRequirement: requirement });
+    const final = f.decide(2, { resultKind: "success", resultReason: "verified", finalMarkdown: "Parent result" });
+    f.schedule(final);
+    let checkpoint = runtime.createRuntimeV2Checkpoint({
+      aggregate: f.state(), revision: f.state().nextSequence, updatedAt: f.state().updatedAt,
+    });
+    let n = 0;
+    const controller = new runtime.RuntimeV2Controller({
+      checkpoint: { load: async () => checkpoint, append: async input => {
+        const result = runtime.appendRuntimeV2Checkpoint({ checkpoint, ...input });
+        assert.equal(result.disposition, "committed");
+        checkpoint = result.checkpoint;
+        return result;
+      } },
+      clockId: { now: () => 100 + n, nextId: name => name + (++n) },
+      projection: { publish: async () => {} },
+    }, checkpoint);
+    await controller.resumeScheduled();
+    const restored = runtime.replayRuntimeV2Events(checkpoint.aggregate.events);
+    assert.equal(restored.terminalOutcome.resultKind, requirement === "required" ? "partial" : "success");
+    if (requirement === "required") assert.match(restored.terminalOutcome.reason, /子智能体/);
+    assert.equal(restored.events.filter(e => e.type === "turn.completed").length, 1);
+  }
+});
+
 test("the scheduler fills the available slots on the first checklist, leaves the parent work and never duplicates after replay",()=>{
   for(const capacity of [0,1,2,3,8]) {
     const tasks=["a","b","c","d"].map(id=>task(id,id+".ts"));
@@ -86,7 +284,7 @@ test("the scheduler fills the available slots on the first checklist, leaves the
     for(let i=0;i<expected;i++)f.register(capacity);
     const next=f.decide(capacity);
     assert.equal(next.kind,"request_model");
-    assert.equal(next.payload.modelDelegationAllowed,false);
+    assert.equal(next.payload.modelDelegationAllowed,capacity > expected);
     assert.equal(next.payload.activeSubagents.length,expected);
     assert.deepEqual(f.state().subagents.map(j=>j.allowedPaths),tasks.slice(1,1+expected).map(t=>t.targets));
     assert.ok(f.state().subagents.every(j=>j.accessMode==="read"&&runtime.runtimeV2SubagentHandoffRequiresChildCitations(j)));

@@ -1,7 +1,7 @@
 import { normalizeValidationWorkspaceCwd } from "../validationContract";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 import type { TurnAggregateV1 } from "./aggregate";
-import { RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN, type RuntimeV2EvidenceReference } from "./contracts";
+import { isRuntimeV2AdvisoryDirectReviewJob, type RuntimeV2EvidenceReference } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { collectRuntimeV2PlanMutationTargets } from "./planExecution";
@@ -272,7 +272,7 @@ export function deriveRuntimeV2ReviewDispositionLedger(
         jobId: job.id,
         scopeKey: job.scopeKey,
         ...(job.proactiveKey ? { proactiveKey: job.proactiveKey } : {}),
-        severity: job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN ? "advisory" : parseFindingSeverity(finding),
+        severity: isRuntimeV2AdvisoryDirectReviewJob(job) ? "advisory" : parseFindingSeverity(finding),
         statement: finding.statement,
         evidenceIds: [...finding.evidenceIds],
         targetPaths,

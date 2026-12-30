@@ -1568,7 +1568,7 @@ test("Plan admission selects Runtime v2 and the production runner owns the Plan 
   assert.doesNotMatch(planRunner, /PLAN_MODEL_DEADLINE_MS/);
 });
 
-test("preferred Plan keeps a single scope with the parent and never advertises manual dispatch", async () => {
+test("preferred Plan offers read-only delegation and lets the parent keep a single scope", async () => {
   const requests = [];
   let round = 0;
   const result = await runProductionPlanScenario(
@@ -1649,9 +1649,10 @@ test("preferred Plan keeps a single scope with the parent and never advertises m
   const firstToolNames = requests[0].tools.map((tool) => tool.function.name);
   assert.deepEqual(firstToolNames, [
     "read_file",
+    "spawn_subagent",
     "submit_runtime_v2_work_plan",
   ]);
-  assert.ok(requests.every(request => !request.tools.some(tool => tool.function.name === "spawn_subagent")));
+  assert.ok(requests.every(request => !request.tools.some(tool => tool.function.name === "write_file")));
   assert.equal(requests[0].requestOptions.toolChoice, "required");
   const opened = result.logs.find((entry) =>
     entry.eventName === "runtime_v2_plan_provider_request_opened"
@@ -6640,8 +6641,8 @@ for (const missingWindow of [false, true]) test(
   const calls = events.filter(e => e.type === "command.scheduled" && e.command.kind === "request_model");
   assert.equal(scheduled.length, 1, JSON.stringify(result.logs.filter(entry => /subagent|collaboration/.test(entry.eventName))));
   assert.ok(scheduled[0].sequence > calls[1].sequence && scheduled[0].sequence < calls[2].sequence);
-  assert.ok(parents.every(({ names, transcript }) => !names.includes("spawn_subagent") &&
-    !/spawn_subagent|Optional planning scopes/.test(transcript)));
+  assert.ok(parents[0].names.includes("spawn_subagent"));
+  assert.ok(parents.every(({ transcript }) => !/Optional planning scopes/.test(transcript)));
   assert.equal(children.length, missingWindow ? 2 : 1);
   assert.equal(children[0].previousParentRequests, 2);
   assert.ok(!children.flatMap(c => c.names).some(name =>

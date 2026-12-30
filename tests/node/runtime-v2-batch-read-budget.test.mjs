@@ -438,7 +438,7 @@ readBatchScenarios.forEach(({ title, useAstralSource, useSearch }) => test(
       );
     }
 
-    for (let i = 0; i < pending.length; i += 1) {
+    for (let i = 0; i < pending.length && f.getCheckpoint().aggregate.pendingToolCalls.length; i += 1) {
       assert.equal(await f.controller.driveOnce({ subagentPreference: "allowed", subagentCapacity: 1 }), true);
     }
     const pendingReads = pending.filter((call) => call.name === "read_file");
@@ -489,6 +489,66 @@ readBatchScenarios.forEach(({ title, useAstralSource, useSearch }) => test(
     authorization.authorizeToolForCurrentTurn = originalAuthorize;
   }
 }));
+
+test("independent native workspace reads overlap but enter history and the checkpoint in provider order", { timeout: 12_000 }, async () => {
+  const paths = ["src/alpha.ts", "src/beta.ts", "src/gamma.ts"];
+  const f = createTightExecuteFixture({ objective: "Inspect the three modules." });
+  const originalStream = streaming.streamChatCompletion;
+  const originalExecute = toolExecutor.executeTool;
+  const originalAuthorize = authorization.authorizeToolForCurrentTurn;
+  const started = [], finished = [];
+  let release;
+  const together = new Promise(resolve => { release = resolve; });
+  streaming.streamChatCompletion = async () => ({
+    content: "", semanticContent: "", visibleText: "", finishReason: "tool_calls",
+    toolCalls: paths.map((file, i) => ({ id: "request-" + i, type: "function",
+      function: { name: "read_file", arguments: JSON.stringify({ path: file }) } })),
+    diagnostics: [],
+  });
+  const checks = new Set();
+  authorization.authorizeToolForCurrentTurn = async (_input, _name, args) => {
+    if (f.getCheckpoint().aggregate.scheduledCommands.length) checks.add(args.path);
+    return { allowed: true, reason: null };
+  };
+  toolExecutor.executeTool = async (name, args) => {
+    if (!args.__raw) {
+      assert.equal(name, "read_file");
+      assert.equal(f.getCheckpoint().aggregate.scheduledCommands.length, 3);
+      started.push(args.path);
+      if (args.path === paths.at(-1)) release();
+      else await together;
+      finished.push(args.path);
+    }
+    return makeLosslessReadPayload(args.path, args.max_chars);
+  };
+  try {
+    await f.controller.admit({ turn: f.turn, run: f.run, strategy: "execute", objective: f.objective,
+      constraints: [], acceptanceCriteria: [], initialPhase: "observing" });
+    await f.controller.driveOnce();
+    const pending = f.getCheckpoint().aggregate.pendingToolCalls;
+    assert.deepEqual(pending.map(call => call.arguments.path), paths);
+    await f.controller.driveOnce();
+    assert.deepEqual(started, paths);
+    assert.equal(finished[0], paths.at(-1));
+    assert.deepEqual([...checks].sort(), [...paths].sort());
+    const ids = pending.map(call => call.id);
+    const history = f.live.messages.filter(message => message.role === "tool");
+    assert.deepEqual(history.map(message => message.tool_call_id), ids);
+    const { aggregate } = f.getCheckpoint();
+    const calls = new Map(aggregate.events.filter(e => e.type === "command.scheduled")
+      .map(e => [e.command.idempotencyKey, e.command.payload.toolCallId]));
+    const results = aggregate.events.filter(e => e.type === "tool.completed");
+    assert.deepEqual(results.map(e => calls.get(e.idempotencyKey)), ids);
+    assert.deepEqual(results.map(e => e.modelContent), history.map(message => message.content));
+    assert.ok(results.every(e => e.status === "succeeded"));
+    assert.deepEqual(runtime.replayRuntimeV2Events(aggregate.events), aggregate);
+  } finally {
+    release();
+    streaming.streamChatCompletion = originalStream;
+    toolExecutor.executeTool = originalExecute;
+    authorization.authorizeToolForCurrentTurn = originalAuthorize;
+  }
+});
 
 test("a budget cut defers the shell command together with its dependent observation", () => {
   const calls = [
@@ -640,7 +700,7 @@ test("very tight inputBudget splits 5 parallel large read_file calls with provid
     assert.ok(deferredReceipts.every((r) => r.reasonCode === "provider_batch_deferred"));
 
     // Step 2: Execute every admitted read_file call
-    for (let i = 0; i < pending.length; i += 1) {
+    for (let i = 0; i < pending.length && f.getCheckpoint().aggregate.pendingToolCalls.length; i += 1) {
       assert.equal(await f.controller.driveOnce({ subagentPreference: "allowed", subagentCapacity: 1 }), true);
     }
     assert.equal(readExecutions.length, pending.length);
@@ -779,7 +839,7 @@ test("huge run_command output in a tight batch is bounded at model receipt gener
     const cmdCall = pending.find((c) => c.name === "run_command");
     assert.ok(cmdCall?.admittedReadWindowChars > 0);
 
-    for (let i = 0; i < pending.length; i += 1) {
+    for (let i = 0; i < pending.length && f.getCheckpoint().aggregate.pendingToolCalls.length; i += 1) {
       assert.equal(await f.controller.driveOnce(), true);
     }
 
@@ -867,8 +927,9 @@ test("checkpoint restore mid-batch preserves persisted admittedReadWindowChars w
     const persistedQuota = pendingBefore[0].admittedReadWindowChars;
     assert.ok(persistedQuota > 0 && persistedQuota < f.budget.readWindowChars);
 
-    // Execute only the FIRST call, then simulate crash & cold checkpoint restore
-    assert.equal(await f.controller.driveOnce(), true);
+    // An older sequential checkpoint has only the first command in flight.
+    await f.controller.schedule(runtime.decideNextCommands(f.getCheckpoint().aggregate)[0]);
+    assert.equal(await f.controller.resumeScheduled(), true);
     assert.equal(maxCharsSeen.length, 1);
     assert.equal(maxCharsSeen[0].max_chars, persistedQuota);
 

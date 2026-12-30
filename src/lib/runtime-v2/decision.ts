@@ -21,7 +21,11 @@ import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { optionalImplementationTargets } from "./planSubagentAuthorization";
 import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
 import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle, runtimeV2SubagentsForCurrentRun } from "./subagents";
-import { implementationScopeGuidance, nextAutomaticSubagent } from "./automaticSubagents";
+import {
+  implementationScopeGuidance,
+  latestRejectedExecutionContract,
+  nextAutomaticSubagent,
+} from "./automaticSubagents";
 import { nextAutomaticReview } from "./automaticReview";
 import { shouldJoinVerifiedExecuteReads } from "./verifiedExecuteJoin";
 import { exhaustedReasoningStop } from "./executionDeliveryProgress";
@@ -31,6 +35,7 @@ import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
 import { hasPendingDirectExecutionWork, isRuntimeV2ValidationToolCall, runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
 import { deriveRuntimeV2ValidationBoundary, latestRuntimeV2WorkspaceChange, resolveRuntimeV2DirectExecuteValidationAuthority } from "./validationReceipt";
 import { PROVIDER_REQUEST_REJECTED } from "../providerRequestFailure";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./workspaceReadPolicy";
 
 export interface RuntimeV2DecisionInput {
   /**
@@ -115,6 +120,23 @@ function automaticDelegation(state: TurnAggregateV1, input: RuntimeV2DecisionInp
       state.strategy === "plan");
 }
 
+// An intake read can satisfy a scheduled model command locally. It cannot
+// consume the first opportunity to explain delegation to the actual model.
+function hasSeenCollaborationOffer(state: TurnAggregateV1): boolean {
+  const offered = new Set<string>();
+  for (const event of state.events) {
+    if (!("run" in event) || event.run.runId !== state.run?.identity.runId ||
+        event.run.attemptId !== state.run.identity.attemptId) continue;
+    if (event.type === "command.scheduled" && event.command.kind === "request_model" &&
+        event.command.payload.modelDelegationAllowed === true &&
+        event.command.payload.mode !== "conclude") offered.add(event.command.idempotencyKey);
+    if (event.type === "provider.responded" && !event.result.preparedWorkspaceRead &&
+        event.result.delegationToolOffered !== false &&
+        offered.has(event.idempotencyKey)) return true;
+  }
+  return false;
+}
+
 export function runtimeV2CollaborationPayload(
   state: TurnAggregateV1,
   input: RuntimeV2DecisionInput,
@@ -169,18 +191,20 @@ export function runtimeV2CollaborationPayload(
   const automatic = automaticDelegation(state, input);
   const deliveredReviews = automatic && activeJobs.length && settledSubagentCount && !state.pendingToolCalls?.length
     ? newReviewPaths(state, runSubagents) : [];
-  const modelDelegationAllowed = !automatic && requiresProposal && !!opportunity &&
+  // An automatic assignment and a model proposal share the same scheduler.
+  // Keep version-bound automatic offers private, but absence of a runtime
+  // candidate is exactly when the model can contribute a better split.
+  const modelDelegationAllowed = requiresProposal && !!opportunity &&
+    (!automatic || !("candidate" in opportunity)) &&
     currentCapacity > activeSubagents.length && input.subagentRequestMode !== "serialized" &&
     (!("reason" in opportunity) || opportunity.reason === "no_independent_scope");
   return {
     collaborationAllowed,
+    collaborationRequired: state.subagentRequirement === "required",
     collaborationRequiresProposal: requiresProposal,
     ...(automatic ? {
       automaticDelegation: true,
-      schedulingExplained: state.events.some(event => event.type === "command.scheduled" &&
-        event.run.runId === state.run?.identity.runId && event.run.attemptId === state.run.identity.attemptId &&
-        event.command.kind === "request_model" && event.command.payload.automaticDelegation === true &&
-        Number(event.command.payload.remainingSubagentCapacity) > 0),
+      schedulingExplained: hasSeenCollaborationOffer(state),
     } : {}),
     ...(collaborationAllowed && currentCapacity === 0 && input.subagentCapacityReason
       ? { subagentCapacityReason: input.subagentCapacityReason } : {}),
@@ -199,7 +223,7 @@ export function runtimeV2CollaborationPayload(
       ? { proactiveSkipReason: opportunity.reason }
       : {}),
     delegationHints: automatic ? [] : runtimeV2DelegationHints(input.proactiveCollaboration),
-    ...(!automatic && input.proactiveCollaboration && "sourceTargets" in input.proactiveCollaboration
+    ...(input.proactiveCollaboration && "sourceTargets" in input.proactiveCollaboration
       ? { delegationSourceTargets: [...input.proactiveCollaboration.sourceTargets].reverse()
           .sort((left, right) => Number(Boolean(left.parentOnly)) - Number(Boolean(right.parentOnly)))
           .map(({ path, id, parentOnly }) =>
@@ -303,7 +327,12 @@ function executeModelRequest(
     !runtimeV2PendingGuidance(state) && executeReadyForConclusion(state);
   const forcedConclude = input.forceConclude === true && !pendingContractTargets && !contractedFragment &&
     !correction && !runtimeV2PendingGuidance(state) && runtimeV2NaturalConclusionReady(state);
-  const mode = (ready || forcedConclude) && !canReviewStaticUnityChanges(state)
+  // Keep the already-authorized tools available for an explicit, still
+  // missing assignment while there is useful validation work to delegate.
+  const pendingDelegation = state.strategy === "execute" && state.subagentRequirement === "required" &&
+    !runtimeV2SubagentsForCurrentRun(state).length && (input.subagentCapacity ?? 0) > 0 &&
+    input.subagentRequestMode !== "serialized" && !forcedConclude;
+  const mode = (ready || forcedConclude) && !pendingDelegation && !canReviewStaticUnityChanges(state)
     ? "conclude"
     : !ready && state.phase === "validating" && !correction && !directUnityFailureForReport(state)
       ? "validate"
@@ -315,9 +344,35 @@ function executeModelRequest(
     ? deriveRuntimeV2ProviderRecoveryPressure(state)
     : null;
   const web = recoveryPressure?.reason === "non_actionable_response" ? unresolvedRuntimeV2WebAnswer(state) : undefined;
-  const implementationScopeStage = mode === "execute" && !recoveryPressure &&
-    automaticDelegation(state, input) && input.subagentRequestMode === "parallel" &&
-    implementationScopeGuidance(state, input.subagentCapacity ?? 0);
+  const autoParallel = automaticDelegation(state, input) &&
+    input.subagentRequestMode === "parallel" &&
+    (input.subagentCapacity ?? 0) > 0;
+  const rejectedContract = mode === "execute" ? latestRejectedExecutionContract(state) : null;
+  const candidateScopeStage = mode === "execute" && autoParallel
+    ? implementationScopeGuidance(state, input.subagentCapacity ?? 0)
+    : undefined;
+  const implementationScopeStage = !recoveryPressure
+    ? candidateScopeStage
+    : recoveryPressure.reason === "tool_execution_failed" &&
+        recoveryPressure.occurrence === 1 &&
+        rejectedContract?.isImmediateFailure &&
+        candidateScopeStage === "contract_retry"
+      ? "contract_retry"
+      : undefined;
+  const contractRejectionRepair =
+    mode === "execute" &&
+    recoveryPressure?.reason === "tool_execution_failed" &&
+    rejectedContract?.isImmediateFailure
+      ? autoParallel && rejectedContract.multiScope
+        ? rejectedContract.unreadTargets.length > 0
+          ? "read_unread_then_retry"
+          : implementationScopeStage === "contract_retry"
+            ? "fix_and_resubmit"
+            : undefined
+        : !rejectedContract.multiScope
+          ? "single_scope_optional"
+          : undefined
+      : undefined;
   return boundedCommand(state, "request_model", {
     mode,
     objective: state.objective.text,
@@ -326,6 +381,7 @@ function executeModelRequest(
     ...(effectPressure ? { effectPressure } : {}),
     ...(web?.needsCorrection ? { webReadGap: web.gap } : {}),
     ...(implementationScopeStage ? { explainImplementationScope: true, implementationScopeStage } : {}),
+    ...(contractRejectionRepair ? { contractRejectionRepair } : {}),
     ...(recoveryPressure ? { recoveryPressure } : {}),
     ...runtimeV2CollaborationPayload(state, input),
   });
@@ -377,6 +433,33 @@ function runtimeV2UnityEditorCheckCommand(state: TurnAggregateV1, flush = false)
     mutationSequence: compilation.sequence,
     target: compilation.targets.join(", "),
   }) : null;
+}
+
+const MAX_PARALLEL_WORKSPACE_READS = 4;
+
+/** Only a contiguous prefix of one provider response is independent.
+ * Keep the single-command API for replay, Plan, and sequential ports. */
+export function concurrentReadPrefix(
+  state: TurnAggregateV1, input: RuntimeV2DecisionInput, first: RuntimeV2Command,
+): RuntimeV2Command[] {
+  const commands: RuntimeV2Command[] = [];
+  if (state.pendingToolCalls.length < 2 || state.recovery.exhausted || runtimeV2PendingGuidance(state) ||
+      state.objective.capabilityRestrictions?.includes("workspace_read") ||
+      state.objective.approvalRequiredCapabilities?.includes("workspace_read")) return commands;
+  const ids = new Set<string>();
+  for (const call of state.pendingToolCalls.slice(0, MAX_PARALLEL_WORKSPACE_READS)) {
+    if (!PREPARED_WORKSPACE_READ_TOOLS.has(call.name) || !call.id || ids.has(call.id) ||
+        call.boundEditorObservation || call.reusedReadReceiptDigest) break;
+    const command = commands.length === 0 ? first : decideNextCommands({
+      ...state, pendingToolCalls: state.pendingToolCalls.slice(commands.length),
+    }, input)[0];
+    if (command?.kind !== "execute_tool" || command.payload.toolCallId !== call.id ||
+        command.payload.toolName !== call.name ||
+        commands.some(other => other.idempotencyKey === command.idempotencyKey)) break;
+    commands.push(command);
+    ids.add(call.id);
+  }
+  return commands.length > 1 ? commands : [];
 }
 
 /**

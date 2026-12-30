@@ -202,7 +202,7 @@ export async function exerciseAutomaticSubagents(page: Page, root: string, model
     expect(parent[1]).toMatchObject({ action: writers ? "write_file" : "read_file", target: graph?.type ?? files[0] });
     const tools = parent.flatMap((r: any) => r.tools);
     expect(tools).not.toContain("coordinate_sessions");
-    expect(tools).not.toContain("spawn_subagent");
+    expect(parent[0].tools.includes("spawn_subagent")).toBe(slots > 0);
     expect(requests.filter((r: any) => /^(spawn_subagent|wait_subagents)$/.test(r.action))).toHaveLength(0);
     const calls = events.filter((e: any) => e.command === "request_model");
     const jobs = events.filter((e: any) => e.command === "schedule_subagents");

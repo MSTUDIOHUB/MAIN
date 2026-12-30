@@ -42,10 +42,15 @@ export interface ProviderPort {
 }
 
 export interface ToolPort {
+  /** Opt in only for local reads that need no interactive authorization.
+   * The ordinary execution gate is still authoritative for every call. */
+  canOverlapRead?(command: RuntimeV2Command): Promise<boolean>;
   execute(input: {
     readonly run: RuntimeV2RunIdentity;
     readonly command: RuntimeV2Command;
     readonly signal: AbortSignal;
+    /** I/O can overlap, but provider history must follow the call order. */
+    readonly earlierRead?: Promise<void>;
   }): Promise<RuntimeV2EventDraft>;
 }
 

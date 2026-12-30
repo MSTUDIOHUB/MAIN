@@ -1,4 +1,4 @@
-import { RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN, type RuntimeV2SubagentJob } from "../../lib/runtime-v2";
+import { isRuntimeV2AdvisoryDirectReviewJob, type RuntimeV2SubagentJob } from "../../lib/runtime-v2";
 
 export function childAssignmentInstructions(
   job: RuntimeV2SubagentJob,
@@ -29,7 +29,7 @@ export function childAssignmentInstructions(
       : job.taskKind === "review"
         ? "Read only. Focus on the assigned question in the allowed files. (1) Spec compliance — verify the objective and acceptance criteria against source. (2) Code quality — check relevant contracts, edge cases and test coverage. Prioritize material findings. Give one short line per finding with [BLOCKING] for confirmed contract or acceptance failures, [ADVISORY] otherwise, and cite an exact source path or evidence ID on that line. Flag missing scope or external version checks for the parent. Avoid speculative recommendations."
         : "Report findings and proposed changes for the parent to act on.",
-    job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN
+    isRuntimeV2AdvisoryDirectReviewJob(job)
       ? "Read the assigned source file yourself before drawing a conclusion and cite its source receipt. Keep findings advisory and scoped to the exact file."
       : "Use the parent context as current context; do not reread an unchanged fact merely to reconstruct the task.",
     job.taskKind === "validate" && !job.proactiveKey

@@ -145,7 +145,7 @@ export function validateRuntimeV2TurnTasksSubmission(
     }
     const reason = typeof record.reason === "string" ? stripTaskMarkdown(record.reason).slice(0, 360) : "";
     if (status === "no_change" && (kind !== "change" || !reason || !targets.length)) {
-      return { ok: false, message: "no_change needs a change task with inspected file targets and a reason." };
+      return { ok: false, message: `tasks[${idx}]: no_change needs kind=change, inspected file targets and a reason. For a read-only check, use kind=inspect and status=completed with its targets.` };
     }
     const files = new Set<string>();
     const scopes = new Set(directories.map(path => normalizeContractTarget(path)));
@@ -248,10 +248,18 @@ export function* turnTaskReceipts(
         if (untyped.length && aggregate.strategy === "execute") {
           const changed = new Set(runtimeV2DeliveredWorkspacePaths(aggregate)
             .map(path => normalizeRuntimeV2FileIdentity(path, aggregate.turn.workspaceKey)));
-          if (untyped.some(t => t.targets!.some(path => changed.has(path)))) {
+          const edited = (task: RuntimeV2TurnTaskItem) => task.targets!.some(path => changed.has(path));
+          if (untyped.some(edited)) {
+            // Earlier checklists may mix the parent's edits with assigned
+            // investigations. Only attribute an untyped sibling to a read
+            // when a child delivered evidence and every target is covered.
+            const sources = taskSourceIndex(aggregate);
             for (const item of untyped) {
-              const index = tasks.indexOf(item);
-              tasks[index] = { ...item, kind: "change" };
+              const files = item.targets!.map(path => normalizeRuntimeV2FileIdentity(path, aggregate.turn.workspaceKey) ?? "");
+              const readOnly = !edited(item) && (item.status === "completed" || item.status === "in_progress") &&
+                files.some(path => sources.reportedReads.has(path)) &&
+                files.every(path => sources.currentRunReads.has(path) || sources.reportedReads.has(path));
+              tasks[tasks.indexOf(item)] = { ...item, kind: readOnly ? "inspect" : "change" };
             }
           }
         }

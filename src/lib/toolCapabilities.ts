@@ -161,6 +161,7 @@ const READ_ONLY_BUILT_INS = new Set([
   "update_tasks",
   "ask_user_questions",
   "load_skill",
+  "create_artifact",
   "tool_search",
   "spawn_subagent",
   "wait_subagents",

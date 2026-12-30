@@ -349,7 +349,7 @@ for (const automatic of [false, true]) test(automatic
   apply(contractReceipt);
 
   if (automatic) {
-    assert.ok(!tools0.some(tool => tool.function.name === "spawn_subagent"));
+    assert.ok(tools0.some(tool => tool.function.name === "spawn_subagent"));
     const submit = async command => {
       schedule(command);
       const events = await kernel.executeRuntimeV2SchedulerLifecycle({ command, scheduler, signal,
