@@ -521,6 +521,9 @@
 }
 .chat-transcript, .chat-overlay-inset { --chat-gutter: 20px; }
 .chat-transcript {
+  /* Keep absolutely positioned content (including sr-only copy feedback)
+     inside the transcript's scroll range when Canvas reveals its source. */
+  position: relative;
   padding-inline: var(--chat-gutter) max(0px, calc(var(--chat-gutter) - var(--chat-scrollbar-width, 0px)));
 }
 [data-workbench-surface="main"] .main-chat-pane > :is(.main-conversation-header, .chat-transcript) {

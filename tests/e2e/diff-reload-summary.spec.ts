@@ -164,6 +164,48 @@ test("a finished Turn scans only the chosen file on demand, without opening Diff
   ]);
 });
 
+test("returning from dependency analysis scrolls only the transcript after a long reply", async ({ page }) => {
+  await page.setViewportSize({ width: 1536, height: 1696 });
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  const changes = page.getByTestId("turn-changes-toggle");
+  await expect(changes).toBeVisible();
+  await page.evaluate(async () => {
+    const storeUrl = performance.getEntriesByType("resource")
+      .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
+    const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+    const content = Array.from({ length: 80 }, (_, i) => "第 " + (i + 1) + " 项验证通过。").join("\n\n");
+    useAppStore.setState(state => ({ taskFlow: state.taskFlow.map(block =>
+      block.type === "agent" ? { ...block, content } : block) }));
+  });
+
+  const chat = page.getByTestId("chat-scroll-container");
+  await expect.poll(() => chat.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await changes.click();
+  const action = page.getByRole("button", { name: "在画布中分析依赖 · src/utils/helper.ts" });
+  const workbench = page.locator("[data-workbench-surface]");
+  const composerBottom = () => page.getByTestId("composer-input-shell").evaluate(el => el.getBoundingClientRect().bottom);
+  const originalBottom = await composerBottom();
+  for (const method of ["click", "Escape"]) {
+    await action.click();
+    await expect(page.getByTestId("impact-count")).toHaveText("1");
+    const back = page.getByTestId("return-to-conversation");
+    if (method === "click") {
+      await back.click();
+    } else {
+      // Returning must still reveal the source if the reader scrolled away in split view.
+      await chat.evaluate(el => { el.scrollTop = 0; });
+      await expect(action).not.toBeInViewport();
+      await back.press("Escape");
+    }
+    await expect(workbench).toHaveAttribute("data-workbench-surface", "main");
+    await expect(action).toBeFocused();
+    await expect(action).toBeInViewport({ ratio: 1 });
+    expect(await workbench.evaluate(el => el.scrollTop)).toBe(0);
+    await expect(page.getByTestId("workspace-sidebar")).toBeInViewport({ ratio: 1 });
+    expect(await composerBottom()).toBeCloseTo(originalBottom, 0);
+  }
+});
+
 test("dependency actions follow Canvas path support, including Unity assets and documentation", async ({ page }) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
   await expect(page.getByTestId("turn-changes-toggle")).toBeVisible();

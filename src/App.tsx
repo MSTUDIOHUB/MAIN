@@ -4447,7 +4447,7 @@ export default function App() {
       data-workbench-surface={canvasMode ? "canvas" : "main"}
       data-os={navigator.platform.startsWith("Mac") ? "mac" : undefined}
       data-canvas-focused={focused || undefined}
-      className="flex h-screen w-full bg-[#000000] text-[#e4e4e7] font-sans text-sm overflow-hidden md:flex-row flex-col relative"
+      className="flex h-screen w-full bg-[#000000] text-[#e4e4e7] font-sans text-sm overflow-clip md:flex-row flex-col relative"
       style={canvasMode ? {
         "--canvas-chat-ratio": canvasChatRatio,
         "--canvas-sidebar-width": `${activeSidebarWidth}px`,
