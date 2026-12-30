@@ -5,10 +5,11 @@ test.beforeEach(({ page }) => installCapsuleFixtureStartup(page));
 
 test("realistic plan prompt renders as narrative plus a folded process archive", async ({ page }) => {
   await page.goto("/?e2eScenario=opencode-transcript-display");
+  await page.waitForFunction(() => typeof (window as any).__CODELY_E2E__?.sendOpencodeTranscriptTestContent === "function");
 
   const prompt = "请进入 Plan 模式，检查这个 React/Tauri 项目的聊天工具显示结构，先理解项目结构再提出重构计划。";
   await page.evaluate((text) => {
-    return (window as any).__CODELY_E2E__?.sendOpencodeTranscriptTestContent?.(text);
+    return (window as any).__CODELY_E2E__.sendOpencodeTranscriptTestContent(text);
   }, prompt);
 
   await expect(page.getByText(prompt)).toBeVisible();
