@@ -231,17 +231,30 @@ export function compareTaskEvaluations(baseline, candidate) {
   const crossProduct = Boolean(bApp && cApp && bApp !== cApp);
   const bTimingOrigin = b.timingOrigin ?? b.runs?.[0]?.timingOrigin ?? null;
   const cTimingOrigin = c.timingOrigin ?? c.runs?.[0]?.timingOrigin ?? null;
-  const conditions = ["task", "sample", "model", "endpoint", "fixtureHash", "promptHash", "profileHash", "oracleHash", "timeoutMs"];
+  const requiredConditions = crossProduct
+    ? ["task", "model", "fixtureHash", "promptHash", "timeoutMs"]
+    : ["task", "model", "endpoint", "fixtureHash", "promptHash", "profileHash", "oracleHash", "timeoutMs"];
+  const optionalConditions = ["sample"];
   const mismatch = [];
+  const missingConditions = [];
   const conditionValue = (entry, key) => (key === "task" && entry[key] && typeof entry[key] === "object" ? undefined : entry[key]);
-  for (const key of conditions) {
+  const isPresent = (value) => value !== undefined && value !== null && value !== "";
+  for (const key of requiredConditions) {
     const bVal = conditionValue(b, key);
     const cVal = conditionValue(c, key);
-    const bDefined = bVal !== undefined;
-    const cDefined = cVal !== undefined;
-    if (!bDefined && !cDefined) continue;
-    if (key === "model" && crossProduct && (!bDefined || !cDefined)) continue;
-    if (bVal == null || bVal === "" || cVal == null || cVal === "" || bVal !== cVal) {
+    if (!isPresent(bVal) || !isPresent(cVal)) {
+      missingConditions.push(key);
+      continue;
+    }
+    if (bVal !== cVal) {
+      mismatch.push(key);
+    }
+  }
+  for (const key of optionalConditions) {
+    const bVal = conditionValue(b, key);
+    const cVal = conditionValue(c, key);
+    if (!isPresent(bVal) && !isPresent(cVal)) continue;
+    if (!isPresent(bVal) || !isPresent(cVal) || bVal !== cVal) {
       mismatch.push(key);
     }
   }
@@ -252,16 +265,19 @@ export function compareTaskEvaluations(baseline, candidate) {
       bTimingOrigin !== cTimingOrigin) {
     mismatch.push("timingOrigin");
   }
-  const comparable = mismatch.length === 0;
+  const comparable = mismatch.length === 0 && missingConditions.length === 0;
 
   const bUsage = normalizedUsageMetrics(b);
   const cUsage = normalizedUsageMetrics(c);
-  const hasTokenTelemetry = [bUsage, cUsage].every(usage => Number.isFinite(usage.uncachedInputTokens));
-  const isolatedDefined = bUsage.isolated !== undefined || cUsage.isolated !== undefined;
-  const isolatedOk = !isolatedDefined || (bUsage.isolated === true && cUsage.isolated === true);
-  const cacheModeDefined = b.cacheMode !== undefined || c.cacheMode !== undefined;
-  const cacheModeOk = !cacheModeDefined || Boolean(b.cacheMode && b.cacheMode === c.cacheMode);
-  const cacheComparable = hasTokenTelemetry && isolatedOk && cacheModeOk;
+  const hasTokenTelemetry = [bUsage, cUsage].every(usage =>
+    Number.isFinite(usage.inputTokens) &&
+    Number.isFinite(usage.cachedInputTokens) &&
+    Number.isFinite(usage.uncachedInputTokens)
+  );
+  const coverageOk = b.usageCoverage?.cachedComplete !== false && c.usageCoverage?.cachedComplete !== false;
+  const isolatedOk = bUsage.isolated === true && cUsage.isolated === true;
+  const cacheModeOk = Boolean(b.cacheMode && c.cacheMode && b.cacheMode === c.cacheMode);
+  const cacheComparable = hasTokenTelemetry && coverageOk && isolatedOk && cacheModeOk;
 
   const allowMetricDelta = comparable && bothPassed;
   const allowTokenDelta = comparable && bothPassed && cacheComparable;
@@ -287,6 +303,7 @@ export function compareTaskEvaluations(baseline, candidate) {
     baselineTimingOrigin: bTimingOrigin,
     candidateTimingOrigin: cTimingOrigin,
     mismatch,
+    missingConditions,
     comparable,
     cacheComparable,
     baselineVerdict,
@@ -360,7 +377,7 @@ export function formatTaskComparisonMarkdown(comparison) {
     `## Task Comparison${titleSuffix}: ${baseLabel} vs ${candLabel}`,
     "",
     `- **Verdicts**: ${baseLabel}=\`${c.baselineVerdict ?? "unverified"}\`, ${candLabel}=\`${c.candidateVerdict ?? "unverified"}\` (bothPassed: \`${Boolean(c.bothPassed)}\`)`,
-    `- **Comparable**: \`${Boolean(c.comparable)}\`${c.mismatch?.length ? ` (mismatch: \`${c.mismatch.join("`, `")}\`)` : ""} | **Cache Comparable**: \`${Boolean(c.cacheComparable)}\``,
+    `- **Comparable**: \`${Boolean(c.comparable)}\`${c.mismatch?.length ? ` (mismatch: \`${c.mismatch.join("`, `")}\`)` : ""}${c.missingConditions?.length ? ` (missing: \`${c.missingConditions.join("`, `")}\`)` : ""} | **Cache Comparable**: \`${Boolean(c.cacheComparable)}\``,
     "",
     `| Metric | ${baseLabel} | ${candLabel} | Delta | Delta % |`,
     "| --- | ---: | ---: | ---: | ---: |",
@@ -402,5 +419,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       ? compareCollaboration(...runs)
       : compareRuns(...runs);
   console.log(taskMode && markdown ? formatTaskComparisonMarkdown(result) : JSON.stringify(result, null, 2));
-  if (result.mismatch.length) process.exitCode = 1;
+  if (taskMode ? !result.comparable : result.mismatch.length) process.exitCode = 1;
 }

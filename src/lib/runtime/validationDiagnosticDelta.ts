@@ -1,4 +1,5 @@
-import { getShellToolCwd } from "../toolExecutionContract";
+import { getShellToolCwd, shellCommandIdentity } from "../toolExecutionContract";
+import { normalizeValidationReceiptPath } from "../validationContract";
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
@@ -9,10 +10,17 @@ import {
   extractValidationDiagnostics,
   type ValidationDiagnosticDelta,
 } from "./validationDiagnostics";
-import { validationKey } from "./validationRetry";
 import { validationRunnerUnavailable } from "./validationRunnerUnavailable";
 
 type ValidationCompletedEvent = Extract<RuntimeV2Event, { type: "validation.completed" }>;
+
+function validationEventCommand(
+  commands: ReturnType<typeof scheduledCommandsByKey>,
+  event: ValidationCompletedEvent,
+): string {
+  const args = commands.get(event.idempotencyKey)?.payload.arguments as Record<string, unknown> | undefined;
+  return String(args?.command || args?.cmd || "").trim();
+}
 
 function validationEventCwd(
   commands: ReturnType<typeof scheduledCommandsByKey>,
@@ -22,10 +30,31 @@ function validationEventCwd(
   return getShellToolCwd(args ?? {});
 }
 
-function isComparableValidationEvent(event: RuntimeV2Event): event is ValidationCompletedEvent {
+/** Diagnostic tracking follows the actual command and directory across
+ * execution-contract revisions. Formal acceptance keys remain in validationRetry.ts. */
+function diagnosticComparisonKey(
+  state: TurnAggregateV1,
+  attempt: ValidationCompletedEvent,
+  commands: ReturnType<typeof scheduledCommandsByKey>,
+): string {
+  const scheduled = commands.get(attempt.idempotencyKey);
+  const args = scheduled?.payload.arguments as Record<string, unknown> | undefined;
+  const cwd = normalizeValidationReceiptPath(getShellToolCwd(args ?? {}), state.turn?.workspaceKey ?? "");
+  const rawCommand = String(args?.command || args?.cmd || "").trim();
+  return JSON.stringify([
+    scheduled?.payload.toolName ?? attempt.presentation?.toolName,
+    cwd,
+    rawCommand ? shellCommandIdentity(rawCommand) : attempt.presentation?.target ?? "",
+  ]);
+}
+
+function isComparableValidationEvent(
+  event: RuntimeV2Event,
+  commands: ReturnType<typeof scheduledCommandsByKey>,
+): event is ValidationCompletedEvent {
   if (event.type !== "validation.completed") return false;
   if (!hasRuntimeV2ValidationVerdict(event)) return false;
-  if (!event.passed && validationRunnerUnavailable(String(event.presentation?.message || ""))) {
+  if (!event.passed && validationRunnerUnavailable(String(event.presentation?.message || ""), validationEventCommand(commands, event))) {
     return false;
   }
   return true;
@@ -35,12 +64,13 @@ export function deriveRuntimeV2ValidationDiagnosticDelta(
   aggregate: TurnAggregateV1 | null | undefined,
   targetEvent: ValidationCompletedEvent | null | undefined,
 ): ValidationDiagnosticDelta | undefined {
-  if (!aggregate || !targetEvent || !isComparableValidationEvent(targetEvent)) {
+  if (!aggregate || !targetEvent) return undefined;
+  const commands = scheduledCommandsByKey(aggregate);
+  if (!isComparableValidationEvent(targetEvent, commands)) {
     return undefined;
   }
   const workspace = aggregate.turn?.workspaceKey;
-  const commands = scheduledCommandsByKey(aggregate);
-  const targetKey = validationKey(aggregate, targetEvent, commands);
+  const targetKey = diagnosticComparisonKey(aggregate, targetEvent, commands);
   const current = targetEvent.passed
     ? []
     : extractValidationDiagnostics(
@@ -55,11 +85,11 @@ export function deriveRuntimeV2ValidationDiagnosticDelta(
   for (let index = startIndex; index >= 0; index -= 1) {
     const candidate = aggregate.events[index]!;
     if (targetIndex < 0 && candidate.sequence >= targetEvent.sequence) continue;
-    if (!isComparableValidationEvent(candidate)) continue;
+    if (!isComparableValidationEvent(candidate, commands)) continue;
     if (!candidate.run || !targetEvent.run || !isSameCanonicalRunIdentity(candidate.run, targetEvent.run)) {
       continue;
     }
-    if (validationKey(aggregate, candidate, commands) !== targetKey) continue;
+    if (diagnosticComparisonKey(aggregate, candidate, commands) !== targetKey) continue;
     previousEvent = candidate;
     break;
   }

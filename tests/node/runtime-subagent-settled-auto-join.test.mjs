@@ -914,4 +914,26 @@ test("wait_subagents with wait_mode='any' commits the first ready child early wh
   assert.equal(fs.existsSync(path.join(workspace, "slow.js")), true);
   assert.equal(live.childRuns.size, 0);
   assert.equal(live.childWriteScopes.size, 0);
+
+  // B-1: Cold replay of the FIRST wait_mode="any" AFTER slowJob also settled must NOT rewrite history.
+  const firstCompletedEvent = getState().events.find(
+    (event) => event.type === "command.completed" && event.idempotencyKey === joinAnyCmd.idempotencyKey,
+  );
+  assert.deepEqual(firstCompletedEvent.settledJobIds, [fastJob.id]);
+  assert.deepEqual(firstCompletedEvent.remainingActiveJobIds, [slowJob.id]);
+  const replayedAfterSlow = restoredSubagentReceipt(getState(), joinAnyCmd, firstCompletedEvent);
+  assert.ok(replayedAfterSlow);
+  assert.equal(replayedAfterSlow[0], "wait-any-1");
+  assert.match(replayedAfterSlow[1], /writer-fast/);
+  assert.doesNotMatch(replayedAfterSlow[1], /Handle: .*writer-slow/);
+  assert.match(replayedAfterSlow[1], /Still running in background \(1\): .*writer-slow \[slow\.js\]/);
+
+  // Legacy checkpoint without settledJobIds still recovers at the exact event boundary.
+  const { settledJobIds: _s, remainingActiveJobIds: _r, ...legacyCompleted } = firstCompletedEvent;
+  const legacyEvents = getState().events.map((event) => (event === firstCompletedEvent ? legacyCompleted : event));
+  const legacyReplay = restoredSubagentReceipt({ ...getState(), events: legacyEvents }, joinAnyCmd, legacyCompleted);
+  assert.ok(legacyReplay);
+  assert.match(legacyReplay[1], /writer-fast/);
+  assert.doesNotMatch(legacyReplay[1], /Handle: .*writer-slow/);
+  assert.match(legacyReplay[1], /Still running in background \(1\): .*writer-slow \[slow\.js\]/);
 });

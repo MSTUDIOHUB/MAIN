@@ -59,7 +59,7 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     const command = String(args?.command || args?.cmd || "").trim() || null;
     const message = String(failure.presentation?.message || "");
     const cwd = normalizeValidationWorkspaceCwd(getShellToolCwd(args ?? {}), aggregate.turn?.workspaceKey);
-    const unavailable = !!command && validationRunnerUnavailable(message) &&
+    const unavailable = !!command && validationRunnerUnavailable(message, command) &&
       sameUnavailableValidation(aggregate, failure, args ?? {});
     const dependency = !unavailable && validationDependencyMissing(message);
     const hints = unavailable ? [] : diagnosticSourceHints(message, aggregate.turn?.workspaceKey, getShellToolCwd(args ?? {}));

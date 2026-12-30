@@ -1,6 +1,8 @@
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { latestTurnTaskReceipt } from "../../lib/runtime/turnTaskReceipt";
 import { taskSourceIndex } from "../../lib/runtime/turnTaskTargets";
+import { deriveRuntimeV2TurnTasks } from "../../lib/runtime/turnTasks";
+import { sameRuntimeV2File } from "../../lib/runtime/fileIdentity";
 import { scheduledCommandsByKey } from "../../lib/runtime/executionContract";
 import { isReadOnlyShellInspectionToolCall } from "../../lib/repetitionGuard";
 import { hasRuntimeV2ValidationVerdict, isIsolatedTestAttempt } from "../../lib/runtime/validationAttempt";
@@ -556,9 +558,16 @@ export function deriveProactiveCollaboration(input: {
         const contractItem = contract?.changes.find(change =>
           change.operation !== "preserve" && change.targets.includes(path),
         );
+        const matchingTask = !contractItem
+          ? deriveRuntimeV2TurnTasks(state).find(task =>
+              task.targets?.some(target => sameRuntimeV2File(target, path, input.workspace || state.turn?.workspaceKey || "")),
+            )
+          : undefined;
         const scopeContext = contractItem
           ? `Contract change: ${contractItem.change}\nExpected outcome: ${contractItem.expectedOutcome}`
-          : `Requested objective: ${state.objective.text}`;
+          : matchingTask
+            ? `Task scope for ${path}: ${matchingTask.title}${matchingTask.reason ? ` (${matchingTask.reason.slice(0, 160)})` : ""}`
+            : `Review ${path} against the overall goal in PARENT_CONTEXT_CAPSULE.`;
         const objective = [
           `Read the current post-mutation version of ${path} and conduct an independent advisory code review.`,
           scopeContext,

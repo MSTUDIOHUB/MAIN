@@ -219,14 +219,19 @@ export function buildRuntimeV2SubagentContextCapsule(input: {
   ];
   const capsule = {
     userObjective: aggregate.objective.text,
-    acceptanceCriteria: aggregate.objective.acceptanceCriteria.map(
-      (text, index) => ({
-        id:
-          aggregate.objective.acceptanceCriterionIds?.[index] ||
-          `criterion-${index + 1}`,
-        text,
-      }),
-    ),
+    acceptanceCriteria:
+      aggregate.objective.acceptanceCriteria.length === 1 &&
+      aggregate.objective.acceptanceCriteria[0]!.trim() === aggregate.objective.text.trim()
+        ? [{
+            id: aggregate.objective.acceptanceCriterionIds?.[0] || "criterion-1",
+            sameAsUserObjective: true,
+          }]
+        : aggregate.objective.acceptanceCriteria.map((text, index) => ({
+            id:
+              aggregate.objective.acceptanceCriterionIds?.[index] ||
+              `criterion-${index + 1}`,
+            text,
+          })),
     lifecyclePhase: aggregate.phase,
     authority: activeAuthority(aggregate, input.job),
     parentEvidenceCatalog: allowedEvidence.slice(-32).map((evidence) => ({

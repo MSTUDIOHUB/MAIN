@@ -162,6 +162,30 @@ type SessionSourceVersionProbe =
   | { readonly status: "missing" }
   | { readonly status: "unavailable" };
 
+export async function probeWorkspaceFilePresence(
+  target: string,
+  workspace: string,
+): Promise<"present" | "missing" | "unavailable"> {
+  const version = await defaultReadWorkspaceFileVersion(target, workspace);
+  if (version !== null) return "present";
+  try {
+    await getFileMetadata(target, workspace);
+    return "present";
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (
+      detail.startsWith("FILE_METADATA_NOT_FOUND:") ||
+      detail.includes("READ_TARGET_NOT_FOUND")
+    ) {
+      return "missing";
+    }
+    if (detail.startsWith("FILE_METADATA_UNAVAILABLE:")) {
+      return "present";
+    }
+  }
+  return "unavailable";
+}
+
 async function probeWorkspaceFileVersion(target: string, workspace: string): Promise<SessionSourceVersionProbe> {
   const version = await defaultReadWorkspaceFileVersion(target, workspace);
   if (version !== null) return { status: "present", version };

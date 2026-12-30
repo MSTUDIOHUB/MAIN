@@ -1061,6 +1061,34 @@ test("script aliases can only narrow validation scope, including nested and opti
   assert.equal(turnValidationSummary(f.state, "en").level, "pending");
 });
 
+test("B-5: optional_script needsCoverage deadlock clears once a covering scoped validator passes at the same boundary", () => {
+  const f = fixture();
+  f.edit("packages/video-template/src/a.ts", hash("1"));
+  f.request("run_command", { command: "pnpm run typecheck", cwd: "." });
+  const rootFail = f.next();
+  assert.equal(rootFail.kind, "execute_validation");
+  f.validate(rootFail, false, "packages/video-template/src/a.ts(1,1): error TS2304: x");
+  f.edit("packages/video-template/src/a.ts", hash("2"), hash("1"));
+  f.replay();
+  const retryCmd = f.next();
+  assert.equal(retryCmd.kind, "execute_validation");
+  assert.notEqual(retryCmd.payload.retryValidationSequence, undefined);
+  f.validate(retryCmd, true, "exitCode: 0", { targets: [], reason: "optional_script", manifestVersion: hash("3") });
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false, "optional_script alone must stay blocked");
+
+  f.request("run_command", { command: 'node -e "const ok=true;if(!ok)process.exit(1);console.log(\'PASS\')"', cwd: "." });
+  f.validate(f.next(), true, "exitCode: 0");
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false, "inline_assertion must not clear optional_script needsCoverage");
+
+  f.request("run_command", { command: "pnpm --filter @podcraft/video-template typecheck", cwd: "." });
+  f.validate(f.next(), true, "exitCode: 0");
+  f.replay();
+  assert.equal(retry.unresolvedDirectChecks(f.state).length, 0);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true, "covering scoped pass must clear optional_script needsCoverage deadlock");
+});
+
 function runShell(f, args, fields) {
   f.request("run_command", args);
   const command = f.next();

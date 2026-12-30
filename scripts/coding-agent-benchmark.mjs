@@ -264,23 +264,49 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
     const childStaged = uniqueSubagentStagedRecords(childEntries.flatMap(([, childEvents]) =>
       childEvents.filter(entry => entry.event.endsWith("_subagent_mutation_staged"))));
     const allStaged = uniqueSubagentStagedRecords([...subagentStaged, ...childStaged]);
+    const parentUsageRows = usageRowsForRun(run);
+    const childUsageRows = childEntries.flatMap(([, childEvents]) => usageRowsForRun(childEvents));
+    const allUsageRows = [...parentUsageRows, ...childUsageRows];
+    const totalExpectedRequests = providerRequests + subagentProviderRequests;
+    const totalRequestsForCoverage = Math.max(totalExpectedRequests, allUsageRows.length);
+    const inputCoveredRequests = allUsageRows.filter(row => finite(row?.inputTokens)).length;
+    const cachedCoveredRequests = allUsageRows.filter(row =>
+      finite(row?.inputTokens) &&
+      finite(row?.cachedInputTokens) &&
+      row.cachedInputTokens <= row.inputTokens
+    ).length;
+    const outputCoveredRequests = allUsageRows.filter(row => finite(row?.outputTokens)).length;
+    const usageCoverage = {
+      totalRequests: totalRequestsForCoverage,
+      inputCoveredRequests,
+      cachedCoveredRequests,
+      outputCoveredRequests,
+      inputComplete: totalRequestsForCoverage > 0 && inputCoveredRequests === totalRequestsForCoverage,
+      cachedComplete:
+        totalRequestsForCoverage > 0 &&
+        inputCoveredRequests === totalRequestsForCoverage &&
+        cachedCoveredRequests === totalRequestsForCoverage,
+      outputComplete: totalRequestsForCoverage > 0 && outputCoveredRequests === totalRequestsForCoverage,
+    };
     const taskUsage = childEntries.length === 0
       ? {
-          inputTokens,
-          cachedInputTokens,
-          uncachedInputTokens: finite(inputTokens) && finite(cachedInputTokens) ? inputTokens - cachedInputTokens : null,
-          outputTokens: official?.providerOutputTokens ?? usage.outputTokens,
+          inputTokens: usageCoverage.inputComplete ? inputTokens : null,
+          cachedInputTokens: usageCoverage.cachedComplete ? cachedInputTokens : null,
+          uncachedInputTokens: usageCoverage.cachedComplete && finite(inputTokens) && finite(cachedInputTokens)
+            ? inputTokens - cachedInputTokens
+            : null,
+          outputTokens: usageCoverage.outputComplete ? (official?.providerOutputTokens ?? usage.outputTokens) : null,
         }
       : (() => {
-          const combined = summarizeBenchmarkUsage([
-            ...usageRowsForRun(run),
-            ...childEntries.flatMap(([, childEvents]) => usageRowsForRun(childEvents)),
-          ]);
+          const paddedRows = allUsageRows.length < totalExpectedRequests
+            ? [...allUsageRows, ...Array.from({ length: totalExpectedRequests - allUsageRows.length }, () => ({}))]
+            : allUsageRows;
+          const combined = summarizeBenchmarkUsage(paddedRows);
           return {
-            inputTokens: combined.inputTokens,
-            cachedInputTokens: combined.cachedInputTokens,
-            uncachedInputTokens: combined.uncachedInputTokens,
-            outputTokens: combined.outputTokens,
+            inputTokens: usageCoverage.inputComplete ? combined.inputTokens : null,
+            cachedInputTokens: usageCoverage.cachedComplete ? combined.cachedInputTokens : null,
+            uncachedInputTokens: usageCoverage.cachedComplete ? combined.uncachedInputTokens : null,
+            outputTokens: usageCoverage.outputComplete ? combined.outputTokens : null,
           };
         })();
 
@@ -337,6 +363,7 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
         committedMutationFiles: [...committedFiles],
         usage: taskUsage,
       },
+      usageCoverage,
       interventions,
     };
   });
@@ -463,7 +490,24 @@ export function summarizeTaskEvaluation(
   const runId = src.runId ?? src.taskRunId ?? primaryRun?.runId ?? null;
 
   const rawUsage = src.task?.usage ?? src.usage ?? primaryRun?.task?.usage ?? primaryRun?.usage ?? null;
+  const rawCoverage = src.usageCoverage ?? primaryRun?.usageCoverage ?? null;
   const usage = normalizeEvaluationUsage(rawUsage);
+  const usageCoverage = rawCoverage && typeof rawCoverage === "object"
+    ? { ...rawCoverage }
+    : null;
+  if (usageCoverage?.cachedComplete === false) {
+    usage.cachedInputTokens = null;
+    usage.uncachedInputTokens = null;
+    usage.cacheHitRate = null;
+  }
+  if (usageCoverage?.inputComplete === false) {
+    usage.inputTokens = null;
+    usage.uncachedInputTokens = null;
+    usage.cacheHitRate = null;
+  }
+  if (usageCoverage?.outputComplete === false) {
+    usage.outputTokens = null;
+  }
 
   const parentProviderRequests = asFiniteOrNull(
     src.task?.parentProviderRequests ?? src.parentProviderRequests ?? src.providerRequests ?? primaryRun?.task?.parentProviderRequests ?? primaryRun?.providerRequests,
@@ -579,6 +623,7 @@ export function summarizeTaskEvaluation(
     firstUsefulMs,
     firstMutationMs,
     interventions,
+    ...(usageCoverage ? { usageCoverage } : {}),
     usage,
     requests: {
       parent: parentProviderRequests,

@@ -580,3 +580,63 @@ test("deriveRuntimeV2ValidationDiagnosticDelta tracks 7->3 progress, regressions
     { previousCount: 7, fixedCount: 4, newCount: 0, remainingCount: 3 },
   );
 });
+
+test("B-4: diagnostic delta tracks 7->3->5->4->0 across incrementing execution contract revisions", () => {
+  const { deriveRuntimeV2ValidationDiagnosticDelta } = load("src/lib/runtime/validationDiagnosticDelta.ts");
+  const makeErrors = (count) =>
+    Array.from({ length: count }, (_, idx) => `src/f${idx}.ts(${idx + 1},1): error TS2304: Cannot find name 'v${idx}'.`).join("\n");
+  const events = [];
+  const push = (type, fields) => {
+    const ev = { schemaVersion: "runtime-v2-event.v1", sequence: events.length + 1, eventId: `ev-${events.length + 1}`, at: events.length + 1, type, run, ...fields };
+    events.push(ev);
+    return ev;
+  };
+  const check = (revision, errorCount) => {
+    const key = `cmd-rev-${revision}-${errorCount}`;
+    push("command.scheduled", {
+      command: { run, kind: "execute_validation", idempotencyKey: key, payload: { toolName: "run_command", arguments: { command: "pnpm run typecheck", cwd: "." } } },
+    });
+    return push("validation.completed", {
+      idempotencyKey: key,
+      passed: errorCount === 0,
+      ...(errorCount > 0 ? { failureKind: "execution_failed" } : {}),
+      authority: { kind: "direct_execute", id: "turn", revision: 1, digest: "d", validationId: key, criterionIds: ["c1"], targetPaths: ["src/f0.ts"], contractSlot: { revision, slotId: "typecheck" } },
+      evidence: [{ id: `E-${key}`, kind: "validation", target: "pnpm run typecheck", version: errorCount === 0 ? "passed" : "failed" }],
+      presentation: { toolName: "run_command", target: "pnpm run typecheck", message: errorCount === 0 ? "exitCode: 0" : makeErrors(errorCount) },
+    });
+  };
+  const agg = () => ({ events, run: { identity: run }, strategy: "execute", turn: { ...run, workspaceKey: "/work" }, objective: { acceptanceCriteria: [] } });
+  const c7 = check(1, 7);
+  const c3 = check(2, 3);
+  const c5 = check(3, 5);
+  const c4 = check(4, 4);
+  const c0 = check(5, 0);
+
+  assert.equal(deriveRuntimeV2ValidationDiagnosticDelta(agg(), c7).hasPrevious, false);
+  const d73 = deriveRuntimeV2ValidationDiagnosticDelta(agg(), c3);
+  assert.deepEqual({ prev: d73.previousCount, fixed: d73.fixedCount, added: d73.newCount, rem: d73.remainingCount }, { prev: 7, fixed: 4, added: 0, rem: 3 });
+  const d35 = deriveRuntimeV2ValidationDiagnosticDelta(agg(), c5);
+  assert.deepEqual({ prev: d35.previousCount, fixed: d35.fixedCount, added: d35.newCount, rem: d35.remainingCount }, { prev: 3, fixed: 0, added: 2, rem: 5 });
+  const d54 = deriveRuntimeV2ValidationDiagnosticDelta(agg(), c4);
+  assert.deepEqual({ prev: d54.previousCount, fixed: d54.fixedCount, added: d54.newCount, rem: d54.remainingCount }, { prev: 5, fixed: 1, added: 0, rem: 4 });
+  const d40 = deriveRuntimeV2ValidationDiagnosticDelta(agg(), c0);
+  assert.deepEqual({ prev: d40.previousCount, fixed: d40.fixedCount, added: d40.newCount, rem: d40.remainingCount }, { prev: 4, fixed: 4, added: 0, rem: 0 });
+});
+
+test("B-6: node --test directory-as-module failure is classified as unavailable without masking dependency imports", () => {
+  const dirErr = [
+    "exitCode: 1",
+    "node:internal/modules/cjs/loader:1478",
+    "  throw err;",
+    "  ^",
+    "Error: Cannot find module '/Users/me/repo/packages/video-template/test'",
+    "Require stack: []",
+  ].join("\n");
+  const dirResult = correction(stateFor([{ command: "node --test packages/video-template/test", message: dirErr }]));
+  assert.equal(dirResult.validationCommandUnavailable, true);
+  assert.equal(Boolean(dirResult.validationDependencyMissing), false);
+
+  const depResult = correction(stateFor([{ command: "npm test", message: "Error: Cannot find module 'validator'" }]));
+  assert.equal(depResult.validationCommandUnavailable, false);
+  assert.equal(depResult.validationDependencyMissing, true);
+});

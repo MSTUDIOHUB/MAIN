@@ -334,6 +334,24 @@ export function createRuntimeV2CheckpointPort(
           ...(event.type === "recovery.exhausted"
             ? { recoveryScope: event.scope }
             : {}),
+          ...(event.type === "run.paused"
+            ? {
+                pauseRequestId: event.blocker.requestId,
+                pauseReasonCode: event.blocker.reasonCode,
+                pauseKind: event.blocker.questionnaire || event.blocker.reasonCode === "user_questionnaire"
+                  ? "question"
+                  : event.blocker.clarification || event.blocker.reasonCode === "intent_clarification"
+                    ? "clarification"
+                    : /(?:approval|permission)/i.test(event.blocker.reasonCode)
+                      ? "approval"
+                      : "other",
+              }
+            : {}),
+          ...(event.type === "run.resumed"
+            ? {
+                resumeRequestId: event.requestId,
+              }
+            : {}),
           ...(event.type === "subagent.completed"
             ? {
                 subagentStatus: event.status,

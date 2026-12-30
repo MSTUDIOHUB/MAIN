@@ -40,6 +40,7 @@ export function deferredSubagentWaitReceipt(parentTask: unknown): string {
 export function restoredSubagentReceipt(
   aggregate: TurnAggregateV1,
   command: RuntimeV2Command | undefined,
+  completedEvent?: Extract<RuntimeV2Event, { type: "command.completed" }>,
 ): readonly [string, string] | undefined {
   if (command?.kind !== "schedule_subagents" && command?.kind !== "join_subagents") return;
   if (!aggregate.run || !isSameCanonicalRunIdentity(command.run, aggregate.run.identity)) return;
@@ -53,12 +54,77 @@ export function restoredSubagentReceipt(
     return [toolCallId, deferredSubagentWaitReceipt(parentTask)];
   }
   if (!Array.isArray(jobIds) || !jobIds.length) return;
-  const settled = aggregate.subagents.filter(job => job.parentRunId === command.run.runId &&
-    jobIds.includes(job.id) && job.status !== "queued" && job.status !== "running");
-  if (command.payload.waitMode === "any" ? settled.length > 0 : settled.length === jobIds.length) {
-    return [toolCallId, ["SUBAGENT_RESULTS", ...settled.map(job =>
-      `Handle: ${runtimeV2SubagentModelHandle(job)}\nStatus: ${job.status}`)].join("\n")];
+  const jobsById = new Map(
+    aggregate.subagents
+      .filter(job => job.parentRunId === command.run.runId)
+      .map(job => [job.id, job] as const),
+  );
+  let settledJobs: RuntimeV2SubagentJob[];
+  let remainingActiveJobs: RuntimeV2SubagentJob[] = [];
+  if (Array.isArray(completedEvent?.settledJobIds)) {
+    settledJobs = completedEvent.settledJobIds
+      .map(id => jobsById.get(id))
+      .filter((job): job is RuntimeV2SubagentJob => Boolean(job));
+    remainingActiveJobs = (completedEvent.remainingActiveJobIds ?? [])
+      .map(id => jobsById.get(id))
+      .filter((job): job is RuntimeV2SubagentJob => Boolean(job));
+    if (!settledJobs.length) return;
+  } else if (completedEvent && Number.isFinite(completedEvent.sequence)) {
+    const completedIndex = aggregate.events.indexOf(completedEvent);
+    let batchEndSeq = completedEvent.sequence;
+    if (completedIndex >= 0) {
+      for (let index = completedIndex + 1; index < aggregate.events.length; index += 1) {
+        const candidate = aggregate.events[index]!;
+        if (candidate.type === "command.scheduled" || candidate.type === "command.completed") break;
+        batchEndSeq = candidate.sequence;
+      }
+    }
+    const statusAtBoundary = new Map<string, RuntimeV2SubagentJob["status"]>();
+    for (const event of aggregate.events) {
+      if (event.sequence > batchEndSeq) break;
+      if (
+        event.type === "subagent.completed" &&
+        event.run.runId === command.run.runId &&
+        jobIds.includes(event.jobId)
+      ) {
+        statusAtBoundary.set(event.jobId, event.status);
+      }
+    }
+    settledJobs = jobIds
+      .filter(id => statusAtBoundary.has(id))
+      .map(id => {
+        const job = jobsById.get(id);
+        return job ? { ...job, status: statusAtBoundary.get(id)! } : undefined;
+      })
+      .filter((job): job is RuntimeV2SubagentJob => Boolean(job));
+    if (command.payload.waitMode === "any") {
+      if (!settledJobs.length) return;
+      remainingActiveJobs = jobIds
+        .filter(id => !statusAtBoundary.has(id))
+        .map(id => jobsById.get(id))
+        .filter((job): job is RuntimeV2SubagentJob => Boolean(job));
+    } else if (settledJobs.length !== jobIds.length) {
+      return;
+    }
+  } else {
+    settledJobs = aggregate.subagents.filter(job => job.parentRunId === command.run.runId &&
+      jobIds.includes(job.id) && job.status !== "queued" && job.status !== "running");
+    if (!(command.payload.waitMode === "any" ? settledJobs.length > 0 : settledJobs.length === jobIds.length)) {
+      return;
+    }
   }
+  const lines = [
+    "SUBAGENT_RESULTS",
+    ...settledJobs.map(job => `Handle: ${runtimeV2SubagentModelHandle(job)}\nStatus: ${job.status}`),
+    ...(remainingActiveJobs.length > 0
+      ? [
+          `Still running in background (${remainingActiveJobs.length}): ${remainingActiveJobs
+            .map(job => `${runtimeV2SubagentModelHandle(job)}${job.allowedPaths.length ? ` [${job.allowedPaths.join(", ")}]` : ""}`)
+            .join(", ")}. Continue independent work or call wait_subagents when ready.`,
+        ]
+      : []),
+  ];
+  return [toolCallId, lines.join("\n")];
 }
 
 /** Only evidence actually delivered by this child can back a short reference. */

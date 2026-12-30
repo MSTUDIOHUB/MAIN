@@ -139,6 +139,9 @@ export type RuntimeV2Event =
       readonly run: RuntimeV2RunIdentity;
       readonly idempotencyKey: string;
       readonly status: "succeeded" | "failed" | "canceled";
+      /** Immutable snapshot of jobs settled and still running at this join. */
+      readonly settledJobIds?: readonly string[];
+      readonly remainingActiveJobIds?: readonly string[];
       /** Stable cause for a failed control-plane command. The durable event,
        * rather than transient logs or provider prose, owns bounded recovery
        * decisions across process restarts. */

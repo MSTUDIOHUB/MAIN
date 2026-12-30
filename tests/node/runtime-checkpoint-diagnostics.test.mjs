@@ -492,3 +492,123 @@ test('dispatchCommandKey timeline projections flush durably before tool executio
     assert.equal(uncertainEffects(recovered.snapshot().aggregate).length, 1);
   }
 });
+
+test('checkpointPort emits pauseRequestId/pauseReasonCode/pauseKind and resumeRequestId on ledger commits', async () => {
+  const logs = [];
+  let state = {
+    runtimeV2Checkpoints: {},
+    sessionsByWorkspace: { '/fixture': [{ id: 1 }] },
+    config: { sessionRecordingEnabled: true },
+  };
+  const port = createRuntimeV2CheckpointPort({
+    get: () => state,
+    set() {},
+    scopeKey: '/fixture',
+    sessionId: 1,
+    getSessionRevisionToken: () => state,
+    sanitizeTaskBlocksForPersist: blocks => blocks,
+    buildSessionRuntimeSnapshot: candidate => candidate.runtimeV2Checkpoints,
+    persistSessionRecord: async () => {},
+    publishOwnerScopedRuntimeProjection: ({ projectedState }) => {
+      state = projectedState;
+      return { published: true };
+    },
+    logStoreEvent: (name, data) => logs.push({ name, data }),
+  });
+  const run = {
+    sessionKey: turn.sessionKey,
+    sessionEpoch: turn.sessionEpoch,
+    turnId: turn.turnId,
+    runId: 'run-pause-log',
+    parentRunId: null,
+    attemptId: 'attempt-pause-log',
+  };
+  const ctrl = new runtime.RuntimeV2Controller({
+    checkpoint: port,
+    tool: { execute: async () => { throw new Error('unused'); } },
+    projection: { publish: async () => {} },
+    clockId: { now: () => 5_000, nextId: scope => `${scope}-1` },
+  });
+  await ctrl.admit({ turn, run, initialPhase: 'planning', strategy: 'plan', objective: 'Clarify scope', acceptanceCriteria: [], constraints: [] });
+  const questionnaire = {
+    revision: 1,
+    purpose: 'plan_confirmation',
+    title: 'Confirm',
+    questions: [
+      {
+        id: 'choice-1',
+        prompt: 'Proceed with change?',
+        selectionMode: 'single',
+        required: true,
+        options: [{ id: 'yes', label: 'Yes' }],
+      },
+    ],
+  };
+  const pauseResult = await port.append({
+    owner: turn,
+    expectedRevision: ctrl.snapshot().revision,
+    event: {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: ctrl.snapshot().aggregate.nextSequence,
+      eventId: 'ev-pause-1',
+      at: 5_001,
+      type: 'run.paused',
+      run,
+      blocker: {
+        requestId: 'req-q-1',
+        reasonCode: 'user_questionnaire',
+        evidenceSequence: 1,
+        message: 'Need choice',
+        options: ['recheck', 'stop'],
+        questionnaire,
+      },
+    },
+  });
+  assert.equal(pauseResult.disposition, 'committed');
+  const pauseLog = logs.find(entry => entry.name === 'runtime_v2_ledger_committed' && entry.data.eventType === 'run.paused');
+  assert.ok(pauseLog, `expected run.paused commit log, got: ${JSON.stringify(logs)}`);
+  assert.equal(pauseLog.data.pauseRequestId, 'req-q-1');
+  assert.equal(pauseLog.data.pauseReasonCode, 'user_questionnaire');
+  assert.equal(pauseLog.data.pauseKind, 'question');
+
+  const afterPause = await port.load({ owner: turn });
+  const decisionResult = await port.append({
+    owner: turn,
+    expectedRevision: afterPause.revision,
+    event: {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: afterPause.aggregate.nextSequence,
+      eventId: 'ev-decision-1',
+      at: 5_002,
+      type: 'run.decision_recorded',
+      run,
+      requestId: 'req-q-1',
+      choice: 'recheck',
+      answer: {
+        requestId: 'req-q-1',
+        revision: 1,
+        answers: [{ questionId: 'choice-1', selectedValues: ['yes'] }],
+      },
+    },
+  });
+  assert.equal(decisionResult.disposition, 'committed');
+
+  const afterDecision = await port.load({ owner: turn });
+  const resumeResult = await port.append({
+    owner: turn,
+    expectedRevision: afterDecision.revision,
+    event: {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: afterDecision.aggregate.nextSequence,
+      eventId: 'ev-resume-1',
+      at: 5_003,
+      type: 'run.resumed',
+      run,
+      requestId: 'req-q-1',
+    },
+  });
+  assert.equal(resumeResult.disposition, 'committed');
+  const resumeLog = logs.find(entry => entry.name === 'runtime_v2_ledger_committed' && entry.data.eventType === 'run.resumed');
+  assert.ok(resumeLog);
+  assert.equal(resumeLog.data.resumeRequestId, 'req-q-1');
+});

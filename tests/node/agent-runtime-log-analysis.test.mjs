@@ -785,4 +785,37 @@ test("whole-task rollup aggregates deduplicated approvals, questions, plan appro
     resumes: 0,
     total: 4,
   });
+
+  // C-1: checkpointPort pauseKind/pauseReasonCode/pauseRequestId + resumeRequestId fields count and deduplicate cleanly.
+  const ledgerFieldsReport = analyzeAgentRuntimeEvents([
+    { event: "store.runtime_v2_plan_admitted", timestamp: "4000.000", payload: { turnId: "t-p2", runId: "r-p2", strategy: "plan" } },
+    { event: "store.runtime_v2_ledger_committed", timestamp: "4001.000", payload: { turnId: "t-p2", runId: "r-p2", eventType: "run.paused", pauseRequestId: "q-req-1", pauseReasonCode: "user_questionnaire", pauseKind: "question" } },
+    { event: "store.runtime_v2_ledger_committed", timestamp: "4001.500", payload: { turnId: "t-p2", runId: "r-p2", eventType: "run.paused", pauseRequestId: "q-req-1", pauseReasonCode: "user_questionnaire", pauseKind: "question" } },
+    { event: "store.runtime_v2_ledger_committed", timestamp: "4002.000", payload: { turnId: "t-p2", runId: "r-p2", eventType: "run.resumed", resumeRequestId: "q-req-1" } },
+  ]);
+  assert.deepEqual(ledgerFieldsReport.tasks[0].interventions, {
+    approvals: 0,
+    questions: 1,
+    planApprovals: 0,
+    resumes: 1,
+    total: 1,
+  });
+
+  // C-2: partial child cache telemetry marks cachedComplete=false and nulls whole-task cache metrics.
+  const partialCacheReport = analyzeAgentRuntimeEvents([
+    { event: "store.runtime_v2_execute_admitted", timestamp: "5000.000", payload: { turnId: "t-c", runId: "r-c", strategy: "execute" } },
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "5001.000", payload: { schemaVersion: 1, processId: "proc-c", dispatchSequence: 1, turnId: "t-c", runId: "r-c", commandKey: "p1", lane: "main", dispatchedAt: 5001000, previousDispatchSequence: null, prefixChanges: [], estimatedInputTokens: 1000, messageCount: 2, toolCount: 2 } },
+    { event: "store.runtime_v2_provider_context_audit_settled", timestamp: "5002.000", payload: { schemaVersion: 1, processId: "proc-c", dispatchSequence: 1, turnId: "t-c", runId: "r-c", inputTokens: 1000, cachedInputTokens: 800, outputTokens: 100, elapsedMs: 1000 } },
+    { event: "store.runtime_v2_provider_context_audit", timestamp: "5003.000", payload: { schemaVersion: 1, processId: "proc-c", dispatchSequence: 2, turnId: "t-c", runId: "r-c:child:j1", parentRunId: "r-c", commandKey: "c1", lane: "child", dispatchedAt: 5003000, previousDispatchSequence: null, prefixChanges: [], estimatedInputTokens: 500, messageCount: 2, toolCount: 2 } },
+    { event: "store.runtime_v2_provider_context_audit_settled", timestamp: "5004.000", payload: { schemaVersion: 1, processId: "proc-c", dispatchSequence: 2, turnId: "t-c", runId: "r-c:child:j1", parentRunId: "r-c", inputTokens: 500, cachedInputTokens: null, outputTokens: 50, elapsedMs: 1000 } },
+  ]);
+  assert.equal(partialCacheReport.tasks[0].usageCoverage.totalRuns, 2);
+  assert.equal(partialCacheReport.tasks[0].usageCoverage.inputCoveredRuns, 2);
+  assert.equal(partialCacheReport.tasks[0].usageCoverage.cachedCoveredRuns, 1);
+  assert.equal(partialCacheReport.tasks[0].usageCoverage.cachedComplete, false);
+  assert.equal(partialCacheReport.tasks[0].usageCoverage.inputComplete, true);
+  assert.equal(partialCacheReport.tasks[0].usage.inputTokens, 1500);
+  assert.equal(partialCacheReport.tasks[0].usage.cachedInputTokens, null);
+  assert.equal(partialCacheReport.tasks[0].usage.uncachedInputTokens, null);
+  assert.equal(partialCacheReport.tasks[0].usage.cacheHitRate, null);
 });

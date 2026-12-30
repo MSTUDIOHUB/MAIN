@@ -1336,9 +1336,11 @@ function interventionBlockerRecord(payload) {
 function interventionBlockerReason(payload) {
   const blocker = interventionBlockerRecord(payload);
   return asString(
+    payload?.pauseReasonCode ??
     blocker?.reasonCode ??
     payload?.blockerReasonCode ??
     payload?.reasonCode ??
+    payload?.pauseKind ??
     payload?.blockerKind ??
     blocker?.kind ??
     payload?.kind ??
@@ -1350,6 +1352,8 @@ function isQuestionBlockerPayload(payload) {
   const blocker = interventionBlockerRecord(payload);
   const reason = interventionBlockerReason(payload);
   return Boolean(
+    payload?.pauseKind === "question" ||
+    payload?.pauseKind === "clarification" ||
     blocker?.questionnaire ||
     blocker?.clarification ||
     payload?.questionnaire ||
@@ -1363,6 +1367,7 @@ function isApprovalBlockerPayload(payload) {
   const blocker = interventionBlockerRecord(payload);
   const reason = interventionBlockerReason(payload);
   return Boolean(
+    payload?.pauseKind === "approval" ||
     blocker?.approval ||
     payload?.approval === true ||
     (reason && /(?:approval|permission)/i.test(reason)),
@@ -1376,15 +1381,22 @@ function classifyInterventionEvent(entry, index) {
     return null;
   }
   const blocker = interventionBlockerRecord(p);
-  const requestId = asString(p.requestId) || asString(blocker?.requestId);
+  const requestId =
+    asString(p.requestId) ||
+    asString(p.pauseRequestId) ||
+    asString(p.resumeRequestId) ||
+    asString(blocker?.requestId);
   const commandKey = asString(p.commandKey) || asString(p.commandIdempotencyKey);
   const planId = asString(p.planId) || asString(p.workPlanId);
   const seqKey = Number.isSafeInteger(p.sequence) ? `seq:${p.sequence}` : null;
   const ts = asString(entry.timestamp);
   const fallbackKey = ts ? `${ts}:${name}:${JSON.stringify(p)}` : `idx:${index}`;
 
-  if (name !== "store.runtime_v2_subagent_request_resumed" && USER_RUN_RESUMED_PATTERN.test(name)) {
-    return { category: "resumes", requestId, secondaryKey: commandKey ? `cmd:${commandKey}` : null, fallbackKey };
+  if (
+    (name !== "store.runtime_v2_subagent_request_resumed" && USER_RUN_RESUMED_PATTERN.test(name)) ||
+    (name === "store.runtime_v2_ledger_committed" && p.eventType === "run.resumed")
+  ) {
+    return { category: "resumes", requestId, secondaryKey: commandKey ? `cmd:${commandKey}` : seqKey, fallbackKey };
   }
   if (name === "store.runtime_v2_plan_approval_committed") {
     const secondary = planId ? `plan:${planId}` : (commandKey ? `cmd:${commandKey}` : null);
@@ -1491,12 +1503,56 @@ function buildTaskSummaries(runs, turnScopedInterventions = new Map()) {
     const firstMutationElapsedMs = earliestMutationAt !== null && taskStartedAt !== null && earliestMutationAt >= taskStartedAt
       ? earliestMutationAt - taskStartedAt
       : parent?.firstMutationElapsedMs ?? null;
-    const inputTokens = sumNullableMetric(group.map((run) => run.contextAudit?.inputTokens));
-    const cachedInputTokens = sumNullableMetric(group.map((run) => run.contextAudit?.cachedInputTokens));
-    const rawUncached = sumNullableMetric(group.map((run) => run.contextAudit?.uncachedInputTokens));
-    const uncachedInputTokens = rawUncached ??
-      (inputTokens !== null && cachedInputTokens !== null ? Math.max(0, inputTokens - cachedInputTokens) : null);
-    const outputTokens = sumNullableMetric(group.map((run) => run.contextAudit?.outputTokens));
+    const requestRuns = group.filter(
+      (run) => (run.contextAudit?.requests || run.providerDispatches || run.providerRequests || 0) > 0,
+    );
+    const runHasCompleteInput = (run) => {
+      const audit = run.contextAudit;
+      if (!audit || !Number.isFinite(audit.inputTokens)) return false;
+      if (Number.isFinite(audit.requests) && audit.requests > 0 && Number.isFinite(audit.reportedInputRequests)) {
+        return audit.reportedInputRequests === audit.requests;
+      }
+      return true;
+    };
+    const runHasCompleteCache = (run) => {
+      const audit = run.contextAudit;
+      if (!runHasCompleteInput(run) || !Number.isFinite(audit.cachedInputTokens)) return false;
+      if (Number.isFinite(audit.requests) && audit.requests > 0 && Number.isFinite(audit.reportedCacheRequests)) {
+        return audit.reportedCacheRequests === audit.requests;
+      }
+      return true;
+    };
+    const runHasCompleteOutput = (run) => {
+      const audit = run.contextAudit;
+      return Boolean(audit && Number.isFinite(audit.outputTokens));
+    };
+    const inputCoveredRuns = requestRuns.filter(runHasCompleteInput).length;
+    const cachedCoveredRuns = requestRuns.filter(runHasCompleteCache).length;
+    const outputCoveredRuns = requestRuns.filter(runHasCompleteOutput).length;
+    const usageCoverage = {
+      totalRuns: requestRuns.length,
+      inputCoveredRuns,
+      cachedCoveredRuns,
+      outputCoveredRuns,
+      inputComplete: requestRuns.length > 0 && inputCoveredRuns === requestRuns.length,
+      cachedComplete:
+        requestRuns.length > 0 &&
+        inputCoveredRuns === requestRuns.length &&
+        cachedCoveredRuns === requestRuns.length,
+      outputComplete: requestRuns.length > 0 && outputCoveredRuns === requestRuns.length,
+    };
+    const inputTokens = usageCoverage.inputComplete
+      ? sumNullableMetric(requestRuns.map((run) => run.contextAudit?.inputTokens))
+      : null;
+    const cachedInputTokens = usageCoverage.cachedComplete
+      ? sumNullableMetric(requestRuns.map((run) => run.contextAudit?.cachedInputTokens))
+      : null;
+    const uncachedInputTokens = inputTokens !== null && cachedInputTokens !== null
+      ? Math.max(0, inputTokens - cachedInputTokens)
+      : null;
+    const outputTokens = usageCoverage.outputComplete
+      ? sumNullableMetric(requestRuns.map((run) => run.contextAudit?.outputTokens))
+      : null;
     const cacheHitRate = inputTokens !== null && inputTokens > 0 && cachedInputTokens !== null
       ? cachedInputTokens / inputTokens
       : null;
@@ -1526,6 +1582,7 @@ function buildTaskSummaries(runs, turnScopedInterventions = new Map()) {
       validationPasses: group.reduce((sum, run) => sum + run.validationPasses, 0),
       validationFailures: group.reduce((sum, run) => sum + run.validationFailures, 0),
       finalProjectionCount: parent?.finalProjectionCount ?? group.reduce((sum, run) => sum + run.finalProjectionCount, 0),
+      usageCoverage,
       usage: {
         inputTokens,
         cachedInputTokens,

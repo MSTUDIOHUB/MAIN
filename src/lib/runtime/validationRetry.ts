@@ -1,5 +1,5 @@
 import { getShellToolCwd, shellCommandIdentity } from "../toolExecutionContract";
-import { analyzeValidationCommand, normalizeValidationReceiptPath, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
+import { analyzeValidationCommand, checkedSourceFiles, normalizeValidationReceiptPath, normalizeValidationWorkspaceCwd, unityValidationInvocations, type FiniteValidationCommandCapability } from "../validationContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "./executionContract";
@@ -16,10 +16,11 @@ export function sameUnavailableValidation(
   state: TurnAggregateV1, failure: Attempt, candidate: Record<string, unknown>,
   currentManifest?: unknown,
 ) {
-  if (failure.failureKind !== "execution_failed" || !validationRunnerUnavailable(failure.presentation?.message || "")) return false;
+  if (failure.failureKind !== "execution_failed") return false;
   const prior = scheduledCommandsByKey(state).get(failure.idempotencyKey);
   const args = prior?.payload.arguments as Record<string, unknown> | undefined;
   const command = String(args?.command || args?.cmd || "").trim();
+  if (!validationRunnerUnavailable(failure.presentation?.message || "", command)) return false;
   const root = state.turn?.workspaceKey;
   const cwd = normalizeValidationReceiptPath(getShellToolCwd(args ?? {}), root);
   if (!command || !cwd || prior?.payload.toolName !== "run_command" ||
@@ -96,7 +97,12 @@ export function pendingValidationFailures(state: TurnAggregateV1): Attempt[] {
  * Evidence is rebuilt from scheduled commands, never shell text in a log. */
 export function unresolvedDirectChecks(state: TurnAggregateV1) {
   const outstanding = new Map<string, { command: string; cwd: string; sequence: number;
-    manifestVersion?: string; manifestPath?: string; timeoutMs?: number; needsCoverage?: boolean }>();
+    manifestVersion?: string; manifestPath?: string; timeoutMs?: number; needsCoverage?: boolean;
+    requiredTargets?: readonly string[]; requiredCapability?: FiniteValidationCommandCapability }>();
+  const explicitCoveringPasses: Array<{
+    readonly capability: FiniteValidationCommandCapability;
+    readonly coveredTargets: ReadonlySet<string>;
+  }> = [];
   if (state.strategy !== "execute" || !state.run || state.workPlan || deriveRuntimeV2ExecutionContract(state)) return [];
   const mutation = latestRuntimeV2WorkspaceChange(state);
   if (!mutation) return [];
@@ -125,13 +131,44 @@ export function unresolvedDirectChecks(state: TurnAggregateV1) {
         // coverage requirement nor cause another identical automatic run.
         const prior = outstanding.get(key);
         if (prior && event.commandScope && !event.commandScope.targets.length) {
-          outstanding.set(key, { ...prior, needsCoverage: true });
-        } else outstanding.delete(key);
+          const priorAnalysis = analyzeValidationCommand(prior.command);
+          const requiredCapability = priorAnalysis.spec?.kind === "finite_command"
+            ? priorAnalysis.spec.capability
+            : undefined;
+          outstanding.set(key, {
+            ...prior,
+            needsCoverage: true,
+            ...(event.commandScope.reason === "optional_script"
+              ? { requiredTargets: authority.targetPaths, requiredCapability }
+              : {}),
+          });
+        } else {
+          outstanding.delete(key);
+          if (scheduled.payload.retryValidationSequence == null) {
+            const passAnalysis = analyzeValidationCommand(command);
+            if (passAnalysis.spec?.kind === "finite_command" && passAnalysis.spec.capability !== "inline_assertion") {
+              const files = checkedSourceFiles(command, getShellToolCwd(args), state.turn.workspaceKey);
+              const scopeNorms = event.commandScope?.targets.map(file => normalizeRuntimeV2FileIdentity(file, state.turn.workspaceKey));
+              const fileNorms = files?.map(file => normalizeRuntimeV2FileIdentity(file, state.turn.workspaceKey));
+              const coveredTargets = new Set<string>();
+              for (const target of authority.targetPaths) {
+                const norm = normalizeRuntimeV2FileIdentity(target, state.turn.workspaceKey);
+                if (!norm) continue;
+                if ((!scopeNorms || scopeNorms.includes(norm)) && (!fileNorms || fileNorms.includes(norm))) {
+                  coveredTargets.add(norm);
+                }
+              }
+              if (coveredTargets.size > 0) {
+                explicitCoveringPasses.push({ capability: passAnalysis.spec.capability, coveredTargets });
+              }
+            }
+          }
+        }
       }
       continue;
     }
     if (event.failureKind !== "execution_failed" && event.failureKind !== "assertion_failed") continue;
-    if (validationRunnerUnavailable(event.presentation?.message || "")) continue;
+    if (validationRunnerUnavailable(event.presentation?.message || "", command)) continue;
     const analysis = analyzeValidationCommand(command);
     if (analysis.spec?.kind !== "finite_command" || analysis.spec.capability === "inline_assertion" ||
         analysis.segments.length !== 1 || unityValidationInvocations(command).length) continue;
@@ -142,7 +179,22 @@ export function unresolvedDirectChecks(state: TurnAggregateV1) {
       ...(typeof projectValidationManifestPath === "string" ? { manifestPath: projectValidationManifestPath } : {}),
     });
   }
-  return [...outstanding.values()];
+  for (const [key, item] of outstanding) {
+    if (!item.needsCoverage || !item.requiredTargets?.length || !item.requiredCapability) continue;
+    const matchingCovered = new Set<string>();
+    for (const pass of explicitCoveringPasses) {
+      if (pass.capability === item.requiredCapability || item.requiredCapability === "check") {
+        for (const target of pass.coveredTargets) matchingCovered.add(target);
+      }
+    }
+    const requiredNorms = item.requiredTargets
+      .map(target => normalizeRuntimeV2FileIdentity(target, state.turn.workspaceKey))
+      .filter((norm): norm is string => Boolean(norm));
+    if (requiredNorms.length > 0 && requiredNorms.every(norm => matchingCovered.has(norm))) {
+      outstanding.delete(key);
+    }
+  }
+  return [...outstanding.values()].map(({ requiredTargets: _requiredTargets, requiredCapability: _requiredCapability, ...item }) => item);
 }
 
 /** A partial repair can leave another already inspected diagnostic untouched.

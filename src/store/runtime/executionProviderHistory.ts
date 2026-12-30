@@ -46,7 +46,7 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
   const results = new Map(aggregate.events.flatMap(event => {
     if (event.type === "command.completed" && event.status === "succeeded" &&
       (!approval || event.sequence >= approval.sequence)) {
-      const pair = restoredSubagentReceipt(aggregate, commands.get(event.idempotencyKey));
+      const pair = restoredSubagentReceipt(aggregate, commands.get(event.idempotencyKey), event);
       return pair ? [pair] : [];
     }
     if (event.type === "command.completed" && event.failureReasonCode === EFFECT_OUTCOME_UNKNOWN) {

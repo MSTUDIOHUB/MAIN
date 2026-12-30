@@ -1107,3 +1107,128 @@ test("remove presets: discovery, unbound inspection, shared prerequisite, parall
   }
   await verifyTerminal(f,terminal);
 });
+
+test("B-2: automatic read-only explore skips absent new-file targets while keeping existing reads and writes eligible", async () => {
+  const missingPath = "packages/video-template/src/compositions/MinimalDuo/PodcastStage.tsx";
+  const f = fixture([
+    { id: "t1", kind: "inspect", title: "Inspect references", targets: ["src/index.tsx"], status: "completed" },
+    task("t2", "src/owner.ts"),
+    { id: "t3", kind: "change", title: "实现 PodcastStage 组件", targets: [missingPath], status: "pending" },
+  ]);
+  // Ancestor directory evidence (e.g. from glob_search/list_dir) must NOT suppress absent-file probing.
+  f.tool("list_dir", { path: "packages/video-template/src" }, {
+    evidence: [{ id: "E-dir", kind: "source", target: "packages/video-template/src", version: "sha256-" + "0".repeat(64) }],
+  });
+  const command = f.decide(3);
+  assert.equal(command.kind, "schedule_subagents");
+  assert.equal(command.payload.arguments.access_mode, "read");
+  assert.equal(command.payload.arguments.required_paths, missingPath);
+  f.schedule(command);
+  const logs = [];
+  const probed = [];
+  const scoped = createTsModuleLoader({
+    "./sessionSourceCarryover": {
+      defaultReadWorkspaceFileVersion: async () => null,
+      probeWorkspaceFilePresence: async (target) => {
+        probed.push(target);
+        return "missing";
+      },
+    },
+    "./executionAggregate": { aggregateForCurrentTurn: f.state, approvedPlanForCurrentTurn: () => null },
+    "../../lib/modelLaneCoordinator": {
+      ensureFreshModelLaneMemorySnapshot: async () => {},
+      promoteModelLaneSubagentDependency: () => {},
+    },
+  });
+  const { createRuntimeV2SchedulerPort } = scoped("src/store/runtime/executionSchedulerPort.ts");
+  const scheduler = createRuntimeV2SchedulerPort({
+    get: () => ({
+      config: {
+        activeProfile: "local",
+        local: { provider: "omlx", model: "fixture", endpoint: "http://127.0.0.1:8000/v1" },
+        preferSubagents: true,
+        subagentParallelRequests: 3,
+        subagentMaxActive: 3,
+      },
+    }),
+    context: {
+      runWorkspace: turn.workspaceKey,
+      turnInputContextSignals: { subagentPreference: "preferred" },
+    },
+    live: { messages: [], childRuns: new Map(), childWriteScopes: new Map(), childTelemetry: new Map(), childAbortControllers: new Map() },
+    now: () => 10_000,
+    nextId: (scope) => `${scope}:1`,
+    logStoreEvent: (name, payload) => logs.push({ name, payload }),
+  });
+  await assert.rejects(
+    scheduler.prepareSchedule({ run, command, signal: new AbortController().signal }),
+    /do not exist on disk yet/,
+  );
+  assert.deepEqual(probed, [missingPath]);
+  assert.ok(logs.some((entry) => entry.name === "runtime_v2_subagent_schedule_rejected" && entry.payload.reason === "explore_targets_absent"));
+  assert.equal(nextAutomaticSubagent(f.state(), 3), undefined, "skipped key must not be retried");
+});
+
+test("B-3: automatic direct review omits full user prompt duplicate and capsule deduplicates matching single criterion", () => {
+  const longObjective = "用 Remotion 搭建一个播客视频模板，包含 PodcastStage、SubtitleLayer、LogoOverlay 三个组件。";
+  const path = "packages/video-template/src/compositions/MinimalDuo/PodcastStage.tsx";
+  const f = fixture(
+    [
+      { id: "t1", kind: "change", title: "实现 PodcastStage 组件", targets: [path], status: "in_progress" },
+    ],
+    {
+      objective: longObjective,
+      acceptanceCriteria: [longObjective],
+      acceptanceCriterionIds: ["criterion-user-objective"],
+      acceptanceEvidenceRequirements: [null],
+    },
+  );
+  const version = "sha256-" + "1".repeat(64);
+  f.tool("write_file", { path }, {
+    effectKind: "workspace_change",
+    evidence: [{ id: "M1", kind: "mutation", target: path, previousVersion: "deleted", version }],
+  });
+  f.tool("write_file", { path }, {
+    effectKind: "workspace_change",
+    evidence: [{ id: "M2", kind: "mutation", target: path, previousVersion: version, version: "sha256-" + "2".repeat(64) }],
+  });
+  f.apply({ type: "phase.changed", run, phase: "validating", reason: "Check edited source" });
+  const { deriveProactiveCollaboration } = load("src/store/runtime/proactiveSubagents.ts");
+  const decision = deriveProactiveCollaboration({
+    state: f.state(),
+    preference: "preferred",
+    capacity: 3,
+    requestMode: "parallel",
+    baseline: null,
+    workspace: turn.workspaceKey,
+    language: "zh",
+    now: 10_000,
+  });
+  const candidates = [decision?.candidate, ...(decision?.alternatives || [])].filter(Boolean);
+  const candidate = candidates.find(item => item.taskKind === "review" && item.allowedPaths.includes(path));
+  assert.ok(candidate, "expected direct_post_mutation_review candidate");
+  assert.match(candidate.objective, /Task scope for .*PodcastStage\.tsx: 实现 PodcastStage 组件/);
+  assert.equal(candidate.objective.includes(longObjective), false, "must not repeat full user objective in job.objective");
+
+  const { buildRuntimeV2SubagentContextCapsule } = load("src/store/runtime/executionSubagentContext.ts");
+  const { context } = buildRuntimeV2SubagentContextCapsule({
+    aggregate: f.state(),
+    job: {
+      id: "child-b3",
+      parentRunId: run.runId,
+      run: { ...run, runId: `${run.runId}:child:child-b3`, parentRunId: run.runId },
+      scopeKey: candidate.scopeKey,
+      taskKind: "review",
+      accessMode: "read",
+      allowedPaths: [path],
+      objective: candidate.objective,
+      status: "queued",
+      createdAt: 1,
+    },
+    messages: [],
+    workspace: turn.workspaceKey,
+  });
+  const parsed = JSON.parse(context);
+  assert.equal(parsed.userObjective, longObjective);
+  assert.deepEqual(parsed.acceptanceCriteria, [{ id: "criterion-user-objective", sameAsUserObjective: true }]);
+});

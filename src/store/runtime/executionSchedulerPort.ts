@@ -45,7 +45,7 @@ import { ensureFreshModelLaneMemorySnapshot, promoteModelLaneSubagentDependency 
 import { canonicalJson } from "../../lib/canonicalJson";
 import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
-import { defaultReadWorkspaceFileVersion } from "./sessionSourceCarryover";
+import { defaultReadWorkspaceFileVersion, probeWorkspaceFilePresence } from "./sessionSourceCarryover";
 
 function fallbackScheduleScopeKey(command: Parameters<NonNullable<SchedulerPort["prepareSchedule"]>>[0]["command"]): string {
   const args = command.payload.arguments && typeof command.payload.arguments === "object" && !Array.isArray(command.payload.arguments)
@@ -171,11 +171,40 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         }
         candidateScopeKey = candidate.scopeKey;
         const aggregate = aggregateForCurrentTurn(input);
+        const workspace = input.context?.runWorkspace || aggregate?.turn.workspaceKey || "";
+        if (
+          scheduledTask &&
+          !command.payload.toolCallId &&
+          (candidate.accessMode ?? "read") === "read" &&
+          (candidate.taskKind ?? "explore") === "explore" &&
+          workspace &&
+          candidate.allowedPaths.length > 0
+        ) {
+          const hasExactNonDeletedEvidence = (targetPath: string): boolean => {
+            const normalizedTarget = normalizeValidationWorkspaceCwd(targetPath, workspace);
+            if (!normalizedTarget || !aggregate?.evidence.length) return false;
+            for (let i = aggregate.evidence.length - 1; i >= 0; i -= 1) {
+              const evidence = aggregate.evidence[i]!;
+              if (evidence.kind !== "source" && evidence.kind !== "mutation") continue;
+              if (normalizeValidationWorkspaceCwd(evidence.target, workspace) !== normalizedTarget) continue;
+              return !(typeof evidence.version === "string" && evidence.version.startsWith("deleted"));
+            }
+            return false;
+          };
+          const presences = await Promise.all(
+            candidate.allowedPaths.map(async (path) =>
+              hasExactNonDeletedEvidence(path) ? "present" : await probeWorkspaceFilePresence(path, workspace),
+            ),
+          );
+          if (presences.every((presence) => presence === "missing")) {
+            rejectOptional(command, "explore_targets_absent");
+          }
+        }
         const writeAuth = authorizeRuntimeV2WriteDelegation({
           aggregate,
           optionalImplementation: command.payload.optionalImplementation === true,
           approved: typeof approvedPlanForCurrentTurn === "function" ? approvedPlanForCurrentTurn(input) : null,
-          workspace: input.context?.runWorkspace || aggregate?.turn.workspaceKey || "",
+          workspace,
           taskKind: candidate.taskKind ?? "explore",
           accessMode: candidate.accessMode ?? "read",
           implementationOperation: candidate.implementationOperation,
@@ -543,6 +572,18 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         const concurrency = deriveRuntimeV2SubagentConcurrency(allObservedJobs);
         const overlapDiagnostics = runtimeV2ParentOverlapDiagnostics({ jobs: allObservedJobs, aggregate, measuredAt: input.now() });
         const remainingActiveJobs = allObservedJobs.filter((job) => job.status === "queued" || job.status === "running");
+        if (command.idempotencyKey) {
+          events.unshift({
+            type: "command.completed",
+            run: command.run,
+            idempotencyKey: command.idempotencyKey,
+            status: "succeeded",
+            settledJobIds: observedJobs.map((job) => job.id),
+            ...(remainingActiveJobs.length > 0
+              ? { remainingActiveJobIds: remainingActiveJobs.map((job) => job.id) }
+              : {}),
+          });
+        }
         input.logStoreEvent("runtime_v2_subagent_batch_joined", {
           turnId: command.run.turnId, runId: command.run.runId, jobCount: observedJobs.length,
           waitMode: waitAny ? "any" : "all", remainingActiveCount: remainingActiveJobs.length,

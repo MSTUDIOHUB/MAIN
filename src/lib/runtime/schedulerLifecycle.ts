@@ -92,12 +92,18 @@ export async function executeRuntimeV2SchedulerLifecycle(input: {
     signal: input.signal,
     scheduledSubagents,
   });
+  const emittedList = Array.isArray(emitted) ? emitted : [emitted];
+  const customCompleted = emittedList.find(
+    (event): event is Extract<RuntimeV2EventDraft, { type: "command.completed" }> =>
+      event.type === "command.completed" &&
+      event.idempotencyKey === input.command.idempotencyKey,
+  );
   return [{
     type: "command.completed",
     run: input.command.run,
     idempotencyKey: input.command.idempotencyKey,
     status: "succeeded",
-  }, ...(
-    Array.isArray(emitted) ? emitted : [emitted]
-  ).filter((event) => event.type !== "command.completed")];
+    ...(customCompleted?.settledJobIds !== undefined ? { settledJobIds: customCompleted.settledJobIds } : {}),
+    ...(customCompleted?.remainingActiveJobIds !== undefined ? { remainingActiveJobIds: customCompleted.remainingActiveJobIds } : {}),
+  }, ...emittedList.filter((event) => event.type !== "command.completed")];
 }

@@ -27,7 +27,7 @@ export function restoreReadOnlyHistory(live: RuntimeV2LiveExecutionState, aggreg
       else if (!nativeAssistant && event.result.visibleText) live.messages.push({ role: "assistant", content: event.result.visibleText });
       live.latestProviderResult = event.result;
     } else if (event.type === "command.completed" && event.status === "succeeded" && restoreChild) {
-      const pair = restoredSubagentReceipt(aggregate, commands.get(event.idempotencyKey));
+      const pair = restoredSubagentReceipt(aggregate, commands.get(event.idempotencyKey), event);
       if (pair) appendRuntimeV2ToolResultHistory(live, ...pair);
     } else if (event.type === "tool.completed") {
       const callId = String(commands.get(event.idempotencyKey)?.payload.toolCallId || "");

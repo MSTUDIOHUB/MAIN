@@ -11,8 +11,28 @@ const launcherFailures = [
   /^(?:MSBUILD\s*:\s*)?(?:error\s+)?(?:TS5023|MSB100[189]|NETSDK1045)\s*:/i,
 ];
 
-export function validationRunnerUnavailable(message: string): boolean {
-  return message.split(/\r?\n/).some(line => launcherFailures.some(pattern => pattern.test(line.trim())));
+function isNodeTestDirectoryArgumentFailure(message: string, command?: string): boolean {
+  if (!command || !/^(?:npx\s+)?node\b.*\s--test(?:\s|$)/.test(command.trim())) return false;
+  if (!message.includes("node:internal/modules/")) return false;
+  if (/Require stack:\s*\n\s*-/i.test(message)) return false;
+  const tokens: string[] = command.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
+  const afterTest = tokens.slice(tokens.indexOf("--test") + 1);
+  const extensionlessArgs = afterTest
+    .filter(token => !token.startsWith("-"))
+    .map(token => token.replace(/^["']|["']$/g, "").replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, ""))
+    .filter(arg => arg && !/\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/i.test(arg));
+  if (!extensionlessArgs.length) return false;
+  const match = message.match(/(?:Cannot find module ['"]([^'"]+)['"]|ERR_MODULE_NOT_FOUND.*?(?:imported from|module) ['"]([^'"]+)['"])/i);
+  const missing = (match?.[1] || match?.[2] || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!missing) return false;
+  return extensionlessArgs.some(arg => missing === arg || missing.endsWith(`/${arg}`));
+}
+
+export function validationRunnerUnavailable(message: string, command?: string): boolean {
+  if (message.split(/\r?\n/).some(line => launcherFailures.some(pattern => pattern.test(line.trim())))) {
+    return true;
+  }
+  return isNodeTestDirectoryArgumentFailure(message, command);
 }
 
 /** An unresolved import can be a missing dependency, a wrong path, or an

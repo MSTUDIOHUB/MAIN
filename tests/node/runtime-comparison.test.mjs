@@ -122,6 +122,16 @@ test("compare collaboration as one setting on a fixed build with unchanged accep
 test("compareTaskEvaluations compares timing, interventions, whole-task tokens/cache hit rate, and formats Markdown", () => {
   const baseReport = {
     application: "main",
+    task: "edit-theme",
+    sample: 1,
+    model: "local",
+    endpoint: "loopback",
+    fixtureHash: "fix-1",
+    promptHash: "prompt-1",
+    profileHash: "profile-1",
+    oracleHash: "oracle-1",
+    timeoutMs: 60_000,
+    cacheMode: "warm-isolated",
     strategy: "execute",
     timingOrigin: "submitted",
     resultKind: "success",
@@ -135,7 +145,7 @@ test("compareTaskEvaluations compares timing, interventions, whole-task tokens/c
       parentProviderRequests: 3,
       subagentProviderRequests: 2,
       totalProviderRequests: 5,
-      usage: { inputTokens: 2000, cachedInputTokens: 1000, uncachedInputTokens: 1000, outputTokens: 200 },
+      usage: { inputTokens: 2000, cachedInputTokens: 1000, uncachedInputTokens: 1000, outputTokens: 200, isolated: true },
     },
     mutations: { directCommitted: 1, subagentCommitted: 1, committedTotal: 2, stagedBySubagents: 1, files: ["a.ts"], fileCount: 1 },
     validation: { passed: 1, failed: 0 },
@@ -151,18 +161,19 @@ test("compareTaskEvaluations compares timing, interventions, whole-task tokens/c
       parentProviderRequests: 2,
       subagentProviderRequests: 2,
       totalProviderRequests: 4,
-      usage: { inputTokens: 2000, cachedInputTokens: 1600, uncachedInputTokens: 400, outputTokens: 160 },
+      usage: { inputTokens: 2000, cachedInputTokens: 1600, uncachedInputTokens: 400, outputTokens: 160, isolated: true },
     },
   };
 
-  const baseEval = summarizeTaskEvaluation(baseReport, { label: "v2", acceptance: true, scopeOk: true });
-  const candEval = summarizeTaskEvaluation(candReport, { label: "v3", acceptance: true, scopeOk: true });
+  const baseEval = { ...summarizeTaskEvaluation(baseReport, { label: "v2", acceptance: true, scopeOk: true }), task: "edit-theme" };
+  const candEval = { ...summarizeTaskEvaluation(candReport, { label: "v3", acceptance: true, scopeOk: true }), task: "edit-theme" };
   const cmp = compareTaskEvaluations(baseEval, candEval);
 
   assert.equal(cmp.comparable, true);
   assert.equal(cmp.cacheComparable, true);
   assert.equal(cmp.bothPassed, true);
   assert.deepEqual(cmp.mismatch, []);
+  assert.deepEqual(cmp.missingConditions, []);
   assert.equal(cmp.baselineVerdict, "passed");
   assert.equal(cmp.candidateVerdict, "passed");
   assert.deepEqual(cmp.elapsedMs, { baseline: 10_000, candidate: 7_500, delta: -2_500, deltaPct: -25 });
@@ -184,7 +195,7 @@ test("compareTaskEvaluations compares timing, interventions, whole-task tokens/c
   assert.match(md, /\| Cache Hit Rate \| 50\.0% \| 80\.0% \| \+30\.0pp \| - \|/);
 
   // Non-comparable or non-passing comparisons withhold deltas; unisolated/missing cache withholds token deltas only.
-  const failedCand = summarizeTaskEvaluation(candReport, { label: "v3", acceptance: false, scopeOk: true });
+  const failedCand = { ...summarizeTaskEvaluation(candReport, { label: "v3", acceptance: false, scopeOk: true }), task: "edit-theme" };
   const failedCmp = compareTaskEvaluations(baseEval, failedCand);
   assert.equal(failedCmp.bothPassed, false);
   assert.equal(failedCmp.elapsedMs.delta, null);
@@ -198,6 +209,17 @@ test("compareTaskEvaluations compares timing, interventions, whole-task tokens/c
   assert.equal(mismatchCmp.comparable, false);
   assert.deepEqual(mismatchCmp.mismatch, ["fixtureHash"]);
   assert.equal(mismatchCmp.elapsedMs.delta, null);
+
+  // C-2: Both missing required metadata / isolation / cacheMode must NOT compare as true.
+  const emptyMetaCmp = compareTaskEvaluations(
+    { label: "a", verdict: "passed", elapsedMs: 100, usage: { inputTokens: 100, cachedInputTokens: 50, uncachedInputTokens: 50 } },
+    { label: "b", verdict: "passed", elapsedMs: 80, usage: { inputTokens: 100, cachedInputTokens: 80, uncachedInputTokens: 20 } },
+  );
+  assert.equal(emptyMetaCmp.comparable, false);
+  assert.ok(emptyMetaCmp.missingConditions.includes("model"));
+  assert.equal(emptyMetaCmp.cacheComparable, false);
+  assert.equal(emptyMetaCmp.elapsedMs.delta, null);
+  assert.equal(emptyMetaCmp.usage.cacheHitRate.delta, null);
 
   const uncachedCmp = compareTaskEvaluations(
     { ...baseEval, cacheMode: "warm" },
@@ -222,16 +244,22 @@ test("compareTaskEvaluations compares timing, interventions, whole-task tokens/c
   // Cross-product comparison (e.g. MAIN vs Twinny) preserves comparability across distinct timing origins.
   const twinnyEval = summarizeTaskEvaluation({
     application: "twinny",
+    task: "edit-theme",
     model: "local",
+    fixtureHash: "fix-1",
+    promptHash: "prompt-1",
+    timeoutMs: 60_000,
+    sample: 1,
+    cacheMode: "warm-isolated",
     strategy: "execute",
     timingOrigin: "generation_start",
     elapsedMs: 12_000,
     firstFileReadMs: 4_000,
     firstMutationMs: 8_000,
     providerRequests: 6,
-    usage: { inputTokens: 2500, cachedInputTokens: 1000, uncachedInputTokens: 1500, outputTokens: 250 },
+    usage: { inputTokens: 2500, cachedInputTokens: 1000, uncachedInputTokens: 1500, outputTokens: 250, isolated: true },
   }, { label: "twinny", acceptance: true, scopeOk: true });
-  const crossCmp = compareTaskEvaluations(twinnyEval, candEval);
+  const crossCmp = compareTaskEvaluations({ ...twinnyEval, task: "edit-theme" }, candEval);
   assert.equal(crossCmp.comparable, true);
   assert.equal(crossCmp.elapsedMs.delta, -4_500);
 });
@@ -241,8 +269,21 @@ test("runtime-comparison CLI supports --task and --task --markdown modes", async
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const basePath = path.join(dir, "baseline.json");
   const candPath = path.join(dir, "candidate.json");
+  const meta = {
+    task: "edit-theme",
+    model: "local",
+    endpoint: "loopback",
+    fixtureHash: "fix-1",
+    promptHash: "prompt-1",
+    profileHash: "profile-1",
+    oracleHash: "oracle-1",
+    timeoutMs: 60_000,
+    sample: 1,
+    cacheMode: "warm-isolated",
+  };
   const base = summarizeTaskEvaluation({
     application: "main",
+    ...meta,
     strategy: "execute",
     timingOrigin: "submitted",
     resultKind: "success",
@@ -251,10 +292,11 @@ test("runtime-comparison CLI supports --task and --task --markdown modes", async
     firstMutationMs: 600,
     providerRequests: 2,
     interventions: { total: 1, approvals: 1, questions: 0, planApprovals: 0, resumes: 1 },
-    usage: { inputTokens: 500, cachedInputTokens: 250, uncachedInputTokens: 250, outputTokens: 50 },
+    usage: { inputTokens: 500, cachedInputTokens: 250, uncachedInputTokens: 250, outputTokens: 50, isolated: true },
   }, { label: "base", acceptance: true, scopeOk: true });
   const cand = summarizeTaskEvaluation({
     application: "main",
+    ...meta,
     strategy: "execute",
     timingOrigin: "submitted",
     resultKind: "success",
@@ -263,7 +305,7 @@ test("runtime-comparison CLI supports --task and --task --markdown modes", async
     firstMutationMs: 500,
     providerRequests: 2,
     interventions: { total: 0, approvals: 0, questions: 0, planApprovals: 0, resumes: 0 },
-    usage: { inputTokens: 500, cachedInputTokens: 400, uncachedInputTokens: 100, outputTokens: 40 },
+    usage: { inputTokens: 500, cachedInputTokens: 400, uncachedInputTokens: 100, outputTokens: 40, isolated: true },
   }, { label: "cand", acceptance: true, scopeOk: true });
   await fs.writeFile(basePath, JSON.stringify(base));
   await fs.writeFile(candPath, JSON.stringify(cand));
@@ -279,7 +321,7 @@ test("runtime-comparison CLI supports --task and --task --markdown modes", async
   const mdOut = execFileSync(process.execPath, ["scripts/runtime-comparison.mjs", "--task", "--markdown", basePath, candPath], {
     encoding: "utf8",
   });
-  assert.match(mdOut, /## Task Comparison: base vs cand/);
+  assert.match(mdOut, /## Task Comparison \(edit-theme #1\): base vs cand/);
   assert.match(mdOut, /\| Elapsed Time \| 1000 ms \| 800 ms \| -200 ms \| -20% \|/);
 
   await fs.writeFile(candPath, JSON.stringify({ ...cand, fixtureHash: "drifted" }));

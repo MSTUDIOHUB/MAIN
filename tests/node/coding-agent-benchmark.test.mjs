@@ -286,4 +286,23 @@ test("summarizeMainBenchmark counts deduplicated interventions and summarizeTask
   assert.equal(taskSummaryEval.usage.cacheHitRate, null);
   assert.deepEqual(taskSummaryEval.mutations.files, ["a.ts", "b.ts"]);
   assert.deepEqual(taskSummaryEval.validation, { passed: 1, failed: 0 });
+
+  // C-2: parent has cache data while child misses cachedInputTokens -> whole-task cache metrics null & cachedComplete=false.
+  const partialEvents = [
+    [2000, "execute_admitted", { turnId: "t-pc", runId: "r-pc" }],
+    [2001, "provider_request_opened", { turnId: "t-pc", runId: "r-pc", commandKey: "pp1" }],
+    [2002, "provider_context_audit_settled", { turnId: "t-pc", runId: "r-pc", commandKey: "pp1", inputTokens: 1000, cachedInputTokens: 700, outputTokens: 50 }],
+    [2003, "provider_context_audit", { turnId: "t-pc", runId: "r-pc:child:c1", parentRunId: "r-pc", commandKey: "cc1" }],
+    [2004, "provider_context_audit_settled", { turnId: "t-pc", runId: "r-pc:child:c1", parentRunId: "r-pc", commandKey: "cc1", inputTokens: 400, outputTokens: 20 }],
+    [2005, "projection_published", { turnId: "t-pc", runId: "r-pc", audience: "final", resultKind: "success" }],
+  ].map(([timestamp, event, payload]) => ({ timestamp: String(timestamp), event: `store.runtime_v2_${event}`, payload }));
+  const [partialReport] = summarizeMainBenchmark(partialEvents, { runId: "r-pc", submittedAt: 2_000_000 });
+  assert.equal(partialReport.usageCoverage.cachedComplete, false);
+  assert.equal(partialReport.usageCoverage.inputComplete, true);
+  assert.equal(partialReport.task.usage.inputTokens, 1400);
+  assert.equal(partialReport.task.usage.cachedInputTokens, null);
+  assert.equal(partialReport.task.usage.uncachedInputTokens, null);
+  const partialEval = summarizeTaskEvaluation(partialReport, { label: "partial", acceptance: true, scopeOk: true });
+  assert.equal(partialEval.usage.cacheHitRate, null);
+  assert.equal(partialEval.usage.cachedInputTokens, null);
 });
