@@ -295,3 +295,105 @@ test("explicit script-backed Skill escapes artifact sandbox in workspace/Full Ac
   assert.match(String(msg.content), /report the missing capability honestly/i);
   assert.doesNotMatch(String(msg.content), /For pixel art send one static PixelSpec JSON string/);
 });
+
+test("workspace artifact turn escapes dynamically after load_skill loads a script-backed Skill while Global Chat stays confined", () => {
+  const { listImplicitExecutableSkillSummaries } = load("src/lib/agentSkills.ts");
+  const { artifactScopeDenial } = load("src/store/runtime/executionArtifactScope.ts");
+  const { runtimeV2CommandTaskReadyForConclusion } = load("src/lib/runtime/completion.ts");
+  const rt = load("src/lib/runtime/index.ts");
+
+  const spriteCatalog = {
+    entries: [{
+      id: "personal:sprite", name: "generate2dsprite", description: "Generate sprites via route_media.py.",
+      content: "Run scripts/forge_doctor.py", source: "personal", version: "11111111",
+      entryPath: "/home/.agents/skills/generate2dsprite/SKILL.md",
+      basePath: "/home/.agents/skills/generate2dsprite",
+      hasExecutableScripts: true,
+      supportingFiles: ["/home/.agents/skills/generate2dsprite/scripts/master_still.py"],
+      allowImplicitInvocation: true,
+    }],
+    explicitSkillIds: [], warnings: [], loadedAt: 1,
+  };
+  assert.deepEqual(Object.keys(listImplicitExecutableSkillSummaries(spriteCatalog)), ["generate2dsprite"]);
+
+  const run = { turnId: "t-dyn", runId: "r-dyn", sessionKey: "s", sessionEpoch: "e", attemptId: "a", parentRunId: null };
+  const buildAgg = (workspaceKey, extraEvents = []) => {
+    let state = rt.transition(null, {
+      schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "turn.admitted", sequence: 0, eventId: "e0", at: 1, run,
+      turn: { turnId: "t-dyn", sessionKey: "s", sessionEpoch: "e", workspaceKey, clientSubmissionId: "sub" },
+      strategy: "execute", objective: "Draw a knight sprite", constraints: [], acceptanceCriteria: [],
+      completionRequirement: { kind: "requested_operation", channel: "artifact" },
+    });
+    state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "run.started", sequence: 1, eventId: "e1", at: 2, run, phase: "observing" });
+    for (const ev of extraEvents) {
+      state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, ...ev, sequence: state.nextSequence, eventId: `e${state.nextSequence}`, at: state.nextSequence + 2, run });
+    }
+    return state;
+  };
+  const loadEvents = [
+    {
+      type: "command.scheduled",
+      command: { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-skill", payload: { toolName: "load_skill", toolCallId: "k-skill", arguments: { skill_id: "personal:sprite" } } },
+    },
+    {
+      type: "tool.completed",
+      idempotencyKey: "k-skill",
+      status: "succeeded",
+      effectKind: "observation",
+      evidence: [{ id: "ev-skill", kind: "tool", target: "personal:sprite", version: "sha256-skill" }],
+      presentation: { toolName: "load_skill", target: "personal:sprite" },
+      modelContent: JSON.stringify({ type: "skill.loaded", id: "personal:sprite" }),
+    },
+  ];
+  const mutationEvents = [
+    {
+      type: "command.scheduled",
+      command: { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-write", payload: { toolName: "write_file", toolCallId: "k-write", arguments: { path: "art/knight.json" } } },
+    },
+    {
+      type: "tool.completed",
+      idempotencyKey: "k-write",
+      status: "succeeded",
+      effectKind: "workspace_change",
+      evidence: [{ id: "ev-write", kind: "mutation", target: "art/knight.json", version: "sha256-w" }],
+      presentation: { toolName: "write_file", target: "art/knight.json" },
+    },
+  ];
+
+  const available = runtimeV2ToolDefinitions({ webSearchEnabled: false }, spriteCatalog);
+  const wsAgg = buildAgg("/repo", [...loadEvents, ...mutationEvents]);
+  const wsPorts = {
+    get: () => ({ config: { activeProfile: "local", language: "en" }, runtimeV2Checkpoints: { "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: wsAgg, revision: wsAgg.nextSequence, updatedAt: wsAgg.updatedAt }) } }),
+    context: {
+      turnId: "t-dyn", runWorkspace: "/repo", runSessionKey: "s", semanticIntent: semantic, phaseLanguage: "en",
+      skillCatalog: spriteCatalog,
+      turnInputContextSignals: { imageParts: 0, mentionedFilePaths: [], attachedFilePaths: [], subagentPreference: "unspecified" },
+    },
+    live: { messages: [] },
+  };
+  const wsTools = selectRuntimeV2ProviderToolDefinitions({
+    ports: wsPorts,
+    command: { kind: "request_model", phase: "observing", run, idempotencyKey: "cmd", payload: { mode: "execute" } },
+    available,
+  }).map((t) => t.function.name);
+  assert.ok(wsTools.includes("create_artifact"));
+  assert.ok(wsTools.includes("run_command"));
+  assert.ok(wsTools.includes("write_file"));
+  assert.equal(artifactScopeDenial(wsPorts, "run_command", "built_in"), undefined);
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(wsAgg), true);
+
+  const globalAgg = buildAgg("__MAIN_GLOBAL_CHAT__:1", [...loadEvents, ...mutationEvents]);
+  const globalPorts = {
+    ...wsPorts,
+    get: () => ({ config: { activeProfile: "local", language: "en" }, runtimeV2Checkpoints: { "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: globalAgg, revision: globalAgg.nextSequence, updatedAt: globalAgg.updatedAt }) } }),
+    context: { ...wsPorts.context, runWorkspace: "", fullAccess: false },
+  };
+  const globalTools = selectRuntimeV2ProviderToolDefinitions({
+    ports: globalPorts,
+    command: { kind: "request_model", phase: "observing", run, idempotencyKey: "cmd-g", payload: { mode: "execute" } },
+    available,
+  }).map((t) => t.function.name);
+  assert.ok(!globalTools.includes("run_command"));
+  assert.ok(artifactScopeDenial(globalPorts, "run_command", "built_in"));
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(globalAgg), false);
+});

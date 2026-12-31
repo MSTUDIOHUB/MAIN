@@ -5334,3 +5334,61 @@ test("withSubmitSessionAppendOwner enforces caller ownership and runSubmitRuntim
   });
   assert.equal(receivedAppend, customAppend);
 });
+
+test("runContinuityCache preserves pinned budget and skillCatalog on resume while honoring memory shrink", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { clearRunContinuity, getRunContinuity, rememberRunContinuity } = createTsModuleLoader()("src/store/runtime/runContinuityCache.ts");
+  clearRunContinuity();
+  const catalog = { entries: [{ id: "s1", name: "codeart2d" }], explicitSkillIds: [], warnings: [], loadedAt: 1 };
+  const pinnedBudget = {
+    contextLimit: 102_400, inputBudget: 81_920, outputBudget: 20_480, readWindowChars: 64_000,
+    source: "provider_and_memory", capabilityContextLimit: 1_048_576, providerContextLimit: 1_048_576,
+    providerOutputLimit: null, preserveAssistantReasoning: null, availableMemoryBytes: 16 * 1024 ** 3,
+  };
+  rememberRunContinuity("run-resume-1", { workspace: "/repo", skillCatalog: catalog });
+  assert.equal(getRunContinuity("run-resume-1")?.skillCatalog, catalog);
+
+  let seenBudget = null;
+  let nextBudget = { ...pinnedBudget, contextLimit: 110_592, inputBudget: 88_474, outputBudget: 22_118 };
+  const runnerLoader = createTsModuleLoader({
+    "../lib/runtimeContextBudget": {
+      resolveRuntimeContextBudget: async () => nextBudget,
+      computeRuntimeContextBudget: () => nextBudget,
+    },
+    "./runtime/executeRunner": {
+      runSubmitRuntimeV2Execute: async (args) => {
+        seenBudget = args.context.runtimeContextBudget;
+        return { disposition: "projected" };
+      },
+    },
+    "./runtime/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
+  });
+  const runner = runnerLoader("src/store/submitRuntimeRunner.ts").runSubmitRuntime;
+  const baseInput = () => ({
+    get: () => ({ config: { activeProfile: "local", local: { provider: "OMLX", endpoint: "http://127.0.0.1:8000/v1", model: "qwen", contextLimit: 32_768 } }, conversationTurns: [{ id: "t1", runtimeEngineVersion: "v2" }] }),
+    set: () => {},
+    context: {
+      turnId: "t1", harnessRunId: "run-resume-1", runWorkspace: "/repo", runtimeRunIntent: "execute",
+      effectiveRunIntent: "execute", options: { executionResumeRequestId: "req-1" }, abortCtrl: new AbortController(),
+      turnInputContextSignals: { attachedFilePaths: [] },
+    },
+    sanitizeTaskBlocksForPersist: (b) => b,
+    buildSessionRuntimeSnapshot: () => ({}),
+    getSessionRevisionToken: () => ({}),
+    publishOwnerScopedRuntimeProjection: () => ({ published: true }),
+    logStoreEvent: () => {},
+    persistSessionRecord: async () => ({}),
+  });
+  // First resume seeds cache with 110592.
+  await runner(baseInput());
+  assert.equal(seenBudget.contextLimit, 110_592);
+  // Upward drift on resume keeps pinned 110592.
+  nextBudget = { ...pinnedBudget, contextLimit: 147_456, inputBudget: 117_965, outputBudget: 29_491 };
+  await runner(baseInput());
+  assert.equal(seenBudget.contextLimit, 110_592);
+  // Genuine memory pressure shrink is honored.
+  nextBudget = { ...pinnedBudget, contextLimit: 65_536, inputBudget: 52_429, outputBudget: 13_107 };
+  await runner(baseInput());
+  assert.equal(seenBudget.contextLimit, 65_536);
+  clearRunContinuity();
+});

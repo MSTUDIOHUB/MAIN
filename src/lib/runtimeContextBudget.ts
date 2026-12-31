@@ -67,6 +67,7 @@ export interface OpenAiLocalModelCapability {
   readonly providerOutputLimit: number | null;
   readonly loaded: boolean | null;
   readonly preserveAssistantReasoning: boolean | null;
+  readonly configModelType?: string | null;
 }
 
 export interface OmlxModelReasoningCapability {
@@ -121,6 +122,8 @@ function contextLimitFromModelRecord(
     "context_length",
     "context_window",
     "contextLength",
+    "kv_cache_limit",
+    "effective_context_length",
   ]) {
     const limit = finitePositiveInteger(record[field]);
     if (limit !== null) return limit;
@@ -190,13 +193,22 @@ export function parseOpenAiLocalModelCapability(input: {
         ? statusRecord.preserve_reasoning
         : null;
 
+  const modelLimit = contextLimitFromModelRecord(modelRecord);
+  const statusLimit = contextLimitFromModelRecord(statusRecord);
+  const providerContextLimit = modelLimit !== null && statusLimit !== null
+    ? Math.min(modelLimit, statusLimit)
+    : modelLimit ?? statusLimit;
+  const configModelType = typeof statusRecord?.config_model_type === "string" && statusRecord.config_model_type.trim()
+    ? statusRecord.config_model_type.trim()
+    : null;
   return {
-    providerContextLimit: contextLimitFromModelRecord(modelRecord),
+    providerContextLimit,
     providerOutputLimit:
       outputLimitFromModelRecord(statusRecord) ||
       outputLimitFromModelRecord(modelRecord),
     loaded,
     preserveAssistantReasoning,
+    ...(configModelType ? { configModelType } : {}),
   };
 }
 
@@ -258,7 +270,25 @@ function normalizeConfiguredContextLimit(value: unknown): number {
   );
 }
 
-function memoryContextCapacity(availableMemoryBytes: number): number {
+export function estimateLocalKvMiBPer1kTokens(input?: {
+  readonly model?: string | null;
+  readonly configModelType?: string | null;
+}): number {
+  const combined = `${String(input?.model || "").trim()} ${String(input?.configModelType || "").trim()}`.trim();
+  if (!combined) return ESTIMATED_KV_MIB_PER_1K_TOKENS;
+  const isSparseMoe = /_moe\b|\bmoe\b|(?:^|[-_])a\d+(?:\.\d+)?b(?:$|[-_])/i.test(combined);
+  const isQuantized = /(?:^|[-_])(?:o?q[3-8][a-z0-9]*|[3-8]bit|fp8|int[48]|awq|gptq|mlx-[3-8]bit)(?:$|[-_])/i.test(combined);
+  if (isSparseMoe) return isQuantized ? 72 : 96;
+  const isLargeDense = /(?:^|[-_])(?:7[0-9]|8[0-9]|9[0-9]|[1-9]\d{2,})b(?:$|[-_])/i.test(combined);
+  if (isLargeDense) return isQuantized ? 130 : 192;
+  if (isQuantized) return 96;
+  return ESTIMATED_KV_MIB_PER_1K_TOKENS;
+}
+
+function memoryContextCapacity(
+  availableMemoryBytes: number,
+  kvMiBPer1kTokens = ESTIMATED_KV_MIB_PER_1K_TOKENS,
+): number {
   if (
     !Number.isFinite(availableMemoryBytes) ||
     availableMemoryBytes <= 0
@@ -270,8 +300,9 @@ function memoryContextCapacity(availableMemoryBytes: number): number {
     availableMemoryBytes * MEMORY_RESERVE_RATIO,
   );
   const usableBytes = Math.max(0, availableMemoryBytes - reserve);
+  const clampedDensity = Math.max(32, Math.min(512, kvMiBPer1kTokens));
   const estimatedTokens =
-    (usableBytes / (ESTIMATED_KV_MIB_PER_1K_TOKENS * MIB)) * 1_000;
+    (usableBytes / (clampedDensity * MIB)) * 1_000;
   const quantized = Math.floor(
     estimatedTokens / CONTEXT_TOKEN_QUANTUM,
   ) * CONTEXT_TOKEN_QUANTUM;
@@ -297,6 +328,9 @@ export function computeRuntimeContextBudget(input: {
   readonly totalMemoryBytes?: number | null;
   readonly memoryPressureLevel?: SystemMemoryInfo["pressure_level"] | null;
   readonly reservedOutputTokens?: number;
+  readonly model?: string | null;
+  readonly configModelType?: string | null;
+  readonly kvMiBPer1kTokens?: number;
 }): RuntimeContextBudget {
   const configured = normalizeConfiguredContextLimit(
     input.configuredContextLimit,
@@ -326,11 +360,15 @@ export function computeRuntimeContextBudget(input: {
       input.memoryPressureLevel === "critical"
       ? input.memoryPressureLevel
       : null;
+  const kvDensity = input.kvMiBPer1kTokens ?? estimateLocalKvMiBPer1kTokens({
+    model: input.model,
+    configModelType: input.configModelType,
+  });
   const contextLimit = availableMemoryBytes === null
     ? capabilityLimit
     : Math.min(
         capabilityLimit,
-        memoryContextCapacity(availableMemoryBytes),
+        memoryContextCapacity(availableMemoryBytes, kvDensity),
       );
   const providerOutputLimit = outputLimitFromModelRecord({
     max_output_tokens: input.providerOutputLimit,
@@ -861,5 +899,7 @@ export async function resolveRuntimeContextBudget(
     availableMemoryBytes,
     totalMemoryBytes,
     memoryPressureLevel,
+    model: local.model,
+    configModelType: modelCapability?.configModelType ?? null,
   });
 }

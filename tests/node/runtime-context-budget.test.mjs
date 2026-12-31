@@ -1055,3 +1055,37 @@ test("boundRuntimeMessageGroupsToInputBudget ranks priorityMessages above reclai
   );
   assert.equal(measure(bounded), 66);
 });
+
+test("model-aware KV density and statusRecord runtime cap refine local context estimates", () => {
+  assert.equal(budget.estimateLocalKvMiBPer1kTokens(), 130);
+  assert.equal(budget.estimateLocalKvMiBPer1kTokens({ model: "fixture" }), 130);
+  assert.equal(budget.estimateLocalKvMiBPer1kTokens({ model: "Qwen4-35B-A3B-oQ4e-mtp", configModelType: "qwen4_moe" }), 72);
+  assert.equal(budget.estimateLocalKvMiBPer1kTokens({ model: "Mixtral-8x7B-A13B" }), 96);
+  assert.equal(budget.estimateLocalKvMiBPer1kTokens({ model: "Llama-3-70B-Instruct" }), 192);
+  assert.equal(budget.estimateLocalKvMiBPer1kTokens({ model: "Llama-3-70B-Instruct-4bit" }), 130);
+
+  const moeCap = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 32_768,
+    providerContextLimit: 1_048_576,
+    modelLoaded: true,
+    availableMemoryBytes: 16 * GIB,
+    model: "Qwen4-35B-A3B-oQ4e-mtp",
+    configModelType: "qwen4_moe",
+  });
+  const defaultCap = budget.computeRuntimeContextBudget({
+    configuredContextLimit: 32_768,
+    providerContextLimit: 1_048_576,
+    modelLoaded: true,
+    availableMemoryBytes: 16 * GIB,
+    model: "fixture",
+  });
+  assert.ok(moeCap.contextLimit > defaultCap.contextLimit);
+
+  const parsed = budget.parseOpenAiLocalModelCapability({
+    model: "Qwen4-35B-A3B-oQ4e-mtp",
+    modelsPayload: { data: [{ id: "Qwen4-35B-A3B-oQ4e-mtp", max_model_len: 1_048_576 }] },
+    statusPayload: { models: [{ id: "Qwen4-35B-A3B-oQ4e-mtp", loaded: true, kv_cache_limit: 131_072, config_model_type: "qwen4_moe" }] },
+  });
+  assert.equal(parsed.providerContextLimit, 131_072);
+  assert.equal(parsed.configModelType, "qwen4_moe");
+});

@@ -5,6 +5,7 @@ import { computeContextBudgets } from "../lib/contextTrim";
 import { isPlanInterviewMode, parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
 import { appendProjectSessionCheckpointEvent, getChatTempRoot, saveProjectSession } from "../lib/ipc";
 import { withSubmitSessionAppendOwner, withSubmitSessionPersistenceOwner } from "./persistSubmitRuntimeProjection";
+import { getRunContinuity, rememberRunContinuity } from "./runtime/runContinuityCache";
 import {
   getHarnessActionRunId,
   isExactHarnessRunGeneration,
@@ -2227,6 +2228,32 @@ export async function runSubmitAsyncWorkflowRun<
   // Session identity, project discovery and connector scopes stay global.
   const globalChatRoot = globalFileAccess && (runnerKind === "execute" || runnerKind === "workspace_read")
     ? await getChatTempRoot(input.runSessionKey) : undefined;
+  const resumeOptions = input.options as { executionResumeRequestId?: string; reuseCurrentTurn?: boolean } | undefined;
+  const loadedSkillCatalog = resolvedInstructionSnapshot?.skillCatalog || null;
+  let effectiveSkillCatalog = loadedSkillCatalog;
+  if (loadedSkillCatalog?.entries.length) {
+    rememberRunContinuity(submissionRunId, {
+      workspace: input.runWorkspace,
+      skillCatalog: loadedSkillCatalog,
+    });
+  } else if (
+    resumeOptions?.executionResumeRequestId ||
+    (resumeOptions?.reuseCurrentTurn && checkpoint?.aggregate.run?.identity.runId === submissionRunId)
+  ) {
+    const cachedContinuity = getRunContinuity(submissionRunId);
+    if (
+      cachedContinuity?.workspace === input.runWorkspace &&
+      cachedContinuity.skillCatalog?.entries.length
+    ) {
+      effectiveSkillCatalog = cachedContinuity.skillCatalog;
+      input.logStoreEvent("runtime_v2_skill_catalog_restored_from_continuity", {
+        turnId: input.turnId,
+        runId: submissionRunId,
+        workspace: input.runWorkspace || "global",
+        skillCount: cachedContinuity.skillCatalog.entries.length,
+      });
+    }
+  }
   const context = (phaseRunners.createRuntimeContext || createSubmitRuntimeContext)({
     turnId: input.turnId,
     uiDisplayTurnId: input.uiDisplayTurnId,
@@ -2291,7 +2318,7 @@ export async function runSubmitAsyncWorkflowRun<
       (input.options as { sourcePlanDraft?: import("../lib/planDrafts").PlanDraftRecord } | undefined)?.sourcePlanDraft,
     approvedPlanContinuation,
     projectBaselineContext: projectBaselineSnapshot,
-    skillCatalog: resolvedInstructionSnapshot?.skillCatalog || null,
+    skillCatalog: effectiveSkillCatalog,
     workspaceMcpSnapshot,
     networkRead: input.sessionGet().conversationTurns.find(
       (turn: ConversationTurn) => turn.id === input.turnId,

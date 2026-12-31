@@ -133,3 +133,31 @@ test("refresh carries forward known provider limits when the new status omits th
   assert.equal(f.snap().outputBudget, 4096);
   assert.equal(f.snap().preserveAssistantReasoning, true);
 });
+
+test("hysteresis skips small noise on already large loaded budgets and adopts >= 25% jumps", async () => {
+  const large = computeRuntimeContextBudget({
+    configuredContextLimit: 20_480,
+    providerContextLimit: 262_144,
+    modelLoaded: true,
+    availableMemoryBytes: 15 * GiB,
+  });
+  assert.ok(large.contextLimit >= 65_536);
+
+  const smallBump = fixture(large, {
+    memory: async () => ({ ...memory, available_bytes: 16.5 * GiB }),
+    requestJson: async url => url.endsWith("/status")
+      ? { models: [{ id: "fixture", loaded: true }] }
+      : { data: [{ id: "fixture", max_model_len: 262_144 }] },
+  });
+  await smallBump.respond();
+  assert.equal(smallBump.snap(), large);
+
+  const bigJump = fixture(large, {
+    memory: async () => ({ ...memory, available_bytes: 22 * GiB }),
+    requestJson: async url => url.endsWith("/status")
+      ? { models: [{ id: "fixture", loaded: true }] }
+      : { data: [{ id: "fixture", max_model_len: 262_144 }] },
+  });
+  await bigJump.respond();
+  assert.ok(bigJump.snap().contextLimit >= Math.round(large.contextLimit * 1.25));
+});

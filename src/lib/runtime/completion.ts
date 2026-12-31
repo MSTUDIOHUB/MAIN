@@ -171,6 +171,19 @@ function completedRuntimeV2ActionFacts(
   const isRequestedCommandTurn =
     requirement?.channel === "command" ||
     (effectiveRequirement?.kind === "requested_operation" && effectiveRequirement.channel === "command");
+  const hasWorkspaceForArtifactEscape = Boolean(
+    aggregate.turn?.workspaceKey &&
+    !aggregate.turn.workspaceKey.startsWith("__MAIN_GLOBAL_CHAT__"),
+  );
+  const artifactEscapedViaSkill =
+    requirement?.channel === "artifact" &&
+    hasWorkspaceForArtifactEscape &&
+    aggregate.events.some(
+      (event) =>
+        event.type === "tool.completed" &&
+        event.status === "succeeded" &&
+        event.presentation?.toolName === "load_skill",
+    );
   for (const event of aggregate.events) {
     if (!("run" in event) || event.run.runId !== aggregate.run.identity.runId) continue;
     if (event.type === "command.scheduled") {
@@ -229,9 +242,6 @@ function completedRuntimeV2ActionFacts(
       event.presentation?.toolName === CREATE_ARTIFACT_TOOL_NAME && isChatArtifact(event.presentation.artifact) &&
       event.presentation.artifact.name === command.args.name && event.evidence.some(evidence => evidence.kind === "tool" &&
         evidence.target === command.args.name && evidence.version === "sha256-" + sha256Hex(event.presentation!.artifact!.dataUrl));
-    const matchesEffect = requirement?.channel === "artifact" ? attachment : requirement?.channel === "network"
-      ? !!aggregate.networkRead?.enabled && hasNetworkResult
-      : requirement?.channel !== "external" || connectorRead || (event.type === "tool.completed" && event.effectKind === "external_operation");
     const recoverableCommandFailure =
       event.type === "tool.completed" &&
       command.name === "run_command" &&
@@ -242,6 +252,17 @@ function completedRuntimeV2ActionFacts(
     const rawShellCommand = command.name === "run_command"
       ? String(command.args.command || command.args.cmd || "").trim()
       : "";
+    const escapedArtifactEffect =
+      artifactEscapedViaSkill &&
+      event.type === "tool.completed" &&
+      event.status === "succeeded" &&
+      (event.effectKind === "workspace_change" ||
+        (command.name === "run_command" && !readOnlyShell));
+    const matchesEffect = requirement?.channel === "artifact"
+      ? (attachment || escapedArtifactEffect)
+      : requirement?.channel === "network"
+        ? !!aggregate.networkRead?.enabled && hasNetworkResult
+        : requirement?.channel !== "external" || connectorRead || (event.type === "tool.completed" && event.effectKind === "external_operation");
     const readOnlyProbeShell =
       command.name === "run_command" &&
       (readOnlyShell || isReadOnlyHttpProbeShellCommand(command.name, command.args));
@@ -288,7 +309,7 @@ function completedRuntimeV2ActionFacts(
         command.name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
         command.name !== RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME &&
         (!readOnly || connectorRead || attachment || requirement?.channel === "command" || requirement?.channel === "network")
-        ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined, aggregate.turn?.workspaceKey) : null,
+        ? (escapedArtifactEffect ? "requested" : matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined, aggregate.turn?.workspaceKey)) : null,
     });
   }
   const operations = new Set([...results.values()].map(result => result.operation));

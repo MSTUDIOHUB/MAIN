@@ -21,6 +21,7 @@ import { runSubmitRuntimeV2Execute } from "./runtime/executeRunner";
 import { runSubmitRuntimeV2Plan } from "./runtime/planRunner";
 import { runSubmitRuntimeV2WorkspaceRead } from "./runtime/workspaceReadRunner";
 import { withRuntimeV2ContextBudget } from "./runtime/submissionContext";
+import { getRunContinuity, rememberRunContinuity } from "./runtime/runContinuityCache";
 import { createRuntimeV2BudgetRefresh } from "./runtime/contextBudgetRefresh";
 import { handleRuntimeV2IntentClarification } from "./runtime/intentClarification";
 import { prepareKnowledgeContext } from "./prepareKnowledgeContext";
@@ -115,12 +116,46 @@ export async function runSubmitRuntime(
         }, { listBases: knowledgeListBases })
       : null,
   ]);
-  const budgetedContext = withRuntimeV2ContextBudget(input.context, runtimeContextBudget);
+  const localModelKey = runtimeConfig.activeProfile === "local"
+    ? JSON.stringify([
+        runtimeConfig.local?.provider || "",
+        runtimeConfig.local?.endpoint || "",
+        runtimeConfig.local?.model || "",
+        runtimeConfig.local?.contextLimit || "",
+      ])
+    : null;
+  const runWorkspace = input.context.runWorkspace || "";
+  const isExecutionResume = Boolean(input.context.options?.executionResumeRequestId);
+  let effectiveRuntimeContextBudget = runtimeContextBudget;
+  if (isExecutionResume && runtimeContextBudget) {
+    const cached = getRunContinuity(input.context.harnessRunId);
+    if (
+      cached?.runtimeContextBudget &&
+      cached.workspace === runWorkspace &&
+      cached.localModelKey === localModelKey
+    ) {
+      const memoryShrank = runtimeContextBudget.contextLimit < cached.runtimeContextBudget.contextLimit;
+      const upgradedFromCold =
+        cached.runtimeContextBudget.source !== "provider_and_memory" &&
+        runtimeContextBudget.source === "provider_and_memory";
+      if (!memoryShrank && !upgradedFromCold) {
+        effectiveRuntimeContextBudget = cached.runtimeContextBudget;
+      }
+    }
+  }
+  if (effectiveRuntimeContextBudget) {
+    rememberRunContinuity(input.context.harnessRunId, {
+      workspace: runWorkspace,
+      runtimeContextBudget: effectiveRuntimeContextBudget,
+      localModelKey,
+    });
+  }
+  const budgetedContext = withRuntimeV2ContextBudget(input.context, effectiveRuntimeContextBudget);
   const effectiveReferences = resolvedEngineManuals ? resolvedEngineManuals.references : rawExplicitReferences;
   const knowledgeContext = effectiveReferences.length ? await prepareKnowledgeContext({
     references: effectiveReferences,
     query: turn?.userPrompt || "",
-    budget: runtimeContextBudget,
+    budget: effectiveRuntimeContextBudget,
     reservedInputTokens: estimateMessagesTokens(input.get().agentMessages || []),
     signal: input.context.abortCtrl.signal,
   }, { search: knowledgeSearch }) : undefined;
@@ -133,7 +168,7 @@ export async function runSubmitRuntime(
   const runtimeContext = {
     ...budgetedContext,
     contextBudgetRefresh: createRuntimeV2BudgetRefresh({
-      config: runtimeConfig, budget: runtimeContextBudget, signal: input.context.abortCtrl.signal,
+      config: runtimeConfig, budget: effectiveRuntimeContextBudget, signal: input.context.abortCtrl.signal,
       turnId: input.context.turnId, runId: input.context.harnessRunId, logStoreEvent: input.logStoreEvent,
     }, { getSystemMemory: refreshModelLaneMemorySnapshot }),
     knowledgeContext,
@@ -156,25 +191,25 @@ export async function runSubmitRuntime(
     profile: input.get().config?.activeProfile === "cloud"
       ? "cloud"
       : "local",
-    contextLimit: runtimeContextBudget?.contextLimit ?? null,
-    inputBudget: runtimeContextBudget?.inputBudget ?? null,
-    outputBudget: runtimeContextBudget?.outputBudget ?? null,
-    readWindowChars: runtimeContextBudget?.readWindowChars ?? null,
-    source: runtimeContextBudget?.source ?? "provider_managed",
+    contextLimit: effectiveRuntimeContextBudget?.contextLimit ?? null,
+    inputBudget: effectiveRuntimeContextBudget?.inputBudget ?? null,
+    outputBudget: effectiveRuntimeContextBudget?.outputBudget ?? null,
+    readWindowChars: effectiveRuntimeContextBudget?.readWindowChars ?? null,
+    source: effectiveRuntimeContextBudget?.source ?? "provider_managed",
     capabilityContextLimit:
-      runtimeContextBudget?.capabilityContextLimit ?? null,
+      effectiveRuntimeContextBudget?.capabilityContextLimit ?? null,
     providerContextLimit:
-      runtimeContextBudget?.providerContextLimit ?? null,
+      effectiveRuntimeContextBudget?.providerContextLimit ?? null,
     providerOutputLimit:
-      runtimeContextBudget?.providerOutputLimit ?? null,
+      effectiveRuntimeContextBudget?.providerOutputLimit ?? null,
     preserveAssistantReasoning:
-      runtimeContextBudget?.preserveAssistantReasoning ?? null,
+      effectiveRuntimeContextBudget?.preserveAssistantReasoning ?? null,
     availableMemoryBytes:
-      runtimeContextBudget?.availableMemoryBytes ?? null,
+      effectiveRuntimeContextBudget?.availableMemoryBytes ?? null,
     totalMemoryBytes:
-      runtimeContextBudget?.totalMemoryBytes ?? null,
+      effectiveRuntimeContextBudget?.totalMemoryBytes ?? null,
     memoryPressureLevel:
-      runtimeContextBudget?.memoryPressureLevel ?? null,
+      effectiveRuntimeContextBudget?.memoryPressureLevel ?? null,
   });
   const appendCheckpointEvent = input.appendCheckpointEvent ?? (input.persistSessionRecord ? undefined : appendProjectSessionCheckpointEvent);
   if (runtimeV2RunnerKind === "execute") {

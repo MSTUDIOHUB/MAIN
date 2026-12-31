@@ -36,8 +36,12 @@ export function createRuntimeV2BudgetRefresh(input: {
       started = true;
       try {
         const next = await resolveRuntimeContextBudget({ activeProfile: "local", local }, dependencies, initial);
+        const alreadyLargeLoaded =
+          initial.source === "provider_and_memory" &&
+          initial.contextLimit >= 65_536;
         if (!input.signal.aborted && next && next.contextLimit > initial.contextLimit &&
-            next.inputBudget > initial.inputBudget) candidate = next;
+            next.inputBudget > initial.inputBudget &&
+            (!alreadyLargeLoaded || next.contextLimit >= Math.round(initial.contextLimit * 1.25))) candidate = next;
       } catch {
         // A capability probe is optional and cannot fail an admitted action.
       }

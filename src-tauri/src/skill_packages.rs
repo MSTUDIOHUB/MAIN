@@ -278,6 +278,24 @@ fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Ignore harmless runtime/OS cache artifacts (Python bytecode strictly inside
+/// `__pycache__` and macOS `.DS_Store`) so executing bundled Python scripts or
+/// browsing the payload directory does not invalidate an immutable package.
+/// Symlinks, special files, and any non-cache files remain strictly verified.
+fn is_harmless_runtime_cache_file(relative: &str) -> bool {
+    let parts: Vec<&str> = relative.split('/').collect();
+    let Some(&file_name) = parts.last() else {
+        return false;
+    };
+    if file_name == ".DS_Store" {
+        return true;
+    }
+    if parts.len() >= 2 && parts[parts.len() - 2] == "__pycache__" {
+        return file_name.ends_with(".pyc") || file_name.ends_with(".pyo");
+    }
+    false
+}
+
 fn inventory(payload: &Path) -> Result<Vec<String>, String> {
     let root = regular_directory(payload)?;
     let mut files = Vec::new();
@@ -308,7 +326,7 @@ fn inventory(payload: &Path) -> Result<Vec<String>, String> {
         if !identities.insert(relative.to_lowercase()) {
             return Err("Skill package contains ambiguous duplicate paths".into());
         }
-        if entry.file_type().is_file() {
+        if entry.file_type().is_file() && !is_harmless_runtime_cache_file(&relative) {
             files.push(relative);
         }
     }
@@ -1568,5 +1586,55 @@ mod tests {
             read_global_skill_package_file_at(root.path(), &package.package_id, "a/SKILL.md")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn global_skill_packages_ignore_python_bytecode_and_ds_store_while_rejecting_injected_files() {
+        let root = tempfile::tempdir().unwrap();
+        let package = import_fixture(root.path());
+        let payload = root
+            .path()
+            .join("skill-packages")
+            .join(&package.package_id)
+            .join("payload");
+        let pycache = payload.join("a/__pycache__");
+        fs::create_dir_all(&pycache).unwrap();
+        fs::write(pycache.join("helper.cpython-314.pyc"), b"\x00\x01").unwrap();
+        fs::write(payload.join(".DS_Store"), b"finder").unwrap();
+
+        let inspected = inspect_global_skill_package_at(root.path(), &package.package_id)
+            .expect("harmless cache artifacts should not invalidate package");
+        assert_eq!(inspected.package_id, package.package_id);
+        let catalog = load_global_skill_package_catalog_at(root.path(), &package.package_id)
+            .expect("catalog should still load with cache artifacts present");
+        assert_eq!(catalog.meta.package_id, package.package_id);
+
+        assert!(read_global_skill_package_file_at(
+            root.path(),
+            &package.package_id,
+            "a/__pycache__/helper.cpython-314.pyc"
+        )
+        .is_err());
+        assert!(
+            read_global_skill_package_file_at(root.path(), &package.package_id, ".DS_Store")
+                .is_err()
+        );
+
+        let injected = pycache.join("injected.py");
+        fs::write(&injected, "print('bad')").unwrap();
+        assert!(inspect_global_skill_package_at(root.path(), &package.package_id).is_err());
+        fs::remove_file(&injected).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let external = tempfile::tempdir().unwrap();
+            let target = external.path().join("outside.pyc");
+            fs::write(&target, b"bad").unwrap();
+            let link = pycache.join("link.pyc");
+            symlink(&target, &link).unwrap();
+            assert!(inspect_global_skill_package_at(root.path(), &package.package_id).is_err());
+            fs::remove_file(&link).unwrap();
+        }
     }
 }

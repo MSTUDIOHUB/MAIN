@@ -9,6 +9,17 @@ export const RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS = 60_000;
 const initialDecisionShare = 0.8;
 const effortScale = { auto: 1, low: 0.75, medium: 1, high: 1.5, xhigh: 2.5 };
 const effortLadder: readonly LocalReasoningEffort[] = ["xhigh", "high", "medium", "low"];
+export const LOCAL_REASONING_TOKEN_BUDGETS: Readonly<Record<LocalReasoningEffort, number>> = {
+  auto: 6_144,
+  low: 2_048,
+  medium: 4_096,
+  high: 8_192,
+  xhigh: 14_336,
+};
+
+export function isOmlxReasoningProvider(settings: Pick<StreamSettings, "provider">): boolean {
+  return String(settings.provider || "").trim().toLowerCase() === "omlx";
+}
 const lowerEffort: Partial<Record<LocalReasoningEffort, LocalReasoningEffort>> = {
   medium: "low", high: "medium", xhigh: "high",
 };
@@ -21,6 +32,51 @@ export function stepDownLocalReasoningEffort(
   if (index < 0) return undefined;
   const target = Math.min(effortLadder.length - 1, index + Math.max(1, Math.floor(steps)));
   return target > index ? effortLadder[target] : undefined;
+}
+
+export function stepUpLocalReasoningEffort(
+  effort: LocalReasoningEffort,
+  ceiling: LocalReasoningEffort,
+): LocalReasoningEffort {
+  const effortIdx = effortLadder.indexOf(effort);
+  const ceilingIdx = effortLadder.indexOf(ceiling);
+  if (effortIdx < 0 || ceilingIdx < 0 || effortIdx <= ceilingIdx) return ceiling;
+  return effortLadder[Math.max(ceilingIdx, effortIdx - 1)]!;
+}
+
+export function isLowerLocalReasoningEffort(
+  candidate: LocalReasoningEffort,
+  reference: LocalReasoningEffort,
+): boolean {
+  const candidateIdx = effortLadder.indexOf(candidate);
+  const referenceIdx = effortLadder.indexOf(reference);
+  return candidateIdx >= 0 && referenceIdx >= 0 && candidateIdx > referenceIdx;
+}
+
+export function resolveLocalThinkingBudgetTokens(input: {
+  readonly effort?: LocalReasoningEffort;
+  readonly maxOutputTokens: number;
+  readonly timeoutMs?: number;
+  readonly observedDecodeTokensPerSec?: number | null;
+  readonly isRetry?: boolean;
+  readonly truncationRecoveryOccurrence?: number;
+}): number {
+  const effort = input.effort ?? "auto";
+  const nominal = input.isRetry
+    ? Math.min(LOCAL_REASONING_TOKEN_BUDGETS[effort], (input.truncationRecoveryOccurrence ?? 0) > 0 ? 1_536 : 2_048)
+    : LOCAL_REASONING_TOKEN_BUDGETS[effort];
+  const outputCap = Math.max(512, Math.floor(Math.max(512, Number(input.maxOutputTokens) || 4_096) * (input.isRetry ? 0.35 : 0.7)));
+  let budget = Math.min(nominal, outputCap);
+  const tokPerSec = typeof input.observedDecodeTokensPerSec === "number" &&
+    Number.isFinite(input.observedDecodeTokensPerSec) &&
+    input.observedDecodeTokensPerSec > 0
+    ? input.observedDecodeTokensPerSec
+    : input.isRetry ? 50 : null;
+  if (tokPerSec !== null && typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+    const finishable = Math.max(512, Math.floor(tokPerSec * (input.timeoutMs / 1_000) * 0.72));
+    budget = Math.min(budget, finishable);
+  }
+  return Math.max(512, Math.floor(budget));
 }
 
 /** Both automatic and explicitly enabled thinking use reasoningRequest=auto.

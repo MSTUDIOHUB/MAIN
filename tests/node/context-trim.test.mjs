@@ -225,7 +225,7 @@ test("manageContext force mode trims even after microcompaction leaves context o
     { role: "system", content: "system prompt" },
     ...Array.from({ length: 24 }, (_, index) => ({
       role: index % 2 === 0 ? "user" : "assistant",
-      content: `message-${index}-` + "C".repeat(3200),
+      content: `message-${index}-` + "C".repeat(4800),
     })),
   ];
 

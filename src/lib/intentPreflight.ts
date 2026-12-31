@@ -360,6 +360,7 @@ export async function runIntentPreflight(params: {
   hasWorkspace?: boolean;
   explicitIntent?: ResolvedUserIntent;
   readonly selectedSkillDescriptions?: Readonly<Record<string, string>>;
+  readonly availableScriptSkillDescriptions?: Readonly<Record<string, string>>;
   previousRequest?: string;
   previousInvestigation?: { readonly turnId: string; readonly request: string; readonly findings: string };
   planContinuationCandidates?: readonly PlanContinuationCandidate[];
@@ -529,7 +530,7 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt.",
-    'Choose answerFormat="artifact" only when a self-contained downloadable chat attachment (pixel sprite, SVG, text, Markdown, JSON or CSV) without shell commands, scripts, external generators or local file outputs satisfies the request, workType="implement", requiredCapabilities=[] unless separate access is requested. Do NOT choose answerFormat="artifact" when an explicitly selected Skill (see selectedSkills / selectedSkillDescriptions) requires running scripts, external generators or saving workspace outputs and a workspace or Full Access is available. Preserve workspace_write for project changes, edits or saving to a local path. An attachment is not a MAIN control or a shell command.',
+    'Choose answerFormat="artifact" only when a self-contained downloadable chat attachment (pixel sprite, SVG, text, Markdown, JSON or CSV) without shell commands, scripts, external generators or local file outputs satisfies the request, workType="implement", requiredCapabilities=[] unless separate access is requested. Do NOT choose answerFormat="artifact" when an explicitly selected Skill (see selectedSkills / selectedSkillDescriptions) or a matching available script-backed Skill (see availableScriptSkillDescriptions) requires running scripts, external generators or saving workspace outputs and a workspace or Full Access is available. Preserve workspace_write for project changes, edits or saving to a local path. An attachment is not a MAIN control or a shell command.',
     'Choose answerFormat="canvas" for an inline visualization or when an interactive preview, chart or diagram would explain the result better, even without a slash command. Respect text-only and exact formats. Presentation alone needs no tools or MAIN operation. Preserve the underlying work and its permissions.',
     ...(hasVisualizePrefix(currentRequest) ? [
       'The leading slash command requests answerFormat="canvas" in chat. Creating a self-contained HTML widget here is workType="answer" with requiredCapabilities=[]. Preserve any separate request to inspect files, save or modify files (workspace_write), run commands, and all user restrictions.',
@@ -555,11 +556,22 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
           .filter(([, desc]) => desc.length > 0),
       )
     : undefined;
+  const availableScriptSkillDescriptions = params.availableScriptSkillDescriptions
+    ? Object.fromEntries(
+        Object.entries(params.availableScriptSkillDescriptions)
+          .map(([name, desc]) => [name.trim(), String(desc || "").trim().slice(0, 220)] as const)
+          .filter(([name, desc]) => name.length > 0 && desc.length > 0)
+          .slice(0, 6),
+      )
+    : undefined;
   const userPrompt = JSON.stringify({
     currentRequest,
     ...(skills.length ? { selectedSkills: skills.map(skill => skill.name) } : {}),
     ...(selectedSkillDescriptions && Object.keys(selectedSkillDescriptions).length > 0
       ? { selectedSkillDescriptions }
+      : {}),
+    ...(availableScriptSkillDescriptions && Object.keys(availableScriptSkillDescriptions).length > 0
+      ? { availableScriptSkillDescriptions }
       : {}),
     ...(params.firstResponse?.recentConversation?.length && !params.previousInvestigation && !planContinuationCandidates.length
       ? { recentConversation: params.firstResponse.recentConversation } : {}),

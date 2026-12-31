@@ -6,7 +6,7 @@ import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { isGlobalFileTool } from "../../lib/workspaceToolScope";
-import { artifactHasFileSource, isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
+import { artifactHasFileSource, hasLoadedExecutableScriptSkill, isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
 import { compilerRepairCandidates } from "../../lib/runtime/compilerRepairScope";
 import { deriveUnityCompilation } from "../../lib/runtime/unityCompilation";
 import { READ_ONLY_SUBAGENT_ACCESS_MODES, READ_ONLY_SUBAGENT_TASK_KINDS, type ToolDefinition } from "../../lib/toolSchemas";
@@ -354,6 +354,13 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     Boolean(admittedDynamic?.has(RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME));
   const requirement = aggregate?.objective.completionRequirement;
   const attachment = requirement?.kind === "requested_operation" && requirement.channel === "artifact";
+  const escapedArtifactViaScriptSkill = attachment && hasLoadedExecutableScriptSkill({
+    aggregate,
+    liveMessages: input.ports.live?.messages,
+    skillCatalog: input.ports.context.skillCatalog,
+    hasExecutionAccess: hasWorkspace || fullAccess,
+  });
+  const strictArtifactSurface = attachment && !escapedArtifactViaScriptSkill;
   const requestedControls = requirement?.kind === "requested_operation" && requirement.channel === "external"
     ? requirement.mainOperations || [] : [];
   const launched = !!(requestedControls.length && aggregate && mainOperationProgress(aggregate).some(item => item.receipt?.runId));
@@ -361,7 +368,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
     if (managed && MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(name)) return false;
-    if (attachment && !supportsChatArtifact(name, artifactHasFileSource(input.ports))) return false;
+    if (strictArtifactSurface && !supportsChatArtifact(name, artifactHasFileSource(input.ports))) return false;
     if (name === CREATE_ARTIFACT_TOOL_NAME) return !investigationOnly && aggregate?.strategy === "execute" && !aggregate.workPlan;
     if (requestedControls.length && !supportsMainOperation(requestedControls, name, launched)) return false;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
@@ -455,7 +462,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const ordered = questions?.initiallyRequired && !input.discovery
     ? [...selected.filter(t => t.function.name === ASK_USER_QUESTIONS), ...selected.filter(t => t.function.name !== ASK_USER_QUESTIONS)]
     : selected;
-  const visibleTools = attachment && !input.discovery &&
+  const visibleTools = strictArtifactSurface && !input.discovery &&
       !executeCandidates.some(
         (tool) => tool.function.name !== TOOL_SEARCH_TOOL_NAME && !ordered.includes(tool),
       )

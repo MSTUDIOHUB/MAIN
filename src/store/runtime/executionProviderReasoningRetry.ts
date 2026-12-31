@@ -16,7 +16,7 @@ import {
 } from "./executionContext";
 import { buildRuntimeV2TruncationRecoveryFeedback } from "./executionProviderRequestPolicy";
 import type { createRuntimeV2WireCallbacks } from "./executionProviderStream";
-import type { createReasoningOnlyBudget } from "./adaptiveReasoning";
+import { isOmlxReasoningProvider, resolveLocalThinkingBudgetTokens, type createReasoningOnlyBudget } from "./adaptiveReasoning";
 
 export function isPrivateReasoningTruncation(result: StreamResult): boolean {
   return (!!result.reasoningContent?.trim() || result.clientStopReason === "reasoning_only_timeout" ||
@@ -44,6 +44,7 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
   readonly retryReasoningBudget?: (
     effort: StreamSettings["localReasoningEffort"],
   ) => ReturnType<typeof createReasoningOnlyBudget> | undefined;
+  readonly truncationRecoveryOccurrence?: number;
   readonly reasoningOnlyCharLimit?: number | null;
   readonly actionOnlyCharLimit?: number;
   readonly omitMaxTokens: boolean;
@@ -68,6 +69,23 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
   const settings: StreamSettings = input.reasoningToggle ? { ...input.requestSettings, reasoningRequest: "off" }
     : retryEffort ? { ...input.requestSettings, localReasoningEffort: retryEffort } : input.requestSettings;
   const retryBudget = retryReasoningBudget?.(settings.localReasoningEffort);
+  const thinkingBudgetTokens =
+    !input.reasoningToggle &&
+    isOmlxReasoningProvider(settings) &&
+    settings.reasoningRequest !== "off" &&
+    (settings.localReasoningMode === "on" || Boolean(retryBudget))
+      ? resolveLocalThinkingBudgetTokens({
+          effort: settings.localReasoningEffort,
+          maxOutputTokens: input.maxOutputTokens,
+          timeoutMs: retryBudget?.options.reasoningOnlyTimeoutMs,
+          observedDecodeTokensPerSec: live.observedLocalDecodeTokensPerSec,
+          isRetry: true,
+          truncationRecoveryOccurrence: input.truncationRecoveryOccurrence,
+        })
+      : undefined;
+  const effectiveSettings: StreamSettings = thinkingBudgetTokens
+    ? { ...settings, thinkingBudgetTokens }
+    : settings;
   if (reasoningOnly && input.reasoningToggle && live.reasoningObservationScope) {
     live.consecutiveReasoningTruncations += 1;
   } else {
@@ -98,6 +116,7 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
       recovery: input.reasoningToggle ? "provider_reasoning_toggle_off"
         : retryEffort ? "lower_reasoning_effort" : "bounded_structured_action_feedback",
       ...(retryEffort ? { retryEffort } : {}),
+      ...(effectiveSettings.thinkingBudgetTokens ? { thinkingBudgetTokens: effectiveSettings.thinkingBudgetTokens } : {}),
       inputTokens: result.usage?.inputTokens ?? null,
       outputTokens: result.usage?.outputTokens ?? null,
     },
@@ -118,7 +137,7 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
   const recoveryMessages = input.rebuildRetryMessages(recoveryHistoryStart);
   const retryResult = await streamChatCompletion(
     recoveryMessages,
-    settings,
+    effectiveSettings,
     input.wireCallbacks("reasoning_retry"),
     input.signal,
     input.wireTools,

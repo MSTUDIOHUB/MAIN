@@ -105,7 +105,8 @@ const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   delete_workspace_path: ["delete", "remove", "unlink", "rm", "删除"],
   git_status: ["git", "status", "staged", "modified", "版本控制"],
   git_diff: ["git", "diff", "changes", "patch", "差异"],
-  browser_evaluate: ["browser", "playwright", "web", "dom", "ui", "screenshot", "preview", "layout", "hover", "drag", "audio", "dev", "浏览器", "前端验证", "界面", "布局", "交互", "截图"],
+  browser_evaluate: ["browser", "playwright", "web", "dom", "ui", "screenshot", "layout", "hover", "drag", "audio", "dev", "浏览器", "前端验证", "界面", "布局", "交互", "截图"],
+  create_artifact: ["artifact", "attachment", "download", "export", "chat", "pixelspec", "附件", "产物", "下载"],
   computer_use: ["desktop", "desktop app", "macos", "accessibility", "gui", "app", "window", "桌面", "桌面应用", "窗口", "窗口控制"],
   spawn_subagent: ["subagent", "delegate", "parallel", "child", "子智能体", "并行"],
   wait_subagents: ["subagent", "wait", "join", "子智能体", "等待"],
@@ -278,6 +279,11 @@ export function executeToolSearch(
     return Math.max(0.15, maxIdf > 0 ? raw / maxIdf : 1);
   };
 
+  const explicitBrowserOrArtifactTerms = /\b(?:browser|playwright|web|dom|page|url|localhost|screenshot|artifact|attachment|download|pixelspec|create|make|generate|render|svg|csv|markdown)\b|浏览器|网页|截图|附件|产物|下载|生成|创建/i;
+  const pureImageViewQuery =
+    !explicitBrowserOrArtifactTerms.test(rawQuery) &&
+    (/\b(?:view|viewer|inspect|open|read|check|look|show|display)\b.*\b(?:image|img|png|jpg|jpeg|webp|picture|photo|sprite|preview)\b|\b(?:image|img|png|jpg|jpeg|webp|picture|photo|sprite|preview)\b.*\b(?:view|viewer|inspect|open|read|check|look|show|display)\b|查看图|看图|打开图片|预览图|检查图片/i.test(rawQuery));
+
   let bestCoverage = 0;
   const nonAsciiRe = /[^\x00-\x7f]/;
   const matches = searchable
@@ -339,7 +345,9 @@ export function executeToolSearch(
         }
         if (matchedThisToken && isSpecificToken(token)) specificMatchedCount += 1;
       }
-      if (MAIN_CONTROL_TOOLS.has(name) && !hasNameOrKeywordMatch) {
+      if ((MAIN_CONTROL_TOOLS.has(name) || name === "create_artifact") && !hasNameOrKeywordMatch) {
+        score = 0;
+      } else if (pureImageViewQuery && (name === "browser_evaluate" || name === "create_artifact")) {
         score = 0;
       } else if (tokens.length >= 2 && !hasExactOrMcpMatch && !hasNameOrKeywordMatch && specificMatchedCount < 2) {
         score = 0;

@@ -14,7 +14,8 @@ import { runtimeV2ProviderToolCallIdentity } from "./providerToolSurface";
 import { runtimeV2ParallelReadCount } from "./executionText";
 
 const MIN_USEFUL_READ_WINDOW_CHARS = 1_500;
-const CHARS_PER_ESTIMATED_TOKEN = 2.5;
+// Matches tokenEstimation.ts worst-case wide-char rate (0.67 tokens / UTF-16 code unit).
+const CHARS_PER_ESTIMATED_TOKEN = 1.49;
 const PER_TOOL_MESSAGE_OVERHEAD_TOKENS = 12;
 const SAFETY_TOKEN_MARGIN = 128;
 const NON_READ_TOOL_RESERVE_CHARS = 1_200;

@@ -1,7 +1,58 @@
+import type { AgentMessage } from "../../lib/agentMessages";
+import { isExecutableScriptSkillEntry, resolveSkillId, type SkillCatalogSnapshot } from "../../lib/agentSkills";
 import { normalizeNetworkRead } from "../../lib/networkRead";
+import type { TurnAggregateV1 } from "../../lib/runtime";
 import { isRuntimeV2ChatIntent, resolveRuntimeV2VisibleRunnerKind } from "../../lib/runtimeEngineSelection";
 import { RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES } from "../../lib/runtime/workspaceReadPolicy";
+import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
+
+/** Check whether an admitted script-backed Skill has already been loaded via
+ * load_skill in the current turn with execution access available. */
+export function hasLoadedExecutableScriptSkill(input: {
+  readonly aggregate: TurnAggregateV1 | null;
+  readonly liveMessages?: readonly AgentMessage[];
+  readonly skillCatalog?: SkillCatalogSnapshot | null;
+  readonly hasExecutionAccess: boolean;
+}): boolean {
+  if (!input.hasExecutionAccess || !input.skillCatalog?.entries.length) return false;
+  const scriptSkillIds = new Set(
+    input.skillCatalog.entries.filter(isExecutableScriptSkillEntry).map((entry) => entry.id),
+  );
+  if (scriptSkillIds.size === 0) return false;
+  if (input.liveMessages?.length) {
+    for (const window of runtimeV2TranscriptSkillGuidanceWindows(input.liveMessages)) {
+      try {
+        const parsedKey = JSON.parse(window.documentKey);
+        if (Array.isArray(parsedKey) && typeof parsedKey[0] === "string" && scriptSkillIds.has(parsedKey[0])) {
+          return true;
+        }
+      } catch {
+        // Ignore malformed document keys.
+      }
+      const resolved = resolveSkillId(input.skillCatalog, window.readTarget.skill_id);
+      if (resolved && scriptSkillIds.has(resolved)) return true;
+    }
+  }
+  for (const event of input.aggregate?.events || []) {
+    if (event.type !== "tool.completed" || event.status !== "succeeded") continue;
+    if (event.presentation?.toolName !== "load_skill") continue;
+    if (typeof event.modelContent === "string") {
+      try {
+        const parsed = JSON.parse(event.modelContent);
+        if (typeof parsed?.id === "string" && scriptSkillIds.has(parsed.id)) return true;
+      } catch {
+        // Fall through to presentation target resolution.
+      }
+    }
+    const target = event.presentation?.target?.split(" / ")[0]?.trim();
+    if (target) {
+      const resolved = resolveSkillId(input.skillCatalog, target);
+      if (resolved && scriptSkillIds.has(resolved)) return true;
+    }
+  }
+  return false;
+}
 
 export function isReadOnlyContext(input: Pick<RuntimeV2ExecutionPortsInput, "context">): boolean {
   return isRuntimeV2ChatIntent(input.context.runtimeRunIntent);

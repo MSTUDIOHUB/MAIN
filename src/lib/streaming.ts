@@ -164,6 +164,7 @@ export interface StreamSettings {
   reasoningRequest?: ReasoningRequestMode;
   localReasoningMode?: LocalReasoningMode;
   localReasoningEffort?: LocalReasoningEffort;
+  thinkingBudgetTokens?: number;
   /** Provider capability discovered at Run admission. When true, replay the
    * provider's hidden assistant reasoning only to that provider across native
    * tool turns. It is never display or durable conversation content. */
@@ -1304,7 +1305,7 @@ function isGeminiProvider(settings: StreamSettings): boolean {
   return normalizeCloudProtocol(settings.apiProtocol) === "gemini";
 }
 
-function isOmlxProvider(settings: StreamSettings): boolean {
+export function isOmlxProvider(settings: StreamSettings): boolean {
   return String(settings.provider || "").trim().toLowerCase() === "omlx";
 }
 
@@ -1386,7 +1387,14 @@ export function buildOpenAiCompatibleReasoningRequestExtras(
   // "auto" means the selected model/provider owns its advertised default.
   // Sending a positive budget here would force thinking on models whose OMLX
   // metadata declares thinking_default=false.
-  if (settings.reasoningRequest === "explicit") {
+  if (
+    typeof settings.thinkingBudgetTokens === "number" &&
+    Number.isFinite(settings.thinkingBudgetTokens) &&
+    settings.thinkingBudgetTokens > 0
+  ) {
+    const maxBudget = Math.max(128, Math.floor(Number(maxOutputTokens) * 0.8));
+    extras.thinking_budget = Math.max(128, Math.min(Math.floor(settings.thinkingBudgetTokens), maxBudget));
+  } else if (settings.reasoningRequest === "explicit") {
     const budget = Math.floor(Number(maxOutputTokens) / 2);
     if (Number.isFinite(budget) && budget > 0) {
       extras.thinking_budget = budget;

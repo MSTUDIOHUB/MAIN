@@ -1713,6 +1713,7 @@ fn build_shell_command(command: &str) -> Command {
     if cfg!(target_os = "windows") {
         let mut process = Command::new("cmd");
         process.args(["/C", command]);
+        process.env("PYTHONDONTWRITEBYTECODE", "1");
         process
     } else {
         let mut process = Command::new("/bin/sh");
@@ -1720,6 +1721,7 @@ fn build_shell_command(command: &str) -> Command {
         // defeating the workspace boundary. Trusted execution uses the
         // already-resolved environment and preserves the exact cwd.
         process.args(["-c", command]);
+        process.env("PYTHONDONTWRITEBYTECODE", "1");
         process
     }
 }

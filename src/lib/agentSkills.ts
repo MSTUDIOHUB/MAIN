@@ -455,22 +455,41 @@ export function hasExecutableScriptPaths(paths: readonly string[]): boolean {
   return paths.some((file) => EXECUTABLE_SCRIPT_PATH_RE.test(normalizeSlashPath(file)));
 }
 
+export function isExecutableScriptSkillEntry(entry: SkillCatalogEntry): boolean {
+  if (entry.hasExecutableScripts === true) return true;
+  if (hasExecutableScriptPaths(entry.supportingFiles)) return true;
+  return (
+    entry.source !== "panel" &&
+    Boolean(entry.basePath || entry.realBasePath) &&
+    EXECUTABLE_SCRIPT_BODY_RE.test(entry.content)
+  );
+}
+
 export function hasExplicitExecutableSkill(catalog?: SkillCatalogSnapshot | null): boolean {
   if (!catalog?.explicitSkillIds?.length) return false;
   for (const id of catalog.explicitSkillIds) {
     const entry = catalog.entries.find((candidate) => candidate.id === id);
     if (!entry) continue;
-    if (entry.hasExecutableScripts === true) return true;
-    if (hasExecutableScriptPaths(entry.supportingFiles)) return true;
-    if (
-      entry.source !== "panel" &&
-      Boolean(entry.basePath || entry.realBasePath) &&
-      EXECUTABLE_SCRIPT_BODY_RE.test(entry.content)
-    ) {
-      return true;
-    }
+    if (isExecutableScriptSkillEntry(entry)) return true;
   }
   return false;
+}
+
+export function listImplicitExecutableSkillSummaries(
+  catalog?: SkillCatalogSnapshot | null,
+  maxEntries = 6,
+): Record<string, string> {
+  if (!catalog?.entries.length || maxEntries <= 0) return {};
+  const entries = catalog.entries
+    .filter(
+      (entry) =>
+        entry.allowImplicitInvocation === true &&
+        isExecutableScriptSkillEntry(entry) &&
+        Boolean(entry.description?.trim()),
+    )
+    .sort((a, b) => a.name.toLocaleLowerCase().localeCompare(b.name.toLocaleLowerCase()))
+    .slice(0, maxEntries);
+  return Object.fromEntries(entries.map((entry) => [entry.name, entry.description.trim().slice(0, 220)]));
 }
 
 async function supportingFilesFor(

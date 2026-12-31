@@ -331,7 +331,7 @@ test("truncationRecoveryOccurrence progressively tightens timeout, steps effort 
 });
 
 test("executionProviderPort preserves brief-thought guidance after reasoning_only_timeout truncation", async t => {
-  const f = fixture(t, [timedOut, timedOut]);
+  const f = fixture(t, [timedOut, timedOut, timedOut]);
   const rt = load("src/lib/runtime/index.ts");
   let state = null;
   const append = (type, fields = {}) => {
@@ -361,4 +361,63 @@ test("executionProviderPort preserves brief-thought guidance after reasoning_onl
   assert.equal(lastMessage?.role, "system");
   assert.match(String(lastMessage?.content || ""), /output_truncated/);
   assert.match(String(lastMessage?.content || ""), /Keep your next thought brief and submit one focused, minimal tool call/);
+});
+
+test("resolveLocalThinkingBudgetTokens scales with effort, decode speed, timeout, and compact retry caps", () => {
+  const { resolveLocalThinkingBudgetTokens, LOCAL_REASONING_TOKEN_BUDGETS, stepUpLocalReasoningEffort } = port("adaptiveReasoning");
+  assert.equal(stepUpLocalReasoningEffort("low", "xhigh"), "medium");
+  assert.equal(stepUpLocalReasoningEffort("high", "xhigh"), "xhigh");
+  assert.equal(stepUpLocalReasoningEffort("xhigh", "high"), "high");
+
+  assert.equal(
+    resolveLocalThinkingBudgetTokens({ effort: "xhigh", maxOutputTokens: 32_768 }),
+    LOCAL_REASONING_TOKEN_BUDGETS.xhigh,
+  );
+  assert.equal(
+    resolveLocalThinkingBudgetTokens({ effort: "xhigh", maxOutputTokens: 16_384, timeoutMs: 240_000, observedDecodeTokensPerSec: 50 }),
+    Math.floor(50 * 240 * 0.72),
+  );
+  assert.equal(
+    resolveLocalThinkingBudgetTokens({ effort: "high", maxOutputTokens: 16_384, timeoutMs: 60_000, observedDecodeTokensPerSec: 50, isRetry: true }),
+    2_048,
+  );
+  assert.equal(
+    resolveLocalThinkingBudgetTokens({ effort: "high", maxOutputTokens: 16_384, timeoutMs: 60_000, observedDecodeTokensPerSec: 25, isRetry: true, truncationRecoveryOccurrence: 1 }),
+    Math.floor(25 * 60 * 0.72),
+  );
+});
+
+test("Tier 2 no-thinking fallback recovers after Tier 1 timeout without persisting off, and Run memory steps down after 2 timeouts", async t => {
+  const f = fixture(t, [timedOut, timedOut, answer, answer]);
+  f.config.allowReasoningEffortFallback = true;
+  const recovered = await f.parent("execute");
+  assert.equal(recovered.diagnostics.length, 0);
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(f.calls.slice(0, 3).map(c => c.settings.reasoningRequest), ["auto", "auto", "off"]);
+  assert.deepEqual(f.calls.slice(0, 3).map(c => c.settings.localReasoningEffort), ["xhigh", "high", undefined]);
+  assert.ok(f.calls[0].settings.thinkingBudgetTokens > 0);
+  assert.ok(f.calls[1].settings.thinkingBudgetTokens > 0 && f.calls[1].settings.thinkingBudgetTokens <= 2_048);
+  assert.equal(f.calls[2].settings.thinkingBudgetTokens, undefined);
+  assert.ok(f.events.some(e => e.event === "runtime_v2_provider_reasoning_truncated" && e.data.recovery === "tier2_reasoning_off_fallback"));
+
+  // Next request still uses user's thinking mode (Tier 2 is one-shot only).
+  await f.parent("execute");
+  assert.equal(f.calls[3].settings.reasoningRequest, "auto");
+  assert.equal(f.calls[3].settings.localReasoningEffort, "xhigh");
+
+  // Run-scoped adaptive effort memory: 1 timeout keeps xhigh, 2nd timeout steps down to high, 3 clean steps restore xhigh.
+  const m = fixture(t, [timedOut, answer, timedOut, answer, answer, answer, answer, answer]);
+  m.config.allowReasoningEffortFallback = true;
+  await m.parent("execute"); // timeout #1 -> retry high -> answer (count = 1)
+  await m.parent("execute"); // starts xhigh -> timeout #2 -> retry high -> answer (count = 2 -> adaptive = high)
+  await m.parent("execute"); // clean #1 at high
+  await m.parent("execute"); // clean #2 at high
+  await m.parent("execute"); // clean #3 at high -> restores xhigh
+  await m.parent("execute"); // starts xhigh again
+  assert.deepEqual(m.calls.map(c => c.settings.localReasoningEffort), [
+    "xhigh", "high",
+    "xhigh", "high",
+    "high", "high", "high",
+    "xhigh",
+  ]);
 });

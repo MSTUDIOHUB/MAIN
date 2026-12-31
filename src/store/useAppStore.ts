@@ -479,7 +479,12 @@ import {
 } from "./submitApprovedPlanExecution";
 import { runIntentPreflight } from "../lib/intentPreflight";
 import { runIntentFirstResponse, supportsOmlxFirstResponse } from "../lib/intentFirstResponse";
-import { hasExplicitSkillInvocation, loadSkillCatalog, resolveSkillId } from "../lib/agentSkills";
+import {
+  hasExplicitSkillInvocation,
+  listImplicitExecutableSkillSummaries,
+  loadSkillCatalog,
+  resolveSkillId,
+} from "../lib/agentSkills";
 import { decodeSkillDraft } from "../lib/skillMentions";
 import { scheduleRuntimeTask } from "../lib/runtimeScheduling";
 import { cancelSubagentRun } from "../lib/subagentControl";
@@ -16468,7 +16473,9 @@ const createAppState = (
               resolveConversationTurnIntent(preceding) === "analyze"
               ? { turnId: preceding.id, request: preceding.userPrompt, findings } : undefined;
             let selectedSkillDescriptions: Record<string, string> | undefined;
-            if (hasExplicitSkillInvocation(request.input)) {
+            let availableScriptSkillDescriptions: Record<string, string> | undefined;
+            const explicitSkillInvoked = hasExplicitSkillInvocation(request.input);
+            if (explicitSkillInvoked || request.hasWorkspace || hadFullAccess) {
               try {
                 const snapshot = await loadSkillCatalog({
                   workspace: request.hasWorkspace ? state.currentWorkspace : "",
@@ -16477,20 +16484,27 @@ const createAppState = (
                   externalSkillSources: state.externalSkillSources,
                   userPrompt: request.input,
                 });
-                const mentioned = decodeSkillDraft(request.input).skills;
-                const descriptions: Record<string, string> = {};
-                for (const skill of mentioned) {
-                  const resolvedId = resolveSkillId(snapshot, skill.reference);
-                  const entry = resolvedId
-                    ? snapshot.entries.find((candidate) => candidate.id === resolvedId)
-                    : snapshot.entries.find((candidate) => candidate.name.toLocaleLowerCase() === skill.name.toLocaleLowerCase());
-                  const desc = entry?.description?.trim();
-                  if (entry && desc) {
-                    descriptions[skill.name] = desc.slice(0, 280);
+                if (explicitSkillInvoked) {
+                  const mentioned = decodeSkillDraft(request.input).skills;
+                  const descriptions: Record<string, string> = {};
+                  for (const skill of mentioned) {
+                    const resolvedId = resolveSkillId(snapshot, skill.reference);
+                    const entry = resolvedId
+                      ? snapshot.entries.find((candidate) => candidate.id === resolvedId)
+                      : snapshot.entries.find((candidate) => candidate.name.toLocaleLowerCase() === skill.name.toLocaleLowerCase());
+                    const desc = entry?.description?.trim();
+                    if (entry && desc) {
+                      descriptions[skill.name] = desc.slice(0, 280);
+                    }
                   }
-                }
-                if (Object.keys(descriptions).length > 0) {
-                  selectedSkillDescriptions = descriptions;
+                  if (Object.keys(descriptions).length > 0) {
+                    selectedSkillDescriptions = descriptions;
+                  }
+                } else if (request.hasWorkspace || hadFullAccess) {
+                  const implicit = listImplicitExecutableSkillSummaries(snapshot);
+                  if (Object.keys(implicit).length > 0) {
+                    availableScriptSkillDescriptions = implicit;
+                  }
                 }
               } catch {
                 // Non-fatal: preflight falls back to selected skill names only.
@@ -16500,6 +16514,7 @@ const createAppState = (
               ...request,
               ...(hadFullAccess ? { fullAccess: true } : {}),
               ...(selectedSkillDescriptions ? { selectedSkillDescriptions } : {}),
+              ...(availableScriptSkillDescriptions ? { availableScriptSkillDescriptions } : {}),
             };
             const intake = previousInvestigation
               ? { ...intakeRequest, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }

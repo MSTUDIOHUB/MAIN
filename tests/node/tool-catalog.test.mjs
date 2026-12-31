@@ -388,3 +388,34 @@ test("executeToolSearch prevents ASCII substring false positives, protects main_
   assert.ok(!singleView.newlyUnlocked.includes("get_project_skeleton"));
   assert.ok(!singleView.newlyUnlocked.includes("browser_evaluate"));
 });
+
+test("executeToolSearch blocks pure image-view queries from unlocking browser_evaluate or create_artifact", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { executeToolSearch, clearUnlockedToolsForSession } = createTsModuleLoader()("src/lib/toolSearch.ts");
+  const def = (name, description) => ({
+    type: "function",
+    function: { name, description, parameters: { type: "object", properties: {} } },
+  });
+  const toolCatalog = buildToolCatalog({
+    builtInDefinitions: [
+      def("read_file", "Read a workspace file."),
+      def("run_command", "Run a command in the workspace."),
+      def("browser_evaluate", "Run Playwright checks and capture a screenshot preview."),
+      def("create_artifact", "Attach one downloadable file such as a PNG sprite image, SVG, or CSV."),
+    ],
+  });
+  for (const query of ["view preview png image", "inspect sprite png", "查看生成的图片"]) {
+    const key = `img-${query}`;
+    clearUnlockedToolsForSession?.(key);
+    const res = JSON.parse(executeToolSearch({ query, limit: 10 }, { sessionKey: key, toolCatalog }));
+    assert.deepEqual(res.newlyUnlocked, [], query);
+    assert.equal(res.matchedCount, 0, query);
+  }
+  clearUnlockedToolsForSession?.("explicit-browser");
+  const browser = JSON.parse(executeToolSearch({ query: "playwright screenshot", limit: 10 }, { sessionKey: "explicit-browser", toolCatalog }));
+  assert.ok(browser.newlyUnlocked.includes("browser_evaluate"));
+
+  clearUnlockedToolsForSession?.("explicit-artifact");
+  const artifact = JSON.parse(executeToolSearch({ query: "create artifact attachment", limit: 10 }, { sessionKey: "explicit-artifact", toolCatalog }));
+  assert.ok(artifact.newlyUnlocked.includes("create_artifact"));
+});

@@ -180,6 +180,10 @@ export interface RuntimeV2LiveExecutionState {
   observedLocalDecodeTokensPerSec?: number;
   /** Consecutive reasoning-only output truncations in this scope. */
   consecutiveReasoningTruncations: number;
+  /** Run-scoped adaptive reasoning effort memory across steps. */
+  runReasoningTimeoutCount: number;
+  runReasoningCleanStreak: number;
+  adaptiveLocalReasoningEffort?: import("../../lib/cloudProtocol").LocalReasoningEffort;
   /** Latest non-empty tool schema array sent during execute/validate so
    * execute `mode: "conclude"` can keep the wire tool prefix stable for KV
    * cache reuse while still logically closing tools. */
@@ -247,6 +251,8 @@ export function createRuntimeV2LiveExecutionState(): RuntimeV2LiveExecutionState
     latestVisibleText: "",
     latestProviderAssistantReasoning: null,
     consecutiveReasoningTruncations: 0,
+    runReasoningTimeoutCount: 0,
+    runReasoningCleanStreak: 0,
     hasExecutedMutationEffect: false,
     providerLaneProfile: null,
     provenStructuredToolTransports: new Set(),

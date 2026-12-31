@@ -984,3 +984,19 @@ test("buildIntentPreflightPrompt omits selectedSkillDescriptions when absent and
   assert.equal(withDesc.selectedSkillDescriptions.generate2dsprite.length, 280);
   assert.match(buildIntentPreflightPrompt(base).systemPrompt, /Do NOT choose answerFormat="artifact" when an explicitly selected Skill/);
 });
+
+test("buildIntentPreflightPrompt includes bounded availableScriptSkillDescriptions when provided", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { buildIntentPreflightPrompt } = createTsModuleLoader()("src/lib/intentPreflight.ts");
+  const base = { input: "Draw a chibi knight sprite", language: "en", mainModeKey: "main_mode", hasWorkspace: true };
+  assert.equal(JSON.parse(buildIntentPreflightPrompt(base).userPrompt).availableScriptSkillDescriptions, undefined);
+
+  const descriptions = Object.fromEntries(
+    Array.from({ length: 8 }, (_, idx) => [`script-skill-${idx}`, `Desc ${idx} ` + "x".repeat(300)]),
+  );
+  const built = buildIntentPreflightPrompt({ ...base, availableScriptSkillDescriptions: descriptions });
+  const user = JSON.parse(built.userPrompt);
+  assert.equal(Object.keys(user.availableScriptSkillDescriptions).length, 6);
+  assert.equal(user.availableScriptSkillDescriptions["script-skill-0"].length, 220);
+  assert.match(built.systemPrompt, /availableScriptSkillDescriptions/);
+});

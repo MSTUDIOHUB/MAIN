@@ -2438,7 +2438,8 @@ fn apply_process_terminal_env(cmd: &mut ProcessCommand) {
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1");
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
 }
 
 fn decode_utf8_stream_chunk(pending: &mut Vec<u8>, data: &[u8]) -> String {
@@ -12621,7 +12622,8 @@ fn run_document_reader_with_python(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1");
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
 
     let mut child = process
         .spawn()
