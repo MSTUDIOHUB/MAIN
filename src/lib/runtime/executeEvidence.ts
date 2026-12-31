@@ -26,6 +26,7 @@ import { sameRuntimeV2File } from "./fileIdentity";
 import { canonicalJson } from "../canonicalJson";
 import {
   deriveRuntimeV2ValidationBoundary,
+  directOutcomeIds,
   isRuntimeV2FileVersion,
   runtimeV2DirectExecuteAuthorityDigest,
   runtimeV2DirectExecuteCriterionIds,
@@ -172,6 +173,7 @@ export const RUNTIME_V2_STALLED_VALIDATION_FAILURE_LIMIT = 3;
 function validationSupportsRequirement(
   event: Extract<RuntimeV2Event, { type: "validation.completed" }>,
   requirement: RuntimeV2AcceptanceEvidenceRequirementSlot | undefined,
+  linkedOutcome = false,
 ): boolean {
   if (!event.passed) return false;
   const toolName = event.presentation?.toolName || "";
@@ -195,7 +197,9 @@ function validationSupportsRequirement(
   if (requirement === "static") {
     return interaction || finite?.kind === "finite_command";
   }
-  if (requirement === "interaction") return interaction;
+  if (requirement === "interaction") return interaction &&
+    (!linkedOutcome || event.authority?.useProjectEditor === true || event.observations?.postAction === true);
+  if (requirement === "visual") return event.observations?.rendered === true;
   if (requirement === "behavioral") return behavioral;
   // Direct Execute admission preserves the user's objective but does not
   // invent a semantic class from prose. Any real finite validator may cover
@@ -210,14 +214,10 @@ function validationAuthorityWasAdmitted(
 ): boolean {
   const authority = event.authority;
   if (!authority) return false;
-  const scheduled = state.events.find((candidate) =>
-    candidate.type === "command.scheduled" &&
-    candidate.command.kind === "execute_validation" &&
-    candidate.command.idempotencyKey === event.idempotencyKey
-  );
-  const admitted = scheduled?.type === "command.scheduled"
-    ? scheduled.command.payload.validationAuthority
-    : null;
+  const scheduled = validationCommand(state, event.idempotencyKey);
+  if (scheduled?.kind !== "execute_validation" ||
+      authority.checkedCriterionIds?.length && scheduled.payload.toolName !== event.presentation?.toolName) return false;
+  const admitted = scheduled.payload.validationAuthority;
   if (
     !admitted ||
     typeof admitted !== "object" ||
@@ -237,6 +237,7 @@ function validationAuthorityWasAdmitted(
     value.revision === authority.revision &&
     value.digest === authority.digest &&
     value.validationId === authority.validationId &&
+    canonicalJson(value.checkedCriterionIds ?? null) === canonicalJson(authority.checkedCriterionIds ?? null) &&
     canonicalJson(value.contractSlot ?? null) === canonicalJson(authority.contractSlot ?? null) &&
     canonicalJson(value.expectedTestCaseNames ?? null) === canonicalJson(authority.expectedTestCaseNames ?? null) &&
     value.expectedTestCases === authority.expectedTestCases &&
@@ -255,14 +256,18 @@ function validationAuthorityWasAdmitted(
 
 const validationCommands = new WeakMap<TurnAggregateV1, ReturnType<typeof scheduledCommandsByKey>>();
 
+function validationCommand(state: TurnAggregateV1, key: string) {
+  const commands = validationCommands.get(state) ?? scheduledCommandsByKey(state);
+  validationCommands.set(state, commands);
+  return commands.get(key);
+}
+
 function isValidationRunnerUnavailableAttempt(
   state: TurnAggregateV1,
   event: Extract<RuntimeV2Event, { type: "validation.completed" }>,
 ): boolean {
   if (event.failureKind !== "execution_failed") return false;
-  const commands = validationCommands.get(state) ?? scheduledCommandsByKey(state);
-  validationCommands.set(state, commands);
-  const args = commands.get(event.idempotencyKey)?.payload.arguments as Record<string, unknown> | undefined;
+  const args = validationCommand(state, event.idempotencyKey)?.payload.arguments as Record<string, unknown> | undefined;
   const command = typeof args?.command === "string" ? args.command.trim() : "";
   return validationRunnerUnavailable(event.presentation?.message || "", command);
 }
@@ -273,9 +278,7 @@ export function checkedMutationTargets(state: TurnAggregateV1,
     event: Extract<RuntimeV2Event, { type: "validation.completed" }>) {
   const authority = event.authority;
   if (!authority) return [];
-  const commands = validationCommands.get(state) ?? scheduledCommandsByKey(state);
-  validationCommands.set(state, commands);
-  const payload = commands.get(event.idempotencyKey)?.payload;
+  const payload = validationCommand(state, event.idempotencyKey)?.payload;
   const args = payload?.arguments as Record<string, unknown> | undefined;
   const files = !authority.contractSlot && payload?.toolName === "run_command" && typeof args?.command === "string"
     ? checkedSourceFiles(args.command, getShellToolCwd(args), state.turn.workspaceKey) : undefined;
@@ -283,9 +286,12 @@ export function checkedMutationTargets(state: TurnAggregateV1,
     !scope || scope.some(file => sameRuntimeV2File(file, path, state.turn.workspaceKey))));
 }
 
-export function currentDirectExecuteValidationPasses(
-  state: TurnAggregateV1,
-): Extract<RuntimeV2Event, { type: "validation.completed" }>[] {
+type ValidationAttempt = Extract<RuntimeV2Event, { type: "validation.completed" }>;
+const currentChecks = new WeakMap<TurnAggregateV1, ValidationAttempt[]>();
+
+function currentDirectChecks(state: TurnAggregateV1): ValidationAttempt[] {
+  const cached = currentChecks.get(state);
+  if (cached) return cached;
   const mutationTargets = runtimeV2DirectExecuteMutationTargets(state);
   const latestMutationSequence = latestRuntimeV2WorkspaceChange(state)?.sequence ?? -1;
   if (latestMutationSequence < 0) return [];
@@ -303,9 +309,10 @@ export function currentDirectExecuteValidationPasses(
     isRuntimeV2ValidationAttempt(event) &&
     event.sequence > latestMutationSequence
   );
-  const validPasses = validations.filter((event) => {
+  const checks = validations.filter((event) => {
     const authority = event.authority;
-    return event.passed && authority?.kind === "direct_execute" && checkedMutationTargets(state, event).length > 0 &&
+    return (event.passed || event.failureKind === "execution_failed" || event.failureKind === "assertion_failed") &&
+      authority?.kind === "direct_execute" && checkedMutationTargets(state, event).length > 0 &&
       authority.id === state.turn.turnId &&
       authority.revision === 1 &&
       authority.digest === expectedDigest &&
@@ -327,13 +334,21 @@ export function currentDirectExecuteValidationPasses(
         validatedMutationVersions: event.validatedMutationVersions,
       });
   });
+  currentChecks.set(state, checks);
+  return checks;
+}
+
+export function currentDirectExecuteValidationPasses(state: TurnAggregateV1): ValidationAttempt[] {
+  const validPasses = currentDirectChecks(state).filter(event => event.passed);
+  // The overall verdict waits for correction. Individual outcomes can still
+  // show an independent pass while the failed check is being investigated.
   if (validPasses.length === 0 || deriveRuntimeV2ExecutionContract(state)) return validPasses;
   const latestPassSequence = Math.max(
     ...validPasses.map((event) => event.sequence),
   );
   if (
-    validations.some((event) =>
-      event.sequence > latestPassSequence &&
+    state.events.some((event) =>
+      event.sequence > latestPassSequence && isRuntimeV2ValidationAttempt(event) &&
       !event.passed &&
       !isValidationRunnerUnavailableAttempt(state, event)
     )
@@ -377,6 +392,29 @@ export function latestRuntimeV2DirectExecuteValidationSequence(state: TurnAggreg
     latestSequence([...currentDirectExecuteValidationPasses(state), ...(editor?.receipts ?? [])].map(event => event.sequence)));
 }
 
+/** Match only current, authorized checks. Declaring an outcome on a call
+ * cannot turn a static check into a behavioral pass or a screenshot into input. */
+export function directOutcomeCoverage(state: TurnAggregateV1) {
+  if (state.strategy !== "execute" || state.workPlan || !state.objective) return [];
+  const ids = directOutcomeIds(state.objective);
+  if (!ids.length) return [];
+  const contract = deriveRuntimeV2ExecutionContract(state);
+  const slots = contract && new Set(runtimeV2ContractValidationAttempts(state, contract).values());
+  // Extra checks can fill an uncovered outcome. They cannot replace a
+  // required contract slot or resurrect an earlier revision.
+  const eligible = currentDirectChecks(state).filter(event => !contract ||
+    (event.sequence > contract.recordedAtSequence && (!event.authority?.contractSlot || slots?.has(event)))).reverse();
+  return ids.map(id => {
+    const index = state.objective.acceptanceCriterionIds!.indexOf(id);
+    const requirement = state.objective.acceptanceEvidenceRequirements?.[index];
+    const match = eligible.find(event => event.authority?.criterionIds.includes(id) &&
+      event.authority.checkedCriterionIds?.includes(id) && (!event.passed || validationSupportsRequirement(event, requirement, true)));
+    const receipt = match?.evidence.find(item => item.kind === "validation")?.id;
+    return { id, text: state.objective.acceptanceCriteria[index]!, requirement,
+      evidenceId: match?.passed ? receipt : undefined, failedEvidenceId: match?.passed ? undefined : receipt };
+  });
+}
+
 export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1): boolean {
   if (unresolvedDirectChecks(state).length || requiresUnityCorrection(state)) return false;
   const requirements = state.objective.acceptanceEvidenceRequirements || [];
@@ -386,7 +424,7 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
   const editor = editorRepair ? verifiedUnityConsoleRepair(state) : null;
   if (editorRepair && !editor) return false;
   if (editor && !runtimeV2UnityPlayModeCovered(state)) return false;
-  if (editor && !editor.requiresBehavioralValidation && !requirements.some(item => item === "behavioral" || item === "interaction") &&
+  if (editor && !editor.requiresBehavioralValidation && !requirements.some(item => item && item !== "static") &&
       !contract) return true;
   const documents = runtimeV2DocumentReadback(state);
   if (documents?.missingTargets.length) return false;
@@ -396,10 +434,12 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
   const validPasses = passes.filter(event => (!currentSlots || currentSlots.has(event)) && (!editor?.requiresBehavioralValidation ||
     validationSupportsRequirement(event, "behavioral") && unityValidationInvocations(event.presentation?.target || "").length > 0));
   if (!validPasses.length) return !!directReproductionCheck(state);
+  const outcomes = directOutcomeCoverage(state);
+  if (outcomes.some(check => !check.evidenceId)) return false;
   const criterionIds = runtimeV2DirectExecuteCriterionIds(state.objective);
   const mutationTargets = runtimeV2DirectExecuteMutationTargets(state);
   const allCriteriaCovered = criterionIds.every((criterionId, index) =>
-    validPasses.some((event) =>
+    outcomes.some(check => check.id === criterionId) || validPasses.some((event) =>
       event.authority!.criterionIds.includes(criterionId) &&
       validationSupportsRequirement(event, requirements[index])
     )

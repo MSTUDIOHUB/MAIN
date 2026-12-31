@@ -213,10 +213,10 @@ export async function runSubmitRuntimeV2Execute(
       throw new Error("RUNTIME_V2_STALE_RUN_CHECKPOINT: checkpoint belongs to a different harness run.");
     }
     if (!existing) {
-      const admission = resolveRuntimeV2ObjectiveAdmission(
-        input.context,
-        turn.userPrompt,
-      );
+      const admission = resolveRuntimeV2ObjectiveAdmission(input.context, turn.userPrompt);
+      const inherited = continuationSource?.aggregate.objective;
+      const acceptanceEvidenceRequirements = inherited ? inherited.acceptanceEvidenceRequirements
+        : runtimeV2ExecuteAcceptanceEvidenceRequirements(admission.acceptanceCriteria);
       input.logStoreEvent("runtime_v2_execute_admitted", {
         turnId: identity.turn.turnId,
         runId: identity.run.runId,
@@ -224,12 +224,13 @@ export async function runSubmitRuntimeV2Execute(
         workspaceKey: identity.turn.workspaceKey,
         strategy: continuationReference ? "plan" : "execute",
         completionRequirement: continuationReference ? null : admission.completionRequirement?.kind || null,
+        acceptanceRequirements: acceptanceEvidenceRequirements,
       });
       await controller.admit({
         turn: identity.turn,
         run: identity.run,
         strategy: continuationReference ? "plan" : "execute",
-        objective: continuationSource ? continuationSource.aggregate.objective.text : admission.objective,
+        objective: inherited ? inherited.text : admission.objective,
         desktopValidationRequested: admission.desktopValidationRequested,
         subagentRequirement: input.context.turnInputContextSignals?.subagentRequirement,
         completionRequirement: continuationSource ? undefined : admission.completionRequirement,
@@ -238,17 +239,10 @@ export async function runSubmitRuntimeV2Execute(
         workspaceInstructionContext: input.context.workspaceInstructionContext,
         capabilityRestrictions: admission.capabilityRestrictions,
         approvalRequiredCapabilities: admission.approvalRequiredCapabilities,
-        constraints: continuationSource ? continuationSource.aggregate.objective.constraints : admission.constraints,
-        acceptanceCriteria: continuationSource ? continuationSource.aggregate.objective.acceptanceCriteria : admission.acceptanceCriteria.map(
-          (criterion) => criterion.text,
-        ),
-        acceptanceCriterionIds: continuationSource ? continuationSource.aggregate.objective.acceptanceCriterionIds : admission.acceptanceCriteria.map(
-          (criterion) => criterion.id,
-        ),
-        acceptanceEvidenceRequirements:
-          continuationSource ? continuationSource.aggregate.objective.acceptanceEvidenceRequirements : runtimeV2ExecuteAcceptanceEvidenceRequirements(
-            admission.acceptanceCriteria,
-          ),
+        constraints: inherited ? inherited.constraints : admission.constraints,
+        acceptanceCriteria: inherited ? inherited.acceptanceCriteria : admission.acceptanceCriteria.map(criterion => criterion.text),
+        acceptanceCriterionIds: inherited ? inherited.acceptanceCriterionIds : admission.acceptanceCriteria.map(criterion => criterion.id),
+        acceptanceEvidenceRequirements,
         initialPhase: continuationReference ? "planning" : isProjectBaselineForWorkspace(input.context.projectBaselineContext, input.context.runWorkspace || "") || admission.capabilityRestrictions?.includes("workspace_read") || admission.approvalRequiredCapabilities?.includes("workspace_read") ? "observing" : "preparing",
       });
       await admitExecuteSessionSourceCarryover({ state: input.get(), sessionKey: identity.turn.sessionKey, workspaceKey: identity.turn.workspaceKey, turnId: identity.turn.turnId, runId: identity.run.runId, sourceTurnId: input.context.sourceInvestigationTurnId, sessionEpoch: identity.turn.sessionEpoch, capabilityRestrictions: admission.capabilityRestrictions, approvalRequiredCapabilities: admission.approvalRequiredCapabilities, live, signal: input.context.abortCtrl.signal, recordObservation: (evidence) => controller.recordObservation(evidence), logStoreEvent: input.logStoreEvent });

@@ -204,6 +204,18 @@ export function renderRuntimeV2AcceptanceSection(
   }
 
   lines.push(...isolatedTestLines(facts.isolatedTests || [], language));
+  if (facts.frameWithoutRenderCheck) {
+    lines.push(zh ? "- 已采集截图，当前版本没有通过的渲染状态断言。"
+      : "- Screenshot captured. No rendered-state assertion passed on this version.");
+  }
+  for (const check of facts.outcomeChecks ?? []) {
+    const kind = zh ? check.requirement === "interaction" ? "交互" : check.requirement === "visual" ? "画面" : "行为"
+      : check.requirement === "interaction" ? "Interaction" : check.requirement === "visual" ? "Rendering" : "Behavior";
+    const status = check.evidenceId ? (zh ? "已验证" : "verified") + " (" + markdownCode(check.evidenceId) + ")"
+      : check.failedEvidenceId ? (zh ? "检查未通过" : "check failed") + " (" + markdownCode(check.failedEvidenceId) + ")"
+      : zh ? "尚未验证" : "unverified";
+    lines.push(`- ${kind} · ${markdownCode(check.text.replace(/\s+/g, " "))} · ${status}`);
+  }
   if (facts.deniedIsolatedProbes) {
     lines.push(zh
       ? `- 本轮有 ${facts.deniedIsolatedProbes} 次临时检查因权限预检受阻，未执行，未计入项目验证。`

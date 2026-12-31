@@ -100,7 +100,7 @@ export interface RuntimeV2ObjectiveAdmission {
   readonly acceptanceCriteria: readonly {
     readonly id: string;
     readonly text: string;
-    readonly evidenceRequirement?: "static" | "behavioral" | "interaction";
+    readonly evidenceRequirement?: import("../../lib/runtime/contracts").RuntimeV2AcceptanceEvidenceRequirement;
   }[];
 }
 
@@ -243,9 +243,8 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
 }
 
 /**
- * Preserve an upstream structured admission when present. Task routing does not
- * classify acceptance evidence, so an ordinary Turn binds the exact user
- * request as one opaque criterion instead of guessing requirements from prose.
+ * Keep the complete request. Additional direct checks only narrow acceptance,
+ * never permissions, targets, or a parent/approved plan's existing criteria.
  */
 export function resolveRuntimeV2ObjectiveAdmission(
   context: RuntimeV2SubmissionContext,
@@ -278,6 +277,12 @@ export function resolveRuntimeV2ObjectiveAdmission(
       })),
     };
   }
+  const outcomes = context.runtimeRunIntent === "execute" && context.runWorkspace &&
+      completionRequirement?.kind === "workspace_change" && !completionRequirement.conditionalTargets &&
+      !completionRequirement.documentTargets && context.semanticIntent?.workType === "implement"
+    ? context.semanticIntent.acceptanceChecks?.filter(check => check.excerpt?.trim() && check.excerpt.length <= 180 &&
+        ["behavioral", "interaction", "visual"].includes(check.evidence) && (check.source === "currentRequest"
+          ? request.includes(check.excerpt) : check.source === "previousInvestigation" && !!context.sourceInvestigationTurnId)).slice(0, 8) ?? [] : [];
   return {
     objective,
     ...(completionRequirement ? { completionRequirement } : {}),
@@ -288,7 +293,11 @@ export function resolveRuntimeV2ObjectiveAdmission(
     acceptanceCriteria: [{
       id: "criterion-user-objective",
       text: objective,
-    }],
+    }, ...outcomes.map((check, index) => ({
+      id: `direct-outcome-${index + 1}`,
+      text: check.excerpt,
+      evidenceRequirement: check.evidence,
+    }))],
   };
 }
 

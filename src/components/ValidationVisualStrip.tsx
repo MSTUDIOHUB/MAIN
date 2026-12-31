@@ -85,7 +85,8 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
     if (!onRefresh || !isActiveInCanvas || activeTarget?.answer.view !== "validation_visual") return;
     const answer = activeTarget.answer;
     if (!frames.length || frames.length < answer.frames.length) return;
-    if (answer.id === blockId && frames.every((frame, i) => frame.modelObservation === answer.frames[i]?.modelObservation)) return;
+    if (answer.id === blockId && frames.every((frame, i) => frame.evidence.id === answer.frames[i]?.evidence.id &&
+      frame.modelObservation === answer.frames[i]?.modelObservation)) return;
     onRefresh({ source: activeTarget.source, answer: screenshotAnswer(frames, blockId, language, answer.initialFrameId, answer.initialMode) });
   }, [activeTarget, isActiveInCanvas, frames, blockId, language, onRefresh]);
 
@@ -105,12 +106,12 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
     if (!targets.length) return;
     for (const frame of targets) {
       const path = frame.evidence.screenshotPath!;
-      const cached = peekCachedValidationImage(workspace, path);
+      const cached = peekCachedValidationImage(workspace, path, frame.evidence.imageDigest);
       if (cached?.status === "ready") {
         setLazyUrls((prev) => (prev[frame.id] === cached.dataUrl ? prev : { ...prev, [frame.id]: cached.dataUrl }));
         continue;
       }
-      void loadValidationWorkspaceImage(workspace, path).then((result) => {
+      void loadValidationWorkspaceImage(workspace, path, frame.evidence.imageDigest).then((result) => {
         if (!active || result.status !== "ready") return;
         setLazyUrls((prev) => (prev[frame.id] === result.dataUrl ? prev : { ...prev, [frame.id]: result.dataUrl }));
       });
@@ -154,7 +155,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
       onPreviewImage({ ...baseItem, label: previewLabel, previewDataUrl: displaySrc });
     }
     if (!activeFrame.previewDataUrl && activeFrame.evidence.screenshotPath && workspace) {
-      void loadValidationWorkspaceImage(workspace, activeFrame.evidence.screenshotPath).then((result) => {
+      void loadValidationWorkspaceImage(workspace, activeFrame.evidence.screenshotPath, activeFrame.evidence.imageDigest).then((result) => {
         if (result.status !== "ready") return;
         setLazyUrls((prev) => (prev[activeFrame.id] === result.dataUrl ? prev : { ...prev, [activeFrame.id]: result.dataUrl }));
         onPreviewImage({ ...baseItem, label: previewLabel, previewDataUrl: result.dataUrl });

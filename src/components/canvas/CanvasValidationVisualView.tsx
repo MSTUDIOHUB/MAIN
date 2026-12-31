@@ -64,12 +64,12 @@ export default function CanvasValidationVisualView({
     if (!toLoad.length) return;
     for (const frame of toLoad) {
       const path = frame.evidence.screenshotPath!;
-      const cached = peekCachedValidationImage(workspace, path);
+      const cached = peekCachedValidationImage(workspace, path, frame.evidence.imageDigest);
       if (cached) {
         setDiskResults((prev) => (prev[frame.id] === cached ? prev : { ...prev, [frame.id]: cached }));
         continue;
       }
-      void loadValidationWorkspaceImage(workspace, path).then((result) => {
+      void loadValidationWorkspaceImage(workspace, path, frame.evidence.imageDigest).then((result) => {
         if (!active) return;
         setDiskResults((prev) => ({ ...prev, [frame.id]: result }));
       });

@@ -466,7 +466,9 @@ test("requiredCapabilities external_interaction exposes browser_evaluate after c
   let aggregate = runtime.transition(null, {
     schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
     type: "turn.admitted", sequence: 0, eventId: "admit", at: 1,
-    turn, strategy: "execute", objective: "Build panel and screenshot result", acceptanceCriteria: [], constraints: [],
+    turn, strategy: "execute", objective: "Build panel and screenshot result", constraints: [],
+    acceptanceCriteria: ["Build panel and screenshot result", "panel"], acceptanceEvidenceRequirements: [null, "visual"],
+    acceptanceCriterionIds: ["criterion-user-objective", "direct-outcome-1"],
   });
   aggregate = runtime.transition(aggregate, {
     schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
@@ -486,6 +488,17 @@ test("requiredCapabilities external_interaction exposes browser_evaluate after c
   assert.ok(names.includes("browser_evaluate"), "expected browser_evaluate to be exposed for external_interaction");
   assert.equal(names.includes("computer_use"), false, "computer_use must remain opt-in via tool_search");
   assert.ok(names.indexOf("browser_evaluate") > names.indexOf("read_file"), "browser_evaluate should be appended after core tools");
+  const { normalizeRuntimeV2ProviderToolCalls } = load("src/store/runtime/executionProviderToolSchema.ts");
+  for (const name of ["run_command", "browser_evaluate"]) {
+    const schema = defs.find(tool => tool.function.name === name).function.parameters;
+    assert.deepEqual(schema.properties.criterion_ids.items.enum, ["direct-outcome-1"]);
+    assert.equal(schema.required?.includes("criterion_ids") ?? false, false);
+    const args = name === "run_command" ? { command: "npm test" } : { url: "http://localhost", checks: "visible: #panel" };
+    const [call] = normalizeRuntimeV2ProviderToolCalls([{ id: "check", name, arguments: {
+      ...args, criterion_ids: ["direct-outcome-1"],
+    } }], defs, "/repo");
+    assert.deepEqual(call.arguments.criterion_ids, ["direct-outcome-1"]);
+  }
 });
 
 test("remote control projector sends bounded JPEG thumbnails and metadata without full PNG or host paths", () => {
@@ -531,6 +544,12 @@ test("remote control projector sends bounded JPEG thumbnails and metadata withou
 
   const page = projectHistoryPage(blocks, false, undefined, undefined, "zh");
   assert.equal(page.blocks.length, 10);
+  const fresh = blocks.map(block => ({ ...block, validationVisual: { ...block.validationVisual, imageDigest: "a".repeat(64) } }));
+  const merged = projectTaskBlocks(fresh, false, "zh");
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].validationVisual.facts[0].value, "10 次");
+  assert.equal(merged[0].validationVisual.thumbnailDataUrl, THUMB_A);
+  assert.equal(merged[0].validationVisual.imageDigest, undefined);
 });
 
 test("command screenshots require new stable output, never an unrelated file listing or a changed read", async () => {
@@ -576,4 +595,107 @@ test("command screenshots require new stable output, never an unrelated file lis
   const evidence = live.validationVisualCapture.evidence;
   assert.equal(evidence.screenshotPath, path);
   assert.ok(!JSON.stringify(evidence).includes("private-value"));
+});
+
+test("two fresh commands can produce the same frame without losing either receipt or resending retained pixels", async () => {
+  const workspace = "/fixture";
+  const path = "artifacts/preview.png";
+  let modifiedMs = 10001, pixels = PNG_A;
+  const load = createTsModuleLoader({
+    "@tauri-apps/api/core": { invoke: async (method) => {
+      if (method === "get_file_metadata") return { path, sizeBytes: 121, modifiedMs };
+      if (method === "read_workspace_image") return pixels;
+      throw Error(method);
+    } },
+    "../../utils/imageUtils": { createPersistedImageThumbnail: async () => THUMB_A },
+  });
+  const { captureRuntimeV2CommandVisuals, runtimeV2TurnVisualRequestContext } = load("src/store/runtime/executionValidationVisual.ts");
+  const { groupValidationVisuals, validationImageDigest, sanitizeValidationVisualForPersist } = load("src/lib/validationVisual.ts");
+  const { loadValidationWorkspaceImage } = load("src/lib/validationVisualImageCache.ts");
+  const live = load("src/store/runtime/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const trace = [], events = [];
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const ports = { live, now: () => modifiedMs + 1, context: { runWorkspace: workspace, phaseLanguage: "zh" },
+    logStoreEvent: (name, payload) => trace.push({ name, ...payload }) };
+  const capture = async idempotencyKey => {
+    modifiedMs++;
+    const command = { run, idempotencyKey, kind: "execute_validation", phase: "validating" };
+    const n = await captureRuntimeV2CommandVisuals(ports, command, { stdout: path, exitCode: 0, success: true },
+      { command: "npm test" }, modifiedMs - 1, new AbortController().signal);
+    assert.equal(n, 1);
+    events.push({ type: "validation.completed", sequence: events.length, run, idempotencyKey, passed: true, evidence: [] });
+    return sanitizeValidationVisualForPersist(live.validationVisualCapture.evidence);
+  };
+  const request = (idempotencyKey, endpoint = "model-A") =>
+    runtimeV2TurnVisualRequestContext(ports, { run, idempotencyKey }, { events }, endpoint);
+  const response = { type: "provider.responded", run, idempotencyKey: "ask", result: {
+    toolCalls: [{ id: "next" }], commentary: "The default panel is shown.", diagnostics: [],
+  } };
+  const retained = [{ role: "assistant", content: response.result.commentary, tool_calls: [{ id: "next" }] }];
+  const first = await capture("one");
+  assert.equal(first.imageDigest, validationImageDigest(PNG_A));
+  const sent = request("ask");
+  const receipt = { ...sent.binding, requestAccepted: true, logicalImageParts: 1, serializedImageParts: 1 };
+  sent.record({ ...receipt, serializedImageParts: 0 });
+  events.push({ ...response, sequence: events.length });
+  assert.ok(request("send-again").selectForHistory(retained)[0].content.some(p => p.type === "image_url"));
+  sent.record(receipt);
+  const next = await capture("two");
+  assert.equal(next.imageDigest, first.imageDigest);
+  const duplicate = request("again");
+  assert.ok(duplicate.selectForHistory([])[0].content.some(p => p.type === "image_url"), "compaction drops the response");
+  assert.ok(duplicate.selectForHistory([{ ...retained[0], content: "" }])[0].content.some(p => p.type === "image_url"),
+    "a retained call ID cannot replace discarded observations");
+  assert.ok(request("new-endpoint", "model-B").selectForHistory(retained)[0].content.some(p => p.type === "image_url"));
+  const note = duplicate.selectForHistory(retained);
+  assert.equal(duplicate.binding, null);
+  assert.doesNotMatch(JSON.stringify(note), /image_url|base64/);
+  assert.match(JSON.stringify(note), /matches the previously delivered image/);
+  duplicate.record(undefined);
+  assert.equal(trace.at(-1).omissionReason, "duplicate_content");
+  assert.equal(trace.at(-1).captureCommandKey, "two");
+  assert.equal(live.pendingValidationVisualProjections.length, 2);
+  assert.equal(events.filter(event => event.type === "validation.completed").length, 2);
+  events.push({ type: "tool.completed", sequence: events.length, run, idempotencyKey: "unity",
+    status: "succeeded", effectKind: "observation", evidence: [] });
+  live.unityGameViewCapture = { command: { run, idempotencyKey: "unity" }, imageDataUrl: PNG_B };
+  const mixed = request("mixed");
+  const images = mixed.selectForHistory(retained)[0].content.filter(part => part.type === "image_url");
+  assert.deepEqual(images.map(part => part.image_url.url), [PNG_B]);
+  assert.equal(mixed.binding.expectedImageParts, 1);
+  mixed.record({ ...mixed.binding, requestAccepted: true, logicalImageParts: 1, serializedImageParts: 1 });
+  assert.equal(live.unityGameViewCapture.sent, true);
+  assert.equal(live.validationVisualCapture.sent, undefined);
+  live.unityGameViewCapture = undefined;
+  events.push({ type: "run.resumed", sequence: events.length, run });
+  await capture("three");
+  assert.ok(request("after-resume").selectForHistory(retained)[0].content.some(p => p.type === "image_url"));
+  pixels = PNG_B;
+  const changed = await capture("four");
+  assert.notEqual(changed.imageDigest, first.imageDigest, "same thumbnail and filename, different originals");
+  assert.equal((await loadValidationWorkspaceImage(workspace, path, first.imageDigest)).status, "missing");
+  assert.equal((await loadValidationWorkspaceImage(workspace, path, changed.imageDigest)).dataUrl, PNG_B);
+  const group = items => groupValidationVisuals(items, item => item, item => item.turnId || "t", (_, evidence) => evidence, "zh");
+  const folded = group([first, changed, next]);
+  assert.deepEqual(folded.map(item => item.id), [changed.id, next.id]);
+  assert.equal(folded[1].facts[0].value, "2 次");
+  assert.equal(next.facts.some(f => f.id === "capture_count"), false, "persisted receipts remain intact");
+  assert.equal(group([first, { ...next, status: "failed" }, { ...next, turnId: "other" },
+    { ...next, diagnostics: ["new warning"] }, { ...first, imageDigest: undefined }, { ...next, imageDigest: undefined }]).length, 6);
+});
+
+test("rendering and action effects come only from matching assertions and successful actions", () => {
+  const { validationObservations } = createTsModuleLoader()("src/lib/planEvidence.ts");
+  const actions = [{ id: "select", kind: "click", ok: true }];
+  const check = { kind: "visible", target: "#preview", passed: true, causallyLinked: true, afterActionId: "select" };
+  const observe = (assertion, input = actions, tool = "browser_evaluate") =>
+    validationObservations(tool, { actions: input, assertions: [assertion] }, true);
+  assert.deepEqual(observe(check), { captured: true, postAction: true, rendered: true });
+  assert.deepEqual(observe(check, [], "run_command"), { captured: true });
+  assert.deepEqual(observe({ ...check, kind: "no_errors", causallyLinked: false }), { captured: true });
+  assert.equal(observe(check, []).postAction, undefined);
+  assert.equal(observe({ ...check, afterActionId: "unrelated" }).postAction, undefined);
+  assert.equal(observe({ ...check, causallyLinked: false, beforePassed: false, changedAfterAction: true }).postAction, undefined);
+  assert.equal(observe({ ...check, passed: false }).rendered, undefined);
+  assert.equal(observe({ ...check, kind: "window" }, actions, "computer_use").rendered, true);
 });

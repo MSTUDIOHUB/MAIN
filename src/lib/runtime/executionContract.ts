@@ -94,6 +94,7 @@ export interface RuntimeV2ExecutionContractValidation {
   readonly appName?: string;
   readonly actions?: string;
   readonly checks?: string;
+  readonly criterionIds?: readonly string[];
   readonly expectedTestCaseNames?: readonly string[];
   readonly testSourcePaths?: readonly string[];
   readonly fileAssertions?: readonly RuntimeV2FileAssertion[];
@@ -212,6 +213,7 @@ function normalizeValidations(
     const appName = boundedString(record.app_name ?? record.appName, limits.validationAppNameMaxChars);
     const actions = boundedString(record.actions, limits.validationActionsMaxChars);
     const checks = boundedString(record.checks, limits.validationChecksMaxChars);
+    const criterionIds = stringArray(record.criterion_ids ?? record.criterionIds, 8, 32);
     const caseNames = record.expected_test_case_names ?? record.expectedTestCaseNames;
     const declaredTestPaths = record.test_source_paths ?? record.testSourcePaths;
     const expectedTestCaseNames = Array.isArray(caseNames) && caseNames.length <= limits.validationTestCaseNamesMaxItems &&
@@ -232,6 +234,7 @@ function normalizeValidations(
       ...((kind === "browser" || kind === "desktop") && checks ? { checks } : {}),
       ...(kind === "unity_playmode" ? { expectedTestCaseNames, testSourcePaths } : {}),
       ...(fileAssertions ? { fileAssertions } : {}),
+      ...(criterionIds.length ? { criterionIds } : {}),
       expectedOutcome,
     });
   }
@@ -524,20 +527,22 @@ function restoreHistoricalContract(
 }
 
 function validationIdentity(check: RuntimeV2ExecutionContractValidation): string {
-  const { expectedOutcome, ...invocation } = check;
+  const { expectedOutcome, criterionIds: _criterionIds, ...invocation } = check;
   return canonicalJson(check.command || check.url || check.appName || check.fileAssertions
     ? { ...invocation, ...(check.command ? { cwd: check.cwd || "." } : {}) }
     : { ...invocation, expectedOutcome });
 }
 
 function uniqueValidations(checks: RuntimeV2ExecutionContractValidation[]) {
-  const seen = new Set<string>();
-  return checks.filter(check => {
+  const unique = new Map<string, RuntimeV2ExecutionContractValidation>();
+  for (const check of checks) {
     const identity = validationIdentity(check);
-    if (seen.has(identity)) return false;
-    seen.add(identity);
-    return true;
-  });
+    const existing = unique.get(identity);
+    if (!existing) unique.set(identity, check);
+    else if (check.criterionIds?.length) unique.set(identity, { ...existing,
+      criterionIds: [...new Set([...(existing.criterionIds ?? []), ...check.criterionIds])].slice(0, 8) });
+  }
+  return [...unique.values()];
 }
 
 export function runtimeV2ExecutionContractSlots(contract: RuntimeV2ExecutionContract) {

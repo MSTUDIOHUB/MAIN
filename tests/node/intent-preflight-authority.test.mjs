@@ -929,3 +929,34 @@ test("a streamed header and a normal preflight share the bounded effect review a
   assert.deepEqual(intent.semantic.approvalRequiredCapabilities,["command"]);
   assert.deepEqual(intent.semantic.forbiddenCapabilities,["network"]);
 });
+
+test("implementation outcomes must quote the request or the investigation actually adopted, without granting capabilities", async () => {
+  const prior = { source: "previousInvestigation", excerpt: "切换后预览同步", evidence: "interaction" };
+  const current = { source: "currentRequest", excerpt: "标题可见", evidence: "visual" };
+  const wire = {
+    ...candidate({ objective: "修复预览", workType: "implement", requiredCapabilities: ["workspace_write"], forbiddenCapabilities: ["command"] }),
+    continueInvestigation: true, acceptanceChecks: [
+      prior, current, prior, { ...current, evidence: "guess" }, { ...prior, excerpt: "另一个项目的任务" },
+      { ...current, excerpt: prior.excerpt }, { ...prior, excerpt: "" },
+    ],
+  };
+  const run = { ...params, language: "zh", hasWorkspace: true, input: "按建议修复预览，并保证标题可见",
+    previousInvestigation: { turnId: "review", request: "检查预览", findings: "需要做到切换后预览同步。" } };
+  const linked = await loadPreflight(wire)(run);
+  assert.equal(linked.sourceInvestigationTurnId, "review");
+  assert.deepEqual(linked.semantic.acceptanceChecks, [prior, current]);
+  assert.deepEqual(linked.semantic.requiredCapabilities, ["workspace_write"]);
+  assert.deepEqual(linked.semantic.forbiddenCapabilities, ["command"]);
+  const unrelated = await loadPreflight({ ...wire, continueInvestigation: false })(run);
+  assert.deepEqual(unrelated.semantic.acceptanceChecks, [current]);
+  const noSource = await loadPreflight(wire)({ ...run, previousInvestigation: undefined });
+  assert.deepEqual(noSource.semantic.acceptanceChecks, [current]);
+  const budgets = [];
+  const recovered = await loadPreflight(null, async (_messages, _settings, _callbacks, _signal, _tools, tokens) => {
+    budgets.push(tokens);
+    return budgets.length === 1 ? { content: '{"acceptanceChecks":[', finishReason: "length", toolCalls: [] }
+      : { content: JSON.stringify(wire), finishReason: "stop", toolCalls: [] };
+  })(run);
+  assert.deepEqual(budgets, [512, 1024]);
+  assert.deepEqual(recovered.semantic.acceptanceChecks, [prior, current]);
+});

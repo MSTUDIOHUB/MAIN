@@ -54,6 +54,7 @@ export type RuntimeV2TransportVariant =
 export type RuntimeV2AcceptanceEvidenceRequirement =
   | "static"
   | "behavioral"
+  | "visual"
   | "interaction";
 
 /** `null` is the durable JSON representation of an unclassified criterion.
@@ -135,8 +136,7 @@ export interface RuntimeV2Objective {
   readonly approvalRequiredCapabilities?: readonly import("../turnCapabilities").TurnCapability[];
   readonly constraints: readonly string[];
   readonly acceptanceCriteria: readonly string[];
-  /** Stable runtime-owned identities. Continuations preserve their original
-   * criterion ids; direct Execute uses one id for the complete user request. */
+  /** Direct Execute retains the whole request alongside any grounded outcomes. */
   readonly acceptanceCriterionIds?: readonly string[];
   /** Runtime-owned lower bound. A provider may request stronger evidence in
    * the execution contract, but it cannot downgrade an explicitly typed
@@ -171,6 +171,8 @@ export interface RuntimeV2ExecutionValidationAuthority {
   readonly digest: string;
   readonly validationId: string;
   readonly contractSlot?: { readonly revision: number; readonly slotId: string };
+  /** A validator's proposed coverage can narrow matching, never the admitted scope. */
+  readonly checkedCriterionIds?: readonly string[];
   readonly criterionIds: readonly string[];
   readonly targetPaths: readonly string[];
   readonly expectedTestCases?: number;

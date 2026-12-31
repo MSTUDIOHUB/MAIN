@@ -5184,3 +5184,113 @@ test("runtime_memory_budget_insufficient atomically stops with low-memory projec
   assert.match(zhProj.markdown, /当前本机可用内存不足/);
   assert.match(enProj.markdown, /Available system memory is currently too low/);
 });
+
+test("adopted outcomes follow actual fresh checks through correction and replay, independently of screenshot count", () => {
+  const { resolveRuntimeV2ObjectiveAdmission } = loadTs("src/store/runtime/submissionContext.ts");
+  const { directOutcomeCoverage, runtimeV2DirectExecuteReadyForConclusion: ready } = loadTs("src/lib/runtime/executeEvidence.ts");
+  const { turnValidationSummary: summary } = loadTs("src/lib/chat/turnValidationSummary.ts");
+  const { deriveRuntimeV2TerminalAcceptanceFacts: facts, renderRuntimeV2AcceptanceSection: render } = loadTs("src/lib/runtime/terminalFacts.ts");
+  const request = "按建议修复，并保证预览可见";
+  const context = { runtimeRunIntent: "execute", runWorkspace: baseTurn.workspaceKey, sourceInvestigationTurnId: "review",
+    semanticIntent: { workType: "implement", requiredCapabilities: ["workspace_write"], acceptanceChecks: [
+      { source: "previousInvestigation", excerpt: "切换主题后预览同步", evidence: "interaction" },
+      { source: "currentRequest", excerpt: "预览可见", evidence: "visual" },
+    ] } };
+  const admission = resolveRuntimeV2ObjectiveAdmission(context, request);
+  const [root, action, frame] = admission.acceptanceCriteria.map(item => item.id);
+  assert.equal(admission.acceptanceCriteria[0].text, request);
+  assert.equal(resolveRuntimeV2ObjectiveAdmission({ ...context, sourceInvestigationTurnId: undefined }, request).acceptanceCriteria.length, 2);
+  assert.deepEqual([root, action, frame], ["criterion-user-objective", "direct-outcome-1", "direct-outcome-2"]);
+  let state = runtime.transition(null, event(null, "turn.admitted", {
+    turn: baseTurn, strategy: "execute", objective: request, constraints: [], completionRequirement: admission.completionRequirement,
+    acceptanceCriteria: admission.acceptanceCriteria.map(item => item.text),
+    acceptanceCriterionIds: [root, action, frame], acceptanceEvidenceRequirements: [null, "interaction", "visual"],
+  }));
+  state = runtime.transition(state, event(state, "run.started", { run: baseRun, phase: "acting" }));
+  const edit = (before, after) => {
+    const id = "edit-" + after;
+    state = schedule(state, commandFor(state, "execute_tool", id, {
+      toolCallId: id, toolName: "apply_patch", arguments: { patch: "fixture" },
+    }));
+    state = runtime.transition(state, event(state, "tool.completed", {
+      run: baseRun, idempotencyKey: id, status: "succeeded", effectKind: "workspace_change",
+      mutationRequests: [{ operation: "modify", target: "src/panel.js" }],
+      evidence: [{ id, kind: "mutation", target: "src/panel.js", previousVersion: "sha256-" + before.repeat(64), version: "sha256-" + after.repeat(64) }],
+    }));
+  };
+  edit("a", "b");
+  state = runtime.transition(state, event(state, "phase.changed", { run: baseRun, phase: "validating", reason: "edited" }));
+  function validate(id, ids, observations, command, passed = true) {
+    const name = command ? "run_command" : "browser_evaluate";
+    const target = command || "http://localhost/" + id;
+    const args = command ? { command, cwd: "." } : { url: target };
+    state = providerResult(state, { toolCalls: [{ id, name, arguments: { ...args, criterion_ids: ids } }] });
+    const scheduled = runtime.decideNextCommands(state)[0];
+    assert.equal(scheduled.kind, "execute_validation");
+    assert.equal(Object.hasOwn(scheduled.payload.arguments, "criterion_ids"), false);
+    assert.deepEqual(scheduled.payload.validationAuthority.criterionIds, [root, action, frame]);
+    assert.deepEqual(scheduled.payload.validationAuthority.checkedCriterionIds ?? [], [action, frame].filter(key => ids.includes(key)));
+    state = executePendingTool(state, {
+      type: "validation.completed", passed, ...(passed ? {} : { failureKind: "assertion_failed" }),
+      observations, presentation: { toolName: name, target }, evidence: [{ id, kind: "validation", target, version: passed ? "passed" : "failed" }],
+    });
+  }
+  const checked = () => directOutcomeCoverage(state).map(item => item.evidenceId);
+  validate("other-tests", [], {}, "node --test other.test.mjs");
+  validate("screenshot", [action, frame, "unknown"], { captured: true }, "npm test");
+  assert.equal(ready(state), false);
+  assert.deepEqual(checked(), [undefined, undefined]);
+  validate("unlinked", [], { rendered: true, postAction: true });
+  validate("initial", [action, frame], { rendered: true });
+  assert.deepEqual(checked(), [undefined, "initial"]);
+  assert.equal(facts(state).automatedValidations.allRequiredPassed, false);
+  assert.equal(summary(state, "zh").level, "pending");
+  assert.match(summary(state, "zh").label, /已验证 1\/2/);
+  assert.match(render(facts(state)), /切换主题后预览同步.*尚未验证/);
+  assert.match(render(facts(state)), /预览可见.*已验证/);
+  validate("switch", [action], { postAction: true });
+  assert.equal(ready(state), true);
+  assert.deepEqual(checked(), ["switch", "initial"]);
+  const cp = runtime.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt });
+  state = runtime.normalizeRuntimeV2Checkpoint(runtime.serializeRuntimeV2CheckpointMap({ [baseTurn.turnId]: cp })[baseTurn.turnId]).aggregate;
+  assert.equal(ready(state), true);
+  validate("failed-switch", [action], {}, null, false);
+  assert.deepEqual(checked(), [undefined, "initial"]);
+  assert.match(render(facts(state)), /切换主题后预览同步.*检查未通过/);
+  validate("other-check", [], {}, "npm run build");
+  assert.deepEqual(checked(), [undefined, "initial"]);
+  assert.equal(ready(state), false);
+  validate("retry", [action, frame], { rendered: true, postAction: true });
+  assert.deepEqual(checked(), ["retry", "retry"]);
+  assert.equal(ready(state), true);
+  state = runtime.transition(state, event(state, "phase.changed", { run: baseRun, phase: "acting", reason: "follow-up" }));
+  edit("b", "c");
+  assert.deepEqual(checked(), [undefined, undefined]);
+  assert.equal(ready(state), false);
+
+  // One invocation shared by two declared outcomes runs once. A true exit
+  // with no UI assertions leaves the model free to add a different check.
+  const contract = { summary: "Preview", root_causes: ["stale preview"],
+    changes: [{ operation: "modify", targets: ["src/panel.js"], change: "update", expected_outcome: "synchronized" }],
+    validations: [action, frame].map(id => ({ kind: "finite_command", command: "npm test",
+      expected_outcome: "panel tests pass", criterion_ids: [id] })),
+  };
+  state = schedule(state, commandFor(state, "execute_tool", "contract", {
+    toolName: "record_execution_contract", toolCallId: "plan", arguments: contract,
+  }));
+  state = runtime.transition(state, event(state, "tool.completed", { run: baseRun, idempotencyKey: "contract", status: "succeeded", evidence: [] }));
+  state = runtime.transition(state, event(state, "phase.changed", { run: baseRun, phase: "validating", reason: "contract" }));
+  const auto = runtime.decideNextCommands(state)[0];
+  assert.equal(auto.kind, "execute_validation", JSON.stringify(runtime.runtimeV2DirectExecuteContractCoverage(state)));
+  assert.deepEqual(auto.payload.validationAuthority.checkedCriterionIds, [action, frame]);
+  state = executePendingTool(state, { type: "validation.completed", passed: true, observations: { captured: true },
+    evidence: [{ id: "suite", kind: "validation", target: "npm test", version: "passed" }],
+    presentation: { toolName: "run_command", target: "npm test" } });
+  assert.equal(facts(state).automatedValidations.missingRequiredCount, 0);
+  assert.equal(facts(state).automatedValidations.allRequiredPassed, false);
+  assert.equal(summary(state, "zh").level, "pending");
+  assert.equal(ready(state), false);
+  validate("alternative", [action, frame], { rendered: true, postAction: true });
+  assert.equal(ready(state), true);
+  assert.equal(summary(state, "zh").level, "passed");
+});

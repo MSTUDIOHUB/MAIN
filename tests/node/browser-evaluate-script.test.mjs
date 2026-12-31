@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { access, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import fsSync from "node:fs";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const workspaceRoot = process.cwd();
 const browserEvaluateScript = path.join(workspaceRoot, "scripts/browser_evaluate.mjs");
@@ -310,6 +311,42 @@ test("an unrelated asynchronous DOM change cannot promote a pre-existing asserti
   assert.equal(result.assertions[0].changedAfterAction, false);
   assert.equal(result.assertions[0].causallyLinked, false);
   assert.equal(result.assertions[0].afterActionId, null);
+});
+
+test("identical initial views do not prove a switch, a verified transition supplies its own evidence", async (t) => {
+  const server = await startServer('<!doctype html><button id="switch">Change view</button><main id="initial">Default view</main>' +
+    '<main id="other" hidden>Other view</main><script>document.querySelector("button").onclick=()=>{' +
+    'document.querySelector("#initial").hidden=true;document.querySelector("#other").hidden=false}</script>');
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "main-view-switch-"));
+  t.after(server.close);
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const load = createTsModuleLoader({
+    "../../utils/imageUtils": { createPersistedImageThumbnail: async () => null },
+    "../../lib/ipc": { readWorkspaceImage: async file =>
+      "data:image/png;base64," + fsSync.readFileSync(path.join(workspace, file)).toString("base64") },
+  });
+  const { captureRuntimeV2ValidationVisual } = load("src/store/runtime/executionValidationVisual.ts");
+  const { toolCompletionFor } = load("src/store/runtime/executionEvidence.ts");
+  const live = load("src/store/runtime/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const ports = { context: { runWorkspace: workspace, phaseLanguage: "en" }, live, now: Date.now };
+  async function run(id, actions, checks) {
+    const args = { url: server.url, actions, checks, timeoutMs: 5000 };
+    const output = await runBrowserEvaluate(args, workspace);
+    assert.equal(output.ok, true, JSON.stringify(output));
+    const command = { kind: "execute_validation", run: {}, idempotencyKey: id, payload: { arguments: args } };
+    assert.equal(await captureRuntimeV2ValidationVisual(ports, command, "browser_evaluate", output, new AbortController().signal, args), true);
+    const receipt = toolCompletionFor(ports, command, "browser_evaluate", args, args.url, output, "succeeded");
+    assert.equal(receipt.passed, true);
+    return { ...receipt, frame: live.validationVisualCapture.evidence };
+  }
+  const first = await run("first", "", "visible: #initial");
+  const repeated = await run("second", "", "visible: #initial");
+  const switched = await run("third", "click: #switch", "visible: #other");
+  assert.notEqual(first.frame.screenshotPath, repeated.frame.screenshotPath);
+  assert.equal(first.frame.imageDigest, repeated.frame.imageDigest);
+  assert.notEqual(first.frame.imageDigest, switched.frame.imageDigest);
+  assert.deepEqual(repeated.observations, { captured: true, rendered: true });
+  assert.deepEqual(switched.observations, { captured: true, rendered: true, postAction: true });
 });
 
 test("browser evaluator captures a screenshot by default and rejects a blank app shell", async (t) => {

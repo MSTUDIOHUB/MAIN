@@ -225,6 +225,13 @@ export function runtimeV2DirectExecuteMutationTargets(
   return runtimeV2DeliveredWorkspacePaths(aggregate);
 }
 
+/** Only grounded direct outcomes need an explicit check association. Existing
+ * parent-owned and approved criteria retain their original matching rules. */
+export function directOutcomeIds(objective?: RuntimeV2Objective): string[] {
+  const ids = objective?.acceptanceCriterionIds;
+  return ids?.[0] === "criterion-user-objective" ? ids.filter(id => /^direct-outcome-\d+$/.test(id)) : [];
+}
+
 export function runtimeV2DirectExecuteAuthorityDigest(input: {
   readonly turnId: string;
   readonly objective: RuntimeV2Objective;
@@ -252,6 +259,7 @@ export function resolveRuntimeV2DirectExecuteValidationAuthority(input: {
   readonly turnId: string;
   readonly objective: RuntimeV2Objective;
   readonly validationId: string;
+  readonly checkedCriterionIds?: unknown;
 }): RuntimeV2ExecutionValidationAuthority | null {
   const admittedCriteria = runtimeV2DirectExecuteCriterionIds(
     input.objective,
@@ -266,6 +274,8 @@ export function resolveRuntimeV2DirectExecuteValidationAuthority(input: {
   ) {
     return null;
   }
+  const requested = input.checkedCriterionIds;
+  const checked = Array.isArray(requested) ? directOutcomeIds(input.objective).filter(id => requested.includes(id)) : [];
   return {
     kind: "direct_execute",
     id: input.turnId,
@@ -276,6 +286,7 @@ export function resolveRuntimeV2DirectExecuteValidationAuthority(input: {
     }),
     validationId: input.validationId,
     criterionIds: admittedCriteria,
+    ...(checked.length && { checkedCriterionIds: checked }),
     targetPaths: mutationTargets,
   };
 }

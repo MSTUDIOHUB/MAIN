@@ -6,6 +6,7 @@ import type { ToolDefinition } from "../../lib/toolSchemas";
 import type { UserContextItem } from "../../lib/userContextItems";
 import {
   buildValidationVisualEvidence,
+  validationImageDigest,
   VALIDATION_VISUAL_THUMBNAIL_DIMENSIONS,
   type ValidationVisualEvidence,
 } from "../../lib/validationVisual";
@@ -29,6 +30,7 @@ export interface RuntimeV2UnityGameViewCapture {
   readonly thumbnailDataUrl?: string;
   readonly evidence?: ValidationVisualEvidence;
   sent?: true;
+  referenced?: true;
 }
 
 export async function captureRuntimeV2UnityGameView(
@@ -60,6 +62,7 @@ export async function captureRuntimeV2UnityGameView(
   ).catch(() => null);
   signal.throwIfAborted();
   const evidence = buildValidationVisualEvidence({
+    imageDigest: validationImageDigest(imageDataUrl),
     toolName: UNITY_GAME_VIEW_TOOL,
     toolCallId: command.idempotencyKey,
     output: { width, height },
@@ -127,7 +130,7 @@ export function runtimeV2UnityGameViewMessage(
   // can change the Game View even when nothing was written to disk.
   const laterEvents = aggregate.events.filter(event => event.sequence > receipt.sequence);
   if (laterEvents.some(event => event.type === "run.resumed")) return;
-  if (capture.sent) {
+  if (capture.sent || capture.referenced) {
     const shellCommands = new Set(laterEvents.flatMap(event => event.type === "command.scheduled" &&
       event.command.payload.toolName === "run_command" ? [event.command.idempotencyKey] : []));
     if (laterEvents.some(event => event.type === "validation.completed" || (event.type === "tool.completed" &&

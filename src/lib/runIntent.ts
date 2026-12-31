@@ -112,6 +112,12 @@ export const SEMANTIC_ANSWER_FORMATS = ["answer", "analysis", "summary", "report
 
 /** Task semantics describe the current request, never permission or completion. */
 export interface SemanticTaskIntent {
+  /** Literal, bounded outcomes of a requested change. References cannot authorize actions. */
+  acceptanceChecks?: readonly {
+    readonly source: "currentRequest" | "previousInvestigation";
+    readonly excerpt: string;
+    readonly evidence: "behavioral" | "interaction" | "visual";
+  }[];
   mainOperations?: readonly import("./mainOperations").MainOperationGoal[];
   clarification?: import("./turnClarification").TurnClarification;
   objective: string;

@@ -147,7 +147,7 @@ export async function runIntentFirstResponse(params: Parameters<typeof runIntent
             if (parsed === "invalid") { dispose(); return; }
             if (!validated) {
               validated = normalizePreflightResult(parsed.intent, params.language, params.explicitIntent, undefined,
-                params.input, planContinuationCandidates, params.previousInvestigation?.turnId);
+                params.input, planContinuationCandidates, params.previousInvestigation?.turnId, undefined, params.previousInvestigation?.findings);
               if (!validated || validated.semantic.clarification || validated.planContinuation?.kind === "ambiguous" ||
                   firstReadProposals(parsed.intent) === null) {
                 dispose();
@@ -176,7 +176,7 @@ export async function runIntentFirstResponse(params: Parameters<typeof runIntent
       const decoded = decodeFirstResponseHeader(`${result.semanticContent ?? result.content}\n`);
       if (!decoded || decoded === "invalid") return null;
       const intent = normalizePreflightResult(decoded.intent, params.language, params.explicitIntent, undefined,
-        params.input, planContinuationCandidates, params.previousInvestigation?.turnId);
+        params.input, planContinuationCandidates, params.previousInvestigation?.turnId, undefined, params.previousInvestigation?.findings);
       if (!intent || intent.semantic.clarification || intent.planContinuation?.kind === "ambiguous") return null;
       // The header is the first decision. Reuse the one remaining attempt
       // after releasing its lane, without dropping approval requirements.

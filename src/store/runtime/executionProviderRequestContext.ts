@@ -45,6 +45,7 @@ interface ExecuteRequestContext {
   readonly decisionInstructionFor: (coverage: RuntimeV2MaterializedSourceCoverage[]) => AgentMessage;
   readonly protocolInstructions: AgentMessage[];
   readonly visualMessages: AgentMessage[];
+  readonly selectVisualMessages?: (history: readonly AgentMessage[]) => AgentMessage[];
   readonly projectHistory: (messages: AgentMessage[]) => AgentMessage[];
   readonly measureMessages: (messages: AgentMessage[]) => number;
   readonly projectMessages?: (messages: AgentMessage[]) => AgentMessage[];
@@ -78,10 +79,8 @@ export function createRuntimeV2ExecuteRequestAssembler(input: ExecuteRequestCont
       : input.pruneStaleExamplesForAlternativeRecovery
         ? pruneAlternativeRecoveryStaleExamplesAndFeedback(conversation)
         : conversation;
-    const preparedMessages = [
-      ...input.projectHistory(withInstructions(standard)),
-      ...input.visualMessages,
-    ];
+    const retained = input.projectHistory(withInstructions(standard));
+    const preparedMessages = [...retained, ...(input.selectVisualMessages?.(retained) ?? input.visualMessages)];
     const tokens = measureMessages(preparedMessages) + input.toolSchemaTokens;
     if (inputBudget !== null && tokens > inputBudget) {
       throw new RuntimeContextBudgetExceededError(

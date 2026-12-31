@@ -18,6 +18,7 @@ import {
 import { runtimeV2ContractValidationAttempts } from "./executionContractCoverage";
 import {
   checkedMutationTargets,
+  directOutcomeCoverage,
   runtimeV2DirectExecuteContractCoverage,
   runtimeV2DirectExecuteReadyForConclusion,
 } from "./executeEvidence";
@@ -124,6 +125,8 @@ export interface RuntimeV2TerminalAcceptanceFacts {
   readonly playModeIssue?: string;
   readonly editorExcluded?: boolean;
   readonly contractChecks: readonly RuntimeV2TerminalContractCheckFact[];
+  readonly outcomeChecks?: ReturnType<typeof directOutcomeCoverage>;
+  readonly frameWithoutRenderCheck?: boolean;
   readonly manualChecklist: readonly RuntimeV2TerminalManualCheckFact[];
   readonly reviewLedger: RuntimeV2ReviewDispositionLedger;
   readonly hasPostApprovalGuidance: boolean;
@@ -485,8 +488,9 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
   const directVerdict = !hasExecutionContract && aggregate.strategy === "execute" && deliveredFiles.length > 0 &&
     aggregate.objective?.completionRequirement?.kind === "workspace_change"
     ? runtimeV2DirectExecuteReadyForConclusion(aggregate) : undefined;
-  const allRequiredPassed = directVerdict ?? coverage?.allRequiredValidationsPassed ??
-    (missingRequiredCount === 0 && currentFailed.length === 0);
+  const outcomeChecks = directOutcomeCoverage(aggregate);
+  const allRequiredPassed = outcomeChecks.every(check => !!check.evidenceId) &&
+    (directVerdict ?? coverage?.allRequiredValidationsPassed ?? (missingRequiredCount === 0 && currentFailed.length === 0));
   const unexecutedReasons: string[] = [];
   if ((hasApprovedWorkPlan || hasExecutionContract) && requiredCount > 0 && passedRequiredCount < requiredCount && allValidationAttempts.length === 0) {
     if (missingTargets.length > 0) {
@@ -560,6 +564,10 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
     (playModeSources?.changed.length ? "unity_playmode_workspace_changed" :
       playModeSources?.missing.length ? "unity_playmode_sources_unverified" : undefined);
   const core: RuntimeV2TerminalAcceptanceCore = {
+    ...(outcomeChecks.length && { outcomeChecks }),
+    ...(!outcomeChecks.some(check => check.requirement === "visual") &&
+      currentValidations.some(event => event.observations?.captured) &&
+      !currentPassed.some(event => event.observations?.rendered) && { frameWithoutRenderCheck: true }),
     documentReadbackVerified: verifiedDirectDocumentReadbackSequence(aggregate) >= 0,
     hasApprovedWorkPlan,
     hasExecutionContract,
@@ -594,7 +602,7 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
       ? latestUnityConsoleObservation(aggregate, latestMutationSequence, playModeAttempts[0]) : undefined,
     consoleRepairPending: consoleRepair && !verifiedRepair,
     behaviorCheckPending: directVerdict === false && !currentPassed.length && !!(verifiedRepair?.requiresBehavioralValidation ||
-      unityChecks.length && aggregate.objective?.acceptanceEvidenceRequirements?.some(item => item === "behavioral" || item === "interaction")),
+      unityChecks.length && aggregate.objective?.acceptanceEvidenceRequirements?.some(item => item && item !== "static")),
     editorRequired: !!aggregate.objective && runtimeV2RequiresUnityCompilerEvidence(aggregate) || requirement?.kind === "workspace_change" &&
       !!(requirement.requireUnityEditor || requirement.waitForEditorVerification),
     editorExcluded: aggregate.objective?.completionRequirement?.kind === "workspace_change" &&

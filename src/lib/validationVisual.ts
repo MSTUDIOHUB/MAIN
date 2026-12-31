@@ -1,4 +1,5 @@
 import { MAX_COMMAND_SCREENSHOT_CANDIDATES } from "./validationContract";
+import { sha256Hex } from "./sha256";
 import { redactPendingReviewSecrets, redactTerminalCredentials } from "./terminalCredentials";
 import type { CanvasAssetMeta } from "./canvasBoard";
 import type { UserContextItem } from "./userContextItems";
@@ -21,6 +22,8 @@ export interface ValidationVisualFact {
 }
 
 export interface ValidationVisualEvidence {
+  /** Digest of the full encoded image, never the lossy display thumbnail. */
+  readonly imageDigest?: string;
   readonly id: string;
   readonly source: ValidationVisualSourceKind;
   readonly toolName: string;
@@ -91,6 +94,37 @@ const TOKEN_IMAGE_PATH_RE = new RegExp(
 
 export function isSupportedValidationImageDataUrl(dataUrl: unknown): dataUrl is string {
   return typeof dataUrl === "string" && VALIDATION_IMAGE_DATA_URL_RE.test(dataUrl);
+}
+
+export function validationImageDigest(dataUrl: string): string {
+  return sha256Hex(dataUrl.slice(dataUrl.indexOf(",") + 1));
+}
+
+/** Fold only presentation. Keep the last occurrence in chronological order
+ * and leave every tool receipt and its original screenshot in the timeline. */
+export function groupValidationVisuals<T>(
+  items: readonly T[], evidenceFor: (item: T) => ValidationVisualEvidence | undefined,
+  turnFor: (item: T) => string | undefined, withEvidence: (item: T, evidence: ValidationVisualEvidence, first: T) => T,
+  language: "zh" | "en",
+): T[] {
+  const groups = new Map<string, { item: T; first: T; count: number }>();
+  for (const [index, item] of items.entries()) {
+    const evidence = evidenceFor(item);
+    const turn = turnFor(item);
+    const key = turn && evidence?.imageDigest
+      ? JSON.stringify([turn, evidence.imageDigest, evidence.source, evidence.status, evidence.diagnostics ?? []])
+      : String(index);
+    const prior = groups.get(key);
+    groups.delete(key);
+    groups.set(key, { item, first: prior?.first ?? item, count: (prior?.count ?? 0) + 1 });
+  }
+  return [...groups.values()].map(({ item, first, count }) => {
+    if (count < 2) return item;
+    const evidence = evidenceFor(item)!;
+    const fact: ValidationVisualFact = { id: "capture_count", label: language === "zh" ? "相同画面" : "Same frame",
+      value: language === "zh" ? `${count} 次` : `×${count}`, tone: "neutral" };
+    return withEvidence(item, { ...evidence, facts: [fact, ...evidence.facts] }, first);
+  });
 }
 
 export const VALIDATION_VISUAL_SOURCE_REGISTRY: Readonly<Record<ValidationVisualSourceKind, ValidationVisualSourceDescriptor>> = {
@@ -398,6 +432,7 @@ export function validationCheckSummary(facts: readonly ValidationVisualFact[], l
 }
 
 export function buildValidationVisualEvidence(input: {
+  imageDigest?: string;
   toolName: string;
   toolCallId: string;
   output: unknown;
@@ -519,6 +554,7 @@ export function buildValidationVisualEvidence(input: {
     for (const req of failedRequests) pushUniqueDiagnostic(diagnostics, req);
 
     return {
+      ...(input.imageDigest && { imageDigest: input.imageDigest }),
       id: `${descriptor.kind}:${input.toolCallId}`,
       source: descriptor.kind,
       toolName: descriptor.toolName,
@@ -556,6 +592,7 @@ export function buildValidationVisualEvidence(input: {
     if (screenshotPath) pushFact(facts, "screenshot_path", zh ? "截图路径" : "Screenshot", screenshotPath);
 
     return {
+      ...(input.imageDigest && { imageDigest: input.imageDigest }),
       id: `${descriptor.kind}:${input.toolCallId}:${screenshotPath || "image"}`,
       source: descriptor.kind,
       toolName: descriptor.toolName,
@@ -615,6 +652,7 @@ export function buildValidationVisualEvidence(input: {
   if (record?.error) pushUniqueDiagnostic(diagnostics, String(record.error));
 
   return {
+    ...(input.imageDigest && { imageDigest: input.imageDigest }),
     id: `${descriptor.kind}:${input.toolCallId}`,
     source: descriptor.kind,
     toolName: descriptor.toolName,
@@ -700,6 +738,7 @@ export function sanitizeValidationVisualForPersist(value: unknown): ValidationVi
   return {
     id,
     source,
+    ...(typeof raw.imageDigest === "string" && /^[0-9a-f]{64}$/.test(raw.imageDigest) && { imageDigest: raw.imageDigest }),
     toolName: clampText(raw.toolName, 64) || descriptor.toolName,
     toolCallId: toolCallId || id,
     status,

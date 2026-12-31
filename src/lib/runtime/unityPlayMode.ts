@@ -145,6 +145,7 @@ function declaredPlayModeRequirements(state: TurnAggregateV1): UnityPlayModePayl
     const baseAuthority = resolveRuntimeV2DirectExecuteValidationAuthority({
       aggregate: state, turnId: state.turn.turnId, objective: state.objective,
       validationId: `unity-playmode:${contract.revision}:${slotId}`,
+      checkedCriterionIds: check.criterionIds,
     });
     if (!baseAuthority || !check.expectedTestCaseNames?.length || !check.testSourcePaths?.length) return [];
     const testSourcePaths = check.testSourcePaths.map(path => normalizeValidationWorkspaceCwd(path, workspace));

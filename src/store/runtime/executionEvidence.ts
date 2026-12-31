@@ -12,7 +12,7 @@ import {
   type RuntimeV2ExecutionValidationAuthority,
   deriveRuntimeV2ValidationBoundary,
 } from "../../lib/runtime";
-import { parseBrowserInteractionEvidence } from "../../lib/planEvidence";
+import { parseBrowserInteractionEvidence, validationObservations } from "../../lib/planEvidence";
 import {
   analyzeValidationCommand,
   evaluateValidationSpec,
@@ -503,7 +503,7 @@ export function toolCompletionFor(
       failureKind === "mutation_rejected"
       ? "protocol_invalid"
       : failureKind;
-  return validationResultEvent(
+  const receipt = validationResultEvent(
     input,
     command,
     passed,
@@ -522,6 +522,10 @@ export function toolCompletionFor(
     presentation,
     failureReasonCode,
   );
+  if (receipt.type !== "validation.completed" || !receipt.evidence.length) return receipt;
+  const captured = input.live.validationVisualCapture?.command.idempotencyKey === command.idempotencyKey;
+  const observations = validationObservations(toolName, output, captured);
+  return Object.keys(observations).length ? { ...receipt, observations } : receipt;
 }
 
 /** Preserve semantic failure in the provider context even when the underlying

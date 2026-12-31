@@ -38,6 +38,7 @@ import {
   WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 } from "../../lib/runtime/workspaceReadPolicy";
 import { isInvestigationOnlyExecute } from "../../lib/runtime/completionRequirement";
+import { directOutcomeIds } from "../../lib/runtime/validationReceipt";
 
 export { isInvestigationOnlyExecute };
 import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
@@ -417,6 +418,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     hasWorkspace &&
     !investigationOnly &&
     requiredCapabilities.includes("external_interaction");
+  const outcomes = aggregate?.strategy === "execute" && !aggregate.workPlan ? directOutcomeIds(aggregate.objective) : [];
   const capabilityBrowserTools = externalInteractionRequested
     ? executeCandidates
         .map((tool) => tool.function.name)
@@ -454,6 +456,15 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     ? [...selected.filter(t => t.function.name === ASK_USER_QUESTIONS), ...selected.filter(t => t.function.name !== ASK_USER_QUESTIONS)]
     : selected;
   return ordered.map((definition) => {
+    if (outcomes.length && ["run_command", "browser_evaluate", "computer_use"].includes(definition.function.name)) {
+      const { parameters } = definition.function;
+      definition = { ...definition, function: { ...definition.function, parameters: {
+        ...parameters, properties: { ...parameters.properties,
+          criterion_ids: { type: "array", items: { type: "string", enum: outcomes },
+            description: "For a verification, link only outcomes this check actually exercises. Does not change permissions." },
+        },
+      } } };
+    }
     if (requestedControls.some(goal => goal.mode && goal.operation === definition.function.name)) {
       const { parameters } = definition.function;
       const { prompt: _boundPrompt, ...properties } = parameters.properties;
@@ -493,9 +504,9 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         } };
       }
     }
-    if (definition.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
+    if (!outcomes.length && definition.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
       aggregate?.objective.acceptanceEvidenceRequirements?.some(requirement =>
-        requirement === "behavioral" || requirement === "interaction"
+        requirement === "behavioral" || requirement === "interaction" || requirement === "visual"
       )) {
       return {
         ...definition,

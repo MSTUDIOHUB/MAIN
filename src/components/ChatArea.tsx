@@ -33,6 +33,7 @@ import ValidationVisualStrip from "./ValidationVisualStrip";
 import {
   extractValidationVisualFromBlock,
   extractValidationVisualModelObservation,
+  groupValidationVisuals,
   isValidationVisualSystemBlock,
   type ValidationVisualFrame,
 } from "../lib/validationVisual";
@@ -3846,7 +3847,10 @@ export default function ChatArea({
     });
     const turnValidationVisuals = turnValidationVisualEntries.length > 0
       ? {
-          entries: turnValidationVisualEntries,
+          entries: groupValidationVisuals(turnValidationVisualEntries, entry => entry.frame.evidence, () => turn.id,
+            // Preserve the review identity so live repetitions keep private annotations.
+            (entry, evidence, first) => ({ ...entry, frame: { ...entry.frame, evidence, id: first.frame.id,
+              modelObservation: entry.frame.modelObservation ?? first.frame.modelObservation } }), language),
           lastBlockIndex: turnValidationVisualEntries[turnValidationVisualEntries.length - 1].blockIndex,
         }
       : undefined;
@@ -4426,7 +4430,7 @@ export default function ChatArea({
           )}
 
           <TurnOutputs key="turn-outputs" sessionKey={activeSessionKey} turnId={turn.id} language={language}
-            blocks={blocks} events={turnCheckpointAggregate?.events} frames={turnValidationVisualEntries.map(item => item.frame)}
+            blocks={blocks} events={turnCheckpointAggregate?.events} frames={turnValidationVisuals?.entries.map(item => item.frame) ?? []}
             onOpen={onOpenCanvasAnswer ? openVisual : undefined} />
           {(shouldShowTurnChanges || !!turnValidationSummary?.stages.length) && (
             <TurnChangesCard

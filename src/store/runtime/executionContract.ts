@@ -6,6 +6,7 @@ import { deriveUnityCompilation, requiresCurrentUnityCompilation } from "../../l
 import type { TurnAggregateV1 } from "../../lib/runtime";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
+import { directOutcomeIds } from "../../lib/runtime/validationReceipt";
 import { projectEditorPlayModeFilter } from "../../lib/unityValidation";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime/validationAttempt";
 import { latestTurnTaskReceipt, taskChangeTargets } from "../../lib/runtime/turnTaskReceipt";
@@ -28,6 +29,8 @@ import {
 } from "../../lib/runtime/executionContract";
 
 const validationInvocationProperties = {
+  criterion_ids: { type: "array", maxItems: 8, items: { type: "string" },
+    description: "When outcome IDs are listed, link only those actually exercised by this validator." },
   cwd: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationCwdMaxChars, description: "Workspace-relative directory for a finite command, default ." },
   url: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationUrlMaxChars, description: "Local page URL for browser validation." },
   app_name: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationAppNameMaxChars, description: "Application name for explicitly requested desktop validation." },
@@ -290,8 +293,12 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
       ].join(" "),
     );
   }
-  const acceptanceRequirements =
-    input.aggregate.objective?.acceptanceEvidenceRequirements || [];
+  // A model can add outcome checks after inspecting the results of its
+  // contract. Only parent-supplied floors constrain the contract up front.
+  const objective = input.aggregate.objective;
+  const outcomeIds = directOutcomeIds(objective);
+  const acceptanceRequirements = objective?.acceptanceEvidenceRequirements?.filter((_, index) =>
+    !outcomeIds.includes(objective.acceptanceCriterionIds?.[index] ?? "")) ?? [];
   const hasInteractionValidation = parsed.validations.some((validation) =>
     validation.kind === "browser" || validation.kind === "desktop" || validation.kind === "unity_playmode"
   );
@@ -318,7 +325,7 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
   }
   if (
     parsed.validations.length > 0 &&
-    acceptanceRequirements.includes("behavioral") &&
+    (acceptanceRequirements.includes("behavioral") || acceptanceRequirements.includes("visual")) &&
     !hasInteractionValidation &&
     !hasBehavioralFiniteValidation
   ) {

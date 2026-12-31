@@ -4,7 +4,7 @@ import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 const fixtureUrl = "/?e2eScenario=awaiting-choice";
 
 async function seedValidationVisuals(page: Page, theme: "light" | "dark" | "black", language: "zh" | "en" = "zh",
-  scenario: "pair" | "single" | "running" | "many" = "pair", observation?: string) {
+  scenario: "pair" | "single" | "running" | "many" | "repeat" = "pair", observation?: string) {
   await page.goto(fixtureUrl);
   await expect.poll(() => page.evaluate(async () => {
     const url = performance.getEntriesByType("resource")
@@ -162,7 +162,16 @@ async function seedValidationVisuals(page: Page, theme: "light" | "dark" | "blac
       },
       { id: 7, type: "agent", turnId, visibility: "assistant_final", content: "已修复结算卡片的底部留白与定位，二次浏览器验证全部 3 项布局断言通过，按钮与页脚完全分离。" },
     ];
-    if (scenario === "many") {
+    if (scenario === "repeat") {
+      const { validationImageDigest } = await import("/src/lib/validationVisual.ts");
+      taskFlow.splice(1, 3);
+      const template = taskFlow.find(block => block.id === 6)!;
+      const id = "browser_evaluate:eval-repeat";
+      Object.assign(template.validationVisual!, { imageDigest: validationImageDigest(passPng) });
+      taskFlow.splice(-1, 0, { ...taskFlow[1], id: 8, toolCallId: "eval-repeat" },
+        { ...template, id: 9, image: { ...template.image!, id },
+          validationVisual: { ...template.validationVisual!, id, toolCallId: "eval-repeat" } });
+    } else if (scenario === "many") {
       const template = taskFlow.find(block => block.id === 6)!;
       for (let n = 3; n <= 6; n++) {
         const id = `browser_evaluate:eval-${n}`;
@@ -211,6 +220,13 @@ async function seedValidationVisuals(page: Page, theme: "light" | "dark" | "blac
       harnessRunMarker: { ...state.harnessRunMarker, status: running ? "running" : "completed" },
     };
     const snapshot = buildSessionRuntimeSnapshotFromStoreState(current);
+    if (scenario === "repeat") {
+      const saved = snapshot.taskFlow.filter((item: any) => item.validationVisual);
+      const digest = saved[0]?.validationVisual?.imageDigest;
+      if (saved.length !== 2 || !digest || saved.some((item: any) => item.validationVisual.imageDigest !== digest ||
+        !item.image.thumbnailDataUrl || item.image.previewDataUrl)) throw new Error("Missing or invalid saved screenshot evidence");
+      current.taskFlow = snapshot.taskFlow;
+    }
     if (JSON.stringify(snapshot).includes(failPng) || JSON.stringify(snapshot).includes(passPng)) {
       throw new Error("Full validation PNG leaked into persisted session snapshot");
     }
@@ -257,6 +273,34 @@ test("Canvas renders observation Markdown per frame and preserves the original q
   await page.getByTestId("canvas-vv-frame-tab").last().click();
   await expect(panel).toContainText("已修复结算卡片");
   await expect(panel.locator("li")).toHaveCount(0);
+});
+
+test("identical captures share a single preview and Canvas frame with an occurrence count", async ({ page }, info) => {
+  await installCapsuleFixtureStartup(page);
+  const { storeUrl } = await seedValidationVisuals(page, "light", "zh", "repeat");
+  const card = page.getByTestId("validation-visual-capture");
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText(/相同画面\s*2 次/);
+  await expect(card.getByTestId("validation-visual-filmstrip-item")).toHaveCount(0);
+  await expect(card.getByTestId("compare-validation-visual-canvas")).toHaveCount(0);
+  await card.screenshot({ path: info.outputPath("same-frame.png"), animations: "disabled" });
+  await card.getByTestId("open-validation-visual-canvas").click();
+  await expect(page.getByTestId("canvas-validation-visual-view")).toBeVisible();
+  await expect(page.getByTestId("canvas-validation-visual-view")).toContainText(/相同画面\s*2 次/);
+  await page.getByTestId("canvas-vv-annotate").click();
+  await page.keyboard.press("ArrowRight");
+  const note = page.getByTestId("canvas-vv-annotation");
+  await note.fill("保留这条批注");
+  await page.evaluate(async url => {
+    const { useAppStore } = await import(url);
+    const state = useAppStore.getState();
+    const prior = state.taskFlow.find((item: any) => item.id === 9);
+    const extra = { ...prior, id: 10, validationVisual: { ...prior.validationVisual, id: "eval-last", toolCallId: "last" } };
+    useAppStore.setState({ taskFlow: [...state.taskFlow, extra], conversationTurns: state.conversationTurns.map((turn: any) =>
+      turn.id === prior.turnId ? { ...turn, blockIds: [...turn.blockIds, 10] } : turn) });
+  }, storeUrl);
+  await expect(page.getByTestId("canvas-validation-visual-view")).toContainText(/相同画面\s*3 次/);
+  await expect(note).toHaveValue("保留这条批注");
 });
 
 test("a single browser check stays centered and surfaces console errors alongside a pass", async ({ page }, info) => {

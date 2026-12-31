@@ -12,15 +12,16 @@ import { requiresUnityCorrection } from "./unityCompilation";
 import { resolveRuntimeV2DirectExecuteValidationAuthority } from "./validationReceipt";
 
 export function directContractValidationAuthority(state: TurnAggregateV1, call: RuntimeV2NormalizedToolCall) {
+  const contract = deriveRuntimeV2ExecutionContract(state);
+  const slot = contract && runtimeV2ContractSlotForCall(contract, call.name, call.arguments, state.turn.workspaceKey);
   const authority = resolveRuntimeV2DirectExecuteValidationAuthority({
     aggregate: state,
     turnId: state.turn.turnId,
     objective: state.objective,
     validationId: call.id,
+    checkedCriterionIds: call.arguments.criterion_ids ?? slot?.check.criterionIds,
   });
   if (!authority) return;
-  const contract = deriveRuntimeV2ExecutionContract(state);
-  const slot = contract && runtimeV2ContractSlotForCall(contract, call.name, call.arguments, state.turn.workspaceKey);
   return contract && slot && slot.check.kind !== "unity_playmode"
     ? { ...authority, contractSlot: { revision: contract.revision, slotId: slot.slotId } }
     : authority;
@@ -41,6 +42,7 @@ export function nextDirectContractValidation(state: TurnAggregateV1) {
       turnId: state.turn.turnId,
       objective: state.objective,
       validationId: `contract:${contract.revision}:${slotId}`,
+      checkedCriterionIds: check.criterionIds,
     });
     if (!authority) return;
     return {

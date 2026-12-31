@@ -107,6 +107,8 @@ export interface RuntimeV2LiveExecutionState {
   unityGameViewImageRejected?: true;
   validationVisualCapture?: import("./executionValidationVisual").RuntimeV2ValidationVisualCapture;
   validationVisualImageRejected?: true;
+  /** Digest + owner + endpoint -> accepted model request. Never checkpoint pixels or delivery state. */
+  deliveredValidationImages?: Map<string, string>;
   /** Process-local bounded projection queue so multi-frame runs display every
    * captured screenshot in UI without stacking images into model context. */
   pendingValidationVisualProjections?: import("./executionValidationVisual").RuntimeV2ValidationVisualCapture[];

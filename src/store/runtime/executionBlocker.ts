@@ -50,10 +50,12 @@ function pendingAcceptanceCriteria(aggregate: TurnAggregateV1): readonly string[
   const planCoverage = plan && deriveRuntimeV2PlanExecutionCoverage(aggregate);
   if (plan && planCoverage) return planCoverage.missingRequiredValidationIndexes
     .map((index) => plan.validations[index]?.expectedOutcome || "");
+  const outcomes = deriveRuntimeV2TerminalAcceptanceFacts(aggregate).outcomeChecks;
+  const pending = outcomes?.filter(item => !item.evidenceId).map(item => item.text) ?? [];
   const contract = deriveRuntimeV2ExecutionContract(aggregate);
-  if (contract) return runtimeV2DirectExecuteContractCoverage(aggregate).missingValidationIndexes
-    .map((index) => contract.validations[index]?.expectedOutcome || "");
-  return aggregate.objective.acceptanceCriteria;
+  if (contract) return [...pending, ...runtimeV2DirectExecuteContractCoverage(aggregate).missingValidationIndexes
+    .map((index) => contract.validations[index]?.expectedOutcome || "")];
+  return outcomes?.length ? pending : aggregate.objective.acceptanceCriteria;
 }
 
 function checklistFailedAfterLatestChange(aggregate: TurnAggregateV1, afterSequence: number): boolean {

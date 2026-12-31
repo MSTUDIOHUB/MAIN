@@ -1,10 +1,12 @@
 import { commandVisualCandidates, verifiedCommandImage, type CommandImageBaseline } from "./executionCommandVisuals";
 import { readWorkspaceImage } from "../../lib/ipc";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { isProviderImageContentCompatibilityErrorMessage, type CompatibilityMessage } from "../../lib/providerCompatibility";
 import { runtimeV2WorkspaceChangeReceipts, type RuntimeV2Command, type TurnAggregateV1 } from "../../lib/runtime";
 import type { UserContextItem } from "../../lib/userContextItems";
 import {
   buildValidationVisualEvidence,
+  validationImageDigest,
   getValidationVisualSourceByTool,
   isSupportedValidationImageDataUrl,
   normalizeValidationScreenshotPath,
@@ -45,6 +47,7 @@ export interface RuntimeV2ValidationVisualCapture {
   readonly thumbnailDataUrl?: string;
   readonly evidence?: ValidationVisualEvidence;
   sent?: true;
+  referenced?: true;
 }
 
 function recordVisualFileMtime(ports: RuntimeV2ExecutionPortsInput, relativePath: string, mtimeMs: number) {
@@ -126,6 +129,7 @@ export async function captureRuntimeV2ValidationVisual(
   ).catch(() => null);
   signal.throwIfAborted();
   const evidence = buildValidationVisualEvidence({
+    imageDigest: validationImageDigest(imageDataUrl),
     toolName: descriptor.toolName,
     toolCallId: command.idempotencyKey,
     output,
@@ -190,6 +194,7 @@ export async function captureRuntimeV2CommandVisuals(
     ).catch(() => null);
     signal.throwIfAborted();
     const evidence = buildValidationVisualEvidence({
+      imageDigest: validationImageDigest(imageDataUrl),
       toolName: "run_command",
       toolCallId: command.idempotencyKey,
       output: { ...record, fileSizeBytes: meta.sizeBytes },
@@ -250,7 +255,7 @@ export function runtimeV2ValidationVisualMessage(
   }
   const laterEvents = aggregate.events.filter((event) => event.sequence > receipt.sequence);
   if (laterEvents.some((event) => event.type === "run.resumed")) return undefined;
-  if (capture.sent) {
+  if (capture.sent || capture.referenced) {
     const invalidatedTools = new Set(
       laterEvents.flatMap((event) => {
         if (event.type !== "command.scheduled") return [];
@@ -280,7 +285,7 @@ export function runtimeV2ValidationVisualMessage(
     content: [
       {
         type: "text",
-        text: `${promptIntro} Inspect visible layout, alignment, clipping, and rendered state against the user's request. Report any visible defect or blank frame. A still screenshot alone cannot establish audio output or untested interactions.`,
+        text: `${promptIntro} Identify the state actually shown. Check the requested result, layout, alignment, clipping, blank frames and error indicators. If this frame misses the target, use relevant evidence or investigate within scope. A still screenshot alone cannot establish audio output or untested interactions.`,
       },
       { type: "image_url", image_url: { url: capture.imageDataUrl } },
     ],
@@ -437,44 +442,101 @@ export function runtimeV2TurnVisualAttachments(
   return attachments;
 }
 
+/** Only suppress a previously accepted image when the response that consumed
+ * it survives in this decision. A compacted transcript, resume, changed model
+ * or incomplete transport must be able to see the original again. */
+function retainedVisualResponse(
+  aggregate: TurnAggregateV1 | null, run: RuntimeV2Command["run"], key: string, history: readonly CompatibilityMessage[],
+) {
+  if (!aggregate) return false;
+  for (let i = aggregate.events.length - 1; i >= 0; i--) {
+    const event = aggregate.events[i]!;
+    if (event.type === "run.resumed" || event.type === "guidance.admitted") return false;
+    if (event.type !== "provider.responded" || event.idempotencyKey !== key) continue;
+    const { toolCalls, visibleText, commentary, diagnostics } = event.result;
+    if (diagnostics.length || !isSameCanonicalRunIdentity(event.run, run)) return false;
+    const text = [visibleText, commentary].map(value => value?.trim()).filter(Boolean);
+    const response = history.filter(message => message.role === "assistant" &&
+      (!message.runtimeTurnId || message.runtimeTurnId === run.turnId));
+    if (toolCalls.length && !response.some(message =>
+      message.tool_calls?.some(call => toolCalls.some(original => original.id === call.id)))) return false;
+    return text.length ? response.some(message =>
+      typeof message.content === "string" && text.includes(message.content.trim())) : toolCalls.length > 0;
+  }
+  return false;
+}
+
 export function runtimeV2TurnVisualRequestContext(
   ports: RuntimeV2ExecutionPortsInput,
   command: RuntimeV2Command,
   aggregate: TurnAggregateV1 | null,
+  endpoint = "",
 ) {
-  const gameView = runtimeV2GameViewRequestContext(ports, command, aggregate);
-  const validationVisual = runtimeV2ValidationVisualRequestContext(ports, command, aggregate);
-  const combinedVisualMessages: typeof gameView.messages =
-    gameView.messages.length > 0 && validationVisual.messages.length > 0
-      ? [{
-          role: "user",
-          runtimeTurnId: command.run.turnId,
-          content: [
-            ...(Array.isArray(gameView.messages[0]!.content) ? gameView.messages[0]!.content : []),
-            ...(Array.isArray(validationVisual.messages[0]!.content) ? validationVisual.messages[0]!.content : []),
-          ],
-        }]
-      : gameView.messages.length > 0
-        ? gameView.messages
-        : validationVisual.messages;
-  const combinedExpectedImageParts = gameView.messages.length + validationVisual.messages.length;
-  const combinedVisualBinding = combinedExpectedImageParts > 0
-    ? resolveTurnVisualPayloadBinding(combinedVisualMessages, {
-        owner: command.run,
-        expectedImageParts: combinedExpectedImageParts,
-      })
-    : null;
+  const { live } = ports;
+  const { run } = command;
+  const sources = [
+    { context: runtimeV2GameViewRequestContext(ports, command, aggregate), capture: live.unityGameViewCapture },
+    { context: runtimeV2ValidationVisualRequestContext(ports, command, aggregate), capture: live.validationVisualCapture },
+  ];
+  const active = sources.flatMap(({ context, capture }) => {
+    const message = context.messages[0];
+    if (!capture || !message) return [];
+    const evidence = capture.evidence;
+    const key = evidence?.imageDigest && JSON.stringify([run.sessionKey, run.sessionEpoch, run.turnId,
+      run.runId, run.attemptId, endpoint, evidence.source, evidence.status, evidence.imageDigest]);
+    return [{ context, capture, message, key, prior: key && live.deliveredValidationImages?.get(key) }];
+  });
+  type Frame = typeof active[number];
+  const combine = (frames: Frame[]) => {
+    const omitted = active.filter(item => !frames.includes(item));
+    const content = frames.flatMap(({ message }) => Array.isArray(message.content) ? message.content : []);
+    for (const { capture } of omitted) {
+      const source = capture.evidence?.source;
+      content.push({ type: "text", text: `The ${source} frame matches the previously delivered image exactly. No new pixels. Evaluate the latest check independently, including whether it exercised the requested state.` });
+    }
+    const messages: CompatibilityMessage[] = content.length ? [{ role: "user", runtimeTurnId: run.turnId,
+      content: frames.length ? content : content.map(part => part.type === "text" ? part.text : "").join("\n"),
+    }] : [];
+    const expectedImageParts = frames.length;
+    const binding = expectedImageParts === 1 ? frames[0]!.context.binding :
+      expectedImageParts ? resolveTurnVisualPayloadBinding(messages, { owner: run, expectedImageParts }) : null;
+    return { frames, omitted, messages, binding, expectedImageParts };
+  };
+  const full = combine(active);
+  let selected = full;
   return {
-    messages: combinedVisualMessages,
-    binding: combinedVisualBinding,
-    options: combinedVisualBinding ? { visualTransportBinding: combinedVisualBinding } : {},
-    instruction: () => [gameView.instruction(), validationVisual.instruction()].filter(Boolean).join("\n"),
+    get messages() { return selected.messages; },
+    get binding() { return selected.binding; },
+    get options() { return selected.binding ? { visualTransportBinding: selected.binding } : {}; },
+    // Reserve enough budget for all frames before pruning. Resolve against
+    // retained tool pairs, never the unbounded or checkpoint history.
+    selectForHistory(history: readonly CompatibilityMessage[]) {
+      const needed = active.filter(item => !item.prior || !retainedVisualResponse(aggregate, run, item.prior, history));
+      selected = needed.length === active.length ? full : combine(needed);
+      return selected.messages;
+    },
+    instruction: () => sources.map(item => item.context.instruction()).filter(Boolean).join("\n"),
     record(transport: VisualTransportReceipt | undefined) {
-      const override = combinedExpectedImageParts > 1
-        ? { expectedImageParts: combinedExpectedImageParts, expectedBinding: combinedVisualBinding }
-        : undefined;
-      gameView.record(transport, override);
-      validationVisual.record(transport, override);
+      const { frames, omitted, binding, expectedImageParts } = selected;
+      const override = { expectedImageParts, expectedBinding: binding };
+      const accepted = resolveVisualContextDeliveryStateFromReceipt({ ...override, receipt: transport }).status === "delivered";
+      for (const { context, key } of frames) {
+        context.record(transport, override);
+        if (!accepted || !key) continue;
+        const delivered = live.deliveredValidationImages ??= new Map();
+        delivered.delete(key);
+        delivered.set(key, command.idempotencyKey);
+        if (delivered.size > MAX_PENDING_VISUAL_PROJECTIONS) delivered.delete(delivered.keys().next().value!);
+      }
+      for (const { capture } of omitted) {
+        capture.referenced = true;
+        ports.logStoreEvent("runtime_v2_validation_visual_transport", {
+          turnId: run.turnId, runId: run.runId, commandKey: command.idempotencyKey,
+          captureCommandKey: capture.command.idempotencyKey, sourceTool: capture.evidence?.source,
+          screenshotPath: capture.evidence?.screenshotPath ?? null,
+          serializedImageParts: 0, omissionReason: "duplicate_content",
+        });
+      }
     },
   };
 }

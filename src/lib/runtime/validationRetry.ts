@@ -97,6 +97,7 @@ export function pendingValidationFailures(state: TurnAggregateV1): Attempt[] {
  * Evidence is rebuilt from scheduled commands, never shell text in a log. */
 export function unresolvedDirectChecks(state: TurnAggregateV1) {
   const outstanding = new Map<string, { command: string; cwd: string; sequence: number;
+    checkedCriterionIds?: readonly string[];
     manifestVersion?: string; manifestPath?: string; timeoutMs?: number; needsCoverage?: boolean;
     requiredTargets?: readonly string[]; requiredCapability?: FiniteValidationCommandCapability }>();
   const explicitCoveringPasses: Array<{
@@ -174,6 +175,7 @@ export function unresolvedDirectChecks(state: TurnAggregateV1) {
         analysis.segments.length !== 1 || unityValidationInvocations(command).length) continue;
     const { projectValidationManifestVersion, projectValidationManifestPath } = scheduled.payload;
     outstanding.set(key, { command, cwd, sequence: event.sequence,
+      ...(authority?.checkedCriterionIds && { checkedCriterionIds: authority.checkedCriterionIds }),
       ...(typeof args.timeout_ms === "number" ? { timeoutMs: args.timeout_ms } : {}),
       ...(typeof projectValidationManifestVersion === "string" ? { manifestVersion: projectValidationManifestVersion } : {}),
       ...(typeof projectValidationManifestPath === "string" ? { manifestPath: projectValidationManifestPath } : {}),
@@ -250,6 +252,7 @@ export function nextDirectValidationRetry(state: TurnAggregateV1) {
     if (state.events.some(event => event.type === "command.scheduled" && event.sequence > mutation.sequence &&
         event.command.payload.retryValidationSequence === item.sequence)) continue;
     const validationAuthority = resolveRuntimeV2DirectExecuteValidationAuthority({ aggregate: state,
+      checkedCriterionIds: item.checkedCriterionIds,
       turnId: state.turn.turnId, objective: state.objective, validationId: `recheck:${item.sequence}:${mutation.sequence}` });
     if (!validationAuthority) return;
     return { toolName: "run_command", arguments: { command: item.command, ...(item.cwd === "." ? {} : { cwd: item.cwd }),

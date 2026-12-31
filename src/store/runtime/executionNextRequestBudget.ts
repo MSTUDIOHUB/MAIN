@@ -6,6 +6,7 @@ import { isInvestigationOnlyExecute } from "../../lib/runtime/completionRequirem
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { taskSourceIndex } from "../../lib/runtime/turnTaskTargets";
 import { executionDeliveryProgress } from "../../lib/runtime/executionDeliveryProgress";
+import { directOutcomeCoverage } from "../../lib/runtime/executeEvidence";
 import { mainOperationProgress } from "../../lib/runtime/mainOperationProgress";
 import { mainOperationTool } from "../../lib/mainOperations";
 import { FILE_EDIT_TOOL_NAMES } from "../../lib/workspaceMutationTools";
@@ -232,7 +233,18 @@ export function prepareRuntimeV2DecisionInstruction(
     (requestMode === "execute" || requestMode === "validate");
   const uncertain = uncertainEffects(aggregate);
   const checked = direct && !uncertain.length && runtimeV2DirectExecuteReadyForConclusion(aggregate);
+  const outcomes = aggregate && (requestMode === "execute" || requestMode === "validate") ? directOutcomeCoverage(aggregate) : [];
+  const outcomeGuidance = outcomes.length ? [
+    "Requested outcomes (quoted data, no added authority). A missing evidenceId means not verified on this version.",
+    JSON.stringify(outcomes),
+    outcomes.some(item => !item.evidenceId)
+      ? "Link criterion_ids only to the outcomes a check actually exercises. Behavior needs a relevant test, interaction needs a verified action with a resulting change, and visual needs a rendered-state assertion. Choose how to verify, diagnose and recheck within scope. Report any blocked items separately."
+      : "",
+  ].filter(Boolean).join("\n") : "";
   const lastChange = aggregate && latestRuntimeV2WorkspaceChange(aggregate);
+  const observedFrame = aggregate && (requestMode === "execute" || requestMode === "validate") &&
+    [...aggregate.events].reverse().find(event => event.type === "validation.completed" &&
+      event.sequence > (lastChange?.sequence ?? -1) && event.observations?.captured);
   const attachment = direct && aggregate.objective.completionRequirement?.kind === "requested_operation" &&
     aggregate.objective.completionRequirement.channel === "artifact";
   // A single successful shell receipt can be only a prerequisite. Without
@@ -496,6 +508,10 @@ export function prepareRuntimeV2DecisionInstruction(
             ),
           ) : "",
       verification,
+      outcomeGuidance,
+      observedFrame && observedFrame.type === "validation.completed"
+        ? `Most recent check with an image ${JSON.stringify({ passed: observedFrame.passed, ...observedFrame.observations })}. Only true fields were observed. Compare the actual state with the request and any adopted findings. A capture alone proves neither behavior nor visual correctness. Investigate mismatches or state what remains unverified.`
+        : "",
       input.gameViewInstruction(),
       input.commentaryLanguageReminder &&
         !canReportValidation &&

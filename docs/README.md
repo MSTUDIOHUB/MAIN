@@ -22,6 +22,7 @@
 | 刚读完文件又要求重读，补丁被拒绝 | 对比[下一次实际请求](../src/store/runtime/executionProviderRequest.ts)中的源码范围、[写入预检](../src/store/runtime/executionMutationPreflight.ts)和磁盘版本 | [上下文](../tests/node/runtime-execution-context.test.mjs) |
 | 修复还在推进却停止，或完成后重复总结 | 对照同一 Run 的[阶段变化](../src/lib/runtime/phaseTransition.ts)、[下一动作](../src/lib/runtime/decision.ts)和[收尾判定](../src/store/runtime/executionOutcome.ts) | [直接执行进展](../tests/node/runtime-direct-progress.test.mjs) |
 | 验证失败被覆盖，修复后未复验 | 核对[验证命令](../src/lib/validationContract.ts)、[待复验项](../src/lib/runtime/validationRetry.ts)和当前文件版本 | [自动验证](../tests/node/runtime-automatic-validation.test.mjs) |
+| 测试已通过却漏验目标，或同一画面反复出现 | 对照[验收项与回执](../src/lib/runtime/executeEvidence.ts)、[截图投递](../src/store/runtime/executionValidationVisual.ts)和[画面分组](../src/lib/validationVisual.ts) | [目标覆盖](../tests/node/runtime-core.test.mjs)、[截图投影](../tests/node/validation-visual-projection.test.mjs)、[画布](../tests/e2e/validation-visual-canvas.spec.ts) |
 | Unity 未打开就无法检查脚本 | 核对[编译路径选择](../src/lib/runtime/csharpCompilation.ts)、[原生编译](../src-tauri/src/unity_dotnet_compile.rs)和实际需要的验收层次 | [编译与回退](../tests/node/runtime-unity-compilation-fallback.test.mjs) |
 | 计划被反复要求确认或无法续接 | 比较[计划记录](../src/store/runtime/planLedger.ts)、[批准版本和续接目标](../src/lib/runtime/planContinuation.ts) | [计划续接](../tests/node/runtime-plan-continuation.test.mjs) |
 | 子任务互相等待或报告未被采纳 | 区分[并发准入](../src/lib/modelLaneCoordinator.ts)、[交接](../src/lib/runtime/subagentHandoff.ts)和[父任务汇合](../src/store/runtime/executionSubagentJoin.ts) | [交付引用](../tests/node/runtime-subagent-citation-delivery.test.mjs) |

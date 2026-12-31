@@ -125,7 +125,8 @@ async function performRuntimeV2ProviderRequest(
   const requestMode = String(input.command.payload.mode || "").trim();
   let streamedText = "";
   const aggregate = aggregateForCurrentTurn(input.ports);
-  const visualContext = runtimeV2TurnVisualRequestContext(input.ports, input.command, aggregate);
+  const visualContext = runtimeV2TurnVisualRequestContext(input.ports, input.command, aggregate,
+    JSON.stringify([settings.provider, settings.baseUrl, settings.model, settings.apiProtocol, settings.apiFormat]));
   const approvedPlan = recordApprovedPlanContext(input.ports, aggregate, new Set(input.tools.map(tool => tool.function.name)));
   const projectValidationReceipt = projectValidationRecoveryReceipt(aggregate);
   const compilerDecision = runtimeV2UnityCompilerDecision(aggregate);
@@ -378,6 +379,7 @@ async function performRuntimeV2ProviderRequest(
     diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
     decisionInstructionFor,
     visualMessages: visualContext.messages,
+    selectVisualMessages: visualContext.selectForHistory,
     projectHistory,
     measureMessages,
     projectMessages,

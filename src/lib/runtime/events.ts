@@ -228,6 +228,8 @@ export type RuntimeV2Event =
       readonly type: "validation.completed";
       readonly systemPermissionWaitMs?: number;
       readonly commandScope?: import("../validationContract").CommandValidationScope;
+      /** Observable facts from the successful validator. No image bytes or inferred verdicts. */
+      readonly observations?: { readonly postAction?: true; readonly rendered?: true; readonly captured?: true };
       readonly diagnostic?: import("../commandDiagnostics").CommandDiagnostic;
       readonly modelContent?: string;
       readonly run: RuntimeV2RunIdentity;

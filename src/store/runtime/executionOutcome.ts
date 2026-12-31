@@ -64,7 +64,7 @@ export function runtimeV2DirectUnityCSharpSettlement(
       retryableUnityEditorCheck(aggregate)?.result.kind !== "csharp" ||
       !latestRuntimeV2Answer(aggregate) || runtimeV2PendingGuidance(aggregate) ||
       aggregate.recovery.exhausted || hasPendingDirectExecutionWork(aggregate) ||
-      aggregate.objective.acceptanceEvidenceRequirements?.some(kind => kind === "behavioral" || kind === "interaction") ||
+      aggregate.objective.acceptanceEvidenceRequirements?.some(kind => kind && kind !== "static") ||
       deriveRuntimeV2ValidationCorrectionWindow(aggregate).active) return null;
 
   const compilation = deriveUnityCompilation(aggregate);

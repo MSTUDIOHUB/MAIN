@@ -137,6 +137,7 @@ test("browser prerequisites are recorded as unexecuted with no validation eviden
     assert.equal(receipt.failureKind, "not_executed");
     assert.equal(receipt.failureReasonCode, failureType);
     assert.deepEqual(receipt.evidence, []);
+    assert.equal(receipt.observations, undefined);
     assert.equal(runtimeV2ToolOutcomePresentation(receipt, "en").toolOutcome, "not_executed");
   }
   assert.equal(runtimeV2StructuredToolOutcome(toolName, { ok: false, failureType: "assertion_failed", navigationCompleted: true }).failureKind, "execution_failed");

@@ -157,3 +157,21 @@ export function parseBrowserInteractionEvidence(result: string): BrowserInteract
     return null;
   }
 }
+
+/** Keep the distinction between a captured frame, a rendered assertion,
+ * and a successful action that changed an asserted state. */
+export function validationObservations(toolName: string, output: unknown, captured: boolean) {
+  const ui = toolName === "browser_evaluate" || toolName === "computer_use"
+    ? parseBrowserInteractionEvidence(typeof output === "string" ? output : JSON.stringify(output)) : null;
+  const postAction = ui?.assertions.some(check => check.passed &&
+    (check.causallyLinked ?? (check.changedAfterAction && check.beforePassed === false)) &&
+    ui.actions.some(action => action.succeeded && (check.afterActionId ? action.id === check.afterActionId : ui.actions.length === 1)));
+  const rendered = ui?.assertions.some(check => check.passed && check.target &&
+    (["visible", "in_viewport", "near", "rect_changed", "window"].includes(check.kind) ||
+      (check.kind === "hidden" || check.kind === "not_window") && check.beforePassed === false));
+  return {
+    ...(captured && { captured: true as const }),
+    ...(postAction && { postAction: true as const }),
+    ...(rendered && { rendered: true as const }),
+  };
+}
