@@ -2,10 +2,13 @@
 import ComposerQueue, { type QueuedInstruction, type QueueAction } from "./ComposerQueue";
 import { resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
-import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconGuide, IconQueue, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
+import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconCode, IconStop, IconGuide, IconQueue, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
+import ComposerAddMenu from "./ComposerAddMenu";
+import type { ComposerAddAction, ComposerTaskMode } from "./ComposerAddActions";
 import ComposerEngineManual from "./ComposerEngineManual";
 import ComposerPermissions from "./ComposerPermissions";
 import ComposerReasoningMenu from "./ComposerReasoningMenu";
+import ComposerFilePicker from "./ComposerFilePicker";
 import ComposerSkillPicker, { skillPickerListId, skillPickerOptionId } from "./ComposerSkillPicker";
 import MainOnboardingPanel from "./MainOnboardingPanel";
 import OmlxSsdCacheSection from "./OmlxSsdCacheSection";
@@ -62,7 +65,7 @@ import {
   type SkillPickerCandidate,
 } from "../lib/skillPicker";
 import { decodeSkillDraft, encodeSkillDraft } from "../lib/skillMentions";
-import { VISUALIZE_COMMAND } from "../lib/visualizeCommand";
+import { getVisualizePrefix, VISUALIZE_COMMAND, withVisualizePrefix } from "../lib/visualizeCommand";
 import type { CanvasDraftRequest } from "../lib/canvasBoard";
 import { packCanvasDraftImages } from "../lib/canvasDraftImages";
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "../lib/canvasFileReference";
@@ -71,6 +74,9 @@ import { readCanvasImage } from "../lib/canvasStorage";
 import { MAX_TURN_IMAGE_PARTS } from "../lib/visualContext";
 
 export const COMPOSER_BOTTOM_EXTENSION_PX = 6;
+
+// A picker opened from + has no token in the draft to replace.
+const MENU_ANCHOR = -1;
 
 // ── ContextRing SVG Component ──────────────────────────────────────────
 
@@ -160,7 +166,6 @@ export default function Composer({
   // ── Mention (file search) state ──
   const [showMentionMenu, setShowMentionMenu] = useState(false);
   const [mentionQuery, setMentionQuery] = useState("");
-  const [mentionResults, setMentionResults] = useState<string[]>([]);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [activeSlash, setActiveSlash] = useState<ReturnType<typeof getSlashSession>>(null);
   const showSlashMenu = !!activeSlash;
@@ -170,6 +175,7 @@ export default function Composer({
   const [knowledgeSession, setKnowledgeSession] = useState(null);
   const [knowledgeReferences, setKnowledgeReferences] = useState<readonly KnowledgeReference[]>([]);
   const knowledgePickerRef = useRef(null);
+  const knowledgePopupRef = useRef<HTMLDivElement>(null);
   const knowledgeSessionEpoch = useAppStore(state => state.sessionsByWorkspace[resolveSessionWorkspaceKey(currentWorkspace)]
     ?.find(session => session.id === state.currentSessionId)?.planLifecycleEpoch ||
     (state.planLifecycle?.sessionKey === activeSessionKey ? state.planLifecycle.sessionEpoch : "draft"));
@@ -298,6 +304,10 @@ export default function Composer({
   const setIsSettingsOpen = useAppStore((s) => s.setIsSettingsOpen);
   const [encodedDraft, setEncodedDraft] = useState(storeInput || "");
   const { text: draftInput, skills: draftSkills } = useMemo(() => decodeSkillDraft(encodedDraft || ""), [encodedDraft]);
+  // Leave in-progress IME candidates in the field until the user commits them.
+  const [composingCommand, setComposingCommand] = useState(false);
+  const visualizePrefix = composingCommand ? "" : getVisualizePrefix(draftInput);
+  const editorInput = draftInput.slice(visualizePrefix.length);
   const setDraftInput = useCallback((update) => setEncodedDraft((current) => {
     const draft = decodeSkillDraft(current || "");
     return encodeSkillDraft(typeof update === "function" ? update(draft.text) : update, draft.skills);
@@ -313,6 +323,12 @@ export default function Composer({
   const [draftOwnerKey, setDraftOwnerKey] = useState(knowledgeOwnerKey);
   const skillChips = draftOwnerKey === knowledgeOwnerKey ? draftSkills : [];
   const lastSyncedStoreInput = useRef(storeInput);
+  const commitEditorInput = (body: string, skills = skillChips, prefix = visualizePrefix) => {
+    const next = encodeSkillDraft(withVisualizePrefix(prefix, body), skills);
+    lastSyncedStoreInput.current = next;
+    setEncodedDraft(next);
+    setStoreInput(next, { preserveLockedComposerIntent: true });
+  };
   const [debouncedInput, setDebouncedInput] = useState(draftInput);
   const mainIntentShortcuts = useMemo(
     () => getMainIntentShortcuts(language === "en" ? "en" : "zh", { mainModeKey: "main_mode" }),
@@ -338,15 +354,6 @@ export default function Composer({
   const mainIntentHint = language === "en"
     ? "Use natural language for direct execution; shortcuts are optional."
     : "直接用自然语言下达执行任务；快捷入口是可选的。";
-  const mentionSearchLabel = mentionQuery
-    ? (language === "en" ? `Search: ${mentionQuery}` : `搜索：${mentionQuery}`)
-    : (language === "en" ? "Type to search files..." : "输入关键词搜索文件...");
-  const filesLoadingLabel = language === "en" ? "Loading..." : "加载中...";
-  const fileCountLabel = language === "en" ? `${allFiles.length} files` : `${allFiles.length} 文件`;
-  const noWorkspaceLabel = language === "en" ? "Select a workspace first" : "请先选择工作区";
-  const noMatchLabel = mentionQuery
-    ? (language === "en" ? "No matching files" : "无匹配文件")
-    : (language === "en" ? "Start typing to search..." : "开始输入以搜索...");
   const mentionHintUpDown = language === "en" ? "↑↓ Navigate" : "↑↓ 导航";
   const mentionHintEnter = language === "en" ? "↵ Select" : "↵ 选择";
   const mentionHintEsc = language === "en" ? "Esc Close" : "Esc 关闭";
@@ -368,7 +375,7 @@ export default function Composer({
     ? "You can change the subagent setting after this run stops."
     : "本轮执行结束后可以更改子智能体设置。";
   const hasDraftPayload =
-    draftInput.trim().length > 0 ||
+    editorInput.trim().length > 0 ||
     skillChips.length > 0 ||
     selectedCommand !== null ||
     knowledgeReferences.length > 0 ||
@@ -402,7 +409,7 @@ export default function Composer({
   );
   const guidanceEligible = Boolean(
     composerGuidanceAvailable &&
-    draftInput.trim() &&
+    editorInput.trim() &&
     !hasGuidanceUnsupportedPayload &&
     !draftHasExplicitTurnIntent &&
     !activeGuidance &&
@@ -605,12 +612,13 @@ export default function Composer({
   const suggestedComposerIntentIsOutputStyle = suggestedComposerIntent
     ? getIntentPolicy(suggestedComposerIntent).uiCategory === "output_style"
     : false;
-  const lockedComposerIntentLabel = lockedComposerIntent
-    ? getRunIntentLabel(lockedComposerIntent, language === "en" ? "en" : "zh")
-    : null;
+  const taskMode = lockedComposerIntent === "respond" ? "chat"
+    : lockedComposerIntent === "execute" || lockedComposerIntent === "plan" ? lockedComposerIntent : undefined;
+  const lockedComposerIntentLabel = taskMode === "chat" ? (language === "en" ? "Chat" : "对话")
+    : lockedComposerIntent ? getRunIntentLabel(lockedComposerIntent, language === "en" ? "en" : "zh") : null;
   const composerModeChips = [
     lockedComposerIntentLabel && {
-      id: lockedComposerIntent,
+      id: taskMode ?? lockedComposerIntent,
       label: lockedComposerIntentLabel,
       remove: () => setLockedComposerIntent(null),
     },
@@ -620,6 +628,11 @@ export default function Composer({
         ? (language === "en" ? "Ask" : "询问")
         : (language === "en" ? "Rules" : "规则"),
       remove: () => setLockedComposerCommand(null),
+    },
+    visualizePrefix && {
+      id: "visualize",
+      label: language === "en" ? "Visualize" : "可视化",
+      remove: () => commitEditorInput(editorInput, skillChips, ""),
     },
   ].filter(Boolean);
   // Debounce input for token estimation (300ms)
@@ -951,8 +964,6 @@ export default function Composer({
 
   useEffect(() => {
     setAllFiles([]);
-    setMentionResults([]);
-    setHighlightedIndex(0);
     setIsFilesLoading(false);
     mentionLoadRequestIdRef.current += 1;
   }, [currentWorkspace, workspaceContentVersion]);
@@ -962,13 +973,11 @@ export default function Composer({
     void ensureWorkspaceFilesLoaded();
   }, [ensureWorkspaceFilesLoaded, showMentionMenu]);
 
-  // ── Fuzzy filter whenever query or allFiles change ──
-  useEffect(() => {
-    if (!showMentionMenu) return;
-    const filtered = fuzzyFilterFiles(allFiles, mentionQuery, 20);
-    setMentionResults(filtered);
-    setHighlightedIndex(0);
-  }, [mentionQuery, allFiles, showMentionMenu]);
+  const { items: mentionResults, matchCount } = useMemo(
+    () => showMentionMenu ? fuzzyFilterFiles(allFiles, mentionQuery) : { items: [], matchCount: 0 },
+    [allFiles, mentionQuery, showMentionMenu],
+  );
+  useLayoutEffect(() => { setHighlightedIndex(0); }, [mentionResults]);
 
   const filteredSlashItems = useMemo(() => {
     const normalizedQuery = slashQuery.trim().toLowerCase();
@@ -983,7 +992,7 @@ export default function Composer({
     });
   }, [language, mainIntentShortcuts, slashQuery]);
 
-  const prefixSlash = !!activeSlash && !draftInput.slice(0, activeSlash.anchor).trim();
+  const prefixSlash = !visualizePrefix && !!activeSlash && !editorInput.slice(0, activeSlash.anchor).trim();
   const projectInitSlashItems = useMemo(() => {
     const commands = [
       {
@@ -1123,7 +1132,11 @@ export default function Composer({
     setHighlightedSkillIndex(0);
   }, []);
 
-  useEffect(() => { closeSkillMenu(); }, [knowledgeOwnerKey, closeSkillMenu]);
+  useEffect(() => {
+    closeSkillMenu();
+    closeMentionMenu();
+    closeSlashMenu();
+  }, [knowledgeOwnerKey, closeSkillMenu, closeMentionMenu, closeSlashMenu]);
 
   const isCurrentSkillOwner = useCallback((owner) => {
     const state = useAppStore.getState();
@@ -1169,6 +1182,9 @@ export default function Composer({
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
       const target = e.target as Node;
+      if (knowledgePopupRef.current && !knowledgePopupRef.current.contains(target) && target !== textareaRef.current) {
+        setKnowledgeSession(null);
+      }
       if (mentionDropRef.current && !mentionDropRef.current.contains(target)) {
         closeMentionMenu();
       }
@@ -1503,23 +1519,16 @@ export default function Composer({
   const handleSelectSlashItem = (entry) => {
     if (!activeSlash || !entry || entry.disabled) return;
     const slashAnchor = activeSlash.anchor;
-    let nextInput = removeSlashSessionToken(draftInput, slashAnchor, slashQuery);
-    let caret = slashAnchor;
-    if (entry.optionId === "visualize") {
-      // Keep this prefix in the editable request, including queued and restored drafts.
-      const suffix = nextInput.slice(slashAnchor);
-      const prefix = entry.command + (/^\s/.test(suffix) ? "" : " ");
-      nextInput = nextInput.slice(0, slashAnchor) + prefix + suffix;
-      caret += entry.command.length + 1;
-    } else if (entry.kind === "workspace_command") {
-      setLockedComposerCommand(entry.optionId === "rules" ? "rules" : "grill");
-    } else {
+    const nextInput = removeSlashSessionToken(editorInput, slashAnchor, slashQuery);
+    const visualize = entry.optionId === "visualize";
+    if (entry.kind !== "workspace_command") {
       setLockedComposerIntent(entry.item.intent);
+    } else if (!visualize) {
+      setLockedComposerCommand(entry.optionId === "rules" ? "rules" : "grill");
     }
     closeSlashMenu();
-    slashSelectionCaretRef.current = caret;
-    setDraftInput(nextInput);
-    setStoreInput(encodeSkillDraft(nextInput, skillChips), { preserveLockedComposerIntent: true });
+    slashSelectionCaretRef.current = visualize ? 0 : slashAnchor;
+    commitEditorInput(nextInput, skillChips, visualize ? entry.command : visualizePrefix);
   };
 
   const handleOpenToolbarPanel = () => {
@@ -1531,6 +1540,42 @@ export default function Composer({
     setShowMainOnboarding(false);
     setShowReasoningMenu(false);
     setIsUsagePinned(false);
+  };
+
+  const openSkillPicker = (session: { anchor: number; query: string }) => {
+    if (!skillMenuOpenRef.current) {
+      setSkillCandidates([]);
+      setIsSkillsLoading(true);
+      setSkillPickerError(false);
+    }
+    skillMenuOpenRef.current = true;
+    setSkillSession(session);
+    setShowSkillMenu(true);
+    closeMentionMenu();
+    closeSlashMenu();
+  };
+
+  const selectTaskMode = (mode?: ComposerTaskMode) => {
+    setDismissedSuggestedIntentKey(null);
+    setLockedComposerIntent(mode === "chat" ? "respond" : mode ?? null);
+    if (selectedCommand && (mode === "chat" || mode === "execute")) setLockedComposerCommand(null);
+    textareaRef.current?.focus();
+  };
+
+  const handleAddAction = (action: Exclude<ComposerAddAction, "mode">) => {
+    const session = { anchor: MENU_ANCHOR, query: "" };
+    switch (action) {
+      case "attach": void handleAttachButtonClick(); break;
+      case "skill": {
+        const field = textareaRef.current;
+        const typed = field && field.selectionStart === field.selectionEnd && getSkillPickerSession(field.value, field.selectionStart);
+        openSkillPicker(typed || session);
+        if (typed) field.focus();
+        break;
+      }
+      case "file": setShowMentionMenu(true); break;
+      case "knowledge": setKnowledgeSession(session); break;
+    }
   };
 
   const handleToggleSubagentPreference = useCallback(() => {
@@ -1600,15 +1645,7 @@ export default function Composer({
       setAttachmentNotice(language === "en" ? "Open a project to write AGENTS.md rules." : "请先打开项目，再编写 AGENTS.md 规则。");
       return;
     }
-    const hasPayload =
-      textToSend.trim().length > 0 ||
-      commandToConsume !== null ||
-      knowledgeToSend.length > 0 ||
-      contextMentions.length > 0 ||
-      attachedFiles.length > 0 ||
-      imagesToSend.length > 0;
-
-    if (!hasPayload || submitPendingRef.current || draftOwnerKey !== knowledgeOwnerKey) {
+    if (!hasDraftPayload || submitPendingRef.current || draftOwnerKey !== knowledgeOwnerKey) {
       return;
     }
     submitPendingRef.current = true;
@@ -1640,22 +1677,24 @@ export default function Composer({
           state.sessionsByWorkspace[scope]?.some((session) => session.id === state.currentSessionId && session.planLifecycleEpoch === acceptedWorkspace.sessionEpoch);
       };
       const submittedReferences = new Set(skillChips.map(({ reference }) => reference));
-      const discardSubmittedSkills = (current: string) => {
-        if (current === encodedDraft) return "";
+      const discardSubmittedDraft = (current: string) => {
+        // The first session can rehydrate the last picker edit before its
+        // receipt arrives. Both snapshots belong to the accepted draft.
+        if (current === encodedDraft || (sessionAtSubmit === null && acceptedWorkspace && current === storeInputAtSubmit)) return "";
         if (!submittedReferences.size) return current;
         const draft = decodeSkillDraft(current);
         return encodeSkillDraft(draft.text === draftInput ? "" : draft.text,
           draft.skills.filter(({ reference }) => !submittedReferences.has(reference)));
       };
       setEncodedDraft((current) => {
-        return canCleanDraft(useAppStore.getState()) ? discardSubmittedSkills(current) : current;
+        return canCleanDraft(useAppStore.getState()) ? discardSubmittedDraft(current) : current;
       });
       setKnowledgeReferences(current => knowledgeOwnerRef.current === knowledgeOwnerToSend &&
         JSON.stringify(current) === JSON.stringify(knowledgeToSend) ? [] : current);
 
       const latestState = useAppStore.getState();
       if (canCleanDraft(latestState) && latestState.input) {
-        const nextStoreInput = latestState.input === storeInputAtSubmit ? "" : discardSubmittedSkills(latestState.input);
+        const nextStoreInput = latestState.input === storeInputAtSubmit ? "" : discardSubmittedDraft(latestState.input);
         if (nextStoreInput !== latestState.input) {
           lastSyncedStoreInput.current = nextStoreInput;
           setStoreInput(nextStoreInput, { preserveLockedComposerIntent: true });
@@ -1706,7 +1745,7 @@ export default function Composer({
       submitPendingRef.current = false;
       setIsSubmitPending(false);
     }
-  }, [activeSessionKey, attachedFiles, closeSlashMenu, closeSkillMenu, contextMentions, currentWorkspace, draftInput, draftOwnerKey, encodedDraft, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, onSendMessage, pendingImages, preferSubagents, selectedCommand, setLockedComposerCommand, setLockedComposerIntent, setStoreInput, skillChips]);
+  }, [activeSessionKey, attachedFiles, closeSlashMenu, closeSkillMenu, contextMentions, currentWorkspace, draftInput, draftOwnerKey, encodedDraft, hasDraftPayload, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, onSendMessage, pendingImages, preferSubagents, selectedCommand, setLockedComposerCommand, setLockedComposerIntent, setStoreInput, skillChips]);
 
   const handleGuideCurrentRun = useCallback(async () => {
     const guidanceText = draftInput.trim();
@@ -1750,7 +1789,7 @@ export default function Composer({
 
   useLayoutEffect(() => {
     resizeTextarea();
-  }, [activeDiffTask, draftInput, resizeTextarea, resolvedComposerFontSize]);
+  }, [activeDiffTask, editorInput, resizeTextarea, resolvedComposerFontSize]);
 
   useEffect(() => {
     const shell = composerShellRef.current;
@@ -1774,26 +1813,19 @@ export default function Composer({
   }, [composerShellRef, resizeTextarea]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const value = e.target.value;
-    setDraftInput(value);
-
-    const cursorPos = e.target.selectionStart ?? value.length;
+    const raw = withVisualizePrefix(visualizePrefix, e.target.value);
+    setDraftInput(raw);
+    const value = raw.slice(getVisualizePrefix(raw).length);
+    const hiddenLength = e.target.value.length - value.length;
+    const cursorPos = Math.max(0, e.target.selectionStart - hiddenLength);
+    if (hiddenLength && !isComposingRef.current) slashSelectionCaretRef.current = cursorPos;
     const nextKnowledgeSession = getKnowledgePickerSession(value, cursorPos);
     setKnowledgeSession(nextKnowledgeSession);
     if (nextKnowledgeSession) { closeMentionMenu(); closeSlashMenu(); closeSkillMenu(); return; }
     const textBeforeCursor = value.slice(0, cursorPos);
     const nextSkillSession = getSkillPickerSession(value, cursorPos);
     if (nextSkillSession) {
-      if (!skillMenuOpenRef.current) {
-        setSkillCandidates([]);
-        setIsSkillsLoading(true);
-        setSkillPickerError(false);
-      }
-      skillMenuOpenRef.current = true;
-      setSkillSession(nextSkillSession);
-      setShowSkillMenu(true);
-      closeMentionMenu();
-      closeSlashMenu();
+      openSkillPicker(nextSkillSession);
       return;
     }
     if (showSkillMenu) closeSkillMenu();
@@ -1841,19 +1873,14 @@ export default function Composer({
       !visibleSkillItems.some((item) => item.id === candidate.id && item.reference === candidate.reference)) return;
 
     const cursor = textarea.selectionStart;
-    if (cursor !== textarea.selectionEnd) return;
-    const currentSession = getSkillPickerSession(textarea.value, cursor);
-    if (!currentSession || !skillSession || currentSession.anchor !== skillSession.anchor || currentSession.query !== skillSession.query) {
-      closeSkillMenu();
-      return;
-    }
-    const selection = removeSkillPickerToken(textarea.value, cursor, currentSession);
-    if (!selection) return;
+    if (!skillSession) return;
+    const selection = skillSession.anchor === MENU_ANCHOR
+      ? { value: textarea.value, cursor }
+      : cursor === textarea.selectionEnd && removeSkillPickerToken(textarea.value, cursor, skillSession);
+    if (!selection) return closeSkillMenu();
     const selectedSkills = skillChips.some(({ reference }) => reference === candidate.reference)
       ? skillChips : [...skillChips, { reference: candidate.reference, name: candidate.name }];
-    const next = encodeSkillDraft(selection.value, selectedSkills);
-    setEncodedDraft(next);
-    setStoreInput(next, { preserveLockedComposerIntent: true });
+    commitEditorInput(selection.value, selectedSkills);
     closeSkillMenu();
     textarea.focus();
     requestAnimationFrame(() => {
@@ -1862,9 +1889,7 @@ export default function Composer({
   };
 
   const removeSkillChip = (reference: string) => {
-    const next = encodeSkillDraft(draftInput, skillChips.filter((skill) => skill.reference !== reference));
-    setEncodedDraft(next);
-    setStoreInput(next, { preserveLockedComposerIntent: true });
+    commitEditorInput(editorInput, skillChips.filter((skill) => skill.reference !== reference));
     textareaRef.current?.focus();
   };
 
@@ -1902,12 +1927,11 @@ export default function Composer({
     // Remove the "@query" text from the input
     const anchor = mentionAnchorRef.current;
     if (anchor >= 0) {
-      const cursorPos = textareaRef.current?.selectionStart ?? draftInput.length;
-      const before = draftInput.slice(0, anchor);
-      const after = draftInput.slice(cursorPos);
+      const cursorPos = textareaRef.current?.selectionStart ?? editorInput.length;
+      const before = editorInput.slice(0, anchor);
+      const after = editorInput.slice(cursorPos);
       const nextValue = before + after;
-      setDraftInput(nextValue);
-      setStoreInput(encodeSkillDraft(nextValue, skillChips), { preserveLockedComposerIntent: true });
+      commitEditorInput(nextValue);
 
       // Move cursor to end of insertion point
       requestAnimationFrame(() => {
@@ -1968,7 +1992,7 @@ export default function Composer({
     if (showMentionMenu) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setHighlightedIndex(prev => Math.min(prev + 1, mentionResults.length - 1));
+        setHighlightedIndex(prev => Math.min(prev + 1, Math.max(0, mentionResults.length - 1)));
         return;
       }
       if (e.key === "ArrowUp") {
@@ -2006,7 +2030,7 @@ export default function Composer({
         if (visibleSlashItems.length > 0 && highlightedSlashIndex < visibleSlashItems.length) {
           const slashItem = visibleSlashItems[highlightedSlashIndex];
           handleSelectSlashItem(slashItem);
-        } else if (e.key === "Enter" && !e.altKey && draftInput.trim().startsWith("/")) {
+        } else if (e.key === "Enter" && !e.altKey && editorInput.trim().startsWith("/")) {
           handleSubmitComposerMessage();
         }
         return;
@@ -2028,6 +2052,19 @@ export default function Composer({
       handleSubmitComposerMessage();
     }
   };
+
+  const pickerSearch = (label: string, query: string, onQuery: (query: string) => void) => (
+    <input type="search" autoFocus autoComplete="off" placeholder={label} aria-label={label}
+      className="min-w-0 flex-1 bg-transparent text-xs font-normal text-[var(--surface-text)] outline-none"
+      value={query} onChange={e => onQuery(e.currentTarget.value)}
+      onKeyDown={e => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (["Escape", "ArrowUp", "ArrowDown", "Enter"].includes(e.key)) {
+          handleKeyDown(e);
+          if (e.key === "Escape") textareaRef.current?.focus();
+        }
+      }} />
+  );
 
   // ── Helper: extract display name from path ──
   const displayName = (path: any) => normalizeAttachedFile(path).displayName || String(path).split("/").pop() || String(path);
@@ -2061,7 +2098,7 @@ export default function Composer({
         />
       )}
       <div
-        className={`absolute chat-overlay-inset ${showUsageTooltip || showSlashMenu ? "z-50" : "z-20 has-[.composer-permissions-panel,.composer-reasoning-panel]:z-50"} pointer-events-none flex justify-center`}
+        className={`absolute chat-overlay-inset ${showUsageTooltip || showSlashMenu || showMentionMenu ? "z-50" : "z-20 has-[.composer-permissions-panel,.composer-reasoning-panel]:z-50"} pointer-events-none flex justify-center`}
         style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem - ${COMPOSER_BOTTOM_EXTENSION_PX}px)` }}
       >
         <div
@@ -2192,9 +2229,13 @@ export default function Composer({
           {contextMentions.length > 0 && (
             <div className={`flex flex-wrap gap-2 px-4 ${attachedFiles.length > 0 ? 'pt-2' : 'pt-3'}`}>
               {contextMentions.map((mention: string) => (
-                <div key={mention} className="flex items-center gap-1.5 bg-[#000000] border border-[#27272a] text-[#e4e4e7] text-[11px] font-mono px-2 py-1 rounded-md">
-                  <IconAt className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} /> {displayName(mention)}
-                  <button onClick={() => handleRemoveMention(mention)} className="text-[#a1a1aa] hover:text-white ml-1"><IconClose className="w-3 h-3" /></button>
+                <div key={mention} title={mention} className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-[var(--surface-border)] bg-[var(--surface-1)] px-2 py-1 font-mono text-[11px] text-[var(--surface-text)]">
+                  <IconAt className="size-3.5 text-[var(--accent)]" aria-hidden="true" />
+                  <span className="truncate">{displayName(mention)}</span>
+                  <button type="button" aria-label={language === "en" ? `Remove ${mention}` : `移除 ${mention}`}
+                    onClick={() => handleRemoveMention(mention)} className="ml-1 shrink-0 text-[var(--surface-text-muted)] hover:text-[var(--surface-text-strong)]">
+                    <IconClose className="size-3" aria-hidden="true" />
+                  </button>
                 </div>
               ))}
             </div>
@@ -2263,17 +2304,17 @@ export default function Composer({
               style={{ fontSize: `${resolvedComposerFontSize}px` }}
               rows={activeDiffTask ? 1 : 2}
               placeholder={composerPlaceholder}
-              value={draftInput}
+              value={editorInput}
               onChange={handleInputChange}
               onKeyDown={handleKeyDown}
               onSelect={(event) => {
-                if (knowledgeSession) {
+                if (knowledgeSession && knowledgeSession.anchor !== MENU_ANCHOR) {
                   const textarea = event.currentTarget;
                   const current = getKnowledgePickerSession(textarea.value, textarea.selectionStart);
                   if (!current || textarea.selectionStart !== textarea.selectionEnd || current.anchor !== knowledgeSession.anchor) setKnowledgeSession(null);
                   else setKnowledgeSession(current);
                 }
-                if (!showSkillMenu) return;
+                if (!showSkillMenu || skillSession?.anchor === MENU_ANCHOR) return;
                 const textarea = event.currentTarget;
                 const session = getSkillPickerSession(textarea.value, textarea.selectionStart);
                 if (!session || textarea.selectionStart !== textarea.selectionEnd || session.anchor !== skillSession?.anchor) closeSkillMenu();
@@ -2281,23 +2322,29 @@ export default function Composer({
               }}
               onCompositionStart={() => {
                 isComposingRef.current = true;
+                setComposingCommand(!visualizePrefix);
               }}
               onCompositionEnd={() => {
                 isComposingRef.current = false;
+                setComposingCommand(false);
                 compositionEndedAtRef.current = Date.now();
               }}
               onPaste={handlePaste}
             />
 
             <KnowledgePicker ref={knowledgePickerRef} session={knowledgeSession} ownerKey={knowledgeOwnerKey} selected={knowledgeReferences} language={language === "en" ? "en" : "zh"}
+              popupRef={knowledgePopupRef}
+              search={knowledgeSession?.anchor === MENU_ANCHOR && pickerSearch(language === "en" ? "Search knowledge" : "搜索知识库", knowledgeSession.query,
+                query => setKnowledgeSession({ ...knowledgeSession, query }))}
               onClose={() => setKnowledgeSession(null)} onComplete={(references, session) => {
                 const textarea = textareaRef.current;
-                if (!textarea || isComposingRef.current || Date.now() - compositionEndedAtRef.current < 140 || textarea.selectionStart !== textarea.selectionEnd) return;
-                const applied = applyKnowledgePickerSelection(textarea.value, textarea.selectionStart, session);
+                if (!textarea || isComposingRef.current || Date.now() - compositionEndedAtRef.current < 140) return;
+                const applied = session.anchor === MENU_ANCHOR
+                  ? { value: textarea.value, cursor: textarea.selectionStart }
+                  : textarea.selectionStart === textarea.selectionEnd && applyKnowledgePickerSelection(textarea.value, textarea.selectionStart, session);
                 if (!applied) { setKnowledgeSession(null); return; }
                 setKnowledgeReferences(references);
-                setDraftInput(applied.value);
-                setStoreInput(encodeSkillDraft(applied.value, skillChips), { preserveLockedComposerIntent: true });
+                commitEditorInput(applied.value);
                 setKnowledgeSession(null);
                 textarea.focus();
                 requestAnimationFrame(() => { if (textareaRef.current === textarea && textarea.value === applied.value) textarea.selectionStart = textarea.selectionEnd = applied.cursor; });
@@ -2306,6 +2353,8 @@ export default function Composer({
             {showSkillMenu && (
               <ComposerSkillPicker
                 popupRef={skillMenuRef}
+                search={skillSession?.anchor === MENU_ANCHOR && pickerSearch(language === "en" ? "Search skills" : "搜索技能", skillQuery,
+                  query => setSkillSession({ ...skillSession, query }))}
                 language={language === "en" ? "en" : "zh"}
                 query={skillQuery}
                 items={visibleSkillItems}
@@ -2322,59 +2371,22 @@ export default function Composer({
               />
             )}
 
-            {/* ── @ Mention dropdown ── */}
             {showMentionMenu && (
-              <div
-                ref={mentionDropRef}
-                className="absolute left-4 bottom-full mb-1 w-80 bg-[#09090b] border border-[#27272a] rounded-lg overflow-hidden z-50 flex flex-col"
-              >
-                {/* Search header */}
-                <div className="p-2 border-b border-[#27272a] flex items-center gap-2 text-[#e4e4e7] bg-[#000000]">
-                  <IconSearch className="w-3 h-3 text-[#a1a1aa]" />
-                  <span className="text-[11px] text-[#a1a1aa] truncate">
-                    {mentionSearchLabel}
-                  </span>
-                  {isFilesLoading && (
-                    <span className="text-[10px] text-[#71717a] ml-auto">{filesLoadingLabel}</span>
-                  )}
-                  {!isFilesLoading && (
-                    <span className="text-[10px] text-[#52525b] ml-auto">{fileCountLabel}</span>
-                  )}
-                </div>
-
-                {/* File list */}
-                <div className="max-h-52 overflow-y-auto">
-                  {!currentWorkspace ? (
-                    <div className="px-3 py-3 text-[11px] text-[#a1a1aa] text-center">{noWorkspaceLabel}</div>
-                  ) : mentionResults.length === 0 ? (
-                    <div className="px-3 py-3 text-[11px] text-[#a1a1aa] text-center">
-                      {noMatchLabel}
-                    </div>
-                  ) : (
-                    mentionResults.map((relPath: string, idx: number) => (
-                      <button
-                        key={relPath}
-                        onClick={() => handleSelectMention(relPath)}
-                        className={`w-full flex items-center gap-2 px-3 py-2 text-xs transition-colors ${
-                          idx === highlightedIndex
-                            ? "bg-[#18181b] text-white"
-                            : "text-[#e4e4e7] hover:bg-[#18181b]"
-                        }`}
-                      >
-                        <IconFile className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-                        <span className="font-mono truncate">{relPath}</span>
-                      </button>
-                    ))
-                  )}
-                </div>
-
-                {/* Keyboard hint */}
-                <div className="px-3 py-1.5 border-t border-[#27272a] flex items-center gap-3 text-[10px] text-[#52525b]">
-                  <span>{mentionHintUpDown}</span>
-                  <span>{mentionHintEnter}</span>
-                  <span>{mentionHintEsc}</span>
-                </div>
-              </div>
+              <ComposerFilePicker
+                popupRef={mentionDropRef}
+                search={mentionAnchorRef.current === MENU_ANCHOR && pickerSearch(
+                  language === "en" ? "Search project files" : "搜索项目文件", mentionQuery, setMentionQuery,
+                )}
+                language={language === "en" ? "en" : "zh"}
+                query={mentionQuery}
+                items={mentionResults}
+                matchCount={matchCount}
+                highlighted={highlightedIndex}
+                loading={isFilesLoading}
+                hasWorkspace={!!currentWorkspace}
+                onHighlight={setHighlightedIndex}
+                onSelect={handleSelectMention}
+              />
             )}
 
             {showSlashMenu && (
@@ -2583,13 +2595,9 @@ export default function Composer({
 
               <div className="composer-toolbar-divider h-4 w-px mx-1"></div>
 
-              <button
-                onClick={handleAttachButtonClick}
-                className="panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150"
-                title={language === "en" ? "Attach file" : "附加文件"}
-              >
-                <IconPlus className="w-4 h-4" />
-              </button>
+              <ComposerAddMenu key={knowledgeOwnerKey} zh={language !== "en"} project={!isChatComposer}
+                mode={taskMode} onMode={selectTaskMode}
+                onOpen={handleOpenToolbarPanel} onChoose={handleAddAction} />
 
               {!isCloudProfile && (
                 <div
@@ -2752,13 +2760,13 @@ export default function Composer({
                     remove();
                     textareaRef.current?.focus();
                   }}
-                  className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] px-2 text-[9px] font-semibold leading-none outline-offset-2 transition-colors hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                  className="composer-mode inline-flex h-7 items-center whitespace-nowrap rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] outline-offset-2 transition-colors hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                   style={{ color: `color-mix(in srgb, var(${isLightTheme ? "--accent-hover" : "--accent-light"}) 65%, var(--surface-text-strong))` }}
                   aria-label={language === "en" ? `Remove ${label}` : `移除${label}`}
                   title={language === "en" ? `Remove ${label}` : `移除${label}`}
                 >
                   {label}
-                  <IconClose className="h-2.5 w-2.5" aria-hidden="true" />
+                  <IconClose className="icon" aria-hidden="true" />
                 </button>
               ))}
 

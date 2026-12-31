@@ -40,9 +40,9 @@ test("legal capability-free Plan semantics reach the production read-only runner
   const mocks = new Map([
     ["./streaming", { resolveJsonObjectOutputOptions: () => ({}), streamChatCompletion: async () => ({ content: JSON.stringify({ semantic }), finishReason: "stop", toolCalls: [] }) }],
     ["../lib/runtimeContextBudget", { resolveRuntimeContextBudget: async () => null }],
-    ["./runtimeV2/planRunner", { runSubmitRuntimeV2Plan: async () => { planDispatches += 1; return { retainedPlan: true }; } }],
-    ["./runtimeV2/executeRunner", { runSubmitRuntimeV2Execute: async () => { throw new Error("discussion must not dispatch Execute"); } }],
-    ["./runtimeV2/goalProductionRunner", { runSubmitRuntimeV2Goal: async () => { throw new Error("discussion must not dispatch Goal"); } }],
+    ["./runtime/planRunner", { runSubmitRuntimeV2Plan: async () => { planDispatches += 1; return { retainedPlan: true }; } }],
+    ["./runtime/executeRunner", { runSubmitRuntimeV2Execute: async () => { throw new Error("discussion must not dispatch Execute"); } }],
+    ["./runtime/goalProductionRunner", { runSubmitRuntimeV2Goal: async () => { throw new Error("discussion must not dispatch Goal"); } }],
     ["./checkpointPort", {
       getRuntimeV2Checkpoint: () => null,
       createRuntimeV2CheckpointPort: () => ({ load: async () => null, append: async ({ event }) => {

@@ -1,23 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import ts from "typescript";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 let catalogInput;
 let snapshot = { entries: [] };
-const source = ts.transpileModule(fs.readFileSync("src/lib/skillPicker.ts", "utf8"), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText;
-const module = { exports: {} };
-new Function("exports", "module", "require", source)(module.exports, module, (name) => {
-  if (name === "./agentSkills") return {
+const picker = createTsModuleLoader({
+  "./agentSkills": {
     loadSkillCatalog: async (input) => { catalogInput = input; return snapshot; },
     skillReference: (_snapshot, id) => `s:${id.padEnd(8, "0")}`,
-  };
-  throw new Error(`Unexpected import ${name}`);
-});
-const picker = module.exports;
+  },
+})("src/lib/skillPicker.ts");
 const { decodeSkillDraft, displaySkillMentions, encodeSkillDraft } = createTsModuleLoader()("src/lib/skillMentions.ts");
 const entry = (id, name, rest = {}) => ({ id, name, description: "Inspect changes", source: "personal", platformSource: "codex", entryPath: `/skills/${id}/SKILL.md`, allowImplicitInvocation: true, ...rest });
 

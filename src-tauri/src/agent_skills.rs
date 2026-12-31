@@ -392,6 +392,27 @@ fn safe_resource_path(base: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub(crate) fn is_admitted_skill_base(candidate: &Path) -> bool {
+    let Ok(canonical_candidate) = candidate.canonicalize() else {
+        return false;
+    };
+    if !canonical_candidate.is_dir() || canonical_candidate != candidate {
+        return false;
+    }
+    let Ok(registry) = admitted_entries().lock() else {
+        return false;
+    };
+    registry.iter().any(|(entry_path, base_path)| {
+        let Ok(canonical_base) = base_path.canonicalize() else {
+            return false;
+        };
+        canonical_base == canonical_candidate
+            && entry_path.is_file()
+            && entry_path.parent() == Some(base_path.as_path())
+            && entry_path.canonicalize().ok().as_deref() == Some(entry_path.as_path())
+    })
+}
+
 #[tauri::command]
 pub(crate) fn read_agent_skill_resource(
     entry_path: String,
@@ -602,5 +623,26 @@ mod tests {
         let entries = discover_at(&home, Some(&workspace));
         assert_eq!(entries.len(), 1);
         assert!(entries[0].entry_path.ends_with("custom-review/SKILL.md"));
+    }
+
+    #[test]
+    fn admitted_skill_base_matches_only_discovered_skill_bases() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let skill_dir = home.join(".codex/skills/my-skill");
+        let other_dir = root.path().join("unregistered");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "# Skill\n").unwrap();
+
+        let entries = discover_at(&home, None);
+        assert_eq!(entries.len(), 1);
+        admit_skill_resources(&entries).unwrap();
+
+        let canonical_skill = skill_dir.canonicalize().unwrap();
+        let canonical_other = other_dir.canonicalize().unwrap();
+        assert!(is_admitted_skill_base(&canonical_skill));
+        assert!(!is_admitted_skill_base(&canonical_other));
+        assert!(!is_admitted_skill_base(&skill_dir.join("scripts")));
     }
 }

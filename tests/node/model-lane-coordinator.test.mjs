@@ -1274,7 +1274,7 @@ test("a warm lane admits an optionalOverlap subagent even when the parent buffer
 
 test("executionProviderStream marks first token on completed prompt_progress without logging first_model_progress early", () => {
   const { createRuntimeV2WireCallbacks, isPromptPrefillComplete } = loadTs(
-    path.join(workspaceRoot, "src/store/runtimeV2/executionProviderStream.ts"),
+    path.join(workspaceRoot, "src/store/runtime/executionProviderStream.ts"),
   );
   assert.equal(isPromptPrefillComplete({ processedTokens: 50, totalTokens: 100 }), false);
   assert.equal(isPromptPrefillComplete({ processedTokens: 100, totalTokens: 100 }), true);
@@ -1429,4 +1429,62 @@ test("automatic reads stop when memory no longer permits the reserved parent slo
   pressureFixture({ available: 30, configured: 3, level: "critical" });
   await assert.rejects(lanes.acquireModelLane({ agentKind: "subagent", config: localConfig(3),
     subagentId: "a", parentRunId: "run", optionalOverlap: "reserved" }), /memory_pressure_critical/);
+});
+
+test("healthy repeated memory samples are suppressed until state transition or periodic summary", async t => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const gib = 1024 ** 3;
+  const fixture = pressureFixture({ available: 28, configured: 8, level: "normal" });
+  const events = [];
+  const parentLease = await lanes.acquireModelLane({
+    config: localConfig(8),
+    contextLimit: 131_072,
+    requestTokenBudget: 10_000,
+    agentKind: "parent",
+    parentRunId: "run",
+    onDebugEvent: (event, data) => events.push({ event, data }),
+  });
+  parentLease.markFirstToken();
+
+  // First admission probe logs, then 9 consecutive healthy overlap/admission probes within <30s stay silent.
+  const childLease = await lanes.acquireModelLane({
+    config: localConfig(8),
+    contextLimit: 131_072,
+    requestTokenBudget: 10_000,
+    agentKind: "subagent",
+    subagentId: "c1",
+    parentRunId: "run",
+    optionalOverlap: true,
+    onDebugEvent: (event, data) => events.push({ event, data }),
+  });
+  for (let i = 0; i < 9; i++) {
+    fixture.state.now += 2_000;
+    assert.equal(await lanes.sampleModelLaneMemoryForTests(parentLease.laneKey, 10_000), true);
+  }
+  const healthySamplesBeforeTransition = events.filter(e => e.event === "memory_pressure_sample");
+  // D-4: Only initial admission logs; all 10 healthy overlap samples remain suppressed until threshold/transition.
+  assert.equal(healthySamplesBeforeTransition.length, 1);
+
+  // Pressure transition immediately logs with suppressedHealthySamples summary.
+  fixture.state.level = "warning";
+  fixture.state.available = 8;
+  fixture.state.now += 2_000;
+  assert.equal(await lanes.sampleModelLaneMemoryForTests(parentLease.laneKey, 10_000), false);
+  const warningSample = events.filter(e => e.event === "memory_pressure_sample").at(-1);
+  assert.equal(warningSample.data.pressureLevel, "warning");
+  assert.equal(warningSample.data.action, "hold");
+  assert.equal(warningSample.data.suppressedHealthySamples, 9);
+  assert.equal(warningSample.data.suppressedMinAvailableBytes, 28 * gib);
+
+  // Recovery back to normal also logs immediately.
+  fixture.state.level = "normal";
+  fixture.state.available = 28;
+  fixture.state.now += 2_000;
+  assert.equal(await lanes.sampleModelLaneMemoryForTests(parentLease.laneKey, 10_000), true);
+  const recoveredSample = events.filter(e => e.event === "memory_pressure_sample").at(-1);
+  assert.equal(recoveredSample.data.pressureLevel, "normal");
+  assert.equal(recoveredSample.data.action, "sample");
+
+  childLease.release();
+  parentLease.release();
 });

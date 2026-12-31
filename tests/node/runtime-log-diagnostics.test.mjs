@@ -157,3 +157,43 @@ test("restored UI status cannot create a new run or extend a terminal timestamp"
   assert.equal(run.feedback.answers, 0);
   assert.equal(run.capsule.retained, 1);
 });
+
+test("provider context audit quantifies serialized prefix retention and loss across append, tool addition, and rewrite", () => {
+  const audits = [];
+  const toolA = { type: "function", function: { name: "read_file", description: "Read source lines.", parameters: { type: "object", properties: { path: { type: "string" } } } } };
+  const toolB = { type: "function", function: { name: "resolve_review_finding", description: "Resolve blocking finding.", parameters: { type: "object", properties: { finding_id: { type: "string" } } } } };
+  const send = (messages, tools, attemptId = "prefix-measure") => {
+    const input = {
+      ...owner, runId: "r-prefix-loss", attemptId, lane: "main",
+      log: (event, payload) => { if (event === "runtime_v2_provider_context_audit") audits.push(payload); },
+    };
+    beginProviderContextAudit(input, {
+      system: "Stable system rules",
+      messages: messages.map((text) => ({ role: "user", content: text })),
+      tools,
+    }, "qwen-fixture", "https://fixture.invalid/v1", "openai_chat")(usage, { toolCalls: [] });
+  };
+
+  // Step 1: initial baseline
+  const bigHistory = ["alpha ".repeat(400), "beta ".repeat(400)];
+  send(bigHistory, [toolA]);
+  assert.equal(audits[0].prefixLossEstimatedTokens, undefined);
+
+  // Step 2: pure message append retains the entire previous serialized prompt prefix (0 loss).
+  send([...bigHistory, "gamma ".repeat(50)], [toolA]);
+  assert.equal(audits[1].historyChange, "append");
+  assert.equal(audits[1].prefixLossEstimatedTokens, 0);
+  assert.equal(audits[1].commonPrefixEstimatedTokens, audits[0].estimatedInputTokens);
+
+  // Step 3: adding a tool invalidates the cached message prefix in OpenAI/Qwen templates, exposing high prefix loss.
+  send([...bigHistory, "gamma ".repeat(50)], [toolA, toolB]);
+  assert.deepEqual(audits[2].prefixChanges, ["tool_schema"]);
+  assert.ok(audits[2].prefixLossEstimatedTokens > audits[2].commonPrefixEstimatedTokens);
+
+  // Step 4: rewriting an earlier message loses only the suffix after the shared message prefix.
+  send([bigHistory[0], "rewritten beta"], [toolA, toolB]);
+  assert.equal(audits[3].historyChange, "rewrite");
+  assert.equal(audits[3].commonMessageCount, 1);
+  assert.ok(audits[3].commonPrefixEstimatedTokens > audits[2].commonPrefixEstimatedTokens);
+  assert.ok(audits[3].prefixLossEstimatedTokens > 0);
+});

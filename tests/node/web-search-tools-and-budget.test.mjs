@@ -141,7 +141,7 @@ test("boundWebSearchToolResult and boundWebFetchToolResult always produce valid 
 
 test("explicit multi-URL web_fetch completion rejects when only one of two URLs has a usable receipt", () => {
   const load = createTsModuleLoader();
-  const runtime = load("src/lib/runtime-v2/index.ts");
+  const runtime = load("src/lib/runtime/index.ts");
   const turn = { workspaceKey: "__MAIN_GLOBAL_CHAT__", sessionKey: "__MAIN_GLOBAL_CHAT__:1", sessionEpoch: "e1", clientSubmissionId: "t1", turnId: "t1" };
   const run = { sessionKey: "__MAIN_GLOBAL_CHAT__:1", sessionEpoch: "e1", turnId: "t1", runId: "r1", parentRunId: null, attemptId: "r1" };
   let agg = runtime.transition(null, {

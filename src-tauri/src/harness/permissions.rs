@@ -1,6 +1,7 @@
 use crate::trusted_execution::{
     canonical_workspace_root, command_basename, executable_index,
-    inspect_shell_command_with_context, is_cmd_removal, FileSystemAccess, TrustedExecutionRisk,
+    inspect_shell_command_with_context_and_roots, is_cmd_removal, FileSystemAccess,
+    TrustedExecutionRisk,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -139,6 +140,7 @@ pub struct PermissionGuard {
     workspace_root: Option<PathBuf>,
     working_directory: Option<PathBuf>,
     path_access: FileSystemAccess,
+    extra_read_roots: Vec<PathBuf>,
 }
 
 impl PermissionConfig {
@@ -293,6 +295,7 @@ impl PermissionGuard {
             workspace_root: None,
             working_directory: None,
             path_access: FileSystemAccess::Workspace,
+            extra_read_roots: Vec::new(),
         }
     }
 
@@ -308,6 +311,7 @@ impl PermissionGuard {
             workspace_root: None,
             working_directory: None,
             path_access: FileSystemAccess::Workspace,
+            extra_read_roots: Vec::new(),
         }
     }
 
@@ -350,13 +354,19 @@ impl PermissionGuard {
         self
     }
 
+    pub(crate) fn with_extra_read_roots(mut self, extra_read_roots: Vec<PathBuf>) -> Self {
+        self.extra_read_roots = extra_read_roots;
+        self
+    }
+
     pub fn inspect(&self, command: &str) -> PermissionDecision {
         let trimmed = command.trim();
-        let inspection = inspect_shell_command_with_context(
+        let inspection = inspect_shell_command_with_context_and_roots(
             trimmed,
             self.workspace_root.as_deref(),
             self.working_directory.as_deref(),
             self.path_access,
+            &self.extra_read_roots,
         );
         let trusted_inspection = match inspection {
             Ok(inspection) => inspection,
@@ -1626,5 +1636,39 @@ shell:
             guard.validate_with_approval("other --version 2>&1", Some(&approval)),
             Err(PermissionError::ApprovalRequired { .. })
         ));
+    }
+
+    #[test]
+    fn extra_read_roots_allow_read_only_skill_scripts_to_reach_ask_without_allowing_writes() {
+        let ws = make_temp_workspace("skill-roots-ws");
+        let outside = tempfile::tempdir().unwrap();
+        let script = outside.path().join("render.py");
+        fs::write(&script, "# render\n").unwrap();
+        let skill_root = outside.path().canonicalize().unwrap();
+        let guard = PermissionGuard::for_run_command(&ws, super::FileSystemAccess::Workspace)
+            .unwrap()
+            .with_extra_read_roots(vec![skill_root]);
+
+        let script_canon = script.canonicalize().unwrap();
+        let run_cmd = format!("python3 \"{}\" --out art/a.png", script_canon.display());
+        let decision = guard.inspect(&run_cmd);
+        assert_eq!(decision.decision, super::PermissionDecisionKind::Ask);
+        assert!(decision.requires_approval);
+        assert_ne!(
+            decision.matched_rule.as_deref(),
+            Some("trusted_execution::WorkspacePathEscape")
+        );
+
+        let write_cmd = format!("echo x > \"{}\"", script_canon.display());
+        assert_eq!(
+            guard.inspect(&write_cmd).decision,
+            super::PermissionDecisionKind::Deny
+        );
+        let denied_cmd = format!("sudo python3 \"{}\"", script_canon.display());
+        assert_eq!(
+            guard.inspect(&denied_cmd).decision,
+            super::PermissionDecisionKind::Deny
+        );
+        let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -1,4 +1,5 @@
-import type { Ref } from "react";
+import { skillSourceLabel } from "../lib/skillPickerInput";
+import type { ReactNode, Ref } from "react";
 import type { SkillPickerCandidate } from "../lib/skillPicker";
 import { IconBook } from "./Icons";
 
@@ -17,19 +18,15 @@ const copyByLanguage = {
   },
 };
 
-const sourceNames: Record<string, string> = {
-  "内置技能": "Built-in Skill", "自定义规则": "Custom Skill", "技能包": "Skill Package",
-  "项目技能": "Project Skill", "本机技能": "Local Skill",
-};
-
 export const skillPickerListId = "main-skill-picker-menu";
 export const skillPickerOptionId = (index: number) => `main-skill-picker-option-${index}`;
 
 export default function ComposerSkillPicker({
-  popupRef, language, query, items, highlighted, loading, loadError,
+  popupRef, search, language, query, items, highlighted, loading, loadError,
   onHighlight, onSelect, onManage,
 }: {
   popupRef: Ref<HTMLDivElement>;
+  search?: ReactNode;
   language: "zh" | "en";
   query: string;
   items: readonly SkillPickerCandidate[];
@@ -47,7 +44,7 @@ export default function ComposerSkillPicker({
       style={{ background: "var(--surface-1)", borderColor: "var(--surface-border)", color: "var(--surface-text)" }}>
       <div className="flex items-center gap-2 border-b px-3 py-2.5 text-xs" style={{ borderColor: "var(--surface-border)" }}>
         <IconBook className="h-4 w-4" aria-hidden="true" />
-        <strong>{copy.title}</strong>
+        {search || <strong>{copy.title}</strong>}
         <span className="ml-auto text-[11px]" style={{ color: "var(--surface-text-muted)" }}>{copy.scope}</span>
       </div>
       {(loading || loadError || items.length === 0) && (
@@ -65,7 +62,7 @@ export default function ComposerSkillPicker({
             <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <span className="text-xs font-semibold" style={{ color: "var(--surface-text-strong)" }}>{candidate.name}</span>
               <span className="text-[11px]" style={{ color: "var(--surface-text-muted)" }}>
-                {(language === "en" ? sourceNames[candidate.sourceLabel] : undefined) || candidate.sourceLabel}
+                {skillSourceLabel(candidate, language)}
                 {candidate.packageName ? ` · ${candidate.packageName}` : ""}{candidate.manualOnly ? ` · ${copy.manual}` : ""}
               </span>
             </span>

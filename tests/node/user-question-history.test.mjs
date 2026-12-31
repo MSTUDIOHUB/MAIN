@@ -28,7 +28,7 @@ function load(file) {
 }
 
 const { buildUserQuestionHistory, collectPausedQuestionnaireRequestIds } = load("src/lib/userQuestionHistory.ts");
-const runtime = load("src/lib/runtime-v2/index.ts");
+const runtime = load("src/lib/runtime/index.ts");
 const owner = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "epoch-1", clientSubmissionId: "submission-1", turnId: "turn-1" };
 const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId: owner.turnId, runId: "run-1", parentRunId: null, attemptId: "attempt-1" };
 const spec = { revision: 1, purpose: "plan_interview", title: "确认方案", questions: [

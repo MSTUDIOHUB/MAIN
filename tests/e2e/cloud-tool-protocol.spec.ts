@@ -364,7 +364,7 @@ test("a natural-language check-in pauses Execute after reading, then resumes the
   await expect.poll(runningFacts).toEqual({ readFileCalls: ["README.md"], commands: ["printf question-complete"], correctedBatch: true });
 });
 
-test("cloud Responses falls back from native tools to the Runtime v2 text envelope", async ({
+test("cloud Responses falls back from native tools to the Runtime text envelope", async ({
   page,
 }) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");

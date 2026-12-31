@@ -1,4 +1,4 @@
-import type { RuntimeV2ProactiveSkipReason, TurnAggregateV1 } from "./runtime-v2";
+import type { RuntimeV2ProactiveSkipReason, TurnAggregateV1 } from "./runtime";
 import type { SubagentCapacityPolicy, SubagentStatus } from "./subagents";
 
 export type SubagentDisposition = RuntimeV2ProactiveSkipReason

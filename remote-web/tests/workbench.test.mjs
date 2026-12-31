@@ -108,6 +108,20 @@ async function open(t, options = {}) {
           await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true,
             result: { kind: "message", text: "完整消息" } });
         }
+        if (payload.type === "workbench" && payload.action.kind === "skills") {
+          const action = payload.action;
+          if (action.change?.reference === "row1") app.skillMode = action.change.mode;
+          await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true, result: {
+            kind: "skills", entries: [{ id: "sprites", name: "Sprite tools", enabled: true, isPackage: true,
+              packageEntries: action.openPackageId === "sprites" ? [
+                { name: "tile-builder", description: "Build tiles.", mode: app.skillMode || "auto", reference: "row1",
+                  authorAllowsAuto: true, overridden: !!app.skillMode },
+                { name: "icon-generator", description: "Create an icon.", mode: "manual", reference: "row2",
+                  authorAllowsAuto: false, overridden: false },
+              ] : undefined,
+            }],
+          } });
+        }
         if (payload.type === "workbench" && payload.action.kind === "knowledge") {
           await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true, result: {
             kind: "knowledge", entries: [{ id: "guides", enabled: true, indexRevision: "rev4", name: "项目规范" },
@@ -154,6 +168,37 @@ async function connect(t) {
   await expect(page.locator(".chat")).toBeVisible();
   return page;
 }
+
+test("phone package rows disclose details on tap and send only the selected Skill setting", async t => {
+  const page = await connect(t);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const button = name => page.getByRole("button", { name, exact: true });
+  await button("项目").tap();
+  await button("技能").tap();
+  await button("Sprite tools").tap();
+  const tile = page.getByRole("combobox", { name: "tile-builder: 使用方式" });
+  const icon = page.getByRole("combobox", { name: "icon-generator: 使用方式" });
+  await expect(tile).toHaveValue("auto");
+  await expect(icon).toHaveValue("manual");
+  await expect(icon.locator('option[value="auto"]')).toBeDisabled();
+  await expect(page.getByText("Create an icon.")).toBeHidden();
+  await button("icon-generator").tap();
+  await expect(page.getByText("作者仅允许手动调用", { exact: false })).toBeVisible();
+  if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
+    await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "skill-package.png" });
+  }
+  await tile.selectOption("disabled");
+  await expect(tile).toHaveValue("disabled");
+  await expect(icon).toHaveValue("manual");
+  await button("tile-builder").tap();
+  await expect(page.getByText("Create an icon.")).toBeHidden();
+  await button("恢复技能包默认设置").tap();
+  await expect(tile).toHaveValue("auto");
+  assert.deepEqual(await page.evaluate(() => window.fixture.frames.filter(f => f.action?.change).map(f => f.action.change)),
+    [{ reference: "row1", mode: "disabled" }, { reference: "row1", mode: null }]);
+  await page.setViewportSize({ width: 320, height: 700 });
+  assert.ok(await page.locator(".rw-package-row").evaluateAll(rows => rows.every(row => row.scrollWidth <= row.clientWidth)));
+});
 
 test("a silent desktop gets one read-only retry and manual resync restores the workbench", async t => {
   const page = await open(t, { legacy: true });
@@ -580,7 +625,12 @@ test("a session, global chat and a new epoch have separate drafts and project co
   await expect(page.locator(".tool-strip").getByRole("button", { name: "文件", exact: true })).toHaveCount(0);
   await expect(page.getByTestId("workbench-surface-menu-button")).toHaveCount(0);
   await expect(page.locator(".sidebar").getByRole("img", { name: "MAIN" })).toBeVisible();
+  const add = page.getByRole("button", { name: "附加文件", exact: true });
+  await add.click();
   await expect(page.getByRole("button", { name: "添加图片" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "选择技能" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "引用项目文件" })).toHaveCount(0);
+  await add.click();
   await composer.fill("聊天草稿");
   await page.getByRole("button", { name: "知识库", exact: true }).click();
   await expect(page.locator(".tools-pane")).toContainText("项目规范");

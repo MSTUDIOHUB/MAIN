@@ -80,10 +80,10 @@ const {
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/useAppStore.ts"));
 const {
   providerHistory,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderHistory.ts"));
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/executionProviderHistory.ts"));
 const {
   priorPlanConversationMessages,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/planConversationHistory.ts"));
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtime/planConversationHistory.ts"));
 
 function makeCompletedTurn(id, prompt, answer, blockIds, createdAt, extra = {}) {
   return {

@@ -170,6 +170,17 @@ export function normalizeMarkdownForDisplay(content: string): string {
     .replace(/\n{4,}/g, "\n\n\n");
 }
 
+export function normalizeUserMarkdownForDisplay(content: string): string {
+  const normalized = String(content || "").replace(/\r\n?/g, "\n");
+  if (!normalized) return "";
+  return transformOutsideFencedCode(normalized, (chunk) =>
+    repairBulletPrefixedMarkdownTables(chunk).replace(
+      /^> \[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/gim,
+      (_, level: string) => `> **${level.toUpperCase()}**`,
+    ),
+  );
+}
+
 export function isInlineMathCode(value: string): boolean {
   return String(value || "").startsWith(MATH_INLINE_PREFIX);
 }

@@ -1,5 +1,5 @@
 import type { ProjectBaselineContext } from "./projectBaseline";
-import type { RuntimeV2UnityAssemblyReport } from "./runtime-v2/unityRepairLoop";
+import type { RuntimeV2UnityAssemblyReport } from "./runtime/unityRepairLoop";
 import { isProjectBaselineForWorkspace } from "./workspaceAdmission";
 
 /** Unity reserves these four names for its predefined script compilation phases. */

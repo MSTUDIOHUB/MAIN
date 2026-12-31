@@ -1,5 +1,5 @@
-import { normalizeRuntimeV2Checkpoint } from "./runtime-v2/checkpoint";
-import { runtimeV2PendingGuidance } from "./runtime-v2/guidance";
+import { normalizeRuntimeV2Checkpoint } from "./runtime/checkpoint";
+import { runtimeV2PendingGuidance } from "./runtime/guidance";
 import {
   decideTurnIngress,
   type CanonicalRunIdentity,

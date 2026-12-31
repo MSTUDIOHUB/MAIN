@@ -337,3 +337,34 @@ test('a partially installed native listener pair is released before retry, inclu
     assert.equal([...active.values()].some(entries => entries.size), false);
   }
 });
+
+test('oMLX attaches thinking_budget when thinkingBudgetTokens is set and clamps it to 80% of maxOutputTokens', async () => {
+  const bodies = [];
+  const api = loadStreaming(async (_name, args) => {
+    bodies.push(JSON.parse(args.body));
+    return JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
+  }, async () => () => {});
+  const extrasOmlx = api.buildOpenAiCompatibleReasoningRequestExtras(
+    { ...settings, provider: 'OMLX', localReasoningMode: 'on', localReasoningEffort: 'high', thinkingBudgetTokens: 20_000 },
+    10_000,
+    true,
+  );
+  assert.equal(extrasOmlx.thinking_budget, 8_000);
+  assert.equal(extrasOmlx.reasoning_effort, 'high');
+  assert.deepEqual(extrasOmlx.chat_template_kwargs, { enable_thinking: true });
+
+  const extrasOmitted = api.buildOpenAiCompatibleReasoningRequestExtras(
+    { ...settings, provider: 'OMLX', localReasoningMode: 'on', localReasoningEffort: 'high' },
+    10_000,
+    true,
+  );
+  assert.equal(extrasOmitted.thinking_budget, undefined);
+
+  const extrasNonOmlx = api.buildOpenAiCompatibleReasoningRequestExtras(
+    { ...settings, provider: 'OpenAI', localReasoningMode: 'on', localReasoningEffort: 'high', thinkingBudgetTokens: 2_048 },
+    10_000,
+    true,
+  );
+  assert.equal(extrasNonOmlx.thinking_budget, undefined);
+  void bodies;
+});

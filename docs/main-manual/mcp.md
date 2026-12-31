@@ -36,7 +36,7 @@ MCP 让 MAIN 连接外部软件、引擎和自定义服务。可以在普通项�
 | Unity CLI | MAIN 操作 Editor 的主要入口。可单独检查 CLI 更新 |
 | Editor 与 Pipeline | 点击「检查 Editor 连接」，核对版本、进程号和命令列表。可以按名称或说明筛选 |
 | Unity 官方 MCP | 默认关闭，开关对所有工程生效。需要分组工具时可打开并点击「扫描 MCP 工具」。此入口通过 `unity mcp` 连接同一 Pipeline，无需安装 Unity AI Assistant |
-| Unity Skills | 查看从官方 GitHub 仓库登记的全局技能包。通过「打开技能中心」管理[自动匹配、手动选择及其他来源](skills-and-protocols.md) |
+| Unity Skills | 点击「安装 Unity 官方 Skills」为所有项目安装官方技能包。通过「打开技能中心」管理[调用方式和更新](skills-and-protocols.md) |
 
 当前任务允许使用终端且已连接 Editor 时，模型可以了解 CLI 的使用方式。MAIN 复用本轮发现的目录。启用官方 MCP 时可直接使用分组目录，命令数与工具组数不必相同。实际操作仍受终端、MCP 和任务权限约束。
 

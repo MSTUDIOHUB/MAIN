@@ -28,7 +28,10 @@ function rotateRight(value: number, count: number): number {
 
 /** Browser-safe synchronous SHA-256 for persisted runtime identities. */
 export function sha256Hex(input: string): string {
-  const bytes = new TextEncoder().encode(input);
+  return sha256BytesHex(new TextEncoder().encode(input));
+}
+
+export function sha256BytesHex(bytes: Uint8Array): string {
   const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64;
   const padded = new Uint8Array(paddedLength);
   padded.set(bytes);

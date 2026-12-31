@@ -2,7 +2,7 @@ import { shouldRenderPermissionCapsule } from "../actionRequest";
 import { streamingAnswerText } from "../canvasAnswerMarkdown";
 import { getCapsuleLiveActivitySnapshot, type CapsuleLiveActivity } from "../capsuleLiveActivity";
 import { systemPermissionCopy } from "../systemPermission";
-import { formatCapsuleModelDetailWithProgress } from "../capsuleModelContext";
+import { formatCapsuleModelLiveLine } from "../capsuleModelContext";
 import {
   buildCapsuleDisplayProjection, capsuleToolResultStatus, collectTurnModelFeedbackHistory,
   isTurnInterimFeedbackBlock, pendingCapsuleReply, shouldStreamCommentaryInCapsule,
@@ -11,11 +11,11 @@ import {
 import { describeCapsuleToolActivity } from "../capsuleToolActivity";
 import { getHarnessActionRunId } from "../harnessCrashTelemetry";
 import { resolveConversationTurnIntent } from "../runIntent";
-import type { TurnAggregateV1 } from "../runtime-v2/aggregate";
-import { normalizeRuntimeV2Checkpoint } from "../runtime-v2/checkpoint";
-import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../runtime-v2/interimCommentary";
-import { parseExplicitTextToolEnvelope } from "../runtime-v2/providerLane";
-import { hasRuntimeV2UnityProjectFragment } from "../runtime-v2/unityCompilation";
+import type { TurnAggregateV1 } from "../runtime/aggregate";
+import { normalizeRuntimeV2Checkpoint } from "../runtime/checkpoint";
+import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../runtime/interimCommentary";
+import { parseExplicitTextToolEnvelope } from "../runtime/providerLane";
+import { hasRuntimeV2UnityProjectFragment } from "../runtime/unityCompilation";
 import { sanitizeAssistantDisplayContent } from "../sanitize";
 import { resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../sessionTypes";
 import type { TaskBlock } from "../taskTypes";
@@ -29,12 +29,6 @@ import type { RemoteCapsuleState } from "./turnState";
 
 type Language = "zh" | "en";
 type ModelActivity = Extract<CapsuleLiveActivity, { kind: "model" }>;
-const modelLabels = {
-  preparing: { zh: "正在准备模型请求", en: "Preparing the model request" },
-  acquiring_lane: { zh: "正在等待可用模型通道", en: "Waiting for an available model slot" },
-  waiting: { zh: "等待模型响应", en: "Waiting for the model" },
-  receiving: { zh: "正在接收模型输出", en: "Receiving model output" },
-};
 
 function publicText(value: string) {
   // Do this before display sanitization: an unfinished tool call may have
@@ -45,12 +39,12 @@ function publicText(value: string) {
 }
 
 function modelLine(model: ModelActivity, language: Language): CapsuleActivityLine {
-  const processing = model.stage === "waiting" && model.promptProgress;
-  const detail = formatCapsuleModelDetailWithProgress(model.context, model.promptProgress, language);
+  const { title, detail, waitingSince } = formatCapsuleModelLiveLine(model, language);
+  const sanitizedDetail = detail ? publicText(detail).slice(0, 400) : "";
   return {
-    title: processing ? (language === "zh" ? "正在处理上下文" : "Processing context") : modelLabels[model.stage][language],
-    ...(detail ? { detail: publicText(detail).slice(0, 400) } : {}),
-    ...(model.stage === "waiting" ? { waitingSince: model.startedAt } : {}),
+    title,
+    ...(sanitizedDetail ? { detail: sanitizedDetail } : {}),
+    ...(waitingSince !== undefined ? { waitingSince } : {}),
   };
 }
 

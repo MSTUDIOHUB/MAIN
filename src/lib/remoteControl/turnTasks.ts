@@ -1,8 +1,8 @@
 import type { ExplicitTurnTaskInput } from "../chat/turnTaskProgressModel";
-import type { TurnAggregateV1 } from "../runtime-v2/aggregate";
-import { normalizeRuntimeV2Checkpoint } from "../runtime-v2/checkpoint";
-import { runtimeV2CompletedTurnElapsedSeconds } from "../runtime-v2/terminal";
-import { deriveRuntimeV2TurnTasks } from "../runtime-v2/turnTasks";
+import type { TurnAggregateV1 } from "../runtime/aggregate";
+import { normalizeRuntimeV2Checkpoint } from "../runtime/checkpoint";
+import { runtimeV2CompletedTurnElapsedSeconds } from "../runtime/terminal";
+import { deriveRuntimeV2TurnTasks } from "../runtime/turnTasks";
 import { sanitizeAssistantDisplayContent } from "../sanitize";
 import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey } from "../sessionTypes";
 import { dispositionForRun, dispositionText, subagentStatusLabel } from "../subagentPresentation";

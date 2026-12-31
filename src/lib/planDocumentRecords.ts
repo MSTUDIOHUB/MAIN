@@ -1,5 +1,5 @@
 import { canonicalJson } from "./canonicalJson";
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
 import { normalizePlanDocumentRef, samePlanDocumentRef, type PlanDocumentRef } from "./planDocuments";
 import { resolveSessionWorkspaceKey } from "./sessionTypes";
 import { sha256Hex } from "./sha256";

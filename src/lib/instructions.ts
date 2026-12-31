@@ -68,7 +68,7 @@ export interface ResolvedInstructionSet {
  * Render the exact instruction layers admitted at a Turn boundary.
  *
  * This is deliberately not session memory: it contains only live,
- * user-maintained instruction sources and keeps their provenance. Runtime v2
+ * user-maintained instruction sources and keeps their provenance. Runtime
  * snapshots this string once so the parent and any later child use the same
  * rules even if the UI switches workspaces while the Turn is running.
  */

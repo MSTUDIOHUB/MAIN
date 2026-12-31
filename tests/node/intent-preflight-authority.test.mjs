@@ -929,3 +929,107 @@ test("a streamed header and a normal preflight share the bounded effect review a
   assert.deepEqual(intent.semantic.approvalRequiredCapabilities,["command"]);
   assert.deepEqual(intent.semantic.forbiddenCapabilities,["network"]);
 });
+
+test("implementation outcomes must quote the request or the investigation actually adopted, without granting capabilities", async () => {
+  const prior = { source: "previousInvestigation", excerpt: "切换后预览同步", evidence: "interaction" };
+  const current = { source: "currentRequest", excerpt: "标题可见", evidence: "visual" };
+  const wire = {
+    ...candidate({ objective: "修复预览", workType: "implement", requiredCapabilities: ["workspace_write"], forbiddenCapabilities: ["command"] }),
+    continueInvestigation: true, acceptanceChecks: [
+      prior, current, prior, { ...current, evidence: "guess" }, { ...prior, excerpt: "另一个项目的任务" },
+      { ...current, excerpt: prior.excerpt }, { ...prior, excerpt: "" },
+    ],
+  };
+  const run = { ...params, language: "zh", hasWorkspace: true, input: "按建议修复预览，并保证标题可见",
+    previousInvestigation: { turnId: "review", request: "检查预览", findings: "需要做到切换后预览同步。" } };
+  const linked = await loadPreflight(wire)(run);
+  assert.equal(linked.sourceInvestigationTurnId, "review");
+  assert.deepEqual(linked.semantic.acceptanceChecks, [prior, current]);
+  assert.deepEqual(linked.semantic.requiredCapabilities, ["workspace_write"]);
+  assert.deepEqual(linked.semantic.forbiddenCapabilities, ["command"]);
+  const unrelated = await loadPreflight({ ...wire, continueInvestigation: false })(run);
+  assert.deepEqual(unrelated.semantic.acceptanceChecks, [current]);
+  const noSource = await loadPreflight(wire)({ ...run, previousInvestigation: undefined });
+  assert.deepEqual(noSource.semantic.acceptanceChecks, [current]);
+  const budgets = [];
+  const recovered = await loadPreflight(null, async (_messages, _settings, _callbacks, _signal, _tools, tokens) => {
+    budgets.push(tokens);
+    return budgets.length === 1 ? { content: '{"acceptanceChecks":[', finishReason: "length", toolCalls: [] }
+      : { content: JSON.stringify(wire), finishReason: "stop", toolCalls: [] };
+  })(run);
+  assert.deepEqual(budgets, [512, 1024]);
+  assert.deepEqual(recovered.semantic.acceptanceChecks, [prior, current]);
+});
+
+test("buildIntentPreflightPrompt omits selectedSkillDescriptions when absent and includes matching descriptions when provided", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { buildIntentPreflightPrompt } = createTsModuleLoader()("src/lib/intentPreflight.ts");
+  const input = "Generate pixel hero sprites\n\n[$generate2dsprite](main-skill:s:7d3fb319)";
+  const base = { input, language: "en", mainModeKey: "main_mode", hasWorkspace: true };
+  const withoutDesc = JSON.parse(buildIntentPreflightPrompt(base).userPrompt);
+  assert.deepEqual(withoutDesc, {
+    currentRequest: "Generate pixel hero sprites",
+    selectedSkills: ["generate2dsprite"],
+  });
+  const longDesc = "Make sprites via route_media.py ".repeat(20);
+  const withDesc = JSON.parse(buildIntentPreflightPrompt({
+    ...base,
+    selectedSkillDescriptions: {
+      generate2dsprite: longDesc,
+      unrelatedSkill: "should be filtered out",
+    },
+  }).userPrompt);
+  assert.deepEqual(withDesc.selectedSkills, ["generate2dsprite"]);
+  assert.deepEqual(Object.keys(withDesc.selectedSkillDescriptions), ["generate2dsprite"]);
+  assert.equal(withDesc.selectedSkillDescriptions.generate2dsprite.length, 280);
+  assert.match(buildIntentPreflightPrompt(base).systemPrompt, /Do NOT choose answerFormat="artifact" when an explicitly selected Skill/);
+});
+
+test("buildIntentPreflightPrompt includes bounded availableScriptSkillDescriptions when provided", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { buildIntentPreflightPrompt } = createTsModuleLoader()("src/lib/intentPreflight.ts");
+  const base = { input: "Draw a chibi knight sprite", language: "en", mainModeKey: "main_mode", hasWorkspace: true };
+  assert.equal(JSON.parse(buildIntentPreflightPrompt(base).userPrompt).availableScriptSkillDescriptions, undefined);
+
+  const descriptions = Object.fromEntries(
+    Array.from({ length: 8 }, (_, idx) => [`script-skill-${idx}`, `Desc ${idx} ` + "x".repeat(300)]),
+  );
+  const built = buildIntentPreflightPrompt({ ...base, availableScriptSkillDescriptions: descriptions });
+  const user = JSON.parse(built.userPrompt);
+  assert.equal(Object.keys(user.availableScriptSkillDescriptions).length, 6);
+  assert.equal(user.availableScriptSkillDescriptions["script-skill-0"].length, 220);
+  assert.match(built.systemPrompt, /availableScriptSkillDescriptions/);
+});
+
+test("image checks stay grounded across preflight response shapes without deriving an obligation from words or filenames", async () => {
+  const task = { ...params, hasWorkspace: true, language: "zh", input: "给两个角色绘制头像，保留手绘颗粒感，并让表情区别明显。" };
+  const wire = candidate({ workType: "implement", requiredCapabilities: ["workspace_write"], forbiddenCapabilities: [] });
+  const check = { source: "currentRequest", excerpt: "保留手绘颗粒感", evidence: "image" };
+  const checks = [check, { ...check, evidence: "step" }, { ...check, excerpt: "从未要求的颜色" }, { ...check, source: "previousInvestigation" }];
+  for (const input of [{ ...wire, acceptanceChecks: checks }, { ...wire, semantic: { ...wire.semantic, acceptanceChecks: checks } }]) {
+    const intent = await loadPreflight(input)(task);
+    assert.deepEqual(intent.semantic.acceptanceChecks, [check]);
+    assert.deepEqual(intent.semantic.requiredCapabilities, ["workspace_write"]);
+  }
+  const unchecked = await loadPreflight(wire)({ ...task, input: "为 sprite.png 添加测试，示例文字为 distinct silhouettes" });
+  assert.equal(unchecked.semantic.acceptanceChecks, undefined);
+});
+
+test("a proposed attachment can become an authorized workspace delivery without losing image requirements", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { resolveRuntimeV2ObjectiveAdmission } = createTsModuleLoader()("src/store/runtime/submissionContext.ts");
+  const input = "绘制一组图标，纹理连续";
+  const check = { source: "currentRequest", excerpt: "纹理连续", evidence: "image" };
+  const wire = { ...candidate({ workType: "implement", answerFormat: "artifact",
+    requiredCapabilities: [], forbiddenCapabilities: [] }), acceptanceChecks: [check] };
+  const result = await loadPreflight(wire)({ ...params, input, hasWorkspace: true });
+  const context = { runtimeRunIntent: "execute", runWorkspace: "/fixture", semanticIntent: result.semantic };
+  const chat = resolveRuntimeV2ObjectiveAdmission(context, input);
+  assert.equal(chat.completionRequirement.channel, "artifact");
+  assert.equal(chat.acceptanceCriteria.length, 1);
+  const skillCatalog = { explicitSkillIds: ["draw"], entries: [{ id: "draw", hasExecutableScripts: true }] };
+  const project = resolveRuntimeV2ObjectiveAdmission({ ...context, skillCatalog }, input);
+  assert.equal(project.completionRequirement.kind, "workspace_change");
+  assert.equal(project.acceptanceCriteria[1]?.evidenceRequirement, "image");
+  assert.deepEqual(result.semantic.requiredCapabilities, []);
+});

@@ -36,7 +36,7 @@ function harness() {
   };
   const load = loader(new Map([
     ["../lib/ipc", { readPlanDocument: async () => ({ ...reference, markdown }) }],
-    ["../lib/runtime-v2", { normalizeRuntimeV2Checkpoint: (checkpoint, owner) => {
+    ["../lib/runtime", { normalizeRuntimeV2Checkpoint: (checkpoint, owner) => {
       if (!checkpoint || Object.entries(owner || {}).some(([key, value]) => value !== checkpoint.aggregate.turn[key])) return null;
       return checkpoint;
     } }],

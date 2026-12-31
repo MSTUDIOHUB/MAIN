@@ -27,7 +27,8 @@ use crate::network_guard::{
     is_explicit_local_network_url, AuthorizedNetworkTarget, NetworkGrant, NetworkGuardError,
 };
 use crate::session_store::{
-    CompareAndSwapSessionSnapshotRequest, ImportLegacySnapshotIfAbsentRequest,
+    AppendRuntimeV2CheckpointEventRequest, CompareAndSwapSessionSnapshotRequest,
+    ImportLegacySnapshotIfAbsentRequest,
     LegacyWorkspaceImportRecord, SessionKey, SessionSnapshotRecord, SessionStore,
     SessionStoreError,
 };
@@ -88,6 +89,7 @@ mod browser_ephemeral_server;
 mod command_capture;
 mod command_deadline;
 mod command_jobs;
+mod local_models;
 mod command_permission;
 pub mod trusted_execution;
 #[doc(hidden)]
@@ -2437,7 +2439,8 @@ fn apply_process_terminal_env(cmd: &mut ProcessCommand) {
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1");
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
 }
 
 fn decode_utf8_stream_chunk(pending: &mut Vec<u8>, data: &[u8]) -> String {
@@ -2767,6 +2770,40 @@ pub fn run_workspace_shell_command(
     )
 }
 
+fn resolve_verified_skill_read_roots(requested: Option<&[String]>) -> Vec<PathBuf> {
+    let Some(requested) = requested else {
+        return Vec::new();
+    };
+    let mut verified = Vec::new();
+    for raw in requested.iter().take(64) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let Ok(canonical) = path.canonicalize() else {
+            continue;
+        };
+        if !canonical.is_dir() {
+            continue;
+        }
+        if (agent_skills::is_admitted_skill_base(&canonical)
+            || skill_packages::is_admitted_package_root(&canonical))
+            && !verified.contains(&canonical)
+        {
+            verified.push(canonical);
+        }
+    }
+    verified
+}
+
 fn run_shell_command_with_access(
     workspace: &Path,
     working_directory: &Path,
@@ -2776,6 +2813,33 @@ fn run_shell_command_with_access(
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     access: trusted_execution::FileSystemAccess,
     watch: Option<&command_permission::Watch>,
+) -> Result<TerminalCommandOutput, String> {
+    run_shell_command_with_access_and_roots(
+        workspace,
+        working_directory,
+        command,
+        input,
+        deadline,
+        permission_approval,
+        access,
+        watch,
+        &[],
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shell_command_with_access_and_roots(
+    workspace: &Path,
+    working_directory: &Path,
+    command: String,
+    input: Option<String>,
+    deadline: Instant,
+    permission_approval: Option<harness::permissions::ShellPermissionApproval>,
+    access: trusted_execution::FileSystemAccess,
+    watch: Option<&command_permission::Watch>,
+    extra_read_roots: &[PathBuf],
+    local_models: Option<&local_models::LocalModels>,
 ) -> Result<TerminalCommandOutput, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -2788,14 +2852,26 @@ fn run_shell_command_with_access(
         );
     }
     harness::permissions::PermissionGuard::for_run_command(workspace, access)
-        .map(|guard| guard.with_working_directory(Some(working_directory.to_path_buf())))
+        .map(|guard| {
+            guard
+                .with_working_directory(Some(working_directory.to_path_buf()))
+                .with_extra_read_roots(extra_read_roots.to_vec())
+        })
         .and_then(|guard| guard.validate_with_approval(trimmed, permission_approval.as_ref()))
         .map_err(|error| terminal_credentials::redact(&error.to_string()).into_owned())?;
-    let prepared =
-        trusted_execution::prepare_shell_execution_with_access(workspace, working_directory, trimmed, access)
-            .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
+    let prepared = trusted_execution::prepare_shell_execution_with_access_and_roots(
+        workspace,
+        working_directory,
+        trimmed,
+        access,
+        extra_read_roots,
+    )
+    .map_err(|error| {
+        terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned()
+    })?;
 
     let mut process = build_workspace_shell_command(trimmed);
+    local_models::apply(&mut process, local_models)?;
     process.current_dir(prepared.working_directory());
     if let Some(filter) = unity_editor::live_playmode_filter(prepared.inspection()) {
         let timeout = command_deadline::remaining(deadline)?;
@@ -6130,6 +6206,52 @@ fn save_project_session(
 }
 
 #[tauri::command]
+async fn append_project_session_checkpoint_event(
+    app: AppHandle,
+    workspace: String,
+    session_id: Value,
+    turn_id: String,
+    expected_session_revision: u64,
+    expected_checkpoint_revision: u64,
+    event: Value,
+    updated_at_ms: i64,
+    aggregate_digest: Option<String>,
+    owner: Option<Value>,
+    mutation_deadline_ms: Option<i64>,
+) -> Result<Value, String> {
+    let session_id = session_id_from_value(&session_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = project_session_key(&workspace, session_id);
+        let store = open_project_session_store(&app)?;
+        let result = store
+            .append_runtime_v2_checkpoint_event_before(
+                AppendRuntimeV2CheckpointEventRequest {
+                    key,
+                    turn_id,
+                    expected_session_revision,
+                    expected_checkpoint_revision,
+                    event,
+                    updated_at_ms,
+                    aggregate_digest,
+                    owner,
+                },
+                mutation_deadline_ms,
+            )
+            .map_err(project_session_store_error)?;
+        serde_json::to_value(result).map_err(|error| {
+            project_session_error(
+                "corrupt_data",
+                &format!("Failed to encode checkpoint append result: {error}"),
+                Some("session_runtime_checkpoints"),
+                None,
+            )
+        })
+    })
+    .await
+    .map_err(|_| "Checkpoint append task failed.".to_string())?
+}
+
+#[tauri::command]
 fn load_project_session(
     app: AppHandle,
     workspace: String,
@@ -6332,13 +6454,19 @@ async fn list_directory(
     path: String,
     workspace: Option<String>,
     full_access: Option<bool>,
+    extra_read_roots: Option<Vec<String>>,
 ) -> Result<Vec<FileNode>, String> {
+    let verified_roots = if full_access == Some(true) {
+        Vec::new()
+    } else {
+        resolve_verified_skill_read_roots(extra_read_roots.as_deref())
+    };
     run_logged_workspace_read(
         app, &state, path, workspace, "list_directory", move |path, root| {
             if full_access == Some(true) {
                 list_directory_entries(path, file_tool_root(root, path, full_access), true)
             } else {
-                list_directory_in_workspace(path, root)
+                list_directory_in_workspace_or_roots(path, root, &verified_roots)
             }
         },
     )
@@ -6347,6 +6475,32 @@ async fn list_directory(
 
 fn list_directory_in_workspace(path: &str, workspace: &Path) -> Result<Vec<FileNode>, String> {
     list_directory_entries(path, workspace, false)
+}
+
+fn list_directory_in_workspace_or_roots(
+    path: &str,
+    workspace: &Path,
+    extra_read_roots: &[PathBuf],
+) -> Result<Vec<FileNode>, String> {
+    match list_directory_in_workspace(path, workspace) {
+        Ok(nodes) => Ok(nodes),
+        Err(workspace_err) => {
+            if Path::new(path).is_absolute() && !extra_read_roots.is_empty() {
+                for skill_root in extra_read_roots {
+                    if trusted_execution::resolve_workspace_path(
+                        skill_root,
+                        path,
+                        trusted_execution::WorkspacePathMode::Existing,
+                    )
+                    .is_ok()
+                    {
+                        return list_directory_entries(path, skill_root, false);
+                    }
+                }
+            }
+            Err(workspace_err)
+        }
+    }
 }
 
 fn list_directory_entries(path: &str, workspace: &Path, include_hidden: bool) -> Result<Vec<FileNode>, String> {
@@ -7501,6 +7655,8 @@ async fn run_command(
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     working_directory: Option<String>,
     full_access: Option<bool>,
+    extra_read_roots: Option<Vec<String>>,
+    local_models: Option<local_models::LocalModels>,
 ) -> Result<TerminalCommandOutput, String> {
     let deadline = command_deadline::from_request(timeout_ms, deadline_unix_ms);
     let watch = permission_watch.map(|request| request.connect(webview));
@@ -7508,9 +7664,14 @@ async fn run_command(
     let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
     let working_directory =
         resolve_run_command_directory(&workspace, working_directory.as_deref(), access)?;
+    let verified_roots = if access == trusted_execution::FileSystemAccess::Workspace {
+        resolve_verified_skill_read_roots(extra_read_roots.as_deref())
+    } else {
+        Vec::new()
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let _lock = command_deadline::lock_until(get_workspace_write_lock(), deadline, watch.as_ref())?;
-        run_shell_command_with_access(
+        run_shell_command_with_access_and_roots(
             &workspace,
             &working_directory,
             command,
@@ -7519,6 +7680,8 @@ async fn run_command(
             permission_approval,
             access,
             watch.as_ref(),
+            &verified_roots,
+            local_models.as_ref(),
         )
     })
     .await
@@ -7535,14 +7698,21 @@ async fn start_command_job(
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     working_directory: Option<String>,
     full_access: Option<bool>,
+    extra_read_roots: Option<Vec<String>>,
+    local_models: Option<local_models::LocalModels>,
     owner: command_jobs::CommandJobOwner,
 ) -> Result<command_jobs::CommandJobSnapshot, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
     let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
     let working_directory =
         resolve_run_command_directory(&workspace, working_directory.as_deref(), access)?;
+    let verified_roots = if access == trusted_execution::FileSystemAccess::Workspace {
+        resolve_verified_skill_read_roots(extra_read_roots.as_deref())
+    } else {
+        Vec::new()
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        command_jobs::start_job(
+        command_jobs::start_job_with_roots(
             &workspace,
             &working_directory,
             command,
@@ -7551,6 +7721,8 @@ async fn start_command_job(
             permission_approval,
             access,
             owner,
+            &verified_roots,
+            local_models.as_ref(),
         )
     })
     .await
@@ -8002,11 +8174,22 @@ fn shell_permission_preflight(
     working_directory: Option<String>,
     validate_execution: Option<bool>,
     full_access: Option<bool>,
+    extra_read_roots: Option<Vec<String>>,
 ) -> Result<harness::permissions::PermissionDecision, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    inspect_shell_permission_with_access(
-        &workspace, &command, working_directory.as_deref(), validate_execution == Some(true),
-        trusted_execution::FileSystemAccess::from_full_access(full_access),
+    let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
+    let verified_roots = if access == trusted_execution::FileSystemAccess::Workspace {
+        resolve_verified_skill_read_roots(extra_read_roots.as_deref())
+    } else {
+        Vec::new()
+    };
+    inspect_shell_permission_with_access_and_roots(
+        &workspace,
+        &command,
+        working_directory.as_deref(),
+        validate_execution == Some(true),
+        access,
+        &verified_roots,
     )
 }
 
@@ -8029,19 +8212,50 @@ fn inspect_shell_permission_with_access(
     validate_execution: bool,
     access: trusted_execution::FileSystemAccess,
 ) -> Result<harness::permissions::PermissionDecision, String> {
+    inspect_shell_permission_with_access_and_roots(
+        workspace,
+        command,
+        working_directory,
+        validate_execution,
+        access,
+        &[],
+    )
+}
+
+fn inspect_shell_permission_with_access_and_roots(
+    workspace: &Path,
+    command: &str,
+    working_directory: Option<&str>,
+    validate_execution: bool,
+    access: trusted_execution::FileSystemAccess,
+    extra_read_roots: &[PathBuf],
+) -> Result<harness::permissions::PermissionDecision, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("命令不能为空".to_string());
     }
     let resolved_cwd = resolve_run_command_directory(workspace, working_directory, access);
     let decision = harness::permissions::PermissionGuard::for_run_command(workspace, access)
-        .map(|guard| guard.with_working_directory(resolved_cwd.as_ref().ok().cloned()))
+        .map(|guard| {
+            guard
+                .with_working_directory(resolved_cwd.as_ref().ok().cloned())
+                .with_extra_read_roots(extra_read_roots.to_vec())
+        })
         .map(|guard| guard.inspect(trimmed))
         .map_err(|error| error.to_string())?;
     if validate_execution && decision.decision != harness::permissions::PermissionDecisionKind::Deny {
         let cwd = resolved_cwd?;
-        trusted_execution::prepare_shell_execution_with_access(workspace, &cwd, trimmed, access)
-            .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
+        trusted_execution::prepare_shell_execution_with_access_and_roots(
+            workspace,
+            &cwd,
+            trimmed,
+            access,
+            extra_read_roots,
+        )
+        .map_err(|error| {
+            terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}"))
+                .into_owned()
+        })?;
     }
     Ok(decision)
 }
@@ -12228,7 +12442,7 @@ fn extract_package_archive_in_workspace(
 fn extract_package_archive(
     workspace: &Path,
     zip: &Path,
-    from_github: bool,
+    allow_skills_tree: bool,
 ) -> Result<ExtractedPackageArchive, String> {
     const MAX_PROTOCOL_PACKAGE_ENTRIES: usize = 2_048;
     const MAX_PROTOCOL_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
@@ -12246,10 +12460,8 @@ fn extract_package_archive(
         ));
     }
     let mut declared_bytes = 0_u64;
-    let mut skill_tree_bytes = 0_u64;
-    let mut skill_tree = HashSet::new();
-    let mut has_skill = false;
-    let mut root = None;
+    let mut skill_root = None;
+    let mut multiple_roots = false;
     for index in 0..archive.len() {
         let entry = archive
             .by_index(index)
@@ -12257,31 +12469,31 @@ fn extract_package_archive(
         declared_bytes = declared_bytes
             .checked_add(entry.size())
             .ok_or_else(|| "协议包解压大小溢出".to_string())?;
-        if from_github {
+        if allow_skills_tree {
             let name = entry.name().map_err(|e| e.to_string())?;
-            // Only select a single, conventional repository wrapper. Do not
-            // split small packages or fall back to importing unrelated files.
-            if let Some((wrapper, path)) = name.split_once('/') {
-                if path.starts_with("skills/")
-                    || matches!(path, "LICENSE" | "LICENSE.md" | "LICENSE.txt")
-                {
-                    if root.get_or_insert_with(|| wrapper.to_owned()) != wrapper {
-                        return Err("GitHub Skill archive contains multiple roots".into());
-                    }
-                    has_skill |= path.ends_with("/SKILL.md");
-                    skill_tree.insert(index);
-                    skill_tree_bytes += entry.size();
-                }
+            // Repository ZIPs can have a branch wrapper or start at skills/.
+            let (prefix, path) = if name.starts_with("skills/") {
+                ("", name.as_ref())
+            } else if let Some((wrapper, path)) = name.split_once('/') {
+                (&name[..wrapper.len() + 1], path)
+            } else {
+                continue;
+            };
+            if path.starts_with("skills/") && path.ends_with("/SKILL.md") {
+                multiple_roots |= skill_root.get_or_insert_with(|| prefix.to_owned()) != prefix;
             }
         }
     }
-    let selected_only = declared_bytes > MAX_PROTOCOL_PACKAGE_BYTES;
-    if selected_only && (!has_skill || skill_tree_bytes > MAX_PROTOCOL_PACKAGE_BYTES) {
-        return Err(format!(
-            "协议包解压后不得超过 {} MiB。大型 GitHub 仓库需将独立技能放在 skills/ 目录。",
-            MAX_PROTOCOL_PACKAGE_BYTES / 1024 / 1024
-        ));
-    }
+    // Preserve complete small packages and the strict workspace importer.
+    let selected_root = if declared_bytes <= MAX_PROTOCOL_PACKAGE_BYTES {
+        None
+    } else if !allow_skills_tree {
+        return Err("协议包解压后不得超过 64 MiB。".into());
+    } else if multiple_roots {
+        return Err("大型技能包包含多个 skills/ 目录，请分别导入。".into());
+    } else {
+        Some(skill_root.ok_or("技能包解压后超过 64 MiB。请将独立技能放在仓库的 skills/ 目录中。")?)
+    };
 
     // Derive package name from the ZIP filename (without extension)
     let package_name = zip
@@ -12340,9 +12552,6 @@ fn extract_package_archive(
         let mut written_bytes = 0_u64;
         let mut entry_paths = HashSet::new();
         for i in 0..archive.len() {
-            if selected_only && !skill_tree.contains(&i) {
-                continue;
-            }
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
@@ -12350,10 +12559,24 @@ fn extract_package_archive(
             let entry_name = entry
                 .name()
                 .map_err(|e| format!("读取 ZIP 条目名称失败: {e}"))?;
+            if let Some(root) = &selected_root {
+                let Some(path) = entry_name.strip_prefix(root) else {
+                    continue;
+                };
+                if !path.starts_with("skills/")
+                    && !matches!(path, "LICENSE" | "LICENSE.md" | "LICENSE.txt")
+                {
+                    continue;
+                }
+                if entry.size() > MAX_PROTOCOL_PACKAGE_BYTES.saturating_sub(written_bytes) {
+                    return Err("技能目录和许可证解压后不得超过 64 MiB。".into());
+                }
+            }
             let enclosed = entry
                 .enclosed_name()
                 .ok_or_else(|| format!("ZIP 条目路径越界: {entry_name}"))?;
             if entry_name.contains('\\')
+                || entry_name.split('/').any(|part| part == "..")
                 || enclosed
                     .components()
                     .any(|component| !matches!(component, Component::Normal(_)))
@@ -12365,10 +12588,10 @@ fn extract_package_archive(
             }
             // Keep the same payload identity as a ZIP containing skills/ and
             // LICENSE. GitHub's wrapper changes with the selected branch.
-            let enclosed = if selected_only {
+            let enclosed = if let Some(root) = &selected_root {
                 enclosed
-                    .strip_prefix(root.as_deref().ok_or("Missing GitHub archive root")?)
-                    .map_err(|_| "Unexpected GitHub archive root")?
+                    .strip_prefix(root)
+                    .map_err(|_| "Unexpected Skill archive root")?
                     .to_path_buf()
             } else {
                 enclosed.to_path_buf()
@@ -12569,7 +12792,8 @@ fn run_document_reader_with_python(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1");
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
 
     let mut child = process
         .spawn()
@@ -15200,6 +15424,7 @@ pub fn run() {
             read_pty_since,
             clear_pty_buffer,
             get_pty_status,
+            local_models::list_local_image_models,
             run_command,
             start_command_job,
             wait_command_job,
@@ -15343,6 +15568,7 @@ pub fn run() {
             list_project_sessions,
             rebuild_project_sessions_index,
             save_project_session,
+            append_project_session_checkpoint_event,
             store_command_diagnostic,
             read_command_diagnostic,
             load_project_session,
@@ -17814,6 +18040,66 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
                 .iter()
                 .any(|node| node.name == "outside-link" && node.is_symlink && !node.is_dir));
             assert!(super::list_directory_in_workspace("outside-link", root.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn list_directory_in_workspace_or_roots_allows_only_verified_skill_subtrees() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let skill_dir = outside.path().join("skill");
+        let scripts_dir = skill_dir.join("scripts");
+        let unapproved_dir = outside.path().join("unapproved");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::create_dir_all(&unapproved_dir).unwrap();
+        fs::write(scripts_dir.join("render.py"), "# ok\n").unwrap();
+        fs::write(unapproved_dir.join("secret.txt"), "secret\n").unwrap();
+
+        let skill_root = skill_dir.canonicalize().unwrap();
+        let scripts_canon = scripts_dir.canonicalize().unwrap();
+        let roots = vec![skill_root.clone()];
+
+        let root_nodes = super::list_directory_in_workspace_or_roots(
+            &skill_root.display().to_string(),
+            ws.path(),
+            &roots,
+        )
+        .expect("verified skill root should list");
+        assert!(root_nodes.iter().any(|n| n.name == "scripts" && n.is_dir));
+
+        let script_nodes = super::list_directory_in_workspace_or_roots(
+            &scripts_canon.display().to_string(),
+            ws.path(),
+            &roots,
+        )
+        .expect("verified skill subdir should list");
+        assert!(script_nodes.iter().any(|n| n.name == "render.py" && !n.is_dir));
+
+        assert!(super::list_directory_in_workspace_or_roots(
+            &format!("{}/../unapproved", skill_root.display()),
+            ws.path(),
+            &roots
+        )
+        .is_err());
+        let err = super::list_directory_in_workspace_or_roots(
+            &unapproved_dir.canonicalize().unwrap().display().to_string(),
+            ws.path(),
+            &roots,
+        )
+        .err()
+        .expect("unapproved external path must fail");
+        assert!(err.contains("READ_PATH_OUT_OF_WORKSPACE"), "got: {err}");
+
+        #[cfg(unix)]
+        {
+            let link = skill_root.join("escape-dir");
+            std::os::unix::fs::symlink(unapproved_dir.canonicalize().unwrap(), &link).unwrap();
+            assert!(super::list_directory_in_workspace_or_roots(
+                &link.display().to_string(),
+                ws.path(),
+                &roots
+            )
+            .is_err());
         }
     }
 

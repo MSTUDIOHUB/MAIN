@@ -26,7 +26,7 @@ async function mountPlanQuestions(page: Page, theme: "light" | "dark" | "black")
   })).toBe("run-e2e-awaiting-choice");
   await page.evaluate(async theme => {
     const store = await import("/src/store/useAppStore.ts");
-    const runtime = await import("/src/lib/runtime-v2/index.ts");
+    const runtime = await import("/src/lib/runtime/index.ts");
     window.history.replaceState(null, "", "/?e2eScenario=question-answer-history");
     const state = store.useAppStore.getState();
     const marker = state.harnessRunMarker!;
@@ -114,7 +114,7 @@ test("a restored validation question opens the hidden capsule and resumes the or
   const prompt = "是否允许为当前方案加入自动验收？";
   await page.evaluate(async ({ requestId, prompt }) => {
     const store = await import("/src/store/useAppStore.ts");
-    const runtime = await import("/src/lib/runtime-v2/index.ts");
+    const runtime = await import("/src/lib/runtime/index.ts");
     const state = store.useAppStore.getState();
     const marker = state.harnessRunMarker!;
     const checkpoint = runtime.normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[marker.turnId])!;
@@ -198,7 +198,7 @@ for (const theme of ["light", "dark", "black"] as const) {
 
     await page.evaluate(async () => {
       const store = await import("/src/store/useAppStore.ts");
-      const runtime = await import("/src/lib/runtime-v2/index.ts");
+      const runtime = await import("/src/lib/runtime/index.ts");
       const state = store.useAppStore.getState();
       const marker = state.harnessRunMarker!;
       const snapshot = store.buildSessionRuntimeSnapshotFromStoreState(state);
@@ -221,7 +221,7 @@ for (const theme of ["light", "dark", "black"] as const) {
     await mountPlanQuestions(page, theme);
     await page.evaluate(async () => {
       const store = await import("/src/store/useAppStore.ts");
-      const runtime = await import("/src/lib/runtime-v2/index.ts");
+      const runtime = await import("/src/lib/runtime/index.ts");
       const state = store.useAppStore.getState();
       const marker = state.harnessRunMarker!;
       const turn = {

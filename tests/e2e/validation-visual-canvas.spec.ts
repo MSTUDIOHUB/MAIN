@@ -4,7 +4,7 @@ import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 const fixtureUrl = "/?e2eScenario=awaiting-choice";
 
 async function seedValidationVisuals(page: Page, theme: "light" | "dark" | "black", language: "zh" | "en" = "zh",
-  scenario: "pair" | "single" | "running" | "many" = "pair", observation?: string) {
+  scenario: "pair" | "single" | "running" | "many" | "repeat" | "commands" = "pair", observation?: string) {
   await page.goto(fixtureUrl);
   await expect.poll(() => page.evaluate(async () => {
     const url = performance.getEntriesByType("resource")
@@ -162,7 +162,38 @@ async function seedValidationVisuals(page: Page, theme: "light" | "dark" | "blac
       },
       { id: 7, type: "agent", turnId, visibility: "assistant_final", content: "已修复结算卡片的底部留白与定位，二次浏览器验证全部 3 项布局断言通过，按钮与页脚完全分离。" },
     ];
-    if (scenario === "many") {
+    if (scenario === "commands") {
+      const { buildValidationVisualEvidence, validationImageDigest } = await import("/src/lib/validationVisual.ts");
+      const command = "node render.mjs --input fixtures/checkout/full-cart.json --viewport 960x540 " +
+        "--capture checkout --details checkout-summary --theme dark --output artifacts/before.png --detail-output artifacts/detail.png";
+      const tool = (id: number, toolCallId: string) => ({
+        ...taskFlow[4], id, toolCallId, toolName: "run_command", target: command,
+      });
+      const shot = async (id: number, toolCallId: string, name: string, previewDataUrl: string) => {
+        const path = "artifacts/" + name;
+        const validationVisual = buildValidationVisualEvidence({ toolName: "run_command", toolCallId,
+          args: { command }, output: { exitCode: 0, fileSizeBytes: 1440 }, screenshotPath: path,
+          imageDigest: validationImageDigest(previewDataUrl), language });
+        return { ...taskFlow[5], id, validationVisual, image: {
+          ...taskFlow[5].image!, id: validationVisual.id, path, label: name, previewDataUrl,
+          thumbnailDataUrl: await createPersistedImageThumbnail(previewDataUrl, [256]),
+        } };
+      };
+      taskFlow.splice(1, 5, tool(2, "cmd-a"),
+        await shot(3, "cmd-a", "before.png", failPng),
+        await shot(8, "cmd-a", "detail.png", drawMockScreenshot("failed", "Detail")),
+        taskFlow[3], tool(5, "cmd-b"),
+        await shot(6, "cmd-b", "before.png", passPng));
+    } else if (scenario === "repeat") {
+      const { validationImageDigest } = await import("/src/lib/validationVisual.ts");
+      taskFlow.splice(1, 3);
+      const template = taskFlow.find(block => block.id === 6)!;
+      const id = "browser_evaluate:eval-repeat";
+      Object.assign(template.validationVisual!, { imageDigest: validationImageDigest(passPng) });
+      taskFlow.splice(-1, 0, { ...taskFlow[1], id: 8, toolCallId: "eval-repeat" },
+        { ...template, id: 9, image: { ...template.image!, id },
+          validationVisual: { ...template.validationVisual!, id, toolCallId: "eval-repeat" } });
+    } else if (scenario === "many") {
       const template = taskFlow.find(block => block.id === 6)!;
       for (let n = 3; n <= 6; n++) {
         const id = `browser_evaluate:eval-${n}`;
@@ -211,6 +242,13 @@ async function seedValidationVisuals(page: Page, theme: "light" | "dark" | "blac
       harnessRunMarker: { ...state.harnessRunMarker, status: running ? "running" : "completed" },
     };
     const snapshot = buildSessionRuntimeSnapshotFromStoreState(current);
+    if (scenario === "repeat") {
+      const saved = snapshot.taskFlow.filter((item: any) => item.validationVisual);
+      const digest = saved[0]?.validationVisual?.imageDigest;
+      if (saved.length !== 2 || !digest || saved.some((item: any) => item.validationVisual.imageDigest !== digest ||
+        !item.image.thumbnailDataUrl || item.image.previewDataUrl)) throw new Error("Missing or invalid saved screenshot evidence");
+      current.taskFlow = snapshot.taskFlow;
+    }
     if (JSON.stringify(snapshot).includes(failPng) || JSON.stringify(snapshot).includes(passPng)) {
       throw new Error("Full validation PNG leaked into persisted session snapshot");
     }
@@ -257,6 +295,150 @@ test("Canvas renders observation Markdown per frame and preserves the original q
   await page.getByTestId("canvas-vv-frame-tab").last().click();
   await expect(panel).toContainText("已修复结算卡片");
   await expect(panel.locator("li")).toHaveCount(0);
+});
+
+test("command cards keep local previews and open the entire turn at the chosen frame", async ({ page }, info) => {
+  await installCapsuleFixtureStartup(page);
+  await seedValidationVisuals(page, "dark", "zh", "commands");
+  const t = (id: string) => page.getByTestId(id);
+  const cards = t("validation-visual-capture");
+  await expect(cards).toHaveCount(2);
+  const first = cards.first();
+  const second = cards.last();
+  await expect(first.getByTestId("validation-visual-filmstrip-item")).toHaveCount(2);
+  await expect(first).toContainText("2 / 2");
+  await expect(second.getByTestId("validation-visual-filmstrip-item")).toHaveCount(0);
+  await expect(second.locator(".validation-visual-title")).toHaveText("before.png");
+  await expect(first.locator(".validation-visual-target")).toContainText("node render.mjs");
+  await expect(first.locator(".validation-visual-summary")).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("command-cards.png"), animations: "disabled" });
+
+  await first.getByTestId("validation-visual-filmstrip-item").first().click();
+  await first.getByTestId("open-validation-visual-canvas").click();
+  const tabs = t("canvas-vv-frame-tab");
+  await expect(tabs).toHaveCount(3);
+  await expect(tabs.first()).toHaveAttribute("aria-pressed", "true");
+  await expect(first).toHaveAttribute("data-active", "true");
+  await expect(second).not.toHaveAttribute("data-active", "true");
+  await t("canvas-vv-annotate").click();
+  await page.keyboard.press("ArrowRight");
+  await t("canvas-vv-annotation").fill("第一张截图的批注");
+  await t("return-to-conversation").click();
+  await expect(first.getByTestId("open-validation-visual-canvas")).toBeFocused();
+
+  const compare = second.getByTestId("compare-validation-visual-canvas");
+  await compare.click();
+  const left = t("canvas-vv-compare-left").getByRole("combobox");
+  await expect(left).toHaveValue("1");
+  await expect(t("canvas-vv-compare-right").getByRole("combobox")).toHaveValue("2");
+  await left.selectOption("0");
+  await expect(t("canvas-vv-compare-left").getByRole("textbox")).toHaveValue("第一张截图的批注");
+  await t("return-to-conversation").click();
+  await expect(compare).toBeFocused();
+  await expect(first).toContainText("1 / 2");
+  await t("turn-outputs").getByText("查看预览与快照").click();
+  await t("turn-outputs").getByRole("button", { name: /验证截图.*3/ }).click();
+  await expect(tabs).toHaveCount(3);
+  await expect(tabs.last()).toHaveAttribute("aria-pressed", "true");
+});
+
+test("a repeated command frame moves to its latest card without losing the ongoing review", async ({ page }) => {
+  await installCapsuleFixtureStartup(page);
+  const { storeUrl } = await seedValidationVisuals(page, "light", "zh", "commands");
+  const t = (id: string) => page.getByTestId(id);
+  const cards = t("validation-visual-capture");
+  await cards.first().getByTestId("open-validation-visual-canvas").click();
+  await t("canvas-vv-annotate").click();
+  await page.keyboard.press("ArrowRight");
+  const note = t("canvas-vv-annotation");
+  await note.fill("保留这次选区");
+  await page.evaluate(async url => {
+    const { useAppStore } = await import(url);
+    const state = useAppStore.getState();
+    const prior = state.taskFlow.find((block: any) => block.id === 8);
+    const id = "command_screenshot:cmd-c:artifacts/detail.png";
+    const command = { ...state.taskFlow.find((block: any) => block.id === 5), id: 9, toolCallId: "cmd-c" };
+    const repeated = { ...prior, id: 10, image: { ...prior.image, id },
+      validationVisual: { ...prior.validationVisual, id, toolCallId: "cmd-c" } };
+    const taskFlow = [...state.taskFlow.slice(0, -1), command, repeated, state.taskFlow.at(-1)];
+    useAppStore.setState({ taskFlow, conversationTurns: state.conversationTurns.map((turn: any) => ({
+      ...turn, collapsed: false, processCollapsed: false, blockIds: taskFlow.map(block => block.id),
+    })) });
+  }, storeUrl);
+  await expect(cards).toHaveCount(3);
+  await expect(t("validation-visual-filmstrip-item")).toHaveCount(0);
+  await expect(cards.last()).toContainText(/相同画面\s*2 次/);
+  await expect(cards.last()).toHaveAttribute("data-active", "true");
+  await expect(t("canvas-vv-frame-tab")).toHaveCount(3);
+  await expect(t("canvas-vv-frame-tab").last()).toHaveAttribute("aria-pressed", "true");
+  await expect(t("canvas-vv-receipt-panel")).toContainText(/相同画面\s*2 次/);
+  await expect(note).toHaveValue("保留这次选区");
+  await t("return-to-conversation").click();
+  await expect(cards.last().getByTestId("open-validation-visual-canvas")).toBeFocused();
+});
+
+test("restored turns keep identical captures, command IDs and Canvas selection separate", async ({ page }) => {
+  await installCapsuleFixtureStartup(page);
+  const { storeUrl } = await seedValidationVisuals(page, "black", "zh", "commands");
+  await page.evaluate(async url => {
+    const { useAppStore, buildSessionRuntimeSnapshotFromStoreState } = await import(url);
+    const saved = buildSessionRuntimeSnapshotFromStoreState(useAppStore.getState());
+    const turnId = "next-command-turn";
+    // Replay only the first command in another turn, including the same frame IDs.
+    const next = saved.taskFlow.slice(0, 4).map((block: any) => ({ ...block, turnId, id: block.id + 100 }));
+    const turn = saved.conversationTurns[0];
+    useAppStore.setState({
+      taskFlow: [...saved.taskFlow, ...next],
+      conversationTurns: [
+        { ...turn, runtimeOutcome: { ...turn.runtimeOutcome, resultKind: "canceled" } },
+        { ...turn, id: turnId, blockIds: next.map((block: any) => block.id) },
+      ],
+    });
+  }, storeUrl);
+  const cards = page.getByTestId("validation-visual-capture");
+  await expect(cards).toHaveCount(3);
+  await expect(cards.getByTestId("validation-visual-filmstrip-item")).toHaveCount(4);
+  await expect(cards.first()).not.toContainText("相同画面");
+  await expect(cards.last()).not.toContainText("相同画面");
+  for (const [card, count] of [[cards.last(), 2], [cards.first(), 3]] as const) {
+    const open = card.getByTestId("open-validation-visual-canvas");
+    await open.click();
+    const tabs = page.getByTestId("canvas-vv-frame-tab");
+    await expect(tabs).toHaveCount(count);
+    await expect(tabs.nth(1)).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".validation-visual-card[data-active]")).toHaveCount(1);
+    await expect(card).toHaveAttribute("data-active", "true");
+    await page.getByTestId("return-to-conversation").click();
+    await expect(open).toBeFocused();
+  }
+});
+
+test("identical captures share a single preview and Canvas frame with an occurrence count", async ({ page }, info) => {
+  await installCapsuleFixtureStartup(page);
+  const { storeUrl } = await seedValidationVisuals(page, "light", "zh", "repeat");
+  const card = page.getByTestId("validation-visual-capture");
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText(/相同画面\s*2 次/);
+  await expect(card.getByTestId("validation-visual-filmstrip-item")).toHaveCount(0);
+  await expect(card.getByTestId("compare-validation-visual-canvas")).toHaveCount(0);
+  await card.screenshot({ path: info.outputPath("same-frame.png"), animations: "disabled" });
+  await card.getByTestId("open-validation-visual-canvas").click();
+  await expect(page.getByTestId("canvas-validation-visual-view")).toBeVisible();
+  await expect(page.getByTestId("canvas-validation-visual-view")).toContainText(/相同画面\s*2 次/);
+  await page.getByTestId("canvas-vv-annotate").click();
+  await page.keyboard.press("ArrowRight");
+  const note = page.getByTestId("canvas-vv-annotation");
+  await note.fill("保留这条批注");
+  await page.evaluate(async url => {
+    const { useAppStore } = await import(url);
+    const state = useAppStore.getState();
+    const prior = state.taskFlow.find((item: any) => item.id === 9);
+    const extra = { ...prior, id: 10, validationVisual: { ...prior.validationVisual, id: "eval-last", toolCallId: "last" } };
+    useAppStore.setState({ taskFlow: [...state.taskFlow, extra], conversationTurns: state.conversationTurns.map((turn: any) =>
+      turn.id === prior.turnId ? { ...turn, blockIds: [...turn.blockIds, 10] } : turn) });
+  }, storeUrl);
+  await expect(page.getByTestId("canvas-validation-visual-view")).toContainText(/相同画面\s*3 次/);
+  await expect(note).toHaveValue("保留这条批注");
 });
 
 test("a single browser check stays centered and surfaces console errors alongside a pass", async ({ page }, info) => {

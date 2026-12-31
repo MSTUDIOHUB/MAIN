@@ -37,7 +37,7 @@ export interface ApplySubmitVisibleTurnInput {
   uiParentTurnId?: string | null;
   parentPlanTurnId?: string | null;
   sourcePlanDraft?: import("../lib/planDrafts").PlanDraftRecord;
-  approvedPlanContinuation?: import("../lib/runtime-v2/contracts").ApprovedWorkPlanContinuationReference;
+  approvedPlanContinuation?: import("../lib/runtime/contracts").ApprovedWorkPlanContinuationReference;
   isInternalTurn: boolean;
   shouldExplicitlyReuseCurrentTurn: boolean;
   shouldAutoResumeChoiceTurn: boolean;

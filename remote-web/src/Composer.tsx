@@ -1,15 +1,18 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent } from "react";
 import {
-  IconArrowUp, IconAt, IconBook, IconCanvas, IconChat, IconCheck, IconCircleHelp, IconClose, IconParameter, IconGlobe,
-  IconImageIcon, IconNote, IconPlus, IconStop, IconSubagent, IconZap,
+  IconArrowUp, IconAt, IconCanvas, IconCircleHelp, IconClose, IconGlobe,
+  IconNote, IconPlus, IconStop, IconSubagent, IconTool, IconZap,
 } from "../../src/components/Icons";
+import { ComposerAddActions, ComposerModeActions, type ComposerTaskMode } from "../../src/components/ComposerAddActions";
+import { decodeSkillDraft, encodeSkillDraft, type SkillMention } from "../../src/lib/skillMentions";
 import { CollaborationNotices } from "./SessionCollaboration";
 import { parseMainIntentShortcut } from "../../src/lib/runIntent";
 import { parseGrillMeCommand } from "../../src/lib/grillMe";
+import { hasVisualizePrefix, withVisualizePrefix } from "../../src/lib/visualizeCommand";
 import { useEngineManual } from "./EngineManual";
 import { AutoReviewButton } from "./AutoReviewButton";
 import { ComposerReasoningButton } from "./ComposerReasoningButton";
-import { useComposerPicker, type Request } from "./ComposerPicker";
+import { composerCommandPrefix, useComposerPicker, type Request } from "./ComposerPicker";
 import { ComposerUsage } from "./ComposerUsage";
 import { iconLabel } from "./iconLabel";
 import { randomCommandId } from "./crypto";
@@ -20,16 +23,19 @@ import "./composer.css";
 interface Draft {
   text: string;
   modelId?: string;
-  intent?: "chat" | "plan" | "execute";
+  intent?: ComposerTaskMode;
   // Hosts predating shared toggles only accept per-message overrides.
   localPreferences?: Partial<RemoteComposerPreferences>;
   preferencesEdited?: boolean;
   knowledge: { kbId: string; indexRevision: string; name: string }[];
+  skills: SkillMention[];
   files: string[];
   images: string[];
 }
 
-const blank: Draft = { text: "", files: [], images: [], knowledge: [] };
+const blank: Draft = { text: "", files: [], images: [], knowledge: [], skills: [] };
+const mergeSkills = (previous: SkillMention[], added: SkillMention[]) =>
+  [...new Map([...previous, ...added].map(skill => [skill.reference, skill])).values()];
 type Submission = Extract<RemoteAppPhoneToDesktop, { type: "guide_run" | "send_instruction" }>;
 
 export function useDrafts(snapshot: RemoteSnapshotPayload) {
@@ -43,18 +49,31 @@ export function useDrafts(snapshot: RemoteSnapshotPayload) {
       return { ...current, [key]: { ...previous, ...(typeof patch === "function" ? patch(previous) : patch) } };
     });
   };
-  const clearIfUnchanged = () => {
-    setValues(current => current[key] === draft
-      ? { ...current, [key]: {
-          ...blank, modelId: draft.modelId,
-          localPreferences: draft.localPreferences,
-        } } : current);
+  const clearSubmitted = () => {
+    setValues(current => {
+      const latest = current[key];
+      if (latest === draft) return { ...current, [key]: {
+        ...blank, modelId: draft.modelId, localPreferences: draft.localPreferences,
+      } };
+      // A delayed receipt only consumes the original chips, even if the user
+      // already selected another skill or re-added the same one.
+      if (!latest || !draft.skills.length) return current;
+      const skills = latest.skills.filter(skill => !draft.skills.includes(skill));
+      return { ...current, [key]: { ...latest, skills } };
+    });
   };
   const reference = (path: string) => edit(prev => ({ files: [...new Set([...prev.files, path])] }));
   const addKnowledge = (kbId: string, indexRevision: string, name: string) => edit(prev => ({
     knowledge: [...prev.knowledge.filter(item => item.kbId !== kbId), { kbId, indexRevision, name }],
   }));
-  return { draft, edit, clearIfUnchanged, reference, addKnowledge };
+  const reuse = (message: string) => {
+    const { text, skills } = decodeSkillDraft(message);
+    edit(prev => ({
+      text: [prev.text, text].filter(Boolean).join("\n"),
+      skills: mergeSkills(prev.skills, skills),
+    }));
+  };
+  return { draft, edit, clearSubmitted, reference, addKnowledge, reuse };
 }
 
 function readImage(file: File): Promise<string> {
@@ -115,7 +134,7 @@ function resizeTextarea(input: HTMLTextAreaElement) {
 }
 
 export function Composer({ snapshot, values, openFiles, openKnowledge, disabled, send, notify, request }: ComposerProps) {
-  const { draft, edit, clearIfUnchanged } = values;
+  const { draft, edit, clearSubmitted } = values;
   const { sessionTarget, stopTarget, guidanceTarget, isGenerating } = snapshot;
   const owner = ownerKey(sessionTarget);
   const zh = snapshot.language === "zh";
@@ -125,11 +144,18 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const shell = useRef<HTMLElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const compositionEnd = useRef(0);
+  const [composingCommand, setComposingCommand] = useState(false);
+  const commandPrefix = composingCommand ? "" : composerCommandPrefix(draft.text, project);
+  const visualize = hasVisualizePrefix(commandPrefix);
+  const editorInput = draft.text.slice(commandPrefix.length);
+  const withCommand = (body: string) => visualize ? withVisualizePrefix(commandPrefix, body) : commandPrefix + body;
   const imagePicker = useRef<HTMLInputElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const [uploading, setUploading] = useState(false);
   const [popup, setPopup] = useState<Popup>();
-  const picker = useComposerPicker(snapshot, request, input, (choice, text) => {
+  const picker = useComposerPicker(snapshot, request, input, !!commandPrefix, (choice, body) => {
+    const text = withCommand(body);
+    if (choice.type === "skill") return edit(prev => ({ text, skills: mergeSkills(prev.skills, [choice.skill]) }));
     if (choice.type === "file") values.reference(choice.path);
     if (choice.type === "knowledge") values.addKnowledge(choice.kbId, choice.indexRevision, choice.name);
     if (choice.type === "interview" && draft.intent !== "plan") edit({ text, intent: undefined });
@@ -161,7 +187,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
       document.removeEventListener("focusin", dismiss);
     };
   }, [popup, !!picker.popup, closePicker]);
-  useLayoutEffect(() => resizeTextarea(input.current!), [draft.text, owner, zh]);
+  useLayoutEffect(() => resizeTextarea(input.current!), [editorInput, owner, zh]);
   useLayoutEffect(() => {
     const field = input.current!;
     let width = field.clientWidth;
@@ -183,12 +209,12 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   // A retry after an uncertain acknowledgement must retain the original command
   // and identity. Guidance and queue are separate, explicit user actions.
   const retries = useRef(new WeakMap<Draft, Partial<Record<Submission["type"], Submission>>>());
-  const hasFiles = draft.files.length + draft.images.length + draft.knowledge.length > 0;
+  const hasAttachments = draft.files.length + draft.images.length + draft.knowledge.length + draft.skills.length > 0;
   const shortcut = project ? parseMainIntentShortcut(draft.text) : null;
   const intent = shortcut?.intent === "plan" ? "plan" : draft.intent;
   const text = (shortcut?.intent === "plan" ? shortcut.rest : draft.text).trim();
   const interview = project && parseGrillMeCommand(text);
-  const hasPayload = !!text || hasFiles;
+  const hasPayload = !!(visualize ? editorInput.trim() : text) || hasAttachments;
   const shared = snapshot.composerPreferences;
   const preferences = shared === undefined ? draft.localPreferences : shared;
   const webSearchEnabled = preferences?.webSearchEnabled === true;
@@ -210,7 +236,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   }
   // Guidance only carries text. Inherited session defaults do not change a
   // running turn. A fresh selection belongs on a queued instruction.
-  const canGuide = isGenerating && snapshot.canGuide && guidanceTarget && !hasFiles &&
+  const canGuide = isGenerating && snapshot.canGuide && guidanceTarget && !hasAttachments &&
     !draft.modelId && !intent && !interview && !(draft.preferencesEdited && (webSearchEnabled || preferSubagents));
   const disabledSend = disabled || !sessionTarget || uploading || !hasPayload;
 
@@ -226,7 +252,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
         ? { type: "guide_run", commandId, text, target: guidanceTarget }
         : {
             type: "send_instruction", commandId, clientSubmissionId: commandId, target: sessionTarget,
-            text, mode: isGenerating ? "queue" : "send", modelId: draft.modelId,
+            text: encodeSkillDraft(text, draft.skills), mode: isGenerating ? "queue" : "send", modelId: draft.modelId,
             explicitIntent: intent, images: draft.images, contextMentions: draft.files, attachedFiles: [],
             webSearchEnabled, preferSubagents,
             knowledgeReferences: draft.knowledge.map(({ kbId, indexRevision }) => ({ kbId, indexRevision })),
@@ -239,7 +265,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
     if (!response) return;
     delete pending[action];
     if (response.ok) {
-      clearIfUnchanged();
+      clearSubmitted();
       if (response.disposition === "queued") notify(zh ? "已加入队列" : "Queued");
     }
   }
@@ -276,21 +302,31 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   };
   const modeTitle = zh ? "任务模式" : "Mode";
   const helpTitle = zh ? "打开 MAIN 使用指南" : "Open the MAIN quick guide";
-  const imageTitle = zh ? "添加图片" : "Attach images";
+  const addTitle = zh ? "附加文件" : "Attach file";
   const placeholder = !sessionTarget ? (zh ? "请选择或新建会话" : "Choose or create a session")
-    : !project ? (zh ? "输入需求..." : "Describe what you need...")
-    : (zh ? "输入需求，/ 选指令，# 选资料…" : "Describe what you need, / for shortcuts, # for references...");
-  const ModeIcon = intent === "plan" ? IconNote : intent === "chat" ? IconChat : intent === "execute" ? IconZap : IconParameter;
+    : !project ? (zh ? "输入需求，$ 选技能…" : "Message, $ for skills…")
+    : (zh ? "输入需求，/ 选指令，$ 选技能，# 选资料…" : "Message, / shortcuts, $ skills, # references…");
   const selectMode = (next: Draft["intent"]) => {
     edit({ intent: next, ...(shortcut?.intent === "plan" ? { text: shortcut.rest } : {}) });
     setPopup(undefined);
     closePicker();
     input.current?.focus();
   };
-  const pickImage = () => {
-    setPopup(undefined);
-    imagePicker.current?.click();
-  };
+  const modeChips = [
+    draft.intent && !shortcut && {
+      id: draft.intent, label: modeLabel[draft.intent], remove: () => selectMode(undefined),
+    },
+    commandPrefix && {
+      id: visualize ? "visualize" : "grill",
+      label: visualize ? (zh ? "可视化" : "Visualize") : (zh ? "询问" : "Ask"),
+      remove: () => {
+        edit({ text: editorInput });
+        setPopup(undefined);
+        closePicker();
+        input.current?.focus();
+      },
+    },
+  ];
 
   return (
     <footer className="composer" data-testid="composer-shell" ref={shell}
@@ -311,7 +347,11 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
         {picker.popup}
         {collaboration && sessionTarget && <CollaborationNotices state={collaboration} zh={zh} disabled={disabled}
           send={send} target={sessionTarget} preferSubagents={preferSubagents}/>}
-        {hasFiles && <div className="composer-chips">
+        {hasAttachments && <div className="composer-chips">
+          {draft.skills.map(skill => <button key={skill.reference} data-testid="skill-selection-chip"
+            aria-label={(zh ? "移除技能 " : "Remove Skill ") + skill.name}
+            onClick={() => edit({ skills: draft.skills.filter(s => s.reference !== skill.reference) })}>
+            <span>${skill.name}</span><IconClose className="icon" /></button>)}
           {draft.files.map(path => <button key={path} title={path}
             aria-label={zh ? "移除引用 " + path : "Remove reference " + path}
             onClick={() => edit({ files: draft.files.filter(p => p !== path) })}>
@@ -332,14 +372,15 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
           aria-expanded={picker.popup ? true : undefined}
           aria-controls={picker.popup ? "composer-picker" : undefined}
           aria-activedescendant={picker.activeId}
-          value={draft.text} onPaste={paste}
+          value={editorInput} onPaste={paste}
           onPointerDown={() => { setPopup(undefined); closePicker(); }}
           onChange={e => {
             setPopup(undefined);
-            edit({ text: e.target.value });
+            edit({ text: withCommand(e.target.value) });
             picker.update(e.currentTarget);
           }}
-          onCompositionEnd={() => { compositionEnd.current = Date.now(); }}
+          onCompositionStart={() => setComposingCommand(!commandPrefix)}
+          onCompositionEnd={() => { setComposingCommand(false); compositionEnd.current = Date.now(); }}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing || e.keyCode === 229 || Date.now() - compositionEnd.current < 140) return;
             if (picker.keyDown(e)) return;
@@ -361,30 +402,29 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
           e.target.value = "";
         }} />
         <div ref={toolbar} className="composer-toolbar" data-testid="composer-input-toolbar">
-          {popup === "attachments" && <div className="composer-popup" role="group" aria-label={zh ? "附加文件" : "Attach file"}>
-            <button disabled={uploading} onClick={pickImage}><IconImageIcon className="icon" />{imageTitle}</button>
-            <button onClick={() => { setPopup(undefined); openFiles(); }}>
-              <IconAt className="icon" />{zh ? "引用项目文件" : "Reference file"}</button>
-            <button onClick={() => { setPopup(undefined); openKnowledge(); }}>
-              <IconBook className="icon" />{zh ? "引用知识库" : "Reference knowledge base"}</button>
-            {!showEngine && engine.trigger}
-            <button onClick={() => toggle("mode")}><ModeIcon className="icon" />{modeTitle}</button>
-            {!showHelp && <button onClick={() => toggle("help")}>
+          {popup === "attachments" && <div className="composer-popup" role="group" aria-label={addTitle}>
+            <ComposerAddActions zh={zh} project={project} imagesOnly onChoose={action => {
+              setPopup(undefined);
+              if (action === "attach") imagePicker.current?.click();
+              if (action === "skill") picker.openSkills();
+              if (action === "file") openFiles();
+              if (action === "knowledge") openKnowledge();
+              if (action === "mode") setPopup("mode");
+            }} />
+            {project && !showEngine && engine.trigger}
+            {project && !showHelp && <button onClick={() => toggle("help")}>
               <IconCircleHelp className="icon" />{helpTitle}</button>}
           </div>}
           {engine.panel}
           {popup === "mode" && <div className="composer-popup" role="group" aria-label={modeTitle}>
-            {([undefined, "chat", "plan", "execute"] as const).map(id =>
-              <button key={id || "auto"} aria-pressed={intent === id} onClick={() => selectMode(id)}>
-                {id ? modeLabel[id] : (zh ? "自动" : "Auto")}
-                {intent === id && <IconCheck className="icon" />}
-              </button>)}
+            <ComposerModeActions zh={zh} selected={intent} onChoose={selectMode} />
           </div>}
           {popup === "help" && <div className="composer-popup composer-help" id="main-onboarding-panel">
             <div className="composer-picker-title">{zh ? "MAIN 使用指南" : "MAIN QUICK GUIDE"}
               <button {...iconLabel(zh ? "关闭指南" : "Close guide")} onClick={() => setPopup(undefined)}><IconClose className="icon" /></button>
             </div>
             <p><IconPlus className="icon" />{zh ? "添加图片，也可以直接粘贴。" : "Attach images or paste them into your message."}</p>
+            <p><IconTool className="icon" />{zh ? "输入 $ 或点「＋ → 选择技能」，为这条消息添加技能。" : "Type $ or tap + → Choose a Skill to attach skills to this message."}</p>
             <p><IconCanvas className="icon" />{zh ? "在开头输入 /可视化，生成可交互的图表或演示。" : "Start with /visualize to generate an interactive chart or demo."}</p>
             {project && <>
               <p><IconNote className="icon" />{zh ? "输入 /计划 或按 Shift + Tab 起草计划。生成后，点顶部「计划」查看详情。" : "Use /plan or Shift + Tab to draft a plan. Open Plan in the title bar to see it."}</p>
@@ -397,9 +437,8 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
             {snapshot.usage && <ComposerUsage usage={snapshot.usage} modelId={draft.modelId} text={draft.text} imageCount={draft.images.length}
               zh={zh} open={popup === "usage"} toggle={() => toggle("usage")} />}
             <button ref={addButton} className="panel-tab-icon-button" disabled={!sessionTarget || uploading}
-              {...iconLabel(project ? (zh ? "附加文件" : "Attach file") : imageTitle)}
-              aria-expanded={project ? popup === "attachments" : undefined}
-              onClick={project ? () => toggle("attachments") : pickImage}><IconPlus className="icon" /></button>
+              {...iconLabel(addTitle)} aria-expanded={popup === "attachments"}
+              onClick={() => toggle("attachments")}><IconPlus className="icon" /></button>
             <button className="panel-tab-icon-button" data-testid="composer-web-search-toggle"
               disabled={unavailable} aria-pressed={webSearchEnabled} {...iconLabel(zh ? "联网搜索" : "Search web")}
               onClick={() => void togglePreference("webSearchEnabled")}>
@@ -418,9 +457,9 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
               <IconCircleHelp className="icon" /></button>}
           </div>
           <div className="composer-actions" ref={actions}>
-            {draft.intent && !shortcut && <button className="composer-mode" data-testid={"composer-mode-chip-" + draft.intent}
-              aria-label={(zh ? "移除" : "Remove ") + modeLabel[draft.intent]} onClick={() => selectMode(undefined)}>
-              {modeLabel[draft.intent]}<IconClose className="icon" /></button>}
+            {modeChips.map(chip => chip && <button key={chip.id} className="composer-mode" data-testid={"composer-mode-chip-" + chip.id}
+              aria-label={(zh ? "移除" : "Remove ") + chip.label} onClick={chip.remove}>
+              {chip.label}<IconClose className="icon" /></button>)}
             <ComposerReasoningButton
               snapshot={snapshot}
               modelId={draft.modelId}

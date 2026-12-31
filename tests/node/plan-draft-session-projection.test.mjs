@@ -5,8 +5,8 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const native = { invoke: async () => null, isTauri: () => false, listen: async () => () => {}, open: async () => null, relaunch: async () => {}, exit: async () => {}, check: async () => null };
 const load = createTsModuleLoader(Object.fromEntries(["@tauri-apps/api/core", "@tauri-apps/api/event", "@tauri-apps/plugin-dialog", "@tauri-apps/plugin-opener", "@tauri-apps/plugin-process", "@tauri-apps/plugin-updater"].map(name => [name, native])));
-const runtime = load("src/lib/runtime-v2/index.ts");
-const { PlanLedger } = load("src/store/runtimeV2/planLedger.ts");
+const runtime = load("src/lib/runtime/index.ts");
+const { PlanLedger } = load("src/store/runtime/planLedger.ts");
 const records = load("src/lib/planDocumentRecords.ts");
 const { hashPlanDraftCandidate } = load("src/lib/planDrafts.ts");
 const { normalizeSessionRuntimeSnapshot } = load("src/store/useAppStore.ts");

@@ -51,8 +51,8 @@ test("an edited cancellation is archived by identity without replacing another t
 });
 
 test("a legacy message cache cannot reintroduce an archived request into Plan or Analyze", () => {
-  const { priorPlanConversationMessages } = load("src/store/runtimeV2/planConversationHistory.ts");
-  const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+  const { priorPlanConversationMessages } = load("src/store/runtime/planConversationHistory.ts");
+  const { providerHistory } = load("src/store/runtime/executionProviderHistory.ts");
   const current = { id: "revised", userPrompt: "Read only the entry point." };
   const state = {
     config: { local: { contextLimit: 16384 } },

@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const { assessPlanSubmission, isValidationReadinessOnlyDiagnostics } = load("src/store/runtimeV2/planSubmissionAssessment.ts");
-const { assertAdmittedPlanCriteriaMapped } = load("src/store/runtimeV2/planSubmissionPolicy.ts");
-const { workPlanDraftFromSubmission } = load("src/store/runtimeV2/workPlanSubmission.ts");
+const { assessPlanSubmission, isValidationReadinessOnlyDiagnostics } = load("src/store/runtime/planSubmissionAssessment.ts");
+const { assertAdmittedPlanCriteriaMapped } = load("src/store/runtime/planSubmissionPolicy.ts");
+const { workPlanDraftFromSubmission } = load("src/store/runtime/workPlanSubmission.ts");
 const { PLAN_SUBMISSION_VALIDATION_REJECTION_CODE, recordRuntimeV2PlanSubmissionRejection,
-  restoreRuntimeV2PlanSubmissionRepairHistory } = load("src/store/runtimeV2/planSubmissionRepair.ts");
+  restoreRuntimeV2PlanSubmissionRepairHistory } = load("src/store/runtime/planSubmissionRepair.ts");
 
 const criterionIds = ["criterion-user-objective"];
 const candidate = () => ({
@@ -209,7 +209,7 @@ test("a behavioral implementation cannot enter review on build and manual checks
 });
 
 test("restored evidence levels apply per criterion without changing the remaining untyped slots", () => {
-  const { prepareAdaptiveWorkPlanCandidate } = load("src/store/runtimeV2/planVerificationControl.ts");
+  const { prepareAdaptiveWorkPlanCandidate } = load("src/store/runtime/planVerificationControl.ts");
   const aggregate = { objective: { acceptanceEvidenceRequirements: [null, "interaction"] }, subagents: [], events: [] };
   const submission = candidate();
   submission.changes[0].criterionIds = ["bundle", "click"];

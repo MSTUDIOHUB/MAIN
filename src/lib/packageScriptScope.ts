@@ -1,6 +1,6 @@
 import { analyzeValidationCommand, checkedSourceFiles, normalizeValidationWorkspaceCwd, optionalPackageScript,
   type CommandValidationScope as CommandScope } from "./validationContract";
-import { sameRuntimeV2File } from "./runtime-v2/fileIdentity";
+import { sameRuntimeV2File } from "./runtime/fileIdentity";
 
 export const packageCompiler = /^(?:npx\s+)?(?:vue-)?tsc\b/;
 export function packageScript(command: string) {

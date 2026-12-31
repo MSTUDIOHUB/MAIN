@@ -57,7 +57,7 @@ export function createDefaultAppConfig(): AppConfig {
     reasoningDisplay: "hidden",
     showLocalReasoningDetails: false,
     adaptiveReasoningRecovery: true,
-    allowReasoningEffortFallback: false,
+    allowReasoningEffortFallback: true,
     eventStreamMode: "dual",
     toolFeedbackFormat: "envelope_v1",
     local: { ...DEFAULT_LOCAL_CONFIG },

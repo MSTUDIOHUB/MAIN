@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { VisualState } from "../../lib/visualize";
+import { describeVisualIssue } from "../../lib/visualizeDiagnostics";
 import { frameShell, mountVisualFrame } from "./visualizeFrame";
 
 // Both clients publish the resolved theme here. The phone has no desktop store.
@@ -61,9 +62,8 @@ export default function VisualizeHtml(props: Props) {
       onLoad={() => setLoaded(true)} />
     {!ready && !error && <small role="status">{zh ? "正在准备本地交互…" : "Preparing local controls…"}</small>}
     {error && <div role="alert">
-      {error === "timeout" ? (zh ? "计算超时，已停止预览。" : "Time limit reached. Preview stopped.")
-        : (zh ? "无法运行此预览。请使用简单的本地控件、唯一 ID 和独立的 script 标签。" :
-          "Cannot run this preview. Use simple local controls, unique IDs and a separate script tag.")}
+      {error !== "timeout" && (zh ? "无法运行此预览。" : "Cannot run this preview. ")}
+      {describeVisualIssue(error, language)}
       <button type="button" onClick={() => { setError(""); setRetry(n => n+1); }}>{zh ? "重试" : "Retry"}</button>
       <details><summary>{zh ? "查看源码" : "View source"}</summary><pre>{html}</pre></details>
     </div>}

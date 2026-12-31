@@ -19,9 +19,9 @@ import {
 import { resolveOpenAiCloudCapabilities } from "../lib/openAiChatReplay";
 import { getCachedOmlxReasoningCapabilities } from "../lib/omlxReasoningCapabilities";
 import { isWorkspaceClearSubmissionBarrierActive } from "./workspaceClearSubmissionBarrier";
-import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtimeV2/workPlanAdapter";
-import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
+import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtime/workPlanAdapter";
+import { matchesRuntimeV2PlanReviewRequest } from "./runtime/planApproval";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime/checkpoint";
 import { projectRemoteSessionList, remoteMemberPreview } from "./remoteSessionCollaboration";
 import { deleteReviewedGroup, reviewCollaborationDeletion, hasCollaborationGroup, type DeletionReview } from "./sessionCollaborationDeletion";
 import { resolveMemberSelection } from "./sessionCollaborationView";

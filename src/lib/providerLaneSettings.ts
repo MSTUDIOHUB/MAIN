@@ -47,7 +47,7 @@ export function deriveStreamSettings(config: AppConfig): StreamSettings {
       // Local providers own the model's default reasoning capability. "auto"
       // sends no provider-specific override, so a thinking model may use its
       // advertised/default template while a non-thinking model remains
-      // unchanged. Runtime v2 must not globally disable local reasoning.
+      // unchanged. Runtime must not globally disable local reasoning.
       reasoningRequest: localReasoningMode === "off" ? "off" : "auto",
       localReasoningMode,
       localReasoningEffort,

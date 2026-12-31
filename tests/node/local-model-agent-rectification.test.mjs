@@ -107,16 +107,16 @@ const { preflightWorkspaceMutation } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/lib/workspaceMutationPreflight.ts"),
 );
 const { runtimeV2MutationSourceRefreshInstruction } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/executionMutationRejection.ts"),
+  path.join(workspaceRoot, "src/store/runtime/executionMutationRejection.ts"),
 );
 const { loadSkillCatalog, loadSkillContent, resolveSkillId } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/lib/agentSkills.ts"),
 );
 const { runtimeV2ContextBoundToolArguments } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/executionText.ts"),
+  path.join(workspaceRoot, "src/store/runtime/executionText.ts"),
 );
 const { parseExplicitTextToolEnvelope } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/runtime-v2/providerLane.ts"),
+  path.join(workspaceRoot, "src/lib/runtime/providerLane.ts"),
 );
 const { parseToolUseBlock } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/lib/textToolParser.ts"),

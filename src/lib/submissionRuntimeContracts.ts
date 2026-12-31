@@ -106,7 +106,7 @@ export interface SubmissionRuntimeContext {
   planInterviewMode?: import("./grillMe").PlanInterviewMode;
   allowVoluntaryPlanQuestions?: boolean;
   sourcePlanDraft?: import("./planDrafts").PlanDraftRecord;
-  approvedPlanContinuation?: import("./runtime-v2/contracts").ApprovedWorkPlanContinuationReference;
+  approvedPlanContinuation?: import("./runtime/contracts").ApprovedWorkPlanContinuationReference;
   knowledgeReferences?: readonly import("./knowledgeReferences").KnowledgeReference[];
   knowledgeContext?: import("./knowledgeReferences").KnowledgeContextPacket;
   /** Rebuildable workspace facts captured once for this Run. */

@@ -1,7 +1,7 @@
-import type { TurnAggregateV1 } from "../runtime-v2/aggregate";
-import { deriveRuntimeV2TerminalAcceptanceFacts, runtimeV2UnityVerificationStages, unityAcceptanceGap, type RuntimeV2TerminalAcceptanceFacts } from "../runtime-v2/terminalFacts";
-import { isRuntimeV2ValidationAttempt } from "../runtime-v2/validationAttempt";
-import { runtimeV2CommandResults } from "../runtime-v2/turnTaskCommands";
+import type { TurnAggregateV1 } from "../runtime/aggregate";
+import { deriveRuntimeV2TerminalAcceptanceFacts, runtimeV2UnityVerificationStages, unityAcceptanceGap, type RuntimeV2TerminalAcceptanceFacts } from "../runtime/terminalFacts";
+import { isRuntimeV2ValidationAttempt } from "../runtime/validationAttempt";
+import { runtimeV2CommandResults } from "../runtime/turnTaskCommands";
 
 export type TurnValidationSummary = {
   level: "passed" | "failed" | "pending";
@@ -37,6 +37,8 @@ export function turnValidationSummary(
   const failedLabel = zh ? "验证未通过" : "Checks failed";
   const pendingLabel = zh ? "待验证" : "Checks pending";
   const labels: string[] = [];
+  const outcomes = facts.outcomeChecks ?? [];
+  const verified = outcomes.filter(item => item.evidenceId).length;
   let failed = false;
   let pending = false;
   // Standalone commands have no file mutation boundary. Report the finite
@@ -64,10 +66,14 @@ export function turnValidationSummary(
     const direct = !facts.hasApprovedWorkPlan && !facts.hasExecutionContract;
     failed = facts.contractChecks.length ? facts.contractChecks.some(item => item.status === "failed")
       : validation.currentFailedCount > 0 && (!direct || !validation.allRequiredPassed);
-    pending = !failed && (!validation.currentPassedCount || validation.missingRequiredCount > 0 ||
+    pending = !failed && (!validation.currentPassedCount || validation.missingRequiredCount > 0 || verified < outcomes.length ||
       direct && !validation.allRequiredPassed);
     labels.push(failed ? failedLabel : pending ? pendingCheckDetail(validation, zh)
       : fileOnly ? (zh ? "文件检查通过" : "File checks passed") : (zh ? "检查通过" : "Checks passed"));
+  }
+  if (outcomes.length) {
+    pending ||= verified < outcomes.length;
+    labels.push(zh ? `已验证 ${verified}/${outcomes.length} 项需求` : `${verified}/${outcomes.length} outcomes verified`);
   }
   for (const check of facts.unityChecks) {
     if (check.status === "not_unity_project") continue;

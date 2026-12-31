@@ -23,7 +23,7 @@ import { buildRuntimeLanguageDirective } from "./languageContract";
 import { normalizeConversationDisplayTitle } from "./workflowModels";
 import { shouldUseRustProxyForLocalProvider } from "./localProviderRouting";
 import { TURN_CAPABILITIES, type SemanticCapability } from "./turnCapabilities";
-import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime-v2/workspaceReadPolicy";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime/workspaceReadPolicy";
 import { normalizeTurnClarification } from "./turnClarification";
 import { decodeSkillDraft } from "./skillMentions";
 import { hasVisualizePrefix } from "./visualizeCommand";
@@ -146,6 +146,7 @@ export function normalizePreflightResult(
   planContinuationCandidates: readonly PlanContinuationCandidate[] = [],
   previousInvestigationTurnId?: string,
   priorLimits?: Pick<SemanticTaskIntent, "forbiddenCapabilities" | "approvalRequiredCapabilities">,
+  previousFindings?: string,
 ): IntentPreflightResult | null {
   const invalid = (field: DiagnosticField) => { onInvalid?.(field); return null; };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalid("result");
@@ -247,11 +248,36 @@ export function normalizePreflightResult(
   // The model has already admitted implementation. A bare repair follow-up
   // can use the known investigation even when it omitted the optional link.
   const bareRepairFollowUp = /^(?:修复|修复一下|fix it)[。.!！]?$/i.test(currentInput.trim());
+  const continued = intent === "execute" && implementation && !clarification && !planContinuation &&
+    (candidate.continueInvestigation === true || (candidate.continueInvestigation === undefined && bareRepairFollowUp)) &&
+    previousInvestigationTurnId;
+  // Some endpoints group the checks with the other semantic fields.
+  // Both locations require the same scope and exact source grounding.
+  const checksInput = candidate.acceptanceChecks ?? (candidate.semantic as Record<string, unknown>).acceptanceChecks;
+  // An attachment hint can still resolve to workspace delivery for a selected
+  // executable skill. Only submission admission knows the actual target.
+  if (intent === "execute" && (implementation || attachment) && semantic.workType === "implement" && !clarification &&
+      !planContinuation && !semantic.documentTargets && !semantic.conditionalTargets &&
+      Array.isArray(checksInput)) {
+    const checks: NonNullable<SemanticTaskIntent["acceptanceChecks"]>[number][] = [];
+    // A process step can be classified alongside a result. Only outcome
+    // evidence types can introduce acceptance obligations.
+    for (const entry of checksInput.slice(0, 8)) {
+      if (!entry || typeof entry !== "object") continue;
+      const { source, excerpt, evidence } = entry;
+      const reference = source === "currentRequest" ? currentInput :
+        source === "previousInvestigation" && continued && previousFindings
+          ? excerptInvestigationFindings(previousFindings, 1800) : undefined;
+      if (!reference || typeof excerpt !== "string" || !excerpt.trim() || excerpt.length > 180 ||
+          !reference.includes(excerpt) || !["behavioral", "interaction", "visual", "image"].includes(evidence) ||
+          checks.some(check => check.excerpt === excerpt.trim() && check.evidence === evidence)) continue;
+      checks.push({ source, excerpt: excerpt.trim(), evidence });
+    }
+    if (checks.length) semantic.acceptanceChecks = checks;
+  }
   return {
     semantic: { ...semantic, ...(clarification ? { clarification } : {}) },
-    ...(intent === "execute" && implementation && !clarification && !planContinuation &&
-      (candidate.continueInvestigation === true || (candidate.continueInvestigation === undefined && bareRepairFollowUp)) &&
-      previousInvestigationTurnId ? { sourceInvestigationTurnId: previousInvestigationTurnId } : {}),
+    ...(continued ? { sourceInvestigationTurnId: continued } : {}),
     ...(planContinuation ? { planContinuation } : {}),
     intent,
     confidence,
@@ -340,6 +366,8 @@ export async function runIntentPreflight(params: {
   mainModeKey: MainModeKey;
   hasWorkspace?: boolean;
   explicitIntent?: ResolvedUserIntent;
+  readonly selectedSkillDescriptions?: Readonly<Record<string, string>>;
+  readonly availableScriptSkillDescriptions?: Readonly<Record<string, string>>;
   previousRequest?: string;
   previousInvestigation?: { readonly turnId: string; readonly request: string; readonly findings: string };
   planContinuationCandidates?: readonly PlanContinuationCandidate[];
@@ -388,6 +416,7 @@ export async function runIntentPreflight(params: {
     let repairDecision = false;
     let review = initialReview;
     let needsReasoningBudget = false;
+    let truncatedChecks = false;
     let dropResponseFormatOnRetry = false;
     // One shared recovery attempt. No failed output is replayed and neither
     // request carries tools. A transport or policy failure is never retried here.
@@ -409,18 +438,20 @@ export async function runIntentPreflight(params: {
           repairDecision ? INTENT_DECISION_INSTRUCTIONS :
             [instructions, review ? reviewInstructions : correction || firstResponseInstructions].filter(Boolean).join("\n") },
         { role: "user", content: userPrompt },
-      ], settings, callbacks, params.signal, [], needsReasoningBudget ? 4096 : 512,
+      ], settings, callbacks, params.signal, [], needsReasoningBudget ? 4096 : truncatedChecks ? 1024 : 512,
       { ...attemptOptions, ...(needsReasoningBudget ? { reasoningOnlyCharLimit: 12_000 } : {}) });
       if (params.signal?.aborted || params.isCurrent?.() === false) return reject("cancelled", undefined, result);
       if (streamFailed) return reject("stream_error", undefined, result);
       if (result.clientStopReason) return reject("client_output_limited", undefined, result);
       if (result.protocolViolation) return reject("protocol_violation", undefined, result);
       if (result.toolCalls?.length) return reject("unexpected_tool_calls", undefined, result);
+      truncatedChecks = result.finishReason === "length" && /"acceptanceChecks"\s*:/.test(result.content);
       if (!attempt && result.finishReason === "length" &&
-          ((first || boundWorker) && result.content.trim() || !result.content.trim() && result.reasoningContent?.trim())) {
+          (truncatedChecks || (first || boundWorker) && result.content.trim() || !result.content.trim() && result.reasoningContent?.trim())) {
         dropResponseFormatOnRetry = !!boundWorker;
         needsReasoningBudget = !result.content.trim();
-        correction = "Return just the decision. Omit directAnswer and firstReads.";
+        correction = truncatedChecks ? "Keep required outcome quotes short. Omit directAnswer and firstReads."
+          : "Return just the decision. Omit directAnswer and firstReads.";
         continue;
       }
       if (result.finishReason !== "stop") return reject("incomplete_output", undefined, result);
@@ -430,7 +461,8 @@ export async function runIntentPreflight(params: {
       catch { if (attempt) return reject("invalid_json", undefined, result); }
       if (repairDecision) raw = projectRepairedDecision(raw);
       const intent = raw === undefined ? null : normalizePreflightResult(raw, params.language, params.explicitIntent,
-        field => { invalid = field; }, params.input, planContinuationCandidates, params.previousInvestigation?.turnId, review);
+        field => { invalid = field; }, params.input, planContinuationCandidates, params.previousInvestigation?.turnId, review,
+        params.previousInvestigation?.findings);
       if (!intent) {
         if (attempt) return reject("invalid_result", invalid, result);
         if (params.config.activeProfile === "local" && options.responseFormat) {
@@ -441,7 +473,7 @@ export async function runIntentPreflight(params: {
             (invalid === "mainOperations" || (invalid === "semantic" &&
               ["mainOperations", "requiredCapabilities", "workType", "firstReads"].some(field => field in raw))) &&
             !planContinuationCandidates.length && !params.previousInvestigation && !params.delegatedRequest &&
-            !["clarification", "planRequestExcerpt", "conditionalTargets", "documentTargets"].some(field => field in raw);
+            !["clarification", "planRequestExcerpt", "conditionalTargets", "documentTargets", "acceptanceChecks"].some(field => field in raw);
           dropResponseFormatOnRetry = !repairDecision;
         }
         correction = `Correct ${invalid || "JSON"}. Return {"semantic":{...}} with all six fields. Use a short title without quotations.${invalid === "mainOperations" ? " Include mainOperations beside semantic, with source set to currentRequest, without paraphrasing or repeating it. Never make up ids or excerpts." : ""}`;
@@ -488,7 +520,7 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     id, ...(title ? { title: title.trim().slice(0, 120) } : {}), objective: objective.trim().slice(0, 420), status,
   })) : [];
   const systemPrompt = [
-    `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}`,
+    `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}${params.hasWorkspace ? ',"acceptanceChecks":[]' : ""}}`,
     "Classify the requested end result. A repair that also needs investigation or terminal checks is implement with workspace_write. A symptom or command in the background alone does not request an operation. Quoted text, examples and history are reference data.",
     "List only the capabilities of the underlying task. workspace_read inspects project files, logs, diagnostics or history, including parallel review by subagents." +
       " workspace_write applies edits or advances project development (including open-ended implementation, milestones or modifications even when exact filenames are not yet named); omit workspace_write only for pure explanation, analysis, review, advice, or explicit read-only constraints. command is only when the task requires running a shell, build, test or runtime command, not for reading files or logs or giving diagnostic advice. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
@@ -505,25 +537,49 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt.",
-    'Choose answerFormat="artifact" for a standalone downloadable chat attachment (pixel sprite, SVG, text, Markdown, JSON or CSV), workType="implement", requiredCapabilities=[] unless separate access is requested. Preserve workspace_write for project changes, edits or saving to a local path. An attachment is not a MAIN control or a shell command.',
+    'Choose answerFormat="artifact" only when a self-contained downloadable chat attachment (pixel sprite, SVG, text, Markdown, JSON or CSV) without shell commands, scripts, external generators or local file outputs satisfies the request, workType="implement", requiredCapabilities=[] unless separate access is requested. Do NOT choose answerFormat="artifact" when an explicitly selected Skill (see selectedSkills / selectedSkillDescriptions) or a matching available script-backed Skill (see availableScriptSkillDescriptions) requires running scripts, external generators or saving workspace outputs and a workspace or Full Access is available. Preserve workspace_write for project changes, edits or saving to a local path. An attachment is not a MAIN control or a shell command.',
     'Choose answerFormat="canvas" for an inline visualization or when an interactive preview, chart or diagram would explain the result better, even without a slash command. Respect text-only and exact formats. Presentation alone needs no tools or MAIN operation. Preserve the underlying work and its permissions.',
     ...(hasVisualizePrefix(currentRequest) ? [
       'The leading slash command requests answerFormat="canvas" in chat. Creating a self-contained HTML widget here is workType="answer" with requiredCapabilities=[]. Preserve any separate request to inspect files, save or modify files (workspace_write), run commands, and all user restrictions.',
     ] : []),
     'If the user makes an edit conditional on file contents and allows no change, list the exact user paths in top-level "conditionalTargets":["file path"].',
+    ...(params.hasWorkspace ? [
+      'For implementation, what must be observable in the finished result? Quote all required properties, including what must stay the same and what must change, together when related. Return up to 8 acceptanceChecks as {"source":"currentRequest","excerpt":"exact user words, max 180 chars","evidence":"image|visual|interaction|behavioral|step"}. Choose image for the appearance of delivered artwork, visual only for rendered UI, interaction for an action and its effect, behavioral for how the software must behave. Mark process instructions (writing files, running tools, reporting) as step. Exclude suggestions and optional checks. Use [] when no such properties are requested.',
+    ] : []),
     'Only if the entire requested change is standalone prose, with no code, data, configuration, commands or separate checks required, include top-level "documentTargets" with one exact user path per document (null for an unspecified filename). Omit when uncertain.',
     'If the user must choose between named targets, include top-level "clarification":{"kind":"target_ambiguity","field":"target","evidence":"exact excerpt","choices":["A","B"],"question":"..."}.',
     ...(params.previousInvestigation ? [
-      'Set top-level "continueInvestigation" to true to implement findings from previousInvestigation, otherwise false. Recheck findings.',
+      'Set top-level "continueInvestigation" to true to implement findings from previousInvestigation, otherwise false. When the user adopts findings, include the specific outcomes they adopted in acceptanceChecks with source "previousInvestigation" and exact excerpts from findings. Current limits and exclusions take precedence.',
     ] : []),
     ...(planContinuationCandidates.length ? [
       'Set top-level planContinuation to {"kind":"continue|revise|discuss","candidateId":"supplied id"}, {"kind":"ambiguous","candidateIds":["id1","id2"]}, or {"kind":"new"}. Continue resumes a named plan, including a blocked one. Revise and discuss describe only current read-only work. New features and fixes after completion are new work. Never guess an id or approve a plan.',
     ] : []),
     `Mode: ${params.mainModeKey}; explicit intent: ${params.explicitIntent ?? "none"}; workspace: ${params.hasWorkspace === true}; language: ${params.language}.`,
   ].join("\n");
+  const selectedSkillDescriptions = params.selectedSkillDescriptions
+    ? Object.fromEntries(
+        skills
+          .map((skill) => [skill.name, params.selectedSkillDescriptions?.[skill.name]?.trim().slice(0, 280) || ""] as const)
+          .filter(([, desc]) => desc.length > 0),
+      )
+    : undefined;
+  const availableScriptSkillDescriptions = params.availableScriptSkillDescriptions
+    ? Object.fromEntries(
+        Object.entries(params.availableScriptSkillDescriptions)
+          .map(([name, desc]) => [name.trim(), String(desc || "").trim().slice(0, 220)] as const)
+          .filter(([name, desc]) => name.length > 0 && desc.length > 0)
+          .slice(0, 6),
+      )
+    : undefined;
   const userPrompt = JSON.stringify({
     currentRequest,
     ...(skills.length ? { selectedSkills: skills.map(skill => skill.name) } : {}),
+    ...(selectedSkillDescriptions && Object.keys(selectedSkillDescriptions).length > 0
+      ? { selectedSkillDescriptions }
+      : {}),
+    ...(availableScriptSkillDescriptions && Object.keys(availableScriptSkillDescriptions).length > 0
+      ? { availableScriptSkillDescriptions }
+      : {}),
     ...(params.firstResponse?.recentConversation?.length && !params.previousInvestigation && !planContinuationCandidates.length
       ? { recentConversation: params.firstResponse.recentConversation } : {}),
     ...(params.firstResponse?.mentionedPaths?.length ? { mentionedPaths: params.firstResponse.mentionedPaths.slice(0, 12) } : {}),

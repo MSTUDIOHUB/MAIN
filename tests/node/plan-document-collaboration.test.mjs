@@ -3,8 +3,8 @@ import test from "node:test";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const { planDocumentMessages, planDocumentTools } = load("src/store/runtimeV2/planDocumentProtocol.ts");
-const { providerPlanMessages, selectPlanModelTools } = load("src/store/runtimeV2/planModelProtocol.ts");
+const { planDocumentMessages, planDocumentTools } = load("src/store/runtime/planDocumentProtocol.ts");
+const { providerPlanMessages, selectPlanModelTools } = load("src/store/runtime/planModelProtocol.ts");
 
 test("the Plan interview tells the model how to use preferred read-only collaboration", () => {
   const context = {

@@ -1,6 +1,6 @@
 import type { AppConfig } from "./appTypes";
 import { hasLiveSubagentController } from "./subagentControl";
-import type { RuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
+import type { RuntimeV2CheckpointMap } from "./runtime/checkpoint";
 import { projectSubagentFindings } from "./subagentFindings";
 import { subagentDisplayName } from "./subagentDisplayName";
 import {

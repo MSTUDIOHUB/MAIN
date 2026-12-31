@@ -1,5 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { CanvasAnswerTarget, CanvasValidationVisual } from "../lib/canvasAnswer";
+import type { TurnValidationVisuals } from "../lib/chat/turnValidationVisuals";
 import type { UserContextItem } from "../lib/userContextItems";
 import {
   getValidationVisualSourceDescriptor,
@@ -20,6 +21,7 @@ interface ValidationVisualStripProps {
   sessionKey?: string;
   turnId?: string;
   frames: readonly ValidationVisualFrame[];
+  turnVisuals?: Pick<TurnValidationVisuals, "frames" | "identity">;
   language: "zh" | "en";
   workspace?: string | null;
   activeTarget?: CanvasAnswerTarget | null;
@@ -42,13 +44,13 @@ export function screenshotAnswer(frames: readonly ValidationVisualFrame[], block
   };
 }
 
-function cardDetails({ source, title, summary, facts, status }: ValidationVisualFrame["evidence"]) {
+function cardDetails({ source, title, summary, facts, status, target: fullTarget }: ValidationVisualFrame["evidence"]) {
   const target = facts.find(fact => fact.id === "url" || fact.id === "command" || fact.id === "app_name");
   const metrics = facts.filter(fact => fact !== target && fact.id !== "screenshot_path" && fact.id !== "capture_scope");
   const isCheck = source === "browser_evaluate" || source === "computer_use";
   const repeated = !summary || summary === title || summary === target?.value ||
     metrics.some(fact => summary === fact.value) ||
-    (source === "command_screenshot" && summary === [target?.value, facts.find(f => f.id === "file_size")?.value].filter(Boolean).join(" · ")) ||
+    (source === "command_screenshot" && summary === [fullTarget ?? target?.value, facts.find(f => f.id === "file_size")?.value].filter(Boolean).join(" · ")) ||
     (isCheck && (["zh", "en"] as const).some(lang =>
       summary === validationCheckSummary(metrics, lang) || summary === validationVisualStatusLabel(status, lang)));
   return {
@@ -62,6 +64,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
   sessionKey,
   turnId,
   frames,
+  turnVisuals,
   language,
   workspace,
   activeTarget,
@@ -71,23 +74,28 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
 }: ValidationVisualStripProps) {
   const zh = language === "zh";
   const latestFrameId = frames[frames.length - 1]?.id ?? "";
-  const { messageId, blockId } = validationVisualCanvasIdentity(turnId, frames);
-  const isActiveInCanvas = !!activeTarget && activeTarget.source.sessionKey === sessionKey &&
-    activeTarget.source.turnId === turnId && activeTarget.source.messageId === messageId;
+  const canvasFrames = turnVisuals?.frames ?? frames;
+  const { messageId, blockId } = turnVisuals?.identity ?? validationVisualCanvasIdentity(turnId, frames);
+  const review = activeTarget?.answer.view === "validation_visual" && activeTarget.source.sessionKey === sessionKey &&
+    activeTarget.source.turnId === turnId && activeTarget.source.messageId === messageId ? activeTarget.answer : undefined;
+  const openingFrame = review?.initialFrameId ?? canvasFrames[canvasFrames.length - 1]?.id;
+  const isActiveInCanvas = !!review && frames.some(frame => frame.id === openingFrame);
   const [selectedFrameId, setSelectedFrameId] = useState<string>();
 
   useLayoutEffect(() => {
-    if (!isActiveInCanvas && sessionKey) setSelectedFrameId(lastReviewedFrame(sessionKey, turnId));
-  }, [sessionKey, turnId, isActiveInCanvas]);
+    if (review || !sessionKey) return;
+    const reviewed = lastReviewedFrame(sessionKey, turnId);
+    if (frames.some(frame => frame.id === reviewed)) setSelectedFrameId(reviewed);
+  }, [sessionKey, turnId, review]);
 
-  // Keep a live review in sync without interpreting new evidence as another click.
+  // Only the opening card refreshes the shared review, including later commands.
   useEffect(() => {
-    if (!onRefresh || !isActiveInCanvas || activeTarget?.answer.view !== "validation_visual") return;
-    const answer = activeTarget.answer;
-    if (!frames.length || frames.length < answer.frames.length) return;
-    if (answer.id === blockId && frames.every((frame, i) => frame.modelObservation === answer.frames[i]?.modelObservation)) return;
-    onRefresh({ source: activeTarget.source, answer: screenshotAnswer(frames, blockId, language, answer.initialFrameId, answer.initialMode) });
-  }, [activeTarget, isActiveInCanvas, frames, blockId, language, onRefresh]);
+    if (!onRefresh || !isActiveInCanvas || !activeTarget || !review) return;
+    if (!canvasFrames.length || canvasFrames.length < review.frames.length) return;
+    if (review.id === blockId && canvasFrames.every((frame, i) => frame.evidence.id === review.frames[i]?.evidence.id &&
+      frame.modelObservation === review.frames[i]?.modelObservation)) return;
+    onRefresh({ source: activeTarget.source, answer: screenshotAnswer(canvasFrames, blockId, language, review.initialFrameId, review.initialMode) });
+  }, [activeTarget, review, isActiveInCanvas, canvasFrames, blockId, language, onRefresh]);
 
   const activeIndex = useMemo(() => {
     const idx = frames.findIndex((frame) => frame.id === (selectedFrameId ?? latestFrameId));
@@ -105,12 +113,12 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
     if (!targets.length) return;
     for (const frame of targets) {
       const path = frame.evidence.screenshotPath!;
-      const cached = peekCachedValidationImage(workspace, path);
+      const cached = peekCachedValidationImage(workspace, path, frame.evidence.imageDigest);
       if (cached?.status === "ready") {
         setLazyUrls((prev) => (prev[frame.id] === cached.dataUrl ? prev : { ...prev, [frame.id]: cached.dataUrl }));
         continue;
       }
-      void loadValidationWorkspaceImage(workspace, path).then((result) => {
+      void loadValidationWorkspaceImage(workspace, path, frame.evidence.imageDigest).then((result) => {
         if (!active || result.status !== "ready") return;
         setLazyUrls((prev) => (prev[frame.id] === result.dataUrl ? prev : { ...prev, [frame.id]: result.dataUrl }));
       });
@@ -132,7 +140,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
   const open = (mode: "single" | "compare") => {
     if (sessionKey) onOpenInCanvas?.({
       source: { sessionKey, turnId, messageId },
-      answer: screenshotAnswer(frames, blockId, language, activeFrame.id, mode),
+      answer: screenshotAnswer(canvasFrames, blockId, language, activeFrame.id, mode),
     });
   };
 
@@ -154,7 +162,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
       onPreviewImage({ ...baseItem, label: previewLabel, previewDataUrl: displaySrc });
     }
     if (!activeFrame.previewDataUrl && activeFrame.evidence.screenshotPath && workspace) {
-      void loadValidationWorkspaceImage(workspace, activeFrame.evidence.screenshotPath).then((result) => {
+      void loadValidationWorkspaceImage(workspace, activeFrame.evidence.screenshotPath, activeFrame.evidence.imageDigest).then((result) => {
         if (result.status !== "ready") return;
         setLazyUrls((prev) => (prev[activeFrame.id] === result.dataUrl ? prev : { ...prev, [activeFrame.id]: result.dataUrl }));
         onPreviewImage({ ...baseItem, label: previewLabel, previewDataUrl: result.dataUrl });
@@ -168,6 +176,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
       data-testid={isSingleUnity ? "validation-visual-unity-card" : "validation-visual-capture"}
       data-visual-source={activeFrame.evidence.source}
       data-visual-status={activeFrame.evidence.status}
+      data-visual-frame-id={frames.length === 1 ? activeFrame.id : undefined}
       data-message-id={messageId}
       data-active={isActiveInCanvas || undefined}
     >
@@ -236,7 +245,8 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
                     <IconEdit className="size-4" aria-hidden="true" />
                     <span>{zh ? "查看与批注" : "View & annotate"}</span>
                   </button>
-                  {frames.length > 1 && <button type="button" data-testid="compare-validation-visual-canvas"
+                  {canvasFrames.length > 1 && <button type="button" data-testid="compare-validation-visual-canvas"
+                    title={zh ? "对比本轮任意两张截图" : "Compare any two screenshots from this turn"}
                     data-block-id={blockId} onClick={() => open("compare")}>
                     <IconColumns className="size-4" aria-hidden="true" />
                     <span>{zh ? "并排对比" : "Compare"}</span>
@@ -252,7 +262,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
         <div
           className="validation-visual-filmstrip"
           role="group"
-          aria-label={zh ? "本回合验证截图列表" : "Validation screenshots in this turn"}
+          aria-label={zh ? "本组验证截图列表" : "Validation screenshots in this group"}
         >
           {frames.map((frame, index) => {
             const thumbSrc = frame.thumbnailDataUrl || frame.previewDataUrl || lazyUrls[frame.id];
@@ -266,6 +276,7 @@ const ValidationVisualStrip = memo(function ValidationVisualStrip({
                 type="button"
                 className="validation-visual-thumb-btn"
                 data-testid="validation-visual-filmstrip-item"
+                data-visual-frame-id={frame.id}
                 aria-pressed={isSelected}
                 aria-label={`${zh ? `第 ${index + 1} 张` : `Frame ${index + 1}`} · ${thumbTitle} · ${thumbStatus}`}
                 onClick={() => setSelectedFrameId(frame.id)}

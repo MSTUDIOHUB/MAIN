@@ -27,9 +27,9 @@ async function harness() {
     } },
     "./executionBlocker": { projectRuntimeV2ExecutionBlocker() {} },
   });
-  const runtime = load("src/lib/runtime-v2/index.ts");
-  const { PlanLedger } = load("src/store/runtimeV2/planLedger.ts");
-  const drafts = load("src/store/runtimeV2/planDraftRunner.ts");
+  const runtime = load("src/lib/runtime/index.ts");
+  const { PlanLedger } = load("src/store/runtime/planLedger.ts");
+  const drafts = load("src/store/runtime/planDraftRunner.ts");
   const records = load("src/lib/planDocumentRecords.ts");
   const owner = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "draft-epoch", clientSubmissionId: "submission-draft", turnId: "draft-turn" };
   const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId: owner.turnId, runId: "draft-run", parentRunId: null, attemptId: "draft-run" };
@@ -61,7 +61,7 @@ async function harness() {
     result: { visibleText: "", toolCalls: [call], diagnostics: [] } });
   const submission = await ledger.schedule(run, "execute_tool", { toolName: call.name, toolCallId: call.id, arguments: call.arguments, runtimeControlPlane: true });
   await ledger.settleCommand({ type: "tool.completed", run, idempotencyKey: submission.idempotencyKey, status: "failed", evidence: [], failureKind: "protocol_invalid" });
-  const diagnostics = load("src/store/runtimeV2/planSubmissionAssessment.ts").assessPlanSubmission({ candidate, evidence: [], objective: "Create a collector",
+  const diagnostics = load("src/store/runtime/planSubmissionAssessment.ts").assessPlanSubmission({ candidate, evidence: [], objective: "Create a collector",
     criterionIds: ["criterion-user-objective"], aggregate: ledger.snapshot() }).diagnostics;
   const cold = (nativeKeyOrder = false) => {
     const raw = runtime.serializeRuntimeV2CheckpointMap({ [owner.turnId]: checkpoint })[owner.turnId];

@@ -175,7 +175,7 @@ test("a recorded table query, timing, and SQL draft remain available with the pr
   const { turnId } = await mount(page);
   await page.evaluate(async turnId => {
     const { useAppStore } = await import("/src/store/useAppStore.ts");
-    const runtime = await import("/src/lib/runtime-v2/index.ts");
+    const runtime = await import("/src/lib/runtime/index.ts");
     const turn = { turnId, workspaceKey: "global", clientSubmissionId: "table",
       sessionKey: "session", sessionEpoch: "epoch" };
     const run = { ...turn, runId: "run-e2e-awaiting-choice", parentRunId: null, attemptId: "test" };

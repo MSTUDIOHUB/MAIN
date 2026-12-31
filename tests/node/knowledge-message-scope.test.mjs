@@ -1,18 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import ts from "typescript";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 function load(file, dependencies = {}) {
-  const module = { exports: {} };
-  const code = ts.transpileModule(fs.readFileSync(file, "utf8"), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-  }).outputText;
-  new Function("exports", "module", "require", code)(module.exports, module, name => {
-    if (dependencies[name]) return dependencies[name];
-    throw new Error(`Unexpected runtime import: ${name}`);
-  });
-  return module.exports;
+  return createTsModuleLoader(dependencies)(file);
 }
 const refs = load("src/lib/knowledgeReferences.ts", {
   "./sha256": load("src/lib/sha256.ts"),
@@ -21,11 +12,7 @@ const refs = load("src/lib/knowledgeReferences.ts", {
 const picker = load("src/lib/knowledgePicker.ts");
 const source = { kind: "source", kbId: "kb-1", sourceId: "source-1", sourceRevision: "rev-1", label: "项目约定" };
 const { prepareKnowledgeContext } = load("src/store/prepareKnowledgeContext.ts", { "../lib/knowledgeReferences": refs });
-const { runtimeV2ChatToolNames } = load("src/store/runtimeV2/readOnlyPolicy.ts", {
-  "../../lib/networkRead": load("src/lib/networkRead.ts"),
-  "../../lib/runtimeEngineSelection": load("src/lib/runtimeEngineSelection.ts"),
-  "../../lib/runtime-v2/workspaceReadPolicy": load("src/lib/runtime-v2/workspaceReadPolicy.ts", { "../mainOperations": load("src/lib/mainOperations.ts") }),
-});
+const { runtimeV2ChatToolNames } = load("src/store/runtime/readOnlyPolicy.ts");
 
 test("message scope is explicit, versioned, copied and never falls back to enabled bases", () => {
   assert.deepEqual(refs.normalizeKnowledgeReferences(undefined), []);
@@ -106,7 +93,7 @@ test("a canceled retrieval cannot settle into the next owner's context", async (
   }), error => error.name === "AbortError");
 });
 
-const receipt = load("src/store/runtimeV2/readOnlyToolReceipt.ts", {
+const receipt = load("src/store/runtime/readOnlyToolReceipt.ts", {
   "../../lib/knowledgeReferences": refs,
   "../../lib/webSearchReceipt": load("src/lib/webSearchReceipt.ts"),
   "../../lib/sourceNavigation": load("src/lib/sourceNavigation.ts"),
@@ -367,13 +354,13 @@ test("a manually selected engine manual reaches read-only API questions, Chat, E
     "../lib/runtimeEngineSelection": { resolveRuntimeEngineVersion: value => value, resolveRuntimeV2VisibleRunnerKind: ({ runtimeIntent }) => runtimeIntent },
     "../lib/modelLaneCoordinator": { refreshModelLaneMemorySnapshot: async () => null },
     "../lib/runtimeContextBudget": { resolveRuntimeContextBudget: async () => null },
-    "./runtimeV2/chatRunner": { runSubmitRuntimeV2Chat: returnContext },
-    "./runtimeV2/executeRunner": { runSubmitRuntimeV2Execute: returnContext },
-    "./runtimeV2/planRunner": { runSubmitRuntimeV2Plan: returnContext },
-    "./runtimeV2/workspaceReadRunner": { runSubmitRuntimeV2WorkspaceRead: returnContext },
-    "./runtimeV2/submissionContext": { withRuntimeV2ContextBudget: context => context },
-    "./runtimeV2/contextBudgetRefresh": { createRuntimeV2BudgetRefresh: () => undefined },
-    "./runtimeV2/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
+    "./runtime/chatRunner": { runSubmitRuntimeV2Chat: returnContext },
+    "./runtime/executeRunner": { runSubmitRuntimeV2Execute: returnContext },
+    "./runtime/planRunner": { runSubmitRuntimeV2Plan: returnContext },
+    "./runtime/workspaceReadRunner": { runSubmitRuntimeV2WorkspaceRead: returnContext },
+    "./runtime/submissionContext": { withRuntimeV2ContextBudget: context => context },
+    "./runtime/contextBudgetRefresh": { createRuntimeV2BudgetRefresh: () => undefined },
+    "./runtime/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
     "./prepareKnowledgeContext": { prepareKnowledgeContext },
     "../lib/contextTrim": { estimateMessagesTokens: () => 0 },
     "../lib/knowledgeReferences": refs,

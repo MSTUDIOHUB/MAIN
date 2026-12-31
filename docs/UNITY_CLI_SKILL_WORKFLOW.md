@@ -8,8 +8,8 @@ is closed. Pick the verification that establishes the user's requested outcome.
 | Request | Evidence and implementation |
 | --- | --- |
 | Explain code or trace an assembly relationship | Read the relevant project files, definitions and references. No Editor connection or Skill installation is needed for a source explanation. |
-| Modify C# scripts and check compilation | For ordinary script-only edits, MAIN prefers the installed .NET SDK's Roslyn compiler. See `src/lib/runtime-v2/csharpCompilation.ts`, `src/store/runtimeV2/executionCSharpCompilation.ts` and `src-tauri/src/unity_dotnet_compile.rs`. |
-| Verify Editor compilation, changes to `.asmdef` or `.asmref`, shader import or Console state | Use evidence for the matching project and engine operation. Check `src/lib/runtime-v2/unityCompilation.ts` and `src-tauri/src/unity_editor.rs`. A changed assembly graph can invalidate generated IDE metadata for later script checks. |
+| Modify C# scripts and check compilation | For ordinary script-only edits, MAIN prefers the installed .NET SDK's Roslyn compiler. See `src/lib/runtime/csharpCompilation.ts`, `src/store/runtime/executionCSharpCompilation.ts` and `src-tauri/src/unity_dotnet_compile.rs`. |
+| Verify Editor compilation, changes to `.asmdef` or `.asmref`, shader import or Console state | Use evidence for the matching project and engine operation. Check `src/lib/runtime/unityCompilation.ts` and `src-tauri/src/unity_editor.rs`. A changed assembly graph can invalidate generated IDE metadata for later script checks. |
 | Verify gameplay | Use relevant Play Mode cases or the requested behavior checks. Match the project, source versions, filter, case names and fresh results. A screenshot verifies what was visible in that frame. |
 
 An unavailable Editor only affects operations that need it. Continue independent
@@ -64,7 +64,7 @@ Use current diagnostics to guide the next read and repair. Existing errors in
 additional files need an explicit compilation-repair goal and the applicable
 write authority. Keep file limits and approved plan scope intact. Recheck changed
 versions and run any separately required tests. See
-`src/lib/runtime-v2/compilerRepairScope.ts` and `src/lib/runtime-v2/validationRetry.ts`.
+`src/lib/runtime/compilerRepairScope.ts` and `src/lib/runtime/validationRetry.ts`.
 
 ### Focused tests
 
@@ -75,7 +75,7 @@ simulated results. Neither command starts Unity Editor.
 
 ```sh
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib unity_editor::dotnet_compile::tests -- --include-ignored
-node --test tests/node/runtime-v2-automatic-validation.test.mjs tests/node/runtime-v2-unity-compilation-fallback.test.mjs tests/node/runtime-v2-unity-playmode-contract.test.mjs
+node --test tests/node/runtime-automatic-validation.test.mjs tests/node/runtime-unity-compilation-fallback.test.mjs tests/node/runtime-unity-playmode-contract.test.mjs
 ```
 
 To exercise the native tool bridge and restore the offline result in MAIN,
@@ -83,7 +83,7 @@ run the following from a POSIX shell with a local .NET SDK.
 
 ```sh
 cargo build --locked --manifest-path src-tauri/Cargo.toml --example runtime_tool_bridge
-MAIN_NATIVE_TOOL_BRIDGE_TEST=1 node --test tests/node/runtime-v2-offline-csharp.test.mjs
+MAIN_NATIVE_TOOL_BRIDGE_TEST=1 node --test tests/node/runtime-offline-csharp.test.mjs
 ```
 
 The [restart](../tests/fixtures/unity/testcli-restart/README.md) and

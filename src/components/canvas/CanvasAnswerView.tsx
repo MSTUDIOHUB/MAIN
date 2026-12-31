@@ -242,7 +242,7 @@ export default function CanvasAnswerView(props: Props) {
         if (frame.assetMeta) return frame;
         let dataUrl = resolvedVisualUrls[frame.id] || frame.previewDataUrl;
         if (!dataUrl && frame.evidence.screenshotPath && props.workspace) {
-          const loaded = await loadValidationWorkspaceImage(props.workspace, frame.evidence.screenshotPath);
+          const loaded = await loadValidationWorkspaceImage(props.workspace, frame.evidence.screenshotPath, frame.evidence.imageDigest);
           if (loaded.status === "ready") dataUrl = loaded.dataUrl;
         }
         dataUrl = dataUrl || frame.thumbnailDataUrl;

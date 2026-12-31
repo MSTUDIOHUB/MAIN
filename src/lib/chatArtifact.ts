@@ -1,7 +1,7 @@
 import { renderPixelSpec } from "./pixelSpec";
 import { sha256Hex } from "./sha256";
 import type { ToolDefinition } from "./toolSchemas";
-import { CREATE_ARTIFACT_TOOL_NAME } from "./runtime-v2/workspaceReadPolicy";
+import { CREATE_ARTIFACT_TOOL_NAME } from "./runtime/workspaceReadPolicy";
 
 /** A bounded, immutable chat attachment. This is deliberately not a file path. */
 export interface ChatArtifact {

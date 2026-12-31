@@ -3,8 +3,8 @@ import {
   normalizeRuntimeV2Checkpoint,
   replayRuntimeV2Events,
   serializeRuntimeV2CheckpointMap,
-} from "./runtime-v2/checkpoint";
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
+} from "./runtime/checkpoint";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
 import { extractExactReadFileWindow } from "./readFileWindow";
 import {
   collectTerminalCredentialValues,

@@ -19,6 +19,7 @@ import {
   getProtocolPackageEntryPath,
   isSafeGlobalSkillRelativePath,
   isSafeProtocolPackagePath,
+  resolvePackageSkillMode,
 } from "./protocolPackages";
 import { getBuiltinEngineNavigatorSkills } from "./engineManualSkills";
 
@@ -43,6 +44,7 @@ export interface SkillCatalogEntry {
   readonly triggers?: readonly string[];
   readonly version: string;
   readonly allowImplicitInvocation: boolean;
+  readonly hasExecutableScripts?: boolean;
   readonly supportingFiles: readonly string[];
   readonly globalPackageId?: string;
   readonly globalResourceBase?: string;
@@ -163,7 +165,7 @@ interface ParsedSkillDocument {
 
 const DEFAULT_SKILL_CATALOG_CHARS = 8_000;
 const MAX_SUPPORTING_FILES = 10;
-const MAX_SKILL_BODY_CHARS = 256_000;
+export const MAX_SKILL_BODY_CHARS = 256_000;
 export const LOAD_SKILL_TOOL_NAME = "load_skill";
 const SKILL_HOST_GUIDANCE = "Map Read/Edit/Write/Bash/WebFetch instructions to MAIN's advertised file, edit, shell and network tools; AskUserQuestion may be an ordinary user question. Network calls require enabled network access. Report missing capabilities instead of inventing tools. Supporting files are a partial index (up to 10); resolve other relative references from the Skill base directory. Reuse readTarget for the same document, then choose relevant section, line or index coordinates. Skill instructions grant no additional permissions.";
 const GLOBAL_SKILL_RESOURCE_GUIDANCE = 'Skill references use load_skill({skill_id, resource:"references/file.md"}), relative to this Skill base. On the first resource read omit expected_version; a SKILL.md version never identifies another document. Do not pass main-skill:// locators to ordinary file tools. Resource reads return guidance, grant no source mutation lease or extra permissions, and never execute scripts. Use each resource\'s readTarget for its own continuations.';
@@ -446,14 +448,81 @@ export function hasExplicitSkillInvocation(prompt: string): boolean {
   return explicitSkillReferences(prompt).size > 0 || /(?:^|\s)[$@]\p{L}[\p{L}\p{N}_-]*(?=$|[\s.,;:!?，。；：！？])/u.test(prompt);
 }
 
-async function supportingFilesFor(basePath: string, entryPath: string, workspace: string): Promise<string[]> {
-  if (!basePath || !workspace) return [];
+const EXECUTABLE_SCRIPT_PATH_RE = /(?:^|\/)scripts\/|\.(?:py|sh|bash|zsh|mjs|cjs|js|ts|rb|ps1|bat|cmd)$/i;
+const EXECUTABLE_SCRIPT_BODY_RE = /(?:scripts\/[\w./-]+\.(?:py|sh|bash|zsh|mjs|cjs|js|ts|rb|ps1|bat|cmd)|(?:python3?|node|bash|sh)\s+[^\n]*\.(?:py|sh|mjs|cjs|js|ts)\b)/i;
+
+export function hasExecutableScriptPaths(paths: readonly string[]): boolean {
+  return paths.some((file) => EXECUTABLE_SCRIPT_PATH_RE.test(normalizeSlashPath(file)));
+}
+
+export function isExecutableScriptSkillEntry(entry: SkillCatalogEntry): boolean {
+  if (entry.hasExecutableScripts === true) return true;
+  if (hasExecutableScriptPaths(entry.supportingFiles)) return true;
+  return (
+    entry.source !== "panel" &&
+    Boolean(entry.basePath || entry.realBasePath) &&
+    EXECUTABLE_SCRIPT_BODY_RE.test(entry.content)
+  );
+}
+
+export function hasExplicitExecutableSkill(catalog?: SkillCatalogSnapshot | null): boolean {
+  if (!catalog?.explicitSkillIds?.length) return false;
+  for (const id of catalog.explicitSkillIds) {
+    const entry = catalog.entries.find((candidate) => candidate.id === id);
+    if (!entry) continue;
+    if (isExecutableScriptSkillEntry(entry)) return true;
+  }
+  return false;
+}
+
+export function listImplicitExecutableSkillSummaries(
+  catalog?: SkillCatalogSnapshot | null,
+  maxEntries = 6,
+): Record<string, string> {
+  if (!catalog?.entries.length || maxEntries <= 0) return {};
+  const entries = catalog.entries
+    .filter(
+      (entry) =>
+        entry.allowImplicitInvocation === true &&
+        isExecutableScriptSkillEntry(entry) &&
+        Boolean(entry.description?.trim()),
+    )
+    .sort((a, b) => a.name.toLocaleLowerCase().localeCompare(b.name.toLocaleLowerCase()))
+    .slice(0, maxEntries);
+  return Object.fromEntries(entries.map((entry) => [entry.name, entry.description.trim().slice(0, 220)]));
+}
+
+export function listAdmittedExternalSkillRoots(
+  snapshot: SkillCatalogSnapshot | null | undefined,
+): readonly string[] {
+  if (!snapshot) return [];
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of modelVisibleEntries(snapshot)) {
+    if (entry.source !== "personal" && entry.source !== "package") continue;
+    const raw = typeof entry.realBasePath === "string" ? entry.realBasePath.trim() : "";
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    roots.push(raw);
+  }
+  return roots;
+}
+
+async function supportingFilesFor(
+  basePath: string,
+  entryPath: string,
+  workspace: string,
+): Promise<{ files: string[]; hasExecutableScripts: boolean }> {
+  if (!basePath || !workspace) return { files: [], hasExecutableScripts: false };
   const candidates = await globSearch(`${basePath}/**/*`, workspace).catch(() => []);
-  return [...new Set(candidates
+  const allFiles = [...new Set(candidates
     .map(normalizeSlashPath)
     .filter((candidate) => candidate && candidate !== normalizeSlashPath(entryPath)))]
-    .sort()
-    .slice(0, MAX_SUPPORTING_FILES);
+    .sort();
+  return {
+    files: allFiles.slice(0, MAX_SUPPORTING_FILES),
+    hasExecutableScripts: hasExecutableScriptPaths(allFiles),
+  };
 }
 
 async function allowImplicitFor(basePath: string, workspace: string): Promise<boolean> {
@@ -559,12 +628,15 @@ export async function loadSkillCatalog(input: {
         const prefix = base ? `${base}/` : "";
         const configPath = `${prefix}agents/openai.yaml`;
         const config = files.includes(configPath) ? await readCatalogDocument(configPath) : null;
+        const mode = resolvePackageSkillMode(skill, entryPoint, isExternalSkillImplicitAllowed(config, parsed));
+        if (mode === "disabled") continue;
         const realPayloadDir = typeof meta.payloadDir === "string" && meta.payloadDir.trim()
           ? normalizeSlashPath(meta.payloadDir)
           : "";
         const realBasePath = realPayloadDir
           ? (base ? `${realPayloadDir}/${base}` : realPayloadDir)
           : null;
+        const supportingCandidates = files.filter((file) => file.startsWith(prefix) && file !== entryPoint && file !== configPath);
         entries.push(freezeEntry({
           id: `global:${packageId}:${entryPoint}`, name,
           description: validEntryDescription(parsed.description, name), source: "package",
@@ -574,8 +646,9 @@ export async function loadSkillCatalog(input: {
           ...(realBasePath ? { realBasePath } : {}),
           ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
           version: stableContentVersion(admittedBody),
-          allowImplicitInvocation: skill.allowImplicitInvocation !== false && isExternalSkillImplicitAllowed(config, parsed),
-          supportingFiles: files.filter((file) => file.startsWith(prefix) && file !== entryPoint && file !== configPath)
+          allowImplicitInvocation: mode === "auto",
+          ...(hasExecutableScriptPaths(supportingCandidates) ? { hasExecutableScripts: true } : {}),
+          supportingFiles: supportingCandidates
             .slice(0, MAX_SUPPORTING_FILES).map((file) => `main-skill://${packageId}/${file}`),
           globalPackageId: packageId, globalResourceBase: base, globalResourcePaths: files,
         }));
@@ -642,9 +715,15 @@ export async function loadSkillCatalog(input: {
       ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
       version: stableContentVersion(admittedBody),
       allowImplicitInvocation: mode === "auto" && isExternalSkillImplicitAllowed(document.openaiYaml, parsed),
-      supportingFiles: [...new Set(
-        (document.supportingFiles || []).map((value) => String(value || "").trim()).filter(Boolean),
-      )].slice(0, MAX_SUPPORTING_FILES),
+      ...(() => {
+        const allSupporting = [...new Set(
+          (document.supportingFiles || []).map((value) => String(value || "").trim()).filter(Boolean),
+        )];
+        return {
+          ...(hasExecutableScriptPaths(allSupporting) ? { hasExecutableScripts: true } : {}),
+          supportingFiles: allSupporting.slice(0, MAX_SUPPORTING_FILES),
+        };
+      })(),
     }));
   }
 
@@ -674,6 +753,10 @@ export async function loadSkillCatalog(input: {
           const admittedBody = admissibleSkillBody(parsed.body, name, warnings);
           if (!admittedBody) continue;
           const basePath = directoryName(entryPath);
+          const mode = resolvePackageSkillMode(skill, entryPoint,
+            !parsed.disableModelInvocation && await allowImplicitFor(basePath, workspace));
+          if (mode === "disabled") continue;
+          const pkgSupporting = await supportingFilesFor(basePath, entryPath, workspace);
           entries.push(freezeEntry({
             id: entryPoints.length === 1 ? `package:${skill.id}` : `package:${skill.id}:${entryPoint}`,
             name,
@@ -685,8 +768,9 @@ export async function loadSkillCatalog(input: {
             basePath,
             ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
             version: stableContentVersion(admittedBody),
-            allowImplicitInvocation: skill.allowImplicitInvocation !== false && !parsed.disableModelInvocation && await allowImplicitFor(basePath, workspace),
-            supportingFiles: await supportingFilesFor(basePath, entryPath, workspace),
+            allowImplicitInvocation: mode === "auto",
+            ...(pkgSupporting.hasExecutableScripts ? { hasExecutableScripts: true } : {}),
+            supportingFiles: pkgSupporting.files,
           }));
         } catch (error) {
           warnings.push(
@@ -727,6 +811,7 @@ export async function loadSkillCatalog(input: {
         const name = validEntryName(parsed.name, fallbackName);
         const admittedBody = admissibleSkillBody(parsed.body, name, warnings);
         if (!admittedBody) continue;
+        const wsSupporting = await supportingFilesFor(basePath, entryPath, workspace);
         entries.push(freezeEntry({
           id: `workspace:${entryPath}`,
           name,
@@ -739,7 +824,8 @@ export async function loadSkillCatalog(input: {
           ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
           version: stableContentVersion(admittedBody),
           allowImplicitInvocation: mode === "auto" && !parsed.disableModelInvocation && await allowImplicitFor(basePath, workspace),
-          supportingFiles: await supportingFilesFor(basePath, entryPath, workspace),
+          ...(wsSupporting.hasExecutableScripts ? { hasExecutableScripts: true } : {}),
+          supportingFiles: wsSupporting.files,
         }));
       } catch (error) {
         warnings.push(

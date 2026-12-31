@@ -1,6 +1,6 @@
 /// <reference lib="es2022.intl" />
 import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS } from "./mainOperations";
-import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime-v2/workspaceReadPolicy";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime/workspaceReadPolicy";
 import { FILE_EDIT_TOOL_NAMES } from "./workspaceMutationTools";
 import type { UnityCliCatalog } from "./unityCli";
 import type { ToolCatalog } from "./toolCatalog";
@@ -98,6 +98,7 @@ const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   find_symbol_references: ["references", "usages", "callers", "symbol", "引用", "调用方"],
   repo_map_search: ["repomap", "repo_map", "symbol", "search", "仓库索引"],
   repo_map_context: ["repomap", "repo_map", "context", "dependencies", "上下文"],
+  inspect_images: ["image", "images", "picture", "preview", "sprite", "png", "silhouette", "查看图片", "看图", "审图", "轮廓"],
   read_document: ["pdf", "docx", "doc", "document", "markdown", "文档"],
   analyze_tabular_document: ["csv", "xlsx", "excel", "table", "tabular", "schema", "表格", "数据分析"],
   query_tabular_document: ["csv", "xlsx", "excel", "sql", "filter", "group", "aggregate", "表格查询"],
@@ -105,7 +106,8 @@ const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   delete_workspace_path: ["delete", "remove", "unlink", "rm", "删除"],
   git_status: ["git", "status", "staged", "modified", "版本控制"],
   git_diff: ["git", "diff", "changes", "patch", "差异"],
-  browser_evaluate: ["browser", "playwright", "web", "dom", "ui", "screenshot", "preview", "layout", "hover", "drag", "audio", "dev", "浏览器", "前端验证", "界面", "布局", "交互", "截图"],
+  browser_evaluate: ["browser", "playwright", "web", "dom", "ui", "screenshot", "layout", "hover", "drag", "audio", "dev", "浏览器", "前端验证", "界面", "布局", "交互", "截图"],
+  create_artifact: ["artifact", "attachment", "download", "export", "chat", "pixelspec", "附件", "产物", "下载"],
   computer_use: ["desktop", "desktop app", "macos", "accessibility", "gui", "app", "window", "桌面", "桌面应用", "窗口", "窗口控制"],
   spawn_subagent: ["subagent", "delegate", "parallel", "child", "子智能体", "并行"],
   wait_subagents: ["subagent", "wait", "join", "子智能体", "等待"],
@@ -278,38 +280,58 @@ export function executeToolSearch(
     return Math.max(0.15, maxIdf > 0 ? raw / maxIdf : 1);
   };
 
+  const explicitBrowserOrArtifactTerms = /\b(?:browser|playwright|web|dom|page|url|localhost|screenshot|artifact|attachment|download|pixelspec|create|make|generate|render|svg|csv|markdown)\b|浏览器|网页|截图|附件|产物|下载|生成|创建/i;
+  const pureImageViewQuery =
+    !explicitBrowserOrArtifactTerms.test(rawQuery) &&
+    (/\b(?:view|viewer|inspect|open|read|check|look|show|display)\b.*\b(?:image|img|png|jpg|jpeg|webp|picture|photo|sprite|preview)\b|\b(?:image|img|png|jpg|jpeg|webp|picture|photo|sprite|preview)\b.*\b(?:view|viewer|inspect|open|read|check|look|show|display)\b|查看图|看图|打开图片|预览图|检查图片/i.test(rawQuery));
+
   let bestCoverage = 0;
+  const nonAsciiRe = /[^\x00-\x7f]/;
   const matches = searchable
     .map((def) => {
       const { name, nameSegments, desc, descTokens, extraKeywordList, extraKeywordTokens } = docs.get(def)!;
       let score = 0;
       let hasExactOrMcpMatch = false;
+      let hasNameOrKeywordMatch = false;
       let specificMatchedCount = 0;
       for (const token of tokens) {
         const weight = idfWeight(token);
+        const isNonAscii = nonAsciiRe.test(token);
         let matchedThisToken = false;
         if (name === token) {
           score += 100;
           hasExactOrMcpMatch = true;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
         } else if (nameSegments.has(token)) {
           score += 40 * weight;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
         } else if (token.length >= 3 && name.includes(token)) {
           score += 20 * weight;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
         }
         if (extraKeywordTokens.has(token)) {
           score += 30 * weight;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
-        } else if (token.length >= 2 && extraKeywordList.some((kw) => kw.includes(token))) {
+        } else if (
+          token.length >= 2 &&
+          extraKeywordList.some((kw) =>
+            isNonAscii
+              ? kw.includes(token)
+              : token.length >= 4 && tokenizeText(kw).has(token),
+          )
+        ) {
           score += 25 * weight;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
         }
         if (descTokens.has(token)) {
           score += 12 * weight;
           matchedThisToken = true;
-        } else if (token.length >= 3 && desc.includes(token)) {
+        } else if (isNonAscii && token.length >= 2 && desc.includes(token)) {
           score += 8 * weight;
           matchedThisToken = true;
         }
@@ -318,20 +340,35 @@ export function executeToolSearch(
           if (entry.status === "resolved" && entry.entry.source === "mcp") {
             score += 50;
             hasExactOrMcpMatch = true;
+            hasNameOrKeywordMatch = true;
             matchedThisToken = true;
           }
         }
         if (matchedThisToken && isSpecificToken(token)) specificMatchedCount += 1;
       }
-      if (tokens.length >= 2 && !hasExactOrMcpMatch && specificMatchedCount === 0) {
+      if ((MAIN_CONTROL_TOOLS.has(name) || name === "create_artifact") && !hasNameOrKeywordMatch) {
+        score = 0;
+      } else if (pureImageViewQuery && (name === "browser_evaluate" || name === "create_artifact")) {
+        score = 0;
+      } else if (tokens.length >= 2 && !hasExactOrMcpMatch && !hasNameOrKeywordMatch && specificMatchedCount < 2) {
+        score = 0;
+      } else if (tokens.length >= 2 && !hasExactOrMcpMatch && specificMatchedCount === 0) {
         score = 0;
       }
       bestCoverage = Math.max(bestCoverage, specificMatchedCount);
-      return { def, score, specificMatchedCount, hasExactOrMcpMatch };
+      return { def, score, specificMatchedCount, hasExactOrMcpMatch, hasNameOrKeywordMatch };
     });
   const scored = matches
-    .filter(item => item.score > 0 && (terms.length !== 1 || tokens.length === 1 ||
-      item.hasExactOrMcpMatch || item.specificMatchedCount === bestCoverage))
+    .filter(item => {
+      if (item.score <= 0) return false;
+      if (terms.length === 1 && tokens.length > 1 && !item.hasExactOrMcpMatch && item.specificMatchedCount !== bestCoverage) {
+        return false;
+      }
+      if (tokens.length >= 2 && bestCoverage >= 2 && !item.hasExactOrMcpMatch && !item.hasNameOrKeywordMatch) {
+        return item.specificMatchedCount >= bestCoverage - 1 && item.score >= 15;
+      }
+      return true;
+    })
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
@@ -343,6 +380,7 @@ export function executeToolSearch(
   const alreadyAvailable = matchedNames.filter(isAlreadyAvailable);
   const newlyUnlocked = unlockToolsForSession(options.sessionKey, matchedNames.filter((name) => !advertised?.has(name)));
   const unlockedDefs = advertised ? matchedDefs.filter((def) => newlyUnlocked.includes(def.function.name)) : matchedDefs;
+  const imageViewQuery = /\b(?:image|png|jpg|jpeg|webp|picture|photo|screenshot)\b|图片|查看图|看图/i.test(rawQuery);
 
   return JSON.stringify(
     {
@@ -352,6 +390,8 @@ export function executeToolSearch(
       ...(options.readOnlyMode === true && matchedCount === 0 ? {
         readOnlyMode: true,
         note: "This turn is read-only; workspace write and shell execution tools are disabled.",
+      } : imageViewQuery && matchedCount === 0 ? {
+        note: "No standalone image-viewer tool is needed; generated images from commands are automatically surfaced when captured, or use browser_evaluate for interactive visual checks.",
       } : {}),
       ...(cliMatches ? { unityCli: cliMatches } : {}),
       newlyUnlocked,

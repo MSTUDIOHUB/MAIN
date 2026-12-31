@@ -18,7 +18,7 @@ sourceFeature: "SettingsModal tabs"
 
 - `通用设置` 可修改语言、项目会话记录、自动更新项目规则摘要和联网搜索（默认搜索方式、内置/自定义聚合、每次最多返回 1–10 条、Brave Search 与 SearXNG 本机配置及试搜）。
 - `外观` 可修改主题配色、聊天区域宽度和软件图标。聊天正文和左侧栏有独立的字号滑杆，侧栏默认 15 px，可在 12–20 px 之间调整。
-- `本地引擎配置` 用于连接 LM Studio、Ollama 或 OMLX。
+- `本地引擎配置` 用于连接 LM Studio、Ollama 或 OMLX。 使用本机 OMLX 时，还可以单独[选择或重新扫描图片模型](local-models.md#配置-omlx-图片模型)。
 - `云端接口配置` 用于添加 OpenAI Compatible、Anthropic、Gemini 或 Responses API 服务。
 - `背景压缩` 用于调整本地模型的上下文压缩阈值。
 - `MCP 服务器` 可添加外部工具服务并扫描可用工具。

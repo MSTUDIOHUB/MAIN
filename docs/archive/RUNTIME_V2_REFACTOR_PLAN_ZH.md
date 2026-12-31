@@ -53,13 +53,13 @@ Composer admission
 
 Controller 只负责提交命令和事件；Reducer 是唯一状态转移函数；Store 通过 ports 连接 provider、tool、checkpoint 和 UI，不再拥有另一套执行状态机。
 
-关键实现：
+以下实现路径已更新到当前主线，历史版本以当时的提交为准。
 
-- `src/lib/runtime-v2/contracts.ts`：稳定的 phase、command、result、projection 和 recovery 合同；
-- `src/lib/runtime-v2/reducer.ts`：允许的状态转移与终局不变量；
-- `src/lib/runtime-v2/controller.ts`：命令调度、幂等键和终局编排；
-- `src/store/runtimeV2/checkpointPort.ts`：持久化边界；
-- `src/store/runtimeV2/executeRunner.ts`：Execute 组合入口。
+- `src/lib/runtime/contracts.ts`：稳定的 phase、command、result、projection 和 recovery 合同；
+- `src/lib/runtime/reducer.ts`：允许的状态转移与终局不变量；
+- `src/lib/runtime/controller.ts`：命令调度、幂等键和终局编排；
+- `src/store/runtime/checkpointPort.ts`：持久化边界；
+- `src/store/runtime/executeRunner.ts`：Execute 组合入口。
 
 ### 3.2 Plan 的单一来源
 

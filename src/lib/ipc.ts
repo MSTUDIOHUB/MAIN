@@ -9,9 +9,9 @@ import type { PlanDocumentRef, SavePlanDocumentInput } from "./planDocuments";
 export type { PlanDocumentOwner, PlanDocumentRef, PlanDocumentScope, SavePlanDocumentInput } from "./planDocuments";
 import type { GithubSkillSource } from "./githubSkillSource";
 import type { WebSearchProvider, WebSearchServiceStatus } from "./networkRead";
-import { normalizeRuntimeV2Checkpoint, serializeRuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
-import { isRuntimeV2TurnTerminallyClosed } from "./runtime-v2/terminal";
-import { mergeRuntimeV2CheckpointMaps } from "./runtime-v2/checkpointMerge";
+import { normalizeRuntimeV2Checkpoint, serializeRuntimeV2CheckpointMap } from "./runtime/checkpoint";
+import { isRuntimeV2TurnTerminallyClosed } from "./runtime/terminal";
+import { mergeRuntimeV2CheckpointMaps } from "./runtime/checkpointMerge";
 import { redactTerminalCredentials } from "./terminalCredentials";
 import type { CommandJobOwner, CommandJobSnapshot } from "./commandJobs";
 import { resolveSessionWorkspaceKey } from "./sessionTypes";
@@ -1315,8 +1315,17 @@ export function extractGlobalSkillPackage(zipPath: string): Promise<GlobalSkillP
   return invoke<GlobalSkillPackageMeta>("extract_global_skill_package", { zipPath });
 }
 
-export function fetchAndInstallGithubSkillPackage(repoOrUrl: string, branch?: string): Promise<GlobalSkillPackageMeta> {
-  return invoke<GlobalSkillPackageMeta>("fetch_and_install_github_skill_package", { repoOrUrl, branch });
+export interface GithubSkillDownloadProgress {
+  bytes: number;
+  retrying: boolean;
+}
+
+export function fetchAndInstallGithubSkillPackage(
+  repoOrUrl: string, branch?: string, onProgress?: (progress: GithubSkillDownloadProgress) => void,
+): Promise<GlobalSkillPackageMeta> {
+  return invoke<GlobalSkillPackageMeta>("fetch_and_install_github_skill_package", {
+    repoOrUrl, branch, ...(onProgress ? { progress: new Channel(onProgress) } : {}),
+  });
 }
 
 export function promoteLegacySkillPackage(workspace: string, localPath: string): Promise<GlobalSkillPackageMeta> {
@@ -1710,6 +1719,114 @@ export async function rebuildProjectSessionsIndex(workspace: string): Promise<an
   const sessions = await invoke<any[]>("rebuild_project_sessions_index", { workspace });
   rememberProjectSessionList(workspace, sessions);
   return sessions;
+}
+
+export interface AppendProjectSessionCheckpointEventResult {
+  fallbackRequired: boolean;
+  storageRevision: number;
+  checkpointRevision?: number;
+  checkpointUpdatedAt?: number;
+  updatedAtMs?: number;
+}
+
+export function appendProjectSessionCheckpointEvent(
+  workspace: string,
+  sessionId: number | string,
+  input: {
+    turnId: string;
+    expectedSessionRevision: number;
+    expectedCheckpointRevision: number;
+    event: unknown;
+    updatedAtMs: number;
+    aggregateDigest?: string;
+    owner?: unknown;
+    /** Local cache update only; never serialized over IPC. */
+    nextCheckpoint?: unknown;
+  },
+  options?: ProjectSessionSaveOptions,
+): Promise<AppendProjectSessionCheckpointEventResult> {
+  const ownerKey = projectSessionOwnerKey(workspace, sessionId);
+  const cachedRevisionAtEnqueue = projectSessionRevisionByOwner.get(ownerKey);
+  return projectSessionMutations.save(
+    ownerKey,
+    async (lease) => {
+      let expectedSessionRevision = input.expectedSessionRevision;
+      const cachedLedger = projectSessionLedgerByOwner.get(ownerKey);
+      if (lease.revisionReconciliationRequired) {
+        const meta = await invoke<any>("load_project_session_meta", {
+          workspace,
+          sessionId,
+        });
+        rememberProjectSessionRevision(ownerKey, meta);
+        rememberProjectSessionLedger(ownerKey, meta);
+        const reconciled = normalizeProjectSessionStorageRevision(meta?.storageRevision) ?? 0;
+        if (reconciled !== expectedSessionRevision) {
+          return { fallbackRequired: true, storageRevision: reconciled };
+        }
+      } else if (cachedRevisionAtEnqueue !== undefined && cachedRevisionAtEnqueue !== expectedSessionRevision) {
+        return { fallbackRequired: true, storageRevision: cachedRevisionAtEnqueue };
+      } else {
+        const currentKnown = projectSessionRevisionByOwner.get(ownerKey);
+        if (currentKnown !== undefined && currentKnown !== expectedSessionRevision) {
+          return { fallbackRequired: true, storageRevision: currentKnown };
+        }
+      }
+      const aggregateDigest =
+        typeof input.aggregateDigest === "string" &&
+        input.aggregateDigest.trim() === input.aggregateDigest &&
+        input.aggregateDigest.length > 0
+          ? input.aggregateDigest
+          : undefined;
+      const owner = isProjectSessionObject(input.owner) ? input.owner : undefined;
+      if (!aggregateDigest || !owner) {
+        return {
+          fallbackRequired: true,
+          storageRevision: projectSessionRevisionByOwner.get(ownerKey) ?? expectedSessionRevision,
+        };
+      }
+      const result = await invoke<AppendProjectSessionCheckpointEventResult>(
+        "append_project_session_checkpoint_event",
+        {
+          workspace,
+          sessionId,
+          turnId: input.turnId,
+          expectedSessionRevision,
+          expectedCheckpointRevision: input.expectedCheckpointRevision,
+          event: input.event,
+          updatedAtMs: input.updatedAtMs,
+          aggregateDigest,
+          owner,
+          mutationDeadlineMs: lease.mutationDeadlineMs,
+        },
+      );
+      if (!result.fallbackRequired) {
+        rememberProjectSessionRevision(ownerKey, { storageRevision: result.storageRevision });
+        if (
+          input.nextCheckpoint !== undefined &&
+          cachedLedger?.revision === expectedSessionRevision
+        ) {
+          projectSessionLedgerByOwner.delete(ownerKey);
+          projectSessionLedgerByOwner.set(ownerKey, {
+            ...cachedLedger,
+            revision: result.storageRevision,
+            checkpoints: {
+              ...(isProjectSessionObject(cachedLedger.checkpoints) ? cachedLedger.checkpoints : {}),
+              [input.turnId]: input.nextCheckpoint,
+            },
+          });
+          if (projectSessionLedgerByOwner.size > 8) {
+            const oldest = projectSessionLedgerByOwner.keys().next().value;
+            if (oldest !== undefined) projectSessionLedgerByOwner.delete(oldest);
+          }
+        }
+      }
+      return result;
+    },
+    {
+      isCurrent: options?.isCurrent,
+      settlementTimeoutMs: options?.settlementTimeoutMs,
+    },
+  );
 }
 
 export function saveProjectSession(
@@ -2227,6 +2344,8 @@ export function runCommand(
   fullAccess?: boolean,
   deadlineUnixMs?: number,
   watch?: ShellPermissionWatch,
+  extraReadRoots?: readonly string[],
+  localModels?: import("./localImageModels").LocalModelBinding,
 ): Promise<TerminalCommandOutput> {
   watch?.signal.throwIfAborted();
   const updates = watch && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window &&
@@ -2244,6 +2363,8 @@ export function runCommand(
     ...(updates ? { permissionWatch: { updates, lifecycleDeadlineUnixMs: watch?.lifecycleDeadlineUnixMs } } : {}),
     workspace,
     ...fileAccessArgs(fullAccess),
+    ...(extraReadRoots?.length ? { extraReadRoots: [...extraReadRoots] } : {}),
+    ...(localModels ? { localModels } : {}),
     permissionApproval,
     workingDirectory,
   }).finally(() => watch?.signal.removeEventListener("abort", stop)).then(output => {
@@ -2280,6 +2401,8 @@ export function startCommandJob(input: {
   readonly permissionApproval?: ShellPermissionApproval;
   readonly workingDirectory?: string;
   readonly fullAccess?: boolean;
+  readonly extraReadRoots?: readonly string[];
+  readonly localModels?: import("./localImageModels").LocalModelBinding;
   readonly owner: CommandJobOwner;
 }): Promise<CommandJobSnapshot> {
   return invoke<CommandJobSnapshot>("start_command_job", {
@@ -2288,6 +2411,8 @@ export function startCommandJob(input: {
     initialWaitMs: input.initialWaitMs,
     workspace: input.workspace,
     ...fileAccessArgs(input.fullAccess),
+    ...(input.extraReadRoots?.length ? { extraReadRoots: [...input.extraReadRoots] } : {}),
+    ...(input.localModels ? { localModels: input.localModels } : {}),
     permissionApproval: input.permissionApproval,
     workingDirectory: input.workingDirectory,
     owner: input.owner,
@@ -2365,19 +2490,28 @@ export function computerUse(
 export function shellPermissionPreflight(
   command: string,
   workspace?: string,
-  execution?: { readonly cwd?: string; readonly fullAccess?: boolean },
+  execution?: {
+    readonly cwd?: string;
+    readonly fullAccess?: boolean;
+    readonly extraReadRoots?: readonly string[];
+    readonly validateExecution?: boolean;
+  },
 ): Promise<ShellPermissionDecision> {
+  const shouldValidate = execution
+    ? (execution.validateExecution ?? (execution.cwd !== undefined || execution.fullAccess !== undefined))
+    : false;
   return invoke<ShellPermissionDecision>("shell_permission_preflight", {
     command,
     workspace,
-    ...(execution ? { workingDirectory: execution.cwd, validateExecution: true } : {}),
+    ...(shouldValidate ? { workingDirectory: execution?.cwd, validateExecution: true } : {}),
     ...fileAccessArgs(execution?.fullAccess),
+    ...(execution?.extraReadRoots?.length ? { extraReadRoots: [...execution.extraReadRoots] } : {}),
   });
 }
 
 export function assertWorkspaceFiles(
   workspace: string,
-  assertions: readonly import("./runtime-v2/executionContract").RuntimeV2FileAssertion[],
+  assertions: readonly import("./runtime/executionContract").RuntimeV2FileAssertion[],
 ): Promise<readonly { readonly path: string; readonly operator: string; readonly status: "passed" | "failed" | "unavailable"; readonly version?: string }[]> {
   return invoke("assert_workspace_files", { workspace, assertions });
 }

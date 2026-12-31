@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { TurnAggregateV1 } from "../lib/runtime-v2/aggregate";
+import type { TurnAggregateV1 } from "../lib/runtime/aggregate";
 import { buildUserQuestionHistory, type UserQuestionHistoryEntry, type UserQuestionHistoryItem } from "../lib/userQuestionHistory";
 import { IconCheck, IconChevronDown, IconChevronRight } from "./Icons";
 import "./UserQuestionAnswerHistory.css";

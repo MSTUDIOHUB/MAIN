@@ -1,4 +1,4 @@
-import type { RuntimeV2CheckpointV4 } from "./runtime-v2/checkpoint";
+import type { RuntimeV2CheckpointV4 } from "./runtime/checkpoint";
 
 export type ProviderTokenUsage = {
   readonly inputTokens: number;

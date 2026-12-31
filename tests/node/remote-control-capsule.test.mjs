@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const kernel = load("src/lib/runtime-v2/index.ts");
+const kernel = load("src/lib/runtime/index.ts");
 const { projectRemoteCapsule: project } = load("src/lib/remoteControl/capsule.ts");
-const { beginCapsuleModelActivity, beginCapsuleToolActivity } = load("src/lib/capsuleLiveActivity.ts");
+const { formatCapsuleModelLiveLine } = load("src/lib/capsuleModelContext.ts");
+const { beginCapsuleModelActivity, beginCapsuleToolActivity, capsuleStreamObserver } = load("src/lib/capsuleLiveActivity.ts");
 const { GLOBAL_CHAT_KEY } = load("src/lib/sessionTypes.ts");
 
 function fixture(t, { strategy = "execute", mode = strategy, workspaceKey = "/project", planInterviewMode, planPurpose } = {}) {
@@ -284,4 +285,136 @@ test("legacy tool progress is run-bound and history is chronological, deduplicat
   const { history } = project(state, "en");
   assert.ok(history.every(m => m.content.length <= 2000));
   assert.ok(history.reduce((total, item) => total + item.content.length, 0) <= 12000);
+});
+
+test("formatCapsuleModelLiveLine and remote Capsule cover all 6 client-confirmable progress states, retries, and privacy", t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+  const { state, run, signal, model } = fixture(t);
+  const activity = model();
+  const observer = capsuleStreamObserver(activity, () => true);
+
+  // 0. Preparing
+  assert.deepEqual(formatCapsuleModelLiveLine({
+    kind: "model", run, commandKey: "k", key: "1", stage: "preparing", startedAt: 10_000,
+  }, "en"), { title: "Preparing the model request", streamPhase: "preparing" });
+  assert.equal(project(state, "zh").line.title, "正在准备模型请求");
+
+  // 1. Resource wait (acquiring_lane)
+  activity.acquiringLane();
+  assert.deepEqual(formatCapsuleModelLiveLine({
+    kind: "model", run, commandKey: "k", key: "1", stage: "acquiring_lane", startedAt: 10_000,
+  }, "en"), { title: "Waiting for an available model slot", streamPhase: "acquiring_lane" });
+  assert.equal(project(state, "en").line.title, "Waiting for an available model slot");
+  assert.equal(project(state, "zh").line.title, "正在等待可用模型通道");
+  assert.equal(project(state, "en").line.waitingSince, undefined);
+
+  // Waiting default
+  const firstDispatch = observer.onRequestDispatched();
+  assert.equal(project(state, "en").line.title, "Waiting for the model");
+  assert.equal(project(state, "zh").line.title, "等待模型响应");
+  assert.equal(project(state, "en").line.waitingSince, 10_000);
+
+  // 6a. Transport active, no progress in waiting (via chunk_progress without promptProgress/toolCall)
+  activity.reportTransportActivity("first_chunk");
+  assert.equal(project(state, "en").line.title, "Waiting for the model");
+  activity.reportTransportActivity("chunk_progress");
+  assert.equal(project(state, "en").line.title, "Stream active, awaiting effective progress");
+  assert.equal(project(state, "zh").line.title, "传输活跃，暂未观察到新进展");
+  assert.equal(project(state, "en").line.waitingSince, 10_000);
+
+  // 2. Prefill / context processing clears no-progress and guards against false chunk_progress
+  t.mock.timers.tick(500);
+  activity.setContext({
+    detailZh: "正在分析 App.tsx<thinking>secret_arg</thinking>",
+    detailEn: "Analyzing App.tsx<thinking>secret_arg</thinking>",
+    estimatedInputTokens: 2_000,
+  });
+  activity.reportPromptProgress({ processedTokens: 1_000, totalTokens: 2_000 });
+  activity.reportTransportActivity("chunk_progress");
+  const prefill = project(state, "en");
+  assert.equal(prefill.line.title, "Processing context");
+  assert.equal(project(state, "zh").line.title, "正在处理上下文");
+  assert.equal(prefill.line.waitingSince, 10_000);
+  assert.match(prefill.line.detail, /Analyzing App\.tsx.*50%/);
+  assert.doesNotMatch(JSON.stringify(prefill), /secret_arg/);
+
+  // Unfinished tool markup in context detail is also stripped cleanly.
+  activity.setContext({
+    detailZh: "正在分析 App.tsx<tool_call>secret_arg",
+    detailEn: "Analyzing App.tsx<tool_call>secret_arg",
+  });
+  assert.equal(project(state, "en").line.detail, "Analyzing App.tsx");
+  activity.setContext(undefined);
+
+  // 3. Model generating (receiving) with private local reasoning kept strictly hidden
+  t.mock.timers.tick(500);
+  observer.onLocalReasoningSource(() => "SECRET_RAW_REASONING_TEXT");
+  observer.onOutputCounts({ reasoningChars: 12, answerChars: 0 });
+  const generating = project(state, "en");
+  assert.equal(generating.line.title, "Receiving model output");
+  assert.equal(project(state, "zh").line.title, "正在接收模型输出");
+  assert.equal(generating.line.waitingSince, undefined);
+  assert.doesNotMatch(JSON.stringify(generating), /SECRET_RAW_REASONING_TEXT/);
+
+  // 6b. Transport active / stalled in receiving uses lastProgressAt as waitingSince
+  t.mock.timers.tick(1_000);
+  activity.reportTransportActivity("no_chunk_progress_warning");
+  const stalledReceiving = project(state, "en");
+  assert.equal(stalledReceiving.line.title, "Stream active, awaiting effective progress");
+  assert.equal(stalledReceiving.line.waitingSince, 11_000);
+
+  // Fallback waitingSince when receiving + transportActiveNoProgress has no lastProgressAt
+  assert.deepEqual(formatCapsuleModelLiveLine({
+    kind: "model", run, commandKey: "k", key: "1", stage: "receiving", startedAt: 9_000,
+    transportActiveNoProgress: true,
+  }, "zh"), {
+    title: "传输活跃，暂未观察到新进展",
+    waitingSince: 9_000,
+    streamPhase: "transport_active_no_progress",
+  });
+
+  // 4a. Assembling tool call from receiving clears no-progress and clears waitingSince
+  t.mock.timers.tick(500);
+  observer.onToolStarted();
+  const assembling = project(state, "en");
+  assert.equal(assembling.line.title, "Waiting for complete tool call");
+  assert.equal(project(state, "zh").line.title, "等待完整工具调用");
+  assert.equal(assembling.line.waitingSince, undefined);
+
+  // 5. Tool execution remains intact even while model activity exists
+  const closeTool = beginCapsuleToolActivity({
+    run, signal, commandKey: "tool-1", toolName: "read_file", target: "/project/src/app.ts",
+  });
+  const toolActive = project(state, "en");
+  assert.equal(toolActive.line.title, "Reading file");
+  assert.equal(toolActive.line.target, "src/app.ts");
+  closeTool();
+  assert.equal(project(state, "en").line.title, "Waiting for complete tool call");
+
+  // Retry resets state back to waiting_response; tool call assembly can also start directly from waiting
+  t.mock.timers.tick(500);
+  const retryDispatch = observer.onRequestDispatched();
+  assert.equal(project(state, "en").line.title, "Waiting for the model");
+  assert.equal(project(state, "en").line.waitingSince, 13_000);
+  firstDispatch();
+  assert.equal(project(state, "en").line.title, "Waiting for the model");
+
+  activity.reportTransportActivity("chunk_progress");
+  assert.equal(project(state, "en").line.title, "Stream active, awaiting effective progress");
+  t.mock.timers.tick(200);
+  observer.onToolStarted();
+  assert.equal(project(state, "en").line.title, "Waiting for complete tool call");
+  assert.equal(project(state, "en").line.waitingSince, undefined);
+
+  // Real answer output after warning during tool streaming/receiving clears no-progress to generating_content
+  activity.reportTransportActivity("no_chunk_progress_warning");
+  assert.equal(project(state, "en").line.title, "Stream active, awaiting effective progress");
+  assert.equal(project(state, "en").line.waitingSince, 13_200);
+  t.mock.timers.tick(300);
+  observer.onOutputCounts({ reasoningChars: 0, answerChars: 8 });
+  assert.equal(formatCapsuleModelLiveLine({
+    kind: "model", run, commandKey: "k", key: "1", stage: "receiving", startedAt: 13_200,
+    transportActiveNoProgress: false, toolCallStreaming: false,
+  }, "en").streamPhase, "generating_content");
+  retryDispatch();
 });

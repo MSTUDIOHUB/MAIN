@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const { planValidationRecovery, PLAN_VALIDATION_REPAIR_FAILED } = load("src/store/runtimeV2/planValidationRecovery.ts");
-const { PLAN_SUBMISSION_VALIDATION_REJECTION_CODE } = load("src/store/runtimeV2/planSubmissionRepair.ts");
+const { planValidationRecovery, PLAN_VALIDATION_REPAIR_FAILED } = load("src/store/runtime/planValidationRecovery.ts");
+const { PLAN_SUBMISSION_VALIDATION_REJECTION_CODE } = load("src/store/runtime/planSubmissionRepair.ts");
 const run = { sessionKey: "/fixture:1", sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
 const toolName = "submit_runtime_v2_work_plan";
 const candidate = { planMarkdown: "# Breakout", changes: [{ targets: ["Assets/Paddle.cs"], change: "Add paddle controls" }],

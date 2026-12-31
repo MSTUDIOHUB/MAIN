@@ -4,16 +4,16 @@ import { createHash } from 'node:crypto';
 import { createTsModuleLoader } from './tsModuleLoader.mjs';
 
 const load = createTsModuleLoader();
-const runtime = load('src/lib/runtime-v2/index.ts');
-const adapter = load('src/store/runtimeV2/workPlanAdapter.ts');
-const approval = load('src/store/runtimeV2/planApproval.ts');
-const projection = load('src/store/runtimeV2/planReviewProjection.ts');
-const context = load('src/store/runtimeV2/executionProviderContext.ts');
-const requestPort = load('src/store/runtimeV2/executionProviderRequest.ts');
-const providerPort = load('src/store/runtimeV2/executionProviderPort.ts');
-const types = load('src/store/runtimeV2/executionTypes.ts');
+const runtime = load('src/lib/runtime/index.ts');
+const adapter = load('src/store/runtime/workPlanAdapter.ts');
+const approval = load('src/store/runtime/planApproval.ts');
+const projection = load('src/store/runtime/planReviewProjection.ts');
+const context = load('src/store/runtime/executionProviderContext.ts');
+const requestPort = load('src/store/runtime/executionProviderRequest.ts');
+const providerPort = load('src/store/runtime/executionProviderPort.ts');
+const types = load('src/store/runtime/executionTypes.ts');
 const streaming = load('src/lib/streaming.ts');
-const history = load('src/store/runtimeV2/executionProviderHistory.ts');
+const history = load('src/store/runtime/executionProviderHistory.ts');
 const { buildPlanDecisionJournal } = load('src/lib/planDecisionJournal.ts');
 const { ensureVersionedReadFileResultForModel } = load('src/lib/readFileWindow.ts');
 const { TOOL_DEFINITIONS } = load('src/lib/toolSchemas.ts');
@@ -296,7 +296,7 @@ test('approved local action guard reuses proven reasoning recovery and traces ea
     assert.deepEqual(calls.map(call => call.reasoning), [
       'auto', 'off', 'off', 'off', 'auto', 'off', 'auto', 'auto',
     ]);
-    const { createReasoningOnlyBudget, deriveRuntimeV2ReasoningOnlyTimeoutMs } = load('src/store/runtimeV2/adaptiveReasoning.ts');
+    const { createReasoningOnlyBudget, deriveRuntimeV2ReasoningOnlyTimeoutMs } = load('src/store/runtime/adaptiveReasoning.ts');
     const preparedAutoEvents = events.filter(
       event => event.name === 'runtime_v2_context_prepared' && event.data.reasoningRequest !== 'off',
     );
@@ -358,7 +358,7 @@ test('invalidating an approved plan removes its obsolete approval projection', a
 
 test('superseding a dispatched WorkPlan appends one revocation without touching the cached prefix', async () => {
   const f = await fixture({ stale: true, cold: true });
-  const { markRuntimeV2AnchorSent, runtimeDecisionAnchorIndices } = load('src/store/runtimeV2/executionProviderAnchors.ts');
+  const { markRuntimeV2AnchorSent, runtimeDecisionAnchorIndices } = load('src/store/runtime/executionProviderAnchors.ts');
   const approval = { role: 'system', content: '[runtime-v2 context: approved-work-plan]\nPreviously approved' };
   const index = f.live.messages.push(approval) - 1;
   markRuntimeV2AnchorSent(f.live);

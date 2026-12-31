@@ -30,20 +30,56 @@ const store = new DatabaseSync(db, { readOnly: true });
 let saved;
 let feedbackBlocks = [];
 try {
-  for (const row of store.prepare("SELECT snapshot_json FROM session_snapshots WHERE instr(snapshot_json, ?) > 0").iterate(turnId)) {
-    const runtime = JSON.parse(row.snapshot_json).runtimeSnapshot;
-    const cp = runtime?.runtimeV2Checkpoints?.[turnId];
-    if (!cp?.events?.some(e => e.run?.runId === run)) continue;
-    if (saved) throw Error("Ambiguous checkpoint.");
-    saved = cp;
-    if ((progress || verifyProgress || verifyLog) && Array.isArray(runtime.taskFlow)) {
-      feedbackBlocks = runtime.taskFlow.filter(block => block.turnId === turnId);
+  const hasSplitTables = Boolean(
+    store.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_runtime_checkpoints'").get(),
+  );
+  if (hasSplitTables) {
+    const splitRows = store.prepare(
+      "SELECT workspace, session_id, revision, updated_at, header_json FROM session_runtime_checkpoints WHERE turn_id = ?",
+    ).all(turnId);
+    for (const row of splitRows) {
+      const eventRows = store.prepare(
+        "SELECT event_json FROM session_runtime_checkpoint_events WHERE workspace = ? AND session_id = ? AND turn_id = ? ORDER BY seq ASC",
+      ).all(row.workspace, row.session_id, turnId);
+      const events = eventRows.map(item => JSON.parse(item.event_json));
+      if (!events.some(e => e.run?.runId === run)) continue;
+      if (saved) throw Error("Ambiguous checkpoint.");
+      saved = {
+        ...JSON.parse(row.header_json),
+        revision: row.revision,
+        updatedAt: row.updated_at,
+        events,
+      };
+      if (progress || verifyProgress || verifyLog) {
+        const snapRow = store.prepare(
+          "SELECT snapshot_json FROM session_snapshots WHERE workspace = ? AND session_id = ?",
+        ).get(row.workspace, row.session_id);
+        if (snapRow) {
+          const snap = JSON.parse(snapRow.snapshot_json);
+          const taskFlow = snap.runtimeSnapshot?.taskFlow ?? snap.messages;
+          if (Array.isArray(taskFlow)) feedbackBlocks = taskFlow.filter(block => block.turnId === turnId);
+        }
+      }
+    }
+  }
+  if (!saved) {
+    for (const row of store.prepare("SELECT snapshot_json FROM session_snapshots WHERE instr(snapshot_json, ?) > 0").iterate(turnId)) {
+      const snap = JSON.parse(row.snapshot_json);
+      const runtime = snap.runtimeSnapshot;
+      const cp = runtime?.runtimeV2Checkpoints?.[turnId];
+      if (!cp?.events?.some(e => e.run?.runId === run)) continue;
+      if (saved) throw Error("Ambiguous checkpoint.");
+      saved = cp;
+      const taskFlow = runtime?.taskFlow ?? snap.messages;
+      if ((progress || verifyProgress || verifyLog) && Array.isArray(taskFlow)) {
+        feedbackBlocks = taskFlow.filter(block => block.turnId === turnId);
+      }
     }
   }
 } finally { store.close(); }
 const load = createTsModuleLoader();
-const lib = name => load("src/lib/runtime-v2/" + name + ".ts");
-const port = name => load("src/store/runtimeV2/" + name + ".ts");
+const lib = name => load("src/lib/runtime/" + name + ".ts");
+const port = name => load("src/store/runtime/" + name + ".ts");
 const { normalizeRuntimeV2Checkpoint, createRuntimeV2Checkpoint, replayRuntimeV2Events } = lib("checkpoint");
 const checked = saved && normalizeRuntimeV2Checkpoint(saved, { turnId });
 if (!checked || checked.aggregate.run?.identity.runId !== run) throw Error("Missing or invalid run checkpoint.");

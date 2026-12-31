@@ -12,6 +12,12 @@
   border-color: var(--surface-border-soft);
   color: var(--surface-text);
 }
+.sidebar-shell[data-drawer] {
+  position: absolute;
+  inset: 0 auto 0 0;
+  max-width: calc(100% - 2.75rem);
+  z-index: 41;
+}
 [data-theme="light"] .sidebar-shell { background: var(--surface-0); }
 .sidebar-shell[data-drop-active] { border-color: var(--accent); }
 .sidebar-topbar { min-height: var(--workbench-header-height); padding-block: 4px; }
@@ -67,8 +73,14 @@
   gap: 6px;
 }
 .sidebar-project-sessions { margin-inline-start: 19px; }
+.sidebar-shell [data-testid^="session-item-"][data-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
 .sidebar-shell [data-testid^="session-item-"][aria-current] {
   background: color-mix(in srgb, var(--accent) 11%, transparent) !important;
+}
+.sidebar-shell [data-testid^="session-item-"][aria-current][data-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 18%, transparent) !important;
 }
 .sidebar-shell [data-testid^="session-item-"][aria-current]::before {
   content: "";
@@ -78,6 +90,77 @@
   height: 15px;
   border-radius: 3px;
   background: var(--accent);
+}
+.sidebar-selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 2px 0 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--surface-border-soft);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--surface-text);
+  font-size: 12px;
+}
+.sidebar-select-checkbox {
+  --checkbox-size: 16px;
+  --checkbox-icon-size: 10px;
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  inline-size: var(--checkbox-size);
+  aspect-ratio: 1;
+  margin: 0;
+  flex-shrink: 0;
+  border: 1.5px solid var(--surface-text-subtle);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+.sidebar-select-checkbox::before {
+  content: "";
+  inline-size: var(--checkbox-icon-size);
+  aspect-ratio: 1;
+  background-color: #ffffff;
+  mask: var(--checkbox-icon) no-repeat center / contain;
+  scale: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-select-checkbox::before {
+    transition: scale 150ms ease;
+  }
+}
+@media (forced-colors: active) {
+  .sidebar-select-checkbox::before {
+    background-color: HighlightText;
+  }
+  .sidebar-select-checkbox:is(:checked, :indeterminate) {
+    background-color: Highlight;
+    border-color: Highlight;
+  }
+}
+.sidebar-select-checkbox:checked {
+  --checkbox-icon: var(--sidebar-checkbox-check);
+  background-color: var(--accent);
+  border-color: var(--accent);
+}
+.sidebar-select-checkbox:indeterminate {
+  --checkbox-icon: var(--sidebar-checkbox-dash);
+  background-color: var(--accent);
+  border-color: var(--accent);
+}
+.sidebar-select-checkbox:is(:checked, :indeterminate)::before {
+  scale: 1;
+}
+.sidebar-select-checkbox:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.sidebar-select-checkbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 .sidebar-session-title { color: var(--surface-text); }
 [aria-current] .sidebar-session-title { color: var(--surface-text-strong); font-weight: 550; }
@@ -108,50 +191,57 @@
 #sidebar-workspace-menu { padding: 5px; border-radius: 11px; }
 #sidebar-workspace-menu [role="menuitem"] { min-height: 33px; gap: 9px; }
 
-/* Auto-hide scrollbars for sidebar workspace and chat lists: hidden at rest,
-   revealed on hover, keyboard focus-visible, or active scroll. Avoid animating
-   scrollbar-color due to WebKit flicker. */
-.sidebar-auto-scrollbar {
-  --sidebar-scrollbar-thumb: transparent;
-  --sidebar-scrollbar-track: transparent;
+/* Sidebar lists and chat history share the same visibility rules.
+   Animating scrollbar-color causes flicker in WebKit. */
+.auto-hide-scrollbar {
+  --auto-scrollbar-thumb: transparent;
   scrollbar-width: thin;
-  scrollbar-color: var(--sidebar-scrollbar-thumb) var(--sidebar-scrollbar-track);
+  scrollbar-color: var(--auto-scrollbar-thumb) transparent;
 }
 
-.sidebar-auto-scrollbar:is(:hover, :has(:focus-visible), [data-scrolling="true"]) {
-  --sidebar-scrollbar-thumb: var(--surface-scrollbar);
+/* Keep nested scrollers such as code blocks from inheriting the hidden thumb. */
+:where(.auto-hide-scrollbar) > * {
+  scrollbar-color: auto;
+}
+
+.auto-hide-scrollbar:is(:hover, :has(:focus-visible), [data-scrolling="true"]) {
+  --auto-scrollbar-thumb: var(--surface-scrollbar);
 }
 
 @media (prefers-contrast: more) {
-  .sidebar-auto-scrollbar:is(:hover, :has(:focus-visible), [data-scrolling="true"]) {
-    --sidebar-scrollbar-thumb: var(--surface-text);
+  .auto-hide-scrollbar:is(:hover, :has(:focus-visible), [data-scrolling="true"]) {
+    --auto-scrollbar-thumb: var(--surface-text);
   }
 }
 
 @supports not (scrollbar-color: auto) {
-  .sidebar-auto-scrollbar {
+  .auto-hide-scrollbar {
     scrollbar-width: auto;
   }
 
-  .sidebar-auto-scrollbar::-webkit-scrollbar {
+  .auto-hide-scrollbar::-webkit-scrollbar {
     width: 6px;
     height: 6px;
   }
 
-  .sidebar-auto-scrollbar::-webkit-scrollbar-track {
-    background: var(--sidebar-scrollbar-track);
+  .auto-hide-scrollbar::-webkit-scrollbar-track {
+    background: transparent;
   }
 
-  :is(:root, [data-theme]) .sidebar-auto-scrollbar::-webkit-scrollbar-thumb {
-    background: var(--sidebar-scrollbar-thumb);
+  :is(:root, [data-theme]) .auto-hide-scrollbar::-webkit-scrollbar-thumb {
+    background: var(--auto-scrollbar-thumb);
     border-radius: 3px;
   }
 
-  :is(:root, [data-theme]) .sidebar-auto-scrollbar:is(:hover, :has(:focus-visible), [data-scrolling="true"])::-webkit-scrollbar-thumb:hover {
+  :is(:root, [data-theme]) .auto-hide-scrollbar:is(:hover, :has(:focus-visible), [data-scrolling="true"])::-webkit-scrollbar-thumb:hover {
     background: var(--surface-scrollbar-hover);
   }
 }
-:root { --workbench-header-height: 52px; }
+:root {
+  --workbench-header-height: 52px;
+  --sidebar-checkbox-check: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='20 6 9 17 4 12'></polyline></svg>");
+  --sidebar-checkbox-dash: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='4.5' stroke-linecap='round' stroke-linejoin='round'><line x1='5' y1='12' x2='19' y2='12'></line></svg>");
+}
 [data-workbench-panel="chat"] { container: conversation / inline-size; }
 [data-workbench-panel="chat"] .main-conversation-header {
   height: var(--workbench-header-height);
@@ -638,7 +728,6 @@
   [data-testid="composer-input-toolbar"] { gap: 4px; padding-inline: 9px; }
   [data-testid="composer-input-toolbar"] > div:first-child { gap: 4px; }
   .chat-agent-content { padding-inline: 0; }
-  .main-conversation-body [data-testid="assistant-final"] { gap: 7px; }
 }
 
 [data-workbench-panel="files"] button[draggable="true"] { cursor: grab; -webkit-user-drag: element; }
@@ -734,9 +823,6 @@ html[data-workspace-file-drag] .canvas-file-drop-hint ~ .canvas-empty { visibili
   margin-block: 0;
   padding: 8px 12px;
 }
-.turn-activity-body > [data-message-id] > .chat-agent-avatar {
-  display: none;
-}
 .turn-activity-body > [data-message-id] > .chat-agent-content {
   margin: 0;
   padding: 0;
@@ -768,4 +854,55 @@ html[data-workspace-file-drag] .canvas-file-drop-hint ~ .canvas-empty { visibili
 }
 .turn-action-icon-button[data-failed] {
   color: #f87171;
+}
+
+.user-message-markdown .markdown-body > :first-child {
+  margin-top: 0;
+}
+
+.user-message-markdown .markdown-body > :last-child {
+  margin-bottom: 0;
+}
+
+.user-message-markdown .markdown-body li:not(:has(> :is(p, ul, ol, blockquote, pre, table))) {
+  white-space: pre-wrap;
+}
+
+.user-markdown-table {
+  overscroll-behavior-x: contain;
+  border-color: var(--surface-border);
+  background: color-mix(in srgb, var(--reading-surface, var(--surface-1)) 58%, transparent);
+  color: var(--surface-text);
+}
+
+.user-markdown-table:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.user-markdown-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: color-mix(in srgb, var(--surface-3) 82%, var(--reading-surface, var(--surface-1)));
+  color: var(--surface-text-strong);
+}
+
+.user-markdown-table :is(th, td) {
+  min-width: 3.75rem;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--surface-border-soft);
+  vertical-align: top;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.user-markdown-table th {
+  border-bottom-color: var(--surface-border);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.user-markdown-table tbody tr:last-child td {
+  border-bottom: none;
 }

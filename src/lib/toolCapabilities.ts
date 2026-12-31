@@ -16,7 +16,7 @@ import {
   MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
   RUNTIME_V2_EDITOR_READ_TOOL_NAMES,
   WORKSPACE_SESSION_READ_TOOL_NAMES,
-} from "./runtime-v2/workspaceReadPolicy";
+} from "./runtime/workspaceReadPolicy";
 
 export type PromptLanguageStrategy = "english_core_localized_output" | "model_aware" | "pure_english" | "pure_user_language";
 
@@ -168,6 +168,7 @@ const READ_ONLY_BUILT_INS = new Set([
   "cancel_subagent",
   "list_directory",
   "read_file",
+  "inspect_images",
   "read_document",
   "analyze_tabular_document",
   "query_tabular_document",

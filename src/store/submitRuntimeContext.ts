@@ -42,7 +42,7 @@ export interface CreateSubmitRuntimeContextInput {
   planInterviewMode?: import("../lib/grillMe").PlanInterviewMode;
   allowVoluntaryPlanQuestions?: boolean;
   sourcePlanDraft?: import("../lib/planDrafts").PlanDraftRecord;
-  approvedPlanContinuation?: import("../lib/runtime-v2/contracts").ApprovedWorkPlanContinuationReference;
+  approvedPlanContinuation?: import("../lib/runtime/contracts").ApprovedWorkPlanContinuationReference;
   projectBaselineContext?: ProjectBaselineContext | null;
   skillCatalog?: SkillCatalogSnapshot | null;
   workspaceMcpSnapshot?: import("../lib/workspaceMcp").WorkspaceMcpSnapshot | null;

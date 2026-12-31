@@ -9,8 +9,8 @@ test("production Plan prompts cannot regress to legacy Markdown authority", () =
   const promptFiles = [
     path.join(workspaceRoot, "src/lib/systemPrompt.ts"),
     path.join(workspaceRoot, "src/store/submitPromptContext.ts"),
-    path.join(workspaceRoot, "src/store/runtimeV2/planRunner.ts"),
-    path.join(workspaceRoot, "src/store/runtimeV2/workPlanAdapter.ts"),
+    path.join(workspaceRoot, "src/store/runtime/planRunner.ts"),
+    path.join(workspaceRoot, "src/store/runtime/workPlanAdapter.ts"),
   ];
   const promptSource = promptFiles.map((file) => fs.readFileSync(file, "utf8")).join("\n");
   assert.doesNotMatch(promptSource, /<proposed_plan>/i);

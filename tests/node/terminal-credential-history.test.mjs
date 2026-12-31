@@ -17,7 +17,7 @@ const load = createTsModuleLoader({
 const { redactTerminalCredentials } = load("src/lib/terminalCredentials.ts");
 const { planSessionTerminalCredentialCleanup, createTerminalCredentialProjection, projectTerminalCredentialModelMessages } = load("src/lib/terminalCredentialHistory.ts");
 const { migrateRetiredFeatureSnapshots } = load("src/lib/retiredFeatureMigration.ts");
-const runtime = load("src/lib/runtime-v2/index.ts");
+const runtime = load("src/lib/runtime/index.ts");
 
 function savedCheckpoint(terminal) {
   const turn = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn" };

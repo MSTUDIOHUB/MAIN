@@ -157,16 +157,13 @@ footer.composer {
 .composer-toolbar .composer-actions > .composer-queue[title][aria-label] { color: light-dark(#1e40af, #bfdbfe); }
 .composer-toolbar .composer-actions .composer-mode {
   min-height: 28px;
-  padding: 3px 8px;
+  padding-block: 3px;
   white-space: nowrap;
   border-radius: 20px;
   color: var(--accent-fg, var(--accent-light));
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent-light) 35%, transparent);
-  font-size: 10px;
-  font-weight: 600;
 }
-.composer-actions .composer-mode .icon { width: 11px; height: 11px; }
 @media (hover: hover) {
   .composer-toolbar .compose-controls button[title][aria-label]:not(.permission-full-trigger):enabled:hover { color: var(--accent-fg, var(--accent-light)); }
   .composer-toolbar .compose-controls button[title]:not(.permission-full-trigger):enabled:hover::before {
@@ -247,8 +244,10 @@ footer.composer {
   border-radius: 10px;
   box-shadow: 0 8px 24px #0002;
 }
-.composer-popup.composer-help, .composer-popup[role=listbox] { width: min(360px, 100% - 24px); }
-.composer-popup > button, .composer-popup p, .composer-picker-title {
+.composer-popup.composer-help, .composer-popup.composer-picker { width: min(360px, 100% - 24px); }
+.composer-popup.composer-picker { display: flex; flex-direction: column; overflow: hidden; }
+.composer-picker [role=listbox] { overflow-y: auto; overscroll-behavior: contain; }
+.composer-popup > button, .composer-picker [role=listbox] > button, .composer-popup p, .composer-picker-title {
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -262,7 +261,19 @@ footer.composer {
 .composer-popup button[aria-pressed=true] { justify-content: space-between; }
 .composer-popup button[aria-selected=true] { background: var(--accent-soft); }
 .composer-popup small { display: block; color: var(--surface-text-muted); }
+.composer-popup kbd { margin-left: auto; color: var(--surface-text-muted); font: inherit; }
 .composer-picker-title { font-size: 11px; font-weight: 600; color: var(--surface-text-muted); border-bottom: 1px solid var(--border); }
+.composer-picker .composer-picker-title { flex: none; }
+.composer-picker-title input[type=search] {
+  min-width: 0;
+  flex: 1;
+  font-size: 16px;
+  font-weight: 400;
+  color: var(--surface-text);
+  background: transparent;
+  border: none;
+}
+.composer-picker-title button { margin-left: auto; }
 .composer-help .composer-picker-title { justify-content: space-between; padding-block: 0; }
 .composer-popup.composer-help p { align-items: flex-start; }
 
@@ -296,6 +307,7 @@ footer.composer {
     padding: 0 9px;
     font-size: 12px;
   }
+  .composer-actions { column-gap: 4px; }
   .composer-toolbar .composer-actions .composer-mode { min-height: 36px; }
   .composer-chips button { min-height: 36px; }
 }

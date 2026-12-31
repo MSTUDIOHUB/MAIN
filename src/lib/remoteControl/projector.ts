@@ -12,6 +12,7 @@ import { GLOBAL_CHAT_KEY } from "../sessionTypes";
 import type { TaskBlock, ToolDiffSnapshot } from "../taskTypes";
 import {
   extractValidationVisualFromBlock,
+  groupValidationVisuals,
   isValidationVisualSystemBlock,
   sanitizeValidationVisualForPersist,
   sanitizeValidationVisualImageForPersist,
@@ -371,9 +372,11 @@ export function projectTaskBlocks(
   language: "zh" | "en" = "zh",
 ): RemoteTaskBlock[] {
   const visible = taskFlow.filter((block) => isRemoteBlockVisible(block, reasoningVisible));
-  const bounded = visible.length > MAX_BLOCKS_IN_SNAPSHOT
+  const recent = visible.length > MAX_BLOCKS_IN_SNAPSHOT
     ? visible.slice(visible.length - MAX_BLOCKS_IN_SNAPSHOT)
     : visible;
+  const bounded = groupValidationVisuals(recent, block => block.type === "system" ? block.validationVisual : undefined,
+    block => block.turnId, (block, validationVisual) => block.type === "system" ? { ...block, validationVisual } : block, language);
   const thumbnailAllowedIds = new Set<number>();
   for (let i = bounded.length - 1; i >= 0 && thumbnailAllowedIds.size < MAX_REMOTE_VISUAL_THUMBNAILS; i -= 1) {
     const candidate = bounded[i];

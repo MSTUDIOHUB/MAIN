@@ -116,7 +116,7 @@ export interface BuildCapsuleStatusProjectionInput {
   language?: "zh" | "en";
   presentation?: Pick<TurnPresentationModel, "intent" | "lifecycle" | "status" | "actionKind"> | null;
   actionKind?: ActionRequestKind | null;
-  planContext?: Pick<import("./runtime-v2/aggregate").TurnAggregateV1, "planInterviewMode" | "planPurpose"> | null;
+  planContext?: Pick<import("./runtime/aggregate").TurnAggregateV1, "planInterviewMode" | "planPurpose"> | null;
   planStage?: string | null;
   planExecutionPhase?: string | null;
   currentTaskExecutionKind?: "mutation" | "validation" | "deliverable" | "observation" | null;

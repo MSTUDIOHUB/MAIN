@@ -403,7 +403,7 @@ test("queued Project Session saves resolve the latest SQLite revision at queue h
 });
 
 test("queued stale autosave cannot erase turn.completed or replace the same Turn with a fork", async () => {
-  const runtime = createTsModuleLoader()("src/lib/runtime-v2/index.ts");
+  const runtime = createTsModuleLoader()("src/lib/runtime/index.ts");
   const workspace = "/workspace/terminal-prefix", sessionId = 52, turnId = "turn-52";
   const owner = { workspaceKey: workspace, sessionKey: `${workspace}:${sessionId}`, sessionEpoch: "epoch", clientSubmissionId: "submission", turnId };
   const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId, runId: "run", attemptId: "attempt", parentRunId: null };
@@ -461,7 +461,7 @@ test("queued stale autosave cannot erase turn.completed or replace the same Turn
 });
 
 test("a nonempty stale transcript cannot discard newer completed workspace rows when only the checkpoint cache survived", async () => {
-  const rt = createTsModuleLoader()("src/lib/runtime-v2/index.ts");
+  const rt = createTsModuleLoader()("src/lib/runtime/index.ts");
   const workspace = "/workspace/stale-tail";
   const owner = { workspaceKey: workspace, sessionKey: workspace + ":35", sessionEpoch: "e", clientSubmissionId: "edit", turnId: "last" };
   const run = { ...owner, runId: "run", attemptId: "a", parentRunId: null };
@@ -656,4 +656,77 @@ test("saveProjectSession requests compactResponse and merges envelope metadata w
   assert.equal(saved.turnCount, 2);
   assert.equal(saved.messages.length, 2);
   assert.equal(saved.runtimeSnapshot.conversationTurns.length, 2);
+});
+
+test("appendProjectSessionCheckpointEvent forwards aggregateDigest and owner and falls back when missing", async () => {
+  const workspace = "/workspace/append-checkpoint";
+  const sessionId = 51;
+  const owner = {
+    workspaceKey: workspace,
+    sessionKey: `${workspace}:${sessionId}`,
+    sessionEpoch: "epoch-51",
+    clientSubmissionId: "sub-51",
+    turnId: "turn-51",
+  };
+  const invokes = [];
+  const ipc = await loadIpcWithInvoke(async (command, args) => {
+    invokes.push({ command, args });
+    if (command === "load_project_session_meta") {
+      return { id: sessionId, storageRevision: 3 };
+    }
+    if (command === "append_project_session_checkpoint_event") {
+      return {
+        fallbackRequired: false,
+        storageRevision: args.expectedSessionRevision + 1,
+        checkpointRevision: args.expectedCheckpointRevision + 1,
+        checkpointUpdatedAt: args.event.at,
+        updatedAtMs: args.updatedAtMs,
+      };
+    }
+    throw new Error(`Unexpected IPC command: ${command}`);
+  });
+
+  await ipc.loadProjectSessionMeta(workspace, sessionId);
+
+  const missingDigest = await ipc.appendProjectSessionCheckpointEvent(workspace, sessionId, {
+    turnId: owner.turnId,
+    expectedSessionRevision: 3,
+    expectedCheckpointRevision: 1,
+    event: { eventId: "e1", sequence: 1, at: 200, type: "run.started" },
+    updatedAtMs: 200,
+    owner,
+  });
+  assert.equal(missingDigest.fallbackRequired, true);
+  assert.equal(missingDigest.storageRevision, 3);
+  assert.equal(invokes.filter(item => item.command === "append_project_session_checkpoint_event").length, 0);
+
+  const missingOwner = await ipc.appendProjectSessionCheckpointEvent(workspace, sessionId, {
+    turnId: owner.turnId,
+    expectedSessionRevision: 3,
+    expectedCheckpointRevision: 1,
+    event: { eventId: "e1", sequence: 1, at: 200, type: "run.started" },
+    updatedAtMs: 200,
+    aggregateDigest: "runtime-v2-aggregate-sha256-next",
+  });
+  assert.equal(missingOwner.fallbackRequired, true);
+  assert.equal(missingOwner.storageRevision, 3);
+  assert.equal(invokes.filter(item => item.command === "append_project_session_checkpoint_event").length, 0);
+
+  const appended = await ipc.appendProjectSessionCheckpointEvent(workspace, sessionId, {
+    turnId: owner.turnId,
+    expectedSessionRevision: 3,
+    expectedCheckpointRevision: 1,
+    event: { eventId: "e1", sequence: 1, at: 200, type: "run.started" },
+    updatedAtMs: 200,
+    aggregateDigest: "runtime-v2-aggregate-sha256-next",
+    owner,
+    nextCheckpoint: { revision: 2 },
+  });
+  assert.equal(appended.fallbackRequired, false);
+  assert.equal(appended.storageRevision, 4);
+  const call = invokes.find(item => item.command === "append_project_session_checkpoint_event");
+  assert.ok(call);
+  assert.equal(call.args.aggregateDigest, "runtime-v2-aggregate-sha256-next");
+  assert.deepEqual(call.args.owner, owner);
+  assert.equal("nextCheckpoint" in call.args, false);
 });

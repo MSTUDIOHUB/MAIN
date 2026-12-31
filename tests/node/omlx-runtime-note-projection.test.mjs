@@ -162,12 +162,12 @@ test("Execute budgets projected notes before granting leases for the source pair
       getModelLaneActiveRequestCount: () => 1,
     },
   });
-  const { requestRuntimeV2ProviderOnce } = load("src/store/runtimeV2/executionProviderRequest.ts");
-  const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
+  const { requestRuntimeV2ProviderOnce } = load("src/store/runtime/executionProviderRequest.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtime/executionTypes.ts");
   const { formatReadFileWindowPayloadForModel } = load("src/lib/readFileWindow.ts");
   const { estimateMessagesTokens, estimateTokens } = load("src/lib/contextTrim.ts");
   const compatibility = load("src/lib/omlxOutboundCacheCompatibility.ts");
-  const effects = load("src/store/runtimeV2/executionProviderEffectFacts.ts");
+  const effects = load("src/store/runtime/executionProviderEffectFacts.ts");
   const originalEffects = effects.deriveRuntimeV2ProviderEffectFacts;
   const exactSource = "    internal int Value;\r\n";
   const retainedBody = exactSource.repeat(45);

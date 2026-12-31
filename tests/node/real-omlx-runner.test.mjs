@@ -13,7 +13,7 @@ const specSource = fs.readFileSync(
   "utf8",
 );
 const structuralAssertionsSource = fs.readFileSync(
-  path.join(process.cwd(), "tests/e2e/runtimeV2StructuralAssertions.ts"),
+  path.join(process.cwd(), "tests/e2e/runtimeStructuralAssertions.ts"),
   "utf8",
 );
 const e2eBridgeSource = fs.readFileSync(

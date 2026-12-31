@@ -1,9 +1,9 @@
-import type { TurnAggregateV1 } from "../runtime-v2/aggregate";
-import { deriveRuntimeV2ExecutionContract } from "../runtime-v2/executionContract";
-import { currentRuntimeV2ValidationAnswer } from "../runtime-v2/providerAnswer";
-import { latestRuntimeV2ProviderConclusionText } from "../runtime-v2/completion";
-import { currentCSharpPrerequisite } from "../runtime-v2/unityCompilation";
-import { buildRuntimeV2FinalProjection } from "../runtime-v2/projection";
+import type { TurnAggregateV1 } from "../runtime/aggregate";
+import { deriveRuntimeV2ExecutionContract } from "../runtime/executionContract";
+import { currentRuntimeV2ValidationAnswer } from "../runtime/providerAnswer";
+import { latestRuntimeV2ProviderConclusionText } from "../runtime/completion";
+import { currentCSharpPrerequisite } from "../runtime/unityCompilation";
+import { buildRuntimeV2FinalProjection } from "../runtime/projection";
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { ConversationTurn } from "../workflowModels";
 import type { TaskBlock } from "../taskTypes";

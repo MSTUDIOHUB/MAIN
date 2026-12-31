@@ -68,3 +68,33 @@ test("only bounded string fields enter the control state", () => {
   assert.deepEqual(boundedVisualState(null),{});
   assert.equal(Object.keys(boundedVisualState(Object.fromEntries(Array.from({length:70},(_,i)=>["rate"+i,"1"])))).length,48);
 });
+
+test("standalone presentation fences do not enter the compatibility tool parser", () => {
+  const { normalizeProviderResponseV1 } = load("src/lib/runtime/providerLane.ts");
+  const call = '{"name":"read_file","arguments":{"path":"src/entry.ts"}}';
+  for (const text of [block, block.replace("present_visual", "html"),
+    '```present_canvas\n{"view":"chart","type":"line"}\n```',
+    '```xml\n<runtime-v2-tools>' + call + '</runtime-v2-tools>\n```']) {
+    const result = normalizeProviderResponseV1({ content: text, visibleText: text });
+    assert.deepEqual(result.toolCalls, []);
+    assert.deepEqual(result.diagnostics, []);
+  }
+  for (const language of ["json",""]) {
+    const result = normalizeProviderResponseV1({ content: "```" + language + "\n" + call + "\n```" });
+    assert.equal(result.toolCalls[0].name, "read_file");
+  }
+});
+
+test("the shared public document reports broken visual fences without claiming ordinary examples", () => {
+  const { canvasReplyDocument } = load("src/lib/canvasReplyDocument.ts");
+  for (const [source, requested, flags] of [
+    [block, true, []], [block.slice(0,-3), true, ["fence"]],
+    [block.replace("</script>", ""), false, ["fence"]],
+    ["```present_canvas\n{bad}\n```", true, ["fence"]],
+    ["```html\n<main>plain", false, []], ["Here is a quote\n> ```present_visual\n> <main>plain", true, []],
+  ]) {
+    const issues = [];
+    canvasReplyDocument(source,"en",requested, code => issues.push(code));
+    assert.deepEqual(issues, flags);
+  }
+});

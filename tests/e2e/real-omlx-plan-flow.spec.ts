@@ -15,10 +15,10 @@ import {
   normalizeRuntimeV2Checkpoint,
   runtimeV2InheritedSubagentAdvice,
   validateWorkPlanDraftV1,
-} from "../../src/lib/runtime-v2";
+} from "../../src/lib/runtime";
 import {
   validateSealedWorkPlanV1Integrity,
-} from "../../src/store/runtimeV2/workPlanAdapter";
+} from "../../src/store/runtime/workPlanAdapter";
 import {
   hashPlanCandidate,
   PLAN_CANDIDATE_SCHEMA_VERSION,
@@ -45,7 +45,7 @@ import {
   getNewUndeclaredCallGaps,
   getMdViewerWorkPlanGaps,
 } from "./realOmlxMdViewerPlanOracle";
-import { expectRuntimeV2ReadOnlyCollaboration } from "./runtimeV2StructuralAssertions";
+import { expectRuntimeV2ReadOnlyCollaboration } from "./runtimeStructuralAssertions";
 import { invokeRuntimeToolBridge } from "./runtimeToolBridge";
 import { exerciseAutomaticSubagents } from "./automaticSubagentFlow";
 import { comparisonCommandAllowed } from "../../scripts/runtime-comparison.mjs";
@@ -745,7 +745,7 @@ async function inspectPlannedPermissionStore(
 ): Promise<{ observed: RealOmlxPlanPermissionObservation; signature: string; approved: boolean }> {
   return await page.evaluate(async (approval) => {
     const { useAppStore } = await import("/src/store/useAppStore.ts");
-    const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+    const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
     const state = useAppStore.getState();
     const aggregate = state.currentTurnId
       ? normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[state.currentTurnId])?.aggregate || null
@@ -889,7 +889,7 @@ function expectCanonicalRuntimeV2Terminal(
   },
 ): any {
   const runtime = snapshot?.runtimeV2;
-  expect(runtime, "The turn must expose its durable Runtime v2 checkpoint.").not.toBeNull();
+  expect(runtime, "The turn must expose its durable Runtime checkpoint.").not.toBeNull();
   expect(runtime?.schemaVersion).toBe("turn-aggregate.v1");
   expect(runtime?.strategy).toBe(expected.strategy || "execute");
   expect(runtime?.turnId).toBe(expected.turnId);
@@ -1214,7 +1214,7 @@ function expectRuntimeV2PlanReviewContract(
   expected: { turnId: string },
 ): any {
   const runtime = snapshot?.runtimeV2;
-  expect(runtime, "Plan must expose its durable Runtime v2 checkpoint.").not.toBeNull();
+  expect(runtime, "Plan must expose its durable Runtime checkpoint.").not.toBeNull();
   expect(runtime?.schemaVersion).toBe("turn-aggregate.v1");
   expect(runtime?.strategy).toBe("plan");
   expect(runtime?.turnId).toBe(expected.turnId);
@@ -3094,7 +3094,7 @@ test.beforeEach(async ({ page }, testInfo) => {
           consoleErrors: [],
           // The fixture oracle stands in for concrete DOM/native failures in
           // this isolated replay. Feed its actionable path:line diagnostics
-          // back through the real validation receipt so Runtime v2 can reopen
+          // back through the real validation receipt so Runtime can reopen
           // the exact corrective source window instead of learning about the
           // semantic gap only after the Turn has already ended.
           pageErrors: semanticFailureDetail
@@ -4159,7 +4159,7 @@ for (const model of models) {
     });
     const snapshot = async () => page.evaluate(async () => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
       const state = useAppStore.getState();
       return { checkpoint: normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[state.currentTurnId!]), request: state.activeActionRequest,
         requests: (window as any).__SKIP_RECOVERY_REQUESTS__, taskFlow: state.taskFlow };
@@ -4222,7 +4222,7 @@ for (const model of models) {
     });
     const state = async () => page.evaluate(async () => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
       const s = useAppStore.getState();
       return { checkpoint: normalizeRuntimeV2Checkpoint(s.runtimeV2Checkpoints[s.currentTurnId!]), request: s.activeActionRequest,
         generating: s.isGenerating, requests: (window as any).__PAUSE_REQUEST_COUNT__, events: s.runtimeEvents, taskFlow: s.taskFlow };
@@ -4276,7 +4276,7 @@ for (const model of models) {
     });
     const state = async () => page.evaluate(async () => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
       const s = useAppStore.getState();
       return { checkpoint: normalizeRuntimeV2Checkpoint(s.runtimeV2Checkpoints[s.currentTurnId!]), request: s.activeActionRequest, generating: s.isGenerating,
         requests: (window as any).__CLARIFICATION_REQUESTS__, taskFlow: s.taskFlow };
@@ -4328,7 +4328,7 @@ for (const model of models) {
     const targetTurnId = admission?.receipt?.turnId || null;
     const snapshot = async () => page.evaluate(async targetTurnId => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
       const state = useAppStore.getState();
       const owner = targetTurnId || state.currentTurnId;
       const checkpoint = owner ? normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[owner]) : null;
@@ -6848,7 +6848,7 @@ for (const model of models) {
     expect(realWorkspaceToolSucceeded(snapshot, "run_command")).toBe(false);
     const checkpoint = await page.evaluate(async () => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
       const s = useAppStore.getState();
       const turnId = s.conversationTurns.at(-1)!.id;
       return normalizeRuntimeV2Checkpoint(s.runtimeV2Checkpoints[turnId]);
@@ -7095,7 +7095,7 @@ for (const model of models) {
         if (snapshot.activeActionRequest?.toolName === "enable_unity_official_mcp") {
           const declined = await page.evaluate(async ({ workspace, turnId, digest }) => {
             const { useAppStore } = await import("/src/store/useAppStore.ts");
-            const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+            const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
             const state = useAppStore.getState();
             const request = state.activeActionRequest;
             const ledger = normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[turnId])?.aggregate;
@@ -7216,7 +7216,7 @@ for (const model of models) {
             // callback only for the restored owner and unchanged sealed review.
             expect(await page.evaluate(async ({ workspace, sourceTurnId, sourceDigest }) => {
               const { useAppStore } = await import("/src/store/useAppStore.ts");
-              const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+              const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
               const state = useAppStore.getState();
               const ledger = normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[sourceTurnId])?.aggregate;
               if (state.currentWorkspace !== workspace || state.currentTurnId !== sourceTurnId || state.isGenerating || state.activeActionRequest ||
@@ -7532,7 +7532,7 @@ for (const model of models) {
     }
     const observed = await page.evaluate(async () => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/index.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/index.ts");
       const { resolvePlanDocumentFromAggregate } = await import("/src/lib/planDocumentRecords.ts");
       const state = useAppStore.getState();
       const aggregate = normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[state.currentTurnId!])!.aggregate;
@@ -7611,7 +7611,7 @@ for (const model of models) {
     });
     const observed = await page.evaluate(async () => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/index.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/index.ts");
       const { resolvePlanDraftFromAggregate, resolvePlanDocumentFromAggregate } = await import("/src/lib/planDocumentRecords.ts");
       const state = useAppStore.getState();
       const aggregate = normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[state.currentTurnId!])!.aggregate;
@@ -7785,7 +7785,7 @@ for (const model of models) {
     const clientIds = [`fifo-first-${Date.now()}`, `fifo-second-${Date.now()}`];
     const admission = await page.evaluate(async ({ prompts, clientIds }) => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
       const observations: any[] = [];
       const observe = () => {
         const state = useAppStore.getState();
@@ -7814,7 +7814,7 @@ for (const model of models) {
     let restoration: any;
     const snapshot = () => page.evaluate(async clientIds => {
       const { useAppStore, buildSessionRuntimeSnapshotFromStoreState } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/checkpoint.ts");
       const { prepareProjectSessionSnapshotForSave } = await import("/src/lib/ipc.ts");
       const state = useAppStore.getState();
       const turns = state.conversationTurns.filter(turn => clientIds.includes(turn.clientSubmissionId || ""));
@@ -7995,7 +7995,7 @@ for (const model of models) {
     const snapshot = await expectRealWorkspaceTerminal(page, testInfo, "tuanjie-engine-manual-simulation");
     const observed = await page.evaluate(async () => {
       const { useAppStore } = await import("/src/store/useAppStore.ts");
-      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/index.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime/index.ts");
       const state = useAppStore.getState();
       const aggregate = normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[state.currentTurnId!])?.aggregate;
       return { aggregate };

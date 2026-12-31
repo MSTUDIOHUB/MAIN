@@ -72,7 +72,7 @@ async function setSentMessage(page: Page, content: string, paths: string[] = [],
     const { turnId } = state.taskFlow.find((block: any) => block.type === "user");
     let runtimeV2Checkpoints = {};
     if (manual) {
-      const runtime = await import("/src/lib/runtime-v2/index.ts");
+      const runtime = await import("/src/lib/runtime/index.ts");
       const workspaceKey = state.currentWorkspace;
       const sessionKey = `${workspaceKey}:${state.currentSessionId}`;
       const aggregate = runtime.transition(null, {

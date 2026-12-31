@@ -1,5 +1,5 @@
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
-import type { RuntimeV2TurnIdentity } from "./runtime-v2/contracts";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
+import type { RuntimeV2TurnIdentity } from "./runtime/contracts";
 import { validateUserChoiceAnswer } from "./userQuestions";
 
 export interface PlanRevisionSource {

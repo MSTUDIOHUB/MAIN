@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RemoteSnapshotPayload, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./protocol";
-import type { RemoteNote } from "../../src/lib/remoteControl/workbench";
+import type { RemoteNote, RemotePackageSkill } from "../../src/lib/remoteControl/workbench";
 import {
-  IconArrowUp, IconAt, IconFile, IconFolder, IconFolderOpen,
+  IconArrowUp, IconAt, IconChevronDown, IconFile, IconFolder, IconFolderOpen,
   IconGitBranch, IconGitCommit, IconGitPush, IconNote, IconPlus, IconRefresh, IconSave,
   IconStop, IconTrash, IconZap,
 } from "../../src/components/Icons";
@@ -43,6 +43,37 @@ function start(tab: WorkbenchTab): RemoteWorkbenchAction {
   if (tab === "files") return { kind: "list", path: "." };
   if (tab === "git") return { kind: "git", operation: "status" };
   return { kind: tab } as RemoteWorkbenchAction;
+}
+
+function PackageSkills({ entries, enabled, locked, zh, change }: {
+  entries: RemotePackageSkill[]; enabled: boolean; locked: boolean; zh: boolean;
+  change: (reference: string, mode: RemotePackageSkill["mode"] | null) => void;
+}) {
+  const [expanded, setExpanded] = useState<number | null>(null);
+  if (!entries.length) return <p>{zh ? "无法读取技能" : "Skills unavailable"}</p>;
+  return <div className="rw-package-entries">
+    {entries.map((entry, index) => <div key={index}>
+      <div className="rw-package-row">
+        <button type="button" aria-expanded={expanded === index} onClick={() => setExpanded(expanded === index ? null : index)}>
+          <IconChevronDown className="icon" aria-hidden="true" />{entry.name}
+        </button>
+        {entry.unavailable ? <small>{zh ? "技能不可用" : "Unavailable"}</small> :
+          <select aria-label={entry.name + (zh ? ": 使用方式" : ": Invocation")} disabled={locked || !enabled} value={entry.mode}
+            onChange={e => change(entry.reference, e.target.value as RemotePackageSkill["mode"])}>
+            <option value="auto" disabled={!entry.authorAllowsAuto}>{zh ? "自动匹配" : "Automatic"}</option>
+            <option value="manual">{zh ? "仅手动调用" : "Manual only"}</option>
+            <option value="disabled">{zh ? "已停用" : "Disabled"}</option>
+          </select>}
+      </div>
+      {expanded === index && <div className="rw-package-detail">
+        <p>{entry.description || (zh ? "暂无简介" : "No description")}</p>
+        {!entry.unavailable && !entry.authorAllowsAuto && <p>{zh ? "作者仅允许手动调用，可用 $ 选择此技能。" : "The author requires manual selection. Type $ to choose this Skill."}</p>}
+        {enabled && entry.overridden && !entry.unavailable && <button type="button" disabled={locked} onClick={() => change(entry.reference, null)}>
+          {zh ? "恢复技能包默认设置" : "Restore package default"}
+        </button>}
+      </div>}
+    </div>)}
+  </div>;
 }
 
 export function WorkbenchTools(props: Props) {
@@ -245,7 +276,18 @@ function Panel({ id, tab, fileLink, agentLink, snapshot, preference, request, co
         if (name) void run({ kind: "knowledge", create: name });
       }}><input name="name" placeholder={zh ? "知识库名称" : "Knowledge base"} required /><ToolButton type="submit" icon={<IconPlus className="icon" />} label={zh ? "新建" : "Create"} disabled={locked} /></form>}
       {!data.entries.length && <p>{zh ? "暂无内容" : "No entries"}</p>}
-      {data.entries.map(item => <div className="rw-item" key={item.id}>
+      {data.entries.map(item => data.kind === "skills" && item.isPackage ? <div className="rw-item" key={item.id}>
+        <div className="rw-package-row">
+          <button type="button" disabled={locked} aria-expanded={!!item.packageEntries}
+            onClick={() => void run({ kind: "skills", openPackageId: item.packageEntries ? undefined : item.id })}>
+            <IconChevronDown className="icon" aria-hidden="true" />{item.name}
+          </button>
+          <input type="checkbox" aria-label={item.name + (zh ? ": 启用" : ": Enabled")} checked={item.enabled} disabled={locked}
+            onChange={e => void run({ kind: "skills", toggleId: item.id, enabled: e.target.checked })} />
+        </div>
+        {item.packageEntries && <PackageSkills entries={item.packageEntries} enabled={item.enabled} locked={locked} zh={zh}
+          change={(reference, mode) => void run({ kind: "skills", openPackageId: item.id, change: { reference, mode } })} />}
+      </div> : <div className="rw-item" key={item.id}>
         <label className="rw-bar">{item.name}
           <input type="checkbox" checked={item.enabled} disabled={locked}
             onChange={e => void run({ kind: data.kind, toggleId: item.id, enabled: e.target.checked })} />

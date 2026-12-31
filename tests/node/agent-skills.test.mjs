@@ -90,6 +90,38 @@ function globalPackageIpc(overrides = {}) {
   };
 }
 
+test("package entry modes govern automatic discovery and explicit activation without overriding authors or prior Turns", async () => {
+  const paths = ["one", "two", "three", "four", "five"].map(name => "skills/" + name + "/SKILL.md");
+  const policy = "skills/two/agents/openai.yaml";
+  const api = await loadAgentSkillsModule(globalPackageIpc({
+    loadGlobalSkillPackageCatalog: async id => ({
+      meta: { packageId: id, entryPoint: paths[0], entryPoints: paths, files: [...paths, policy] },
+      documents: [
+        ...paths.map((relativePath, index) => ({
+          relativePath, content: "---\nname: " + relativePath.split("/")[1] + "\n" +
+            (index === 2 ? "disable-model-invocation: true\n" : "") + "---\nInstructions",
+        })),
+        { relativePath: policy, content: "policy:\n  allow_implicit_invocation: false" },
+      ],
+    }),
+  }));
+  const skill = globalPackageRecord({ allowImplicitInvocation: false, packageEntryModes: {
+    [paths[0]]: "auto", [paths[1]]: "auto", [paths[2]]: "auto", [paths[3]]: "disabled",
+  } });
+  const load = (userPrompt = "") => api.loadSkillCatalog({ workspace: "", skills: [skill], userPrompt });
+  const original = await load();
+  assert.deepEqual(original.entries.map(entry => entry.name), ["one", "two", "three", "five"]);
+  assert.deepEqual(api.listSkillCatalog(original).entries.map(entry => entry.name), ["one"]);
+  const manual = await load("Use $two $three $four $five");
+  assert.deepEqual(manual.explicitSkillIds, [paths[1], paths[2], paths[4]].map(path => "global:" + GLOBAL_PACKAGE_ID + ":" + path));
+  skill.allowImplicitInvocation = true;
+  skill.packageEntryModes = { [paths[0]]: "manual", [paths[4]]: "disabled" };
+  assert.deepEqual(api.listSkillCatalog(await load()).entries.map(entry => entry.name), ["four"]);
+  assert.deepEqual(api.listSkillCatalog(original).entries.map(entry => entry.name), ["one"]);
+  skill.active = false;
+  assert.deepEqual((await load("$one $four")).entries, []);
+});
+
 test("registered global packages load once across project and global Turns without project IO", async () => {
   const inspections = [];
   const ipc = globalPackageIpc();
@@ -528,6 +560,14 @@ test("one protocol package admits every safe entry with per-entry bases and comb
   assert.deepEqual(listSkillCatalog(snapshot).entries.map((entry) => entry.name), ["unity-one"]);
   const manual = await loadSkillCatalog({ workspace: "/repo", skills: [skill], userPrompt: "Use $unity-three" });
   assert.deepEqual(manual.explicitSkillIds, ["package:unity:skills/three/SKILL.md"]);
+  const overridden = await loadSkillCatalog({ workspace: "/repo", userPrompt: "$unity-one",
+    skills: [{ ...skill, packageEntryModes: {
+      "skills/one/SKILL.md": "disabled", "skills/two/SKILL.md": "auto", "skills/three/SKILL.md": "auto",
+    } }],
+  });
+  assert.deepEqual(overridden.entries.map(entry => entry.name), ["unity-two", "unity-three"]);
+  assert.deepEqual(overridden.explicitSkillIds, []);
+  assert.equal(listSkillCatalog(overridden).total, 0);
   assert.ok(snapshot.warnings.some((warning) => /unsafe/.test(warning)));
   assert.ok(!reads.some((target) => target.includes("escape")));
 
@@ -1141,4 +1181,69 @@ test("native agent roots are callable directly but never implicitly and never sh
     userPrompt: "Use $codex-direct and $global-workflow" });
   assert.deepEqual(off.explicitSkillIds, [catalog.entries[0].id]);
   assert.deepEqual(off.entries.map(e => e.source), ["package"]);
+});
+
+test("listAdmittedExternalSkillRoots returns unique realBasePath for visible personal and package Skills only", async () => {
+  const docs = [
+    {
+      platformSource: "codex", scope: "personal",
+      entryPath: "/home/.codex/skills/codeart2d/SKILL.md",
+      basePath: "/home/.codex/skills/codeart2d",
+      content: "---\nname: codeart2d\n---\nART",
+      supportingFiles: ["/home/.codex/skills/codeart2d/scripts/render.py"],
+    },
+    {
+      platformSource: "codex", scope: "personal",
+      entryPath: "/home/.codex/skills/dup-alias/SKILL.md",
+      basePath: "/home/.codex/skills/codeart2d",
+      content: "---\nname: dup-alias\n---\nALIAS",
+      supportingFiles: [],
+    },
+    {
+      platformSource: "codex", scope: "workspace",
+      entryPath: "/repo/.agents/skills/local/SKILL.md",
+      basePath: "/repo/.agents/skills/local",
+      content: "---\nname: local-ws\n---\nWS",
+      supportingFiles: [],
+    },
+  ];
+  const api = await loadAgentSkillsModule(globalPackageIpc({ discoverPersonalAgentSkills: async () => docs }));
+  const catalog = await api.loadSkillCatalog({
+    workspace: "/repo",
+    skills: [
+      globalPackageRecord({ allowImplicitInvocation: false }),
+      { id: "panel-1", name: "panel-skill", desc: "Panel", content: "P", active: true, allowImplicitInvocation: true },
+    ],
+    userPrompt: "Use $codeart2d and $local-ws",
+  });
+  const roots = api.listAdmittedExternalSkillRoots(catalog);
+  assert.ok(roots.includes("/home/.codex/skills/codeart2d"), `expected personal realBasePath in ${JSON.stringify(roots)}`);
+  assert.equal(roots.filter(r => r === "/home/.codex/skills/codeart2d").length, 1, "should deduplicate");
+  assert.equal(roots.includes("/repo/.agents/skills/local"), false, "workspace skill must not be listed as external");
+  assert.deepEqual(api.listAdmittedExternalSkillRoots(null), []);
+  // Disabled package skill (not visible) must not leak its root; explicit package skill must be included.
+  const packageIpcWithPayload = globalPackageIpc({
+    inspectGlobalSkillPackage: async (id) => ({
+      packageId: id, name: "bundle", entryPoint: "skills/workflow/SKILL.md",
+      entryPoints: ["skills/workflow/SKILL.md"],
+      files: ["skills/workflow/SKILL.md", "skills/workflow/references/check.md"],
+      reused: true,
+      payloadDir: "/app-data/skill-packages/" + id + "/payload",
+    }),
+  });
+  const apiWithPayload = await loadAgentSkillsModule(packageIpcWithPayload);
+  const disabledExplicit = await apiWithPayload.loadSkillCatalog({
+    workspace: "/repo",
+    skills: [globalPackageRecord({ allowImplicitInvocation: false })],
+    userPrompt: "Use $global-workflow",
+  });
+  const pkgEntry = disabledExplicit.entries.find(e => e.source === "package");
+  assert.ok(pkgEntry?.realBasePath, "package fixture should carry realBasePath");
+  assert.deepEqual(apiWithPayload.listAdmittedExternalSkillRoots(disabledExplicit), [pkgEntry.realBasePath]);
+  const hiddenPkg = await apiWithPayload.loadSkillCatalog({
+    workspace: "/repo",
+    skills: [globalPackageRecord({ allowImplicitInvocation: false })],
+    userPrompt: "hello",
+  });
+  assert.deepEqual(apiWithPayload.listAdmittedExternalSkillRoots(hiddenPkg), []);
 });

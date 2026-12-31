@@ -1,5 +1,5 @@
 import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS } from "./mainOperations";
-import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, UNITY_CLI_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime-v2/workspaceReadPolicy";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, UNITY_CLI_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime/workspaceReadPolicy";
 
 export type ToolPresentationLanguage = "zh" | "en";
 export type ToolExecutionPhase = "discover" | "inspect" | "edit" | "command" | "verify" | "blocked" | "message";
@@ -24,6 +24,7 @@ const TOOL_VERB_LABELS: Record<string, { zh: string; en: string }> = {
   read_file: { zh: "读取文件", en: "Read file" },
   load_skill: { zh: "读取技能", en: "Read Skill" },
   create_artifact: { zh: "生成附件", en: "Create attachment" },
+  inspect_images: { zh: "检查图片", en: "Inspect images" },
   read_document: { zh: "读取文档", en: "Read document" },
   analyze_tabular_document: { zh: "分析表格", en: "Analyze table" },
   query_tabular_document: { zh: "查询表格", en: "Query table" },

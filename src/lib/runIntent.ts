@@ -112,6 +112,12 @@ export const SEMANTIC_ANSWER_FORMATS = ["answer", "analysis", "summary", "report
 
 /** Task semantics describe the current request, never permission or completion. */
 export interface SemanticTaskIntent {
+  /** Literal, bounded outcomes of a requested change. References cannot authorize actions. */
+  acceptanceChecks?: readonly {
+    readonly source: "currentRequest" | "previousInvestigation";
+    readonly excerpt: string;
+    readonly evidence: "behavioral" | "interaction" | "visual" | "image";
+  }[];
   mainOperations?: readonly import("./mainOperations").MainOperationGoal[];
   clarification?: import("./turnClarification").TurnClarification;
   objective: string;
@@ -607,7 +613,9 @@ const HIGH_RISK_PATTERNS: Array<{ key: string; patterns: RegExp[] }> = [
   },
 ];
 
-export type MainIntentShortcut = Exclude<ResolvedUserIntent, "respond" | "discuss" | "execute">;
+// One-message choices include the + menu. Only entries in the command tables
+// below are slash shortcuts. New Chat choices use the canonical respond intent.
+export type MainIntentShortcut = Exclude<ResolvedUserIntent, "discuss">;
 
 export interface MainIntentShortcutItem {
   intent: MainIntentShortcut;
@@ -1334,7 +1342,7 @@ export function createPendingDecisionCopy(
   };
 }
 
-function isComposerSuggestibleIntent(intent: ResolvedUserIntent): intent is MainIntentShortcut {
+function isComposerSuggestibleIntent(intent: ResolvedUserIntent): intent is "plan" {
   return intent === "plan";
 }
 

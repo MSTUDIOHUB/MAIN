@@ -1,4 +1,4 @@
-import type { RuntimeV2Event } from "../runtime-v2/events";
+import type { RuntimeV2Event } from "../runtime/events";
 
 export interface TurnQueryResult {
   id: string;

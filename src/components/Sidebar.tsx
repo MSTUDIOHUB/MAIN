@@ -1,4 +1,4 @@
-import { type UIEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   IconBook,
   IconChevronDown,
@@ -12,6 +12,7 @@ import {
   IconGitBranch,
   IconGitCommit,
   IconGitPush,
+  IconListChecks,
   IconPin,
   IconPlus,
   IconRefresh,
@@ -25,6 +26,7 @@ import { createPortal } from "react-dom";
 import CanvasSidebar from "./canvas/CanvasSidebar";
 import { WorkbenchSurfaceSwitcher } from "./WorkbenchSurfaceSwitcher";
 import { SidebarSessionIcon } from "./SidebarSessionIcon";
+import { useAutoHideScrollbar } from "./useAutoHideScrollbar";
 import { CollaborationGroup } from "./CollaborationGroup";
 import { collaborationGroups, type MemberSelection } from "../store/sessionCollaborationView";
 import "./SessionCollaboration.css";
@@ -80,6 +82,11 @@ interface GitFeedbackState {
 
 type SidebarUpdateStatus = "idle" | "checking" | "upToDate" | "available" | "downloading" | "installing" | "error";
 
+export interface SessionDeleteTarget {
+  scopeKey: string;
+  id: number;
+}
+
 interface SidebarProps {
   config: Record<string, any> & { onOpenSettings: () => void; onOpenSkills: () => void; onOpenKnowledge?: () => void };
   t: Record<string, string>;
@@ -93,6 +100,8 @@ interface SidebarProps {
   currentSessionId: number | null;
   activeSessionByWorkspace?: Record<string, number | null>;
   sidebarWidth: number;
+  drawer?: boolean;
+  onFocusWithinChange?: (focused: boolean) => void;
   collapsed?: boolean;
   onCollapse?: () => void;
   canvasMode?: boolean;
@@ -118,6 +127,7 @@ interface SidebarProps {
   onCreateSession: (scopeKey: string) => void;
   onSelectSession: (scopeKey: string, id: number) => void;
   onDeleteSession: (scopeKey: string, id: number) => void;
+  onDeleteSessions?: (targets: SessionDeleteTarget[], onDone?: () => void) => void;
   onForkSession?: (scopeKey: string, id: number) => void;
   onRenameSession?: (scopeKey: string, id: number, nextTitle: string) => void;
   isForkingSession?: boolean;
@@ -176,6 +186,47 @@ function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error || "");
 }
 
+function SelectCheckbox({
+  checked,
+  indeterminate = false,
+  disabled = false,
+  ariaLabel,
+  testId,
+  onMouseDown,
+  onClick,
+  onChange,
+}: {
+  checked: boolean;
+  indeterminate?: boolean;
+  disabled?: boolean;
+  ariaLabel: string;
+  testId: string;
+  onMouseDown?: (event: React.MouseEvent<HTMLInputElement>) => void;
+  onClick?: (event: React.MouseEvent<HTMLInputElement>) => void;
+  onChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (inputRef.current) {
+      inputRef.current.indeterminate = indeterminate;
+    }
+  }, [indeterminate]);
+  return (
+    <input
+      ref={inputRef}
+      type="checkbox"
+      data-testid={testId}
+      className="sidebar-select-checkbox"
+      aria-label={ariaLabel}
+      checked={checked}
+      disabled={disabled}
+      onMouseDown={onMouseDown}
+      onClick={onClick}
+      onChange={onChange}
+    />
+  );
+}
+
 export default function Sidebar({
   config,
   t,
@@ -189,6 +240,8 @@ export default function Sidebar({
   currentSessionId = null,
   activeSessionByWorkspace = {},
   sidebarWidth = 260,
+  drawer = false,
+  onFocusWithinChange,
   collapsed = false,
   onCollapse,
   canvasMode = false,
@@ -210,6 +263,7 @@ export default function Sidebar({
   onCreateSession,
   onSelectSession,
   onDeleteSession,
+  onDeleteSessions,
   onForkSession,
   onRenameSession,
   isForkingSession = false,
@@ -219,28 +273,7 @@ export default function Sidebar({
   onStartResizing,
 }: SidebarProps) {
   const sidebarRef = useRef<HTMLDivElement | null>(null);
-  const autoHideScrollTimersRef = useRef<Map<HTMLElement, number>>(new Map());
-  const handleAutoHideScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
-    const container = event.currentTarget;
-    container.dataset.scrolling = "true";
-    const timers = autoHideScrollTimersRef.current;
-    const existing = timers.get(container);
-    if (existing !== undefined) window.clearTimeout(existing);
-    timers.set(
-      container,
-      window.setTimeout(() => {
-        delete container.dataset.scrolling;
-        timers.delete(container);
-      }, 900),
-    );
-  }, []);
-  useEffect(() => {
-    const timers = autoHideScrollTimersRef.current;
-    return () => {
-      for (const timer of timers.values()) window.clearTimeout(timer);
-      timers.clear();
-    };
-  }, []);
+  const handleAutoHideScroll = useAutoHideScrollbar();
   const surfaceMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const sidebarSplitContainerRef = useRef<HTMLDivElement | null>(null);
   const gitMenuRef = useRef<HTMLDivElement | null>(null);
@@ -274,6 +307,38 @@ export default function Sidebar({
   };
   const [showHistory, setShowHistory] = useState<Record<string, boolean>>({});
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectionState, setSelectionState] = useState<{ keys: Set<string>; anchor: string | null }>(() => ({
+    keys: new Set(),
+    anchor: null,
+  }));
+  const selectedSessionKeys = selectionState.keys;
+  const pendingShiftClickRef = useRef(false);
+  const exitSelectionMode = useCallback(() => {
+    setSelectionMode(false);
+    setSelectionState((prev) =>
+      prev.keys.size === 0 && prev.anchor === null ? prev : { keys: new Set(), anchor: null },
+    );
+    pendingShiftClickRef.current = false;
+  }, []);
+  const enterSelectionMode = useCallback((initialKeys?: string[]) => {
+    setWorkspaceMenu(null);
+    setGitMenu(null);
+    setSessionMenu(null);
+    setRenamingSession(null);
+    setSelectionMode(true);
+    const filtered = (initialKeys || []).filter(Boolean);
+    setSelectionState({
+      keys: new Set(filtered),
+      anchor: filtered.length > 0 ? filtered[filtered.length - 1] : null,
+    });
+    pendingShiftClickRef.current = false;
+  }, []);
+  useEffect(() => {
+    if (canvasMode && selectionMode) {
+      exitSelectionMode();
+    }
+  }, [canvasMode, selectionMode, exitSelectionMode]);
   const [gitStatuses, setGitStatuses] = useState<Record<string, GitStatus>>({});
   const [gitLoading, setGitLoading] = useState<Record<string, boolean>>({});
   const [gitActionBusy, setGitActionBusy] = useState(false);
@@ -1005,6 +1070,162 @@ export default function Sidebar({
     }
   };
 
+  const validSessionTargetsMap = useMemo(() => {
+    const map = new Map<string, SessionDeleteTarget>();
+    for (const workspace of workspaceEntries) {
+      const { parents } = collaborationGroups(workspace.path, sortSessions(sessionsByWorkspace[workspace.path] || []));
+      for (const session of parents) {
+        const key = resolveSessionRuntimeKey(workspace.path, session.id);
+        if (key) map.set(key, { scopeKey: workspace.path, id: session.id });
+      }
+    }
+    for (const session of sortSessions(globalSessions)) {
+      const key = resolveSessionRuntimeKey(GLOBAL_CHAT_KEY, session.id);
+      if (key) map.set(key, { scopeKey: GLOBAL_CHAT_KEY, id: session.id });
+    }
+    return map;
+  }, [workspaceEntries, sessionsByWorkspace, globalSessions]);
+
+  useEffect(() => {
+    setSelectionState((prev) => {
+      if (prev.keys.size === 0 && prev.anchor === null) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const key of prev.keys) {
+        if (validSessionTargetsMap.has(key)) next.add(key);
+        else changed = true;
+      }
+      const nextAnchor = prev.anchor && validSessionTargetsMap.has(prev.anchor) ? prev.anchor : null;
+      if (nextAnchor !== prev.anchor) changed = true;
+      return changed ? { keys: next, anchor: nextAnchor } : prev;
+    });
+  }, [validSessionTargetsMap]);
+
+  const effectiveSelectedKeys = useMemo(() => {
+    const next = new Set<string>();
+    for (const key of selectedSessionKeys) {
+      if (validSessionTargetsMap.has(key)) next.add(key);
+    }
+    return next;
+  }, [selectedSessionKeys, validSessionTargetsMap]);
+
+  const sortedGlobalSessions = sortSessions(globalSessions);
+  const zh = config.language !== "en";
+  const searchLabel = zh ? "搜索项目和会话" : "Search projects and chats";
+  const query = search.trim().toLowerCase();
+  const matchesSession = (session: any) => resolveSessionDisplayTitle(session).toLowerCase().includes(query);
+
+  const projectRows = workspaceEntries.flatMap(workspace => {
+    const { parents, groups } = collaborationGroups(workspace.path, sortSessions(sessionsByWorkspace[workspace.path] || []));
+    const workspaceName = workspace.name || getWorkspaceName(workspace.path);
+    const match = !query || workspaceName.toLowerCase().includes(query);
+    const sessions = match ? parents : parents.filter(session =>
+      matchesSession(session) || groups.get(session.id)?.some(matchesSession));
+    return match || sessions.length ? [{ workspace, workspaceName, sessions, groups }] : [];
+  });
+  const chats = query ? sortedGlobalSessions.filter(matchesSession) : sortedGlobalSessions;
+
+  const getWorkspaceVisibleSessions = (
+    workspacePath: string,
+    sessions: any[],
+    groups: Map<number, any[]>,
+  ) => {
+    const isActiveWorkspace = activeScopeKey === workspacePath;
+    const activeSessionId = isActiveWorkspace
+      ? currentSessionId
+      : activeSessionByWorkspace[workspacePath] ?? null;
+    const important = (id: number) => {
+      const state = sessionStatuses[`${workspacePath}:${id}`];
+      return state === "running" || state === "pending_review" || state === "error";
+    };
+    const recent = query ? sessions : sessions.filter((session, index) =>
+      index < RECENT_SESSIONS || (isActiveWorkspace && session.id === activeSessionId)
+      || important(session.id) || groups.get(session.id)?.some(member => important(member.id)));
+    const hiddenCount = sessions.length - recent.length;
+    const allVisible = Boolean(showHistory[workspacePath]);
+    return {
+      activeSessionId,
+      recent,
+      hiddenCount,
+      allVisible,
+      visibleSessions: allVisible ? sessions : recent,
+    };
+  };
+
+  const orderedVisibleKeys: string[] = [];
+  for (const row of projectRows) {
+    const isExpanded = Boolean(query) || expandedWorkspaces[row.workspace.path] !== false;
+    if (!isExpanded) continue;
+    const { visibleSessions } = getWorkspaceVisibleSessions(row.workspace.path, row.sessions, row.groups);
+    for (const session of visibleSessions) {
+      const key = resolveSessionRuntimeKey(row.workspace.path, session.id);
+      if (key) orderedVisibleKeys.push(key);
+    }
+  }
+  for (const session of chats) {
+    const key = resolveSessionRuntimeKey(GLOBAL_CHAT_KEY, session.id);
+    if (key) orderedVisibleKeys.push(key);
+  }
+
+  const toggleSessionSelection = (key: string, shiftKey = false) => {
+    if (!key) return;
+    const visibleKeysSnapshot = [...orderedVisibleKeys];
+    setSelectionState((prev) => {
+      const next = new Set(prev.keys);
+      const anchor = prev.anchor;
+      if (shiftKey && anchor && anchor !== key) {
+        const startIdx = visibleKeysSnapshot.indexOf(anchor);
+        const endIdx = visibleKeysSnapshot.indexOf(key);
+        if (startIdx >= 0 && endIdx >= 0) {
+          const [from, to] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+          for (let i = from; i <= to; i++) {
+            next.add(visibleKeysSnapshot[i]);
+          }
+          return { keys: next, anchor: key };
+        }
+      }
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return { keys: next, anchor: key };
+    });
+  };
+
+  const toggleKeysBatch = (keys: string[]) => {
+    if (keys.length === 0) return;
+    const keysSnapshot = [...keys];
+    setSelectionState((prev) => {
+      const next = new Set(prev.keys);
+      const allSelected = keysSnapshot.every((key) => next.has(key));
+      if (allSelected) {
+        for (const key of keysSnapshot) next.delete(key);
+        return {
+          keys: next,
+          anchor: prev.anchor && next.has(prev.anchor) ? prev.anchor : null,
+        };
+      }
+      for (const key of keysSnapshot) next.add(key);
+      return {
+        keys: next,
+        anchor: keysSnapshot[keysSnapshot.length - 1] ?? prev.anchor,
+      };
+    });
+  };
+
+  const selectedTargets: SessionDeleteTarget[] = [];
+  for (const key of effectiveSelectedKeys) {
+    const target = validSessionTargetsMap.get(key);
+    if (target) selectedTargets.push(target);
+  }
+  const selectedCount = selectedTargets.length;
+  const visibleSelectedCount = orderedVisibleKeys.reduce(
+    (count, key) => (effectiveSelectedKeys.has(key) ? count + 1 : count),
+    0,
+  );
+  const allVisibleSelected = orderedVisibleKeys.length > 0 && visibleSelectedCount === orderedVisibleKeys.length;
+  const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected;
+  const selectModeLabel = zh ? "多选会话" : "Select sessions";
+  const exitSelectModeLabel = zh ? "取消" : "Cancel";
+
   const renderSession = (scopeKey: string, session: any, activeSessionId: number | null,
       toggle?: React.ReactNode, summary?: React.ReactNode) => {
     const isActive = activeScopeKey === scopeKey && session.id === activeSessionId;
@@ -1013,6 +1234,8 @@ export default function Sidebar({
     const displayTitle = resolveSessionDisplayTitle(session);
     const isRenaming = renamingSession?.scopeKey === scopeKey && renamingSession?.sessionId === session.id;
     const isMenuOpen = sessionMenu?.scopeKey === scopeKey && sessionMenu?.sessionId === session.id;
+    const sessionKey = resolveSessionRuntimeKey(scopeKey, session.id) || "";
+    const isSelected = selectionMode && Boolean(sessionKey) && effectiveSelectedKeys.has(sessionKey);
     const moreActionsLabel = config.language === "en"
       ? `More actions for ${displayTitle}`
       : `「${displayTitle}」的更多操作`;
@@ -1026,19 +1249,25 @@ export default function Sidebar({
         key={session.id}
         data-testid={`session-item-${session.id}`}
         aria-current={isActive ? "page" : undefined}
-        tabIndex={isRenaming ? -1 : 0}
+        data-selected={isSelected ? "true" : undefined}
+        tabIndex={isRenaming || selectionMode ? -1 : 0}
         onKeyDown={(event) => {
-          if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+          if (selectionMode || event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
           event.preventDefault();
           event.currentTarget.click();
         }}
-        onClick={() => {
+        onClick={(event) => {
           if (isRenaming) return;
+          if (selectionMode) {
+            event.preventDefault();
+            if (sessionKey) toggleSessionSelection(sessionKey, event.shiftKey);
+            return;
+          }
           setSessionMenu(null);
           onSelectSession?.(scopeKey, session.id);
         }}
         onContextMenu={(event) => {
-          if (isRenaming) return;
+          if (isRenaming || selectionMode) return;
           event.preventDefault();
           event.stopPropagation();
           setWorkspaceMenu(null);
@@ -1058,6 +1287,24 @@ export default function Sidebar({
           isActive ? "bg-[#18181b] text-[#ffffff] shadow-sm" : "text-[#e4e4e7] hover:bg-[#18181b]"
         }`}
       >
+        {selectionMode && sessionKey && (
+          <SelectCheckbox
+            testId={`session-select-checkbox-${session.id}`}
+            ariaLabel={zh ? `选择「${displayTitle}」` : `Select ${displayTitle}`}
+            checked={isSelected}
+            onMouseDown={(event) => {
+              pendingShiftClickRef.current = event.shiftKey;
+            }}
+            onClick={(event) => {
+              event.stopPropagation();
+            }}
+            onChange={(event) => {
+              const useShift = pendingShiftClickRef.current || Boolean((event.nativeEvent as MouseEvent | undefined)?.shiftKey);
+              pendingShiftClickRef.current = false;
+              toggleSessionSelection(sessionKey, useShift);
+            }}
+          />
+        )}
         {toggle}
         {(isActive || isRunning) && <SidebarSessionIcon running={isRunning} zh={config.language !== "en"} />}
         <div className="flex min-w-0 flex-1 flex-col">
@@ -1139,7 +1386,7 @@ export default function Sidebar({
               />
             )}
         </span>
-        {!isRenaming && (
+        {!isRenaming && !selectionMode && (
           <button
             type="button"
             data-testid={`session-menu-trigger-${session.id}`}
@@ -1172,12 +1419,6 @@ export default function Sidebar({
       </div>
     );
   };
-
-  const sortedGlobalSessions = sortSessions(globalSessions);
-  const zh = config.language !== "en";
-  const searchLabel = zh ? "搜索项目和会话" : "Search projects and chats";
-  const query = search.trim().toLowerCase();
-  const matchesSession = (session: any) => resolveSessionDisplayTitle(session).toLowerCase().includes(query);
 
   const surfaceSwitcher = (
     <WorkbenchSurfaceSwitcher zh={config.language !== "en"} canvas={canvasMode}
@@ -1223,16 +1464,6 @@ export default function Sidebar({
     );
   }
 
-  const projectRows = workspaceEntries.flatMap(workspace => {
-    const { parents, groups } = collaborationGroups(workspace.path, sortSessions(sessionsByWorkspace[workspace.path] || []));
-    const workspaceName = workspace.name || getWorkspaceName(workspace.path);
-    const match = !query || workspaceName.toLowerCase().includes(query);
-    const sessions = match ? parents : parents.filter(session =>
-      matchesSession(session) || groups.get(session.id)?.some(matchesSession));
-    return match || sessions.length ? [{ workspace, workspaceName, sessions, groups }] : [];
-  });
-  const chats = query ? sortedGlobalSessions.filter(matchesSession) : sortedGlobalSessions;
-
   return (
     <div
       ref={sidebarRef}
@@ -1243,14 +1474,41 @@ export default function Sidebar({
         fontSize: normalizeSidebarFontSize(config.sidebarFontSize),
       }}
       data-workbench-panel="sidebar"
+      data-drawer={drawer || undefined}
+      // React focus events also cover menus portaled outside the sidebar DOM.
+      onFocusCapture={() => onFocusWithinChange?.(true)}
+      onBlurCapture={() => onFocusWithinChange?.(false)}
+      onKeyDown={event => {
+        if (selectionMode && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing &&
+            event.currentTarget.contains(event.target as Node)) {
+          event.preventDefault();
+          event.stopPropagation();
+          exitSelectionMode();
+          return;
+        }
+        if (drawer && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing &&
+            event.currentTarget.contains(event.target as Node)) {
+          event.stopPropagation();
+          onCollapse?.();
+        }
+      }}
       data-drop-active={isWorkspaceDropActive || undefined}
       data-testid="workspace-sidebar"
     >
       <div className="shrink-0 px-3 select-none">
         <div className="sidebar-topbar flex items-center justify-between" data-tauri-drag-region>
           {surfaceSwitcher}
+          <button type="button"
+            className={`${panelIconButtonClass} ml-auto ${selectionMode ? "is-active" : ""}`}
+            data-testid="sidebar-select-toggle"
+            title={selectionMode ? (zh ? "退出多选" : "Exit selection") : selectModeLabel}
+            aria-label={selectionMode ? (zh ? "退出多选" : "Exit selection") : selectModeLabel}
+            aria-pressed={selectionMode}
+            onClick={() => selectionMode ? exitSelectionMode() : enterSelectionMode()}>
+            <IconListChecks className="size-4" aria-hidden="true" />
+          </button>
           <button type="button" ref={searchTrigger}
-            className={`${panelIconButtonClass} ml-auto ${searchOpen ? "is-active" : ""}`}
+            className={`${panelIconButtonClass} ${searchOpen ? "is-active" : ""}`}
             data-testid="sidebar-search-toggle" title={searchLabel} aria-label={searchLabel}
             aria-expanded={searchOpen} aria-controls={searchOpen ? "sidebar-search" : undefined}
             onMouseDown={event => {
@@ -1283,6 +1541,47 @@ export default function Sidebar({
             <IconClose className="size-3.5" aria-hidden="true" />
           </button>
         </div>}
+        {selectionMode && (
+          <div className="sidebar-selection-bar" data-testid="sidebar-selection-bar" role="toolbar"
+            aria-label={zh ? "批量操作" : "Batch actions"}>
+            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+              <SelectCheckbox
+                testId="sidebar-select-all"
+                ariaLabel={allVisibleSelected ? (zh ? "取消全选当前列表" : "Deselect visible sessions") : (zh ? "全选当前列表" : "Select all visible sessions")}
+                checked={allVisibleSelected}
+                indeterminate={someVisibleSelected}
+                disabled={orderedVisibleKeys.length === 0}
+                onChange={() => toggleKeysBatch(orderedVisibleKeys)}
+              />
+              <span data-testid="sidebar-selection-count" className="truncate font-medium">
+                {zh ? `已选 ${selectedCount} 项` : `${selectedCount} selected`}
+              </span>
+            </label>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-testid="sidebar-batch-delete"
+                disabled={selectedCount === 0}
+                onClick={() => {
+                  if (selectedTargets.length === 0) return;
+                  onDeleteSessions?.(selectedTargets, exitSelectionMode);
+                }}
+                className="flex items-center gap-1 rounded-md bg-[#b91c1c] px-2 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#dc2626] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <IconTrash className="size-3.5" aria-hidden="true" />
+                <span>{zh ? "删除" : "Delete"}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="sidebar-selection-cancel"
+                onClick={exitSelectionMode}
+                className="rounded-md px-2 py-1 text-[11px] font-medium text-[var(--surface-text-muted)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--surface-text-strong)]"
+              >
+                {exitSelectModeLabel}
+              </button>
+            </div>
+          </div>
+        )}
         <div className="mb-2 flex items-center gap-2 font-medium text-[var(--surface-text-muted)] pl-1">
           <span className="mr-auto">{projectsLabel}</span>
           {showUpdateButton && (
@@ -1330,7 +1629,7 @@ export default function Sidebar({
         <div
           data-testid="sidebar-workspace-list"
           onScroll={handleAutoHideScroll}
-          className="sidebar-auto-scrollbar min-h-[120px] flex-1 overflow-y-auto pr-1"
+          className="auto-hide-scrollbar min-h-[120px] flex-1 overflow-y-auto pr-1"
         >
           <div className="space-y-2">
             {query && !projectRows.length ? (
@@ -1347,20 +1646,22 @@ export default function Sidebar({
                   const workspacePath = workspace.path;
                   const isExpanded = Boolean(query) || expandedWorkspaces[workspacePath] !== false;
                   const isActiveWorkspace = activeScopeKey === workspacePath;
-                  const activeSessionId = isActiveWorkspace
-                    ? currentSessionId
-                    : activeSessionByWorkspace[workspacePath] ?? null;
+                  const { activeSessionId, hiddenCount, allVisible, visibleSessions } = getWorkspaceVisibleSessions(
+                    workspacePath,
+                    sessions,
+                    groups,
+                  );
+                  const wsVisibleKeys = visibleSessions
+                    .map((session) => resolveSessionRuntimeKey(workspacePath, session.id))
+                    .filter((key): key is string => Boolean(key));
+                  const wsSelectedCount = wsVisibleKeys.reduce(
+                    (count, key) => (effectiveSelectedKeys.has(key) ? count + 1 : count),
+                    0,
+                  );
+                  const wsAllSelected = wsVisibleKeys.length > 0 && wsSelectedCount === wsVisibleKeys.length;
+                  const wsSomeSelected = wsSelectedCount > 0 && !wsAllSelected;
                   const status = workspaceStatuses[workspacePath] || "idle";
                   const showStatus = status && status !== "idle";
-                  const important = (id: number) => {
-                    const state = sessionStatuses[`${workspacePath}:${id}`];
-                    return state === "running" || state === "pending_review" || state === "error";
-                  };
-                  const recent = query ? sessions : sessions.filter((session, index) =>
-                    index < RECENT_SESSIONS || (isActiveWorkspace && session.id === activeSessionId)
-                    || important(session.id) || groups.get(session.id)?.some(member => important(member.id)));
-                  const hiddenCount = sessions.length - recent.length;
-                  const allVisible = showHistory[workspacePath];
                   const menuOpen = workspaceMenu?.workspacePath === workspacePath;
                   const gitOpen = gitMenu?.workspacePath === workspacePath;
 
@@ -1390,6 +1691,10 @@ export default function Sidebar({
                         <button
                           type="button"
                           onClick={() => {
+                            if (selectionMode) {
+                              if (!query) setExpandedWorkspaces((prev) => ({ ...prev, [workspacePath]: !isExpanded }));
+                              return;
+                            }
                             setExpandedWorkspaces(prev => ({ ...prev, [workspacePath]: true }));
                             onSelectWorkspaceRoot?.(workspacePath);
                           }}
@@ -1414,6 +1719,22 @@ export default function Sidebar({
                         {showStatus && (
                           <span className="sidebar-project-state" data-state={status} title={status} />
                         )}
+                        {selectionMode && sessions.length > 0 ? (
+                          <div className="flex h-7 w-7 shrink-0 items-center justify-center">
+                            <SelectCheckbox
+                              testId="workspace-select-all"
+                              ariaLabel={zh ? `全选「${workspaceName}」可见会话` : `Select visible sessions in ${workspaceName}`}
+                              checked={wsAllSelected}
+                              indeterminate={wsSomeSelected}
+                              onChange={() => {
+                                if (!isExpanded) {
+                                  setExpandedWorkspaces((prev) => ({ ...prev, [workspacePath]: true }));
+                                }
+                                toggleKeysBatch(wsVisibleKeys);
+                              }}
+                            />
+                          </div>
+                        ) : !selectionMode && (
                         <button
                           type="button"
                           data-testid="sidebar-workspace-more"
@@ -1435,6 +1756,7 @@ export default function Sidebar({
                         >
                           <IconEllipsis aria-hidden="true" className="h-4 w-4" />
                         </button>
+                        )}
                       </div>
 
                       {isExpanded && (
@@ -1444,7 +1766,7 @@ export default function Sidebar({
                               {t.noConversations || "No conversations yet"}
                             </div>
                           ) : (
-                            (allVisible ? sessions : recent).map(session => {
+                            visibleSessions.map(session => {
                               const members = groups.get(session.id);
                               return members?.length ? <CollaborationGroup key={session.id + ":" + session.planLifecycleEpoch}
                                 parent={session} members={members} workspace={workspacePath} zh={config.language !== "en"}
@@ -1493,6 +1815,28 @@ export default function Sidebar({
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 px-1">
               <div className="font-medium text-[var(--surface-text-muted)] pl-1">{chatLabel}</div>
+              {selectionMode && chats.length > 0 ? (() => {
+                const chatKeys = chats
+                  .map((session) => resolveSessionRuntimeKey(GLOBAL_CHAT_KEY, session.id))
+                  .filter((key): key is string => Boolean(key));
+                const chatSelectedCount = chatKeys.reduce(
+                  (count, key) => (effectiveSelectedKeys.has(key) ? count + 1 : count),
+                  0,
+                );
+                const chatAllSelected = chatKeys.length > 0 && chatSelectedCount === chatKeys.length;
+                const chatSomeSelected = chatSelectedCount > 0 && !chatAllSelected;
+                return (
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center">
+                    <SelectCheckbox
+                      testId="global-chat-select-all"
+                      ariaLabel={zh ? "全选可见全局聊天" : "Select visible global chats"}
+                      checked={chatAllSelected}
+                      indeterminate={chatSomeSelected}
+                      onChange={() => toggleKeysBatch(chatKeys)}
+                    />
+                  </div>
+                );
+              })() : !selectionMode && (
               <button
                 onClick={() => { closeSearch(); onCreateSession?.(GLOBAL_CHAT_KEY); }}
                 className={panelIconButtonClass}
@@ -1500,6 +1844,7 @@ export default function Sidebar({
               >
                 <IconPlus className="size-4" aria-hidden="true" />
               </button>
+              )}
             </div>
 
             <div
@@ -1507,7 +1852,7 @@ export default function Sidebar({
               role="region"
               aria-label={config.language === "en" ? "Chat sessions" : "聊天会话"}
               onScroll={handleAutoHideScroll}
-              className="sidebar-auto-scrollbar space-y-0.5 overflow-y-auto pr-1"
+              className="auto-hide-scrollbar space-y-0.5 overflow-y-auto pr-1"
               style={{ height: chats.length ? `${chatSectionHeight}px` : 0 }}
             >
               {chats.map((session) => renderSession(GLOBAL_CHAT_KEY, session, activeGlobalSessionId))}
@@ -1540,7 +1885,7 @@ export default function Sidebar({
         const margin = 8;
         const gap = 4;
         const estimatedWidth = Math.min(config.language === "en" ? 196 : 168, window.innerWidth - 2 * margin);
-        const estimatedHeight = 120;
+        const estimatedHeight = 156;
         let left = margin;
         let top = margin;
         if (sessionMenu.anchor.kind === "point") {
@@ -1629,6 +1974,20 @@ export default function Sidebar({
               type="button"
               role="menuitem"
               tabIndex={-1}
+              data-testid={`session-select-${menuSession.id}`}
+              className={sidebarMenuItem}
+              onClick={() => closeAndRun(() => {
+                const key = resolveSessionRuntimeKey(currentMenu.scopeKey, menuSession.id);
+                enterSelectionMode(key ? [key] : []);
+              }, false)}
+            >
+              <IconListChecks aria-hidden="true" className="h-4 w-4 shrink-0" />
+              <span>{config.language === "en" ? "Select Sessions" : "多选会话"}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
               data-testid={`session-delete-${menuSession.id}`}
               className={`${sidebarMenuItem} sidebar-menu-danger`}
               onClick={() => closeAndRun(() => onDeleteSession?.(currentMenu.scopeKey, menuSession.id))}
@@ -1648,7 +2007,11 @@ export default function Sidebar({
         const width = Math.min(config.language === "en" ? 208 : 184, window.innerWidth - 2 * margin);
         const left = Math.max(margin, Math.min(anchor.right - width, window.innerWidth - width - margin));
         const git = gitStatuses[workspaceMenuEntry.path];
-        const placeAbove = window.innerHeight - anchor.bottom < 208 && anchor.top > window.innerHeight - anchor.bottom;
+        const placeAbove = window.innerHeight - anchor.bottom < 244 && anchor.top > window.innerHeight - anchor.bottom;
+        const workspaceParentSessions = collaborationGroups(
+          workspaceMenuEntry.path,
+          sortSessions(sessionsByWorkspace[workspaceMenuEntry.path] || []),
+        ).parents;
         const select = (action: () => void) => {
           setWorkspaceMenu(null);
           workspaceMenu.trigger.focus({ preventScroll: true });
@@ -1723,6 +2086,17 @@ export default function Sidebar({
               onClick={() => select(() => onRemoveWorkspaceEntry(workspaceMenuEntry.path))}>
               <IconFolderMinus aria-hidden="true" className="h-4 w-4" />
               {config.language === "en" ? "Remove from Workspace" : "从工作区移除"}
+            </button>
+            <button type="button" role="menuitem" tabIndex={-1} className={sidebarMenuItem}
+              data-testid="workspace-select-sessions"
+              disabled={workspaceParentSessions.length === 0}
+              onClick={() => select(() => {
+                setExpandedWorkspaces((prev) => ({ ...prev, [workspaceMenuEntry.path]: true }));
+                setShowHistory((prev) => ({ ...prev, [workspaceMenuEntry.path]: true }));
+                enterSelectionMode();
+              })}>
+              <IconListChecks aria-hidden="true" className="h-4 w-4" />
+              {config.language === "en" ? "Select Sessions" : "多选会话"}
             </button>
             <button type="button" role="menuitem" tabIndex={-1} className={`${sidebarMenuItem} sidebar-menu-danger`}
               onClick={() => select(() => onClearWorkspaceSessions(workspaceMenuEntry.path))}>
@@ -1992,13 +2366,13 @@ export default function Sidebar({
         ), document.body);
       })()}
 
-      <div
+      {!drawer && <div
         onMouseDown={onStartResizing}
         className="absolute right-0 top-0 z-20 h-full w-1 cursor-col-resize group"
         style={{ marginRight: "-0.5px" }}
       >
         <div className="h-full w-full bg-transparent transition-colors group-hover:bg-[#3f3f46]" />
-      </div>
+      </div>}
     </div>
   );
 }

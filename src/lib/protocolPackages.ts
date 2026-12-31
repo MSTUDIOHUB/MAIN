@@ -1,3 +1,5 @@
+import type { Skill, SkillInvocationMode } from "./appTypes";
+
 export interface ProtocolPackageLike {
   active?: boolean;
   type?: string;
@@ -20,6 +22,32 @@ export function isSafeGlobalSkillRelativePath(value: string): boolean {
   return !!value && !/^[\\/]|^[A-Za-z][A-Za-z0-9+.-]*:/.test(value) &&
     !value.includes("\\") && !value.includes("\0") &&
     value.split("/").every((part) => !!part && part !== "." && part !== "..");
+}
+
+/** The package switch and author rules always apply, including after an update. */
+export function resolvePackageSkillMode(
+  skill: Pick<Skill, "active" | "allowImplicitInvocation" | "packageEntryModes">,
+  entryPoint: string,
+  authorAllowsAuto: boolean,
+): SkillInvocationMode {
+  const mode = skill.packageEntryModes?.[entryPoint];
+  if (!skill.active || mode === "disabled") return "disabled";
+  if (!authorAllowsAuto || mode === "manual") return "manual";
+  return mode === "auto" || skill.allowImplicitInvocation !== false ? "auto" : "manual";
+}
+
+/** Keep only decisions that still belong to this registration's entry paths. */
+export function normalizePackageEntryModes(
+  value: unknown, entryPoints?: readonly string[],
+): Skill["packageEntryModes"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const allowed = entryPoints && new Set(entryPoints);
+  const modes: Record<string, SkillInvocationMode> = {};
+  for (const [path, mode] of Object.entries(value)) {
+    if ((!allowed || allowed.has(path)) && isSafeGlobalSkillRelativePath(path) &&
+      (mode === "auto" || mode === "manual" || mode === "disabled")) modes[path] = mode;
+  }
+  return Object.keys(modes).length ? modes : undefined;
 }
 
 function normalizeSlashPath(value: string): string {

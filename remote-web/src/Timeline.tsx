@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { IconBook, IconChevronRight, IconEdit, IconFork, IconGlobe, IconImageIcon, IconLogoM, IconPaperclip, IconSubagent, IconZap } from "../../src/components/Icons";
+import { IconBook, IconChevronRight, IconEdit, IconFork, IconGlobe, IconImageIcon, IconPaperclip, IconSubagent, IconZap } from "../../src/components/Icons";
 import TurnTaskProgressCard from "../../src/components/TurnTaskProgressCard";
 import type { RemoteDiffPreview, RemoteSnapshotPayload, RemoteTaskBlock } from "./protocol";
 import { iconLabel } from "./iconLabel";
@@ -219,7 +219,7 @@ export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onAgents
           return <article key={block.id} className="user-message">
             <div className="user-bubble">
               {block.isGuidance && <div className="user-guidance"><IconZap className="icon" />{zh ? "引导指令" : "Guidance"}</div>}
-              <div className="pre-wrap"><UserText text={displaySkillMentions(draft.text)} {...{ workspace, onOpenFile }} /></div>
+              {draft.text && <MarkdownView text={displaySkillMentions(draft.text)} mode="user" {...{ zh, workspace, onOpenFile }} />}
               {draft.skills.map(skill => <span className="user-skill" key={skill.reference}>$ {skill.name}</span>)}
               {block.contextItems?.map((item, i) => {
                 const Icon = item.kind === "image" ? IconImageIcon : item.kind === "knowledge" ? IconBook : IconPaperclip;
@@ -245,7 +245,6 @@ export function Timeline({ snapshot, disabled, onFork, onReuse, onDiff, onAgents
           (!block.visibility || block.visibility === "assistant_final") &&
           (row.visualizeRequested || /present_(?:canvas|visual)/i.test(text));
         if (block.type === "agent") return <article key={block.id} className="agent-message">
-          <IconLogoM className="agent-mark" style={{}} />
           <div className="chat-agent-content">
             {visual ? <Suspense fallback={<span role="status">{zh ? "正在加载预览…" : "Loading preview…"}</span>}>
               <VisualReply {...{ text, zh, workspace, onOpenFile }} requested={!!row.visualizeRequested} onQuote={onReuse} />

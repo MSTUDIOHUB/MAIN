@@ -31,6 +31,8 @@ export type ThemeKey =
   | "hermesOrange"
   | "tiffanyBlue";
 
+export type SkillInvocationMode = "auto" | "manual" | "disabled";
+
 export interface Skill {
   id: string;
   name: string;
@@ -48,6 +50,8 @@ export interface Skill {
   entryPoint?: string;
   /** All Skill entries owned by one imported archive. */
   entryPoints?: string[];
+  /** User choices for exact package-relative entries. Other entries inherit the package default. */
+  packageEntryModes?: Record<string, SkillInvocationMode>;
   workspaceScope?: string | null;
   /** False keeps the Skill available for explicit activation while hiding it
    * from model-driven matching. Mirrors agents/openai.yaml semantics. */
@@ -55,6 +59,8 @@ export interface Skill {
 }
 
 export interface LocalConfig {
+  /** Local image weights used only by opted-in skills. */
+  imageModel?: string;
   provider: string;
   endpoint: string;
   model: string;

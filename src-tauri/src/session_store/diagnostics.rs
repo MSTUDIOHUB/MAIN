@@ -186,6 +186,17 @@ pub(super) fn discard_closed(
     Ok(())
 }
 
+pub(super) fn discard_turn(db: &Connection, key: &SessionKey, turn: &str) -> rusqlite::Result<()> {
+    if !db.table_exists(None, "command_diagnostics")? {
+        return Ok(());
+    }
+    db.execute(
+        "DELETE FROM command_diagnostics WHERE workspace=?1 AND session_id=?2 AND turn=?3",
+        params![key.workspace, key.session_id, turn],
+    )?;
+    Ok(())
+}
+
 impl SessionStore {
     pub fn expire_command_diagnostics(&self) -> SessionStoreResult<()> {
         let db = self.lock_connection()?;

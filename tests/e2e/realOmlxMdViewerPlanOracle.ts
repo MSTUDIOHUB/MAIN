@@ -991,7 +991,7 @@ function workPlanStepText(step: MdViewerWorkPlanStep): string {
 }
 
 /**
- * Runtime v2 WorkPlan oracle for the same MD Viewer incident covered by the
+ * Runtime WorkPlan oracle for the same MD Viewer incident covered by the
  * legacy typed candidate oracle above. Execution authority remains the v2
  * evidence → step → validation graph. The free narrative is checked only for
  * the diagnosis shown to the user; it never authorizes a mutation.
@@ -999,7 +999,7 @@ function workPlanStepText(step: MdViewerWorkPlanStep): string {
 export function getMdViewerWorkPlanGaps(
   plan: MdViewerWorkPlan | null | undefined,
 ): string[] {
-  if (!plan?.draft) return ["Runtime v2 WorkPlan missing"];
+  if (!plan?.draft) return ["Runtime WorkPlan missing"];
   const gaps: string[] = [];
   const narrative = String(plan.draft.summary || "");
   const steps = plan.draft.steps || [];

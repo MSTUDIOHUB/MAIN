@@ -6,6 +6,24 @@ export type SubmitSessionPersistence = (
   options?: ProjectSessionSaveOptions,
 ) => Promise<unknown>;
 
+export type SubmitSessionCheckpointAppend = (
+  workspace: string,
+  sessionId: number | string,
+  input: {
+    turnId: string;
+    expectedSessionRevision: number;
+    expectedCheckpointRevision: number;
+    event: unknown;
+    updatedAtMs: number;
+    nextCheckpoint?: unknown;
+  },
+  options?: ProjectSessionSaveOptions,
+) => Promise<{
+  readonly fallbackRequired: boolean;
+  readonly storageRevision: number;
+  readonly updatedAtMs?: number;
+}>;
+
 /** Owner checks run at the durable queue head, before bytes can commit. */
 export function withSubmitSessionPersistenceOwner(
   persist: SubmitSessionPersistence,
@@ -15,6 +33,17 @@ export function withSubmitSessionPersistenceOwner(
     ...options,
     isCurrent: () => isCurrent() && (options?.isCurrent?.() ?? true),
   });
+}
+
+/** Owner checks run at the durable queue head, before checkpoint events append. */
+export function withSubmitSessionAppendOwner<TAppend extends SubmitSessionCheckpointAppend>(
+  append: TAppend,
+  isCurrent: () => boolean,
+): TAppend {
+  return ((workspace, sessionId, appendInput, options) => append(workspace, sessionId, appendInput, {
+    ...options,
+    isCurrent: () => isCurrent() && (options?.isCurrent?.() ?? true),
+  })) as TAppend;
 }
 
 export interface SubmitRuntimeProjectionBaseInput<TState extends Record<string, any>> {
@@ -49,18 +78,18 @@ function prepareSubmitRuntimeProjection<TState extends Record<string, any>>(
   }
   const sessions = input.state.sessionsByWorkspace?.[input.scopeKey] || [];
   const sessionRecord = sessions.find((candidate: any) => candidate.id === input.sessionId) || null;
-  const messages = input.sanitizeTaskBlocksForPersist(input.state.taskFlow || []);
   const updatedAtMs = (input.nowMs || Date.now)();
+  const runtimeSnapshot = input.buildRuntimeSnapshot(input.state);
+  const messages = Array.isArray((runtimeSnapshot as any)?.taskFlow)
+    ? (runtimeSnapshot as any).taskFlow
+    : input.sanitizeTaskBlocksForPersist(input.state.taskFlow || []);
   const sessionPatch: Record<string, unknown> = {
     updatedAt: new Date(updatedAtMs).toISOString(),
     updatedAtMs,
     messages,
     storageStatus: "temporary",
     recordingDisabled,
-    runtimeSnapshot: input.buildRuntimeSnapshot({
-      ...input.state,
-      taskFlow: messages,
-    }),
+    runtimeSnapshot,
   };
   return {
     projectedState: {

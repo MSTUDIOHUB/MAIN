@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { RuntimeV2Event, RuntimeV2EventDraft } from "../../src/lib/runtime-v2";
+import type { RuntimeV2Event, RuntimeV2EventDraft } from "../../src/lib/runtime";
 
 function setDisposition(page: Page, payload: Record<string, unknown>, options: {
   empty?: boolean;
@@ -11,7 +11,7 @@ function setDisposition(page: Page, payload: Record<string, unknown>, options: {
     const storeUrl = performance.getEntriesByType("resource")
       .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts")
       .at(-1)?.name ?? "/src/store/useAppStore.ts";
-    const runtime = await import("/src/lib/runtime-v2/index.ts");
+    const runtime = await import("/src/lib/runtime/index.ts");
     const { useAppStore, resolveSessionRuntimeKey, resolveSessionWorkspaceKey } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
     const state = useAppStore.getState();
     const workspaceKey = resolveSessionWorkspaceKey(state.currentWorkspace);

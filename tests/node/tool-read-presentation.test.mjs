@@ -5,7 +5,7 @@ const load = createTsModuleLoader();
 const { formatReadFileWindowForModel: format } = load("src/lib/readFileWindow.ts");
 const { buildToolResultPresentation: display } = load("src/lib/toolResultPresentation.ts");
 const { buildLiveTurnProcessTimelineModel: archive } = load("src/lib/turnProcessArchive.ts");
-const { reconcileRuntimeV2TimelineBlocks: reconcile } = load("src/store/runtimeV2/projectionTimeline.ts");
+const { reconcileRuntimeV2TimelineBlocks: reconcile } = load("src/store/runtime/projectionTimeline.ts");
 const content = 'const marker = "TOOL_ERROR";\nconst label = "READ_FILE_RESULT";\n';
 const message = format("src/fixture.cs", content, { start_line: 1, end_line: 2 });
 

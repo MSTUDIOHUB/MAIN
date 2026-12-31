@@ -79,12 +79,12 @@ const {
 const {
   createRuntimeV2CheckpointPort,
 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/checkpointPort.ts"),
+  path.join(workspaceRoot, "src/store/runtime/checkpointPort.ts"),
 );
 const {
   createRuntimeV2ProjectionPort,
 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/projectionPort.ts"),
+  path.join(workspaceRoot, "src/store/runtime/projectionPort.ts"),
 );
 const {
   persistSubmitRuntimeProjection,
@@ -103,7 +103,7 @@ const {
   parseSessionRuntimeKey,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/sessionTypes.ts"));
 const runtimeV2 = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"),
+  path.join(workspaceRoot, "src/lib/runtime/index.ts"),
 );
 
 const RUNTIME_KEYS = [

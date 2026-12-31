@@ -3,7 +3,8 @@
 // This is what Ollama / LM Studio / OpenAI expect in the `tools` parameter.
 // ────────────────────────────────────────────────────────────────────
 
-import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime-v2/contracts";
+import { MAX_IMAGE_FINDINGS_LENGTH, MAX_IMAGE_PATH_LENGTH, MAX_REVIEW_IMAGES } from "./runtime/imageAcceptance";
+import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime/contracts";
 import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS, MAIN_PANELS, MAIN_PREFERENCES } from "./mainOperations";
 import type { Skill } from "./appTypes";
 import type { MCPTool } from "./mcpClient";
@@ -606,6 +607,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           collaboration_task_ids: { type: "string", description: "可选，逗号分隔的一次性任务 ID；可与 subagent_ids 二选一" },
           dependency: { type: "string", description: "等待可选只读任务时必填。描述依赖其交付的具体父线程动作。" },
           no_independent_work: { type: "boolean", description: "可选。已核对剩余工作，确认没有可独立推进的部分时填 true。仍需提供依赖说明和准确 ID。" },
+          wait_mode: {
+            type: "string",
+            enum: ["all", "any"],
+            description: "可选。默认 all（等待所有指定或活动子任务完成）。传 any 可在下一项子任务就绪时立即返回并提前核验提交，其余仍在运行的子任务继续后台执行。",
+          },
         },
         required: [],
       },
@@ -831,6 +837,25 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           expected_version: { type: "string", description: "可选，同版本继续读取时传入上次返回的 contentVersion。" },
         },
         required: ["path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "inspect_images",
+      description: "Read workspace images together. First send paths only to see numbered previews and compare actual pixels and silhouettes. For a requested artwork check, inspect equivalent views of all subjects together. After seeing the sheet, repeat the same paths with review and criterion_ids to record specific visual findings.",
+      parameters: {
+        type: "object",
+        properties: {
+          paths: { type: "array", items: { type: "string", maxLength: MAX_IMAGE_PATH_LENGTH }, minItems: 1, maxItems: MAX_REVIEW_IMAGES,
+            description: "Workspace-relative PNG, JPEG or WebP paths in display order. Compare transparent individual sprites for silhouettes." },
+          review: { type: "object", properties: {
+            verdict: { type: "string", enum: ["pass", "fail"] },
+            findings: { type: "string", maxLength: MAX_IMAGE_FINDINGS_LENGTH, description: "For each linked requirement, describe visible evidence in the numbered images and why it meets or misses that requirement." },
+          }, required: ["verdict", "findings"] },
+        },
+        required: ["paths"],
       },
     },
   },

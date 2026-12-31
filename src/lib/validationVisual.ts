@@ -1,4 +1,5 @@
-import { MAX_COMMAND_SCREENSHOT_CANDIDATES } from "./validationContract";
+import { normalizeWorkspaceImageRelativePath } from "./commandVisualPaths";
+import { sha256Hex } from "./sha256";
 import { redactPendingReviewSecrets, redactTerminalCredentials } from "./terminalCredentials";
 import type { CanvasAssetMeta } from "./canvasBoard";
 import type { UserContextItem } from "./userContextItems";
@@ -8,6 +9,7 @@ export type ValidationVisualSourceKind =
   | "unity_game_view"
   | "browser_evaluate"
   | "computer_use"
+  | "image_inspection"
   | "command_screenshot";
 export type ValidationVisualStatus = "passed" | "failed" | "captured";
 export type ValidationVisualFactTone = "neutral" | "success" | "warning" | "error";
@@ -21,6 +23,8 @@ export interface ValidationVisualFact {
 }
 
 export interface ValidationVisualEvidence {
+  /** Digest of the full encoded image, never the lossy display thumbnail. */
+  readonly imageDigest?: string;
   readonly id: string;
   readonly source: ValidationVisualSourceKind;
   readonly toolName: string;
@@ -60,7 +64,7 @@ export interface ValidationVisualSourceDescriptor {
 }
 
 export const VALIDATION_VISUAL_THUMBNAIL_DIMENSIONS = [512, 256, 96] as const;
-export const VALIDATION_WORKSPACE_IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"] as const;
+export { extractCandidateWorkspaceImagePaths, normalizeWorkspaceImageRelativePath, VALIDATION_WORKSPACE_IMAGE_EXTENSIONS } from "./commandVisualPaths";
 export const VALIDATION_VISUAL_SYSTEM_VARIANTS = new Set([
   "unity_game_view_capture",
   "validation_visual_capture",
@@ -77,20 +81,39 @@ const MAX_DIAGNOSTICS_COUNT = 6;
 const MAX_OBSERVATION_CHARS = 1200;
 const SAFE_SCREENSHOT_BASENAME_RE = /^[A-Za-z0-9._-]+\.png$/;
 const VALIDATION_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,/i;
-const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:\//;
-const IMAGE_EXT_PATTERN = `(?:${VALIDATION_WORKSPACE_IMAGE_EXTENSIONS.join("|")})`;
-const SUPPORTED_IMAGE_EXT_RE = new RegExp(`\\.${IMAGE_EXT_PATTERN}$`, "i");
-const QUOTED_IMAGE_PATH_RE = new RegExp(
-  `(["'\`])([^\\r\\n"'\\\`<>|*?]+?\\.${IMAGE_EXT_PATTERN})\\1`,
-  "gi",
-);
-const TOKEN_IMAGE_PATH_RE = new RegExp(
-  `(?:^|[\\s(\\[{,:;=])([A-Za-z0-9._/@+\\-\\u4e00-\\u9fff][^\\s"'\\\`<>|*?()\\[\\]{},;:=]*?\\.${IMAGE_EXT_PATTERN})(?=[\\s)\\]},;:>]|$)`,
-  "gi",
-);
-
 export function isSupportedValidationImageDataUrl(dataUrl: unknown): dataUrl is string {
   return typeof dataUrl === "string" && VALIDATION_IMAGE_DATA_URL_RE.test(dataUrl);
+}
+
+export function validationImageDigest(dataUrl: string): string {
+  return sha256Hex(dataUrl.slice(dataUrl.indexOf(",") + 1));
+}
+
+/** Fold only presentation. Keep the last occurrence in chronological order
+ * and leave every tool receipt and its original screenshot in the timeline. */
+export function groupValidationVisuals<T>(
+  items: readonly T[], evidenceFor: (item: T) => ValidationVisualEvidence | undefined,
+  turnFor: (item: T) => string | undefined, withEvidence: (item: T, evidence: ValidationVisualEvidence, first: T) => T,
+  language: "zh" | "en",
+): T[] {
+  const groups = new Map<string, { item: T; first: T; count: number }>();
+  for (const [index, item] of items.entries()) {
+    const evidence = evidenceFor(item);
+    const turn = turnFor(item);
+    const key = turn && evidence?.imageDigest
+      ? JSON.stringify([turn, evidence.imageDigest, evidence.source, evidence.status, evidence.diagnostics ?? []])
+      : String(index);
+    const prior = groups.get(key);
+    groups.delete(key);
+    groups.set(key, { item, first: prior?.first ?? item, count: (prior?.count ?? 0) + 1 });
+  }
+  return [...groups.values()].map(({ item, first, count }) => {
+    if (count < 2) return item;
+    const evidence = evidenceFor(item)!;
+    const fact: ValidationVisualFact = { id: "capture_count", label: language === "zh" ? "相同画面" : "Same frame",
+      value: language === "zh" ? `${count} 次` : `×${count}`, tone: "neutral" };
+    return withEvidence(item, { ...evidence, facts: [fact, ...evidence.facts] }, first);
+  });
 }
 
 export const VALIDATION_VISUAL_SOURCE_REGISTRY: Readonly<Record<ValidationVisualSourceKind, ValidationVisualSourceDescriptor>> = {
@@ -123,6 +146,16 @@ export const VALIDATION_VISUAL_SOURCE_REGISTRY: Readonly<Record<ValidationVisual
     filePrefix: "desktop-validation",
     label: { zh: "桌面应用验证截图", en: "Desktop Validation" },
     badgeLabel: { zh: "桌面验证", en: "Desktop Check" },
+  },
+  image_inspection: {
+    kind: "image_inspection",
+    toolName: "inspect_images",
+    blockVariant: "validation_visual_capture",
+    pathPolicy: "none",
+    allowedRelativeDir: null,
+    filePrefix: "image-review",
+    label: { zh: "图片对照", en: "Image comparison" },
+    badgeLabel: { zh: "审图", en: "Image review" },
   },
   command_screenshot: {
     kind: "command_screenshot",
@@ -163,100 +196,6 @@ export function isValidationVisualSystemBlock(block: unknown): boolean {
   return candidate.type === "system" &&
     typeof candidate.variant === "string" &&
     VALIDATION_VISUAL_SYSTEM_VARIANTS.has(candidate.variant);
-}
-
-function stripSurroundingQuotesAndPunctuation(raw: string): string {
-  return String(raw || "")
-    .trim()
-    .replace(/^["'`]+/, "")
-    .replace(/["'`),;:>]+$/, "")
-    .trim();
-}
-
-/** Normalize a safe workspace-relative image path for supported validation preview formats. */
-export function normalizeWorkspaceImageRelativePath(rawPath: string, workspace: string): string | null {
-  const cleaned = stripSurroundingQuotesAndPunctuation(rawPath).replace(/\\/g, "/");
-  if (!cleaned || /[\u0000-\u001f\u007f]/.test(cleaned)) return null;
-  let relative = cleaned;
-  const normalizedWorkspace = String(workspace || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
-  if (normalizedWorkspace && cleaned.startsWith(`${normalizedWorkspace}/`)) {
-    relative = cleaned.slice(normalizedWorkspace.length + 1);
-  }
-  relative = relative.replace(/^(?:\.\/)+/, "");
-  if (!relative || relative.startsWith("/") || WINDOWS_DRIVE_PREFIX_RE.test(relative)) return null;
-  const segments = relative.split("/");
-  if (segments.some((segment) => !segment || segment === ".." || segment === ".")) return null;
-  if (!SUPPORTED_IMAGE_EXT_RE.test(relative)) return null;
-  return relative;
-}
-
-/** Extract unique workspace-relative image paths mentioned in command output (handles paths containing spaces). */
-export function extractCandidateWorkspaceImagePaths(
-  outputText: string,
-  workspace: string,
-  maxCandidates = MAX_COMMAND_SCREENSHOT_CANDIDATES,
-): string[] {
-  const raw = String(outputText || "");
-  if (!raw || maxCandidates <= 0) return [];
-  const normalizedWorkspace = String(workspace || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
-  const workspacePrefix = normalizedWorkspace ? `${normalizedWorkspace}/` : "";
-  const seen = new Set<string>();
-  const results: string[] = [];
-  const pushCandidate = (candidate: string) => {
-    if (results.length >= maxCandidates) return;
-    const normalized = normalizeWorkspaceImageRelativePath(candidate, workspace);
-    if (!normalized || seen.has(normalized)) return;
-    seen.add(normalized);
-    results.push(normalized);
-  };
-
-  const extDelimiterRe = new RegExp(`\\.${IMAGE_EXT_PATTERN}(?=[\\s"'\\\`\\)\\],;:>]|$)`, "i");
-  const lines = raw.split(/\r?\n/);
-  for (const rawLine of lines) {
-    if (results.length >= maxCandidates) break;
-    const line = rawLine.replace(/\\/g, "/");
-    let residualLine = line;
-    if (workspacePrefix) {
-      let searchFrom = 0;
-      const blanked: string[] = [];
-      let cursor = 0;
-      while (searchFrom < line.length && results.length < maxCandidates) {
-        const hit = line.indexOf(workspacePrefix, searchFrom);
-        if (hit < 0) break;
-        const afterPrefix = line.slice(hit + workspacePrefix.length);
-        const match = extDelimiterRe.exec(afterPrefix);
-        if (match) {
-          const end = hit + workspacePrefix.length + match.index + match[0].length;
-          const relativeCandidate = afterPrefix.slice(0, match.index + match[0].length);
-          pushCandidate(relativeCandidate);
-          blanked.push(line.slice(cursor, hit), " ");
-          cursor = end;
-          searchFrom = end;
-        } else {
-          searchFrom = hit + workspacePrefix.length;
-        }
-      }
-      if (blanked.length > 0) {
-        blanked.push(line.slice(cursor));
-        residualLine = blanked.join("");
-      }
-    }
-    QUOTED_IMAGE_PATH_RE.lastIndex = 0;
-    let quotedMatch: RegExpExecArray | null;
-    while (results.length < maxCandidates && (quotedMatch = QUOTED_IMAGE_PATH_RE.exec(residualLine)) !== null) {
-      const candidate = quotedMatch[2];
-      if (!candidate) continue;
-      pushCandidate(candidate);
-    }
-    TOKEN_IMAGE_PATH_RE.lastIndex = 0;
-    let tokenMatch: RegExpExecArray | null;
-    while (results.length < maxCandidates && (tokenMatch = TOKEN_IMAGE_PATH_RE.exec(residualLine)) !== null) {
-      const candidate = tokenMatch[1];
-      if (!candidate) continue;
-      pushCandidate(candidate);
-    }
-  }
-  return results;
 }
 
 /** Normalize and validate a workspace-relative validation screenshot path against its source policy. */
@@ -398,6 +337,7 @@ export function validationCheckSummary(facts: readonly ValidationVisualFact[], l
 }
 
 export function buildValidationVisualEvidence(input: {
+  imageDigest?: string;
   toolName: string;
   toolCallId: string;
   output: unknown;
@@ -519,6 +459,7 @@ export function buildValidationVisualEvidence(input: {
     for (const req of failedRequests) pushUniqueDiagnostic(diagnostics, req);
 
     return {
+      ...(input.imageDigest && { imageDigest: input.imageDigest }),
       id: `${descriptor.kind}:${input.toolCallId}`,
       source: descriptor.kind,
       toolName: descriptor.toolName,
@@ -556,6 +497,7 @@ export function buildValidationVisualEvidence(input: {
     if (screenshotPath) pushFact(facts, "screenshot_path", zh ? "截图路径" : "Screenshot", screenshotPath);
 
     return {
+      ...(input.imageDigest && { imageDigest: input.imageDigest }),
       id: `${descriptor.kind}:${input.toolCallId}:${screenshotPath || "image"}`,
       source: descriptor.kind,
       toolName: descriptor.toolName,
@@ -615,6 +557,7 @@ export function buildValidationVisualEvidence(input: {
   if (record?.error) pushUniqueDiagnostic(diagnostics, String(record.error));
 
   return {
+    ...(input.imageDigest && { imageDigest: input.imageDigest }),
     id: `${descriptor.kind}:${input.toolCallId}`,
     source: descriptor.kind,
     toolName: descriptor.toolName,
@@ -700,6 +643,7 @@ export function sanitizeValidationVisualForPersist(value: unknown): ValidationVi
   return {
     id,
     source,
+    ...(typeof raw.imageDigest === "string" && /^[0-9a-f]{64}$/.test(raw.imageDigest) && { imageDigest: raw.imageDigest }),
     toolName: clampText(raw.toolName, 64) || descriptor.toolName,
     toolCallId: toolCallId || id,
     status,

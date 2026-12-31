@@ -63,10 +63,10 @@ const {
   validateRuntimeV2TurnTasksSubmission,
   deriveRuntimeV2TurnTasks,
 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/runtime-v2/turnTasks.ts"),
+  path.join(workspaceRoot, "src/lib/runtime/turnTasks.ts"),
 );
 const runtime = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"),
+  path.join(workspaceRoot, "src/lib/runtime/index.ts"),
 );
 
 test("buildTurnTaskProgressModel maps explicit tasks and returns empty when no tasks exist", () => {

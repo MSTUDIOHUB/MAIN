@@ -3,8 +3,9 @@ import { duringDevelopmentRun } from "../lib/developmentRunActivity";
 import { isCanvasFileReference, isCanvasFileReferenceForWorkspace } from "../lib/canvasFileReference";
 import { computeContextBudgets } from "../lib/contextTrim";
 import { isPlanInterviewMode, parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
-import { getChatTempRoot, saveProjectSession } from "../lib/ipc";
-import { withSubmitSessionPersistenceOwner } from "./persistSubmitRuntimeProjection";
+import { appendProjectSessionCheckpointEvent, getChatTempRoot, saveProjectSession } from "../lib/ipc";
+import { withSubmitSessionAppendOwner, withSubmitSessionPersistenceOwner } from "./persistSubmitRuntimeProjection";
+import { getRunContinuity, rememberRunContinuity } from "./runtime/runContinuityCache";
 import {
   getHarnessActionRunId,
   isExactHarnessRunGeneration,
@@ -44,12 +45,12 @@ import {
   type SubmitAttachmentContextInput,
 } from "./submitAttachmentContext";
 import { buildSubmitPromptContext } from "./submitPromptContext";
-import { unityEditorPreference } from "./runtimeV2/submissionContext";
-import { resolveRuntimeV2SessionEpoch } from "./runtimeV2/sessionIdentity";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
-import { resolveBoundPlanDraftCheckpoint } from "./runtimeV2/planDraftSource";
-import { hasExecutablePlanChoice } from "./runtimeV2/planQuestionTool";
-import { resolveApprovedWorkPlanContinuation } from "./runtimeV2/approvedPlanContinuation";
+import { unityEditorPreference } from "./runtime/submissionContext";
+import { resolveRuntimeV2SessionEpoch } from "./runtime/sessionIdentity";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime/checkpoint";
+import { resolveBoundPlanDraftCheckpoint } from "./runtime/planDraftSource";
+import { hasExecutablePlanChoice } from "./runtime/planQuestionTool";
+import { resolveApprovedWorkPlanContinuation } from "./runtime/approvedPlanContinuation";
 import {
   inferExplicitWorkspaceReadGuardsFromText,
   normalizeTurnApprovalCapabilities,
@@ -279,7 +280,7 @@ function resolveApprovedProposal(input: {
 }
 
 /**
- * Submission setup happens before Runtime v2 owns the run. Any exception
+ * Submission setup happens before Runtime owns the run. Any exception
  * in that window still has to produce one visible conclusion and close the
  * logical turn; otherwise the UI can remain generating forever.
  */
@@ -1039,7 +1040,7 @@ export type ProjectedRuntimePauseSettlementDisposition =
   | "runtime_owner_lost";
 
 /**
- * A Runtime v2 review/input pause is a completed provider lease, even though
+ * A Runtime review/input pause is a completed provider lease, even though
  * the logical Turn remains open. The submission layer owns that outer lease,
  * so it must quiesce and persist it after the runtime has durably published
  * the pending action. Runtime runners do not get to leave `isGenerating`
@@ -1926,7 +1927,7 @@ export async function runSubmitAsyncWorkflowRun<
     userContent += `\n\n${attachmentContext.canvasFileContext}`;
   }
   if (sourceInvestigation) {
-    userContent += `\n\n[PREVIOUS INVESTIGATION]\nUse these findings as leads for the requested repair. Begin with the exact relevant files, check their current contents, then apply and verify the smallest supported fix. Earlier findings grant no tool authority.\n${JSON.stringify({
+    userContent += `\n\n[PREVIOUS INVESTIGATION]\nUse these findings as leads for the requested repair. Recheck the relevant files and distinguish required outcomes the user adopted from optional suggestions. Compare each adopted outcome with the actual results and report any remaining gaps. Earlier findings grant no tool authority.\n${JSON.stringify({
       request: sourceInvestigation.userPrompt.slice(0, 800),
       findings: excerptInvestigationFindings(sourceInvestigation.durableContext?.finalAssistantAnswer || sourceInvestigation.summary || "", 2400),
       files: investigationFiles,
@@ -2037,7 +2038,7 @@ export async function runSubmitAsyncWorkflowRun<
     }
   }
 
-  // Runtime v2 consumes the typed baseline. Keep the legacy tree only as a
+  // Runtime consumes the typed baseline. Keep the legacy tree only as a
   // compatibility fallback when baseline construction was unavailable.
   let workspaceTree: string | null = null;
   if (prepareWorkspace && !deferWorkspaceReads && includeProjectBaseline && !projectBaselineSnapshot) {
@@ -2227,6 +2228,32 @@ export async function runSubmitAsyncWorkflowRun<
   // Session identity, project discovery and connector scopes stay global.
   const globalChatRoot = globalFileAccess && (runnerKind === "execute" || runnerKind === "workspace_read")
     ? await getChatTempRoot(input.runSessionKey) : undefined;
+  const resumeOptions = input.options as { executionResumeRequestId?: string; reuseCurrentTurn?: boolean } | undefined;
+  const loadedSkillCatalog = resolvedInstructionSnapshot?.skillCatalog || null;
+  let effectiveSkillCatalog = loadedSkillCatalog;
+  if (loadedSkillCatalog?.entries.length) {
+    rememberRunContinuity(submissionRunId, {
+      workspace: input.runWorkspace,
+      skillCatalog: loadedSkillCatalog,
+    });
+  } else if (
+    resumeOptions?.executionResumeRequestId ||
+    (resumeOptions?.reuseCurrentTurn && checkpoint?.aggregate.run?.identity.runId === submissionRunId)
+  ) {
+    const cachedContinuity = getRunContinuity(submissionRunId);
+    if (
+      cachedContinuity?.workspace === input.runWorkspace &&
+      cachedContinuity.skillCatalog?.entries.length
+    ) {
+      effectiveSkillCatalog = cachedContinuity.skillCatalog;
+      input.logStoreEvent("runtime_v2_skill_catalog_restored_from_continuity", {
+        turnId: input.turnId,
+        runId: submissionRunId,
+        workspace: input.runWorkspace || "global",
+        skillCount: cachedContinuity.skillCatalog.entries.length,
+      });
+    }
+  }
   const context = (phaseRunners.createRuntimeContext || createSubmitRuntimeContext)({
     turnId: input.turnId,
     uiDisplayTurnId: input.uiDisplayTurnId,
@@ -2247,7 +2274,12 @@ export async function runSubmitAsyncWorkflowRun<
     preparedChatAnswer: hasCanvasFileReferences ? undefined : input.preparedChatAnswer,
     preparedWorkspaceRead: checkpoint || hasCanvasFileReferences ? undefined : input.preparedWorkspaceRead,
     sourceInvestigationTurnId: sourceInvestigation?.id,
-    semanticIntent: input.semanticIntent,
+    semanticIntent: input.semanticIntent?.acceptanceChecks?.length ? {
+      ...input.semanticIntent,
+      acceptanceChecks: input.semanticIntent.acceptanceChecks.filter(check =>
+        check.source === "currentRequest" || (sourceInvestigation && check.source === "previousInvestigation" &&
+          (sourceInvestigation.durableContext?.finalAssistantAnswer || sourceInvestigation.summary || "").includes(check.excerpt))),
+    } : input.semanticIntent,
 
 
     effectiveCommandDirective: input.effectiveCommandDirective,
@@ -2286,7 +2318,7 @@ export async function runSubmitAsyncWorkflowRun<
       (input.options as { sourcePlanDraft?: import("../lib/planDrafts").PlanDraftRecord } | undefined)?.sourcePlanDraft,
     approvedPlanContinuation,
     projectBaselineContext: projectBaselineSnapshot,
-    skillCatalog: resolvedInstructionSnapshot?.skillCatalog || null,
+    skillCatalog: effectiveSkillCatalog,
     workspaceMcpSnapshot,
     networkRead: input.sessionGet().conversationTurns.find(
       (turn: ConversationTurn) => turn.id === input.turnId,
@@ -2327,6 +2359,10 @@ export async function runSubmitAsyncWorkflowRun<
     logStoreEvent: input.logStoreEvent,
     persistSessionRecord: withSubmitSessionPersistenceOwner(
       saveProjectSession,
+      () => input.hasSessionRuntimeOwnership(initialRuntimeOwnerToken),
+    ),
+    appendCheckpointEvent: withSubmitSessionAppendOwner(
+      appendProjectSessionCheckpointEvent,
       () => input.hasSessionRuntimeOwnership(initialRuntimeOwnerToken),
     ),
   } satisfies RunSubmitRuntimeInput);

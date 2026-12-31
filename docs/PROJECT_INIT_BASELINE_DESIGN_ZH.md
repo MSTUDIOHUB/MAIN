@@ -55,7 +55,7 @@ baseline 包含 canonical workspace、manifest/lockfile/config 的路径与 hash
 以下 Node 用例位于 `tests/node/`。例如修改受管区块时可先跑 `node --test tests/node/project-init.test.mjs tests/node/project-init-ipc.test.mjs`。修改项目事实识别或命令推荐时，对照 `project-baseline.test.mjs` 和 `project-validation-options.test.mjs`。
 
 - `plan-interview-production.test.mjs`：真实 Plan producer、结构化回答、同 Run 多轮与 JSON 冷恢复、无项目文档、规则原版本捕获、独立 WorkPlan 审批、admit-only 中断恢复、前文与冻结规则。
-- `user-questions.test.mjs` / `runtime-v2-user-questionnaire.test.mjs`：稳定 ID、基数、自由文本、过期和非法答案、canonical replay。
-- `runtime-v2-plan-production.test.mjs`：严格 WorkPlan 工具与源码证据、子任务、协议恢复、完整终态及知识 scope；历史核心场景显式使用原 pre-interview checkpoint，不关闭新 admission 门禁。
+- `user-questions.test.mjs` / `runtime-user-questionnaire.test.mjs`：稳定 ID、基数、自由文本、过期和非法答案、canonical replay。
+- `runtime-plan-production.test.mjs`：严格 WorkPlan 工具与源码证据、子任务、协议恢复、完整终态及知识 scope；历史核心场景显式使用原 pre-interview checkpoint，不关闭新 admission 门禁。
 - `project-init.test.mjs` 覆盖兼容命令、可编辑草稿、空稿、原始 CAS、并发 stale 和 MAIN 管理段落的生成。
 - Rust `plan_documents` 及原 `project_init` 测试：版本、owner、lost-ack 幂等、CAS、hash、路径、符号链接与目标复核。

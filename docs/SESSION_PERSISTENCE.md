@@ -7,8 +7,8 @@
 | 内容 | 入口与职责 |
 | --- | --- |
 | 提交与分发 | [workspaceTurnQueue.ts](../src/store/workspaceTurnQueue.ts) 与 [useAppStore.ts](../src/store/useAppStore.ts) 校验提交身份、接纳凭证、队列顺序和恢复条件 |
-| 尝试身份与可见状态 | [submitRunLease.ts](../src/store/submitRunLease.ts) 与 [投影](../src/store/runtimeV2/projectionPort.ts) 绑定当前会话代际、Turn、Run 和尝试，防止旧回调覆盖新状态 |
-| 运行事实 | [checkpoint.ts](../src/lib/runtime-v2/checkpoint.ts) 回放事件，[checkpointPort.ts](../src/store/runtimeV2/checkpointPort.ts) 协调内存更新和持久化 |
+| 尝试身份与可见状态 | [submitRunLease.ts](../src/store/submitRunLease.ts) 与 [投影](../src/store/runtime/projectionPort.ts) 绑定当前会话代际、Turn、Run 和尝试，防止旧回调覆盖新状态 |
+| 运行事实 | [checkpoint.ts](../src/lib/runtime/checkpoint.ts) 回放事件，[checkpointPort.ts](../src/store/runtime/checkpointPort.ts) 协调内存更新和持久化 |
 | 会话保存 | [ipc.ts](../src/lib/ipc.ts) 和 [保存协调器](../src/lib/projectSessionMutationCoordinator.ts) 在队头合并分页历史，处理同一会话的写入顺序 |
 | SQLite | [session_store.rs](../src-tauri/src/session_store.rs) 和 [Tauri 命令](../src-tauri/src/lib.rs) 负责存储版本、比较后写入、分页及旧数据迁移。Rust 不重判队列、执行权、审批和任务结果 |
 
@@ -18,11 +18,15 @@
 
 | 表 | 作用 |
 | --- | --- |
-| `session_snapshots` | 保存 `(workspace, session_id)` 的完整 JSON、单调 revision 与更新时间 |
+| `session_snapshots` | 按 `(workspace, session_id)` 保存会话主体 JSON、单调 revision 与更新时间 |
+| `session_runtime_checkpoints` | 按会话和 `turn_id` 保存检查点头 `header_json`、修订号、更新时间、事件数与可选的 `events_digest` |
+| `session_runtime_checkpoint_events` | 在同一 Turn 内按 `seq` 保存每条 `event_json`，随所属检查点删除 |
 | `legacy_workspace_imports` | 保存每个 workspace 的一次性旧数据导入标记 |
 | `session_store_schema_migrations` | 记录存储 schema 迁移，不承载产品生命周期语义 |
 
-数据库从 v1 升到 v2 时会删除 `workspace_turn_outbox` 和 `run_leases` 两张旧表，保留 `session_snapshots`。工作区队列、凭证、回合、事件、计划、执行证据与尝试标记都随 TypeScript 的快照保存。
+数据库从 v1 升到 v2 时会删除 `workspace_turn_outbox` 和 `run_leases` 两张旧表，保留 `session_snapshots`。
+
+[原生存储](../src-tauri/src/session_store/checkpoints.rs)把可拆分的检查点移入后两张表，在主体标记 `__splitRuntimeV2Checkpoints`，其余条目保留在原处。与 `messages` 完全相同的 `taskFlow` 可用 `__taskFlowSameAsMessages` 标记代替。读取时还原这些字段，核对每个 Turn 的事件数量和从 0 开始的连续序号。直接查看主体 JSON 可能看不到全部事件。离线分析可参考[证据回放脚本](../scripts/replay-execution-evidence.mjs)。
 
 关闭记录或明确使用临时会话时，可仅在内存接纳，界面应区分 `memory` 与已落盘状态。临时保存超时只能将本次投影标为 `temporary`。保留用户的 `recordingDisabled` 设置，允许后续保存恢复持久化。
 
@@ -30,25 +34,39 @@
 
 普通模型请求使用 `runtimeSnapshot.runtimeV2Checkpoints[turnId]`。务必区分数据库 schema、Session 的 `storageVersion`、快照 `storageRevision` 以及单个检查点的格式和修订号。一次会话保存可以包含多个 Turn。
 
-1. [v2 检查点](../src/lib/runtime-v2/checkpoint.ts) 的当前落盘格式为 `turn-runtime-checkpoint.v5`。它保存版本、归属、顺序事件、摘要和更新时间。可选迁移信息用于兼容。不另外持久化可由事件重建的 `aggregate` 和 `scheduledCommands`。
+1. [运行时检查点](../src/lib/runtime/checkpoint.ts) 的当前落盘格式为 `turn-runtime-checkpoint.v5`。它保存版本、归属、顺序事件、摘要和更新时间。可选迁移信息用于兼容。不另外持久化可由事件重建的 `aggregate` 和 `scheduledCommands`。
 2. 读取原始 JSON 时用 `normalizeRuntimeV2Checkpoint` 或 `normalizeRuntimeV2CheckpointMap` 校验归属、版本、顺序和摘要并回放。只有规范化后才能读取 `.aggregate`。保存时用 `serializeRuntimeV2CheckpointMap`。调试器和测试也要走同一转换。
 3. `subagents.scheduled`、`subagent.completed`、`subagent.handoff_delivered` 和 `subagent.handoff_applied` 分别记录调度、结算、报告交付和证据采纳。报告交付不证明采纳，暂存修改不证明已落盘。恢复后不能凭排队记录重建曾经运行的进程。
-4. 旧 `turnRuntimeCheckpoints` 由 [turnRuntimeCheckpoint.ts](../src/lib/turnRuntimeCheckpoint.ts) 单独处理。旧的委派登记、`subagentClosureReceiptLedger` 及其预算用于校验对应格式，不能变成所有 v2 任务都要先建立的记录，也不能为当前 Run 补造证据。
+4. 旧 `turnRuntimeCheckpoints` 由 [turnRuntimeCheckpoint.ts](../src/lib/turnRuntimeCheckpoint.ts) 单独处理。旧的委派登记、`subagentClosureReceiptLedger` 及其预算只用于校验对应格式的历史任务，不能为当前 Run 补造证据。
+
+### 事件追加与快照回退
+
+查看 [检查点端口](../src/store/runtime/checkpointPort.ts) 的 `runtime_v2_ledger_committed.persistMode`，并单独核对会话是否启用记录、存储状态与修订号。
+
+| 模式 | 何时使用 |
+| --- | --- |
+| `buffered` | 无引导变更时，子任务遥测和不带 `dispatchCommandKey` 的非最终展示可暂留内存。下一次持久化须包含这些事件 |
+| `append` | 已启用记录，存储状态正常，会话和检查点都有正修订号，且没有待持久化的队列项或引导变更时，可按会话和检查点两个预期修订号在同一事务追加一条事件 |
+| `snapshot` | 初次保存、暂停、恢复、Run 或 Turn 完成，以及不符合增量条件时，按快照路径保存 |
+
+[增量写入](../src/lib/ipc.ts)返回 `fallbackRequired` 时，重新核对归属与版本并走快照路径。常见原因有旧快照尚未拆分、目标 Turn 不存在，或缓冲事件使库中事件数与预期检查点修订号不符。遇到 `revision_conflict` 不能无条件覆盖。
+
+表中的 `events_digest` 用于存储层比较事件序列。v5 的 `aggregateDigest` 用于回放后验证聚合状态。验收增量写入时，应在下一次完整保存前重新读库，确认规范化成功且摘要与最新事件一致。 如遇 `aggregate_digest_mismatch`，可对照[增量追加后关库重读的复现记录](archive/RUNTIME_REVIEW_2026-12-31_ZH.md)。
 
 ### 冷恢复规则
 
-- 会话读取时先校验工作区、Session、代际及 Turn。使用 [restoreCompletedTranscriptTail](../src/store/runtimeV2/restoreCompletedTranscript.ts) 补齐合格的已结束回合。若结论已经提交而展示未完成，按 [终态记录](../src/lib/runtime-v2/terminal.ts) 补齐缺失部分，不重跑工具。
-- 应用重启不恢复进程内的控制器。旧的运行标记可投影为 `application_restarted` 暂停。不能据此把所有 v2 事件改成暂停，或在新尝试下重复执行尚未确认结果的操作。
+- 会话读取时先校验工作区、Session、代际及 Turn。使用 [restoreCompletedTranscriptTail](../src/store/runtime/restoreCompletedTranscript.ts) 补齐合格的已结束回合。若结论已经提交而展示未完成，按 [终态记录](../src/lib/runtime/terminal.ts) 补齐缺失部分，不重跑工具。
+- 应用重启不恢复进程内的控制器。旧的运行标记可投影为 `application_restarted` 暂停。不能据此把所有运行时事件改成暂停，或在新尝试下重复执行尚未确认结果的操作。
 - 待审计划按原计划版本、文档摘要、请求和 Run 身份校验，恢复为 `pending_review / awaiting_approval`。失效控件应清除。只有旧文件名或界面状态时不授予执行权。
-- 遇到事件容量、序列化或写入失败时，检查 `runtimeV2EmergencyTerminalEnvelopes`、最后一次有效检查点以及 [执行恢复](../src/store/runtimeV2/executeCheckpointRecovery.ts) 或 [规划恢复](../src/store/runtimeV2/planCheckpointRecovery.ts) 的处理。区分已交付、未验证和未能持久化的内容，不能靠丢弃检查点后重新提交掩盖故障。
+- 遇到事件容量、序列化或写入失败时，检查 `runtimeV2EmergencyTerminalEnvelopes`、最后一次有效检查点以及 [执行恢复](../src/store/runtime/executeCheckpointRecovery.ts) 或 [规划恢复](../src/store/runtime/planCheckpointRecovery.ts) 的处理。区分已交付、未验证和未能持久化的内容，不能靠丢弃检查点后重新提交掩盖故障。
 
-可能产生副作用的调用在 `command.scheduled` 写入 `requiresDispatchCommit`。控制器用已有时间线事件的 `dispatchCommandKey` 持久化派发边界。两个事件都要通过版本和所有权检查。进程丢失后按[派发判定](../src/lib/runtime-v2/effectDispatch.ts)处理。
+可能产生副作用的调用先写 `command.scheduled`。控制器在派发前提交 `projection.published`，其中 `dispatchCommandKey` 对应命令的幂等键。启用记录时，栅栏落盘失败就不能继续派发。进程丢失后，仅对已通过归属、顺序和摘要校验的事件按[派发判定](../src/lib/runtime/effectDispatch.ts)处理。
 
 | 最后可证明的事实 | 恢复行为 |
 | --- | --- |
-| 新排程明确要求派发标记，标记尚未提交 | 重新检查当前授权与停止状态，可以执行 |
+| 排程同时含 `requiresDispatchCommit: true` 和 `dispatchFenceDurable: true`，无匹配标记和回执 | 可判断未派发。重新核对归属、授权和停止状态后才可继续 |
 | 已有匹配回执 | 复用回执，需要时补展示 |
-| 已提交派发标记却缺回执，或旧排程缺少可判断派发的字段 | 记为结果未知。阻止本回合重放可识别的相同副作用，允许检查现状和推进独立工作。未解决时不能报成功 |
+| 无回执，且已有派发标记，或旧排程缺任一可靠性声明 | 记为 `effect_outcome_unknown`。阻止重放相同副作用，允许检查现状和推进独立工作。未解决时不能报成功 |
 
 派发标记表示可能已执行。即使崩溃恰好发生在进入工具之前，也不能根据缺少回执推断“没执行”。此机制无法推断任意两个脚本是否具有相同效果。切回旧版前应先结束活动回合，核对不确定的操作。
 
@@ -84,7 +102,7 @@
 
 工作区排队产生可独立执行的新 Turn。全局聊天的 `queuedUserMessage` 是独立的单槽队列，使用最新排队消息。工作区不向该字段写入新指令。
 
-Runtime v2 的引导通过 `guideWorkspaceRun` 写入当前 Run 的 `guidance.admitted`，并在同一 Turn 显示带 `runtimeGuidance` 标记的用户消息。它没有独立执行权。[guidance.ts](../src/lib/runtime-v2/guidance.ts) 按事件顺序把它带入后续模型请求，再根据模型响应、审核或终态投影为 `waiting`、`applied` 或 `unapplied`。兼容字段 `activeGuidance` 不能代替 v2 账本。
+用户引导通过 `guideWorkspaceRun` 写入当前 Run 的 `guidance.admitted`，并在同一 Turn 显示带 `runtimeGuidance` 标记的用户消息。它没有独立执行权。[guidance.ts](../src/lib/runtime/guidance.ts) 按事件顺序把它带入后续模型请求，再根据模型响应、审核或终态投影为 `waiting`、`applied` 或 `unapplied`。兼容字段 `activeGuidance` 不能代替事件账本。
 
 用户主动将可引导的纯文本排队项转交给当前 Run 时，检查目标身份、排队内容和检查点修订。工作区通过 `promote_to_guidance` 移除原待分发项及对应的占位回合。全局聊天只清除精确匹配的消息槽。转交失败不能吞掉新消息，恢复时不能重复执行已转交的指令。
 
@@ -140,6 +158,7 @@ persisting -> queued -> dispatching
 - `list_project_sessions`
 - `rebuild_project_sessions_index`
 - `save_project_session`
+- `append_project_session_checkpoint_event`
 - `load_project_session`
 - `load_project_session_meta`
 - `load_project_session_page`
@@ -150,13 +169,14 @@ persisting -> queued -> dispatching
 
 ## 恢复验收
 
-按本次改动选择有代表性的正常和异常路径。可从 [会话恢复](../tests/node/session-runtime-restore.test.mjs)、[排队与引导](../tests/node/runtime-v2-queued-guidance.test.mjs) 和 [检查点诊断](../tests/node/runtime-v2-checkpoint-diagnostics.test.mjs) 开始。
+按本次改动选择有代表性的正常和异常路径。可从 [会话恢复](../tests/node/session-runtime-restore.test.mjs)、[排队与引导](../tests/node/runtime-queued-guidance.test.mjs) 和 [检查点诊断](../tests/node/runtime-checkpoint-diagnostics.test.mjs) 开始。
 
 | 变更点 | 要核对的情形 |
 | --- | --- |
 | 保存与分页合并 | 从同一版本排队的两次保存依次成功。已知过期的请求被拒绝。分页往返不丢失早期回合及业务字段 |
 | 接纳与分发 | 保存前只能回滚对应的待持久化项。保存成功后切换会话不需重发。队头未释放时后续项不能越过 |
 | 重启与接管 | 未完成的可恢复工作能重新入队。结果未知的本地快捷命令不被重放。旧尝试不能覆盖新回合或发布重复答复 |
-| 运行检查点 | 落盘的 v5 检查点能从事件重建状态。归属或摘要不符时拒绝采用，不把故障当作已获授权重跑 |
+| 运行检查点 | 分别从全量快照、单次追加和缓冲后回退的落盘数据重放。归属或摘要不符时拒绝采用，不能据此授权重跑 |
+| [派发中断](../tests/node/runtime-interruption.test.mjs) | 分别覆盖可靠栅栏前中断、栅栏后缺回执、旧排程缺字段和已有回执，核对实际执行次数 |
 | 计划与协作 | 有效的待审计划仍待审核，失效控件不能授予权限。交付的发现与已被采用的发现可分别追溯 |
 | 队列转交 | 引导只由目标 Run 消费。转交、取消与结论发布发生竞争时，不重复执行或丢失消息 |

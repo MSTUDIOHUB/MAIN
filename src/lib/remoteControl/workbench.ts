@@ -1,5 +1,7 @@
 import type { RemoteTaskBlock } from "./protocol";
 import type { EngineManualPresetId } from "../engineManualDetails";
+import type { SkillPickerItem } from "../skillPickerInput";
+import type { SkillInvocationMode } from "../appTypes";
 
 // Deliberately narrow wire DTOs. Do not expose IPC names, the Zustand store,
 // absolute attachment paths, credentials or executable Canvas tool arguments.
@@ -27,6 +29,15 @@ export interface RemoteNote {
   markdown?: string;
   path?: string;
 }
+export interface RemotePackageSkill {
+  reference: string;
+  name: string;
+  description: string;
+  mode: SkillInvocationMode;
+  authorAllowsAuto: boolean;
+  overridden: boolean;
+  unavailable?: boolean;
+}
 export type RemoteWorkbenchAction =
   | { kind: "engineManual" }
   | { kind: "engineManual"; presetId: EngineManualPresetId | null; expected: RemoteEngineManualBinding }
@@ -40,7 +51,9 @@ export type RemoteWorkbenchAction =
   | { kind: "terminal"; operation: "read" | "open" | "input" | "resize" | "close"; cols?: number; rows?: number; text?: string; offset?: number; pid?: number }
   | { kind: "agents"; stopId?: string; runId?: string; stopAll?: true; clearEnded?: true }
   | { kind: "canvas"; id?: string; edit?: { revision: number; name: string; nodes: RemoteNote[] } }
-  | { kind: "skills"; toggleId?: string; enabled?: boolean }
+  | { kind: "skills"; toggleId?: string; enabled?: boolean; openPackageId?: string;
+      change?: { reference: string; mode: SkillInvocationMode | null } }
+  | { kind: "skillPicker" }
   | { kind: "knowledge"; toggleId?: string; enabled?: boolean; create?: string; rebuildId?: string }
   | { kind: "settings"; language?: "zh" | "en" };
 
@@ -57,5 +70,7 @@ export type RemoteWorkbenchResult =
   | { kind: "agents"; agents: { id: string; runId?: string; turnId?: string; name: string; objective: string;
       status: string; statusLabel?: string; progress?: string; summary: string; active: boolean }[] }
   | { kind: "canvas"; boards: { id: string; name: string }[]; board?: { id: string; name: string; revision: number; nodes: RemoteNote[]; edges: { source: string; target: string }[] } }
-  | { kind: "skills" | "knowledge"; entries: { id: string; name: string; description: string; enabled: boolean; indexRevision?: string }[] }
+  | { kind: "skills" | "knowledge"; entries: { id: string; name: string; description: string; enabled: boolean; indexRevision?: string;
+      isPackage?: boolean; packageEntries?: RemotePackageSkill[] }[] }
+  | { kind: "skillPicker"; entries: SkillPickerItem[] }
   | { kind: "settings"; entries: { name: string; value: string }[] };

@@ -93,7 +93,9 @@ test("public shortcuts include the Plan interview; Rules is disabled outside a p
   await page.goto("/?e2eScenario=composer-main-shortcuts");
   const textarea = page.getByTestId("composer-textarea");
   await textarea.fill("/");
-  expect(await page.locator("[data-testid^='main-shortcut-item-']").evaluateAll(nodes => nodes.map(node => node.getAttribute("data-testid")))).toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules"]);
+  const shortcuts = page.locator("[data-testid^='main-shortcut-item-']");
+  await expect.poll(() => shortcuts.evaluateAll(nodes => nodes.map(node => node.getAttribute("data-testid"))))
+    .toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules", "main-shortcut-item-visualize"]);
   const rules = page.getByTestId("main-shortcut-item-rules");
   await expect(rules).toBeEnabled();
   await expect(rules).toContainText("/规则");

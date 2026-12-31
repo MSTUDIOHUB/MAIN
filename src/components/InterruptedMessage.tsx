@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { decodeSkillDraft, encodeSkillDraft } from "../lib/skillMentions";
 import type { ConversationTurn } from "../lib/workflowModels";
 import { getRunIntentLabel } from "../lib/runIntent";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime/checkpoint";
 import { getPendingSessionCancellation } from "../store/sessionCancellationBarrier";
 import { canArchiveCancellation, hasPriorEffects, isInterruptedMessage, prepareInterruptedMessage, type UserMessage } from "../store/interruptedMessage";
 import { resolveActiveSessionPlanLifecycleEpoch, useAppStore } from "../store/useAppStore";

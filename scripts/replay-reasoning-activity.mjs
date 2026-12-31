@@ -12,9 +12,9 @@ import { analyzeProviderContextAudit } from "./provider-context-audit.mjs";
 
 const load = createTsModuleLoader();
 const { deriveStreamSettings } = load("src/lib/providerLaneSettings.ts");
-const { adaptiveReasoningPolicy, deriveRuntimeV2ReasoningOnlyTimeoutMs } = load("src/store/runtimeV2/adaptiveReasoning.ts");
+const { adaptiveReasoningPolicy, deriveRuntimeV2ReasoningOnlyTimeoutMs } = load("src/store/runtime/adaptiveReasoning.ts");
 const { createReasoningOnlyTimer } = load("src/lib/streaming.ts");
-const { createRuntimeV2WireCallbacks } = load("src/store/runtimeV2/executionProviderStream.ts");
+const { createRuntimeV2WireCallbacks } = load("src/store/runtime/executionProviderStream.ts");
 const { beginCapsuleModelActivity, getCapsuleLiveActivitySnapshot } = load("src/lib/capsuleLiveActivity.ts");
 
 function simulate(effort, input, gapMs) {

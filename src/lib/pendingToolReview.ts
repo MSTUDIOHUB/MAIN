@@ -7,7 +7,7 @@ import type { TaskBlock } from "./taskTypes";
 import {
   ENABLE_UNITY_OFFICIAL_MCP_TOOL,
   MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
-} from "./runtime-v2/workspaceReadPolicy";
+} from "./runtime/workspaceReadPolicy";
 import { getToolTarget } from "./toolTarget";
 import {
   ACTION_REQUEST_SCHEMA_VERSION,

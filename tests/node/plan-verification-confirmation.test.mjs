@@ -32,7 +32,7 @@ function loader(mocks = new Map()) {
   };
 }
 
-const runtime = loader()("src/lib/runtime-v2/index.ts");
+const runtime = loader()("src/lib/runtime/index.ts");
 const sha = value => createHash("sha256").update(value).digest("hex");
 
 function createPlanHarness({ responses = [], emptyWorkspace = false } = {}) {
@@ -133,8 +133,8 @@ function createPlanHarness({ responses = [], emptyWorkspace = false } = {}) {
     ["./projectionPort", { createRuntimeV2ProjectionPort: () => ({ publish: async () => {} }) }],
   ]);
   const load = loader(mocks);
-  const runner = load("src/store/runtimeV2/planRunner.ts");
-  const controls = load("src/store/runtimeV2/executionBlocker.ts");
+  const runner = load("src/store/runtime/planRunner.ts");
+  const controls = load("src/store/runtime/executionBlocker.ts");
   const input = {
     get, set, context,
     getSessionRevisionToken: () => 1,
@@ -213,7 +213,7 @@ const manualPlanSubmission = (id, command) => ({
 });
 
 test("withDefaultCustomOtherOption defaults choice required=true when omitted, enables allowText, and relaxes minSelections", () => {
-  const { withDefaultCustomOtherOption } = loader()("src/store/runtimeV2/planQuestionControl.ts");
+  const { withDefaultCustomOtherOption } = loader()("src/store/runtime/planQuestionControl.ts");
   const questions = [
     { id: "q1", prompt: "A?", selectionMode: "single", options: [{ id: "a", label: "A" }], required: true, allowText: false, minSelections: 1, maxSelections: 1 },
     { id: "q2", prompt: "B?", selectionMode: "single", options: [{ id: "b", label: "B" }], required: true, allowText: false, minSelections: 1, maxSelections: 1 },
@@ -449,7 +449,7 @@ test("2 advisory rejections trigger confirmation in non-empty workspace and reje
 
 test("buildPlanChatProjection preserves GFM tables without collapsing newlines and uses generalized heading", () => {
   const { sealWorkPlanV1 } = runtime;
-  const adapter = loader()("src/store/runtimeV2/workPlanAdapter.ts");
+  const adapter = loader()("src/store/runtime/workPlanAdapter.ts");
   const tableSummary = [
     "## 已确认的决策",
     "",
@@ -497,8 +497,8 @@ test("buildPlanChatProjection preserves GFM tables without collapsing newlines a
 });
 
 test("formatRuntimeV2ToolSchemaHint includes required top-level and item properties for ask_plan_questions", () => {
-  const { PLAN_QUESTION_TOOL } = loader()("src/store/runtimeV2/planQuestionTool.ts");
-  const { formatRuntimeV2ToolSchemaHint } = loader()("src/store/runtimeV2/executionProviderToolSchema.ts");
+  const { PLAN_QUESTION_TOOL } = loader()("src/store/runtime/planQuestionTool.ts");
+  const { formatRuntimeV2ToolSchemaHint } = loader()("src/store/runtime/executionProviderToolSchema.ts");
   const hint = formatRuntimeV2ToolSchemaHint("ask_plan_questions", [PLAN_QUESTION_TOOL]);
   assert.match(hint, /Required fields for ask_plan_questions: \["title","questions"\]/);
   assert.match(hint, /questions\[\] items require \["id","prompt","selectionMode","options"\]/);

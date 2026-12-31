@@ -16,6 +16,28 @@ export type ReasoningRepetition = "within_request" | "across_requests";
 const MIN_CYCLE = 256;
 const MAX_CYCLE = 8_192;
 const PROBE_INTERVAL = 64;
+const PARAGRAPH_MIN_LENGTH = 300;
+const PARAGRAPH_WINDOW_CHARS = 24_000;
+const PARAGRAPH_MIN_REPEATS = 3;
+const PARAGRAPH_PROBE_MIN = 2_400;
+
+function repeatsSubstantialParagraph(text: string): boolean {
+  if (text.length < PARAGRAPH_PROBE_MIN) return false;
+  const window = text.slice(-PARAGRAPH_WINDOW_CHARS);
+  const paragraphs = window.split(/\n\s*\n+/);
+  const counts = new Map<string, number>();
+  for (const raw of paragraphs) {
+    const normalized = raw
+      .replace(/^\s*(?:\d+[.)]|[-*•])\s+/gm, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (normalized.length < PARAGRAPH_MIN_LENGTH) continue;
+    const next = (counts.get(normalized) ?? 0) + 1;
+    if (next >= PARAGRAPH_MIN_REPEATS) return true;
+    counts.set(normalized, next);
+  }
+  return false;
+}
 
 function repeatsAtTail(text: string): boolean {
   const tail = text.slice(-3 * MAX_CYCLE).replace(/\s+/g, " ");
@@ -62,7 +84,7 @@ export function createReasoningRepetitionGuard(scope: ReasoningRepetitionScope) 
     inspect(text: string): ReasoningRepetition | undefined {
       if (settled || text.length < nextProbe) return;
       nextProbe = text.length + PROBE_INTERVAL;
-      if (repeatsAtTail(text)) return "within_request";
+      if (repeatsAtTail(text) || repeatsSubstantialParagraph(text)) return "within_request";
       if (window.repeats >= 2 && window.digest && prefix(text) === window.digest) return "across_requests";
     },
     settle(text: string) {

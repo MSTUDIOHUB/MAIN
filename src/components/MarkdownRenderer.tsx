@@ -9,9 +9,11 @@ import { IconCanvas, IconClose, IconExpand } from "./Icons";
 import type { CanvasAnswerTable } from "../lib/canvasAnswer";
 import type { CanvasDocument } from "../lib/canvasAnswerMarkdown";
 import ChatFileLink from "./ChatFileLink";
+import { renderUserMessageCommand } from "./UserMessageCommand";
 import InteractiveTable from "./InteractiveTable";
 import MermaidBlock from "./MermaidBlock";
 import { linkWorkspaceFilesInMarkdown } from "../lib/chat/rehypeWorkspaceFileLinks";
+import { hasQuoteJumpMarker, rehypeQuoteJumpAnchors } from "../lib/chat/rehypeQuoteJump";
 import { useAppStore } from "../store/useAppStore";
 import { useActiveThemePalette } from "./useThemePalette";
 import {
@@ -20,6 +22,7 @@ import {
   isInlineMathCode,
   markdownTableToTsv,
   normalizeMarkdownForDisplay,
+  normalizeUserMarkdownForDisplay,
 } from "../lib/markdownDisplay";
 
 const LANG_MAP: Record<string, string> = {
@@ -99,7 +102,16 @@ function MathBlock({ value, baseFontSize }: { value: string; baseFontSize: numbe
 
 export const SqlDraftContext = React.createContext<((sql: string) => void) | undefined>(undefined);
 
-function CodeBlock({ inline = true, className, children, baseFontSize = 13, ...rest }: any) {
+function CodeBlock({
+  inline = true,
+  className,
+  children,
+  baseFontSize = 13,
+  enableMath = true,
+  allowCompactPlainText = true,
+  compact = false,
+  ...rest
+}: any) {
   const [copied, setCopied] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const appendSql = React.useContext(SqlDraftContext);
@@ -149,10 +161,12 @@ function CodeBlock({ inline = true, className, children, baseFontSize = 13, ...r
   const isHtmlPreviewable = resolvedLang === "html" || resolvedLang === "svg";
   const isPlainText = !language || resolvedLang === "text" || resolvedLang === "plaintext";
   const plainTextDisplay = codeStr.trim().replace(/\s+/g, " ");
-  const isCompactPlainText = isPlainText && !codeStr.includes("\n") && plainTextDisplay.length <= 80;
+  const isCompactPlainText = allowCompactPlainText && isPlainText && !codeStr.includes("\n") && plainTextDisplay.length <= 80;
   const lineCount = codeStr.split(/\r?\n/).length;
   const canCollapseCode = lineCount > 18 || codeStr.length > 2400;
-  const codeBlockWrapperClass = "group/code my-3 overflow-hidden rounded-xl border";
+  const codeBlockWrapperClass = compact
+    ? "group/code my-2.5 first:mt-0 last:mb-0 overflow-hidden rounded-xl border"
+    : "group/code my-3 overflow-hidden rounded-xl border";
   const slimHeaderClass = "flex items-center justify-between gap-2 border-b px-3 py-1.5";
   const actionGroupClass = "flex flex-wrap items-center justify-end gap-1 opacity-75 transition-opacity group-hover/code:opacity-100 focus-within:opacity-100";
   const ghostActionButtonClass = "rounded-md px-1.5 py-0.5 text-[11px] leading-4 text-[var(--surface-text-subtle)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--surface-text-strong)]";
@@ -179,7 +193,7 @@ function CodeBlock({ inline = true, className, children, baseFontSize = 13, ...r
   }, [isExpanded, isPreviewOpen]);
 
   if (inline) {
-    if (isInlineMathCode(codeStr)) {
+    if (enableMath && isInlineMathCode(codeStr)) {
       return <MathInline value={decodeInlineMathCode(codeStr)} baseFontSize={baseFontSize} />;
     }
 
@@ -485,12 +499,14 @@ function Heading({
   baseFontSize = 13,
   sourceId,
   compact = false,
+  compactMargins = false,
 }: {
   level: number;
   children: React.ReactNode;
   baseFontSize?: number;
   sourceId?: string;
   compact?: boolean;
+  compactMargins?: boolean;
 }) {
   const sizes: Record<number, number> = compact
     ? {
@@ -518,9 +534,11 @@ function Heading({
       data-markdown-heading-level={level}
       data-markdown-heading-text={id ? text : undefined}
       className={`group first:mt-0 ${
-        compact
-          ? "mt-3.5 mb-1.5 font-medium text-[var(--surface-text-strong)]"
-          : "mt-5 mb-2.5 font-semibold text-[var(--surface-text-strong)]"
+        compactMargins
+          ? "mt-2.5 mb-1 font-semibold text-[var(--surface-text-strong)]"
+          : compact
+            ? "mt-3.5 mb-1.5 font-medium text-[var(--surface-text-strong)]"
+            : "mt-5 mb-2.5 font-semibold text-[var(--surface-text-strong)]"
       }`}
       style={{ fontSize: `${Math.round((sizes[level] || sizes[3]) * 10) / 10}px` }}
     >
@@ -534,7 +552,7 @@ function Heading({
   );
 }
 
-function Blockquote({ children }: { children: React.ReactNode }) {
+function Blockquote({ children, compact = false }: { children: React.ReactNode; compact?: boolean }) {
   const text = collectText(children).trim();
   const level = (text.match(/^(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\b/i)?.[1] || "").toUpperCase();
   const tone = level === "WARNING" || level === "CAUTION"
@@ -546,7 +564,13 @@ function Blockquote({ children }: { children: React.ReactNode }) {
     : "theme-plan-surface theme-plan-text";
 
   return (
-    <blockquote className={`my-4 rounded-r-2xl border-l-2 px-4 py-3 ${tone}`}>
+    <blockquote
+      className={
+        compact
+          ? `my-2 first:mt-0 last:mb-0 rounded-r-xl border-l-2 px-3 py-1.5 ${tone}`
+          : `my-4 rounded-r-2xl border-l-2 px-4 py-3 ${tone}`
+      }
+    >
       {children}
     </blockquote>
   );
@@ -653,80 +677,149 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
   renderImages = true,
   canvasTables,
   onOpenTable,
+  onJumpToQuote,
+  canJumpToQuote,
+  quoteSourceTurnId,
+  quoteJumpLabel,
 }: TableActions & {
   content: string;
   baseFontSize?: number;
   sourceId?: string;
-  presentation?: "document" | "assistant_update" | "observation";
+  presentation?: "document" | "assistant_update" | "observation" | "user_message";
   linkWorkspaceFiles?: boolean;
   renderImages?: boolean;
+  onJumpToQuote?: (tag: string) => void;
+  canJumpToQuote?: (tag: string, sourceTurnId?: string) => boolean;
+  quoteSourceTurnId?: string;
+  quoteJumpLabel?: string;
 }) {
-  const normalized = useMemo(() => normalizeMarkdownForDisplay(content), [content]);
+  const isUserMessage = presentation === "user_message";
   const compact = presentation !== "document";
+  const muted = presentation === "assistant_update" || presentation === "observation";
   const observation = presentation === "observation";
+  const normalized = useMemo(
+    () => (isUserMessage ? normalizeUserMarkdownForDisplay(content) : normalizeMarkdownForDisplay(content)),
+    [content, isUserMessage],
+  );
   const workspace = useAppStore((state) => linkWorkspaceFiles ? state.currentWorkspace : "");
-  const fileLinkPlugins = useMemo(() => workspace ? [linkWorkspaceFilesInMarkdown(workspace)] : undefined, [workspace]);
+  const uiLanguage = useAppStore((state) => state.config.language) === "en" ? "en" : "zh";
+  const rehypePlugins = useMemo(() => {
+    const plugins: any[] = [];
+    if (onJumpToQuote && canJumpToQuote && hasQuoteJumpMarker(normalized)) {
+      plugins.push(rehypeQuoteJumpAnchors((tag) => canJumpToQuote(tag, quoteSourceTurnId)));
+    }
+    if (workspace) {
+      plugins.push(linkWorkspaceFilesInMarkdown(workspace));
+    }
+    return plugins.length ? plugins : undefined;
+  }, [canJumpToQuote, normalized, onJumpToQuote, quoteSourceTurnId, workspace]);
 
   const components = useMemo(() => ({
-    code: (props: any) => <CodeBlock {...props} baseFontSize={baseFontSize} />,
+    code: (props: any) => (
+      <CodeBlock
+        {...props}
+        baseFontSize={baseFontSize}
+        enableMath={!isUserMessage}
+        allowCompactPlainText={!isUserMessage}
+        compact={isUserMessage}
+      />
+    ),
     // Keep model commentary separate from captured evidence. Never load suggested
     // images or mount a second interactive preview inside the inspector.
     pre: observation
       ? ({ children }: { children?: React.ReactNode }) => <pre><code>{collectText(children)}</code></pre>
       : PreBlock,
     ...((observation || !renderImages) && { img: ({ alt }: { alt?: string }) => alt || null }),
-    h1: ({ children }: any) => <Heading level={1} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact}>{children}</Heading>,
-    h2: ({ children }: any) => <Heading level={2} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact}>{children}</Heading>,
-    h3: ({ children }: any) => <Heading level={3} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact}>{children}</Heading>,
-    h4: ({ children }: any) => <Heading level={4} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact}>{children}</Heading>,
-    h5: ({ children }: any) => <Heading level={5} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact}>{children}</Heading>,
-    h6: ({ children }: any) => <Heading level={6} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact}>{children}</Heading>,
-    p: ({ children }: any) => (
+    h1: ({ children }: any) => <Heading level={1} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact} compactMargins={isUserMessage}>{children}</Heading>,
+    h2: ({ children }: any) => <Heading level={2} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact} compactMargins={isUserMessage}>{children}</Heading>,
+    h3: ({ children }: any) => <Heading level={3} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact} compactMargins={isUserMessage}>{children}</Heading>,
+    h4: ({ children }: any) => <Heading level={4} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact} compactMargins={isUserMessage}>{children}</Heading>,
+    h5: ({ children }: any) => <Heading level={5} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact} compactMargins={isUserMessage}>{children}</Heading>,
+    h6: ({ children }: any) => <Heading level={6} baseFontSize={baseFontSize} sourceId={sourceId} compact={compact} compactMargins={isUserMessage}>{children}</Heading>,
+    p: ({ children, node }: any) => (
       <p
-        className={`whitespace-pre-wrap last:mb-0 ${
-          compact ? "mb-2 text-[var(--surface-text-muted)]" : "mb-3 text-[var(--surface-text)]"
+        className={`whitespace-pre-wrap last:mb-0 ${compact ? "mb-2" : "mb-3"} ${
+          muted ? "text-[var(--surface-text-muted)]" : "text-[var(--surface-text)]"
         }`}
       >
-        {children}
+        {isUserMessage ? renderUserMessageCommand(normalized, node?.position?.start.offset, children) : children}
       </p>
     ),
     a: ({ href, children, node }: any) => {
+      const quoteTag = node?.properties?.["data-quote-jump-tag"];
+      if (typeof quoteTag === "string" && onJumpToQuote) {
+        return (
+          <button
+            type="button"
+            className="mb-1 block text-left text-[var(--accent-light)] hover:underline"
+            data-testid="jump-to-quote"
+            onClick={() => onJumpToQuote(quoteTag)}
+          >
+            {quoteJumpLabel || (uiLanguage === "zh" ? "↖ 回到原回复" : "↖ Original reply")}
+          </button>
+        );
+      }
       const path = node?.properties["data-workspace-file-path"];
       if (workspace && typeof path === "string") {
         const line = node.properties["data-workspace-file-line"] as number | undefined;
         const column = node.properties["data-workspace-file-column"] as number | undefined;
         return <ChatFileLink workspace={workspace} link={{ path, line, column, label: path.split("/").pop() || path }}>{children}</ChatFileLink>;
       }
+      if (!href) return <>{children}</>;
       return (
         <a href={href} target="_blank" rel="noopener noreferrer" className="theme-text underline underline-offset-4 transition-opacity hover:opacity-80" style={{ textDecorationColor: "var(--accent-subtle-border)" }}>
           {children}
         </a>
       );
     },
-    ul: ({ children }: any) => <ul className={`ml-5 list-disc ${compact ? "mb-2 space-y-1" : "mb-3 space-y-1.5"}`}>{children}</ul>,
-    ol: ({ children }: any) => <ol className={`ml-5 list-decimal ${compact ? "mb-2 space-y-1" : "mb-3 space-y-1.5"}`}>{children}</ol>,
-    li: ({ children }: any) => (
-      <li className={`${compact ? "text-[var(--surface-text-muted)]" : "text-[var(--surface-text)]"} marker:text-[var(--surface-text-subtle)]`}>
+    ul: ({ children }: any) => <ul className={`ml-5 list-disc ${compact ? "mb-2 space-y-1 last:mb-0" : "mb-3 space-y-1.5"}`}>{children}</ul>,
+    ol: ({ children }: any) => <ol className={`ml-5 list-decimal ${compact ? "mb-2 space-y-1 last:mb-0" : "mb-3 space-y-1.5"}`}>{children}</ol>,
+    li: ({ children, className }: any) => (
+      <li
+        className={`${muted ? "text-[var(--surface-text-muted)]" : "text-[var(--surface-text)]"} marker:text-[var(--surface-text-subtle)]${
+          typeof className === "string" && className.includes("task-list-item") ? " task-list-item list-none -ml-5" : ""
+        }`}
+      >
         {children}
       </li>
     ),
-    blockquote: ({ children }: any) => <Blockquote>{children}</Blockquote>,
-    hr: () => <hr className="my-5 border-t border-[var(--surface-border-soft)]" />,
+    blockquote: ({ children }: any) => <Blockquote compact={isUserMessage}>{children}</Blockquote>,
+    hr: () => <hr className={isUserMessage ? "my-3 border-t border-[var(--surface-border-soft)]" : "my-5 border-t border-[var(--surface-border-soft)]"} />,
     table: ({ children, node }: any) => (
-      <TableBlock node={node} source={normalized} baseFontSize={baseFontSize}
-        canvasTables={canvasTables} onOpenTable={onOpenTable}>{children}</TableBlock>
+      isUserMessage ? (
+        <div
+          data-testid="user-markdown-table"
+          tabIndex={0}
+          role="region"
+          aria-label={uiLanguage === "zh" ? "表格" : "Table"}
+          className="user-markdown-table my-2.5 first:mt-0 last:mb-0 min-w-0 max-w-full max-h-[50vh] overflow-auto rounded-lg border"
+        >
+          <table className="w-full border-collapse text-left" style={{ fontSize: `${Math.max(12, baseFontSize - 1)}px` }}>
+            {children}
+          </table>
+        </div>
+      ) : (
+        <TableBlock node={node} source={normalized} baseFontSize={baseFontSize}
+          canvasTables={canvasTables} onOpenTable={onOpenTable}>{children}</TableBlock>
+      )
     ),
     thead: ({ children }: any) => (
-      <thead style={{ backgroundColor: "var(--surface-3)", color: "var(--surface-text-strong)" }}>{children}</thead>
+      isUserMessage
+        ? <thead>{children}</thead>
+        : <thead style={{ backgroundColor: "var(--surface-3)", color: "var(--surface-text-strong)" }}>{children}</thead>
     ),
     th: ({ children }: any) => (
-      <th className="border-b px-4 py-3 text-left font-semibold" style={{ borderColor: "var(--surface-border)" }}>{children}</th>
+      isUserMessage
+        ? <th>{children}</th>
+        : <th className="border-b px-4 py-3 text-left font-semibold" style={{ borderColor: "var(--surface-border)" }}>{children}</th>
     ),
     td: ({ children }: any) => (
-      <td className="border-b px-4 py-3 align-top" style={{ borderColor: "var(--surface-border-soft)", color: "var(--surface-text)" }}>{children}</td>
+      isUserMessage
+        ? <td>{children}</td>
+        : <td className="border-b px-4 py-3 align-top" style={{ borderColor: "var(--surface-border-soft)", color: "var(--surface-text)" }}>{children}</td>
     ),
     strong: ({ children }: any) => (
-      <strong className={compact ? "font-medium text-[var(--surface-text-strong)]" : "font-semibold text-[var(--surface-text-strong)]"}>
+      <strong className={muted ? "font-medium text-[var(--surface-text-strong)]" : "font-semibold text-[var(--surface-text-strong)]"}>
         {children}
       </strong>
     ),
@@ -745,14 +838,14 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
         </span>
       );
     },
-  }), [baseFontSize, compact, observation, renderImages, normalized, sourceId, workspace, canvasTables, onOpenTable]);
+  }), [baseFontSize, compact, isUserMessage, muted, normalized, observation, onJumpToQuote, onOpenTable, quoteJumpLabel, renderImages, sourceId, uiLanguage, workspace, canvasTables]);
 
   if (!normalized) return null;
 
   return (
     <div
       data-markdown-presentation={presentation}
-      className="markdown-body break-words text-[var(--surface-text)] [overflow-wrap:anywhere]"
+      className="markdown-body min-w-0 break-words text-[var(--surface-text)] [overflow-wrap:anywhere]"
       style={{
         fontSize: `${baseFontSize}px`,
         lineHeight: `${Math.max(22, Math.round(baseFontSize * 1.7))}px`,
@@ -760,7 +853,7 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
     >
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        rehypePlugins={fileLinkPlugins}
+        rehypePlugins={rehypePlugins}
         components={components}
       >
         {normalized}

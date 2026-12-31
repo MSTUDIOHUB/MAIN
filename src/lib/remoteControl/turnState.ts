@@ -3,7 +3,7 @@ import type { AppConfig } from "../appTypes";
 import type { HarnessRunMarker } from "../harnessCrashTelemetry";
 import type { PlanLifecycleState } from "../planLifecycle";
 import type { PendingRunDecision } from "../runIntent";
-import type { RuntimeV2CheckpointMap } from "../runtime-v2/checkpoint";
+import type { RuntimeV2CheckpointMap } from "../runtime/checkpoint";
 import type { TaskBlock } from "../taskTypes";
 import type {
   ConversationTurn, deriveVisibleConversationTurnStatus, PlanArtifact, PlanExecutionEvidenceEntry,

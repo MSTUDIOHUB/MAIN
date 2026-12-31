@@ -44,7 +44,7 @@ const { useAppStore } = store;
 const { readProjectableState, createRemoteSessionHost, remoteSessionActions, readRemoteTranscript } = load("src/store/remoteSessionHost.ts");
 const { RemoteCommandBridge } = load("src/lib/remoteControl/bridge.ts");
 const { buildRemoteSnapshot, projectHistoryPage } = load("src/lib/remoteControl/projector.ts");
-const kernel = load("src/lib/runtime-v2/index.ts");
+const kernel = load("src/lib/runtime/index.ts");
 const initial = useAppStore.getState();
 const workspaceKey = "/fixture";
 const sessionKey = "/fixture:1";
@@ -202,11 +202,11 @@ function turnFixture(strategy) {
   return { turn, run, append, project };
 }
 
-test("a v2 Plan review shows the exact document even with no legacy artifact or a same-path decoy, rejects stale revisions", async () => {
+test("a Plan review shows the exact document even with no legacy artifact or a same-path decoy, rejects stale revisions", async () => {
   const f = setup();
   const { turn, run, append, project } = turnFixture("plan");
-  const adapter = load("src/store/runtimeV2/workPlanAdapter.ts");
-  const { applyReviewProjection } = load("src/store/runtimeV2/planReviewProjection.ts");
+  const adapter = load("src/store/runtime/workPlanAdapter.ts");
+  const { applyReviewProjection } = load("src/store/runtime/planReviewProjection.ts");
   const plan = kernel.sealWorkPlanV1({ id: "plan", revision: 2, createdAt: 2, evidence: [],
     draft: { schemaVersion: "work-plan.v1", objective: "Add a view", summary: "Render a single page.", findings: [],
       steps: [{ title: "Add view", operation: "create", targets: ["view.ts"], basis: [], change: "Render the page.", expectedOutcome: "Page opens.", dependsOn: [] }],
@@ -250,7 +250,7 @@ test("an execution blocker choice resumes the original Run instead of enqueueing
   const { run, append, project } = turnFixture("execute");
   append({ type: "run.paused", run, blocker: { requestId: "choice", reasonCode: "recovery_stalled", evidenceSequence: 1,
     message: "Check prerequisite", options: ["recheck", "stop"] } });
-  const { projectRuntimeV2ExecutionBlocker } = load("src/store/runtimeV2/executionBlocker.ts");
+  const { projectRuntimeV2ExecutionBlocker } = load("src/store/runtime/executionBlocker.ts");
   projectRuntimeV2ExecutionBlocker({ aggregate: project(), get: useAppStore.getState, set: useAppStore.setState, language: "zh" });
   const snap = buildRemoteSnapshot(f.state(), 1);
   assert.equal(snap.stopTarget.attemptId, "attempt");
@@ -272,7 +272,7 @@ test("stop rejects a retired marker and cancels only the selected paused Run whe
   const { run, append, project } = turnFixture("execute");
   append({ type: "run.paused", run, blocker: { requestId: "stop-test", reasonCode: "recovery_stalled", evidenceSequence: 1,
     message: "Check prerequisite", options: ["recheck", "stop"] } });
-  const { projectRuntimeV2ExecutionBlocker } = load("src/store/runtimeV2/executionBlocker.ts");
+  const { projectRuntimeV2ExecutionBlocker } = load("src/store/runtime/executionBlocker.ts");
   projectRuntimeV2ExecutionBlocker({ aggregate: project(), get: useAppStore.getState, set: useAppStore.setState, language: "zh" });
   const marker = useAppStore.getState().harnessRunMarker;
   const snap = buildRemoteSnapshot(f.state(), 1);
@@ -366,6 +366,37 @@ test("Global Chat is available after pairing and submits without a workspace, fi
   assert.deepEqual(starts[0].attachedFilesSnapshot, []);
 });
 
+test("a paired Global Chat selects one manual skill by reference and admits its instructions without changing the desktop draft", async () => {
+  const f = setup();
+  const skill = { name: "review", desc: "Inspect", type: "instruction", active: true, allowImplicitInvocation: false };
+  useAppStore.setState({ skills: [
+    { ...skill, id: "first", content: "Use the first checklist." },
+    { ...skill, id: "second", content: "Use the second checklist." },
+  ] });
+  await f.send({ type: "create_session", workspaceKey: store.GLOBAL_CHAT_KEY });
+  const target = f.state().sessionTarget;
+  const { runRemoteWorkbench } = load("src/store/remoteWorkbench.ts");
+  const { entries } = await runRemoteWorkbench(target, { kind: "skillPicker" }, remoteSessionActions(f.selection()), () => true, "picker");
+  assert.equal(entries.length, 2);
+  const { encodeSkillDraft } = load("src/lib/skillMentions.ts");
+  const text = encodeSkillDraft("Check the text", [entries[1]]);
+  const result = await f.send({ type: "send_instruction", target, text });
+  assert.ok(result.ok, JSON.stringify(result));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const [run] = starts;
+  assert.equal(run.runWorkspace, "");
+  assert.equal(run.text, text);
+  const { instructions } = await run.refreshWorkspaceAdmission(run.runWorkspace, run.text, { includeProjectBaseline: false, mcp: "cached" });
+  assert.deepEqual(instructions.skillCatalog.explicitSkillIds, ["panel:second"]);
+  const { systemInstruction } = load("src/store/runtime/executionProviderSystemInstruction.ts");
+  const system = systemInstruction({ get: run.sessionGet, context: {
+    ...run, readOnlyStrategy: "chat", skillCatalog: instructions.skillCatalog,
+  } }, run.text);
+  assert.match(system, /Use the second checklist/);
+  assert.doesNotMatch(system, /Use the first checklist/);
+  assert.equal(useAppStore.getState().input, "desktop");
+});
+
 async function setupVisibleGlobalChat() {
   const f = setup();
   await f.send({ type: "create_session", workspaceKey: store.GLOBAL_CHAT_KEY });
@@ -445,7 +476,7 @@ test("a phone sees popups and controls under Full Access and can respond or stop
   const { run, append, project } = turnFixture("execute");
   append({ type: "run.paused", run, blocker: { requestId: "choice", reasonCode: "recovery_stalled", evidenceSequence: 1,
     message: "Check prerequisite", options: ["recheck", "stop"] } });
-  const { projectRuntimeV2ExecutionBlocker } = load("src/store/runtimeV2/executionBlocker.ts");
+  const { projectRuntimeV2ExecutionBlocker } = load("src/store/runtime/executionBlocker.ts");
   projectRuntimeV2ExecutionBlocker({ aggregate: project(), get: useAppStore.getState, set: useAppStore.setState, language: "zh" });
   const identity = buildRemoteSnapshot(f.state(), 1).activeActionRequest.identity;
   useAppStore.setState({ fullAccess: true, autoApproveTools: true });
@@ -619,7 +650,7 @@ test("simultaneous clients can resolve a pending choice only once, with no deskt
   const { run, append, project } = turnFixture("execute");
   append({ type: "run.paused", run, blocker: { requestId: "choice", reasonCode: "intent_clarification", evidenceSequence: 1,
     message: "Engine?", options: ["recheck", "stop"], clarification: { question: "Name the target engine", choices: ["Unity", "Godot"] } } });
-  const { projectRuntimeV2ExecutionBlocker } = load("src/store/runtimeV2/executionBlocker.ts");
+  const { projectRuntimeV2ExecutionBlocker } = load("src/store/runtime/executionBlocker.ts");
   projectRuntimeV2ExecutionBlocker({ aggregate: project(), get: useAppStore.getState, set: useAppStore.setState, language: "zh" });
   const identity = buildRemoteSnapshot(f.state(), 1).activeActionRequest.identity;
   const cmd = { type: "user_choice_decision", kind: "reply_option", identity };
@@ -952,11 +983,11 @@ test("Engine API reads the desktop catalog on demand, shares the exact workspace
     "../lib/modelLaneCoordinator": {}, "../lib/runtimeContextBudget": { resolveRuntimeContextBudget: async () => null },
     "../lib/agentSkills": { mergeEngineNavigatorSkillsIntoCatalog: catalog => catalog },
     "../lib/workspaceEngineProfile": { resolveWorkspaceEngineProfile: async () => null },
-    "./runtimeV2/submissionContext": { withRuntimeV2ContextBudget: context => context },
-    "./runtimeV2/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
-    "./runtimeV2/contextBudgetRefresh": { createRuntimeV2BudgetRefresh: () => undefined },
-    "./runtimeV2/chatRunner": {}, "./runtimeV2/planRunner": {}, "./runtimeV2/workspaceReadRunner": {},
-    "./runtimeV2/executeRunner": { runSubmitRuntimeV2Execute: ({ context }) => context.knowledgeContext },
+    "./runtime/submissionContext": { withRuntimeV2ContextBudget: context => context },
+    "./runtime/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
+    "./runtime/contextBudgetRefresh": { createRuntimeV2BudgetRefresh: () => undefined },
+    "./runtime/chatRunner": {}, "./runtime/planRunner": {}, "./runtime/workspaceReadRunner": {},
+    "./runtime/executeRunner": { runSubmitRuntimeV2Execute: ({ context }) => context.knowledgeContext },
   })("src/store/submitRuntimeRunner.ts");
   const submit = () => runSubmitRuntime({
     get: () => ({ ...useAppStore.getState(), conversationTurns: [{ id: "t", runtimeEngineVersion: "v2", userPrompt: "Draw a scene" }] }),

@@ -66,11 +66,11 @@ async function openCapsuleScenario(page: Page, name: "panel-stability" | "pendin
   }, scenario);
 }
 
-test("Runtime v2 provider deadline settles in the browser event loop", async ({ page }) => {
+test("Runtime provider deadline settles in the browser event loop", async ({ page }) => {
   await page.goto("/?e2eScenario=execution-capsule-execution-progress");
   const result = await page.evaluate(async () => {
     const { withRuntimeV2HardDeadline } = await import(
-      "/src/store/runtimeV2/hardDeadline.ts"
+      "/src/store/runtime/hardDeadline.ts"
     );
     const startedAt = performance.now();
     try {
@@ -433,7 +433,8 @@ test("a narrow English review preserves multiline arguments, redaction and actio
   await expect(card.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);
   const approve = card.getByTestId("execution-capsule-tool-approve-once");
   await approve.scrollIntoViewIfNeeded();
-  await expect(approve).toBeInViewport();
+  await expect(approve).toBeInViewport({ ratio: 1 });
+  await approve.click({ trial: true });
 });
 
 test("Canvas keeps the approval Capsule visible and disables focus during a pending tool review", async ({ page }) => {
@@ -585,7 +586,9 @@ for (const width of [1440, 640]) {
         // The existing Capsule owns a vertical scroll area on small windows.
         // Review actions must remain reachable inside that area after wrapping.
         await button.scrollIntoViewIfNeeded();
-        await expect(button).toBeInViewport();
+        await expect(button).toBeInViewport({ ratio: 1 });
+        // Check hit testing without granting, denying, or stopping the pending request.
+        await button.click({ trial: true });
         const bounds = await button.boundingBox();
         const card = await review.boundingBox();
         expect(bounds!.x).toBeGreaterThanOrEqual(card!.x);

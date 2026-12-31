@@ -1,5 +1,5 @@
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
-import type { RuntimeV2RunIdentity } from "./runtime-v2/contracts";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
+import type { RuntimeV2RunIdentity } from "./runtime/contracts";
 import { normalizeUserQuestionnaire, validateUserChoiceAnswer, type UserQuestion, type UserQuestionAnswer, type UserQuestionnaire } from "./userQuestions";
 
 export interface UserQuestionHistoryItem {

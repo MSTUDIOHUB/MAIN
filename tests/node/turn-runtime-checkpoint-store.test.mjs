@@ -458,11 +458,11 @@ test("cold restore exposes an exact Plan review without restoring execution auth
   assert.equal(patch.activeActionRequest?.kind, "plan_review");
 });
 
-test("cold restore retains an exact Runtime v2 Plan review with no legacy Plan authority", () => {
+test("cold restore retains an exact Runtime Plan review with no legacy Plan authority", () => {
   const load = relative => loadTranspiledModuleSync(path.join(workspaceRoot, relative));
-  const runtime = load("src/lib/runtime-v2/index.ts");
-  const adapter = load("src/store/runtimeV2/workPlanAdapter.ts");
-  const projection = load("src/store/runtimeV2/planReviewProjection.ts");
+  const runtime = load("src/lib/runtime/index.ts");
+  const adapter = load("src/store/runtime/workPlanAdapter.ts");
+  const projection = load("src/store/runtime/planReviewProjection.ts");
   const snapshot = buildExactPendingReviewSnapshot();
   const turn = { workspaceKey: workspace, sessionKey, sessionEpoch, turnId,
     clientSubmissionId: snapshot.conversationTurns[0].clientSubmissionId };

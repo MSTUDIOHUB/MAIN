@@ -1,18 +1,23 @@
-import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
-import type { RuntimeV2Strategy } from "./runtime-v2/contracts";
+import type { TurnAggregateV1 } from "./runtime/aggregate";
+import type { RuntimeV2Strategy } from "./runtime/contracts";
 import type { TaskBlock } from "./taskTypes";
 import { isSameCanonicalRunIdentity } from "./turnRuntimeContract";
-import { isRuntimeV2ProviderAnswerHandoff } from "./runtime-v2/providerAnswer";
-import { publicInterimDraft } from "./runtime-v2/projection";
+import { isRuntimeV2ProviderAnswerHandoff } from "./runtime/providerAnswer";
+import { publicInterimDraft } from "./runtime/projection";
 import { shouldPublishPublicCommentary } from "./languageContract";
 import { executionTextQuestions } from "./userQuestionHistory";
 import { describeCapsuleToolActivity } from "./capsuleToolActivity";
 import { describeWorkspaceToolFailure } from "./workspaceToolFailure";
-import { playModeIssueDescription } from "./runtime-v2/unityVerificationGuidance";
-import { isIsolatedTestAttempt } from "./runtime-v2/validationAttempt";
+import { playModeIssueDescription } from "./runtime/unityVerificationGuidance";
+import { isIsolatedTestAttempt } from "./runtime/validationAttempt";
 import { isolatedTestStatus } from "./isolatedTest";
-import { runtimeV2DirectExecuteReadyForConclusion } from "./runtime-v2/executeEvidence";
-import { runtimeV2PostValidationActions } from "./runtime-v2/completion";
+import { runtimeV2DirectExecuteReadyForConclusion } from "./runtime/executeEvidence";
+import { runtimeV2PostValidationActions } from "./runtime/completion";
+import type { ValidationDiagnosticDelta } from "./runtime/validationDiagnostics";
+import {
+  deriveRuntimeV2ValidationDiagnosticDelta,
+  formatValidationDiagnosticDelta,
+} from "./runtime/validationDiagnosticDelta";
 
 export interface CapsuleActivityLine {
   title: string;
@@ -89,12 +94,16 @@ export function capsuleToolResultStatus(aggregate: TurnAggregateV1 | undefined, 
   if (!event || (event.type !== "tool.completed" && event.type !== "validation.completed")) return;
   const count = isIsolatedTestAttempt(event) ? aggregate?.events.filter(item =>
     isIsolatedTestAttempt(item) && isSameCanonicalRunIdentity(item.run, event.run)).length : undefined;
-  return capsuleReceiptStatus(event, language, count);
+  const diagnosticDelta = event.type === "validation.completed"
+    ? deriveRuntimeV2ValidationDiagnosticDelta(aggregate, event)
+    : undefined;
+  return capsuleReceiptStatus(event, language, count, diagnosticDelta);
 }
 
 export function capsuleReceiptStatus(
   event: Extract<TurnAggregateV1["events"][number], { type: "tool.completed" | "validation.completed" }>,
   language: "zh" | "en", count = 1,
+  diagnosticDelta?: ValidationDiagnosticDelta,
 ) {
   const zh = language === "zh";
   if (event.type === "validation.completed") {
@@ -105,8 +114,10 @@ export function capsuleReceiptStatus(
       return describeWorkspaceToolFailure(event.failureReasonCode, language)?.cardMessage ??
         (zh ? "本次验证未执行" : "This check did not run");
     }
-    if (!event.passed) return zh ? "本次验证未通过" : "This check failed";
-    if (event.evidence.some(item => item.kind === "validation")) return zh ? "本次检查通过" : "This check passed";
+    const deltaLabel = formatValidationDiagnosticDelta(diagnosticDelta, language);
+    const deltaSuffix = deltaLabel ? ` · ${deltaLabel}` : "";
+    if (!event.passed) return `${zh ? "本次验证未通过" : "This check failed"}${deltaSuffix}`;
+    if (event.evidence.some(item => item.kind === "validation")) return `${zh ? "本次检查通过" : "This check passed"}${deltaSuffix}`;
     return;
   }
   if (event.receiptOrigin === "replayed") return;

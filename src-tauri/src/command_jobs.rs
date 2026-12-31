@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::harness::permissions::{PermissionGuard, ShellPermissionApproval};
 use crate::trusted_execution::{
-    prepare_shell_execution_with_access, terminate_process_group, FileSystemAccess,
+    prepare_shell_execution_with_access_and_roots, terminate_process_group, FileSystemAccess,
 };
 use crate::{build_workspace_shell_command, looks_long_running_shell_command, now_millis, terminal_credentials};
 
@@ -302,6 +302,33 @@ pub(crate) fn start_job(
     access: FileSystemAccess,
     owner: CommandJobOwner,
 ) -> Result<CommandJobSnapshot, String> {
+    start_job_with_roots(
+        workspace,
+        working_directory,
+        command,
+        input,
+        initial_wait_ms,
+        permission_approval,
+        access,
+        owner,
+        &[],
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_job_with_roots(
+    workspace: &Path,
+    working_directory: &Path,
+    command: String,
+    input: Option<String>,
+    initial_wait_ms: Option<u64>,
+    permission_approval: Option<ShellPermissionApproval>,
+    access: FileSystemAccess,
+    owner: CommandJobOwner,
+    extra_read_roots: &[std::path::PathBuf],
+    local_models: Option<&crate::local_models::LocalModels>,
+) -> Result<CommandJobSnapshot, String> {
     start_job_with_lifetime(
         workspace,
         working_directory,
@@ -311,6 +338,8 @@ pub(crate) fn start_job(
         permission_approval,
         access,
         owner,
+        extra_read_roots,
+        local_models,
         Duration::from_millis(JOB_MAX_LIFETIME_MS),
     )
 }
@@ -325,6 +354,8 @@ fn start_job_with_lifetime(
     permission_approval: Option<ShellPermissionApproval>,
     access: FileSystemAccess,
     owner: CommandJobOwner,
+    extra_read_roots: &[std::path::PathBuf],
+    local_models: Option<&crate::local_models::LocalModels>,
     max_lifetime: Duration,
 ) -> Result<CommandJobSnapshot, String> {
     let trimmed = command.trim();
@@ -338,13 +369,23 @@ fn start_job_with_lifetime(
         );
     }
     PermissionGuard::for_run_command(workspace, access)
-        .map(|guard| guard.with_working_directory(Some(working_directory.to_path_buf())))
+        .map(|guard| {
+            guard
+                .with_working_directory(Some(working_directory.to_path_buf()))
+                .with_extra_read_roots(extra_read_roots.to_vec())
+        })
         .and_then(|guard| guard.validate_with_approval(trimmed, permission_approval.as_ref()))
         .map_err(|error| terminal_credentials::redact(&error.to_string()).into_owned())?;
-    let prepared = prepare_shell_execution_with_access(workspace, working_directory, trimmed, access)
-        .map_err(|error| {
-            terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned()
-        })?;
+    let prepared = prepare_shell_execution_with_access_and_roots(
+        workspace,
+        working_directory,
+        trimmed,
+        access,
+        extra_read_roots,
+    )
+    .map_err(|error| {
+        terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned()
+    })?;
 
     let seq = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
     let job_id = format!("job-{}-{seq}", now_millis());
@@ -367,6 +408,7 @@ fn start_job_with_lifetime(
         }
 
         let mut process = build_workspace_shell_command(trimmed);
+        crate::local_models::apply(&mut process, local_models)?;
         process
             .current_dir(prepared.working_directory())
             .stdin(Stdio::piped())

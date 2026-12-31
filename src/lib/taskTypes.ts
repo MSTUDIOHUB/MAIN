@@ -125,7 +125,7 @@ export type TaskBlock =
       toolCallId?: string;
       message?: string;
       diff?: ToolDiffSnapshot;
-      /** Runtime v2 projection owner and durable command identity. */
+      /** Runtime projection owner and durable command identity. */
       runId?: string;
       parentRunId?: string | null;
       dedupeKey?: string;

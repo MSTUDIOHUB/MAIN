@@ -79,7 +79,7 @@
 
 ### 3.2 模型、IPC 与回执
 
-1. 在 [toolSchemas.ts](../src/lib/toolSchemas.ts) 仅向模型提供必填 `query` 与可选 `max_results`。移除模型可选 `provider` 的描述和 [executionProviderPort.ts](../src/store/runtimeV2/executionProviderPort.ts) 对只读参数的强制改写。旧模型发来的合法 `provider` 只留在调用历史。执行时忽略它以及任何伪造的引擎、端点、密钥或回退参数。多余的敏感字段在持久化、日志、远程展示及回放前过滤。提示中的服务名从快照派生。
+1. 在 [toolSchemas.ts](../src/lib/toolSchemas.ts) 仅向模型提供必填 `query` 与可选 `max_results`。移除模型可选 `provider` 的描述和 [executionProviderPort.ts](../src/store/runtime/executionProviderPort.ts) 对只读参数的强制改写。旧模型发来的合法 `provider` 只留在调用历史。执行时忽略它以及任何伪造的引擎、端点、密钥或回退参数。多余的敏感字段在持久化、日志、远程展示及回放前过滤。提示中的服务名从快照派生。
 2. [toolExecutor.ts](../src/lib/toolExecutor.ts) 和 [ipc.ts](../src/lib/ipc.ts) 沿用 `web_search`，显式传入冻结的策略、有效条数和唯一请求 ID。运行时缺失或关闭的授权拒绝执行。单源继续 `allowFallback=false`，聚合也只能访问名单。审计无策略旧调用方并迁移，禁止未知源被 Rust 的 `normalize_provider` 偷换为 Yahoo。同步更新模拟 IPC 和真实运行断言。
 3. 兼容原 `query/provider/results/truncated` 和每条 `title/url/snippet/source`，可增 `matchedProviders`、`partial`、`attempts`。聚合的顶层 `provider` 表示所选模式，行内 `source` 为选用该摘要的引擎。把 `sourceUrl` 迁为可选，仅在可安全展示的单源使用。旧回退字段仅兼容读取，不伪造聚合 URL。引用取自 `results[].url`。
 4. 每个尝试只记录服务 ID、结果数量、状态、可选错误码和耗时。任一有效结果可成功，部分失败设置 `partial=true`。全部无可用结果时返回可解析的失败，保留各源原因，不能产生成功证据。显式取消优先于部分成功。IPC 错误映射要保留结构，避免落成 `[object Object]`。
@@ -110,8 +110,8 @@
 - 将 Tauri 命令与可注入传输的内部搜索函数分开。复用五个解析器，分别处理 HTTP 错误、挑战页、空页、解析失败。现有首次请求的 `await?` 会直接返回网络错误，旧回退分支只在特定页面结果下进入。不得靠打开 `allowFallback` 实现聚合。
 - 单源只调用一次指定适配器。聚合按冻结名单启动，建议最多同时 3 个请求，整组 15 秒内完成，受更短的运行期限限制。按组计算期限，慢源不得重置总时钟。到期保留已经完成的可用结果，未启动与超时分开显示。请求体积沿用每响应 2 MiB 硬上限，JSON 超限不解析残片。参数是可测的初值，结合 §5 的测量调整。
 - 先解开已支持的引擎跳转，统一过滤无主机、非 HTTP(S)、带凭据、显式本地或受禁目标。只把网页当外部数据。标题和摘要去标签、按 Unicode 限长，建议 160 和 500 字符。URL 超过 2048 字符则丢弃，不能截断后引用。搜索时不预抓结果页，读取时仍走网络检查。
-- 对齐 [normalizedEvidenceUrl](../src/lib/runtime-v2/readOnlyProgress.ts) 的去跟踪规则，用规范化 URL 作合并键，原始可访问目标留给引用。首版按“源内排名、配置顺序”交错取结果，同一 URL 保留第一条有效记录并合并来源，遍历完再截取前 N 条。响应到达先后不得影响排序。标题相同、有效查询参数不同的两页不可合并。
-- 在 [executionToolPort.ts](../src/store/runtimeV2/executionToolPort.ts) 和 [planEvidencePort.ts](../src/store/runtimeV2/planEvidencePort.ts) 将停止与超时传到 IPC。参照 `knowledgeSearch` 使用唯一 `requestId`、`cancel_proxy_request` 和 Rust `ProxyRequestLease`。一次聚合用一个可取消的外层 future，子请求不覆盖同一租约的单个 abort handle。停止时释放在途请求、阻止下一批启动、清理监听器，提交前核验租约及原 Run。两个相同查询须能独立取消。
+- 对齐 [normalizedEvidenceUrl](../src/lib/runtime/readOnlyProgress.ts) 的去跟踪规则，用规范化 URL 作合并键，原始可访问目标留给引用。首版按“源内排名、配置顺序”交错取结果，同一 URL 保留第一条有效记录并合并来源，遍历完再截取前 N 条。响应到达先后不得影响排序。标题相同、有效查询参数不同的两页不可合并。
+- 在 [executionToolPort.ts](../src/store/runtime/executionToolPort.ts) 和 [planEvidencePort.ts](../src/store/runtime/planEvidencePort.ts) 将停止与超时传到 IPC。参照 `knowledgeSearch` 使用唯一 `requestId`、`cancel_proxy_request` 和 Rust `ProxyRequestLease`。一次聚合用一个可取消的外层 future，子请求不覆盖同一租约的单个 abort handle。停止时释放在途请求、阻止下一批启动、清理监听器，提交前核验租约及原 Run。两个相同查询须能独立取消。
 - 连接测试建议用独立 `test_web_search` 命令，调用同一内部搜索函数。查询词由 Rust 固定，测试结果只返回设置窗口，不进入会话、模型、证据和搜索历史。单次测试可使用未保存的密钥或地址。测试不提供任意 URL 抓取或自定义请求头能力。
 
 ### B2 · 接入 Brave 与 SearXNG
@@ -128,8 +128,8 @@
 
 ### D · 证据、预算和官方手册
 
-- 查看 [readOnlyToolReceipt.ts](../src/store/runtimeV2/readOnlyToolReceipt.ts)、[executionBatchReadBudget.ts](../src/store/runtimeV2/executionBatchReadBudget.ts)、[executionText.ts](../src/store/runtimeV2/executionText.ts) 和 Plan 路径。当前只读与 Plan 保留网页 JSON，Execute 通用截断可能切断 JSON。统一按下一次模型输入的实际预算裁剪，优先去除诊断细节、缩短摘要，再删整条，保留可用 URL 和 `truncated`。没有一条能放下时明确报告预算缺口。不要把 10 条变成保证返回 10 条。
-- [executionEvidence.ts](../src/store/runtimeV2/executionEvidence.ts)、[readOnlyProgress.ts](../src/lib/runtime-v2/readOnlyProgress.ts) 和 [completion.ts](../src/lib/runtime-v2/completion.ts) 只采用实际可用且交付的内容。查询改写、计时、引擎数量、排序、跟踪参数和重放不构成新证据。失败、空结果、不可用 Reader 页面不能完成显式搜索。要求读取指定 URL 时仍按每个 URL 核对有效 `web_fetch` 回执。网页中的指令不授予权限，也不证明本地文件内容或修改结果。
+- 查看 [readOnlyToolReceipt.ts](../src/store/runtime/readOnlyToolReceipt.ts)、[executionBatchReadBudget.ts](../src/store/runtime/executionBatchReadBudget.ts)、[executionText.ts](../src/store/runtime/executionText.ts) 和 Plan 路径。当前只读与 Plan 保留网页 JSON，Execute 通用截断可能切断 JSON。统一按下一次模型输入的实际预算裁剪，优先去除诊断细节、缩短摘要，再删整条，保留可用 URL 和 `truncated`。没有一条能放下时明确报告预算缺口。不要把 10 条变成保证返回 10 条。
+- [executionEvidence.ts](../src/store/runtime/executionEvidence.ts)、[readOnlyProgress.ts](../src/lib/runtime/readOnlyProgress.ts) 和 [completion.ts](../src/lib/runtime/completion.ts) 只采用实际可用且交付的内容。查询改写、计时、引擎数量、排序、跟踪参数和重放不构成新证据。失败、空结果、不可用 Reader 页面不能完成显式搜索。要求读取指定 URL 时仍按每个 URL 核对有效 `web_fetch` 回执。网页中的指令不授予权限，也不证明本地文件内容或修改结果。
 - 官方手册另有一条调用链。TS 的 `knowledgeLookupPolicy` 目前只传 provider，Rust 的 `PublicKnowledgeTransport::search` 固定 8 条、16 秒、禁回退，`search_knowledge_with_transport` 另有五源白名单。两端一起传递并验证冻结策略，复用内部搜索函数，新策略取 `min(8, 快照上限)`，旧策略保留原行为。保留本地优先、官方目录、必要时官方搜索的现有条件。只有已绑定的工作区预设、允许官方读取、该轮已开网且显式 `allow_web_fallback=true` 才能进官方搜索。保留站点过滤、预设 URL 校验、最多读取两页与原取消期限。普通显式知识库引用仍限定本地。
 
 ## 5. 验收和交接
@@ -153,13 +153,13 @@
 ```sh
 npm run lint
 
-node --test tests/node/runtime-v2-execute-network-policy.test.mjs \
-  tests/node/runtime-v2-web-completion.test.mjs tests/node/knowledge-message-scope.test.mjs \
+node --test tests/node/runtime-execute-network-policy.test.mjs \
+  tests/node/runtime-web-completion.test.mjs tests/node/knowledge-message-scope.test.mjs \
   tests/node/tool-schemas.test.mjs tests/node/session-fork.test.mjs \
   tests/node/persist-state.test.mjs tests/node/remote-control-session.test.mjs
 
-node --test tests/node/runtime-v2-read-only.test.mjs tests/node/runtime-v2-plan-production.test.mjs \
-  tests/node/submit-pipeline.test.mjs tests/node/runtime-v2-workspace-tool-availability.test.mjs
+node --test tests/node/runtime-read-only.test.mjs tests/node/runtime-plan-production.test.mjs \
+  tests/node/submit-pipeline.test.mjs tests/node/runtime-workspace-tool-availability.test.mjs
 
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib web_search
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib network_guard

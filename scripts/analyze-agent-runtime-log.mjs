@@ -153,7 +153,11 @@ function createRun(event, runIndex) {
     readFileCalls: 0,
     mutationToolCalls: 0,
     committedMutations: 0,
+    directCommittedMutations: 0,
+    stagedSubagentMutations: 0,
+    subagentCommittedMutations: 0,
     committedMutationFiles: [],
+    subagentCommittedMutationFiles: [],
     committedMutationFileCount: 0,
     replayedReadFileCalls: 0,
     repetitionAborts: 0,
@@ -169,6 +173,8 @@ function createRun(event, runIndex) {
     validationToolCalls: 0,
     isolatedTests: localTestMetrics(),
     firstMutationIteration: null,
+    firstMutationTimestamp: null,
+    firstMutationElapsedMs: null,
     noActionStops: 0,
     providerCompatibilityRetries: 0,
     contextPacks: 0,
@@ -353,8 +359,34 @@ function recordProviderLatency(run, { event, payload, timestamp }) {
 
 const committedWriteCommandKeys = new WeakMap();
 const committedMutationFileSets = new WeakMap();
+const stagedSubagentMutationKeys = new WeakMap();
+const subagentCommittedWriteKeys = new WeakMap();
+const subagentCommittedFileSets = new WeakMap();
+const openedPlanDispatchCommands = new WeakMap();
+const childProviderResultCounts = new WeakMap();
 const completedValidationCommands = new WeakMap();
 const completedIsolatedTests = new WeakMap();
+
+function toTimestampMs(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return null;
+  const trimmed = value.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Math.round(Number(trimmed) * 1000);
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function recordCommittedMutationTime(run, timestamp) {
+  const atMs = toTimestampMs(timestamp);
+  if (atMs === null) return;
+  if (run.firstMutationTimestamp === null || atMs < run.firstMutationTimestamp) {
+    run.firstMutationTimestamp = atMs;
+  }
+  const startedMs = toTimestampMs(run.startedAt);
+  if (startedMs !== null && run.firstMutationTimestamp >= startedMs) {
+    run.firstMutationElapsedMs = run.firstMutationTimestamp - startedMs;
+  }
+}
 
 // Count actual process receipts, independently of tool requests, generic
 // completion events and project validators. Older runs lack diagnostics.
@@ -442,6 +474,11 @@ function applyEventToRun(run, event) {
     // A logical command can open several transports. Physical dispatches
     // remain visible in contextAudit. Older logs have no command identity.
     const commandKey = asString(payload.commandKey);
+    if (event.event === "store.runtime_v2_plan_provider_request_opened") {
+      const planOpened = openedPlanDispatchCommands.get(run) || new Set();
+      planOpened.add(commandKey || `${event.timestamp || ""}:${run.eventCount}`);
+      openedPlanDispatchCommands.set(run, planOpened);
+    }
     if (commandKey) {
       const opened = openedProviderCommands.get(run) || new Set();
       if (opened.has(commandKey)) return;
@@ -456,6 +493,9 @@ function applyEventToRun(run, event) {
       run.providerRequestsAfterFailedSubagentJoin += 1;
     }
     run.maxIteration = Math.max(run.maxIteration, run.providerRequests);
+  }
+  if (event.event === "store.runtime_v2_subagent_provider_result") {
+    childProviderResultCounts.set(run, (childProviderResultCounts.get(run) || 0) + 1);
   }
   if (event.event === "store.runtime_v2_provider_protocol_failed") {
     run.providerProtocolFailures += 1;
@@ -643,6 +683,7 @@ function applyEventToRun(run, event) {
       if (!writeKeys.has(writeKey)) {
         writeKeys.add(writeKey);
         committedWriteCommandKeys.set(run, writeKeys);
+        run.directCommittedMutations += 1;
       }
       const fileSet = committedMutationFileSets.get(run) || new Set();
       const evVersions = Array.isArray(payload.evidenceVersions) ? payload.evidenceVersions : [];
@@ -664,6 +705,57 @@ function applyEventToRun(run, event) {
       run.committedMutations = Math.max(run.committedMutations, writeKeys.size);
       run.committedMutationFiles = [...fileSet];
       run.committedMutationFileCount = fileSet.size;
+      recordCommittedMutationTime(run, event.timestamp);
+    }
+  }
+  if (event.event === "store.runtime_v2_subagent_mutation_staged") {
+    const stagedKeys = stagedSubagentMutationKeys.get(run) || new Set();
+    const stagedKey = asString(payload.evidenceId) ||
+      JSON.stringify([asString(payload.jobId), asString(payload.toolName), payload.targets ?? null, event.timestamp]);
+    if (!stagedKeys.has(stagedKey)) {
+      stagedKeys.add(stagedKey);
+      stagedSubagentMutationKeys.set(run, stagedKeys);
+      run.stagedSubagentMutations += 1;
+    }
+  }
+  if (event.event === "store.runtime_v2_subagent_mutation_committed") {
+    const evidenceIds = Array.isArray(payload.evidenceIds)
+      ? payload.evidenceIds.map((id) => asString(id)).filter(Boolean)
+      : [];
+    const targets = Array.isArray(payload.targets) ? payload.targets : [];
+    const commitKey = JSON.stringify([
+      asString(payload.jobId),
+      asString(payload.childRunId),
+      evidenceIds.length > 0 ? evidenceIds : null,
+      targets,
+    ]);
+    const subagentKeys = subagentCommittedWriteKeys.get(run) || new Set();
+    const writeKeys = committedWriteCommandKeys.get(run) || new Set();
+    if (!subagentKeys.has(commitKey)) {
+      subagentKeys.add(commitKey);
+      subagentCommittedWriteKeys.set(run, subagentKeys);
+      run.subagentCommittedMutations += 1;
+      writeKeys.add(`subagent:${commitKey}`);
+      committedWriteCommandKeys.set(run, writeKeys);
+    }
+    const fileSet = committedMutationFileSets.get(run) || new Set();
+    const subagentFileSet = subagentCommittedFileSets.get(run) || new Set();
+    for (const target of targets) {
+      const normalized = normalizeCommittedTarget(target);
+      if (normalized) {
+        fileSet.add(normalized);
+        subagentFileSet.add(normalized);
+      }
+    }
+    committedMutationFileSets.set(run, fileSet);
+    subagentCommittedFileSets.set(run, subagentFileSet);
+    run.committedMutations = Math.max(run.committedMutations, writeKeys.size);
+    run.committedMutationFiles = [...fileSet];
+    run.committedMutationFileCount = fileSet.size;
+    run.subagentCommittedMutationFiles = [...subagentFileSet];
+    recordCommittedMutationTime(run, event.timestamp);
+    if (run.firstMutationIteration === null && run.providerRequests > 0) {
+      run.firstMutationIteration = run.providerRequests;
     }
   }
   if (
@@ -970,6 +1062,9 @@ function buildAggregate(runs) {
     readFileCalls: 0,
     mutationToolCalls: 0,
     committedMutations: 0,
+    directCommittedMutations: 0,
+    stagedSubagentMutations: 0,
+    subagentCommittedMutations: 0,
     committedMutationFiles: [],
     committedMutationFileCount: 0,
     replayedReadFileCalls: 0,
@@ -1079,6 +1174,9 @@ function buildAggregate(runs) {
       "readFileCalls",
       "mutationToolCalls",
       "committedMutations",
+      "directCommittedMutations",
+      "stagedSubagentMutations",
+      "subagentCommittedMutations",
       "committedMutationFileCount",
       "replayedReadFileCalls",
       "repetitionAborts",
@@ -1203,11 +1301,333 @@ function buildAggregate(runs) {
   return aggregate;
 }
 
+function sumNullableMetric(values) {
+  const finiteValues = values.filter((value) => typeof value === "number" && Number.isFinite(value));
+  return finiteValues.length > 0 ? finiteValues.reduce((sum, value) => sum + value, 0) : null;
+}
+
+function rootTaskRunIdFor(run) {
+  if (run.runId && run.runId.includes(":child:")) {
+    return run.runId.slice(0, run.runId.indexOf(":child:"));
+  }
+  if (run.contextAudit?.parentRunId) {
+    return run.contextAudit.parentRunId;
+  }
+  return run.runId || `turn:${run.turnId || run.runIndex}`;
+}
+
+const USER_RUN_RESUMED_PATTERN = /^store\.runtime_v2_(?:chat|workspace_read|execute|plan)_resumed$/;
+const QUESTION_BLOCKER_REASONS = new Set([
+  "intent_clarification",
+  "user_questionnaire",
+  "clarification",
+  "questionnaire",
+  "plan_question",
+  "plan_questionnaire",
+  "execution_clarification",
+]);
+
+function interventionBlockerRecord(payload) {
+  return payload?.blocker && typeof payload.blocker === "object" && !Array.isArray(payload.blocker)
+    ? payload.blocker
+    : payload;
+}
+
+function interventionBlockerReason(payload) {
+  const blocker = interventionBlockerRecord(payload);
+  return asString(
+    payload?.pauseReasonCode ??
+    blocker?.reasonCode ??
+    payload?.blockerReasonCode ??
+    payload?.reasonCode ??
+    payload?.pauseKind ??
+    payload?.blockerKind ??
+    blocker?.kind ??
+    payload?.kind ??
+    (typeof payload?.blocker === "string" ? payload.blocker : null),
+  );
+}
+
+function isQuestionBlockerPayload(payload) {
+  const blocker = interventionBlockerRecord(payload);
+  const reason = interventionBlockerReason(payload);
+  return Boolean(
+    payload?.pauseKind === "question" ||
+    payload?.pauseKind === "clarification" ||
+    blocker?.questionnaire ||
+    blocker?.clarification ||
+    payload?.questionnaire ||
+    payload?.clarification ||
+    (reason && QUESTION_BLOCKER_REASONS.has(reason)),
+  );
+}
+
+function isApprovalBlockerPayload(payload) {
+  if (isQuestionBlockerPayload(payload)) return false;
+  const blocker = interventionBlockerRecord(payload);
+  const reason = interventionBlockerReason(payload);
+  return Boolean(
+    payload?.pauseKind === "approval" ||
+    blocker?.approval ||
+    payload?.approval === true ||
+    (reason && /(?:approval|permission)/i.test(reason)),
+  );
+}
+
+function classifyInterventionEvent(entry, index) {
+  const name = entry?.event;
+  const p = entry?.payload;
+  if (!name || !p || typeof p !== "object" || Array.isArray(p) || !name.startsWith("store.runtime_v2_")) {
+    return null;
+  }
+  const blocker = interventionBlockerRecord(p);
+  const requestId =
+    asString(p.requestId) ||
+    asString(p.pauseRequestId) ||
+    asString(p.resumeRequestId) ||
+    asString(blocker?.requestId);
+  const commandKey = asString(p.commandKey) || asString(p.commandIdempotencyKey);
+  const planId = asString(p.planId) || asString(p.workPlanId);
+  const seqKey = Number.isSafeInteger(p.sequence) ? `seq:${p.sequence}` : null;
+  const ts = asString(entry.timestamp);
+  const fallbackKey = ts ? `${ts}:${name}:${JSON.stringify(p)}` : `idx:${index}`;
+
+  if (
+    (name !== "store.runtime_v2_subagent_request_resumed" && USER_RUN_RESUMED_PATTERN.test(name)) ||
+    (name === "store.runtime_v2_ledger_committed" && p.eventType === "run.resumed")
+  ) {
+    return { category: "resumes", requestId, secondaryKey: commandKey ? `cmd:${commandKey}` : seqKey, fallbackKey };
+  }
+  if (name === "store.runtime_v2_plan_approval_committed") {
+    const secondary = planId ? `plan:${planId}` : (commandKey ? `cmd:${commandKey}` : null);
+    return { category: "planApprovals", requestId, secondaryKey: secondary, fallbackKey };
+  }
+  if (
+    name === "store.runtime_v2_intent_clarification_paused" ||
+    name === "store.runtime_v2_plan_question_paused" ||
+    name === "store.runtime_v2_user_question_paused" ||
+    name === "store.runtime_v2_questionnaire_paused" ||
+    (name === "store.runtime_v2_action_requested" && isQuestionBlockerPayload(p)) ||
+    (name === "store.runtime_v2_ledger_committed" && p.eventType === "run.paused" && isQuestionBlockerPayload(p))
+  ) {
+    const secondary = commandKey ? `cmd:${commandKey}` : seqKey;
+    return { category: "questions", requestId, secondaryKey: secondary, fallbackKey };
+  }
+  if (
+    name === "store.runtime_v2_tool_permission_requested" ||
+    name === "store.runtime_v2_approval_requested" ||
+    (name === "store.runtime_v2_action_requested" && !isQuestionBlockerPayload(p)) ||
+    (name === "store.runtime_v2_ledger_committed" && p.eventType === "run.paused" && isApprovalBlockerPayload(p))
+  ) {
+    const secondary = commandKey ? `cmd:${commandKey}` : seqKey;
+    return { category: "approvals", requestId, secondaryKey: secondary, fallbackKey };
+  }
+  return null;
+}
+
+function recordUniqueIntervention(state, item) {
+  if (item.requestId) {
+    if (state.requests.has(item.requestId)) return false;
+    state.requests.add(item.requestId);
+    if (item.secondaryKey) state.secondary.add(item.secondaryKey);
+    return true;
+  }
+  if (item.secondaryKey) {
+    if (state.secondary.has(item.secondaryKey)) return false;
+    state.secondary.add(item.secondaryKey);
+    return true;
+  }
+  if (state.fallbacks.has(item.fallbackKey)) return false;
+  state.fallbacks.add(item.fallbackKey);
+  return true;
+}
+
+export function summarizeRuntimeInterventions(events) {
+  const trackers = {
+    approvals: { requests: new Set(), secondary: new Set(), fallbacks: new Set() },
+    questions: { requests: new Set(), secondary: new Set(), fallbacks: new Set() },
+    planApprovals: { requests: new Set(), secondary: new Set(), fallbacks: new Set() },
+    resumes: { requests: new Set(), secondary: new Set(), fallbacks: new Set() },
+  };
+  const counts = { approvals: 0, questions: 0, planApprovals: 0, resumes: 0 };
+  for (let index = 0; index < events.length; index += 1) {
+    const classified = classifyInterventionEvent(events[index], index);
+    if (!classified) continue;
+    if (recordUniqueIntervention(trackers[classified.category], classified)) {
+      counts[classified.category] += 1;
+    }
+  }
+  const total = counts.approvals + counts.questions + counts.planApprovals +
+    Math.max(0, counts.resumes - (counts.approvals + counts.questions));
+  return { total, ...counts };
+}
+
+const runInterventionEvents = new WeakMap();
+
+function buildTaskSummaries(runs, turnScopedInterventions = new Map()) {
+  const groups = new Map();
+  for (const run of runs) {
+    const taskRunId = rootTaskRunIdFor(run);
+    if (!groups.has(taskRunId)) groups.set(taskRunId, []);
+    groups.get(taskRunId).push(run);
+  }
+  const consumedTurnScoped = new Set();
+  const taskEntries = [];
+  for (const [taskRunId, group] of groups) {
+    const parent =
+      group.find((run) => run.runId === taskRunId) ??
+      group.find((run) => !run.runId?.includes(":child:") && !run.contextAudit?.parentRunId) ??
+      null;
+    const children = group.filter((run) => run !== parent);
+    const parentProviderRequests = parent ? (parent.providerRequests || parent.contextAudit?.requests || 0) : 0;
+    const subagentProviderRequests = children.reduce(
+      (sum, child) => sum + Math.max(
+        child.contextAudit?.requests || 0,
+        child.providerDispatches,
+        child.providerRequests,
+        childProviderResultCounts.get(child) || 0,
+      ),
+      0,
+    );
+    const parentProviderDispatches = parent ? parent.providerDispatches : 0;
+    const subagentProviderDispatches = children.reduce(
+      (sum, child) => sum + (child.providerDispatches || child.contextAudit?.requests || 0),
+      0,
+    );
+    const committedFiles = [...new Set(group.flatMap((run) => run.committedMutationFiles))];
+    const earliestMutationAt = group
+      .map((run) => run.firstMutationTimestamp)
+      .filter((ts) => typeof ts === "number" && Number.isFinite(ts))
+      .sort((a, b) => a - b)[0] ?? null;
+    const taskStartedAt = toTimestampMs(parent?.startedAt ?? group[0]?.startedAt);
+    const firstMutationElapsedMs = earliestMutationAt !== null && taskStartedAt !== null && earliestMutationAt >= taskStartedAt
+      ? earliestMutationAt - taskStartedAt
+      : parent?.firstMutationElapsedMs ?? null;
+    const requestRuns = group.filter(
+      (run) => (run.contextAudit?.requests || run.providerDispatches || run.providerRequests || 0) > 0,
+    );
+    const runHasCompleteInput = (run) => {
+      const audit = run.contextAudit;
+      if (!audit || !Number.isFinite(audit.inputTokens)) return false;
+      if (Number.isFinite(audit.requests) && audit.requests > 0 && Number.isFinite(audit.reportedInputRequests)) {
+        return audit.reportedInputRequests === audit.requests;
+      }
+      return true;
+    };
+    const runHasCompleteCache = (run) => {
+      const audit = run.contextAudit;
+      if (!runHasCompleteInput(run) || !Number.isFinite(audit.cachedInputTokens)) return false;
+      if (Number.isFinite(audit.requests) && audit.requests > 0 && Number.isFinite(audit.reportedCacheRequests)) {
+        return audit.reportedCacheRequests === audit.requests;
+      }
+      return true;
+    };
+    const runHasCompleteOutput = (run) => {
+      const audit = run.contextAudit;
+      if (!audit || !Number.isFinite(audit.outputTokens)) return false;
+      if (Number.isFinite(audit.requests) && audit.requests > 0 && Number.isFinite(audit.reportedOutputRequests)) {
+        return audit.reportedOutputRequests === audit.requests;
+      }
+      return true;
+    };
+    const incompleteUsageStopReasons = {};
+    for (const run of requestRuns) {
+      const reasons = run.contextAudit?.incompleteUsageStopReasons;
+      if (!reasons || typeof reasons !== "object") continue;
+      for (const [reason, count] of Object.entries(reasons)) {
+        if (Number.isFinite(count) && count > 0) {
+          incompleteUsageStopReasons[reason] = (incompleteUsageStopReasons[reason] || 0) + count;
+        }
+      }
+    }
+    const inputCoveredRuns = requestRuns.filter(runHasCompleteInput).length;
+    const cachedCoveredRuns = requestRuns.filter(runHasCompleteCache).length;
+    const outputCoveredRuns = requestRuns.filter(runHasCompleteOutput).length;
+    const usageCoverage = {
+      totalRuns: requestRuns.length,
+      inputCoveredRuns,
+      cachedCoveredRuns,
+      outputCoveredRuns,
+      inputComplete: requestRuns.length > 0 && inputCoveredRuns === requestRuns.length,
+      cachedComplete:
+        requestRuns.length > 0 &&
+        inputCoveredRuns === requestRuns.length &&
+        cachedCoveredRuns === requestRuns.length,
+      outputComplete: requestRuns.length > 0 && outputCoveredRuns === requestRuns.length,
+      ...(Object.keys(incompleteUsageStopReasons).length > 0 ? { incompleteUsageStopReasons } : {}),
+    };
+    const inputTokens = usageCoverage.inputComplete
+      ? sumNullableMetric(requestRuns.map((run) => run.contextAudit?.inputTokens))
+      : null;
+    const cachedInputTokens = usageCoverage.cachedComplete
+      ? sumNullableMetric(requestRuns.map((run) => run.contextAudit?.cachedInputTokens))
+      : null;
+    const uncachedInputTokens = inputTokens !== null && cachedInputTokens !== null
+      ? Math.max(0, inputTokens - cachedInputTokens)
+      : null;
+    const outputTokens = usageCoverage.outputComplete
+      ? sumNullableMetric(requestRuns.map((run) => run.contextAudit?.outputTokens))
+      : null;
+    const cacheHitRate = inputTokens !== null && inputTokens > 0 && cachedInputTokens !== null
+      ? cachedInputTokens / inputTokens
+      : null;
+
+    const taskTurnId = parent?.turnId ?? group.find((run) => run.turnId)?.turnId ?? null;
+    taskEntries.push({
+      taskRunId,
+      turnId: taskTurnId,
+      workflowMode: parent?.workflowMode ?? group[0]?.workflowMode ?? null,
+      terminalResultKind: parent?.terminalResultKind ?? null,
+      parentRunId: parent?.runId ?? null,
+      childRunIds: children.map((child) => child.runId).filter(Boolean),
+      childRunCount: children.length,
+      parentProviderRequests,
+      subagentProviderRequests,
+      totalProviderRequests: parentProviderRequests + subagentProviderRequests,
+      parentProviderDispatches,
+      subagentProviderDispatches,
+      totalProviderDispatches: parentProviderDispatches + subagentProviderDispatches,
+      stagedSubagentMutations: group.reduce((sum, run) => sum + run.stagedSubagentMutations, 0),
+      directCommittedMutations: group.reduce((sum, run) => sum + run.directCommittedMutations, 0),
+      subagentCommittedMutations: group.reduce((sum, run) => sum + run.subagentCommittedMutations, 0),
+      committedMutations: group.reduce((sum, run) => sum + run.committedMutations, 0),
+      committedMutationFiles: committedFiles,
+      committedMutationFileCount: committedFiles.length,
+      firstMutationElapsedMs,
+      validationPasses: group.reduce((sum, run) => sum + run.validationPasses, 0),
+      validationFailures: group.reduce((sum, run) => sum + run.validationFailures, 0),
+      finalProjectionCount: parent?.finalProjectionCount ?? group.reduce((sum, run) => sum + run.finalProjectionCount, 0),
+      usageCoverage,
+      usage: {
+        inputTokens,
+        cachedInputTokens,
+        uncachedInputTokens,
+        outputTokens,
+        cacheHitRate,
+      },
+      _groupEvents: group.flatMap((run) => runInterventionEvents.get(run) || []),
+    });
+  }
+  const tasks = [];
+  for (const entry of taskEntries) {
+    const { _groupEvents, ...task } = entry;
+    const extra = [];
+    if (task.turnId && turnScopedInterventions.has(task.turnId) && !consumedTurnScoped.has(task.turnId)) {
+      consumedTurnScoped.add(task.turnId);
+      extra.push(...turnScopedInterventions.get(task.turnId));
+    }
+    task.interventions = summarizeRuntimeInterventions([..._groupEvents, ...extra]);
+    tasks.push(task);
+  }
+  return tasks;
+}
+
 export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
   const runs = [];
   let currentRun = null;
   const runtimeV2Runs = new Map();
   const childOutputEvents = [];
+  const turnScopedInterventions = new Map();
 
   for (const event of events) {
     if (!event || typeof event !== "object") continue;
@@ -1219,7 +1639,14 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
     if (event.event.startsWith("store.runtime_v2_")) {
       const { payload } = event;
       const runId = asString(payload?.runId);
-      if (!runId) continue;
+      if (!runId) {
+        const turnKey = asString(payload?.planTurnId) || asString(payload?.turnId);
+        if (turnKey && classifyInterventionEvent(event, 0)) {
+          if (!turnScopedInterventions.has(turnKey)) turnScopedInterventions.set(turnKey, []);
+          turnScopedInterventions.get(turnKey).push(event);
+        }
+        continue;
+      }
       let entry = runtimeV2Runs.get(runId);
       // UI snapshots can also occur after a session is restored. Never open
       // a run or extend its elapsed time because someone opened the history.
@@ -1236,7 +1663,7 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
         runs.push(entry.run);
       }
       targetRun = entry.run;
-      targetRun.turnId ??= asString(payload.turnId);
+      targetRun.turnId ??= asString(payload.turnId) || asString(payload.planTurnId);
       // Budget and ledger records can precede admission. Only the original
       // run identity describes its intent, even across a Plan handoff.
       if (event.event === "store.runtime_v2_context_budget_resolved" ||
@@ -1261,6 +1688,14 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
       }
     }
     if (targetRun && isRuntimeMetricEvent(event) && !event.event.startsWith("store.runtime_v2_provider_context_audit")) {
+      if (classifyInterventionEvent(event, 0)) {
+        let list = runInterventionEvents.get(targetRun);
+        if (!list) {
+          list = [];
+          runInterventionEvents.set(targetRun, list);
+        }
+        list.push(event);
+      }
       applyEventToRun(targetRun, event);
     }
   }
@@ -1287,11 +1722,19 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
     finalizeRunWarnings(run);
     const audit = contextAudit.get(run.runId);
     if (audit) run.contextAudit = audit;
+    if (run.providerDispatches === 0) {
+      const planOpenedCount = openedPlanDispatchCommands.get(run)?.size || 0;
+      const fallbackDispatches = audit?.requests || planOpenedCount;
+      if (fallbackDispatches > 0) {
+        run.providerDispatches = fallbackDispatches;
+      }
+    }
   }
 
   return {
     schemaVersion: 2,
     runs,
+    tasks: buildTaskSummaries(runs, turnScopedInterventions),
     aggregate: buildAggregate(runs),
   };
 }

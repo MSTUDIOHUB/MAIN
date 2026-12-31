@@ -351,3 +351,71 @@ test("executeToolSearch uses catalog IDF so ubiquitous domain words do not unloc
     );
   }
 });
+
+test("executeToolSearch prevents ASCII substring false positives, protects main_* controls, and explains missing image viewer", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const load = createTsModuleLoader();
+  const { executeToolSearch, clearUnlockedToolsForSession } = load("src/lib/toolSearch.ts");
+  const def = (name, description) => ({
+    type: "function",
+    function: { name, description, parameters: { type: "object", properties: {} } },
+  });
+  const toolCatalog = buildToolCatalog({
+    builtInDefinitions: [
+      def("read_file", "Read a workspace file."),
+      def("run_command", "Run a command in the workspace."),
+      def("get_project_skeleton", "Get a compact project overview."),
+      def("main_delete_session", "Delete one idle, non-foreground conversation after review."),
+      def("main_open_file", "Open a file in the editor preview."),
+      def("browser_evaluate", "Run Playwright checks and capture a screenshot preview."),
+    ],
+  });
+  const sessionKey = "strict-view-query";
+  clearUnlockedToolsForSession?.(sessionKey);
+  const res = JSON.parse(executeToolSearch(
+    { query: "view image png inspect picture", limit: 10 },
+    { sessionKey, toolCatalog },
+  ));
+  assert.deepEqual(res.newlyUnlocked, []);
+  assert.equal(res.matchedCount, 0);
+  assert.match(String(res.note || ""), /image-viewer/i);
+
+  const singleView = JSON.parse(executeToolSearch(
+    { query: "view", limit: 10 },
+    { sessionKey: "single-view", toolCatalog },
+  ));
+  assert.ok(!singleView.newlyUnlocked.includes("main_delete_session"));
+  assert.ok(!singleView.newlyUnlocked.includes("get_project_skeleton"));
+  assert.ok(!singleView.newlyUnlocked.includes("browser_evaluate"));
+});
+
+test("executeToolSearch blocks pure image-view queries from unlocking browser_evaluate or create_artifact", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { executeToolSearch, clearUnlockedToolsForSession } = createTsModuleLoader()("src/lib/toolSearch.ts");
+  const def = (name, description) => ({
+    type: "function",
+    function: { name, description, parameters: { type: "object", properties: {} } },
+  });
+  const toolCatalog = buildToolCatalog({
+    builtInDefinitions: [
+      def("read_file", "Read a workspace file."),
+      def("run_command", "Run a command in the workspace."),
+      def("browser_evaluate", "Run Playwright checks and capture a screenshot preview."),
+      def("create_artifact", "Attach one downloadable file such as a PNG sprite image, SVG, or CSV."),
+    ],
+  });
+  for (const query of ["view preview png image", "inspect sprite png", "查看生成的图片"]) {
+    const key = `img-${query}`;
+    clearUnlockedToolsForSession?.(key);
+    const res = JSON.parse(executeToolSearch({ query, limit: 10 }, { sessionKey: key, toolCatalog }));
+    assert.deepEqual(res.newlyUnlocked, [], query);
+    assert.equal(res.matchedCount, 0, query);
+  }
+  clearUnlockedToolsForSession?.("explicit-browser");
+  const browser = JSON.parse(executeToolSearch({ query: "playwright screenshot", limit: 10 }, { sessionKey: "explicit-browser", toolCatalog }));
+  assert.ok(browser.newlyUnlocked.includes("browser_evaluate"));
+
+  clearUnlockedToolsForSession?.("explicit-artifact");
+  const artifact = JSON.parse(executeToolSearch({ query: "create artifact attachment", limit: 10 }, { sessionKey: "explicit-artifact", toolCatalog }));
+  assert.ok(artifact.newlyUnlocked.includes("create_artifact"));
+});

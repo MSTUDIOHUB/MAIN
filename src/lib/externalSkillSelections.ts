@@ -1,4 +1,6 @@
-export type ExternalSkillMode = "auto" | "manual" | "disabled";
+import type { SkillInvocationMode } from "./appTypes";
+
+export type ExternalSkillMode = SkillInvocationMode;
 
 /** A reference to the native-discovered entry, never a copy of its content. */
 export interface ExternalSkillSelection {

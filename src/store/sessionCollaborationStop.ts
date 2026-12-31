@@ -1,5 +1,5 @@
 import { logCollaboration } from "../lib/sessionCollaborationLog";
-import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime/checkpoint";
 import { pendingSessionWork, type SessionAssignment, type SessionCollaboration } from "../lib/sessionCollaboration";
 import { resolveSessionRuntimeKey } from "../lib/sessionTypes";
 import { sameSessionRun } from "./managedSessionControl";
