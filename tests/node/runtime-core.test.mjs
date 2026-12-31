@@ -5294,3 +5294,43 @@ test("adopted outcomes follow actual fresh checks through correction and replay,
   assert.equal(ready(state), true);
   assert.equal(summary(state, "zh").level, "passed");
 });
+
+test("withSubmitSessionAppendOwner enforces caller ownership and runSubmitRuntime preserves appendCheckpointEvent alongside persistSessionRecord", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { withSubmitSessionAppendOwner } = createTsModuleLoader()("src/store/persistSubmitRuntimeProjection.ts");
+  let ownerCurrent = true;
+  let seenIsCurrent = null;
+  const wrapped = withSubmitSessionAppendOwner(
+    async (_ws, _sid, _input, options) => {
+      seenIsCurrent = options?.isCurrent?.();
+      return { fallbackRequired: false, storageRevision: 2 };
+    },
+    () => ownerCurrent,
+  );
+  await wrapped("/repo", 1, { turnId: "t", expectedSessionRevision: 1, expectedCheckpointRevision: 1, event: {}, updatedAtMs: 1 }, { isCurrent: () => true });
+  assert.equal(seenIsCurrent, true);
+  ownerCurrent = false;
+  await wrapped("/repo", 1, { turnId: "t", expectedSessionRevision: 1, expectedCheckpointRevision: 1, event: {}, updatedAtMs: 2 }, { isCurrent: () => true });
+  assert.equal(seenIsCurrent, false);
+
+  let receivedAppend = null;
+  const customAppend = async () => ({ fallbackRequired: false, storageRevision: 3 });
+  const runnerLoader = createTsModuleLoader({
+    "../../lib/ipc": { appendProjectSessionCheckpointEvent: async () => ({ fallbackRequired: true, storageRevision: 1 }), saveProjectSession: async () => ({}), knowledgeListBases: async () => [], knowledgeSearch: async () => [] },
+    "./runtime/executeRunner": { runSubmitRuntimeV2Execute: async (args) => { receivedAppend = args.appendCheckpointEvent; return { disposition: "projected" }; } },
+    "./runtime/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
+  });
+  await runnerLoader("src/store/submitRuntimeRunner.ts").runSubmitRuntime({
+    get: () => ({ config: { activeProfile: "local" }, conversationTurns: [{ id: "t1", runtimeEngineVersion: "v2" }] }),
+    set: () => {},
+    context: { turnId: "t1", runWorkspace: "/repo", runtimeRunIntent: "execute", effectiveRunIntent: "execute", abortCtrl: new AbortController(), turnInputContextSignals: { attachedFilePaths: [] } },
+    sanitizeTaskBlocksForPersist: (b) => b,
+    buildSessionRuntimeSnapshot: () => ({}),
+    getSessionRevisionToken: () => ({}),
+    publishOwnerScopedRuntimeProjection: () => ({ published: true }),
+    logStoreEvent: () => {},
+    persistSessionRecord: async () => ({}),
+    appendCheckpointEvent: customAppend,
+  });
+  assert.equal(receivedAppend, customAppend);
+});

@@ -1119,3 +1119,50 @@ test('isolated test output_mismatch reports exact stdout diff and inherited retr
     f.restore();
   }
 });
+
+test('validating phase suppresses Shell result only noise for read-only probes, failed scripts, and repeated non-validators', async () => {
+  const f = fixture({});
+  try {
+    await f.execute({ id: 'new', name: 'write_file', arguments: { path: 'src/spec.json', content: '{}' } });
+    f.append({ type: 'phase.changed', run: f.run, phase: 'validating', reason: 'mutation_committed' });
+
+    // Read-only probe in validating phase emits no boilerplate.
+    f.action({ name: 'run_command', arguments: { command: 'ls -la', cwd: '.', description: 'List files.' } });
+    const lsOut = await f.execute((await f.request()).toolCalls[0]);
+    assert.doesNotMatch(lsOut.modelContent, /Shell result only/);
+
+    // Failed non-validator script emits no validation boilerplate.
+    const prevRun = f.runShell;
+    f.action({ name: 'run_command', arguments: { command: 'python3 asset_tool.py', cwd: '.', description: 'Run asset tool.' } });
+    const cmdEvidence = loadTs('src/store/runtime/executionCommandEvidence.ts');
+    const ports = { context: { turnId: 'turn' }, get: () => ({ runtimeV2Checkpoints: { turn: runtime.createRuntimeV2Checkpoint({ aggregate: f.aggregate(), revision: f.aggregate().nextSequence, updatedAt: 10 }) } }) };
+    const failedFeedback = cmdEvidence.commandFeedback(
+      ports,
+      { kind: 'execute_tool', phase: 'validating', payload: { toolName: 'run_command', arguments: { command: 'python3 asset_tool.py' } } },
+      { type: 'tool.completed', status: 'failed', failureReasonCode: 'command_exit_nonzero', evidence: [] },
+      { exitCode: 4, stderr: 'boom' },
+    );
+    assert.equal(failedFeedback, '');
+
+    // First succeeded non-validator script emits once; second in same boundary is deduplicated.
+    f.action({ name: 'run_command', arguments: { command: 'python3 asset_tool_a.py', cwd: '.', description: 'First asset script.' } });
+    const firstOk = await f.execute((await f.request()).toolCalls[0]);
+    assert.match(firstOk.modelContent, /Shell result only \(unbounded_command_segment\)/);
+
+    f.action({ name: 'run_command', arguments: { command: 'python3 asset_tool_b.py', cwd: '.', description: 'Second asset script.' } });
+    const secondOk = await f.execute((await f.request()).toolCalls[0]);
+    assert.doesNotMatch(secondOk.modelContent, /Shell result only/);
+
+    // Explicit criterion_ids still surfaces feedback even after deduplication.
+    const linkedFeedback = cmdEvidence.commandFeedback(
+      ports,
+      { kind: 'execute_tool', phase: 'validating', payload: { toolName: 'run_command', arguments: { command: 'python3 asset_tool_c.py', criterion_ids: ['direct-outcome-1'] } } },
+      { type: 'tool.completed', status: 'succeeded', evidence: [] },
+      { exitCode: 0, stdout: 'ok' },
+    );
+    assert.match(linkedFeedback, /Shell result only \(unbounded_command_segment\)/);
+    void prevRun;
+  } finally {
+    f.restore();
+  }
+});

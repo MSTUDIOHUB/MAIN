@@ -279,37 +279,52 @@ export function executeToolSearch(
   };
 
   let bestCoverage = 0;
+  const nonAsciiRe = /[^\x00-\x7f]/;
   const matches = searchable
     .map((def) => {
       const { name, nameSegments, desc, descTokens, extraKeywordList, extraKeywordTokens } = docs.get(def)!;
       let score = 0;
       let hasExactOrMcpMatch = false;
+      let hasNameOrKeywordMatch = false;
       let specificMatchedCount = 0;
       for (const token of tokens) {
         const weight = idfWeight(token);
+        const isNonAscii = nonAsciiRe.test(token);
         let matchedThisToken = false;
         if (name === token) {
           score += 100;
           hasExactOrMcpMatch = true;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
         } else if (nameSegments.has(token)) {
           score += 40 * weight;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
         } else if (token.length >= 3 && name.includes(token)) {
           score += 20 * weight;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
         }
         if (extraKeywordTokens.has(token)) {
           score += 30 * weight;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
-        } else if (token.length >= 2 && extraKeywordList.some((kw) => kw.includes(token))) {
+        } else if (
+          token.length >= 2 &&
+          extraKeywordList.some((kw) =>
+            isNonAscii
+              ? kw.includes(token)
+              : token.length >= 4 && tokenizeText(kw).has(token),
+          )
+        ) {
           score += 25 * weight;
+          hasNameOrKeywordMatch = true;
           matchedThisToken = true;
         }
         if (descTokens.has(token)) {
           score += 12 * weight;
           matchedThisToken = true;
-        } else if (token.length >= 3 && desc.includes(token)) {
+        } else if (isNonAscii && token.length >= 2 && desc.includes(token)) {
           score += 8 * weight;
           matchedThisToken = true;
         }
@@ -318,20 +333,33 @@ export function executeToolSearch(
           if (entry.status === "resolved" && entry.entry.source === "mcp") {
             score += 50;
             hasExactOrMcpMatch = true;
+            hasNameOrKeywordMatch = true;
             matchedThisToken = true;
           }
         }
         if (matchedThisToken && isSpecificToken(token)) specificMatchedCount += 1;
       }
-      if (tokens.length >= 2 && !hasExactOrMcpMatch && specificMatchedCount === 0) {
+      if (MAIN_CONTROL_TOOLS.has(name) && !hasNameOrKeywordMatch) {
+        score = 0;
+      } else if (tokens.length >= 2 && !hasExactOrMcpMatch && !hasNameOrKeywordMatch && specificMatchedCount < 2) {
+        score = 0;
+      } else if (tokens.length >= 2 && !hasExactOrMcpMatch && specificMatchedCount === 0) {
         score = 0;
       }
       bestCoverage = Math.max(bestCoverage, specificMatchedCount);
-      return { def, score, specificMatchedCount, hasExactOrMcpMatch };
+      return { def, score, specificMatchedCount, hasExactOrMcpMatch, hasNameOrKeywordMatch };
     });
   const scored = matches
-    .filter(item => item.score > 0 && (terms.length !== 1 || tokens.length === 1 ||
-      item.hasExactOrMcpMatch || item.specificMatchedCount === bestCoverage))
+    .filter(item => {
+      if (item.score <= 0) return false;
+      if (terms.length === 1 && tokens.length > 1 && !item.hasExactOrMcpMatch && item.specificMatchedCount !== bestCoverage) {
+        return false;
+      }
+      if (tokens.length >= 2 && bestCoverage >= 2 && !item.hasExactOrMcpMatch && !item.hasNameOrKeywordMatch) {
+        return item.specificMatchedCount >= bestCoverage - 1 && item.score >= 15;
+      }
+      return true;
+    })
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
@@ -343,6 +371,7 @@ export function executeToolSearch(
   const alreadyAvailable = matchedNames.filter(isAlreadyAvailable);
   const newlyUnlocked = unlockToolsForSession(options.sessionKey, matchedNames.filter((name) => !advertised?.has(name)));
   const unlockedDefs = advertised ? matchedDefs.filter((def) => newlyUnlocked.includes(def.function.name)) : matchedDefs;
+  const imageViewQuery = /\b(?:image|png|jpg|jpeg|webp|picture|photo|screenshot)\b|图片|查看图|看图/i.test(rawQuery);
 
   return JSON.stringify(
     {
@@ -352,6 +381,8 @@ export function executeToolSearch(
       ...(options.readOnlyMode === true && matchedCount === 0 ? {
         readOnlyMode: true,
         note: "This turn is read-only; workspace write and shell execution tools are disabled.",
+      } : imageViewQuery && matchedCount === 0 ? {
+        note: "No standalone image-viewer tool is needed; generated images from commands are automatically surfaced when captured, or use browser_evaluate for interactive visual checks.",
       } : {}),
       ...(cliMatches ? { unityCli: cliMatches } : {}),
       newlyUnlocked,

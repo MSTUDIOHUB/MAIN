@@ -170,3 +170,27 @@ test("actual requests compare settled prefixes but reset on new evidence", async
   active.progress++;
   assert.equal((await request([thought(long), tool], active)).result.toolCalls.length, 1);
 });
+
+test("paragraph-level repetition detects non-adjacent substantial loops without false-positiving on distinct items", () => {
+  const guard = createGuard(scope());
+  const repeatedPara = "I should check whether the CLI binary path under /opt/homebrew/bin/codex supports the feature flag --disable skill_search by inspecting cli_media.py lines 100 to 220 and comparing it with forge_doctor.py before rerunning master_still.py generate with the knight specification JSON file and checking the exit status carefully. ".trim();
+  assert.ok(repeatedPara.length >= 300);
+  const loopedText = [
+    "1. " + repeatedPara,
+    "Brief intermediate check of option A that differs completely.",
+    "2. " + repeatedPara,
+    "Another brief note about directory structure and environment variables.",
+    "3. " + repeatedPara,
+    Array.from({ length: 40 }, (_, i) => `Trailing distinct note number ${i} verifying step ${i + 1}.`).join(" "),
+  ].join("\n\n");
+  assert.equal(guard.inspect(loopedText), "within_request");
+
+  const distinctGuard = createGuard(scope());
+  const distinctText = [
+    "1. " + repeatedPara.replace("knight", "knight-v1"),
+    "2. " + repeatedPara.replace("knight", "mage-v1"),
+    "3. " + repeatedPara.replace("knight", "rogue-v1"),
+    Array.from({ length: 40 }, (_, i) => `Extra distinct observation ${i} covering case ${i + 1}.`).join(" "),
+  ].join("\n\n");
+  assert.equal(distinctGuard.inspect(distinctText), undefined);
+});

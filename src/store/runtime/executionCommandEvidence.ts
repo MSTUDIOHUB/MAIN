@@ -1,6 +1,6 @@
 import type { RuntimeV2Command, RuntimeV2EventDraft, RuntimeV2ExecutionValidationAuthority } from "../../lib/runtime";
 import { inspectCommandOutput } from "../../lib/runtime/commandObservation";
-import { isSocketInspection } from "../../lib/repetitionGuard";
+import { isReadOnlyShellInspectionToolCall, isSocketInspection } from "../../lib/repetitionGuard";
 import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime/validationReceipt";
 import { analyzeValidationCommand, commandContainsFiniteValidator } from "../../lib/validationContract";
 import { aggregateForCurrentTurn } from "./executionAggregate";
@@ -58,12 +58,33 @@ export function commandFeedback(ports: RuntimeV2ExecutionPortsInput, command: Ru
       receipt.failureReasonCode === "command_exit_nonzero" && native && noExitDiagnostic(native)) {
     return "The process exited without diagnostic output. Interpret the exit code using this command's semantics. If the observation is still needed, use an independent check.";
   }
-  const text = String((command.payload.arguments as Record<string, unknown>)?.command || "");
+  const args = command.payload.arguments as Record<string, unknown> | undefined;
+  const text = String(args?.command || "");
   const analysis = analyzeValidationCommand(text);
   const reason = analysis.rejectionReason;
   if (!reason) return "";
   const state = aggregateForCurrentTurn(ports);
-  return command.phase === "validating" || reason === "inline_check_unscoped" ||
-    state && latestRuntimeV2WorkspaceChange(state) && commandContainsFiniteValidator(text)
-    ? "Shell result only (" + reason + "). " + validationCommandFixHint(reason, analysis) : "";
+  const hasValidator = commandContainsFiniteValidator(text);
+  const hasCriterionIds = Array.isArray(args?.criterion_ids) && args.criterion_ids.length > 0;
+  const isStructuralRejection = reason === "pipeline_exit_status_ambiguous" || reason === "non_fail_fast_connector";
+  const shouldReport =
+    reason === "inline_check_unscoped" ||
+    hasValidator ||
+    hasCriterionIds ||
+    (command.phase === "validating" && isStructuralRejection);
+  if (!shouldReport) {
+    if (command.phase !== "validating") return "";
+    if (receipt.type === "tool.completed" && receipt.status !== "succeeded") return "";
+    if (args && isReadOnlyShellInspectionToolCall("run_command", args)) return "";
+    const boundarySeq = state ? (latestRuntimeV2WorkspaceChange(state)?.sequence ?? -1) : -1;
+    const prefix = `Shell result only (${reason})`;
+    const alreadyNotified = Boolean(state?.events.some((event) =>
+      event.type === "tool.completed" &&
+      event.sequence > boundarySeq &&
+      typeof event.modelContent === "string" &&
+      event.modelContent.includes(prefix),
+    ));
+    if (alreadyNotified) return "";
+  }
+  return "Shell result only (" + reason + "). " + validationCommandFixHint(reason, analysis);
 }

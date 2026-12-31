@@ -455,7 +455,13 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const ordered = questions?.initiallyRequired && !input.discovery
     ? [...selected.filter(t => t.function.name === ASK_USER_QUESTIONS), ...selected.filter(t => t.function.name !== ASK_USER_QUESTIONS)]
     : selected;
-  return ordered.map((definition) => {
+  const visibleTools = attachment && !input.discovery &&
+      !executeCandidates.some(
+        (tool) => tool.function.name !== TOOL_SEARCH_TOOL_NAME && !ordered.includes(tool),
+      )
+    ? ordered.filter((tool) => tool.function.name !== TOOL_SEARCH_TOOL_NAME)
+    : ordered;
+  return visibleTools.map((definition) => {
     if (outcomes.length && ["run_command", "browser_evaluate", "computer_use"].includes(definition.function.name)) {
       const { parameters } = definition.function;
       definition = { ...definition, function: { ...definition.function, parameters: {

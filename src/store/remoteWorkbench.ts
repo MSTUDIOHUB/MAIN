@@ -17,6 +17,7 @@ import type { RemoteEngineManualPreset, RemoteWorkspaceCapability, RemoteSession
 import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { subagentStatusLabel } from "../lib/subagentPresentation";
 import { GLOBAL_CHAT_KEY, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
+import { loadSkillPickerCandidates } from "../lib/skillPicker";
 import { remoteCapabilities, isRemoteWorkspaceAllowed } from "./remoteAccess";
 import { readRemoteHistoryState, readRemoteSessionState, readRemoteTranscript } from "./remoteSessionHost";
 import { useAppStore, type AppState } from "./useAppStore";
@@ -39,7 +40,7 @@ export function checkWorkbenchAccess(workspace: string, action: RemoteWorkbenchA
     case "engineManual":
       if (!readRemoteEngineManual(workspace)) throw new Error("当前工作区不支持引擎 API");
       return requireGrant("library");
-    case "skills": case "knowledge": return requireGrant("library");
+    case "skills": case "skillPicker": case "knowledge": return requireGrant("library");
     case "settings": if (action.language) requireGrant("library"); return;
     case "history": case "message": case "agents": return;
     default: throw new Error("不支持的工作台操作");
@@ -308,6 +309,24 @@ export async function runRemoteWorkbench(
         statusLabel: subagentStatusLabel(a.status, state.config.language === "en" ? "en" : "zh"),
         ...(isSubagentActiveStatus(a.status) && a.progress?.title ? { progress: a.progress.title } : {}),
         summary: a.summary || a.error || "", active: isSubagentActiveStatus(a.status),
+      })) };
+    }
+    case "skillPicker": {
+      guard("library");
+      const { skills, externalSkillSelections, externalSkillSources } = useAppStore.getState();
+      const candidates = await loadSkillPickerCandidates({
+        workspace: workspace === GLOBAL_CHAT_KEY ? "" : workspace,
+        skills: skills.filter(s => !s.workspaceScope || s.workspaceScope === workspace),
+        externalSkillSelections, externalSkillSources,
+      }).catch(() => { throw new Error("无法加载技能，请重试"); });
+      guard("library");
+      const current = useAppStore.getState();
+      if (skills !== current.skills || externalSkillSelections !== current.externalSkillSelections ||
+          externalSkillSources !== current.externalSkillSources) throw new Error("技能设置已变化，请重新选择");
+      // Only display metadata and the same opaque reference used by the desktop draft.
+      return { kind: "skillPicker", entries: candidates.map(({ reference, name, description, sourceLabel, packageName, manualOnly }) => ({
+        reference, name, description: description.slice(0, 256), sourceLabel, manualOnly,
+        ...(packageName ? { packageName } : {}),
       })) };
     }
     case "skills": {

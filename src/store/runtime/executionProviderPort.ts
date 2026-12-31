@@ -217,6 +217,11 @@ export function createRuntimeV2ProviderPort(
               requestedToolNames: [],
               allowedToolNames,
             });
+            const isReasoningTimeout = result.retry?.reason === "reasoning_only_timeout" ||
+              /reasoning_only_timeout/.test(truncated.message);
+            const feedback = isReasoningTimeout
+              ? `${protocolError.message} Keep your next thought brief and submit one focused, minimal tool call (a single diagnostic check or targeted edit) instead of re-deriving the entire solution.`
+              : protocolError.message;
             appendRuntimeV2ProviderFeedbackHistory(input.live, {
               // A length-truncated draft is not a conclusion and often
               // contains a long unfinished analysis. Keep only the causal
@@ -224,7 +229,7 @@ export function createRuntimeV2ProviderPort(
               visibleText: "",
               code: "output_truncated",
               // The next request owns its tool list and action requirements.
-              feedback: protocolError.message,
+              feedback,
             });
             throw protocolError;
           }

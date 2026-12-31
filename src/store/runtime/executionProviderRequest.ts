@@ -11,7 +11,8 @@ import { canSuggestManagedBrowser } from "./executionAuthorizationContext";
 import { executionReadPressure } from "../../lib/runtime/executionReadPressure";
 import { executionDeliveryProgress } from "../../lib/runtime/executionDeliveryProgress";
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
-import { adaptiveReasoningPolicy, createReasoningOnlyBudget } from "./adaptiveReasoning";
+import { hasExplicitExecutableSkill } from "../../lib/agentSkills";
+import { adaptiveReasoningPolicy, createReasoningOnlyBudget, stepDownLocalReasoningEffort } from "./adaptiveReasoning";
 import { claimReasoningRecovery, reasoningRepetitionScope } from "./executionReasoningRepetition";
 import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
 import { isRuntimeContextBudgetExceededError, RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
@@ -211,6 +212,12 @@ async function performRuntimeV2ProviderRequest(
         !projectFiniteValidationCommands(input.ports, aggregate).length));
   const canReportValidation = executing && (canConcludeWithProse || canReportPartial);
   const recovery = adaptiveReasoningPolicy(state.config, settings);
+  const truncationRecoveryOccurrence = recoveryPressure?.reason === "output_truncated"
+    ? Math.max(1, Number(recoveryPressure.occurrence) || 1)
+    : 0;
+  const recoveryEffort = truncationRecoveryOccurrence > 0 && recovery.enabled && recovery.manual
+    ? stepDownLocalReasoningEffort(recovery.effort, truncationRecoveryOccurrence)
+    : undefined;
   const delivery = executing && !readOnly && aggregate?.run?.identity &&
     isSameCanonicalRunIdentity(aggregate.run.identity, input.command.run) ? executionDeliveryProgress(aggregate) : null;
   const repetitionScope = delivery
@@ -274,12 +281,16 @@ async function performRuntimeV2ProviderRequest(
   const reasoningOnlyCharLimit = structuredActionRequired ? RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT
     : stalledReasoningCharLimit(recoveryPressure as RuntimeV2ProviderRecoveryPressure | null, maxOutputTokens,
         guardReasoningOnly && !recovery.manual && executing && !canReportValidation && !readOnly && reasoningRequest !== "off");
-  const requestSettings = reasoningRequest === settings.reasoningRequest
+  const requestSettings = reasoningRequest === settings.reasoningRequest && !recoveryEffort
     ? settings
     : {
         ...settings,
         reasoningRequest,
-        preserveAssistantReasoning: shellCorrection || measureActionCost ? settings.preserveAssistantReasoning : false,
+        ...(recoveryEffort ? { localReasoningEffort: recoveryEffort } : {}),
+        preserveAssistantReasoning:
+          reasoningRequest === settings.reasoningRequest || shellCorrection || measureActionCost
+            ? settings.preserveAssistantReasoning
+            : false,
       };
   const omitMaxTokens = !budget && !isLocalProfile(requestSettings);
   const decisionContextBase = {
@@ -287,6 +298,7 @@ async function performRuntimeV2ProviderRequest(
       (toolNames.has("browser_evaluate") || toolNames.has("tool_search")) && canSuggestManagedBrowser(input.ports),
     fullAccess: runtimeV2FullAccess(input.ports, input.command),
     globalChatRoot: input.ports.context.globalChatRoot,
+    hasExplicitScriptSkill: hasExplicitExecutableSkill(input.ports.context.skillCatalog),
     aggregate,
     preferredValidation,
     hasBaselineTopology: Boolean(input.ports.context.projectBaselineContext?.topology.length),
@@ -485,12 +497,13 @@ async function performRuntimeV2ProviderRequest(
   // Measure lane contention again after acquiring a slot. Queue time is
   // neither provider latency nor evidence of a private reasoning stall.
   const budgetForLane = (queued: boolean, deadline: () => number | undefined, retry = false,
-    effort = recovery.effort, recoveryLimitMs?: number) =>
+    effort = requestSettings.localReasoningEffort ?? recovery.effort, recoveryLimitMs?: number) =>
     guardReasoningOnly && reasoningRequest !== "off" ? createReasoningOnlyBudget(() => ({
       readPressure: measureActionCost || recovery.manual ? repeatedReads : null,
       deliveryModelMs: delivery?.modelMs,
       isLocal: isLocalProfile(requestSettings),
       effort, reserveRetry: (recovery.manual || preserveReasoningOnRepairTimeout) && !retry,
+      ...(truncationRecoveryOccurrence > 0 ? { truncationRecoveryOccurrence } : {}),
       activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config) + Number(queued)),
       estimatedInputTokens, contextLimit: budget?.contextLimit,
       outputBudgetTokens: budget?.outputBudget ? maxOutputTokens : undefined,
@@ -712,7 +725,11 @@ async function performRuntimeV2ProviderRequest(
         effectiveToolChoice, visualOptions: visualContext.options, timeoutMs: remainingDeadlineMs(),
         repetitionScope,
         ...((recovery.manual || keepThinkingOnThisRetry) && guardReasoningOnly ? {
-          ...(recovery.manual ? { retryEffort: recovery.retryEffort } : {}),
+          ...(recovery.manual ? {
+            retryEffort: truncationRecoveryOccurrence > 0
+              ? stepDownLocalReasoningEffort(requestSettings.localReasoningEffort ?? recovery.effort, 1)
+              : recovery.retryEffort,
+          } : {}),
           retryReasoningBudget: (effort) => budgetForLane(false, remainingDeadlineMs, true, effort, recoveryLimitMs),
         } : {}),
         reasoningOnlyCharLimit, actionOnlyCharLimit, omitMaxTokens,

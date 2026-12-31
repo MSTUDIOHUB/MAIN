@@ -738,6 +738,36 @@ test("Shift+Tab toggles plan intent mode in the MAIN composer", async ({ page })
 
 
 
+for (const [label, mode, intent] of [["对话", "chat", "respond"], ["执行", "execute", "execute"]]) {
+  test("desktop + mode enters workspace admission for one message only · " + mode, async ({ page }) => {
+    await page.goto("/?e2eScenario=composer-main-shortcuts");
+    const input = page.getByTestId("composer-textarea");
+    const text = "检查项目配置";
+    await input.fill(text);
+    const selectMode = async (name: string) => {
+      await page.getByTitle("附加文件", { exact: true }).click();
+      const menu = page.getByTestId("composer-add-menu");
+      await menu.getByRole("button", { name: "任务模式" }).click();
+      await menu.getByRole("button", { name, exact: true }).click();
+    };
+    const chip = page.getByTestId("composer-mode-chip-" + mode);
+    await selectMode(label);
+    await expect(chip).toHaveText(label);
+    await selectMode("自动");
+    await expect(chip).toHaveCount(0);
+    await selectMode(label);
+    await expect(input).toHaveValue(text);
+    await page.evaluate(() => (window as any).__CODELY_E2E__.setComposerRuntimeState({ isGenerating: true, agentStatus: "running" }));
+    await page.getByTestId("composer-queue-button").click();
+    await expect.poll(() => page.evaluate(prompt => {
+      const sessions = (window as any).__WORKSPACE_ADMISSION_E2E__.savedSessions;
+      const entries = sessions.flatMap((s: any) => s.runtimeSnapshot?.workspaceTurnQueue?.entries ?? []);
+      return entries.find((e: any) => e.instruction.payload.text === prompt)?.instruction.payload.dispatchHints;
+    }, text)).toMatchObject({ explicitIntent: intent });
+    await expect(chip).toHaveCount(0);
+  });
+}
+
 test("locked Plan intent remains exact while its durable Turn waits in FIFO", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-main-shortcuts");
 

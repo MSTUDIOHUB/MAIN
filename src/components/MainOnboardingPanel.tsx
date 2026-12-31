@@ -76,7 +76,7 @@ export default function MainOnboardingPanel({
           {
             label: "Context",
             title: "@ Reference files",
-            description: "Type @ to reference project files. Use + to attach files from outside the project.",
+            description: "Type @ to reference project files. Choose + → Attach files to add files from your computer.",
           },
           {
             label: "Knowledge",
@@ -86,7 +86,7 @@ export default function MainOnboardingPanel({
           {
             label: "Skills",
             title: "$ Skill shortcuts",
-            description: "Type $ to search Skills currently added and enabled in MAIN. Use ↑↓ to choose, Enter / Tab to insert, and Esc to close. Skills from disabled sources are excluded.",
+            description: "Type $ to search Skills currently added and enabled in MAIN. You can also open + → Choose a Skill. Use ↑↓ to choose, Enter / Tab to insert, and Esc to close. Skills from disabled sources are excluded.",
           },
           {
             label: "Workflow",
@@ -113,7 +113,7 @@ export default function MainOnboardingPanel({
           {
             label: "上下文",
             title: "@ 引用文件",
-            description: "输入 @ 可引用项目中的文件。点击 + 可以附加项目外的文件。",
+            description: "输入 @ 可引用项目中的文件。点击「＋ → 添加附件」可添加电脑上的文件。",
           },
           {
             label: "知识库",
@@ -123,7 +123,7 @@ export default function MainOnboardingPanel({
           {
             label: "技能",
             title: "$ 技能快捷菜单",
-            description: "输入 $ 搜索当前已添加且启用的技能。↑↓ 选择，Enter / Tab 插入，Esc 关闭。已关闭来源的技能不会出现在菜单中。",
+            description: "输入 $ 搜索当前已添加且启用的技能，也可点击「＋ → 选择技能」。↑↓ 选择，Enter / Tab 插入，Esc 关闭。已关闭来源的技能不会出现在菜单中。",
           },
           {
             label: "工作流",

@@ -718,3 +718,37 @@ test("blocked or failed update_tasks never cancels independent sibling file writ
   const [secondWrite] = runtime.decideNextCommands(g.aggregate);
   assert.equal(interruption(g.aggregate, secondWrite)?.reasonCode, "provider_batch_predecessor_failed");
 });
+
+test("missing read_file target does not block unrelated sibling run_command or emit repeated_action on first miss", () => {
+  const { runtimeV2SequentialShellBatchInterruption: interruption } = loadTs("src/store/runtime/executionSequentialShellBatch.ts");
+  const { decideRuntimeV2SemanticFailureRecovery } = loadTs("src/lib/runtime/controllerRecovery.ts");
+  const batch = [
+    { id: "r-missing", name: "read_file", arguments: { path: "art/knight/pad.json" } },
+    { id: "cmd-unrelated", name: "run_command", arguments: { command: "python3 master_still.py --spec art/mage.json" } },
+    { id: "cmd-dependent", name: "run_command", arguments: { command: "python3 inspect.py art/knight/pad.json" } },
+  ];
+  const f = ledger(batch);
+  const [readCmd] = runtime.decideNextCommands(f.aggregate);
+  f.apply("command.scheduled", { run: f.run, command: readCmd });
+  const missEvent = {
+    run: f.run, idempotencyKey: readCmd.idempotencyKey, status: "failed",
+    failureKind: "target_invalid", failureReasonCode: "target_not_found", evidence: [],
+  };
+  f.apply("tool.completed", missEvent);
+  const recordedMiss = f.aggregate.events.at(-1);
+  // First-time missing read-only target returns null (no repeated_action or budget drain).
+  assert.equal(
+    decideRuntimeV2SemanticFailureRecovery({ aggregate: f.aggregate, command: readCmd, event: recordedMiss }),
+    null,
+  );
+  // Unrelated sibling run_command proceeds.
+  const [unrelatedCmd] = runtime.decideNextCommands(f.aggregate);
+  assert.equal(unrelatedCmd.payload.toolCallId, "cmd-unrelated");
+  assert.equal(interruption(f.aggregate, unrelatedCmd), null);
+  f.apply("command.scheduled", { run: f.run, command: unrelatedCmd });
+  f.apply("tool.completed", { run: f.run, idempotencyKey: unrelatedCmd.idempotencyKey, status: "succeeded", evidence: [] });
+  // Sibling run_command referencing the missing path remains blocked.
+  const [dependentCmd] = runtime.decideNextCommands(f.aggregate);
+  assert.equal(dependentCmd.payload.toolCallId, "cmd-dependent");
+  assert.equal(interruption(f.aggregate, dependentCmd)?.reasonCode, "provider_batch_predecessor_failed");
+});

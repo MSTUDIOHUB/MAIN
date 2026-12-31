@@ -3,8 +3,8 @@ import { duringDevelopmentRun } from "../lib/developmentRunActivity";
 import { isCanvasFileReference, isCanvasFileReferenceForWorkspace } from "../lib/canvasFileReference";
 import { computeContextBudgets } from "../lib/contextTrim";
 import { isPlanInterviewMode, parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
-import { getChatTempRoot, saveProjectSession } from "../lib/ipc";
-import { withSubmitSessionPersistenceOwner } from "./persistSubmitRuntimeProjection";
+import { appendProjectSessionCheckpointEvent, getChatTempRoot, saveProjectSession } from "../lib/ipc";
+import { withSubmitSessionAppendOwner, withSubmitSessionPersistenceOwner } from "./persistSubmitRuntimeProjection";
 import {
   getHarnessActionRunId,
   isExactHarnessRunGeneration,
@@ -2332,6 +2332,10 @@ export async function runSubmitAsyncWorkflowRun<
     logStoreEvent: input.logStoreEvent,
     persistSessionRecord: withSubmitSessionPersistenceOwner(
       saveProjectSession,
+      () => input.hasSessionRuntimeOwnership(initialRuntimeOwnerToken),
+    ),
+    appendCheckpointEvent: withSubmitSessionAppendOwner(
+      appendProjectSessionCheckpointEvent,
       () => input.hasSessionRuntimeOwnership(initialRuntimeOwnerToken),
     ),
   } satisfies RunSubmitRuntimeInput);

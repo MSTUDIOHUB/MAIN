@@ -87,6 +87,7 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly approvedPlan: ReturnType<typeof recordApprovedPlanContext>;
   readonly fullAccess?: boolean;
   readonly globalChatRoot?: string;
+  readonly hasExplicitScriptSkill?: boolean;
   readonly editorInstruction: string;
   readonly editorDiagnosticRepair: boolean;
   readonly projectValidationReceipt: string;
@@ -428,7 +429,9 @@ export function prepareRuntimeV2DecisionInstruction(
       attachment && toolNames.has("create_artifact")
         ? runtimeV2CommandTaskReadyForConclusion(aggregate)
           ? "Verified conversation attachment available. Refer to it by filename. Mention any code-drawn image is rendered locally without an image model. Finish when all requested outputs are attached."
-          : "Deliver the attachment using create_artifact. No project writes, shell or Python. Read Skill references via load_skill(skill_id, resource). For pixel art send one static PixelSpec JSON string in content and a .png name. Omit optional fields unless needed. Correct errors from the renderer. A text block alone cannot deliver a file."
+          : input.hasExplicitScriptSkill
+            ? "Deliver a conversation attachment with create_artifact only if it satisfies the request and the selected Skill's rules. No project writes, shell or Python are available in this turn. Read Skill references via load_skill(skill_id, resource). If the selected Skill requires running local scripts or an external generator unavailable here, report the missing capability honestly or ask before falling back to code-drawn PixelSpec."
+            : "Deliver the attachment using create_artifact. No project writes, shell or Python. Read Skill references via load_skill(skill_id, resource). For pixel art send one static PixelSpec JSON string in content and a .png name. Omit optional fields unless needed. Correct errors from the renderer. A text block alone cannot deliver a file."
         : "",
       input.fullAccess && !attachment ? [
         input.globalChatRoot

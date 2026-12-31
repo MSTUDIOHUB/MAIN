@@ -58,6 +58,9 @@ async function seedPicker(page: Page, theme = "dark", empty = false) {
         return empty ? [] : [...docs, personal(workspace === workspaceB ? "workspace-b-only" : "workspace-a-only")];
       }
       if (command === "glob_search") return [];
+      if (command === "list_directory") return [{ name: "review.ts", is_dir: false }];
+      if (command === "knowledge_list_bases") return [{ id: "base", name: "评审规范", sourceCount: 1, indexStatus: "ready", indexRevision: "r1" }];
+      if (command === "knowledge_list_sources") return [];
       if (command === "read_file") throw new Error("ENOENT");
       if (command === "get_git_status") return { isRepo: false, gitAvailable: true, clean: true };
       if (command === "main_update_status") return { status: "idle" };
@@ -71,6 +74,52 @@ async function seedPicker(page: Page, theme = "dark", empty = false) {
   await page.goto("/");
   await expect(page.getByTestId("composer-textarea")).toBeVisible();
 }
+
+test("desktop + opens the shared actions and adds skills, files, sources and modes without editing the draft", async ({ page }) => {
+  await seedPicker(page);
+  const input = page.getByTestId("composer-textarea");
+  const add = page.getByTitle("附加文件", { exact: true });
+  const menu = page.getByTestId("composer-add-menu");
+  const choose = async (name: string) => {
+    await add.click();
+    await menu.getByRole("button", { name, exact: true }).click();
+  };
+  await input.fill("保留原文");
+  await add.click();
+  await expect(menu.getByRole("button")).toHaveCount(5);
+  if (process.env.MAIN_WEB_SCREENSHOTS) await page.screenshot({ path: process.env.MAIN_WEB_SCREENSHOTS + "/desktop-add.png" });
+  await add.press("ArrowDown");
+  await expect(menu.getByRole("button", { name: "添加附件" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await choose("选择技能");
+  const search = page.getByRole("searchbox", { name: "搜索技能" });
+  await expect(search).toBeFocused();
+  await search.fill("external-man");
+  await expect(page.getByTestId("skill-picker-menu").getByRole("option")).toHaveCount(1);
+  await search.press("Enter");
+  await expect(page.getByTestId("skill-selection-chip")).toHaveText("external-manual");
+  await expect(input).toHaveValue("保留原文");
+  await choose("引用项目文件");
+  await page.getByRole("searchbox", { name: "搜索项目文件" }).fill("rev");
+  await page.getByTestId("composer-shell").getByRole("button", { name: "review.ts" }).click();
+  await expect(page.getByTestId("composer-shell")).toContainText("review.ts");
+  await choose("引用知识库");
+  await page.getByRole("searchbox", { name: "搜索知识库" }).fill("评审");
+  await page.getByRole("checkbox", { name: "评审规范" }).check();
+  await page.getByRole("button", { name: "添加所选 (1)" }).click();
+  await expect(page.getByTestId("knowledge-selection-chips")).toContainText("评审规范");
+  await choose("任务模式");
+  await expect(menu.getByRole("button")).toHaveText(["自动", "对话", "计划", "执行"]);
+  await menu.getByRole("button", { name: "计划" }).click();
+  await expect(page.getByTestId("composer-mode-chip-plan")).toBeVisible();
+  await expect(input).toHaveValue("保留原文");
+  await choose("选择技能");
+  await search.press("Escape");
+  await expect(input).toHaveValue("保留原文");
+  await expect(page.getByTestId("skill-selection-chip")).toHaveText("external-manual");
+  expect(await page.evaluate(() => (window as any).__SKILL_PICKER_E2E__.sends)).toBe(0);
+});
 
 test("dollar opens only admitted auto and manual Skills, filters locally, and supports keyboard selection", async ({ page }) => {
   await seedPicker(page);

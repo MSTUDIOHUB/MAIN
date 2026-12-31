@@ -1,14 +1,20 @@
 import type { AgentMessage, ContentPart } from "./agentMessages";
 
 /**
- * Rough token estimate for mixed CJK/Latin text.
- * - English: ~4 chars per token
- * - Chinese: ~1.5 chars per token
- * - We use a conservative ~2.5 chars/token for mixed content.
- * - Overhead per message (~10 tokens for role, formatting, etc.)
+ * Rough token estimate for mixed CJK/Latin/code text.
+ * - CJK / full-width / kana / hangul / emoji (>= 0x2e80): ~1.5 chars/token (0.67 tokens/char)
+ * - ASCII / Latin / code / JSON (< 0x2e80): ~3.5 chars/token (0.285 tokens/char)
+ * Retains a conservative margin over typical BPE while avoiding large overestimation on English/JSON.
  */
 export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 2.5);
+  if (!text) return 0;
+  let wide = 0;
+  let narrow = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) >= 0x2e80) wide += 1;
+    else narrow += 1;
+  }
+  return Math.ceil(wide * 0.67 + narrow * 0.285);
 }
 
 export function estimateDraftTokens(text: string, imageCount: number): number {

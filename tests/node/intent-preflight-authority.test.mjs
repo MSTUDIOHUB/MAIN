@@ -960,3 +960,27 @@ test("implementation outcomes must quote the request or the investigation actual
   assert.deepEqual(budgets, [512, 1024]);
   assert.deepEqual(recovered.semantic.acceptanceChecks, [prior, current]);
 });
+
+test("buildIntentPreflightPrompt omits selectedSkillDescriptions when absent and includes matching descriptions when provided", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { buildIntentPreflightPrompt } = createTsModuleLoader()("src/lib/intentPreflight.ts");
+  const input = "Generate pixel hero sprites\n\n[$generate2dsprite](main-skill:s:7d3fb319)";
+  const base = { input, language: "en", mainModeKey: "main_mode", hasWorkspace: true };
+  const withoutDesc = JSON.parse(buildIntentPreflightPrompt(base).userPrompt);
+  assert.deepEqual(withoutDesc, {
+    currentRequest: "Generate pixel hero sprites",
+    selectedSkills: ["generate2dsprite"],
+  });
+  const longDesc = "Make sprites via route_media.py ".repeat(20);
+  const withDesc = JSON.parse(buildIntentPreflightPrompt({
+    ...base,
+    selectedSkillDescriptions: {
+      generate2dsprite: longDesc,
+      unrelatedSkill: "should be filtered out",
+    },
+  }).userPrompt);
+  assert.deepEqual(withDesc.selectedSkills, ["generate2dsprite"]);
+  assert.deepEqual(Object.keys(withDesc.selectedSkillDescriptions), ["generate2dsprite"]);
+  assert.equal(withDesc.selectedSkillDescriptions.generate2dsprite.length, 280);
+  assert.match(buildIntentPreflightPrompt(base).systemPrompt, /Do NOT choose answerFormat="artifact" when an explicitly selected Skill/);
+});

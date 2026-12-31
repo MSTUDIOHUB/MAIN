@@ -478,7 +478,8 @@ import {
 } from "./submitApprovedPlanExecution";
 import { runIntentPreflight } from "../lib/intentPreflight";
 import { runIntentFirstResponse, supportsOmlxFirstResponse } from "../lib/intentFirstResponse";
-import { hasExplicitSkillInvocation } from "../lib/agentSkills";
+import { hasExplicitSkillInvocation, loadSkillCatalog, resolveSkillId } from "../lib/agentSkills";
+import { decodeSkillDraft } from "../lib/skillMentions";
 import { scheduleRuntimeTask } from "../lib/runtimeScheduling";
 import { cancelSubagentRun } from "../lib/subagentControl";
 import {
@@ -16460,9 +16461,39 @@ const createAppState = (
                 preceding.runtimeOutcome.resultKind === "success")) &&
               resolveConversationTurnIntent(preceding) === "analyze"
               ? { turnId: preceding.id, request: preceding.userPrompt, findings } : undefined;
+            let selectedSkillDescriptions: Record<string, string> | undefined;
+            if (hasExplicitSkillInvocation(request.input)) {
+              try {
+                const snapshot = await loadSkillCatalog({
+                  workspace: request.hasWorkspace ? state.currentWorkspace : "",
+                  skills: [...state.skills],
+                  externalSkillSelections: state.externalSkillSelections,
+                  externalSkillSources: state.externalSkillSources,
+                  userPrompt: request.input,
+                });
+                const mentioned = decodeSkillDraft(request.input).skills;
+                const descriptions: Record<string, string> = {};
+                for (const skill of mentioned) {
+                  const resolvedId = resolveSkillId(snapshot, skill.reference);
+                  const entry = resolvedId
+                    ? snapshot.entries.find((candidate) => candidate.id === resolvedId)
+                    : snapshot.entries.find((candidate) => candidate.name.toLocaleLowerCase() === skill.name.toLocaleLowerCase());
+                  const desc = entry?.description?.trim();
+                  if (entry && desc) {
+                    descriptions[skill.name] = desc.slice(0, 280);
+                  }
+                }
+                if (Object.keys(descriptions).length > 0) {
+                  selectedSkillDescriptions = descriptions;
+                }
+              } catch {
+                // Non-fatal: preflight falls back to selected skill names only.
+              }
+            }
             const intakeRequest = {
               ...request,
               ...(hadFullAccess ? { fullAccess: true } : {}),
+              ...(selectedSkillDescriptions ? { selectedSkillDescriptions } : {}),
             };
             const intake = previousInvestigation
               ? { ...intakeRequest, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
@@ -18103,7 +18134,7 @@ export const useAppStore = create<AppState>()(
           experimentalOmlxFirstResponse: persistedConfig.experimentalOmlxFirstResponse === true,
           showLocalReasoningDetails: persistedConfig.showLocalReasoningDetails === true,
           adaptiveReasoningRecovery: persistedConfig.adaptiveReasoningRecovery !== false,
-          allowReasoningEffortFallback: persistedConfig.allowReasoningEffortFallback === true,
+          allowReasoningEffortFallback: persistedConfig.allowReasoningEffortFallback !== false,
           eventStreamMode: normalizeEventStreamMode(
             (persistedConfig as any).eventStreamMode,
             current.config.eventStreamMode,

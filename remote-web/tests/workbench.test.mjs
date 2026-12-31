@@ -580,7 +580,12 @@ test("a session, global chat and a new epoch have separate drafts and project co
   await expect(page.locator(".tool-strip").getByRole("button", { name: "文件", exact: true })).toHaveCount(0);
   await expect(page.getByTestId("workbench-surface-menu-button")).toHaveCount(0);
   await expect(page.locator(".sidebar").getByRole("img", { name: "MAIN" })).toBeVisible();
+  const add = page.getByRole("button", { name: "附加文件", exact: true });
+  await add.click();
   await expect(page.getByRole("button", { name: "添加图片" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "选择技能" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "引用项目文件" })).toHaveCount(0);
+  await add.click();
   await composer.fill("聊天草稿");
   await page.getByRole("button", { name: "知识库", exact: true }).click();
   await expect(page.locator(".tools-pane")).toContainText("项目规范");

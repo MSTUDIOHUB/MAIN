@@ -613,7 +613,9 @@ const HIGH_RISK_PATTERNS: Array<{ key: string; patterns: RegExp[] }> = [
   },
 ];
 
-export type MainIntentShortcut = Exclude<ResolvedUserIntent, "respond" | "discuss" | "execute">;
+// One-message choices include the + menu. Only entries in the command tables
+// below are slash shortcuts. New Chat choices use the canonical respond intent.
+export type MainIntentShortcut = Exclude<ResolvedUserIntent, "discuss">;
 
 export interface MainIntentShortcutItem {
   intent: MainIntentShortcut;
@@ -1340,7 +1342,7 @@ export function createPendingDecisionCopy(
   };
 }
 
-function isComposerSuggestibleIntent(intent: ResolvedUserIntent): intent is MainIntentShortcut {
+function isComposerSuggestibleIntent(intent: ResolvedUserIntent): intent is "plan" {
   return intent === "plan";
 }
 

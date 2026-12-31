@@ -1,5 +1,6 @@
 import type { RemoteTaskBlock } from "./protocol";
 import type { EngineManualPresetId } from "../engineManualDetails";
+import type { SkillPickerItem } from "../skillPickerInput";
 
 // Deliberately narrow wire DTOs. Do not expose IPC names, the Zustand store,
 // absolute attachment paths, credentials or executable Canvas tool arguments.
@@ -41,6 +42,7 @@ export type RemoteWorkbenchAction =
   | { kind: "agents"; stopId?: string; runId?: string; stopAll?: true; clearEnded?: true }
   | { kind: "canvas"; id?: string; edit?: { revision: number; name: string; nodes: RemoteNote[] } }
   | { kind: "skills"; toggleId?: string; enabled?: boolean }
+  | { kind: "skillPicker" }
   | { kind: "knowledge"; toggleId?: string; enabled?: boolean; create?: string; rebuildId?: string }
   | { kind: "settings"; language?: "zh" | "en" };
 
@@ -58,4 +60,5 @@ export type RemoteWorkbenchResult =
       status: string; statusLabel?: string; progress?: string; summary: string; active: boolean }[] }
   | { kind: "canvas"; boards: { id: string; name: string }[]; board?: { id: string; name: string; revision: number; nodes: RemoteNote[]; edges: { source: string; target: string }[] } }
   | { kind: "skills" | "knowledge"; entries: { id: string; name: string; description: string; enabled: boolean; indexRevision?: string }[] }
+  | { kind: "skillPicker"; entries: SkillPickerItem[] }
   | { kind: "settings"; entries: { name: string; value: string }[] };

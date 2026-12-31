@@ -15,14 +15,14 @@ const answer = { content: "Finished", semanticContent: "Finished", toolCalls: []
 const local = { provider: "OMLX", endpoint: "http://127.0.0.1:8000/v1", model: "fixture",
   toolProtocol: "native", reasoningMode: "on", reasoningEffort: "xhigh" };
 
-test("adaptive reasoning honors capability, explicit off and optional one-level fallback", () => {
+test("adaptive reasoning honors capability, explicit off and default one-level fallback", () => {
   for (const [effort, ms, lower] of [["auto", 60000], ["low", 45000], ["medium", 60000, "low"], ["high", 90000, "medium"], ["xhigh", 150000, "high"]]) {
     const config = { activeProfile: "local", local: { ...local, reasoningEffort: effort } };
     const settings = deriveStreamSettings(config);
     const policy = adaptiveReasoningPolicy(config, settings);
-    assert.deepEqual([policy.enabled, policy.manual, policy.retryEffort], [true, true, undefined]);
+    assert.deepEqual([policy.enabled, policy.manual, policy.retryEffort], [true, true, lower]);
     assert.equal(timeout({ isLocal: true, effort: policy.effort }), ms);
-    assert.equal(adaptiveReasoningPolicy({ ...config, allowReasoningEffortFallback: true }, settings).retryEffort, lower);
+    assert.equal(adaptiveReasoningPolicy({ ...config, allowReasoningEffortFallback: false }, settings).retryEffort, undefined);
     for (const patch of [{ activeProfile: "cloud" }, { adaptiveReasoningRecovery: false }]) {
       assert.equal(adaptiveReasoningPolicy({ ...config, ...patch }, settings).enabled, false);
     }
@@ -77,8 +77,9 @@ function fixture(t, responses) {
   return { calls, events, config, parent, child, live, job, ports };
 }
 
-for (const mode of ["execute", "validate", "analyze"]) test(mode + " retries xhigh once at the requested strength with no learned downgrade", async t => {
+for (const mode of ["execute", "validate", "analyze"]) test(mode + " retries xhigh once at the requested strength when fallback is disabled", async t => {
   const f = fixture(t, [timedOut, timedOut, answer]);
+  f.config.allowReasoningEffortFallback = false;
   const result = await f.parent(mode);
   assert.equal(result.retry.reason, "reasoning_only_timeout");
   assert.equal(result.diagnostics[0].code, "output_truncated");
@@ -159,6 +160,7 @@ test("a child carries only the unused part of its original private budget throug
     options => { options.onReasoningOnlyElapsedMs(214000); return timedOut; },
     timedOut,
   ]);
+  f.config.allowReasoningEffortFallback = false;
   const controller = new AbortController();
   t.after(() => controller.abort());
   const result = await port("executionSubagentRunner").startRuntimeV2Child(f.ports, f.job, controller.signal);
@@ -303,4 +305,60 @@ test("validate with mutation tools preserves reasoning and KV prefix on timeout 
   assert.equal(f.calls.length, 4);
   assert.equal(f.calls[2].settings.reasoningRequest, "auto");
   assert.equal(f.calls[3].settings.reasoningRequest, "off");
+});
+
+test("truncationRecoveryOccurrence progressively tightens timeout, steps effort down on cross-attempt recovery, and restores xhigh", async t => {
+  const full = timeout({ isLocal: true, effort: "xhigh", outputBudgetTokens: 24_576 });
+  assert.equal(timeout({ isLocal: true, effort: "xhigh", outputBudgetTokens: 24_576, truncationRecoveryOccurrence: 0 }), full);
+  const first = timeout({ isLocal: true, effort: "xhigh", outputBudgetTokens: 24_576, truncationRecoveryOccurrence: 1 });
+  const second = timeout({ isLocal: true, effort: "xhigh", outputBudgetTokens: 24_576, truncationRecoveryOccurrence: 2 });
+  assert.ok(first > 0 && first <= 90_000, `expected first recovery <= 90000, got ${first}`);
+  assert.ok(second > 0 && second <= 45_000, `expected second recovery <= 45000, got ${second}`);
+
+  const f = fixture(t, [timedOut, answer, answer]);
+  f.config.allowReasoningEffortFallback = false;
+  await f.parent("execute", {
+    command: {
+      kind: "request_model", phase: "observing", run, idempotencyKey: "cmd-recover",
+      payload: { mode: "execute", recoveryPressure: { schemaVersion: "runtime-v2-provider-recovery.v1", reason: "output_truncated", occurrence: 1, stage: "reconsider" } },
+    },
+  });
+  await f.parent("execute");
+  assert.deepEqual(f.calls.map(c => c.settings.localReasoningEffort), ["high", "medium", "xhigh"]);
+  assert.ok(f.calls[0].options.reasoningOnlyTimeoutMs <= 90_000);
+  assert.equal(f.calls[2].options.reasoningOnlyTimeoutMs, 120_000);
+  assert.equal(f.config.local.reasoningEffort, "xhigh");
+});
+
+test("executionProviderPort preserves brief-thought guidance after reasoning_only_timeout truncation", async t => {
+  const f = fixture(t, [timedOut, timedOut]);
+  const rt = load("src/lib/runtime/index.ts");
+  let state = null;
+  const append = (type, fields = {}) => {
+    const sequence = state?.nextSequence ?? 0;
+    state = rt.transition(state, {
+      schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type, sequence, run,
+      eventId: "e-" + sequence, at: 1_000 + sequence, ...fields,
+    });
+  };
+  const turn = { turnId: run.turnId, sessionKey: run.sessionKey, sessionEpoch: run.sessionEpoch, workspaceKey: "/fixture", clientSubmissionId: "sub" };
+  append("turn.admitted", {
+    turn, strategy: "execute", objective: "Run check", constraints: [], acceptanceCriteria: [],
+    completionRequirement: { kind: "requested_operation", channel: "artifact" },
+  });
+  append("run.started", { phase: "observing" });
+  f.ports.get = () => ({
+    config: f.config, agentMessages: [], conversationTurns: [],
+    runtimeV2Checkpoints: { [run.turnId]: rt.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt }) },
+  });
+  const provider = port("executionProviderPort").createRuntimeV2ProviderPort(f.ports);
+  const command = { kind: "request_model", phase: "observing", run, idempotencyKey: "cmd-port-timeout", payload: { mode: "execute" } };
+  await assert.rejects(
+    provider.request({ command, signal: new AbortController().signal }),
+    error => error.code === "output_truncated",
+  );
+  const lastMessage = f.live.messages[f.live.messages.length - 1];
+  assert.equal(lastMessage?.role, "system");
+  assert.match(String(lastMessage?.content || ""), /output_truncated/);
+  assert.match(String(lastMessage?.content || ""), /Keep your next thought brief and submit one focused, minimal tool call/);
 });

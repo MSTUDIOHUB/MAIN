@@ -1,4 +1,6 @@
 import { beginCommandObservation, commandFeedback } from "./executionCommandEvidence";
+import { resolveSkillId, skillReference } from "../../lib/agentSkills";
+import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { observeCommandImages, type CommandImageBaseline } from "./executionCommandVisuals";
 import { mainToolReceipts } from "./executionMainPolicy";
 import { resolveRuntimeV2ToolNativeRoot, runtimeV2FullAccessOption } from "./executionFullAccess";
@@ -401,7 +403,44 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
                     imageBaseline = await observeCommandImages(input.context.runWorkspace, executionArgs, signal);
                     commandStartedAtMs = input.now();
                   }
-                  const result = await executeTool(toolName, executionArgs, nativeRoot, input.context.runSessionKey, options);
+                  let toolCallArgs = executionArgs;
+                  if (
+                    toolName === "load_skill" &&
+                    typeof executionArgs.resource === "string" &&
+                    executionArgs.resource.trim() &&
+                    typeof executionArgs.expected_version === "string" &&
+                    executionArgs.expected_version.trim() &&
+                    executionArgs.start_line === undefined &&
+                    executionArgs.start_char === undefined &&
+                    executionArgs.section === undefined &&
+                    executionArgs.section_cursor === undefined
+                  ) {
+                    const catalog = input.context.skillCatalog;
+                    const skillIdArg = typeof executionArgs.skill_id === "string" ? executionArgs.skill_id : "";
+                    const resolvedId = resolveSkillId(catalog, skillIdArg);
+                    const entry = resolvedId ? catalog?.entries.find((candidate) => candidate.id === resolvedId) : undefined;
+                    if (entry && executionArgs.expected_version.trim() === entry.version) {
+                      const requestedResource = executionArgs.resource.trim();
+                      const requestedDocKey = JSON.stringify([entry.id, requestedResource]);
+                      const alreadyLoadedInTranscript = runtimeV2TranscriptSkillGuidanceWindows(input.live.messages)
+                        .some((window) => window.documentKey === requestedDocKey);
+                      const alreadyLoadedInEvents = (aggregateForCurrentTurn(input)?.events || []).some((event) => {
+                        if (event.type !== "tool.completed" || event.status !== "succeeded" || typeof event.modelContent !== "string") return false;
+                        if (event.presentation?.toolName !== "load_skill") return false;
+                        try {
+                          const parsed = JSON.parse(event.modelContent);
+                          return parsed?.type === "skill.resource" && parsed?.id === entry.id && parsed?.resource === requestedResource;
+                        } catch {
+                          return false;
+                        }
+                      });
+                      if (!alreadyLoadedInTranscript && !alreadyLoadedInEvents && catalog && skillReference(catalog, entry.id)) {
+                        const { expected_version: _parentVersion, ...withoutVersion } = executionArgs;
+                        toolCallArgs = withoutVersion;
+                      }
+                    }
+                  }
+                  const result = await executeTool(toolName, toolCallArgs, nativeRoot, input.context.runSessionKey, options);
                   const catalogSource = runtimeV2CatalogToolSource(authorizationFor(input), toolName);
                   if (commandPermissionWatch || toolName === "web_search" || toolName === "web_fetch" ||
                       catalogSource === "mcp" || toolName === UNITY_MCP_CONSOLE_TOOL || toolName === "unity_mcp_scene") {

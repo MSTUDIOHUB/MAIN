@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { knowledgeListBases, knowledgeListSources } from "../lib/ipc";
 import { knowledgeReferenceIdentity, type KnowledgeReference } from "../lib/knowledgeReferences";
 import { filterKnowledgePickerCandidates, type KnowledgePickerCandidate, type KnowledgePickerSession } from "../lib/knowledgePicker";
@@ -8,12 +8,14 @@ export interface KnowledgePickerHandle { handleKeyDown(event: KeyboardEvent<HTML
 /** Source choice is staged here, then committed atomically with the current token. */
 const KnowledgePicker = forwardRef<KnowledgePickerHandle, {
   session: KnowledgePickerSession | null;
+  popupRef?: Ref<HTMLDivElement>;
+  search?: ReactNode;
   ownerKey: string;
   selected: readonly KnowledgeReference[];
   language: "zh" | "en";
   onComplete: (refs: readonly KnowledgeReference[], session: KnowledgePickerSession) => void;
   onClose: () => void;
-}>(function KnowledgePicker({ session, ownerKey, selected, language, onComplete, onClose }, ref) {
+}>(function KnowledgePicker({ session, popupRef, search, ownerKey, selected, language, onComplete, onClose }, ref) {
   const zh = language === "zh";
   const [items, setItems] = useState<KnowledgePickerCandidate[]>([]);
   const [draft, setDraft] = useState<readonly KnowledgeReference[]>(selected);
@@ -87,12 +89,12 @@ const KnowledgePicker = forwardRef<KnowledgePickerHandle, {
     return false;
   }}));
   if (!session) return null;
-  return <div role="dialog" aria-label={zh ? "选择知识资料" : "Select knowledge sources"} data-testid="knowledge-picker"
+  return <div ref={popupRef} role="dialog" aria-label={zh ? "选择知识资料" : "Select knowledge sources"} data-testid="knowledge-picker"
     className="absolute bottom-full left-4 right-4 z-50 mb-2 overflow-hidden rounded-xl border shadow-xl"
     style={{ background: "var(--surface-1)", borderColor: "var(--surface-border)", color: "var(--surface-text)" }}>
-    <div className="border-b px-3 py-2 text-xs" style={{ borderColor: "var(--surface-border)" }}>
-      <strong># {zh ? "本条消息的资料" : "Sources for this message"}</strong>
-      <span className="ml-2 opacity-65">{session.query}</span>
+    <div className="flex items-center border-b px-3 py-2 text-xs" style={{ borderColor: "var(--surface-border)" }}>
+      {search || <><strong># {zh ? "本条消息的资料" : "Sources for this message"}</strong>
+        <span className="ml-2 opacity-65">{session.query}</span></>}
     </div>
     <div className="max-h-64 overflow-y-auto p-1" role="group" aria-label={zh ? "知识库与资料" : "Libraries and sources"}>
       {loading && <p role="status" className="px-3 py-4 text-xs">{zh ? "加载中…" : "Loading…"}</p>}

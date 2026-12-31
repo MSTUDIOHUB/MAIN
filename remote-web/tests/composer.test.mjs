@@ -4,8 +4,10 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { chromium, expect, webkit } from "@playwright/test";
 import { createServer } from "vite";
+import { createTsModuleLoader } from "../../tests/node/tsModuleLoader.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const { estimateDraftTokens } = createTsModuleLoader()(root + "../src/lib/tokenEstimation.ts");
 let browser, server;
 before(async () => {
   // Keep the real Composer, draft store, theme and session ownership. Only replace the paired host.
@@ -23,6 +25,7 @@ before(async () => {
           import { useTheme } from "./useTheme";
           import "./styles.css";
           window.commands = [];
+          window.skillLoads = [];
           window.engineActions = [];
           const bindings = new Map();
           const binding = path => bindings.get(path) ?? { selected: null, paused: null };
@@ -38,6 +41,14 @@ before(async () => {
             engineManual:binding(path),
           });
           async function request(action, path) {
+            if (action.kind === "skillPicker") {
+              window.skillLoads.push(path);
+              if (window.delaySkills) await new Promise(resolve => window.releaseSkills = resolve);
+              return { kind:"skillPicker", entries: [
+                {name:"review", reference:"s:aaaaaaaa", description:"检查变更", sourceLabel:"Codex", manualOnly:true},
+                {name:"review", reference:"s:bbbbbbbb", description:"检查场景", sourceLabel:"技能包", packageName:"Unity", manualOnly:false},
+              ] };
+            }
             if (action.kind === "engineManual") {
               window.engineActions.push({ path, ...action });
               if ("presetId" in action) {
@@ -58,6 +69,7 @@ before(async () => {
           }
           async function send(build) {
             window.commands.push(build("command"));
+            if (window.delayReceipt) await new Promise(resolve => window.releaseReceipt = resolve);
             return window.noAck ? null : {ok:true};
           }
           function Demo(){
@@ -73,6 +85,7 @@ before(async () => {
             // The optimistic label already matches, so its text cannot signal that commit.
             window.mirrorControls = controls => flushSync(() => window.update({reasoningControls: controls}));
             const drafts = useDrafts(snapshot);
+            window.reuse = drafts.reuse;
             window.setModelId = modelId => drafts.edit({ modelId });
             const requestForWorkspace = React.useCallback(action => request(action, snapshot.workspace.path), [snapshot.workspace.path]);
             return <main className="chat pane" style={{height:"100%",justifyContent:"end"}}>
@@ -103,6 +116,112 @@ async function open(t, hasTouch = true) {
   await expect(input).toBeVisible();
   return { page, input, button: name => page.getByRole("button", { name, exact: true }) };
 }
+
+test("phone $ picker filters locally, identifies same-name skills and submits the selected reference once", async t => {
+  const { page, input, button } = await open(t);
+  for (const text of ["cost$100", "\\$review", "$" + "{HOME}"]) {
+    await input.fill(text);
+    await expect(page.getByRole("listbox")).toHaveCount(0);
+  }
+  await input.fill("/可视化");
+  await input.fill("对比 $");
+  const list = page.getByRole("listbox", { name: "技能" });
+  await expect(list.getByRole("option")).toHaveCount(2);
+  await input.pressSequentially("Uni");
+  await expect(list.getByRole("option")).toHaveCount(1);
+  assert.deepEqual(await page.evaluate(() => window.skillLoads), ["/demo"]);
+  await list.getByRole("option", { name: /Unity/ }).tap();
+  await expect(input).toHaveValue("对比");
+  const chips = page.getByTestId("skill-selection-chip");
+  await expect(chips).toHaveText("$review");
+  await expect(page.getByTestId("composer-mode-chip-visualize")).toBeVisible();
+  await input.fill("对比 $场景");
+  await expect(list.getByRole("option")).toHaveCount(1);
+  await input.press("Enter");
+  await expect(chips).toHaveCount(1);
+  await page.evaluate(() => { window.noAck = true; });
+  await button("发送").tap();
+  await expect(chips).toHaveCount(1);
+  await page.evaluate(() => { window.noAck = false; });
+  await button("发送").tap();
+  const [attempt, sent] = await page.evaluate(() => window.commands);
+  assert.deepEqual(sent, attempt);
+  assert.equal(sent.text, "/可视化 对比\n\n[$review](main-skill:s:bbbbbbbb)");
+  await expect(chips).toHaveCount(0);
+  await page.evaluate(() => window.reuse(window.commands[0].text));
+  await expect(input).toHaveValue("对比");
+  await expect(chips).toHaveCount(1);
+  await chips.tap();
+  await expect(chips).toHaveCount(0);
+});
+
+test("a late send receipt consumes only the skill selected for that message", async t => {
+  const { page, input, button } = await open(t);
+  await input.fill("第一条 $Codex");
+  await page.getByRole("option").tap();
+  await page.evaluate(() => { window.delayReceipt = true; });
+  await button("发送").tap();
+  await page.waitForFunction(() => !!window.releaseReceipt);
+  await input.fill("第二条 $Unity");
+  await page.getByRole("option").tap();
+  const chips = page.getByTestId("skill-selection-chip");
+  await expect(chips).toHaveCount(2);
+  await page.evaluate(() => { window.delayReceipt = false; window.releaseReceipt(); });
+  await expect(chips).toHaveCount(1);
+  await expect(input).toHaveValue("第二条");
+  await button("发送").tap();
+  assert.deepEqual(await page.evaluate(() => window.commands.map(c => c.text)), [
+    "第一条\n\n[$review](main-skill:s:aaaaaaaa)", "第二条\n\n[$review](main-skill:s:bbbbbbbb)",
+  ]);
+});
+
+test("touch selection works without typing $, stays in its session, and queues manual-only skills in Global Chat", async t => {
+  const { page, input, button } = await open(t);
+  const chips = page.getByTestId("skill-selection-chip");
+  const openSkills = async () => {
+    await button("附加文件").tap();
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX && !await page.evaluate(() => window.skillLoads.length)) {
+      await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "add.png", animations: "disabled" });
+    }
+    await button("选择技能").tap();
+  };
+  await input.fill("保留正文");
+  await openSkills();
+  await expect(page.getByRole("option", { name: /Codex/ })).toBeVisible();
+  if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
+    await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "skills.png", animations: "disabled" });
+  }
+  await page.getByRole("option", { name: /Codex/ }).tap();
+  await expect(input).toHaveValue("保留正文");
+  await expect(chips).toHaveCount(1);
+  await page.evaluate(() => { window.delaySkills = true; });
+  await openSkills();
+  await page.waitForFunction(() => !!window.releaseSkills);
+  await page.evaluate(() => {
+    const workspaceKey = "__MAIN_GLOBAL_CHAT__";
+    window.update({ workspace:{global:true, path:workspaceKey}, sessionTarget:{workspaceKey, sessionKey:"g", sessionEpoch:"new"},
+      isGenerating:true, canGuide:true, guidanceTarget:{runId:"running"} });
+  });
+  await expect(chips).toHaveCount(0);
+  await page.evaluate(() => { window.delaySkills = false; window.releaseSkills(); });
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await input.fill("$");
+  await expect(page.getByRole("option")).toHaveCount(2);
+  await input.press("Escape");
+  await input.fill("");
+  await openSkills();
+  await page.getByRole("searchbox", { name: "搜索技能" }).fill("Codex");
+  await page.getByRole("option").tap();
+  await expect(input).toHaveValue("");
+  await expect(button("引导")).toHaveCount(0);
+  await button("排队").tap();
+  const [sent] = await page.evaluate(() => window.commands);
+  assert.equal(sent.mode, "queue");
+  assert.equal(sent.text, "[$review](main-skill:s:aaaaaaaa)");
+  await page.evaluate(() => window.selectWorkspace("/demo"));
+  await expect(input).toHaveValue("保留正文");
+  await expect(chips).toHaveCount(1);
+});
 
 test("Visualize uses a localized chip and leaves task mode and project access alone", async t => {
   const { page, input, button } = await open(t);
@@ -446,9 +565,14 @@ test("usage follows the host and draft, toolbar survives folds and themes, keybo
     const { page, input, button } = await open(t, touch);
     await button("本地上下文用量").click();
     await expect(page.getByRole("tooltip")).toContainText("25.0%");
-    await input.fill("1234567890");
+    const body = "1234567890";
+    await input.fill(body + " $Codex");
+    await page.getByRole("option").click();
+    await expect(input).toHaveValue(body);
     await button("本地上下文用量").click();
-    await expect(page.getByRole("tooltip")).toContainText("2,052 / 8,192");
+    // Match desktop's editable-body estimate, excluding the encoded skill reference.
+    const expected = (2048 + estimateDraftTokens(body, 0)).toLocaleString("zh-CN");
+    await expect(page.getByRole("tooltip")).toContainText(expected + " / 8,192");
     await input.press("Escape");
     await page.evaluate(() => window.update({ usage: { profile: "cloud", historyTokens: 0, contextLimit: 8192, api: {
       reported: 1, pending: 0, unreported: 1, totalTokens: 123, inputTokens: 110, outputTokens: 13, cacheReports: 0,
@@ -460,7 +584,7 @@ test("usage follows the host and draft, toolbar survives folds and themes, keybo
       await page.setViewportSize({ width, height: 610 });
       await page.evaluate(value => window.theme(value), theme);
       await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-      await expect(input).toHaveValue("1234567890");
+      await expect(input).toHaveValue(body);
       await expect(button("发送")).toBeVisible();
       await expect(page.getByTestId("composer-auto-review-toggle")).toBeVisible();
       const valid = await page.locator(".composer").evaluate((footer, touch) =>
@@ -473,7 +597,7 @@ test("usage follows the host and draft, toolbar survives folds and themes, keybo
     assert.equal(await page.evaluate(() => window.commands.length), 0);
     await input.press("Enter");
     if (touch) {
-      await expect(input).toHaveValue("1234567890\n");
+      await expect(input).toHaveValue(body + "\n");
       await input.press("Control+Enter");
     }
     await expect(input).toHaveValue("");

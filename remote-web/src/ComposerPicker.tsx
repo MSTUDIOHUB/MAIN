@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
-import { IconAt, IconBook, IconCanvas, IconCircleHelp, IconFile, IconFolder, IconNote } from "../../src/components/Icons";
+import { IconAt, IconBook, IconCanvas, IconCircleHelp, IconClose, IconFile, IconFolder, IconNote, IconTool } from "../../src/components/Icons";
 import { GRILL_ME_COMMAND, GRILL_ME_COMMAND_ALIASES, parseGrillMeCommand } from "../../src/lib/grillMe";
 import { applyKnowledgePickerSelection, getKnowledgePickerSession } from "../../src/lib/knowledgePicker";
 import { getMainIntentShortcuts } from "../../src/lib/runIntent";
+import { filterSkillPickerCandidates, getSkillPickerSession, removeSkillPickerToken, skillSourceLabel, type SkillPickerItem } from "../../src/lib/skillPickerInput";
+import type { SkillMention } from "../../src/lib/skillMentions";
 import { getVisualizePrefix, VISUALIZE_COMMAND } from "../../src/lib/visualizeCommand";
 import type { RemoteSnapshotPayload, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./protocol";
 
@@ -11,10 +13,11 @@ type Selection =
   | { type: "plan" }
   | { type: "interview" }
   | { type: "visualize" }
+  | { type: "skill"; skill: SkillMention }
   | { type: "file"; path: string }
   | { type: "knowledge"; kbId: string; indexRevision: string; name: string };
 type Choice = { label: string; detail?: string; action: Selection | { type: "folder"; path: string } };
-type Trigger = { token: "/" | "@" | "#"; start: number; end: number; query: string; atStart?: boolean };
+type Trigger = { token: "/" | "@" | "#" | "$"; start: number; end: number; query: string; atStart?: boolean; search?: string };
 
 // The phone sends both commands as text. Keep a bare interview alias editable
 // until selection or a separator, since /grill also begins /grill-me.
@@ -28,6 +31,8 @@ export function composerCommandPrefix(value: string, project: boolean): string {
 }
 
 function triggerAt(text: string, cursor: number): Trigger | undefined {
+  const skill = getSkillPickerSession(text, cursor);
+  if (skill) return { token: "$", start: skill.anchor, end: cursor, query: skill.query };
   const knowledge = getKnowledgePickerSession(text, cursor);
   if (knowledge) return { token: "#", start: knowledge.anchor, end: cursor, query: knowledge.query };
   const before = text.slice(0, cursor);
@@ -48,7 +53,7 @@ export function useComposerPicker(
   const [session, setTrigger] = useState<Trigger & { request: Request }>();
   const trigger = session?.request === request ? session : undefined;
   const [directory, setDirectory] = useState(".");
-  const [loaded, setLoaded] = useState<{ entries: Choice[]; error?: string }>();
+  const [loaded, setLoaded] = useState<{ entries: Choice[]; skills?: SkillPickerItem[]; error?: string }>();
   const [index, setIndex] = useState(0);
   const list = useRef<HTMLDivElement>(null);
   // Restore the caret as the controlled value commits. A deferred frame may
@@ -64,8 +69,16 @@ export function useComposerPicker(
   });
   const token = trigger?.token;
   const plan = getMainIntentShortcuts(language).find(s => s.intent === "plan");
-  const query = trigger?.query.toLowerCase() ?? "";
+  const query = (trigger?.search ?? trigger?.query ?? "").toLowerCase();
   const choices: Choice[] = token === "/" ? [] : loaded?.entries.filter(entry => entry.label.toLowerCase().includes(query)) ?? [];
+  if (token === "$" && loaded?.skills) {
+    for (const item of filterSkillPickerCandidates(loaded.skills, query)) {
+      const { name, reference, packageName, manualOnly, description } = item;
+      const detail = [skillSourceLabel(item, language), packageName, manualOnly && (zh ? "仅手动" : "Manual only"), description]
+        .filter(Boolean).join(" · ");
+      choices.push({ label: name, detail, action: { type: "skill", skill: { name, reference } } });
+    }
+  }
   if (token === "/") {
     if (!workspace.global && plan && [plan.command.slice(1), ...plan.aliases].some(name => name.startsWith(query))) {
       choices.push({ label: plan.command, detail: plan.description, action: { type: "plan" } });
@@ -81,13 +94,17 @@ export function useComposerPicker(
   const open = !!token && (token !== "/" || choices.length > 0);
 
   useEffect(() => {
-    if (token !== "@" && token !== "#") return;
+    if (token !== "@" && token !== "#" && token !== "$") return;
     let active = true;
     setLoaded(undefined);
-    request(token === "@" ? { kind: "list", path: directory } : { kind: "knowledge" }).then(result => {
+    request(token === "@" ? { kind: "list", path: directory } : { kind: token === "$" ? "skillPicker" : "knowledge" }).then(result => {
       if (!active) return;
       const entries: Choice[] = [];
-      if (result.kind === "list") {
+      if (token === "$") {
+        if (result.kind !== "skillPicker") throw new Error("不支持的工作台操作");
+        setLoaded({ entries, skills: result.entries });
+        return;
+      } else if (result.kind === "list") {
         for (const f of result.files) {
           const path = directory === "." ? f.name : directory + "/" + f.name;
           entries.push({ label: f.name, action: { type: f.directory ? "folder" : "file", path } });
@@ -102,10 +119,12 @@ export function useComposerPicker(
       }
       setLoaded({ entries });
     }).catch(error => {
-      if (active) setLoaded({ entries: [], error: String(error.message ?? error) });
+      const message = String(error.message ?? error);
+      if (active) setLoaded({ entries: [], error: token === "$" && message === "不支持的工作台操作"
+        ? (zh ? "请更新电脑端 MAIN 后再选择技能。" : "Update MAIN on your computer to choose skills.") : message });
     });
     return () => { active = false; };
-  }, [token, directory, request]);
+  }, [token, directory, request, zh]);
 
   useLayoutEffect(() => {
     list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
@@ -124,10 +143,20 @@ export function useComposerPicker(
     const caret = Math.max(0, selectionStart - hidden);
     if (hidden) pendingCaret.current = { field: textarea, value: body, offset: caret };
     const next = selectionStart === selectionEnd ? triggerAt(body, caret) : undefined;
-    if (!next || (workspace.global && next.token !== "/")) return close();
+    if (!next || (workspace.global && next.token !== "/" && next.token !== "$")) return close();
     if (next.token !== token) setLoaded(undefined);
     if (next.start !== trigger?.start || next.token !== token) setDirectory(".");
     setTrigger({ ...next, request });
+    setIndex(0);
+  }
+
+  function openSkills() {
+    const field = input.current;
+    if (!field) return;
+    const end = field.selectionStart;
+    const typed = end === field.selectionEnd && getSkillPickerSession(field.value, end);
+    const query = typed ? typed.query : "";
+    setTrigger({ token: "$", start: typed ? typed.anchor : end, end, query, search: query, request });
     setIndex(0);
   }
 
@@ -135,6 +164,16 @@ export function useComposerPicker(
     const field = input.current;
     if (!field || !trigger) return;
     const { start, end, token } = trigger;
+    if (action.type === "skill") {
+      close();
+      const selection = start === end ? { value: field.value, cursor: end }
+        : removeSkillPickerToken(field.value, end, { anchor: start, query: trigger.query });
+      if (!selection) return;
+      pendingCaret.current = { field, value: selection.value, offset: selection.cursor };
+      onSelect(action, selection.value);
+      field.focus();
+      return;
+    }
     if (field.value.slice(start, end) !== token + trigger.query) return close();
     const isFolder = action.type === "folder";
     if (isFolder) {
@@ -156,8 +195,8 @@ export function useComposerPicker(
     field.focus();
   }
 
-  function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (!open) return false;
+  function keyDown(event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>) {
+    if (!open || event.nativeEvent.isComposing || event.keyCode === 229) return false;
     if (event.key === "Escape") close();
     else if (event.key === "ArrowDown") setIndex(Math.min(index + 1, Math.max(choices.length - 1, 0)));
     else if (event.key === "ArrowUp") setIndex(Math.max(index - 1, 0));
@@ -169,24 +208,36 @@ export function useComposerPicker(
     return true;
   }
 
-  const Label = token === "@" ? IconAt : token === "#" ? IconBook : IconNote;
+  const Label = token === "@" ? IconAt : token === "#" ? IconBook : token === "$" ? IconTool : IconNote;
   const title = token === "@" ? (directory === "." ? (zh ? "项目文件" : "Project files") : directory)
+    : token === "$" ? (zh ? "技能" : "Skills")
     : token === "#" ? (zh ? "知识库" : "Knowledge") : (zh ? "MAIN 快捷入口" : "MAIN Shortcut");
-  const popup = open && <div ref={list} className="composer-popup" role="listbox" id="composer-picker" aria-label={title}>
-    <div className="composer-picker-title"><Label className="icon" /><span>{title}</span></div>
-    {token === "@" && directory !== "." && <button onClick={() => choose({
-      type: "folder", path: directory.split("/").slice(0, -1).join("/") || ".",
-    })}><IconFolder className="icon" />{zh ? "上一级" : "Parent folder"}</button>}
-    {!choices.length && <p>{loaded?.error || (!loaded ? (zh ? "加载中…" : "Loading…") : (zh ? "无匹配项" : "No matches"))}</p>}
-    {choices.map(({ label, detail, action }, i) => {
-      const Icon = action.type === "folder" ? IconFolder : action.type === "file" ? IconFile : action.type === "interview" ? IconCircleHelp
-        : action.type === "visualize" ? IconCanvas : Label;
-      return <button role="option" id={"composer-option-" + i} aria-selected={i === index} key={i}
-        onPointerDown={e => { if (e.pointerType === "mouse") e.preventDefault(); }}
-        onClick={() => choose(action)}>
-        <Icon className="icon" /><span>{label}{detail && <small>{detail}</small>}</span>
-      </button>;
-    })}
+  const search = zh ? "搜索技能" : "Search skills";
+  const popup = open && <div className="composer-popup composer-picker">
+    <div className="composer-picker-title"><Label className="icon" />
+      {trigger?.search !== undefined
+        ? <input type="search" aria-label={search} placeholder={search} autoComplete="off" value={trigger.search}
+            onKeyDown={keyDown} onChange={e => { setTrigger({ ...trigger, search: e.target.value }); setIndex(0); }} />
+        : <span>{title}</span>}
+      {token === "$" && <button aria-label={zh ? "关闭技能列表" : "Close skill list"} onClick={close}><IconClose className="icon" /></button>}
+    </div>
+    <div ref={list} role="listbox" id="composer-picker" aria-label={title}>
+      {token === "@" && directory !== "." && <button onClick={() => choose({
+        type: "folder", path: directory.split("/").slice(0, -1).join("/") || ".",
+      })}><IconFolder className="icon" />{zh ? "上一级" : "Parent folder"}</button>}
+      {!choices.length && <p>{loaded?.error || (!loaded ? (zh ? "加载中…" : "Loading…")
+        : token === "$" && !loaded.skills?.length ? (zh ? "暂无可用技能，请在电脑端启用技能。" : "Enable skills on your computer first.")
+        : (zh ? "无匹配项" : "No matches"))}</p>}
+      {choices.map(({ label, detail, action }, i) => {
+        const Icon = action.type === "folder" ? IconFolder : action.type === "file" ? IconFile : action.type === "interview" ? IconCircleHelp
+          : action.type === "visualize" ? IconCanvas : Label;
+        return <button role="option" id={"composer-option-" + i} aria-selected={i === index} key={i}
+          onPointerDown={e => { if (e.pointerType === "mouse") e.preventDefault(); }}
+          onClick={() => choose(action)}>
+          <Icon className="icon" /><span>{label}{detail && <small>{detail}</small>}</span>
+        </button>;
+      })}
+    </div>
   </div>;
-  return { popup, update, close, keyDown, activeId: open && choices[index] ? "composer-option-" + index : undefined };
+  return { popup, update, close, openSkills, keyDown, activeId: open && choices[index] ? "composer-option-" + index : undefined };
 }

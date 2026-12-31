@@ -10,7 +10,7 @@ export function isReadOnlyContext(input: Pick<RuntimeV2ExecutionPortsInput, "con
 /** A selected Skill has its own confined resource reader. It does not make
  * an otherwise file-free Global Chat attachment a local path operation. */
 export function artifactHasFileSource({ context }: Pick<RuntimeV2ExecutionPortsInput, "context">) {
-  return Boolean(context.runWorkspace || context.turnInputContextSignals?.attachedFilePaths?.length ||
+  return Boolean(context.turnInputContextSignals?.attachedFilePaths?.length ||
     context.turnInputContextSignals?.mentionedFilePaths?.length ||
     (context.semanticIntent?.requiredCapabilities ?? context.requiredCapabilities)?.includes("workspace_read"));
 }

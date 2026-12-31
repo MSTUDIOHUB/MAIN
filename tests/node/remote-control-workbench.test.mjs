@@ -15,7 +15,14 @@ function fixture() {
       readRemoteHistoryState: () => ({ ...state, taskFlow: state.history || [], planLifecycle: target,
         conversationTurns: [], runtimeV2Checkpoints: {} }),
     },
-    "@tauri-apps/api/core": { invoke: async name => { calls.push(name); } },
+    "@tauri-apps/api/core": { invoke: async (name, args) => {
+      if (name === "discover_personal_agent_skills") {
+        calls.push(["discover", args.workspace]);
+        return state.documents || [];
+      }
+      if (name === "glob_search") return [];
+      calls.push(name);
+    } },
     "../lib/ipc": {
       listDirectory: async () => { calls.push("list"); return []; },
       readWorkspaceImage: async (path, root) => { calls.push(["image", path, root]); return "data:image/png;base64,example"; },
@@ -38,7 +45,7 @@ test("paired devices inherit open projects, Global Chat and supported desktop ac
   const global = f.allowedRemoteWorkspaces().at(-1);
   assert.equal(global, "__MAIN_GLOBAL_CHAT__");
   for (const action of [
-    { kind: "list", path: "." }, { kind: "git", operation: "commit" }, { kind: "skills" },
+    { kind: "list", path: "." }, { kind: "git", operation: "commit" }, { kind: "skills" }, { kind: "skillPicker" },
     { kind: "canvas" }, { kind: "knowledge" }, { kind: "settings", language: "en" }, { kind: "revert" },
   ]) {
     f.checkWorkbenchAccess(workspace, action);
@@ -57,6 +64,43 @@ test("paired devices inherit open projects, Global Chat and supported desktop ac
   f.state.workspaces = [];
   assert.throws(() => f.checkWorkbenchAccess(workspace, { kind: "list" }), /项目/);
   assert.equal(f.isRemoteWorkspaceAllowed(workspace), false);
+});
+
+test("skill picker uses the selected project, hides disabled entries and never sends file paths or bodies", async () => {
+  const f = fixture();
+  const action = { kind: "skillPicker" };
+  assert.equal(f.isWorkbenchMutation(action), false);
+  const panel = { type: "instruction", active: true, name: "review", content: "private instructions", desc: "Inspect a diff" };
+  f.state.skills = [
+    { ...panel, id: "/secret/a" }, { ...panel, id: "/secret/b", allowImplicitInvocation: false },
+    { ...panel, id: "disabled", active: false }, { ...panel, id: "elsewhere", workspaceScope: "/other" },
+    { ...panel, id: "local", name: "project-only", workspaceScope: workspace },
+  ];
+  f.state.documents = ["personal", "disabled", "blocked"].map(name => ({
+    entryPath: "/secret/" + name + "/SKILL.md", basePath: "/secret/" + name,
+    content: "---\nname: " + name + "\ndescription: Summary\n---\nprivate instructions",
+    scope: "personal", platformSource: name === "blocked" ? "claude" : "codex",
+  }));
+  f.state.externalSkillSelections = [{ entryPath: f.state.documents[1].entryPath, workspaceScope: null, mode: "disabled" }];
+  f.state.externalSkillSources = { claude: false };
+  const { entries } = await f.run(action);
+  assert.deepEqual(entries.map(e => e.name), ["review", "review", "project-only", "personal"]);
+  assert.deepEqual(entries.map(e => e.manualOnly), [false, true, false, true]);
+  assert.equal(new Set(entries.map(e => e.reference)).size, 4);
+  assert.ok(entries.every(e => /^s:[a-f0-9]{8}/.test(e.reference)));
+  assert.doesNotMatch(JSON.stringify(entries), /secret|private instructions|entryPath|basePath|panel:/);
+  assert.deepEqual(f.calls[0], ["discover", workspace]);
+  let valid = true;
+  const pending = f.run(action, () => valid);
+  valid = false;
+  await assert.rejects(pending, /会话已切换/);
+  const stale = f.run(action);
+  f.state.skills = [...f.state.skills];
+  await assert.rejects(stale, /技能设置已变化/);
+  f.state.currentWorkspace = "";
+  const global = await f.runRemoteWorkbench({ ...target, workspaceKey: "__MAIN_GLOBAL_CHAT__" }, action, f.state, () => true, "global");
+  assert.deepEqual(f.calls.at(-1), ["discover", undefined]);
+  assert.deepEqual(global.entries.map(e => e.name), ["review", "review", "personal"]);
 });
 
 test("invalid relative paths, expired owners and hidden messages are rejected before returning workbench data", async () => {

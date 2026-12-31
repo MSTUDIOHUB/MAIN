@@ -2,7 +2,9 @@
 import ComposerQueue, { type QueuedInstruction, type QueueAction } from "./ComposerQueue";
 import { resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
-import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconGuide, IconQueue, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
+import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconCode, IconSearch, IconStop, IconGuide, IconQueue, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
+import ComposerAddMenu from "./ComposerAddMenu";
+import type { ComposerAddAction, ComposerTaskMode } from "./ComposerAddActions";
 import ComposerEngineManual from "./ComposerEngineManual";
 import ComposerPermissions from "./ComposerPermissions";
 import ComposerReasoningMenu from "./ComposerReasoningMenu";
@@ -71,6 +73,9 @@ import { readCanvasImage } from "../lib/canvasStorage";
 import { MAX_TURN_IMAGE_PARTS } from "../lib/visualContext";
 
 export const COMPOSER_BOTTOM_EXTENSION_PX = 6;
+
+// A picker opened from + has no token in the draft to replace.
+const MENU_ANCHOR = -1;
 
 // ── ContextRing SVG Component ──────────────────────────────────────────
 
@@ -170,6 +175,7 @@ export default function Composer({
   const [knowledgeSession, setKnowledgeSession] = useState(null);
   const [knowledgeReferences, setKnowledgeReferences] = useState<readonly KnowledgeReference[]>([]);
   const knowledgePickerRef = useRef(null);
+  const knowledgePopupRef = useRef<HTMLDivElement>(null);
   const knowledgeSessionEpoch = useAppStore(state => state.sessionsByWorkspace[resolveSessionWorkspaceKey(currentWorkspace)]
     ?.find(session => session.id === state.currentSessionId)?.planLifecycleEpoch ||
     (state.planLifecycle?.sessionKey === activeSessionKey ? state.planLifecycle.sessionEpoch : "draft"));
@@ -615,12 +621,13 @@ export default function Composer({
   const suggestedComposerIntentIsOutputStyle = suggestedComposerIntent
     ? getIntentPolicy(suggestedComposerIntent).uiCategory === "output_style"
     : false;
-  const lockedComposerIntentLabel = lockedComposerIntent
-    ? getRunIntentLabel(lockedComposerIntent, language === "en" ? "en" : "zh")
-    : null;
+  const taskMode = lockedComposerIntent === "respond" ? "chat"
+    : lockedComposerIntent === "execute" || lockedComposerIntent === "plan" ? lockedComposerIntent : undefined;
+  const lockedComposerIntentLabel = taskMode === "chat" ? (language === "en" ? "Chat" : "对话")
+    : lockedComposerIntent ? getRunIntentLabel(lockedComposerIntent, language === "en" ? "en" : "zh") : null;
   const composerModeChips = [
     lockedComposerIntentLabel && {
-      id: lockedComposerIntent,
+      id: taskMode ?? lockedComposerIntent,
       label: lockedComposerIntentLabel,
       remove: () => setLockedComposerIntent(null),
     },
@@ -1138,7 +1145,11 @@ export default function Composer({
     setHighlightedSkillIndex(0);
   }, []);
 
-  useEffect(() => { closeSkillMenu(); }, [knowledgeOwnerKey, closeSkillMenu]);
+  useEffect(() => {
+    closeSkillMenu();
+    closeMentionMenu();
+    closeSlashMenu();
+  }, [knowledgeOwnerKey, closeSkillMenu, closeMentionMenu, closeSlashMenu]);
 
   const isCurrentSkillOwner = useCallback((owner) => {
     const state = useAppStore.getState();
@@ -1184,6 +1195,9 @@ export default function Composer({
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
       const target = e.target as Node;
+      if (knowledgePopupRef.current && !knowledgePopupRef.current.contains(target) && target !== textareaRef.current) {
+        setKnowledgeSession(null);
+      }
       if (mentionDropRef.current && !mentionDropRef.current.contains(target)) {
         closeMentionMenu();
       }
@@ -1541,6 +1555,42 @@ export default function Composer({
     setIsUsagePinned(false);
   };
 
+  const openSkillPicker = (session: { anchor: number; query: string }) => {
+    if (!skillMenuOpenRef.current) {
+      setSkillCandidates([]);
+      setIsSkillsLoading(true);
+      setSkillPickerError(false);
+    }
+    skillMenuOpenRef.current = true;
+    setSkillSession(session);
+    setShowSkillMenu(true);
+    closeMentionMenu();
+    closeSlashMenu();
+  };
+
+  const selectTaskMode = (mode?: ComposerTaskMode) => {
+    setDismissedSuggestedIntentKey(null);
+    setLockedComposerIntent(mode === "chat" ? "respond" : mode ?? null);
+    if (selectedCommand && (mode === "chat" || mode === "execute")) setLockedComposerCommand(null);
+    textareaRef.current?.focus();
+  };
+
+  const handleAddAction = (action: Exclude<ComposerAddAction, "mode">) => {
+    const session = { anchor: MENU_ANCHOR, query: "" };
+    switch (action) {
+      case "attach": void handleAttachButtonClick(); break;
+      case "skill": {
+        const field = textareaRef.current;
+        const typed = field && field.selectionStart === field.selectionEnd && getSkillPickerSession(field.value, field.selectionStart);
+        openSkillPicker(typed || session);
+        if (typed) field.focus();
+        break;
+      }
+      case "file": setShowMentionMenu(true); break;
+      case "knowledge": setKnowledgeSession(session); break;
+    }
+  };
+
   const handleToggleSubagentPreference = useCallback(() => {
     if (!onTogglePreferSubagents || composerRunActive) return;
     onTogglePreferSubagents(!preferSubagents);
@@ -1788,16 +1838,7 @@ export default function Composer({
     const textBeforeCursor = value.slice(0, cursorPos);
     const nextSkillSession = getSkillPickerSession(value, cursorPos);
     if (nextSkillSession) {
-      if (!skillMenuOpenRef.current) {
-        setSkillCandidates([]);
-        setIsSkillsLoading(true);
-        setSkillPickerError(false);
-      }
-      skillMenuOpenRef.current = true;
-      setSkillSession(nextSkillSession);
-      setShowSkillMenu(true);
-      closeMentionMenu();
-      closeSlashMenu();
+      openSkillPicker(nextSkillSession);
       return;
     }
     if (showSkillMenu) closeSkillMenu();
@@ -1845,14 +1886,11 @@ export default function Composer({
       !visibleSkillItems.some((item) => item.id === candidate.id && item.reference === candidate.reference)) return;
 
     const cursor = textarea.selectionStart;
-    if (cursor !== textarea.selectionEnd) return;
-    const currentSession = getSkillPickerSession(textarea.value, cursor);
-    if (!currentSession || !skillSession || currentSession.anchor !== skillSession.anchor || currentSession.query !== skillSession.query) {
-      closeSkillMenu();
-      return;
-    }
-    const selection = removeSkillPickerToken(textarea.value, cursor, currentSession);
-    if (!selection) return;
+    if (!skillSession) return;
+    const selection = skillSession.anchor === MENU_ANCHOR
+      ? { value: textarea.value, cursor }
+      : cursor === textarea.selectionEnd && removeSkillPickerToken(textarea.value, cursor, skillSession);
+    if (!selection) return closeSkillMenu();
     const selectedSkills = skillChips.some(({ reference }) => reference === candidate.reference)
       ? skillChips : [...skillChips, { reference: candidate.reference, name: candidate.name }];
     commitEditorInput(selection.value, selectedSkills);
@@ -2027,6 +2065,19 @@ export default function Composer({
       handleSubmitComposerMessage();
     }
   };
+
+  const pickerSearch = (label: string, query: string, onQuery: (query: string) => void) => (
+    <input type="search" autoFocus autoComplete="off" placeholder={label} aria-label={label}
+      className="min-w-0 flex-1 bg-transparent text-xs font-normal text-[var(--surface-text)] outline-none"
+      value={query} onChange={e => onQuery(e.currentTarget.value)}
+      onKeyDown={e => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (["Escape", "ArrowUp", "ArrowDown", "Enter"].includes(e.key)) {
+          handleKeyDown(e);
+          if (e.key === "Escape") textareaRef.current?.focus();
+        }
+      }} />
+  );
 
   // ── Helper: extract display name from path ──
   const displayName = (path: any) => normalizeAttachedFile(path).displayName || String(path).split("/").pop() || String(path);
@@ -2266,13 +2317,13 @@ export default function Composer({
               onChange={handleInputChange}
               onKeyDown={handleKeyDown}
               onSelect={(event) => {
-                if (knowledgeSession) {
+                if (knowledgeSession && knowledgeSession.anchor !== MENU_ANCHOR) {
                   const textarea = event.currentTarget;
                   const current = getKnowledgePickerSession(textarea.value, textarea.selectionStart);
                   if (!current || textarea.selectionStart !== textarea.selectionEnd || current.anchor !== knowledgeSession.anchor) setKnowledgeSession(null);
                   else setKnowledgeSession(current);
                 }
-                if (!showSkillMenu) return;
+                if (!showSkillMenu || skillSession?.anchor === MENU_ANCHOR) return;
                 const textarea = event.currentTarget;
                 const session = getSkillPickerSession(textarea.value, textarea.selectionStart);
                 if (!session || textarea.selectionStart !== textarea.selectionEnd || session.anchor !== skillSession?.anchor) closeSkillMenu();
@@ -2291,10 +2342,15 @@ export default function Composer({
             />
 
             <KnowledgePicker ref={knowledgePickerRef} session={knowledgeSession} ownerKey={knowledgeOwnerKey} selected={knowledgeReferences} language={language === "en" ? "en" : "zh"}
+              popupRef={knowledgePopupRef}
+              search={knowledgeSession?.anchor === MENU_ANCHOR && pickerSearch(language === "en" ? "Search knowledge" : "搜索知识库", knowledgeSession.query,
+                query => setKnowledgeSession({ ...knowledgeSession, query }))}
               onClose={() => setKnowledgeSession(null)} onComplete={(references, session) => {
                 const textarea = textareaRef.current;
-                if (!textarea || isComposingRef.current || Date.now() - compositionEndedAtRef.current < 140 || textarea.selectionStart !== textarea.selectionEnd) return;
-                const applied = applyKnowledgePickerSelection(textarea.value, textarea.selectionStart, session);
+                if (!textarea || isComposingRef.current || Date.now() - compositionEndedAtRef.current < 140) return;
+                const applied = session.anchor === MENU_ANCHOR
+                  ? { value: textarea.value, cursor: textarea.selectionStart }
+                  : textarea.selectionStart === textarea.selectionEnd && applyKnowledgePickerSelection(textarea.value, textarea.selectionStart, session);
                 if (!applied) { setKnowledgeSession(null); return; }
                 setKnowledgeReferences(references);
                 commitEditorInput(applied.value);
@@ -2306,6 +2362,8 @@ export default function Composer({
             {showSkillMenu && (
               <ComposerSkillPicker
                 popupRef={skillMenuRef}
+                search={skillSession?.anchor === MENU_ANCHOR && pickerSearch(language === "en" ? "Search skills" : "搜索技能", skillQuery,
+                  query => setSkillSession({ ...skillSession, query }))}
                 language={language === "en" ? "en" : "zh"}
                 query={skillQuery}
                 items={visibleSkillItems}
@@ -2331,9 +2389,11 @@ export default function Composer({
                 {/* Search header */}
                 <div className="p-2 border-b border-[#27272a] flex items-center gap-2 text-[#e4e4e7] bg-[#000000]">
                   <IconSearch className="w-3 h-3 text-[#a1a1aa]" />
-                  <span className="text-[11px] text-[#a1a1aa] truncate">
+                  {mentionAnchorRef.current === MENU_ANCHOR
+                    ? pickerSearch(language === "en" ? "Search project files" : "搜索项目文件", mentionQuery, setMentionQuery)
+                    : <span className="text-[11px] text-[#a1a1aa] truncate">
                     {mentionSearchLabel}
-                  </span>
+                  </span>}
                   {isFilesLoading && (
                     <span className="text-[10px] text-[#71717a] ml-auto">{filesLoadingLabel}</span>
                   )}
@@ -2583,13 +2643,9 @@ export default function Composer({
 
               <div className="composer-toolbar-divider h-4 w-px mx-1"></div>
 
-              <button
-                onClick={handleAttachButtonClick}
-                className="panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150"
-                title={language === "en" ? "Attach file" : "附加文件"}
-              >
-                <IconPlus className="w-4 h-4" />
-              </button>
+              <ComposerAddMenu key={knowledgeOwnerKey} zh={language !== "en"} project={!isChatComposer}
+                mode={taskMode} onMode={selectTaskMode}
+                onOpen={handleOpenToolbarPanel} onChoose={handleAddAction} />
 
               {!isCloudProfile && (
                 <div

@@ -48,6 +48,8 @@ export interface RunSubmitRuntimeInput extends SubmitRuntimePortInputs {
   context: SubmissionRuntimeContext;
   /** Injection seam shared by submission and Runtime checkpoint persistence. */
   persistSessionRecord?: SubmissionRuntimeStorePorts["persistSessionRecord"];
+  /** Optional incremental checkpoint event appender (defaults to IPC when persistSessionRecord is omitted). */
+  appendCheckpointEvent?: Parameters<typeof runSubmitRuntimeV2Execute>[0]["appendCheckpointEvent"];
 }
 
 export async function runSubmitRuntime(
@@ -174,7 +176,7 @@ export async function runSubmitRuntime(
     memoryPressureLevel:
       runtimeContextBudget?.memoryPressureLevel ?? null,
   });
-  const appendCheckpointEvent = input.persistSessionRecord ? undefined : appendProjectSessionCheckpointEvent;
+  const appendCheckpointEvent = input.appendCheckpointEvent ?? (input.persistSessionRecord ? undefined : appendProjectSessionCheckpointEvent);
   if (runtimeV2RunnerKind === "execute") {
     return runSubmitRuntimeV2Execute({
       get: input.get,

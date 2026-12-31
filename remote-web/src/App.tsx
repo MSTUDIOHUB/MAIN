@@ -282,7 +282,7 @@ function Workspace({ remote, snapshot, panels, preference, showConnections }: { 
         <Timeline key={key} snapshot={snapshot} history={history} disabled={disabled || !target}
           filter={searching ? search.text : ""} onOpenFile={onOpenFile} onAgents={turnId => open("agents", turnId)}
           onReuse={text => {
-            drafts.edit(prev => ({ text: prev.text ? prev.text + "\n" + text : text }));
+            drafts.reuse(text);
             panels.choose("chat");
           }}
           onFork={turnId => {

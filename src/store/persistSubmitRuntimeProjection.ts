@@ -6,6 +6,24 @@ export type SubmitSessionPersistence = (
   options?: ProjectSessionSaveOptions,
 ) => Promise<unknown>;
 
+export type SubmitSessionCheckpointAppend = (
+  workspace: string,
+  sessionId: number | string,
+  input: {
+    turnId: string;
+    expectedSessionRevision: number;
+    expectedCheckpointRevision: number;
+    event: unknown;
+    updatedAtMs: number;
+    nextCheckpoint?: unknown;
+  },
+  options?: ProjectSessionSaveOptions,
+) => Promise<{
+  readonly fallbackRequired: boolean;
+  readonly storageRevision: number;
+  readonly updatedAtMs?: number;
+}>;
+
 /** Owner checks run at the durable queue head, before bytes can commit. */
 export function withSubmitSessionPersistenceOwner(
   persist: SubmitSessionPersistence,
@@ -15,6 +33,17 @@ export function withSubmitSessionPersistenceOwner(
     ...options,
     isCurrent: () => isCurrent() && (options?.isCurrent?.() ?? true),
   });
+}
+
+/** Owner checks run at the durable queue head, before checkpoint events append. */
+export function withSubmitSessionAppendOwner<TAppend extends SubmitSessionCheckpointAppend>(
+  append: TAppend,
+  isCurrent: () => boolean,
+): TAppend {
+  return ((workspace, sessionId, appendInput, options) => append(workspace, sessionId, appendInput, {
+    ...options,
+    isCurrent: () => isCurrent() && (options?.isCurrent?.() ?? true),
+  })) as TAppend;
 }
 
 export interface SubmitRuntimeProjectionBaseInput<TState extends Record<string, any>> {

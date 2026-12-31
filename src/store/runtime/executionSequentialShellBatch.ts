@@ -9,6 +9,23 @@ import { reusableRuntimeV2ContractValidation } from "../../lib/runtime/execution
 
 const independentRead = new Set(["knowledge_search", "knowledge_get_excerpt", "load_skill"]);
 
+function commandReferencesPath(
+  args: Record<string, unknown> | undefined,
+  rawPath: string,
+  workspace: string,
+): boolean {
+  if (!args || !rawPath.trim()) return false;
+  const text = `${String(args.command || "")}\n${String(args.cwd || "")}`.replace(/\\/g, "/");
+  const norm = normalizeValidationWorkspaceCwd(rawPath, workspace) || rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  const base = norm.split("/").filter(Boolean).pop() || "";
+  if (norm && norm !== "." && text.includes(norm)) return true;
+  if (base && base.length >= 3) {
+    const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`(^|[\\s/"'=:(])${escaped}($|[\\s/"'=:),;])`).test(text)) return true;
+  }
+  return false;
+}
+
 export interface RuntimeV2ShellBatchInterruption {
   readonly predecessorToolCallId: string;
   readonly reasonCode:
@@ -97,6 +114,15 @@ export function runtimeV2SequentialShellBatchInterruption(
         const skipped = event.status === "blocked" && event.failureReasonCode === "provider_batch_predecessor_failed";
         if (source && event.status === "failed" && event.failureKind === "execution_failed" ||
             skipped && (source || predecessor.name === "run_command" && isSocketInspection(predecessor.arguments))) {
+          independentFailures.add(id);
+        }
+      }
+      if (command.kind === "execute_tool" && name === "run_command" &&
+          predecessor && PREPARED_WORKSPACE_READ_TOOLS.has(predecessor.name) &&
+          event.type === "tool.completed" && event.status === "failed" &&
+          event.failureKind === "target_invalid" && event.failureReasonCode === "target_not_found") {
+        const missingPath = String(predecessor.arguments?.path || "");
+        if (missingPath && !commandReferencesPath(args, missingPath, aggregate.turn.workspaceKey)) {
           independentFailures.add(id);
         }
       }

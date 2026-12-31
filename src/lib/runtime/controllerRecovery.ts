@@ -394,8 +394,35 @@ export function decideRuntimeV2SemanticFailureRecovery(input: {
     );
   if (!toolFailed && !validationStructurallyFailed) return null;
   const scope: RuntimeV2RecoveryScope = "action";
-  const fingerprint =
-    `${scope}:${runtimeV2ActionFingerprint(input.command)}`;
+  const actionFingerprint = runtimeV2ActionFingerprint(input.command);
+  const fingerprint = `${scope}:${actionFingerprint}`;
+  const readOnlyMissingTarget =
+    input.event.type === "tool.completed" &&
+    input.event.status === "failed" &&
+    input.event.failureKind === "target_invalid" &&
+    input.event.failureReasonCode === "target_not_found" &&
+    ["read_file", "list_directory", "glob_search", "grep_search"].includes(
+      String(input.command.payload.toolName || ""),
+    );
+  if (readOnlyMissingTarget) {
+    const failedKeys = new Set(
+      input.aggregate.events.flatMap((event) =>
+        event.type === "tool.completed" &&
+        event.sequence < input.event.sequence &&
+        event.status === "failed"
+          ? [event.idempotencyKey]
+          : [],
+      ),
+    );
+    const repeatedMissing = input.aggregate.events.some((event) =>
+      event.type === "command.scheduled" &&
+      event.sequence < input.event.sequence &&
+      event.command.kind === "execute_tool" &&
+      failedKeys.has(event.command.idempotencyKey) &&
+      runtimeV2ActionFingerprint(event.command) === actionFingerprint,
+    );
+    if (!repeatedMissing) return null;
+  }
   if (
     canRecordRuntimeV2Recovery(
       input.aggregate.recovery,

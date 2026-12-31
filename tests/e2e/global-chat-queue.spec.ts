@@ -177,6 +177,10 @@ async function queueFollowUp(page: Page, withAttachment = false) {
   const textarea = await startChatTurn(page);
   if (withAttachment) {
     await page.getByTitle("附加文件", { exact: true }).click();
+    const menu = page.getByTestId("composer-add-menu");
+    await expect(menu.getByRole("button", { name: "选择技能" })).toBeVisible();
+    await expect(menu.getByRole("button", { name: "引用项目文件" })).toHaveCount(0);
+    await menu.getByRole("button", { name: "添加附件" }).click();
     await expect(page.getByText(attachmentName, { exact: true })).toBeVisible();
   }
   await textarea.fill(followUp);
@@ -310,6 +314,7 @@ test("editing a stopped message replaces it in chat and model context without ch
   await expect.poll(() => visibleTurns(page)).toEqual([expect.objectContaining({ resultKind: "canceled" })]);
   await textarea.fill(draft);
   await page.getByTitle("附加文件", { exact: true }).click();
+  await page.getByTestId("composer-add-menu").getByRole("button", { name: "添加附件" }).click();
   await expect(page.getByText(attachmentName, { exact: true })).toBeVisible();
   const message = page.getByTestId("user-message-content");
   const actions = page.getByTestId("message-actions");

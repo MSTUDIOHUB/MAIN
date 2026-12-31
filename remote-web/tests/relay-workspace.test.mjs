@@ -81,6 +81,10 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     },
     async invoke(name, args) {
       switch (name) {
+        case "discover_personal_agent_skills": case "glob_search": return [];
+        case "canonicalize_workspace_path": return args.path;
+        case "get_git_status": return { isRepo: false };
+        case "get_file_metadata": case "read_file": throw new Error("ENOENT");
         case "remote_control_trigger_push": pushes.push(args); return;
         case "remote_control_send_payload": {
           const device = devices.get(args.targetPhoneId);
@@ -148,6 +152,8 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   const record = { id: 1, title: "Browser fixture", planLifecycleEpoch: "v1", active: true,
     storageStatus: "temporary", recordingDisabled: true, runtimeSnapshot: empty };
   useAppStore.setState({ ...empty, input: "desktop draft", currentWorkspace: workspace, currentSessionId: 1,
+    skills: [{ id: "comparison", name: "compare", desc: "对比两组数据", type: "instruction", active: true,
+      allowImplicitInvocation: false, content: "Always include a paired comparison table." }],
     workspaces: [{ path: workspace }], sessionsByWorkspace: { [workspace]: [record] },
     config: { ...initial.config, language: "zh", workspace, sessionRecordingEnabled: false },
     taskFlow: [...["甲", "乙", "丙"].map((value, id) => ({ type: "agent", id: id + 1, content: value.repeat(12000) })),
@@ -429,7 +435,12 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   await a.getByRole("option", { name: /可视化/ }).tap();
   await expect(a.getByTestId("composer-mode-chip-visualize")).toHaveText("可视化");
   await expect(field).toHaveValue("");
-  await field.pressSequentially("A vs B");
+  await field.pressSequentially("A vs B $comp");
+  const option = a.getByRole("option", { name: /compare/ });
+  await expect(option).toContainText("仅手动");
+  await option.tap();
+  await expect(field).toHaveValue("A vs B");
+  await expect(a.getByTestId("skill-selection-chip")).toHaveText("$compare");
   if (process.env.MAIN_WEB_SCREENSHOTS) await a.getByTestId("composer-input-shell").screenshot({
     path: process.env.MAIN_WEB_SCREENSHOTS + "/phone-command.png",
   });
@@ -438,7 +449,21 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   await expect(a.getByTestId("composer-mode-chip-visualize")).toHaveCount(0);
   await expect.poll(() => starts.length).toBe(1);
   assert.equal(starts[0].turnInputContextSignals.subagentPreference, "preferred");
-  assert.equal(starts[0].sessionGet().conversationTurns.at(-1).userPrompt, "/可视化 A vs B");
+  const submission = starts[0];
+  const { decodeSkillDraft } = load(path("src/lib/skillMentions.ts"));
+  const draft = decodeSkillDraft(submission.sessionGet().conversationTurns.at(-1).userPrompt);
+  assert.equal(draft.text, "/可视化 A vs B");
+  assert.deepEqual(draft.skills.map(s => s.name), ["compare"]);
+  await expect(a.getByTestId("skill-selection-chip")).toHaveCount(0);
+  const { instructions, warnings } = await submission.refreshWorkspaceAdmission(submission.runWorkspace, submission.text,
+    { includeProjectBaseline: false, mcp: "cached" });
+  assert.ok(instructions, JSON.stringify(warnings));
+  assert.deepEqual(instructions.skillCatalog.explicitSkillIds, ["panel:comparison"]);
+  const { systemInstruction } = load(path("src/store/runtime/executionProviderSystemInstruction.ts"));
+  const prompt = systemInstruction({ get: submission.sessionGet, context: {
+    ...submission, skillCatalog: instructions.skillCatalog,
+  } }, submission.text);
+  assert.match(prompt, /Always include a paired comparison table/);
   assert.equal(starts[0].sessionGet().conversationTurns.at(-1).networkRead.enabled, true);
   starts[0].sessionSet({ isGenerating: true, agentStatus: "running" });
   await expect(delegate(a)).toBeDisabled();

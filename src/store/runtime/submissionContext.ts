@@ -5,7 +5,7 @@ import {
   requestedRuntimeV2SelfControlOperation,
 } from "../../lib/runtime/completionRequirement";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions, type TurnCapability } from "../../lib/turnCapabilities";
-import type { SkillCatalogSnapshot } from "../../lib/agentSkills";
+import { hasExplicitExecutableSkill, type SkillCatalogSnapshot } from "../../lib/agentSkills";
 import { explicitWriteDirectory } from "../../lib/runtime/userWriteDirectory";
 import { decodeSkillDraft } from "../../lib/skillMentions";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
@@ -190,7 +190,9 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   if (selfControlOp) {
     return selfControlOp;
   }
-  if (isStandaloneChatArtifact(context.semanticIntent) && !context.executeAdmission &&
+  const authorizedScriptSkill = Boolean(context.runWorkspace?.trim() || context.fullAccess) &&
+    hasExplicitExecutableSkill(context.skillCatalog);
+  if (isStandaloneChatArtifact(context.semanticIntent) && !authorizedScriptSkill && !context.executeAdmission &&
       !editorDiagnostics && !shellRequest && !directive?.exactCommand && !explicitWriteDirectory(request)) {
     return { kind: "requested_operation", channel: "artifact" };
   }

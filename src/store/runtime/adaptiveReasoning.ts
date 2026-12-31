@@ -8,9 +8,20 @@ import type { StreamSettings } from "../../lib/streaming";
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS = 60_000;
 const initialDecisionShare = 0.8;
 const effortScale = { auto: 1, low: 0.75, medium: 1, high: 1.5, xhigh: 2.5 };
+const effortLadder: readonly LocalReasoningEffort[] = ["xhigh", "high", "medium", "low"];
 const lowerEffort: Partial<Record<LocalReasoningEffort, LocalReasoningEffort>> = {
   medium: "low", high: "medium", xhigh: "high",
 };
+
+export function stepDownLocalReasoningEffort(
+  effort: LocalReasoningEffort,
+  steps = 1,
+): LocalReasoningEffort | undefined {
+  const index = effortLadder.indexOf(effort);
+  if (index < 0) return undefined;
+  const target = Math.min(effortLadder.length - 1, index + Math.max(1, Math.floor(steps)));
+  return target > index ? effortLadder[target] : undefined;
+}
 
 /** Both automatic and explicitly enabled thinking use reasoningRequest=auto.
  * Only automatic decisions may learn to turn it off after repeated stalls. */
@@ -23,7 +34,7 @@ export function adaptiveReasoningPolicy(
     deriveProviderAdapterCapabilities(settings).reasoningToggle;
   const manual = settings.localReasoningMode === "on";
   const effort = settings.localReasoningEffort ?? "auto";
-  const retryEffort = enabled && manual && config.allowReasoningEffortFallback === true ? lowerEffort[effort] : undefined;
+  const retryEffort = enabled && manual && config.allowReasoningEffortFallback !== false ? lowerEffort[effort] : undefined;
   return { enabled, manual, effort, retryEffort };
 }
 
@@ -32,6 +43,7 @@ export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
   readonly readPressure?: Pick<ExecutionReadPressure, "repeated" | "fresh"> | null;
   readonly effort?: LocalReasoningEffort;
   readonly reserveRetry?: boolean;
+  readonly truncationRecoveryOccurrence?: number;
   readonly isLocal: boolean;
   readonly activeLaneRequests?: number;
   readonly estimatedInputTokens?: number;
@@ -102,6 +114,13 @@ export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
     const elapsed = input.deliveryModelMs;
     if (elapsed !== undefined && Number.isFinite(elapsed) && elapsed > 0) {
       derived = Math.min(derived, Math.max(Math.round(base), RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS - elapsed));
+    }
+    if (typeof input.truncationRecoveryOccurrence === "number" &&
+        Number.isFinite(input.truncationRecoveryOccurrence) &&
+        input.truncationRecoveryOccurrence > 0) {
+      derived = input.truncationRecoveryOccurrence >= 2
+        ? Math.min(derived, 45_000)
+        : Math.min(derived, Math.max(45_000, Math.round(derived * 0.4)), 90_000);
     }
   }
   const remaining = input.remainingDeadlineMs;

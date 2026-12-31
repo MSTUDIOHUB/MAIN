@@ -7,6 +7,10 @@ const load = createTsModuleLoader();
 const { createChatArtifact, isChatArtifact } = load("src/lib/chatArtifact.ts");
 const { normalizePreflightResult } = load("src/lib/intentPreflight.ts");
 const { resolveRuntimeV2ObjectiveAdmission } = load("src/store/runtime/submissionContext.ts");
+const { hasExplicitExecutableSkill } = load("src/lib/agentSkills.ts");
+const { selectRuntimeV2ProviderToolDefinitions } = load("src/store/runtime/executionProviderTools.ts");
+const { buildRuntimeV2DecisionInstruction } = load("src/store/runtime/executionNextRequestBudget.ts");
+const { runtimeV2ToolDefinitions } = load("src/store/runtime/executionToolDefinitions.ts");
 const spec = {
   schema: "codeart2d.pixelspec.v1", canvas: [16, 16],
   palette: { r: "#d13258", w: "#fff", b: "#111", x: "fff0" }, variants: { ocean: { r: "#1e5" } },
@@ -179,4 +183,115 @@ test("Global Chat Execute loads an explicit skill, repairs invalid input and del
     const invalid = { ...aggregate, events: aggregate.events.map(e => e === events[2] ? { ...e, ...change } : e) };
     assert.equal(runtimeV2CommandTaskReadyForConclusion(invalid), false, "a missing, replayed or altered attachment is insufficient");
   }
+});
+
+test("explicit script-backed Skill escapes artifact sandbox in workspace/Full Access and keeps non-contradictory guidance offline", () => {
+  const spriteSkillByFlag = {
+    entries: [{
+      id: "personal:sprite", name: "generate2dsprite", description: "Generate sprites via Python scripts.",
+      content: "Run scripts/forge_doctor.py", source: "personal", version: "11111111",
+      entryPath: "/home/.agents/skills/generate2dsprite/SKILL.md",
+      basePath: "/home/.agents/skills/generate2dsprite",
+      hasExecutableScripts: true,
+      supportingFiles: ["/home/.agents/skills/generate2dsprite/references/a.md"],
+      allowImplicitInvocation: false,
+    }],
+    explicitSkillIds: ["personal:sprite"], warnings: [], loadedAt: 1,
+  };
+  const spriteSkillByBody = {
+    ...spriteSkillByFlag,
+    entries: [{ ...spriteSkillByFlag.entries[0], hasExecutableScripts: undefined }],
+  };
+  const panelSkill = {
+    entries: [{
+      id: "panel:pixel", name: "pixel", description: "PixelSpec helper",
+      content: "Use python scripts/fake.py", source: "panel", version: "22222222",
+      entryPath: null, basePath: null, supportingFiles: [], allowImplicitInvocation: false,
+    }],
+    explicitSkillIds: ["panel:pixel"], warnings: [], loadedAt: 1,
+  };
+
+  assert.equal(hasExplicitExecutableSkill(spriteSkillByFlag), true);
+  assert.equal(hasExplicitExecutableSkill(spriteSkillByBody), true);
+  assert.equal(hasExplicitExecutableSkill(panelSkill), false);
+
+  const admit = (extra) => resolveRuntimeV2ObjectiveAdmission(
+    { runtimeRunIntent: "execute", semanticIntent: semantic, ...extra },
+    request,
+  ).completionRequirement;
+  assert.notEqual(admit({ runWorkspace: "/repo", skillCatalog: spriteSkillByFlag })?.channel, "artifact");
+  assert.notEqual(admit({ runWorkspace: "/repo", skillCatalog: spriteSkillByBody })?.channel, "artifact");
+  assert.notEqual(admit({ runWorkspace: "", fullAccess: true, skillCatalog: spriteSkillByFlag })?.channel, "artifact");
+  assert.equal(admit({ runWorkspace: "", skillCatalog: spriteSkillByFlag })?.channel, "artifact");
+  assert.equal(admit({ runWorkspace: "/repo", skillCatalog: panelSkill })?.channel, "artifact");
+
+  const rt = load("src/lib/runtime/index.ts");
+  const makePorts = (contextExtra, completionRequirement) => {
+    const run = { turnId: "t", runId: "r", sessionKey: "s", sessionEpoch: "e", attemptId: "a", parentRunId: null };
+    const aggregate = rt.transition(null, {
+      schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "turn.admitted", sequence: 0, eventId: "e0", at: 1, run,
+      turn: { turnId: "t", sessionKey: "s", sessionEpoch: "e", workspaceKey: contextExtra.runWorkspace || "__MAIN_GLOBAL_CHAT__", clientSubmissionId: "sub" },
+      strategy: "execute", objective: request, constraints: [], acceptanceCriteria: [], completionRequirement,
+    });
+    return {
+      aggregate,
+      ports: {
+        get: () => ({
+          config: { activeProfile: "local", language: "en" },
+          runtimeV2Checkpoints: { t: rt.createRuntimeV2Checkpoint({ aggregate, revision: 1, updatedAt: 1 }) },
+        }),
+        context: {
+          turnId: "t", runWorkspace: "", runSessionKey: "s", semanticIntent: semantic, phaseLanguage: "en",
+          turnInputContextSignals: { imageParts: 0, mentionedFilePaths: [], attachedFilePaths: [], subagentPreference: "unspecified" },
+          ...contextExtra,
+        },
+        live: {},
+      },
+      command: { kind: "request_model", phase: "observing", run, idempotencyKey: "cmd", payload: { mode: "execute" } },
+    };
+  };
+
+  const available = runtimeV2ToolDefinitions({ webSearchEnabled: false }, spriteSkillByFlag);
+  const scriptWs = makePorts({ runWorkspace: "/repo", skillCatalog: spriteSkillByFlag }, admit({ runWorkspace: "/repo", skillCatalog: spriteSkillByFlag }));
+  const scriptWsTools = selectRuntimeV2ProviderToolDefinitions({ ports: scriptWs.ports, command: scriptWs.command, available }).map(t => t.function.name);
+  assert.ok(scriptWsTools.includes("run_command"));
+  assert.ok(scriptWsTools.includes("write_file"));
+
+  const pureArtifactWs = makePorts({ runWorkspace: "/repo" }, { kind: "requested_operation", channel: "artifact" });
+  const pureArtifactTools = selectRuntimeV2ProviderToolDefinitions({ ports: pureArtifactWs.ports, command: pureArtifactWs.command, available }).map(t => t.function.name);
+  assert.ok(pureArtifactTools.includes("create_artifact"));
+  assert.ok(!pureArtifactTools.includes("list_directory"));
+  assert.ok(!pureArtifactTools.includes("read_file"));
+  assert.ok(!pureArtifactTools.includes("tool_search"));
+
+  const readArtifactWs = makePorts(
+    { runWorkspace: "/repo", semanticIntent: { ...semantic, requiredCapabilities: ["workspace_read"] } },
+    { kind: "requested_operation", channel: "artifact" },
+  );
+  const readArtifactTools = selectRuntimeV2ProviderToolDefinitions({ ports: readArtifactWs.ports, command: readArtifactWs.command, available }).map(t => t.function.name);
+  assert.ok(readArtifactTools.includes("read_file"));
+  assert.ok(readArtifactTools.includes("create_artifact"));
+
+  const mentionedArtifactWs = makePorts(
+    {
+      runWorkspace: "/repo",
+      turnInputContextSignals: { imageParts: 0, mentionedFilePaths: ["README.md"], attachedFilePaths: [], subagentPreference: "unspecified" },
+    },
+    { kind: "requested_operation", channel: "artifact" },
+  );
+  assert.ok(selectRuntimeV2ProviderToolDefinitions({ ports: mentionedArtifactWs.ports, command: mentionedArtifactWs.command, available })
+    .some(t => t.function.name === "read_file"));
+
+  const offlineScript = makePorts({ runWorkspace: "", skillCatalog: spriteSkillByFlag }, { kind: "requested_operation", channel: "artifact" });
+  const offlineTools = selectRuntimeV2ProviderToolDefinitions({ ports: offlineScript.ports, command: offlineScript.command, available });
+  const msg = buildRuntimeV2DecisionInstruction({
+    command: offlineScript.command, aggregate: offlineScript.aggregate, tools: offlineTools, coverage: [],
+    sourceOnlyFrontier: false, actionWindow: null, preferredValidation: "", approvedPlan: null,
+    hasExplicitScriptSkill: true, editorInstruction: "", editorDiagnosticRepair: false, projectValidationReceipt: "",
+    executionContract: null, executionContractAdvance: { required: false, pendingTargets: [] },
+    validationCorrection: { active: false, diagnosticSourceHints: [], validationCommandUnavailable: false, validationDependencyMissing: false, automaticDiagnostic: false, validationDiagnosticDelta: null, failedValidationCommand: "", failedValidationCwd: "" },
+    projectValidationCommands: [], structuredActionRequired: false, phaseLanguage: "en", gameViewInstruction: () => "",
+  });
+  assert.match(String(msg.content), /report the missing capability honestly/i);
+  assert.doesNotMatch(String(msg.content), /For pixel art send one static PixelSpec JSON string/);
 });

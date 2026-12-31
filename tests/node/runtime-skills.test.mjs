@@ -531,3 +531,98 @@ test("Plan discovery records Skill metadata as tool guidance without claiming a 
   assert.equal(messages.length, 1);
   assert.doesNotMatch(messages[0].content, /EXECUTE_SKILL_BODY_SENTINEL/);
 });
+
+test("executionToolPort tolerates parent SKILL.md expected_version on first unread resource read only", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const receivedArgs = [];
+  const docEntry = {
+    id: "personal:sprite",
+    name: "sprite",
+    description: "Sprite skill",
+    source: "personal",
+    content: "# Sprite\nBody text",
+    entryPath: "/skills/sprite/SKILL.md",
+    basePath: "/skills/sprite",
+    realBasePath: "/skills/sprite",
+    resourceEntryPath: "/skills/sprite/SKILL.md",
+    version: "parent01",
+    allowImplicitInvocation: true,
+    supportingFiles: ["/skills/sprite/references/guide.md"],
+  };
+  const skillCatalog = Object.freeze({
+    entries: Object.freeze([Object.freeze(docEntry)]),
+    explicitSkillIds: Object.freeze([docEntry.id]),
+    warnings: Object.freeze([]),
+    loadedAt: 1,
+  });
+  const loader = createTsModuleLoader({
+    "../../lib/toolExecutor": {
+      executeTool: async (_toolName, args) => {
+        receivedArgs.push({ ...args });
+        if (args.expected_version && args.expected_version !== "res00001") {
+          throw new Error("SKILL_VERSION_MISMATCH: resource version mismatch");
+        }
+        return JSON.stringify({
+          type: "skill.resource",
+          id: docEntry.id,
+          ref: "s:12345678",
+          readTarget: { skill_id: "s:12345678", expected_version: "res00001", resource: args.resource },
+          resource: args.resource,
+          version: "res00001",
+          content: "Guide body",
+          disclosure: "full",
+          returnedRange: { startLine: 1, endLine: 1, startChar: 0, endChar: 10 },
+          totalLines: 1,
+          totalChars: 10,
+          effect: "resource_guidance_no_additional_permissions",
+        });
+      },
+    },
+  });
+  const rt = loader("src/lib/runtime/index.ts");
+  const run = { turnId: "t", runId: "r", sessionKey: "s", sessionEpoch: "e", attemptId: "a", parentRunId: null };
+  let state = rt.transition(null, {
+    schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "turn.admitted", sequence: 0, eventId: "e0", at: 1, run,
+    turn: { turnId: "t", sessionKey: "s", sessionEpoch: "e", workspaceKey: "/repo", clientSubmissionId: "sub" },
+    strategy: "execute", objective: "Load skill resource", constraints: [], acceptanceCriteria: [],
+    completionRequirement: { kind: "open_workspace" },
+  });
+  state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "run.started", sequence: 1, eventId: "e1", at: 2, run, phase: "observing" });
+  const live = loader("src/store/runtime/executionTypes.ts").createRuntimeV2LiveExecutionState();
+  const rawPort = loader("src/store/runtime/executionToolPort.ts").createRuntimeV2ToolPort({
+    get: () => ({
+      config: { activeProfile: "local", language: "en" },
+      runtimeV2Checkpoints: { t: rt.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt }) },
+    }),
+    context: { turnId: "t", runtimeRunIntent: "execute", runWorkspace: "/repo", runSessionKey: "s", phaseLanguage: "en", skillCatalog },
+    live, nextId: (p) => `${p}-${state.nextSequence}`, now: () => 10, logStoreEvent() {},
+  });
+  const port = loader("src/store/runtime/readOnlyToolReceipt.ts").withRuntimeV2ModelReceipt({
+    get: () => ({
+      config: { activeProfile: "local", language: "en" },
+      runtimeV2Checkpoints: { t: rt.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt }) },
+    }),
+    context: { turnId: "t", runtimeRunIntent: "execute", runWorkspace: "/repo", runSessionKey: "s", phaseLanguage: "en", skillCatalog },
+    live, nextId: (p) => `${p}-${state.nextSequence}`, now: () => 10, logStoreEvent() {},
+  }, rawPort);
+  const runCall = async (id, args) => {
+    live.messages.push({ role: "assistant", content: "", tool_calls: [{ id, type: "function", function: { name: "load_skill", arguments: JSON.stringify(args) } }] });
+    const command = { kind: "execute_tool", phase: "observing", run, idempotencyKey: id, payload: { toolName: "load_skill", toolCallId: id, arguments: args } };
+    state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "command.scheduled", sequence: state.nextSequence, eventId: `s-${id}`, at: state.nextSequence + 5, run, command });
+    const receipt = await port.execute({ run, command, signal: new AbortController().signal });
+    state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, ...receipt, sequence: state.nextSequence, eventId: `r-${id}`, at: state.nextSequence + 6, run });
+    return receipt;
+  };
+  // First unread resource read with parent SKILL.md version strips expected_version and succeeds.
+  const first = await runCall("c1", { skill_id: docEntry.id, resource: "references/guide.md", expected_version: "parent01" });
+  assert.equal(first.status, "succeeded");
+  assert.equal(receivedArgs[0].expected_version, undefined);
+  // Continuation with parent version is NOT stripped and still rejects.
+  const cont = await runCall("c2", { skill_id: docEntry.id, resource: "references/guide.md", expected_version: "parent01", start_line: 1 });
+  assert.equal(cont.status, "failed");
+  assert.match(cont.modelContent, /SKILL_VERSION_MISMATCH/);
+  // Re-read of already-loaded resource with parent version is NOT stripped and still rejects.
+  const reread = await runCall("c3", { skill_id: docEntry.id, resource: "references/guide.md", expected_version: "parent01" });
+  assert.equal(reread.status, "failed");
+  assert.match(reread.modelContent, /SKILL_VERSION_MISMATCH/);
+});

@@ -80,7 +80,8 @@ function serialized(value: unknown): string {
   return JSON.stringify(value) ?? "";
 }
 
-function estimatePromptTokens(value: JsonRecord): number {
+function estimatePromptTokens(value: unknown): number {
+  if (value === undefined || value === null) return 0;
   let inlineImages = 0;
   const text = JSON.stringify(value, function (key, entry: unknown) {
     if (key === "images" && Array.isArray(entry) && entry.every(image => typeof image === "string")) {
@@ -93,7 +94,7 @@ function estimatePromptTokens(value: JsonRecord): number {
       return "[inline image]";
     }
     return entry;
-  });
+  }) ?? "";
   return estimateTokens(text) + inlineImages * 1000;
 }
 
@@ -203,9 +204,9 @@ export function beginProviderContextAudit(
     system: digest(systemValue),
     messages: history.map(digest), tools: schemaEntries.map(([, schema]) => digest(schema)),
     options: digest(settings),
-    systemTokens: systemValue === undefined ? 0 : estimateTokens(serialized(systemValue)),
+    systemTokens: systemValue === undefined ? 0 : estimatePromptTokens(systemValue),
     toolTokenEstimates: schemaEntries.map(([, schema]) => estimateTokens(schema)),
-    messageTokenEstimates: history.map(msg => estimateTokens(serialized(msg))),
+    messageTokenEstimates: history.map(msg => estimatePromptTokens(msg)),
     estimatedInputTokens,
   };
   const scope = JSON.stringify([audit.turnId, audit.runId, audit.attemptId]);

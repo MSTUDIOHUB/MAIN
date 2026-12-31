@@ -359,6 +359,7 @@ export async function runIntentPreflight(params: {
   mainModeKey: MainModeKey;
   hasWorkspace?: boolean;
   explicitIntent?: ResolvedUserIntent;
+  readonly selectedSkillDescriptions?: Readonly<Record<string, string>>;
   previousRequest?: string;
   previousInvestigation?: { readonly turnId: string; readonly request: string; readonly findings: string };
   planContinuationCandidates?: readonly PlanContinuationCandidate[];
@@ -528,7 +529,7 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt.",
-    'Choose answerFormat="artifact" for a standalone downloadable chat attachment (pixel sprite, SVG, text, Markdown, JSON or CSV), workType="implement", requiredCapabilities=[] unless separate access is requested. Preserve workspace_write for project changes, edits or saving to a local path. An attachment is not a MAIN control or a shell command.',
+    'Choose answerFormat="artifact" only when a self-contained downloadable chat attachment (pixel sprite, SVG, text, Markdown, JSON or CSV) without shell commands, scripts, external generators or local file outputs satisfies the request, workType="implement", requiredCapabilities=[] unless separate access is requested. Do NOT choose answerFormat="artifact" when an explicitly selected Skill (see selectedSkills / selectedSkillDescriptions) requires running scripts, external generators or saving workspace outputs and a workspace or Full Access is available. Preserve workspace_write for project changes, edits or saving to a local path. An attachment is not a MAIN control or a shell command.',
     'Choose answerFormat="canvas" for an inline visualization or when an interactive preview, chart or diagram would explain the result better, even without a slash command. Respect text-only and exact formats. Presentation alone needs no tools or MAIN operation. Preserve the underlying work and its permissions.',
     ...(hasVisualizePrefix(currentRequest) ? [
       'The leading slash command requests answerFormat="canvas" in chat. Creating a self-contained HTML widget here is workType="answer" with requiredCapabilities=[]. Preserve any separate request to inspect files, save or modify files (workspace_write), run commands, and all user restrictions.',
@@ -547,9 +548,19 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     ] : []),
     `Mode: ${params.mainModeKey}; explicit intent: ${params.explicitIntent ?? "none"}; workspace: ${params.hasWorkspace === true}; language: ${params.language}.`,
   ].join("\n");
+  const selectedSkillDescriptions = params.selectedSkillDescriptions
+    ? Object.fromEntries(
+        skills
+          .map((skill) => [skill.name, params.selectedSkillDescriptions?.[skill.name]?.trim().slice(0, 280) || ""] as const)
+          .filter(([, desc]) => desc.length > 0),
+      )
+    : undefined;
   const userPrompt = JSON.stringify({
     currentRequest,
     ...(skills.length ? { selectedSkills: skills.map(skill => skill.name) } : {}),
+    ...(selectedSkillDescriptions && Object.keys(selectedSkillDescriptions).length > 0
+      ? { selectedSkillDescriptions }
+      : {}),
     ...(params.firstResponse?.recentConversation?.length && !params.previousInvestigation && !planContinuationCandidates.length
       ? { recentConversation: params.firstResponse.recentConversation } : {}),
     ...(params.firstResponse?.mentionedPaths?.length ? { mentionedPaths: params.firstResponse.mentionedPaths.slice(0, 12) } : {}),

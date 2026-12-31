@@ -366,6 +366,37 @@ test("Global Chat is available after pairing and submits without a workspace, fi
   assert.deepEqual(starts[0].attachedFilesSnapshot, []);
 });
 
+test("a paired Global Chat selects one manual skill by reference and admits its instructions without changing the desktop draft", async () => {
+  const f = setup();
+  const skill = { name: "review", desc: "Inspect", type: "instruction", active: true, allowImplicitInvocation: false };
+  useAppStore.setState({ skills: [
+    { ...skill, id: "first", content: "Use the first checklist." },
+    { ...skill, id: "second", content: "Use the second checklist." },
+  ] });
+  await f.send({ type: "create_session", workspaceKey: store.GLOBAL_CHAT_KEY });
+  const target = f.state().sessionTarget;
+  const { runRemoteWorkbench } = load("src/store/remoteWorkbench.ts");
+  const { entries } = await runRemoteWorkbench(target, { kind: "skillPicker" }, remoteSessionActions(f.selection()), () => true, "picker");
+  assert.equal(entries.length, 2);
+  const { encodeSkillDraft } = load("src/lib/skillMentions.ts");
+  const text = encodeSkillDraft("Check the text", [entries[1]]);
+  const result = await f.send({ type: "send_instruction", target, text });
+  assert.ok(result.ok, JSON.stringify(result));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const [run] = starts;
+  assert.equal(run.runWorkspace, "");
+  assert.equal(run.text, text);
+  const { instructions } = await run.refreshWorkspaceAdmission(run.runWorkspace, run.text, { includeProjectBaseline: false, mcp: "cached" });
+  assert.deepEqual(instructions.skillCatalog.explicitSkillIds, ["panel:second"]);
+  const { systemInstruction } = load("src/store/runtime/executionProviderSystemInstruction.ts");
+  const system = systemInstruction({ get: run.sessionGet, context: {
+    ...run, readOnlyStrategy: "chat", skillCatalog: instructions.skillCatalog,
+  } }, run.text);
+  assert.match(system, /Use the second checklist/);
+  assert.doesNotMatch(system, /Use the first checklist/);
+  assert.equal(useAppStore.getState().input, "desktop");
+});
+
 async function setupVisibleGlobalChat() {
   const f = setup();
   await f.send({ type: "create_session", workspaceKey: store.GLOBAL_CHAT_KEY });

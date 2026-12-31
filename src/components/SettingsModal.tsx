@@ -3553,7 +3553,7 @@ export default function SettingsModal({
                             </div>
                             <div className="settings-pref__control">
                               <ToggleSwitch aria-labelledby="local-effort-fallback-label" data-testid="local-effort-fallback"
-                                checked={config.allowReasoningEffortFallback === true}
+                                checked={config.allowReasoningEffortFallback !== false}
                                 disabled={!canChangeCurrentModel || config.adaptiveReasoningRecovery === false}
                                 onCheckedChange={checked => setConfig({ allowReasoningEffortFallback: checked })} />
                             </div>
