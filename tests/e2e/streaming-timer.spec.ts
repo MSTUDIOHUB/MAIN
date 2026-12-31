@@ -593,6 +593,25 @@ test("composer subagent preference toggle activates after the current run stops"
   }
 });
 
+test("the chat scrollbar auto-hides while reading history during streaming", async ({ page }) => {
+  await page.goto("/?e2eScenario=streaming-responsiveness");
+  const chat = page.getByTestId("chat-scroll-container");
+  await expect.poll(() => chat.evaluate(el => el.scrollTop)).toBeGreaterThan(900);
+  await chat.hover({ position: { x: 40, y: 100 } });
+  await page.mouse.wheel(0, -900);
+  await expect(page.getByRole("button", { name: "返回对话底部" })).toBeVisible();
+
+  await page.mouse.move(10, 10);
+  await expect(chat).toHaveAttribute("data-scrolling", "true");
+  await expect(chat).toHaveCSS("scrollbar-color", /^rgb\(/);
+  await expect(chat).toHaveCSS("scrollbar-color", /^rgba\(0, 0, 0, 0\)/);
+
+  await chat.hover({ position: { x: 40, y: 100 } });
+  await expect(chat).toHaveCSS("scrollbar-color", /^rgb\(/);
+  await page.mouse.move(10, 10);
+  await expect(chat).toHaveCSS("scrollbar-color", /^rgba\(0, 0, 0, 0\)/);
+});
+
 test("chat history stays in place while reading and returns to the latest reply during streaming", async ({ page }, testInfo) => {
   await page.goto("/?e2eScenario=streaming-responsiveness");
 

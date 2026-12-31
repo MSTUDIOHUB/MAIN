@@ -9,7 +9,8 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
-import Sidebar from "./components/Sidebar";
+import Sidebar, { type SessionDeleteTarget } from "./components/Sidebar";
+import { BatchSessionDeleteDialog, type BatchDeleteSessionItem } from "./components/BatchSessionDeleteDialog";
 import { SessionMemberViewer } from "./components/SessionMemberViewer";
 import type { MemberSelection } from "./store/sessionCollaborationView";
 import "./components/Workbench.css";
@@ -248,6 +249,11 @@ type PendingSessionDelete = {
   id: number;
   title: string;
   workspaceLabel: string;
+} | null;
+
+type PendingBatchSessionDelete = {
+  items: BatchDeleteSessionItem[];
+  onDone?: () => void;
 } | null;
 
 type PendingWorkspaceAction = {
@@ -581,6 +587,23 @@ function chooseSessionAfterDelete(sessions: any[], deletedId: number) {
   return remaining[Math.min(index - 1, remaining.length - 1)] || null;
 }
 
+function chooseSessionAfterBatchDelete(
+  sessions: any[],
+  currentId: number,
+  deletedIds: ReadonlySet<number>,
+) {
+  const orderedSessions = sortSessionsByRecent(sessions || []).filter(s => !s.collaborationMember);
+  const index = orderedSessions.findIndex((session) => session.id === currentId);
+  const remaining = orderedSessions.filter((session) => !deletedIds.has(session.id));
+  if (remaining.length === 0) return null;
+  if (index <= 0) return remaining[0] || null;
+  const survivedBefore = orderedSessions
+    .slice(0, index)
+    .filter((session) => !deletedIds.has(session.id));
+  if (survivedBefore.length > 0) return survivedBefore[survivedBefore.length - 1];
+  return remaining[0] || null;
+}
+
 function getSessionDeleteTitle(session: any, language: string): string {
   const fallback = language === "en" ? "Untitled session" : "未命名会话";
   return normalizeConversationDisplayTitle(session?.title || "", language === "en" ? 56 : 42, fallback);
@@ -595,14 +618,18 @@ function getWorkspaceDeleteLabel(scopeKey: string, workspaces: any[], language: 
 
 function mergeSessionsAfterDelete(
   localSessions: any[],
-  deletedId: number,
+  deletedIdsInput: number | ReadonlySet<number>,
   diskSessions: any[],
   selectedId: number | null,
 ) {
+  const isDeleted = (sessionId: number) =>
+    typeof deletedIdsInput === "number"
+      ? sessionId === deletedIdsInput
+      : deletedIdsInput.has(sessionId);
   const diskById = new Map(diskSessions.map((session) => [String(session.id), session]));
   const merged: any[] = [];
   for (const localSession of localSessions) {
-    if (localSession.id === deletedId) continue;
+    if (isDeleted(localSession.id)) continue;
     if (shouldDiscardMissingSession(localSession)) continue;
     const diskSession = diskById.get(String(localSession.id));
     if (diskSession) {
@@ -619,7 +646,7 @@ function mergeSessionsAfterDelete(
     }
   }
   for (const diskSession of diskById.values()) {
-    if (diskSession.id !== deletedId && !shouldDiscardMissingSession(diskSession)) {
+    if (!isDeleted(diskSession.id) && !shouldDiscardMissingSession(diskSession)) {
       merged.push({ ...diskSession, active: selectedId != null && diskSession.id === selectedId });
     }
   }
@@ -775,6 +802,7 @@ export default function App() {
   const [sessionMigrationError, setSessionMigrationError] = useState<string | null>(null);
   const [sessionMigrationAttempt, setSessionMigrationAttempt] = useState(0);
   const [pendingSessionDelete, setPendingSessionDelete] = useState<PendingSessionDelete>(null);
+  const [pendingBatchSessionDelete, setPendingBatchSessionDelete] = useState<PendingBatchSessionDelete>(null);
   const [pendingWorkspaceAction, setPendingWorkspaceAction] = useState<PendingWorkspaceAction | null>(null);
   const [isForkingSession, setIsForkingSession] = useState(false);
 
@@ -3655,6 +3683,209 @@ export default function App() {
     });
   }, [config.language, workspaces]);
 
+  const handleRequestBatchDeleteSessions = useCallback((
+    targets: SessionDeleteTarget[],
+    onDone?: () => void,
+  ) => {
+    const state = useAppStore.getState();
+    const seen = new Set<string>();
+    const items: BatchDeleteSessionItem[] = [];
+    for (const target of targets) {
+      if (!target?.scopeKey || isWorkspaceClearSubmissionBarrierActive(target.scopeKey)) continue;
+      const key = resolveSessionRuntimeKey(target.scopeKey, target.id);
+      if (!key || seen.has(key)) continue;
+      const session = (state.sessionsByWorkspace[target.scopeKey] || []).find((item: any) => item.id === target.id);
+      if (!session || session.collaborationMember || shouldDiscardMissingSession(session)) continue;
+      seen.add(key);
+      items.push({
+        scopeKey: target.scopeKey,
+        id: target.id,
+        title: getSessionDeleteTitle(session, config.language),
+        workspaceLabel: getWorkspaceDeleteLabel(target.scopeKey, workspaces, config.language),
+        hasCollaboration: hasCollaborationGroup(state, target.scopeKey, target.id),
+      });
+    }
+    if (items.length === 0) return;
+    setPendingBatchSessionDelete({ items, onDone });
+  }, [config.language, workspaces]);
+
+  const performBatchDeleteSessions = useCallback(async (
+    items: BatchDeleteSessionItem[],
+    reviewsByKey: Map<string, DeletionReview>,
+    discardDrafts: boolean,
+    onDone?: () => void,
+  ) => {
+    const byScope = new Map<string, BatchDeleteSessionItem[]>();
+    for (const item of items) {
+      const list = byScope.get(item.scopeKey);
+      if (list) list.push(item);
+      else byScope.set(item.scopeKey, [item]);
+    }
+
+    let failedCount = 0;
+
+    for (const [scopeKey, scopeItems] of byScope.entries()) {
+      if (isWorkspaceClearSubmissionBarrierActive(scopeKey)) {
+        failedCount += scopeItems.length;
+        continue;
+      }
+
+      const batchGeneration = (workspaceSessionReadGenerations.current.get(scopeKey) ?? 0) + 1;
+      workspaceSessionReadGenerations.current.set(scopeKey, batchGeneration);
+
+      const allRemovedIds = new Set<number>();
+      const regularIds: number[] = [];
+
+      for (const item of scopeItems) {
+        if (item.hasCollaboration) {
+          const key = resolveSessionRuntimeKey(scopeKey, item.id);
+          const review = key ? reviewsByKey.get(key) : undefined;
+          if (!review || !review.current()) {
+            failedCount += 1;
+            continue;
+          }
+          try {
+            await deleteReviewedGroup(
+              review,
+              discardDrafts,
+              () => !isWorkspaceClearSubmissionBarrierActive(scopeKey),
+            );
+            allRemovedIds.add(item.id);
+            for (const memberId of review.memberIds) {
+              allRemovedIds.add(memberId);
+            }
+          } catch (error) {
+            failedCount += 1;
+            appendDebugLog("warn", "session.storage", {
+              phase: "batch_delete_group_failed",
+              scopeKey,
+              sessionId: item.id,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        } else {
+          if (hasCollaborationGroup(useAppStore.getState(), scopeKey, item.id)) {
+            failedCount += 1;
+            continue;
+          }
+          regularIds.push(item.id);
+          allRemovedIds.add(item.id);
+        }
+      }
+
+      if (allRemovedIds.size === 0) continue;
+
+      const stateBefore = useAppStore.getState();
+      const sessionsBeforeDelete = stateBefore.sessionsByWorkspace[scopeKey] || [];
+      const isCurrentScope = scopeKey === resolveSessionWorkspaceKey(stateBefore.currentWorkspace);
+      const activeId = isCurrentScope
+        ? stateBefore.currentSessionId
+        : stateBefore.activeSessionByWorkspace[scopeKey] ?? null;
+      const activeWasDeleted = activeId !== null && allRemovedIds.has(activeId);
+      const nextSession = activeWasDeleted
+        ? chooseSessionAfterBatchDelete(sessionsBeforeDelete, activeId, allRemovedIds)
+        : null;
+      const nextSessionId = nextSession?.id ?? null;
+      const nextSessionKey = resolveSessionRuntimeKey(scopeKey, nextSessionId);
+
+      setMemberPreview((selection) =>
+        selection?.workspace === scopeKey && allRemovedIds.has(selection.sessionId)
+          ? null
+          : selection,
+      );
+
+      for (const removedId of allRemovedIds) {
+        const key = resolveSessionRuntimeKey(scopeKey, removedId);
+        if (key) sessionTranscriptCacheRef.current.delete(key);
+      }
+
+      if (isCurrentScope && activeWasDeleted) {
+        sessionRecoveryAttemptRef.current = "";
+        lastSessionRuntimeSignatureRef.current = "";
+        autosaveSuspendedForSessionRef.current = nextSessionKey || "";
+      }
+
+      for (const removedId of allRemovedIds) {
+        if (activeWasDeleted && removedId === activeId) continue;
+        removeSession(scopeKey, removedId);
+      }
+      if (activeWasDeleted && activeId !== null) {
+        removeSession(scopeKey, activeId, { nextSessionId });
+      }
+
+      if (isCurrentScope && activeWasDeleted) {
+        useAppStore.setState({ ...CLOSED_SESSION_PANEL_STATE });
+        if (nextSession) {
+          void restoreSessionState(nextSession, nextSession.id, scopeKey);
+        } else {
+          autosaveSuspendedForSessionRef.current = "";
+          resetToEmptyChatView();
+        }
+      }
+
+      setPendingSessionDelete((current) =>
+        current && current.scopeKey === scopeKey && allRemovedIds.has(current.id)
+          ? null
+          : current,
+      );
+
+      for (const removedId of allRemovedIds) {
+        const sessionTempKey = resolveSessionRuntimeKey(scopeKey, removedId);
+        if (!sessionTempKey) continue;
+        void deleteChatSessionTempFiles(sessionTempKey).catch((error) => {
+          appendDebugLog("warn", "session.temp", {
+            phase: "delete_failed",
+            scopeKey,
+            sessionId: removedId,
+            sessionTempKey,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+
+      let lastDiskSessions: any[] | null = null;
+      for (const id of regularIds) {
+        try {
+          lastDiskSessions = await deleteProjectSession(scopeKey, id);
+        } catch (error) {
+          failedCount += 1;
+          appendDebugLog("warn", "session.storage", {
+            phase: "batch_delete_failed",
+            scopeKey,
+            sessionId: id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      if (
+        lastDiskSessions !== null &&
+        batchGeneration === workspaceSessionReadGenerations.current.get(scopeKey) &&
+        !isWorkspaceClearSubmissionBarrierActive(scopeKey)
+      ) {
+        useAppStore.setState((latest: any) => ({
+          sessionsByWorkspace: {
+            ...latest.sessionsByWorkspace,
+            [scopeKey]: mergeSessionsAfterDelete(
+              latest.sessionsByWorkspace[scopeKey] || [],
+              allRemovedIds,
+              lastDiskSessions!,
+              scopeKey === resolveSessionWorkspaceKey(latest.currentWorkspace)
+                ? latest.currentSessionId
+                : latest.activeSessionByWorkspace[scopeKey] ?? null,
+            ),
+          },
+        }));
+      }
+    }
+
+    if (failedCount > 0) {
+      throw new Error(`Failed to delete ${failedCount} session(s).`);
+    }
+    setPendingBatchSessionDelete(null);
+    onDone?.();
+  }, [removeSession, resetToEmptyChatView, restoreSessionState]);
+
   const handleRenameSession = useCallback((scopeKey: string, sessionId: number, rawTitle: string) => {
     const nextTitle = normalizeManualSessionTitle(rawTitle);
     if (!nextTitle || isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
@@ -4527,6 +4758,7 @@ export default function App() {
         onCreateSession={handleCreateSessionForScope}
         onSelectSession={handleSelectSession}
         onDeleteSession={handleDeleteSession}
+        onDeleteSessions={handleRequestBatchDeleteSessions}
         onForkSession={(scopeKey, id) => void handleForkSession(scopeKey, id)}
         onRenameSession={handleRenameSession}
         isForkingSession={isForkingSession}
@@ -4667,6 +4899,21 @@ export default function App() {
           error={pendingWorkspaceAction.error}
           onCancel={() => setPendingWorkspaceAction(null)}
           onConfirm={() => void confirmWorkspaceAction()}
+        />
+      )}
+      {pendingBatchSessionDelete && (
+        <BatchSessionDeleteDialog
+          items={pendingBatchSessionDelete.items}
+          zh={config.language !== "en"}
+          onCancel={() => setPendingBatchSessionDelete(null)}
+          onConfirm={(reviewsByKey, discardDrafts) =>
+            performBatchDeleteSessions(
+              pendingBatchSessionDelete.items,
+              reviewsByKey,
+              discardDrafts,
+              pendingBatchSessionDelete.onDone,
+            )
+          }
         />
       )}
       {pendingSessionDelete && hasCollaborationGroup(useAppStore.getState(), pendingSessionDelete.scopeKey, pendingSessionDelete.id) ?

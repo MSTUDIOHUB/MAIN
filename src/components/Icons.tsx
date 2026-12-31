@@ -86,6 +86,13 @@ export const IconSearch = createIcon(<><circle cx="11" cy="11" r="8" /><line x1=
 export const IconInfo = createIcon(<><circle cx="12" cy="12" r="10" /><line x1="12" y1="16" x2="12" y2="12" /><line x1="12" y1="8" x2="12.01" y2="8" /></>);
 export const IconCircleHelp = createIcon(<><circle cx="12" cy="12" r="10" /><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 2.5-3 4" /><path d="M12 17h.01" /></>);
 export const IconTrash = createIcon(<><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></>);
+export const IconListChecks = createIcon(<>
+  <path d="m3 7 2 2 4-4" />
+  <path d="m3 17 2 2 4-4" />
+  <path d="M13 6h8" />
+  <path d="M13 12h8" />
+  <path d="M13 18h8" />
+</>);
 export const IconShield = createIcon(<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />);
 export const IconBook = createIcon(<><path d="M12 6C9 4 6 3.8 2 5v14c4-1.2 7-1 10 1 3-2 6-2.2 10-1V5c-4-1.2-7-1-10 1Zm0 0v14" /></>);
 export const IconZap = createIcon(<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />);

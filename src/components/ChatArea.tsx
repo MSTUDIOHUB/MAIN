@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { useUnityEditorReconnect } from "./useUnityEditorReconnect";
+import { useAutoHideScrollbar } from "./useAutoHideScrollbar";
 import TurnOutputs from "./TurnOutputs";
 import { BookmarkList, ReplyActions, TurnTiming, turnTag, useTurnBookmarks } from "./TurnActions";
 import { normalizeChatWidth } from "../lib/chatLayout";
@@ -3130,9 +3131,10 @@ export default function ChatArea({
     return () => container.removeEventListener("wheel", handleWheel);
   }, [followingLiveTurn]);
 
-  const handleScroll = useCallback(() => {
-    const el = chatContainerRef.current;
-    if (!el) return;
+  const handleAutoHideScroll = useAutoHideScrollbar();
+  const handleScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    handleAutoHideScroll(event);
+    const el = event.currentTarget;
 
     const viewport = chatViewportSizeRef.current;
     const clientHeight = el.clientHeight;
@@ -3166,7 +3168,7 @@ export default function ChatArea({
       }
     }
     setActiveVisibleTurnId(visibleConversationTurns.at(-1)?.id || null);
-  }, [isAutoScroll, visibleConversationTurns]);
+  }, [handleAutoHideScroll, isAutoScroll, visibleConversationTurns]);
 
   const jumpToLatest = (event?: React.MouseEvent<HTMLButtonElement>) => {
     const el = chatContainerRef.current;
@@ -5158,7 +5160,7 @@ export default function ChatArea({
         onScroll={handleScroll}
         tabIndex={-1}
         data-testid="chat-scroll-container"
-        className="chat-transcript min-h-0 flex-1 overflow-y-auto pt-5"
+        className="chat-transcript auto-hide-scrollbar min-h-0 flex-1 overflow-y-auto pt-5"
       >
 
         {!hasTranscript ? (
