@@ -1712,6 +1712,97 @@ export async function rebuildProjectSessionsIndex(workspace: string): Promise<an
   return sessions;
 }
 
+export interface AppendProjectSessionCheckpointEventResult {
+  fallbackRequired: boolean;
+  storageRevision: number;
+  checkpointRevision?: number;
+  checkpointUpdatedAt?: number;
+  updatedAtMs?: number;
+}
+
+export function appendProjectSessionCheckpointEvent(
+  workspace: string,
+  sessionId: number | string,
+  input: {
+    turnId: string;
+    expectedSessionRevision: number;
+    expectedCheckpointRevision: number;
+    event: unknown;
+    updatedAtMs: number;
+    /** Local cache update only; never serialized over IPC. */
+    nextCheckpoint?: unknown;
+  },
+  options?: ProjectSessionSaveOptions,
+): Promise<AppendProjectSessionCheckpointEventResult> {
+  const ownerKey = projectSessionOwnerKey(workspace, sessionId);
+  const cachedRevisionAtEnqueue = projectSessionRevisionByOwner.get(ownerKey);
+  return projectSessionMutations.save(
+    ownerKey,
+    async (lease) => {
+      let expectedSessionRevision = input.expectedSessionRevision;
+      const cachedLedger = projectSessionLedgerByOwner.get(ownerKey);
+      if (lease.revisionReconciliationRequired) {
+        const meta = await invoke<any>("load_project_session_meta", {
+          workspace,
+          sessionId,
+        });
+        rememberProjectSessionRevision(ownerKey, meta);
+        rememberProjectSessionLedger(ownerKey, meta);
+        const reconciled = normalizeProjectSessionStorageRevision(meta?.storageRevision) ?? 0;
+        if (reconciled !== expectedSessionRevision) {
+          return { fallbackRequired: true, storageRevision: reconciled };
+        }
+      } else if (cachedRevisionAtEnqueue !== undefined && cachedRevisionAtEnqueue !== expectedSessionRevision) {
+        return { fallbackRequired: true, storageRevision: cachedRevisionAtEnqueue };
+      } else {
+        const currentKnown = projectSessionRevisionByOwner.get(ownerKey);
+        if (currentKnown !== undefined && currentKnown !== expectedSessionRevision) {
+          return { fallbackRequired: true, storageRevision: currentKnown };
+        }
+      }
+      const result = await invoke<AppendProjectSessionCheckpointEventResult>(
+        "append_project_session_checkpoint_event",
+        {
+          workspace,
+          sessionId,
+          turnId: input.turnId,
+          expectedSessionRevision,
+          expectedCheckpointRevision: input.expectedCheckpointRevision,
+          event: input.event,
+          updatedAtMs: input.updatedAtMs,
+          mutationDeadlineMs: lease.mutationDeadlineMs,
+        },
+      );
+      if (!result.fallbackRequired) {
+        rememberProjectSessionRevision(ownerKey, { storageRevision: result.storageRevision });
+        if (
+          input.nextCheckpoint !== undefined &&
+          cachedLedger?.revision === expectedSessionRevision
+        ) {
+          projectSessionLedgerByOwner.delete(ownerKey);
+          projectSessionLedgerByOwner.set(ownerKey, {
+            ...cachedLedger,
+            revision: result.storageRevision,
+            checkpoints: {
+              ...(isProjectSessionObject(cachedLedger.checkpoints) ? cachedLedger.checkpoints : {}),
+              [input.turnId]: input.nextCheckpoint,
+            },
+          });
+          if (projectSessionLedgerByOwner.size > 8) {
+            const oldest = projectSessionLedgerByOwner.keys().next().value;
+            if (oldest !== undefined) projectSessionLedgerByOwner.delete(oldest);
+          }
+        }
+      }
+      return result;
+    },
+    {
+      isCurrent: options?.isCurrent,
+      settlementTimeoutMs: options?.settlementTimeoutMs,
+    },
+  );
+}
+
 export function saveProjectSession(
   workspace: string,
   session: any,

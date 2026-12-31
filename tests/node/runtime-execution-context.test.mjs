@@ -3988,6 +3988,17 @@ test("a failed validation preserves diagnostic guidance without creating a read 
         startLine: 365,
         endLine: 413,
       }],
+      diagnosticDelta: {
+        hasPrevious: false,
+        previousSequence: null,
+        currentSequence: 2,
+        previousCount: 0,
+        currentCount: 3,
+        fixedCount: 0,
+        newCount: 3,
+        persistedCount: 0,
+        remainingCount: 3,
+      },
     },
   );
   const readCommand = {

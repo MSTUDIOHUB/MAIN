@@ -523,6 +523,34 @@ export function missingFrontierReplay(
   return omitted.some(replayed => !coversReplayedSourceWindow(visible, replayed));
 }
 
+function isReplaySupersededByTailMutation(
+  tailGroups: readonly RuntimeV2TranscriptToolGroup[],
+  tailEntry: {
+    group: RuntimeV2TranscriptToolGroup;
+    call: RuntimeV2TranscriptToolGroup["calls"][number];
+  },
+  effects: RuntimeV2ProviderEffectFacts,
+  workspace?: string,
+): boolean {
+  const target =
+    effects.replayedSourceTargetsByToolCallId?.get(tailEntry.call.id) ??
+    effects.sourceReadVersionsByToolCallId.get(tailEntry.call.id)?.target;
+  if (!target) return false;
+  const matchesTarget = (candidate: string) =>
+    workspace
+      ? sameRuntimeV2File(candidate, target, workspace)
+      : sourceTargetsOverlap(candidate, target);
+  return tailGroups.some((laterGroup) => {
+    if (laterGroup.order <= tailEntry.group.order) return false;
+    return laterGroup.calls.some((laterCall) => {
+      if (!laterGroup.resultsByCallId.has(laterCall.id)) return false;
+      if (effects.invalidatedSourceReadToolCallIds?.has(laterCall.id)) return false;
+      const mutatedTargets = effects.committedMutationTargetsByToolCallId.get(laterCall.id);
+      return Boolean(mutatedTargets?.some((mutated) => matchesTarget(mutated)));
+    });
+  });
+}
+
 export function hasUnmaterializedReplayInTail(
   rawTail: readonly AgentMessage[],
   prefixMessages: readonly AgentMessage[],
@@ -540,16 +568,22 @@ export function hasUnmaterializedReplayInTail(
   const visiblePrefixSources = collectTranscriptToolGroups(prefixMessages).flatMap((group) =>
     group.calls.flatMap(call => transcriptSourceWindows(group, call, effects, workspace).filter(s => !s.replayed))
   );
+  const tailGroups = collectTranscriptToolGroups(rawTail);
   const tailCallById = new Map<string, {
     group: RuntimeV2TranscriptToolGroup;
     call: RuntimeV2TranscriptToolGroup["calls"][number];
   }>();
-  for (const group of collectTranscriptToolGroups(rawTail)) {
+  for (const group of tailGroups) {
     for (const call of group.calls) tailCallById.set(call.id, { group, call });
   }
   for (const callId of replayedCallIds) {
-    if (effects.invalidatedSourceReadToolCallIds?.has(callId)) return true;
     const tailEntry = tailCallById.get(callId);
+    if (effects.invalidatedSourceReadToolCallIds?.has(callId)) {
+      if (tailEntry && isReplaySupersededByTailMutation(tailGroups, tailEntry, effects, workspace)) {
+        continue;
+      }
+      return true;
+    }
     if (tailEntry) {
       // An exact character page can also stay in the tail. It carries
       // no editable lines, so checking only edit authority would repack it.

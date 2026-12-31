@@ -323,3 +323,35 @@ test("summarizeMainBenchmark counts deduplicated interventions and summarizeTask
   assert.equal(stoppedEval.usage.outputTokens, null);
   assert.deepEqual(stoppedEval.usageCoverage.incompleteUsageStopReasons, { reasoning_only_timeout: 1 });
 });
+
+test("summarizeMainBenchmark prefers settled audit usage for reasoning retries and drops stray UI-only phantom runs", () => {
+  const events = [
+    // Stray capsule delivery from an earlier run must not create a phantom 0-request run when runId is omitted.
+    [900, "capsule_delivery", { turnId: "old-turn", runId: "run-stray-ui" }],
+    // Active run with a reasoning_retry attempt that settled full usage without emitting wire shape.
+    [1000, "workspace_read_admitted", { turnId: "t-rr", runId: "run-rr" }],
+    [1001, "provider_request_opened", { turnId: "t-rr", runId: "run-rr", commandKey: "req-1" }],
+    [1002, "provider_context_audit_settled", { turnId: "t-rr", runId: "run-rr", commandKey: "req-1", inputTokens: 1200, cachedInputTokens: 1000, outputTokens: 800 }],
+    [1003, "provider_request_opened", { turnId: "t-rr", runId: "run-rr", commandKey: "req-2" }],
+    [1004, "provider_wire_shape", { turnId: "t-rr", runId: "run-rr", commandKey: "req-2", providerUsage: { inputTokens: 1300, cachedInputTokens: 1100, outputTokens: 100 } }],
+    [1005, "provider_context_audit_settled", { turnId: "t-rr", runId: "run-rr", commandKey: "req-2", inputTokens: 1300, cachedInputTokens: 1100, outputTokens: 100 }],
+    [1006, "projection_published", { turnId: "t-rr", runId: "run-rr", audience: "final", resultKind: "success" }],
+  ].map(([timestamp, event, payload]) => ({ timestamp: String(timestamp), event: `store.runtime_v2_${event}`, payload }));
+
+  const reports = summarizeMainBenchmark(events, { submittedAt: 1_000_000 });
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].runId, "run-rr");
+  assert.equal(reports[0].usageCoverage.totalRequests, 2);
+  assert.equal(reports[0].usageCoverage.inputCoveredRequests, 2);
+  assert.equal(reports[0].usageCoverage.cachedCoveredRequests, 2);
+  assert.equal(reports[0].usageCoverage.outputCoveredRequests, 2);
+  assert.equal(reports[0].usageCoverage.incompleteUsageStopReasons, undefined);
+  assert.equal(reports[0].task.usage.inputTokens, 2500);
+  assert.equal(reports[0].task.usage.cachedInputTokens, 2100);
+  assert.equal(reports[0].task.usage.outputTokens, 900);
+
+  // Explicit runId lookup still finds the stray run if asked directly.
+  const explicitStray = summarizeMainBenchmark(events, { runId: "run-stray-ui" });
+  assert.equal(explicitStray.length, 1);
+  assert.equal(explicitStray[0].runId, "run-stray-ui");
+});

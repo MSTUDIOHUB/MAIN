@@ -51,6 +51,7 @@ export interface RuntimeV2ReadOnlyRunnerInput {
     expectedRevisionToken: unknown;
   }) => { published: boolean; disposition: string };
   readonly persistSessionRecord: SubmitSessionPersistence;
+  readonly appendCheckpointEvent?: Parameters<typeof createRuntimeV2CheckpointPort>[0]["appendCheckpointEvent"];
   readonly logStoreEvent: (event: string, data?: Record<string, unknown>) => void;
   readonly now?: () => number;
   readonly deadlineMs?: number;
@@ -179,6 +180,7 @@ export async function runSubmitRuntimeV2ReadOnly(
     sanitizeTaskBlocksForPersist: input.sanitizeTaskBlocksForPersist,
     buildSessionRuntimeSnapshot: input.buildSessionRuntimeSnapshot,
     persistSessionRecord: input.persistSessionRecord,
+    appendCheckpointEvent: input.appendCheckpointEvent,
     publishOwnerScopedRuntimeProjection: input.publishOwnerScopedRuntimeProjection,
     logStoreEvent: input.logStoreEvent,
   });

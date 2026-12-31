@@ -4,7 +4,12 @@ import type {
   SubmissionRuntimeStorePorts,
 } from "../lib/submissionRuntimeContracts";
 import type { RuntimeRunSettlement } from "../lib/runtimeRunSettlement";
-import { knowledgeListBases, knowledgeSearch, saveProjectSession } from "../lib/ipc";
+import {
+  appendProjectSessionCheckpointEvent,
+  knowledgeListBases,
+  knowledgeSearch,
+  saveProjectSession,
+} from "../lib/ipc";
 import {
   resolveRuntimeV2VisibleRunnerKind,
   resolveRuntimeEngineVersion,
@@ -169,6 +174,7 @@ export async function runSubmitRuntime(
     memoryPressureLevel:
       runtimeContextBudget?.memoryPressureLevel ?? null,
   });
+  const appendCheckpointEvent = input.persistSessionRecord ? undefined : appendProjectSessionCheckpointEvent;
   if (runtimeV2RunnerKind === "execute") {
     return runSubmitRuntimeV2Execute({
       get: input.get,
@@ -179,6 +185,7 @@ export async function runSubmitRuntime(
       buildSessionRuntimeSnapshot: input.buildSessionRuntimeSnapshot,
       publishOwnerScopedRuntimeProjection: input.publishOwnerScopedRuntimeProjection,
       persistSessionRecord: input.persistSessionRecord || saveProjectSession,
+      appendCheckpointEvent,
       logStoreEvent: input.logStoreEvent,
     });
   }
@@ -192,6 +199,7 @@ export async function runSubmitRuntime(
       buildSessionRuntimeSnapshot: input.buildSessionRuntimeSnapshot,
       publishOwnerScopedRuntimeProjection: input.publishOwnerScopedRuntimeProjection,
       persistSessionRecord: input.persistSessionRecord || saveProjectSession,
+      appendCheckpointEvent,
       logStoreEvent: input.logStoreEvent,
     });
   }
@@ -205,6 +213,7 @@ export async function runSubmitRuntime(
       buildSessionRuntimeSnapshot: input.buildSessionRuntimeSnapshot,
       publishOwnerScopedRuntimeProjection: input.publishOwnerScopedRuntimeProjection,
       persistSessionRecord: input.persistSessionRecord || saveProjectSession,
+      appendCheckpointEvent,
       logStoreEvent: input.logStoreEvent,
     });
   }
@@ -218,6 +227,7 @@ export async function runSubmitRuntime(
       buildSessionRuntimeSnapshot: input.buildSessionRuntimeSnapshot,
       publishOwnerScopedRuntimeProjection: input.publishOwnerScopedRuntimeProjection,
       persistSessionRecord: input.persistSessionRecord || saveProjectSession,
+      appendCheckpointEvent,
       logStoreEvent: input.logStoreEvent,
     });
   }

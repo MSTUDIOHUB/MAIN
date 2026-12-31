@@ -59,6 +59,9 @@ export interface RuntimeV2ProviderEffectFacts {
    * Replay is control state owned by the durable effect ledger. It must not
    * be encoded into the source text shown to the model. */
   readonly replayedToolCallIds: ReadonlySet<string>;
+  /** Tool-call ids for replayed source reads -> requested target path, kept even
+   * after a later mutation invalidates the replay proof. */
+  readonly replayedSourceTargetsByToolCallId?: ReadonlyMap<string, string>;
   /** Count of cached source receipts re-materialized since the latest
    * committed mutation. The first replay is allowed to restore an evicted
    * source; once that exact source is visible again, another inspection
@@ -641,6 +644,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     ...(latestCheckByIdentity.size ? { postMutationCheckToolCallIds: new Set(latestCheckByIdentity.values()) } : {}),
     committedMutationTargetsByToolCallId,
     replayedToolCallIds,
+    replayedSourceTargetsByToolCallId,
     replayedSourceReceiptCountSinceMutation,
     sourceReadVersionsByToolCallId,
     verifiedSourceReplays: replays.proofs,

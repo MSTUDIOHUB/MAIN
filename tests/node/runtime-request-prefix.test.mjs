@@ -1600,3 +1600,104 @@ test("invalidated sticky execute prefix re-compacts instead of regressing to und
   boundRuntimeV2ProviderConversation(messages.slice(0, 2), opts, effects);
   assert.equal(stickyState.lastDisposition, "under_budget");
 });
+
+test("replayed read superseded by a committed same-file mutation in rawTail keeps sticky prefix reused until an unbounded command runs", () => {
+  const { boundRuntimeV2ProviderConversation, createExecuteHistoryCompactionState } = loadTs(
+    path.join(process.cwd(), "src/store/runtime/executionProviderDecisionView.ts"),
+    new Map(),
+  );
+  const { deriveRuntimeV2ProviderEffectFacts } = loadTs(
+    path.join(process.cwd(), "src/store/runtime/executionProviderEffectFacts.ts"),
+    new Map(),
+  );
+  const { materializedRuntimeV2SourceCoverage } = loadTs(
+    path.join(process.cwd(), "src/store/runtime/executionProviderSourceCoverage.ts"),
+    new Map(),
+  );
+  const runtime = loadTs(path.join(process.cwd(), "src/lib/runtime/index.ts"), new Map());
+  const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "e1", clientSubmissionId: "sub1", turnId: "t1" };
+  const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "r1", parentRunId: null, attemptId: "a1" };
+  let aggregate = null;
+  const add = (draft) => {
+    const sequence = aggregate?.nextSequence ?? 0;
+    aggregate = runtime.transition(aggregate, {
+      ...draft,
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence,
+      at: 1000 + sequence,
+      eventId: `ev-${sequence}`,
+    });
+  };
+  const body = `export const target = "${"t".repeat(1_000)}";`;
+  const v1 = sha256Version(body);
+  const v2 = sha256Version(body + " // patched");
+  const envelope = readWindowResult("src/replay.ts", v1, body);
+  const otherBody = `export const other = "${"o".repeat(6_500)}";`;
+  const otherVersion = sha256Version(otherBody);
+
+  add({ type: "turn.admitted", turn, strategy: "execute", objective: "Patch replay.ts", constraints: [], acceptanceCriteria: [] });
+  add({ type: "run.started", run, phase: "acting" });
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-orig", payload: { toolName: "read_file", toolCallId: "r-orig", arguments: { path: "src/replay.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "c-orig", status: "succeeded", receiptOrigin: "executed", modelContent: envelope, evidence: [{ id: "src-1", kind: "source", target: "src/replay.ts", version: v1 }] });
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-other", payload: { toolName: "read_file", toolCallId: "r-other", arguments: { path: "src/other.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "c-other", status: "succeeded", receiptOrigin: "executed", modelContent: readWindowResult("src/other.ts", otherVersion, otherBody), evidence: [{ id: "src-2", kind: "source", target: "src/other.ts", version: otherVersion }] });
+
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2] stable" },
+    { role: "user", runtimeTurnId: "t1", content: "Patch replay.ts" },
+    { role: "assistant", content: "", tool_calls: [{ id: "r-orig", type: "function", function: { name: "read_file", arguments: '{"path":"src/replay.ts"}' } }] },
+    { role: "tool", tool_call_id: "r-orig", content: envelope },
+    { role: "assistant", content: "", tool_calls: [{ id: "noise", type: "function", function: { name: "run_command", arguments: '{"command":"echo noise"}' } }] },
+    { role: "tool", tool_call_id: "noise", content: "exitCode: 0\n" + "q".repeat(10_500) },
+    { role: "assistant", content: "", tool_calls: [{ id: "r-other", type: "function", function: { name: "read_file", arguments: '{"path":"src/other.ts"}' } }] },
+    { role: "tool", tool_call_id: "r-other", content: readWindowResult("src/other.ts", otherVersion, otherBody) },
+  ];
+  const stickyState = createExecuteHistoryCompactionState();
+  const opts = { contextLimit: 20_000, reservedOutputTokens: 4_000, inputBudget: 10_000, workspace: "/fixture", stickyState, measureMessages: charMeasure };
+  boundRuntimeV2ProviderConversation(messages, opts, deriveRuntimeV2ProviderEffectFacts(aggregate));
+  assert.equal(stickyState.lastDisposition, "compacted_budget");
+
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-replay", payload: { toolName: "read_file", toolCallId: "r-replay", arguments: { path: "src/replay.ts" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "c-replay", status: "succeeded", receiptOrigin: "replayed", modelContent: envelope, evidence: [] });
+  messages.push(
+    { role: "assistant", content: "", tool_calls: [{ id: "r-replay", type: "function", function: { name: "read_file", arguments: '{"path":"src/replay.ts"}' } }] },
+    { role: "tool", tool_call_id: "r-replay", content: envelope },
+  );
+  boundRuntimeV2ProviderConversation(messages, opts, deriveRuntimeV2ProviderEffectFacts(aggregate));
+  assert.equal(stickyState.lastDisposition, "reused");
+
+  // Same-file apply_patch committed in rawTail supersedes r-replay without forcing a full prefix rewrite.
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-patch", payload: { toolName: "apply_patch", toolCallId: "p-1", arguments: { patch: "*** Update File: src/replay.ts\n" } } } });
+  add({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "c-patch",
+    status: "succeeded",
+    receiptOrigin: "executed",
+    modelContent: `Patched src/replay.ts.\n${readWindowResult("src/replay.ts", v2, body + " // patched")}`,
+    evidence: [{ id: "mut-1", kind: "mutation", target: "src/replay.ts", version: v2 }],
+  });
+  messages.push(
+    { role: "assistant", content: "", tool_calls: [{ id: "p-1", type: "function", function: { name: "apply_patch", arguments: '{"patch":"*** Update File: src/replay.ts"}' } }] },
+    { role: "tool", tool_call_id: "p-1", content: `Patched src/replay.ts.\n${readWindowResult("src/replay.ts", v2, body + " // patched")}` },
+  );
+  const afterPatchEffects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  assert.equal(afterPatchEffects.invalidatedSourceReadToolCallIds.has("r-replay"), true);
+  assert.deepEqual(
+    materializedRuntimeV2SourceCoverage(messages.slice(-4, -2), "/fixture", afterPatchEffects),
+    [],
+    "mutation must still revoke v1 write coverage for the replayed read",
+  );
+  boundRuntimeV2ProviderConversation(messages, opts, afterPatchEffects);
+  assert.equal(stickyState.lastDisposition, "reused");
+
+  // A subsequent unbounded run_command still invalidates the sticky prefix.
+  add({ type: "command.scheduled", run, command: { kind: "execute_tool", phase: "acting", run, idempotencyKey: "c-touch", payload: { toolName: "run_command", toolCallId: "cmd-touch", arguments: { command: "node script.mjs" } } } });
+  add({ type: "tool.completed", run, idempotencyKey: "c-touch", status: "succeeded", receiptOrigin: "executed", evidence: [] });
+  messages.push(
+    { role: "assistant", content: "", tool_calls: [{ id: "cmd-touch", type: "function", function: { name: "run_command", arguments: '{"command":"node script.mjs"}' } }] },
+    { role: "tool", tool_call_id: "cmd-touch", content: "exitCode: 0\n" },
+  );
+  boundRuntimeV2ProviderConversation(messages, opts, deriveRuntimeV2ProviderEffectFacts(aggregate));
+  assert.equal(stickyState.lastDisposition, "compacted_invalidated:unmaterialized_replay");
+});

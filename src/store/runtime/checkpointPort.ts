@@ -31,6 +31,25 @@ export interface RuntimeV2CheckpointStoreAdapterInput {
   readonly sanitizeTaskBlocksForPersist: (blocks: any[]) => any[];
   readonly buildSessionRuntimeSnapshot: (state: Record<string, unknown>) => unknown;
   readonly persistSessionRecord: (scopeKey: string, session: unknown, options?: ProjectSessionSaveOptions) => Promise<unknown>;
+  readonly appendCheckpointEvent?: (
+    scopeKey: string,
+    sessionId: number | string,
+    input: {
+      turnId: string;
+      expectedSessionRevision: number;
+      expectedCheckpointRevision: number;
+      event: RuntimeV2Event;
+      updatedAtMs: number;
+      nextCheckpoint?: RuntimeV2CheckpointV3;
+    },
+    options?: ProjectSessionSaveOptions,
+  ) => Promise<{
+    fallbackRequired: boolean;
+    storageRevision: number;
+    checkpointRevision?: number;
+    checkpointUpdatedAt?: number;
+    updatedAtMs?: number;
+  }>;
   readonly publishOwnerScopedRuntimeProjection: (input: {
     projectedState: any;
     durableState?: any;
@@ -41,6 +60,15 @@ export interface RuntimeV2CheckpointStoreAdapterInput {
   /** Extra projection committed in the same Session snapshot as this user's guidance event. */
   readonly projectGuidance?: (state: any, stage: "persist" | "publish") => Record<string, unknown> | null;
   readonly logStoreEvent: (event: string, data?: Record<string, unknown>) => void;
+}
+
+function normalizePositiveRevision(value: unknown): number | null {
+  const revision = typeof value === "number"
+    ? value
+    : typeof value === "string" && value.trim()
+      ? Number(value)
+      : Number.NaN;
+  return Number.isSafeInteger(revision) && revision > 0 ? revision : null;
 }
 
 function checkpointMapFor(state: any): Record<string, unknown> {
@@ -176,26 +204,91 @@ export function createRuntimeV2CheckpointPort(
           },
         };
         let durableState: any;
+        let persistMode: "append" | "snapshot" | "buffered" = "buffered";
         if (requiresImmediateDurableFlush(event, Boolean(guidancePatch))) {
+          const isCurrentWrite = () => {
+            const latest = input.get();
+            return !emergencyEnvelopeForOwner(latest, owner) &&
+              (checkpointForOwner(latest, owner)?.revision ?? 0) === expectedRevision &&
+              (!input.projectGuidance || !!input.projectGuidance(latest, "persist"));
+          };
+          const canTryFastAppend =
+            Boolean(input.appendCheckpointEvent) &&
+            !guidancePatch &&
+            input.sessionId != null &&
+            expectedRevision > 0 &&
+            event.type !== "run.completed" &&
+            event.type !== "turn.completed" &&
+            event.type !== "run.paused" &&
+            event.type !== "run.resumed" &&
+            latestBeforePersist.config?.sessionRecordingEnabled === true &&
+            !(Array.isArray(latestBeforePersist.workspaceTurnQueue?.entries) &&
+              latestBeforePersist.workspaceTurnQueue.entries.some((entry: any) => entry?.status === "persisting"));
           try {
-            durableState = await persistSubmitRuntimeProjection({
-              state: projectedState,
-              scopeKey: input.scopeKey,
-              sessionId: input.sessionId,
-              sanitizeTaskBlocksForPersist: input.sanitizeTaskBlocksForPersist,
-              buildRuntimeSnapshot: (candidate) => input.buildSessionRuntimeSnapshot(candidate),
-              persistSessionRecord: input.persistSessionRecord,
-              // Snapshot construction happens before the Session writer queue.
-              // Recheck the ledger at queue head so a newer terminal transaction
-              // cannot be overwritten by this captured checkpoint. The injected
-              // production writer additionally checks the Session owner lease.
-              isCurrent: () => {
-                const latest = input.get();
-                return !emergencyEnvelopeForOwner(latest, owner) &&
-                  (checkpointForOwner(latest, owner)?.revision ?? 0) === expectedRevision &&
-                  (!input.projectGuidance || !!input.projectGuidance(latest, "persist"));
-              },
-            });
+            let appendedDurable = false;
+            if (canTryFastAppend) {
+              const sessions = latestBeforePersist.sessionsByWorkspace?.[input.scopeKey] || [];
+              const sessionRecord = sessions.find((candidate: any) => candidate.id === input.sessionId);
+              const expectedSessionRevision =
+                sessionRecord && sessionRecord.recordingDisabled !== true && sessionRecord.storageStatus === "ok"
+                  ? normalizePositiveRevision(sessionRecord.storageRevision)
+                  : null;
+              if (expectedSessionRevision !== null) {
+                const updatedAtMs = Date.now();
+                const appendedResult = await input.appendCheckpointEvent!(
+                  input.scopeKey,
+                  input.sessionId!,
+                  {
+                    turnId: owner.turnId,
+                    expectedSessionRevision,
+                    expectedCheckpointRevision: expectedRevision,
+                    event,
+                    updatedAtMs,
+                    nextCheckpoint: appended.checkpoint,
+                  },
+                  { isCurrent: isCurrentWrite },
+                );
+                if (!appendedResult.fallbackRequired) {
+                  const committedAtMs = appendedResult.updatedAtMs ?? updatedAtMs;
+                  durableState = {
+                    ...projectedState,
+                    sessionsByWorkspace: {
+                      ...projectedState.sessionsByWorkspace,
+                      [input.scopeKey]: sessions.map((candidate: any) =>
+                        candidate.id === input.sessionId
+                          ? {
+                              ...candidate,
+                              updatedAt: new Date(committedAtMs).toISOString(),
+                              updatedAtMs: committedAtMs,
+                              storageRevision: appendedResult.storageRevision,
+                              storageStatus: "ok",
+                              recordingDisabled: false,
+                            }
+                          : candidate,
+                      ),
+                    },
+                  };
+                  appendedDurable = true;
+                  persistMode = "append";
+                }
+              }
+            }
+            if (!appendedDurable) {
+              persistMode = "snapshot";
+              durableState = await persistSubmitRuntimeProjection({
+                state: projectedState,
+                scopeKey: input.scopeKey,
+                sessionId: input.sessionId,
+                sanitizeTaskBlocksForPersist: input.sanitizeTaskBlocksForPersist,
+                buildRuntimeSnapshot: (candidate) => input.buildSessionRuntimeSnapshot(candidate),
+                persistSessionRecord: input.persistSessionRecord,
+                // Snapshot construction happens before the Session writer queue.
+                // Recheck the ledger at queue head so a newer terminal transaction
+                // cannot be overwritten by this captured checkpoint. The injected
+                // production writer additionally checks the Session owner lease.
+                isCurrent: isCurrentWrite,
+              });
+            }
           } catch (error) {
             if ((error as { code?: unknown })?.code === "project_session_stale_write_fenced") {
               input.logStoreEvent("runtime_v2_checkpoint_projection_conflict", {
@@ -310,6 +403,7 @@ export function createRuntimeV2CheckpointPort(
           revision: appended.checkpoint.revision,
           elapsedMs,
           preparationElapsedMs,
+          persistMode,
           commandKey: event.type === "command.scheduled" ? event.command.idempotencyKey
             : event.type === "projection.published" && event.dispatchCommandKey ? event.dispatchCommandKey
             : "idempotencyKey" in event ? event.idempotencyKey : undefined,

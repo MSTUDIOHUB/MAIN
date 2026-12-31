@@ -80,6 +80,7 @@ import {
   readFile,
   readFileWindow,
   readPlanDocument,
+  appendProjectSessionCheckpointEvent,
   saveProjectSession,
   writeChatTempFile,
   writeFile,
@@ -12103,6 +12104,7 @@ const createAppState = (
           sanitizeTaskBlocksForPersist,
           buildSessionRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState,
           persistSessionRecord: saveProjectSession,
+          appendCheckpointEvent: appendProjectSessionCheckpointEvent,
           publishOwnerScopedRuntimeProjection,
           logStoreEvent,
         });

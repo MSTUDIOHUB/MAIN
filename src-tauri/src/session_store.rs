@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod checkpoints;
+pub use checkpoints::{AppendRuntimeV2CheckpointEventRequest, AppendRuntimeV2CheckpointEventResult};
 mod collaboration;
 pub use collaboration::SessionDeleteMember;
 pub mod diagnostics;
@@ -247,6 +249,7 @@ impl SessionStore {
         configure_connection(&mut connection, &options)?;
         migrate_schema(&mut connection)?;
         summary::install(&connection)?;
+        checkpoints::install(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
             options,
@@ -309,11 +312,21 @@ impl SessionStore {
                 ))
             })
             .map_err(SessionStoreError::database)?;
-        rows.map(|row| {
-            row.map_err(SessionStoreError::database)
-                .and_then(decode_session_snapshot_row)
-        })
-        .collect()
+        let mut records: Vec<SessionSnapshotRecord> = rows
+            .map(|row| {
+                row.map_err(SessionStoreError::database)
+                    .and_then(decode_session_snapshot_row)
+            })
+            .collect::<SessionStoreResult<_>>()?;
+        drop(statement);
+        for record in &mut records {
+            let key = SessionKey {
+                workspace: record.workspace.clone(),
+                session_id: record.session_id.clone(),
+            };
+            checkpoints::hydrate(&connection, &key, &mut record.snapshot)?;
+        }
+        Ok(records)
     }
 
     /// Complete opaque snapshots for maintenance; no UI pagination/projection.
@@ -331,11 +344,21 @@ impl SessionStore {
                 ))
             })
             .map_err(SessionStoreError::database)?;
-        rows.map(|row| {
-            row.map_err(SessionStoreError::database)
-                .and_then(decode_session_snapshot_row)
-        })
-        .collect()
+        let mut records: Vec<SessionSnapshotRecord> = rows
+            .map(|row| {
+                row.map_err(SessionStoreError::database)
+                    .and_then(decode_session_snapshot_row)
+            })
+            .collect::<SessionStoreResult<_>>()?;
+        drop(statement);
+        for record in &mut records {
+            let key = SessionKey {
+                workspace: record.workspace.clone(),
+                session_id: record.session_id.clone(),
+            };
+            checkpoints::hydrate(&connection, &key, &mut record.snapshot)?;
+        }
+        Ok(records)
     }
 
     /// Fence external maintenance against every SQLite writer, including other
@@ -375,7 +398,7 @@ impl SessionStore {
     ) -> SessionStoreResult<ImportLegacySnapshotIfAbsentResult> {
         validate_session_key(&request.key)?;
         validate_timestamp("updatedAtMs", request.updated_at_ms)?;
-        let snapshot_json = serialize_snapshot(&request.snapshot)?;
+        let prepared = checkpoints::prepare_for_storage(&request.snapshot)?;
         let mut connection = self.lock_connection()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -393,11 +416,12 @@ impl SessionStore {
                 params![
                     &request.key.workspace,
                     &request.key.session_id,
-                    &snapshot_json,
+                    &prepared.snapshot_json,
                     request.updated_at_ms,
                 ],
             )
             .map_err(SessionStoreError::database)?;
+        checkpoints::sync_split_turns(&transaction, &request.key, &prepared)?;
         transaction.commit().map_err(SessionStoreError::database)?;
         Ok(ImportLegacySnapshotIfAbsentResult {
             imported: true,
@@ -613,7 +637,7 @@ impl SessionStore {
         validate_timestamp("updatedAtMs", request.updated_at_ms)?;
         ensure_mutation_deadline(mutation_deadline_ms)?;
         let expected_revision = to_sql_u64("expectedRevision", request.expected_revision)?;
-        let snapshot_json = serialize_snapshot(&request.snapshot)?;
+        let prepared = checkpoints::prepare_for_storage(&request.snapshot)?;
 
         let mut connection = self.lock_connection()?;
         ensure_mutation_deadline(mutation_deadline_ms)?;
@@ -662,7 +686,7 @@ impl SessionStore {
                         &request.key.workspace,
                         &request.key.session_id,
                         next_revision_sql,
-                        &snapshot_json,
+                        &prepared.snapshot_json,
                         request.updated_at_ms,
                     ],
                 )
@@ -673,7 +697,7 @@ impl SessionStore {
                     "UPDATE session_snapshots SET revision = ?1, snapshot_json = ?2, updated_at_ms = ?3 WHERE workspace = ?4 AND session_id = ?5 AND revision = ?6",
                     params![
                         next_revision_sql,
-                        &snapshot_json,
+                        &prepared.snapshot_json,
                         request.updated_at_ms,
                         &request.key.workspace,
                         &request.key.session_id,
@@ -690,6 +714,7 @@ impl SessionStore {
             }
         }
 
+        checkpoints::sync_split_turns(&transaction, &request.key, &prepared)?;
         summary::update(&transaction, &request.key, next_revision_sql, &request.snapshot)?;
         // The optional cache participates in the winning revision only.
         // A cache failure cannot make an already executed effect replay.
@@ -997,7 +1022,11 @@ fn read_session_snapshot(
         )
         .optional()
         .map_err(SessionStoreError::database)?;
-    raw.map(decode_session_snapshot_row).transpose()
+    let Some(mut record) = raw.map(decode_session_snapshot_row).transpose()? else {
+        return Ok(None);
+    };
+    checkpoints::hydrate(connection, key, &mut record.snapshot)?;
+    Ok(Some(record))
 }
 
 #[cfg(test)]

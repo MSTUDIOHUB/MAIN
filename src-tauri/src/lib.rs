@@ -27,7 +27,8 @@ use crate::network_guard::{
     is_explicit_local_network_url, AuthorizedNetworkTarget, NetworkGrant, NetworkGuardError,
 };
 use crate::session_store::{
-    CompareAndSwapSessionSnapshotRequest, ImportLegacySnapshotIfAbsentRequest,
+    AppendRuntimeV2CheckpointEventRequest, CompareAndSwapSessionSnapshotRequest,
+    ImportLegacySnapshotIfAbsentRequest,
     LegacyWorkspaceImportRecord, SessionKey, SessionSnapshotRecord, SessionStore,
     SessionStoreError,
 };
@@ -6127,6 +6128,48 @@ fn save_project_session(
     } else {
         project_session_snapshot_from_record(result.snapshot)
     }
+}
+
+#[tauri::command]
+async fn append_project_session_checkpoint_event(
+    app: AppHandle,
+    workspace: String,
+    session_id: Value,
+    turn_id: String,
+    expected_session_revision: u64,
+    expected_checkpoint_revision: u64,
+    event: Value,
+    updated_at_ms: i64,
+    mutation_deadline_ms: Option<i64>,
+) -> Result<Value, String> {
+    let session_id = session_id_from_value(&session_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = project_session_key(&workspace, session_id);
+        let store = open_project_session_store(&app)?;
+        let result = store
+            .append_runtime_v2_checkpoint_event_before(
+                AppendRuntimeV2CheckpointEventRequest {
+                    key,
+                    turn_id,
+                    expected_session_revision,
+                    expected_checkpoint_revision,
+                    event,
+                    updated_at_ms,
+                },
+                mutation_deadline_ms,
+            )
+            .map_err(project_session_store_error)?;
+        serde_json::to_value(result).map_err(|error| {
+            project_session_error(
+                "corrupt_data",
+                &format!("Failed to encode checkpoint append result: {error}"),
+                Some("session_runtime_checkpoints"),
+                None,
+            )
+        })
+    })
+    .await
+    .map_err(|_| "Checkpoint append task failed.".to_string())?
 }
 
 #[tauri::command]
@@ -15343,6 +15386,7 @@ pub fn run() {
             list_project_sessions,
             rebuild_project_sessions_index,
             save_project_session,
+            append_project_session_checkpoint_event,
             store_command_diagnostic,
             read_command_diagnostic,
             load_project_session,

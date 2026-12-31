@@ -49,18 +49,18 @@ function prepareSubmitRuntimeProjection<TState extends Record<string, any>>(
   }
   const sessions = input.state.sessionsByWorkspace?.[input.scopeKey] || [];
   const sessionRecord = sessions.find((candidate: any) => candidate.id === input.sessionId) || null;
-  const messages = input.sanitizeTaskBlocksForPersist(input.state.taskFlow || []);
   const updatedAtMs = (input.nowMs || Date.now)();
+  const runtimeSnapshot = input.buildRuntimeSnapshot(input.state);
+  const messages = Array.isArray((runtimeSnapshot as any)?.taskFlow)
+    ? (runtimeSnapshot as any).taskFlow
+    : input.sanitizeTaskBlocksForPersist(input.state.taskFlow || []);
   const sessionPatch: Record<string, unknown> = {
     updatedAt: new Date(updatedAtMs).toISOString(),
     updatedAtMs,
     messages,
     storageStatus: "temporary",
     recordingDisabled,
-    runtimeSnapshot: input.buildRuntimeSnapshot({
-      ...input.state,
-      taskFlow: messages,
-    }),
+    runtimeSnapshot,
   };
   return {
     projectedState: {

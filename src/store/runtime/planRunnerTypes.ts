@@ -1,5 +1,6 @@
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
 import type { SubmitSessionPersistence } from "../persistSubmitRuntimeProjection";
+import type { RuntimeV2CheckpointStoreAdapterInput } from "./checkpointPort";
 
 type StoreGet = () => any;
 type StoreSet = (patchOrUpdater: any) => void;
@@ -20,6 +21,7 @@ export interface RuntimeV2PlanRunnerInput {
     expectedRevisionToken: unknown;
   }) => { published: boolean; disposition: string };
   readonly persistSessionRecord: SubmitSessionPersistence;
+  readonly appendCheckpointEvent?: RuntimeV2CheckpointStoreAdapterInput["appendCheckpointEvent"];
   readonly logStoreEvent: (
     event: string,
     data?: Record<string, unknown>,

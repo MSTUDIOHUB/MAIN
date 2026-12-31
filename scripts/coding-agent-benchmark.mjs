@@ -155,7 +155,18 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
   }
   const targetEntries = runId
     ? (allByRun.has(runId) ? [[runId, allByRun.get(runId)]] : [])
-    : [...allByRun];
+    : [...allByRun].filter(([, runEvents]) => runEvents.some(entry =>
+        /(?:chat|workspace_read|execute|plan)_admitted$/.test(entry.event) ||
+        entry.payload.eventType === "run.started" ||
+        /_provider_request_opened$/.test(entry.event) ||
+        entry.event.endsWith("_provider_context_audit") ||
+        (entry.event.endsWith("_provider_request_timing") && entry.payload.stage === "dispatched") ||
+        entry.event.endsWith("_plan_run_summary") ||
+        entry.event.endsWith("_tool_execution_completed") ||
+        entry.event.endsWith("_subagent_mutation_committed") ||
+        (entry.event.endsWith("_projection_published") && entry.payload.audience === "final") ||
+        /(?:chat|workspace_read|execute|plan)_terminal$/.test(entry.event)
+      ));
   const consumedTurnScoped = new Set();
 
   return targetEntries.map(([currentRunId, run]) => {
@@ -229,16 +240,10 @@ export function summarizeMainBenchmark(events, { runId, submittedAt } = {}) {
     const usageRowsForRun = (runEvents) => {
       const settled = uniqueCommandRecords(runEvents.filter(entry =>
         entry.event.endsWith("_provider_context_audit_settled"))).map(entry => entry.payload);
+      if (settled.length > 0) return settled;
       const wire = uniqueCommandRecords(runEvents.filter(entry =>
         /_(?:provider_wire_shape|plan_provider_response_shape)$/.test(entry.event)));
-      if (wire.length > 0) {
-        const wireRows = wire.map(entry => entry.payload.providerUsage ?? entry.payload);
-        // Preserve client-stopped / incomplete audit settlements that never emitted a wire shape.
-        const incompleteSettled = settled.filter(row =>
-          !finite(row?.inputTokens) || !finite(row?.cachedInputTokens) || !finite(row?.outputTokens));
-        return incompleteSettled.length > 0 ? [...wireRows, ...incompleteSettled] : wireRows;
-      }
-      return settled;
+      return wire.map(entry => entry.payload.providerUsage ?? entry.payload);
     };
     const usage = summarizeBenchmarkUsage(usageRowsForRun(run));
     const official = summary?.payload;
