@@ -19,6 +19,29 @@ pub struct AppendRuntimeV2CheckpointEventRequest {
     pub expected_checkpoint_revision: u64,
     pub event: Value,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub aggregate_digest: Option<String>,
+    #[serde(default)]
+    pub owner: Option<Value>,
+}
+
+const REQUIRED_OWNER_FIELDS: [&str; 5] = [
+    "workspaceKey",
+    "sessionKey",
+    "sessionEpoch",
+    "clientSubmissionId",
+    "turnId",
+];
+
+fn complete_owner_object(value: &Value, expected_turn_id: &str) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    REQUIRED_OWNER_FIELDS.iter().all(|field| {
+        obj.get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s.trim() == s)
+    }) && obj.get("turnId").and_then(Value::as_str) == Some(expected_turn_id)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -692,6 +715,31 @@ impl SessionStore {
                     "Runtime checkpoint event must include a non-negative integer timestamp.",
                 )
             })?;
+        let event_sequence = event_obj
+            .get("sequence")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                SessionStoreError::invalid(
+                    "event.sequence",
+                    "Runtime checkpoint event must include a non-negative integer sequence.",
+                )
+            })?;
+        if let Some(ref owner_val) = request.owner {
+            let Some(owner_obj) = owner_val.as_object() else {
+                return Err(SessionStoreError::invalid(
+                    "owner",
+                    "Runtime checkpoint owner must be a JSON object.",
+                ));
+            };
+            if let Some(owner_turn_id) = owner_obj.get("turnId") {
+                if owner_turn_id.as_str() != Some(request.turn_id.as_str()) {
+                    return Err(SessionStoreError::invalid(
+                        "owner.turnId",
+                        "Runtime checkpoint owner turnId does not match turnId.",
+                    ));
+                }
+            }
+        }
         let event_json = serde_json::to_string(&request.event).map_err(|error| {
             SessionStoreError::invalid(
                 "event",
@@ -776,17 +824,16 @@ impl SessionStore {
             });
         }
 
-        let turn_row: Option<(i64, i64, i64)> = transaction
-            .query_row(
-                "SELECT revision, updated_at, event_count
-                 FROM session_runtime_checkpoints
-                 WHERE workspace = ?1 AND session_id = ?2 AND turn_id = ?3",
-                params![&request.key.workspace, &request.key.session_id, &request.turn_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(SessionStoreError::database)?;
-        let Some((current_cp_rev, current_cp_updated_at, current_event_count)) = turn_row else {
+        let valid_aggregate_digest = request
+            .aggregate_digest
+            .as_deref()
+            .filter(|digest| !digest.is_empty() && digest.trim() == *digest);
+        let valid_owner = request
+            .owner
+            .as_ref()
+            .filter(|owner| complete_owner_object(owner, &request.turn_id));
+        let (Some(aggregate_digest), Some(request_owner)) = (valid_aggregate_digest, valid_owner)
+        else {
             return Ok(AppendRuntimeV2CheckpointEventResult {
                 fallback_required: true,
                 storage_revision: from_sql_u64("session_snapshots.revision", current_session_rev)?,
@@ -795,6 +842,76 @@ impl SessionStore {
                 updated_at_ms: None,
             });
         };
+
+        let turn_row: Option<(i64, i64, String, i64)> = transaction
+            .query_row(
+                "SELECT revision, updated_at, header_json, event_count
+                 FROM session_runtime_checkpoints
+                 WHERE workspace = ?1 AND session_id = ?2 AND turn_id = ?3",
+                params![&request.key.workspace, &request.key.session_id, &request.turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(SessionStoreError::database)?;
+        let Some((current_cp_rev, current_cp_updated_at, current_header_json, current_event_count)) =
+            turn_row
+        else {
+            return Ok(AppendRuntimeV2CheckpointEventResult {
+                fallback_required: true,
+                storage_revision: from_sql_u64("session_snapshots.revision", current_session_rev)?,
+                checkpoint_revision: None,
+                checkpoint_updated_at: None,
+                updated_at_ms: None,
+            });
+        };
+        let mut header_value: Value = serde_json::from_str(&current_header_json).map_err(|error| {
+            SessionStoreError::corrupt(
+                "session_runtime_checkpoints.header_json",
+                format!("Stored runtime checkpoint header is not valid JSON: {error}"),
+            )
+        })?;
+        let Some(header_obj) = header_value.as_object_mut() else {
+            return Err(SessionStoreError::corrupt(
+                "session_runtime_checkpoints.header_json",
+                "Stored runtime checkpoint header is not a JSON object.",
+            ));
+        };
+        match header_obj.get("owner") {
+            Some(stored_owner) if stored_owner.is_object() => {
+                if stored_owner != request_owner {
+                    return Err(SessionStoreError::invalid(
+                        "owner",
+                        "Runtime checkpoint owner does not match stored turn header.",
+                    ));
+                }
+            }
+            _ => {
+                return Ok(AppendRuntimeV2CheckpointEventResult {
+                    fallback_required: true,
+                    storage_revision: from_sql_u64(
+                        "session_snapshots.revision",
+                        current_session_rev,
+                    )?,
+                    checkpoint_revision: None,
+                    checkpoint_updated_at: None,
+                    updated_at_ms: None,
+                });
+            }
+        }
+        if current_cp_rev > expected_cp_rev_sql {
+            return Err(SessionStoreError::new(
+                SessionStoreErrorCode::RevisionConflict,
+                "Runtime checkpoint revision no longer matches the expected owner.",
+            )
+            .with_entity("session_runtime_checkpoints")
+            .with_details(json!({
+                "workspace": request.key.workspace,
+                "sessionId": request.key.session_id,
+                "turnId": request.turn_id,
+                "expectedRevision": request.expected_checkpoint_revision,
+                "actualRevision": current_cp_rev,
+            })));
+        }
         if current_event_count != expected_cp_rev_sql {
             return Ok(AppendRuntimeV2CheckpointEventResult {
                 fallback_required: true,
@@ -817,6 +934,34 @@ impl SessionStore {
                 "expectedRevision": request.expected_checkpoint_revision,
                 "actualRevision": current_cp_rev,
             })));
+        }
+        if event_sequence != current_event_count as u64 {
+            return Err(SessionStoreError::invalid(
+                "event.sequence",
+                format!(
+                    "Runtime checkpoint event sequence {event_sequence} does not match expected index {current_event_count}."
+                ),
+            ));
+        }
+
+        header_obj.insert(
+            "aggregateDigest".to_string(),
+            Value::String(aggregate_digest.to_string()),
+        );
+        let updated_header_json = serde_json::to_string(&header_value).map_err(|error| {
+            SessionStoreError::invalid(
+                "aggregateDigest",
+                format!("Failed to serialize updated runtime checkpoint header: {error}"),
+            )
+        })?;
+        if updated_header_json.len().saturating_add(event_json.len()) > MAX_SNAPSHOT_BYTES {
+            return Err(SessionStoreError::invalid(
+                "snapshot",
+                format!(
+                    "Updated runtime checkpoint exceeds the {} byte limit.",
+                    MAX_SNAPSHOT_BYTES
+                ),
+            ));
         }
 
         let next_cp_updated_at = current_cp_updated_at.max(event_at);
@@ -841,11 +986,12 @@ impl SessionStore {
         let cp_updated = transaction
             .execute(
                 "UPDATE session_runtime_checkpoints
-                 SET revision = ?1, updated_at = ?2, event_count = ?3, events_digest = NULL
-                 WHERE workspace = ?4 AND session_id = ?5 AND turn_id = ?6 AND revision = ?7",
+                 SET revision = ?1, updated_at = ?2, header_json = ?3, event_count = ?4, events_digest = NULL
+                 WHERE workspace = ?5 AND session_id = ?6 AND turn_id = ?7 AND revision = ?8",
                 params![
                     next_cp_rev_sql,
                     next_cp_updated_at,
+                    &updated_header_json,
                     next_event_count,
                     &request.key.workspace,
                     &request.key.session_id,
@@ -1000,18 +1146,31 @@ mod tests {
         assert_eq!(store.schema_info().unwrap().schema_version, 2);
     }
 
+    fn sample_owner(turn_id: &str) -> Value {
+        json!({
+            "workspaceKey": "/workspace/main",
+            "sessionKey": "/workspace/main:s1",
+            "sessionEpoch": "epoch-1",
+            "clientSubmissionId": "sub-1",
+            "turnId": turn_id,
+        })
+    }
+
     #[test]
     fn incremental_append_updates_single_event_without_rewriting_snapshot_json() {
         let store = SessionStore::open_in_memory_with_options(Default::default()).unwrap();
         let key = sample_key("s1");
+        let owner = sample_owner("turn-1");
         let msgs = json!([{ "id": "m1", "text": "hi" }]);
         let snap = sample_snapshot(
             msgs.clone(),
             msgs,
             json!({
                 "turn-1": {
-                    "schemaVersion": 3,
-                    "owner": { "turnId": "turn-1" },
+                    "schemaVersion": "turn-runtime-checkpoint.v5",
+                    "engineVersion": "v2",
+                    "owner": owner,
+                    "aggregateDigest": "runtime-v2-aggregate-sha256-digest-1",
                     "revision": 1,
                     "updatedAt": 100,
                     "events": [make_event("e1", 0, 100, "turn.admitted", "init")]
@@ -1046,6 +1205,8 @@ mod tests {
                     expected_checkpoint_revision: 1,
                     event: ev2.clone(),
                     updated_at_ms: 250,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-digest-2".into()),
+                    owner: Some(owner.clone()),
                 },
                 Some(session_store_now_ms() + 60_000),
             )
@@ -1055,7 +1216,7 @@ mod tests {
         assert_eq!(appended.checkpoint_revision, Some(2));
         assert_eq!(appended.checkpoint_updated_at, Some(250));
 
-        // Raw snapshot_json stayed byte-for-byte identical; list cache bumped to rev 2.
+        // Raw snapshot_json stayed byte-for-byte identical; list cache bumped to rev 2; header digest updated.
         {
             let conn = store.lock_connection().unwrap();
             let raw_after: String = conn
@@ -1079,6 +1240,10 @@ mod tests {
         let loaded = store.get_session_snapshot(&key).unwrap().unwrap();
         assert_eq!(loaded.revision, 2);
         assert_eq!(loaded.snapshot["runtimeSnapshot"]["runtimeV2Checkpoints"]["turn-1"]["revision"], 2);
+        assert_eq!(
+            loaded.snapshot["runtimeSnapshot"]["runtimeV2Checkpoints"]["turn-1"]["aggregateDigest"],
+            "runtime-v2-aggregate-sha256-digest-2"
+        );
         assert_eq!(loaded.snapshot["runtimeSnapshot"]["runtimeV2Checkpoints"]["turn-1"]["events"][1], ev2);
 
         // Stale session or checkpoint revision fails closed.
@@ -1091,6 +1256,8 @@ mod tests {
                     expected_checkpoint_revision: 2,
                     event: make_event("e3", 2, 300, "x", "y"),
                     updated_at_ms: 300,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-digest-3".into()),
+                    owner: Some(owner.clone()),
                 },
                 None,
             )
@@ -1107,6 +1274,8 @@ mod tests {
                     expected_checkpoint_revision: 2,
                     event: make_event("e3", 2, 300, "x", "y"),
                     updated_at_ms: 300,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-digest-3".into()),
+                    owner: Some(owner.clone()),
                 },
                 Some(session_store_now_ms() - 1),
             )
@@ -1122,10 +1291,214 @@ mod tests {
                 expected_checkpoint_revision: 0,
                 event: make_event("e-new", 0, 300, "turn.admitted", "z"),
                 updated_at_ms: 300,
+                aggregate_digest: Some("runtime-v2-aggregate-sha256-new".into()),
+                owner: Some(sample_owner("turn-new")),
             })
             .unwrap();
         assert!(fallback.fallback_required);
         assert_eq!(fallback.storage_revision, 2);
+    }
+
+    #[test]
+    fn incremental_append_reopens_with_updated_digest_and_rejects_bad_owner_or_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoints.sqlite3");
+        let key = sample_key("s1");
+        let owner = sample_owner("turn-1");
+        let msgs = json!([{ "id": "m1", "text": "hi" }]);
+
+        {
+            let store = SessionStore::open(&path).unwrap();
+            let snap = sample_snapshot(
+                msgs.clone(),
+                msgs.clone(),
+                json!({
+                    "turn-1": {
+                        "schemaVersion": "turn-runtime-checkpoint.v5",
+                        "engineVersion": "v2",
+                        "owner": owner,
+                        "aggregateDigest": "runtime-v2-aggregate-sha256-d1",
+                        "revision": 1,
+                        "updatedAt": 100,
+                        "events": [make_event("e0", 0, 100, "turn.admitted", "a")]
+                    }
+                }),
+            );
+            store
+                .compare_and_swap_session_snapshot(CompareAndSwapSessionSnapshotRequest {
+                    key: key.clone(),
+                    expected_revision: 0,
+                    snapshot: snap,
+                    updated_at_ms: 100,
+                })
+                .unwrap();
+
+            // Missing aggregateDigest or owner requests fallback without mutating DB.
+            let missing_digest = store
+                .append_runtime_v2_checkpoint_event(AppendRuntimeV2CheckpointEventRequest {
+                    key: key.clone(),
+                    turn_id: "turn-1".into(),
+                    expected_session_revision: 1,
+                    expected_checkpoint_revision: 1,
+                    event: make_event("e1", 1, 200, "run.started", "b"),
+                    updated_at_ms: 200,
+                    aggregate_digest: None,
+                    owner: Some(owner.clone()),
+                })
+                .unwrap();
+            assert!(missing_digest.fallback_required);
+            assert_eq!(missing_digest.storage_revision, 1);
+
+            let missing_owner = store
+                .append_runtime_v2_checkpoint_event(AppendRuntimeV2CheckpointEventRequest {
+                    key: key.clone(),
+                    turn_id: "turn-1".into(),
+                    expected_session_revision: 1,
+                    expected_checkpoint_revision: 1,
+                    event: make_event("e1", 1, 200, "run.started", "b"),
+                    updated_at_ms: 200,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-d2".into()),
+                    owner: None,
+                })
+                .unwrap();
+            assert!(missing_owner.fallback_required);
+            assert_eq!(missing_owner.storage_revision, 1);
+
+            // Wrong owner fails closed with InvalidInput.
+            let mut wrong_owner = owner.clone();
+            wrong_owner["sessionEpoch"] = json!("wrong-epoch");
+            let wrong_owner_err = store
+                .append_runtime_v2_checkpoint_event(AppendRuntimeV2CheckpointEventRequest {
+                    key: key.clone(),
+                    turn_id: "turn-1".into(),
+                    expected_session_revision: 1,
+                    expected_checkpoint_revision: 1,
+                    event: make_event("e1", 1, 200, "run.started", "b"),
+                    updated_at_ms: 200,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-d2".into()),
+                    owner: Some(wrong_owner),
+                })
+                .unwrap_err();
+            assert_eq!(wrong_owner_err.code, SessionStoreErrorCode::InvalidInput);
+
+            // Out-of-sequence or missing event.sequence fails closed with InvalidInput.
+            let bad_seq_err = store
+                .append_runtime_v2_checkpoint_event(AppendRuntimeV2CheckpointEventRequest {
+                    key: key.clone(),
+                    turn_id: "turn-1".into(),
+                    expected_session_revision: 1,
+                    expected_checkpoint_revision: 1,
+                    event: make_event("e1", 5, 200, "run.started", "b"),
+                    updated_at_ms: 200,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-d2".into()),
+                    owner: Some(owner.clone()),
+                })
+                .unwrap_err();
+            assert_eq!(bad_seq_err.code, SessionStoreErrorCode::InvalidInput);
+
+            let missing_seq_err = store
+                .append_runtime_v2_checkpoint_event(AppendRuntimeV2CheckpointEventRequest {
+                    key: key.clone(),
+                    turn_id: "turn-1".into(),
+                    expected_session_revision: 1,
+                    expected_checkpoint_revision: 1,
+                    event: json!({ "eventId": "e1", "at": 200, "type": "run.started" }),
+                    updated_at_ms: 200,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-d2".into()),
+                    owner: Some(owner.clone()),
+                })
+                .unwrap_err();
+            assert_eq!(missing_seq_err.code, SessionStoreErrorCode::InvalidInput);
+
+            // Two consecutive valid appends succeed.
+            let r1 = store
+                .append_runtime_v2_checkpoint_event(AppendRuntimeV2CheckpointEventRequest {
+                    key: key.clone(),
+                    turn_id: "turn-1".into(),
+                    expected_session_revision: 1,
+                    expected_checkpoint_revision: 1,
+                    event: make_event("e1", 1, 200, "run.started", "b"),
+                    updated_at_ms: 200,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-d2".into()),
+                    owner: Some(owner.clone()),
+                })
+                .unwrap();
+            assert!(!r1.fallback_required);
+            assert_eq!(r1.storage_revision, 2);
+            assert_eq!(r1.checkpoint_revision, Some(2));
+
+            let r2 = store
+                .append_runtime_v2_checkpoint_event(AppendRuntimeV2CheckpointEventRequest {
+                    key: key.clone(),
+                    turn_id: "turn-1".into(),
+                    expected_session_revision: 2,
+                    expected_checkpoint_revision: 2,
+                    event: make_event("e2", 2, 300, "phase.changed", "c"),
+                    updated_at_ms: 300,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-d3".into()),
+                    owner: Some(owner.clone()),
+                })
+                .unwrap();
+            assert!(!r2.fallback_required);
+            assert_eq!(r2.storage_revision, 3);
+            assert_eq!(r2.checkpoint_revision, Some(3));
+
+            // Buffered gap (event_count=3 != expected_cp_rev=2) triggers RevisionConflict when db rev is already 3,
+            // and fallback_required when rev matches expected while event_count diverges.
+            let stale_cp = store
+                .append_runtime_v2_checkpoint_event(AppendRuntimeV2CheckpointEventRequest {
+                    key: key.clone(),
+                    turn_id: "turn-1".into(),
+                    expected_session_revision: 3,
+                    expected_checkpoint_revision: 2,
+                    event: make_event("e3", 3, 400, "x", "d"),
+                    updated_at_ms: 400,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-d4".into()),
+                    owner: Some(owner.clone()),
+                })
+                .unwrap_err();
+            assert_eq!(stale_cp.code, SessionStoreErrorCode::RevisionConflict);
+
+            {
+                let conn = store.lock_connection().unwrap();
+                conn.execute(
+                    "UPDATE session_runtime_checkpoints SET event_count = 4 WHERE workspace=?1 AND session_id=?2 AND turn_id='turn-1'",
+                    params![&key.workspace, &key.session_id],
+                )
+                .unwrap();
+            }
+            let gap = store
+                .append_runtime_v2_checkpoint_event(AppendRuntimeV2CheckpointEventRequest {
+                    key: key.clone(),
+                    turn_id: "turn-1".into(),
+                    expected_session_revision: 3,
+                    expected_checkpoint_revision: 3,
+                    event: make_event("e3", 3, 400, "x", "d"),
+                    updated_at_ms: 400,
+                    aggregate_digest: Some("runtime-v2-aggregate-sha256-d4".into()),
+                    owner: Some(owner.clone()),
+                })
+                .unwrap();
+            assert!(gap.fallback_required);
+            // Restore event_count to 3 for clean reopen verification.
+            {
+                let conn = store.lock_connection().unwrap();
+                conn.execute(
+                    "UPDATE session_runtime_checkpoints SET event_count = 3 WHERE workspace=?1 AND session_id=?2 AND turn_id='turn-1'",
+                    params![&key.workspace, &key.session_id],
+                )
+                .unwrap();
+            }
+        }
+
+        let reopened = SessionStore::open(&path).unwrap();
+        let loaded = reopened.get_session_snapshot(&key).unwrap().unwrap();
+        let cp = &loaded.snapshot["runtimeSnapshot"]["runtimeV2Checkpoints"]["turn-1"];
+        assert_eq!(loaded.revision, 3);
+        assert_eq!(cp["revision"], 3);
+        assert_eq!(cp["updatedAt"], 300);
+        assert_eq!(cp["aggregateDigest"], "runtime-v2-aggregate-sha256-d3");
+        assert_eq!(cp["events"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -1241,6 +1614,8 @@ mod tests {
                 expected_checkpoint_revision: 1,
                 event: make_event("e1", 1, 20, "turn.completed", "end"),
                 updated_at_ms: 20,
+                aggregate_digest: Some("runtime-v2-aggregate-sha256-old".into()),
+                owner: Some(sample_owner("turn-old")),
             })
             .unwrap();
         assert!(res.fallback_required);

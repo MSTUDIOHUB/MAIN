@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l44AAAAASUVORK5CYII=";
@@ -46,7 +47,7 @@ test("measurements compare visible pixels and aligned masks without deciding wha
   assert.equal(opaque.images[2].visible, 0);
 });
 
-function fixture(excerpt) {
+function fixture(excerpt, scriptDelivery = false) {
   paths.forEach(path => disk.set(path, png));
   const request = "交付两个图标，" + excerpt;
   const admission = resolveRuntimeV2ObjectiveAdmission({
@@ -70,7 +71,7 @@ function fixture(excerpt) {
     get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: snapshot() } }),
     live: { evidenceCounter: 0 }, now: () => 1, logStoreEvent() {} };
   append("turn.admitted", { turn, strategy: "execute", objective: request, constraints: [],
-    completionRequirement: admission.completionRequirement,
+    completionRequirement: scriptDelivery ? { kind: "requested_operation", channel: "artifact" } : admission.completionRequirement,
     acceptanceCriteria: admission.acceptanceCriteria.map(c => c.text), acceptanceCriterionIds: ids,
     acceptanceEvidenceRequirements: admission.acceptanceCriteria.map(c => c.evidenceRequirement ?? null) });
   append("run.started", { run, phase: "acting" });
@@ -85,7 +86,21 @@ function fixture(excerpt) {
       evidence: [{ id: idempotencyKey, kind: "mutation", target: "art/draw.js",
         previousVersion: "sha256-" + before.repeat(64), version: "sha256-" + after.repeat(64) }] });
   }
-  edit("a", "b");
+  if (scriptDelivery) {
+    const script = "node draw.cjs --out " + paths[0];
+    const sha = "sha256-" + createHash("sha256").update(Buffer.from(png.split(",")[1], "base64")).digest("hex");
+    for (const [name, args, receipt] of [
+      ["load_skill", { skill_id: "personal:draw" }, { effectKind: "observation",
+        skillLoad: { skillId: "personal:draw", hasExecutableScripts: true, executionAccess: "workspace" } }],
+      ["run_command", { command: script }, { effectKind: "external_operation", operationName: "run_command",
+        commandArtifact: { path: paths[0], previousVersion: "deleted", version: sha } }],
+    ]) {
+      schedule({ run, kind: "execute_tool", phase: state.phase, idempotencyKey: name,
+        payload: { toolName: name, toolCallId: name, arguments: args } });
+      append("tool.completed", { run, idempotencyKey: name, status: "succeeded", ...receipt,
+        presentation: { toolName: name, target: name }, evidence: [{ id: name, kind: "tool", target: name, version: sha }] });
+    }
+  } else edit("a", "b");
   append("phase.changed", { run, phase: "validating", reason: "edited" });
   function ask(name, args, delivery) {
     const [model] = runtime.decideNextCommands(state);
@@ -134,6 +149,25 @@ function fixture(excerpt) {
 }
 
 const pass = { verdict: "pass", findings: "两个图标的外框和内部图案都相同。" };
+test("command-generated artwork needs a review of the delivered file at its actual byte version", async () => {
+  const { runtimeV2CommandTaskReadyForConclusion: complete } = load("src/lib/runtime/completion.ts");
+  for (const scenario of ["delivered", "other image", "changed before inspection"]) {
+    const f = fixture("外观应保持一致", true);
+    const inspected = scenario === "other image" ? [paths[1]] : paths;
+    if (scenario === "changed before inspection") disk.set(paths[0], changed);
+    assert.equal(complete(f.state), false);
+    const read = await f.inspect(undefined, undefined, inspected);
+    assert.equal(read.output.type, "image.inspection");
+    const result = await f.inspect(pass, "sent", inspected);
+    const expected = scenario === "delivered";
+    if (expected) assert.equal(result.receipt.passed, true, JSON.stringify(result.output));
+    assert.equal(Boolean(directOutcomeCoverage(f.state)[0].evidenceId), expected, scenario);
+    assert.equal(complete(f.state), expected, scenario);
+    f.restore();
+    assert.equal(complete(f.state), expected, scenario);
+  }
+});
+
 test("only a linked, delivered, current image review can complete the appearance requirement", async () => {
   const f = fixture("外观应保持一致");
   f.technical();

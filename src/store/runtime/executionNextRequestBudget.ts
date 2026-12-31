@@ -88,6 +88,12 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly fullAccess?: boolean;
   readonly globalChatRoot?: string;
   readonly hasExplicitScriptSkill?: boolean;
+  readonly hasLoadedScriptSkill?: boolean;
+  readonly escapedArtifactViaScriptSkill?: boolean;
+  readonly priorPartialLengthTruncation?: {
+    readonly outputTokens: number | null;
+    readonly toolNames: readonly string[];
+  } | null;
   readonly editorInstruction: string;
   readonly editorDiagnosticRepair: boolean;
   readonly projectValidationReceipt: string;
@@ -333,6 +339,9 @@ export function prepareRuntimeV2DecisionInstruction(
   const latestResult = aggregate && [...aggregate.events].reverse().find(event =>
     event.type === "tool.completed" || event.type === "validation.completed" || event.type === "provider.responded");
   const hasMutationTool = [...toolNames].some(name => FILE_EDIT_TOOL_NAMES.has(name));
+  const escapedArtifact = attachment &&
+    (input.escapedArtifactViaScriptSkill === true || toolNames.has("run_command") || hasMutationTool);
+  const confinedAttachment = attachment && !escapedArtifact;
   const turnTasksAnchor = formatRuntimeV2TurnTasksAnchor(aggregate);
   const suggestChecklist = !controls.length && !commandReceiptReady && (requestMode === "analyze" || requestMode === "execute") &&
     toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) && !turnTasksAnchor && !executionContract && !lastChange;
@@ -431,14 +440,25 @@ export function prepareRuntimeV2DecisionInstruction(
     content: [
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
-      attachment && toolNames.has("create_artifact")
+      confinedAttachment && toolNames.has("create_artifact")
         ? runtimeV2CommandTaskReadyForConclusion(aggregate)
           ? "Verified conversation attachment available. Refer to it by filename. Mention any code-drawn image is rendered locally without an image model. Finish when all requested outputs are attached."
-          : input.hasExplicitScriptSkill
+          : input.hasExplicitScriptSkill || input.hasLoadedScriptSkill
             ? "Deliver a conversation attachment with create_artifact only if it satisfies the request and the selected Skill's rules. No project writes, shell or Python are available in this turn. Read Skill references via load_skill(skill_id, resource). If the selected Skill requires running local scripts or an external generator unavailable here, report the missing capability honestly or ask before falling back to code-drawn PixelSpec."
             : "Deliver the attachment using create_artifact. No project writes, shell or Python. Read Skill references via load_skill(skill_id, resource). For pixel art send one static PixelSpec JSON string in content and a .png name. Omit optional fields unless needed. Correct errors from the renderer. A text block alone cannot deliver a file."
+        : escapedArtifact
+          ? runtimeV2CommandTaskReadyForConclusion(aggregate)
+            ? "Verified deliverable available. Refer to delivered workspace files or attachments accurately. Mention any code-drawn image is rendered locally without an image model. Finish when all requested outputs are ready."
+            : "Workspace execution and shell tools are unlocked for the loaded Skill. Follow its workflow. If the script supports -o, --out or --output, pass one literal output path so the runtime can verify the file. Keep the final non-empty file available for any required checks."
+          : "",
+      input.priorPartialLengthTruncation
+        ? `The previous model response hit the output token limit (finish_reason=length${
+            input.priorPartialLengthTruncation.outputTokens
+              ? `, ${input.priorPartialLengthTruncation.outputTokens} output tokens`
+              : ""
+          }) after emitting [${input.priorPartialLengthTruncation.toolNames.join(", ")}]; any trailing text or unclosed tool call was truncated and discarded by the server. Keep your next tool call concise, avoid giant inline payloads (such as huge create_artifact content), and use scripts or targeted files instead.`
         : "",
-      input.fullAccess && !attachment ? [
+      input.fullAccess && !confinedAttachment ? [
         input.globalChatRoot
           ? "Full Access is on in Global Chat. There is no project. Use absolute local paths for files on this computer. Relative paths and the default command cwd refer to this session's temporary folder " + JSON.stringify(input.globalChatRoot) + "."
           : "Full Access is on for this session. Available file tools accept literal absolute local paths outside the workspace. Relative paths and apply_patch stay workspace-scoped.",

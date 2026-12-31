@@ -16,7 +16,6 @@ import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavi
 import { getToolTarget } from "../../lib/toolTarget";
 import {
   advanceRuntimeV2ChildRecoveryStallLease,
-  buildRuntimeV2SubagentReportRepairPrompt,
   isRuntimeV2AdvisoryDirectReviewJob,
   runtimeV2ChildRecoveryStallExpired,
   runtimeV2ChildEvidenceId,
@@ -48,11 +47,11 @@ import { buildRuntimeV2SubagentContextCapsule } from "./executionSubagentContext
 import { runtimeV2ProviderReadIsMaterialized } from "./providerReadReceipts";
 import { defaultReadWorkspaceFileVersion } from "./sessionSourceCarryover";
 import { runtimeV2ParentEvidenceLabel } from "../../lib/runtime/subagentReport";
-import { stageRuntimeV2ChildMutation } from "./executionSubagentMutation";
 import {
-  allAllowedTargetsStaged,
-  upsertStagedChildMutation,
-} from "./executionSubagentStaging";
+  buildRuntimeV2ChildRecoveryContext,
+  executeRuntimeV2ChildStagedMutation,
+  settleRuntimeV2ChildFinalResponse,
+} from "./executionSubagentStep";
 import {
   normalizedRuntimeV2SubagentPath,
   runtimeV2SubagentPathsOverlap,
@@ -81,7 +80,6 @@ import {
   asModelLaneResourceInterruption,
   buildRuntimeV2ChildOutputRecoveryPrompt,
   childFailureResult,
-  completedChildResult,
 } from "./executionSubagentResult";
 
 export {
@@ -219,45 +217,15 @@ async function runRuntimeV2Child(input: {
       // decision after tool results can adopt a completed parent refresh.
       const ports = decisionPorts ??= withRuntimeV2BudgetSnapshot(input.ports);
       const recoveryOccurrence = recoveryLease?.occurrence || 0;
-      let recoveryContext: RuntimeV2ChildRecoveryContext | undefined;
-      if (recoveryOccurrence > 0) {
-        const observedTargetByNorm = new Map<string, string>();
-        for (const allowed of input.job.allowedPaths) {
-          observedTargetByNorm.set(normalizedRuntimeV2SubagentPath(allowed), allowed);
-        }
-        for (const item of sourceCoverage ?? []) {
-          observedTargetByNorm.set(normalizedRuntimeV2SubagentPath(item.target), item.target);
-        }
-        const availableSourceTargets = [...new Set([
-          ...(sourceCoverage ?? []).map((item) => item.target),
-          ...[...observedVersions.keys()].map((norm) => observedTargetByNorm.get(norm) ?? norm),
-        ])];
-        const stagedTargets = [...new Set(stagedMutations.flatMap((item) => item.targets))];
-        const remainingAllowedTargets = input.job.allowedPaths.filter((allowed) =>
-          !stagedMutations.some((staged) =>
-            staged.targets.some((target) => runtimeV2SubagentPathsOverlap(allowed, target)),
-          ),
-        );
-        const unreadAllowedTargets =
-          input.job.taskKind === "implement" && input.job.implementationOperation !== "create"
-            ? remainingAllowedTargets.filter((allowed) =>
-                !observedVersions.has(normalizedRuntimeV2SubagentPath(allowed)),
-              )
-            : [];
-        recoveryContext = {
-          availableSourceTargets,
-          inheritedEvidenceIds: inheritedEvidence.slice(0, 12).map((item) => runtimeV2ParentEvidenceLabel(item.id)),
-          stagedTargets,
-          remainingAllowedTargets,
-          unreadAllowedTargets,
-          canStageMutations:
-            input.job.taskKind === "implement" &&
-            input.job.accessMode === "write" &&
-            remainingAllowedTargets.length > 0 &&
-            (input.job.implementationOperation === "create" ||
-              unreadAllowedTargets.length < remainingAllowedTargets.length),
-        };
-      }
+      const recoveryContext: RuntimeV2ChildRecoveryContext | undefined = recoveryOccurrence > 0
+        ? buildRuntimeV2ChildRecoveryContext({
+            job: input.job,
+            sourceCoverage,
+            observedVersions,
+            inheritedEvidence,
+            stagedMutations,
+          })
+        : undefined;
       let result: RuntimeV2ChildStepResult;
       const priorOutputRecoveryMode = outputRecoveryMode;
       try {
@@ -356,66 +324,28 @@ async function runRuntimeV2Child(input: {
         break;
       }
       if (calls.length === 0) {
-        const summary = result.visibleText || "";
-        // A clarification that arrived during the final stream still gets
-        // one decision. Do not replay calls, change the scope or reset leases.
-        const pending = input.control.takeGuidance();
-        if (pending) {
-          if (summary.trim()) messages.push(providerAssistantHistory(result) ?? { role: "assistant", content: summary });
-          appendGuidance(pending);
+        const settled = settleRuntimeV2ChildFinalResponse({
+          job: input.job,
+          ports: input.ports,
+          signal: input.signal,
+          deadlineAt,
+          control: input.control,
+          telemetry,
+          result,
+          messages,
+          inheritedEvidence,
+          evidence,
+          sourceEvidenceIds,
+          stagedMutations,
+          reportRepairUsed,
+          appendGuidance,
+        });
+        if (settled.action === "return") return settled.completed;
+        if (settled.action === "continue") {
+          reportRepairUsed = settled.reportRepairUsed;
           continue;
         }
-        try {
-          const completed = completedChildResult({
-            job: input.job,
-            summary,
-            inheritedEvidence,
-            evidence,
-            sourceEvidenceIds,
-            stagedMutations,
-          });
-          if (telemetry) telemetry.closedAt = input.ports.now();
-          return completed;
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          if (
-            reason.startsWith("RUNTIME_V2_SUBAGENT_REPORT_INVALID") &&
-            evidence.length + inheritedEvidence.length > 0 &&
-            !reportRepairUsed &&
-            !input.signal.aborted &&
-            Date.now() < deadlineAt
-          ) {
-            reportRepairUsed = true;
-            input.ports.logStoreEvent("runtime_v2_subagent_report_repair_requested", {
-              turnId: input.job.run.turnId,
-              runId: input.job.run.runId,
-              jobId: input.job.id,
-              evidenceCount: evidence.length,
-              reason,
-            });
-            if (summary.trim()) messages.push(providerAssistantHistory(result) ?? { role: "assistant", content: summary });
-            messages.push({
-              role: "user",
-              content: buildRuntimeV2SubagentReportRepairPrompt({
-                evidence,
-                inheritedEvidence,
-                sourceEvidenceIds,
-                hasPreviousSummary: Boolean(summary.trim()),
-                previousSummary: summary,
-                rejectionReason: reason,
-              }),
-            });
-            continue;
-          }
-          input.ports.logStoreEvent("runtime_v2_subagent_report_rejected", {
-            turnId: input.job.run.turnId,
-            runId: input.job.run.runId,
-            jobId: input.job.id,
-            evidenceCount: evidence.length,
-            reason,
-          });
-          break;
-        }
+        break;
       }
       // A citation correction stays on the recovered decision. Once the
       // child takes a fresh action, later steps use the normal model settings.
@@ -529,78 +459,22 @@ async function runRuntimeV2Child(input: {
           input.signal.throwIfAborted();
         }
         if (MUTATION_CHILD_TOOL_NAMES.has(call.name)) {
-          const evidenceId = runtimeV2ChildEvidenceId(
-            input.job,
-            ++ordinal,
-          );
-          const path = call.arguments.path;
-          const finishStage = input.progress.beginTool(call.name,
-            typeof path === "string" && input.job.allowedPaths.includes(path) ? path : undefined);
-          let stage;
-          try {
-            stage = await stageRuntimeV2ChildMutation({
-              ports,
-              job: input.job,
-              call,
-              observedVersions,
-              evidenceId,
-            });
-          } finally {
-            finishStage();
+          const staged = await executeRuntimeV2ChildStagedMutation({
+            ports,
+            job: input.job,
+            progress: input.progress,
+            call,
+            observedVersions,
+            stagedMutations,
+            evidence,
+            fingerprints,
+            evidenceOrdinal: ++ordinal,
+            appendToolResult,
+          });
+          if (staged.progressed) {
+            reasoningBoundary++;
+            progressed = true;
           }
-          if (!stage.allowed || !stage.staged) {
-            appendToolResult(call.id, stage.message);
-            continue;
-          }
-          const upsert = upsertStagedChildMutation(stagedMutations, stage.staged);
-          if (!upsert.ok) {
-            appendToolResult(call.id, upsert.message);
-            continue;
-          }
-          if (upsert.replacedEvidenceId) {
-            const oldIndex = evidence.findIndex((item) => item.id === upsert.replacedEvidenceId);
-            if (oldIndex >= 0) evidence.splice(oldIndex, 1);
-          }
-          const stagedEvidence: RuntimeV2EvidenceReference = {
-            id: evidenceId,
-            kind: "subagent",
-            target: stage.staged.targets.join(", "),
-            version: `staged:${runtimeV2EvidenceVersion(JSON.stringify({
-              toolName: stage.staged.toolName,
-              targets: stage.staged.targets,
-              baseVersions: stage.staged.baseVersions,
-            }))}`,
-          };
-          evidence.push(stagedEvidence);
-          reasoningBoundary++;
-          fingerprints.add(
-            `${stagedEvidence.kind}:${stagedEvidence.target}:${stagedEvidence.version}`,
-          );
-          progressed = true;
-          const allStaged = allAllowedTargetsStaged(input.job.allowedPaths, stagedMutations);
-          const remainingTargets = input.job.allowedPaths.filter((allowed) =>
-            !stagedMutations.some((staged) =>
-              staged.targets.some((target) => runtimeV2SubagentPathsOverlap(allowed, target)),
-            ),
-          );
-          const frontierNote = allStaged
-            ? "All assigned target files are now staged. Do not call additional tools unless correcting a defect in a staged target; return your concise final summary now citing the staged evidence id(s)."
-            : remainingTargets.length > 0
-              ? `Remaining un-staged allowed targets: ${remainingTargets.join(", ")}. Stage them or conclude with your staged evidence id(s).`
-              : "";
-          appendToolResult(call.id, frontierNote ? `${stage.message}\n${frontierNote}` : stage.message);
-          input.ports.logStoreEvent(
-            "runtime_v2_subagent_mutation_staged",
-            {
-              turnId: input.job.run.turnId,
-              runId: input.job.run.runId,
-              jobId: input.job.id,
-              evidenceId,
-              operation: input.job.implementationOperation,
-              toolName: stage.staged.toolName,
-              targets: stage.staged.targets,
-            },
-          );
           continue;
         }
         const shortTarget = call.name === "load_skill"

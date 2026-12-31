@@ -1,3 +1,4 @@
+import { localModelBinding } from "../../lib/localImageModels";
 import { listAdmittedExternalSkillRoots } from "../../lib/agentSkills";
 import { formatCommandJobReceipt, WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { cancelTurnCommandJobs, startCommandJob, waitCommandJob } from "../../lib/ipc";
@@ -126,6 +127,7 @@ export async function executeBackgroundRunCommand(
     ...deadline("run_command"),
     task: () => startCommandJob({
       command: commandText,
+      localModels: localModelBinding(input.get().config),
       input: typeof args.input === "string" ? args.input : undefined,
       initialWaitMs,
       workspace: nativeRoot,

@@ -2,6 +2,7 @@ import type { AgentMessage } from "../../lib/agentMessages";
 import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { getModelLaneActiveRequestCount } from "../../lib/modelLaneCoordinator";
 import {
+  isLocalProfile,
   streamChatCompletion,
   type OpenAiToolChoice,
   type StreamRequestOptions,
@@ -17,7 +18,12 @@ import {
 } from "./executionContext";
 import { buildRuntimeV2TruncationRecoveryFeedback } from "./executionProviderRequestPolicy";
 import type { createRuntimeV2WireCallbacks } from "./executionProviderStream";
-import { isOmlxReasoningProvider, resolveLocalThinkingBudgetTokens, type createReasoningOnlyBudget } from "./adaptiveReasoning";
+import {
+  isOmlxReasoningProvider,
+  resolveLocalBufferedToolTimeouts,
+  resolveLocalThinkingBudgetTokens,
+  type createReasoningOnlyBudget,
+} from "./adaptiveReasoning";
 
 export function isPrivateReasoningTruncation(result: StreamResult): boolean {
   return (!!result.reasoningContent?.trim() || result.clientStopReason === "reasoning_only_timeout" ||
@@ -70,6 +76,9 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
   const settings: StreamSettings = input.reasoningToggle ? { ...input.requestSettings, reasoningRequest: "off" }
     : retryEffort ? { ...input.requestSettings, localReasoningEffort: retryEffort } : input.requestSettings;
   const retryBudget = retryReasoningBudget?.(settings.localReasoningEffort);
+  const retryActiveLaneRequests = typeof getModelLaneActiveRequestCount === "function"
+    ? Math.max(1, getModelLaneActiveRequestCount(ports.get().config))
+    : 1;
   const thinkingBudgetTokens =
     !input.reasoningToggle &&
     isOmlxReasoningProvider(settings) &&
@@ -80,9 +89,7 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
           maxOutputTokens: input.maxOutputTokens,
           timeoutMs: retryBudget?.options.reasoningOnlyTimeoutMs,
           observedDecodeTokensPerSec: live.observedLocalDecodeTokensPerSec,
-          activeLaneRequests: typeof getModelLaneActiveRequestCount === "function"
-            ? Math.max(1, getModelLaneActiveRequestCount(ports.get().config))
-            : 1,
+          activeLaneRequests: retryActiveLaneRequests,
           isRetry: true,
           truncationRecoveryOccurrence: input.truncationRecoveryOccurrence,
         })
@@ -90,6 +97,15 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
   const effectiveSettings: StreamSettings = thinkingBudgetTokens
     ? { ...settings, thinkingBudgetTokens }
     : settings;
+  const retryBufferedToolTimeouts =
+    isLocalProfile(effectiveSettings) && input.wireTools.length > 0 && retryBudget
+      ? resolveLocalBufferedToolTimeouts({
+          reasoningOnlyTimeoutMs: retryBudget.options.reasoningOnlyTimeoutMs,
+          observedDecodeTokensPerSec: live.observedLocalDecodeTokensPerSec,
+          activeLaneRequests: retryActiveLaneRequests,
+          remainingDeadlineMs: input.timeoutMs,
+        })
+      : undefined;
   if (reasoningOnly && input.reasoningToggle && live.reasoningObservationScope) {
     live.consecutiveReasoningTruncations += 1;
   } else {
@@ -111,6 +127,7 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
       stopSource: result.clientStopReason ? "client_guard" : "provider",
       clientStopReason: result.clientStopReason || null,
       reasoningChars: result.streamDiagnostics?.reasoningChars ?? result.reasoningContent?.length ?? 0,
+      ...(result.streamDiagnostics?.bufferedToolSilenceTimeout ? { bufferedToolSilenceTimeout: true } : {}),
       ...(result.reasoningRepetition && { reasoningRepetition: result.reasoningRepetition }),
       actionChars: result.actionableContent?.length || result.semanticContent?.length || result.content.length,
       truncationKind: partialToolCall ? "incomplete_tool_call"
@@ -136,6 +153,7 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
       clientStopReason: result.clientStopReason,
       toolsClosed: input.toolsClosed,
       preserveReasoning: !input.reasoningToggle,
+      bufferedToolSilenceTimeout: result.streamDiagnostics?.bufferedToolSilenceTimeout === true,
     }),
   });
   const recoveryMessages = input.rebuildRetryMessages(recoveryHistoryStart);
@@ -153,6 +171,7 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
       timeoutMs: input.timeoutMs,
       ...(input.repetitionScope && { reasoningRepetitionScope: input.repetitionScope }),
       ...retryBudget?.options,
+      ...retryBufferedToolTimeouts,
       contextOwnership: "caller",
       reasoningOnlyCharLimit: input.reasoningOnlyCharLimit,
       actionOnlyCharLimit:

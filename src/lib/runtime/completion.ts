@@ -1,6 +1,5 @@
+import { currentRuntimeV2ArtifactDelivery } from "./skillArtifactEscape";
 import { mainOperationProgress } from "./mainOperationProgress";
-import { isChatArtifact } from "../chatArtifact";
-import { sha256Hex } from "../sha256";
 import type { TurnAggregateV1 } from "./aggregate";
 import { verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import type { RuntimeV2CompletionRequirement, RuntimeV2ResultKind } from "./contracts";
@@ -15,7 +14,7 @@ import {
 } from "./executionContract";
 import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME } from "./reviewFindings";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
-import { latestRuntimeV2DirectExecuteValidationSequence, runtimeV2DirectExecuteReadyForConclusion, summarizeRuntimeV2ExecuteEvidence } from "./executeEvidence";
+import { escapedArtifactDeliverySatisfied, latestRuntimeV2DirectExecuteValidationSequence, runtimeV2DirectExecuteReadyForConclusion, summarizeRuntimeV2ExecuteEvidence } from "./executeEvidence";
 import { isWorkspaceMutationToolName } from "../workspaceMutationTools";
 import { hasExecutableLanguageValidationRule } from "../projectValidationOptions";
 import { hasPendingRuntimeV2ImplementationTasks, pendingTurnTaskTargets } from "./turnTaskReceipt";
@@ -171,19 +170,7 @@ function completedRuntimeV2ActionFacts(
   const isRequestedCommandTurn =
     requirement?.channel === "command" ||
     (effectiveRequirement?.kind === "requested_operation" && effectiveRequirement.channel === "command");
-  const hasWorkspaceForArtifactEscape = Boolean(
-    aggregate.turn?.workspaceKey &&
-    !aggregate.turn.workspaceKey.startsWith("__MAIN_GLOBAL_CHAT__"),
-  );
-  const artifactEscapedViaSkill =
-    requirement?.channel === "artifact" &&
-    hasWorkspaceForArtifactEscape &&
-    aggregate.events.some(
-      (event) =>
-        event.type === "tool.completed" &&
-        event.status === "succeeded" &&
-        event.presentation?.toolName === "load_skill",
-    );
+  const artifacts = requirement?.channel === "artifact" ? currentRuntimeV2ArtifactDelivery(aggregate) : undefined;
   for (const event of aggregate.events) {
     if (!("run" in event) || event.run.runId !== aggregate.run.identity.runId) continue;
     if (event.type === "command.scheduled") {
@@ -237,11 +224,7 @@ function completedRuntimeV2ActionFacts(
       event.effectKind === "observation" && !!event.operationName && !MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(event.operationName) &&
       !!event.modelContent?.trim() &&
       event.evidence.some(item => item.kind === "tool" && !!item.version);
-    const attachment = requirement?.channel === "artifact" && command.name === CREATE_ARTIFACT_TOOL_NAME &&
-      event.type === "tool.completed" && event.effectKind === "observation" && event.status === "succeeded" &&
-      event.presentation?.toolName === CREATE_ARTIFACT_TOOL_NAME && isChatArtifact(event.presentation.artifact) &&
-      event.presentation.artifact.name === command.args.name && event.evidence.some(evidence => evidence.kind === "tool" &&
-        evidence.target === command.args.name && evidence.version === "sha256-" + sha256Hex(event.presentation!.artifact!.dataUrl));
+    const delivered = artifacts?.sequences.has(event.sequence);
     const recoverableCommandFailure =
       event.type === "tool.completed" &&
       command.name === "run_command" &&
@@ -252,14 +235,8 @@ function completedRuntimeV2ActionFacts(
     const rawShellCommand = command.name === "run_command"
       ? String(command.args.command || command.args.cmd || "").trim()
       : "";
-    const escapedArtifactEffect =
-      artifactEscapedViaSkill &&
-      event.type === "tool.completed" &&
-      event.status === "succeeded" &&
-      (event.effectKind === "workspace_change" ||
-        (command.name === "run_command" && !readOnlyShell));
     const matchesEffect = requirement?.channel === "artifact"
-      ? (attachment || escapedArtifactEffect)
+      ? delivered
       : requirement?.channel === "network"
         ? !!aggregate.networkRead?.enabled && hasNetworkResult
         : requirement?.channel !== "external" || connectorRead || (event.type === "tool.completed" && event.effectKind === "external_operation");
@@ -308,12 +285,14 @@ function completedRuntimeV2ActionFacts(
       operation: succeeded && matchesEffect && hasEffect &&
         command.name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
         command.name !== RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME &&
-        (!readOnly || connectorRead || attachment || requirement?.channel === "command" || requirement?.channel === "network")
-        ? (escapedArtifactEffect ? "requested" : matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined, aggregate.turn?.workspaceKey)) : null,
+        (!readOnly || connectorRead || delivered || requirement?.channel === "command" || requirement?.channel === "network")
+        ? (delivered ? "requested" : matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined, aggregate.turn?.workspaceKey)) : null,
     });
   }
   const operations = new Set([...results.values()].map(result => result.operation));
-  const hasOperation = requirement?.channel === "external" && requirement.mainOperations?.length
+  // Repeating the same invocation can confirm unchanged bytes without earning a new delivery.
+  const hasOperation = artifacts ? artifacts.latestDeliverySequence > afterSequence
+    : requirement?.channel === "external" && requirement.mainOperations?.length
     ? afterSequence < 0 && mainOperationProgress(aggregate).filter(item => item.confirmed).length === requirement.mainOperations.length
     : requirement?.channel === "network" && requirement.targetUrls?.length
     ? requirement.targetUrls.every(url => operations.has(url))
@@ -542,9 +521,11 @@ export function runtimeV2CommandTaskReadyForConclusion(
   aggregate: TurnAggregateV1,
 ): boolean {
   const requirement = effectiveRuntimeV2CompletionRequirement(aggregate);
-  if (!standaloneOperation(aggregate)) {
-    return supportingCommandMutationsSatisfied(aggregate, requirement);
+  if (requirement?.kind === "requested_operation" && requirement.channel === "artifact") {
+    const facts = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
+    return facts.hasOperation && facts.allSettled && escapedArtifactDeliverySatisfied(aggregate);
   }
+  if (!standaloneOperation(aggregate)) return supportingCommandMutationsSatisfied(aggregate, requirement);
   if (requirement?.kind === "workspace_change") return inspectedConditionalTargets(aggregate);
   if (requirement?.kind === "requested_operation") {
     const facts = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
@@ -587,6 +568,10 @@ export function isRuntimeV2OpenWorkspaceProseReady(
 
 /** Share the evidence boundary with the provider without closing the action surface. */
 export function runtimeV2NaturalConclusionReady(aggregate: TurnAggregateV1): boolean {
+  const requirement = effectiveRuntimeV2CompletionRequirement(aggregate);
+  if (requirement?.kind === "requested_operation" && requirement.channel === "artifact") {
+    return runtimeV2CommandTaskReadyForConclusion(aggregate);
+  }
   // The compiler failure already limits this outcome to partial. Once all
   // declared checks have passed, an unsuccessful supplementary observation
   // remains in history without forcing a rewrite of the partial report.
@@ -598,8 +583,7 @@ export function runtimeV2NaturalConclusionReady(aggregate: TurnAggregateV1): boo
     (partialUnityReport || !deriveRuntimeV2ExecutionContract(aggregate) &&
       runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
       runtimeV2PostValidationActions(aggregate).allSettled &&
-      !(effectiveRuntimeV2CompletionRequirement(aggregate)?.kind === "requested_operation" &&
-        hasExplicitAuthorizationDenial(aggregate)))
+      !(requirement?.kind === "requested_operation" && hasExplicitAuthorizationDenial(aggregate)))
   );
 }
 
@@ -670,7 +654,9 @@ export function decideRuntimeV2TerminalOutcome(
       facts.mutationCount > 0 &&
       facts.hasAcceptanceValidation &&
       (facts.failedValidationCount === 0 || !!deriveRuntimeV2ExecutionContract(aggregate));
-    if (requirement?.kind === "requested_operation") {
+    if (requirement?.kind === "requested_operation" && requirement.channel === "artifact") {
+      if (!commandReady) return null;
+    } else if (requirement?.kind === "requested_operation") {
       const operation = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
       if (!operation.hasOperation) return null;
       const settled = operation.allSettled || (

@@ -183,6 +183,11 @@ export interface RuntimeV2LiveExecutionState {
   /** Run-scoped adaptive reasoning effort memory across steps. */
   runReasoningTimeoutCount: number;
   runReasoningCleanStreak: number;
+  runLengthTruncationCount: number;
+  lastPartialLengthTruncation?: {
+    readonly outputTokens: number | null;
+    readonly toolNames: readonly string[];
+  } | null;
   adaptiveLocalReasoningEffort?: import("../../lib/cloudProtocol").LocalReasoningEffort;
   /** Latest non-empty tool schema array sent during execute/validate so
    * execute `mode: "conclude"` can keep the wire tool prefix stable for KV
@@ -253,6 +258,8 @@ export function createRuntimeV2LiveExecutionState(): RuntimeV2LiveExecutionState
     consecutiveReasoningTruncations: 0,
     runReasoningTimeoutCount: 0,
     runReasoningCleanStreak: 0,
+    runLengthTruncationCount: 0,
+    lastPartialLengthTruncation: null,
     hasExecutedMutationEffect: false,
     providerLaneProfile: null,
     provenStructuredToolTransports: new Set(),

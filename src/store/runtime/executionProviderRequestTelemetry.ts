@@ -94,6 +94,12 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
   readonly settings: StreamSettings;
   readonly reasoningRequest: StreamSettings["reasoningRequest"];
   readonly preAcquireReasoningOnlyTimeoutMs: number | undefined;
+  readonly escapedArtifactViaScriptSkill?: boolean;
+  readonly preAcquireThinkingBudgetTokens?: number;
+  readonly preAcquireBufferedToolTimeouts?: {
+    readonly bufferedToolTimeoutMs: number;
+    readonly bufferedToolSilenceTimeoutMs: number;
+  };
   readonly reuseReasoningFallback: boolean;
   readonly compilerDiagnosticsRepeated: boolean | null;
   readonly recoveryPressure: Record<string, unknown> | null;
@@ -231,6 +237,14 @@ export function buildRuntimeV2ContextPreparedEvent(input: {
     ...(requestSettings.localReasoningMode && { localReasoningMode: requestSettings.localReasoningMode }),
     ...(requestSettings.localReasoningEffort && { localReasoningEffort: requestSettings.localReasoningEffort }),
     ...(input.preAcquireReasoningOnlyTimeoutMs != null ? { reasoningOnlyTimeoutMs: input.preAcquireReasoningOnlyTimeoutMs } : {}),
+    ...(input.escapedArtifactViaScriptSkill ? { escapedArtifactViaScriptSkill: true } : {}),
+    ...(input.preAcquireThinkingBudgetTokens ? { thinkingBudgetTokens: input.preAcquireThinkingBudgetTokens } : {}),
+    ...(input.preAcquireBufferedToolTimeouts
+      ? {
+          bufferedToolTimeoutMs: input.preAcquireBufferedToolTimeouts.bufferedToolTimeoutMs,
+          bufferedToolSilenceTimeoutMs: input.preAcquireBufferedToolTimeouts.bufferedToolSilenceTimeoutMs,
+        }
+      : {}),
     ...(input.reuseReasoningFallback ? { reuseReasoningFallback: true } : {}),
     ...(input.compilerDiagnosticsRepeated !== null ? { compilerDiagnosticsRepeated: input.compilerDiagnosticsRepeated } : {}),
     effectPressureActionDecoding: reasoningRequest === "off" && settings.reasoningRequest !== "off",

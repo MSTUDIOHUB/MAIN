@@ -274,6 +274,7 @@ export interface ToolExecutionOptions {
   /** Issued by the runtime only. Never accept this deadline from tool arguments. */
   commandDeadlineUnixMs?: number;
   commandPermissionWatch?: ShellPermissionWatch;
+  localModels?: import("./localImageModels").LocalModelBinding;
   toolCatalog?: ToolCatalog;
   availableToolNames?: ReadonlySet<string>;
   advertisedToolNames?: ReadonlySet<string>;
@@ -988,6 +989,7 @@ export async function executeTool(
         options.commandDeadlineUnixMs,
         options.commandPermissionWatch,
         extraReadRoots.length > 0 ? extraReadRoots : undefined,
+        options.localModels,
       );
     }
 

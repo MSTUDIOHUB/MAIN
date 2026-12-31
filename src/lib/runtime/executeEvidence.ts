@@ -1,4 +1,7 @@
 import { commandReproductions } from "./commandReproduction";
+import { currentRuntimeV2ArtifactDelivery } from "./skillArtifactEscape";
+import { hasExecutableLanguageValidationRule } from "../projectValidationOptions";
+import { isWorkspaceMutationToolName } from "../workspaceMutationTools";
 import { INSPECT_IMAGES, MAX_REVIEW_IMAGES, MAX_IMAGE_FINDINGS_LENGTH } from "./imageAcceptance";
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { TurnAggregateV1 } from "./aggregate";
@@ -23,9 +26,10 @@ import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { validationRunnerUnavailable } from "./validationRunnerUnavailable";
 import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
 import { hasPendingRuntimeV2ImplementationTasks, latestTurnTaskReceipt, pendingTurnTaskTargets } from "./turnTaskReceipt";
-import { sameRuntimeV2File } from "./fileIdentity";
+import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "./fileIdentity";
 import { canonicalJson } from "../canonicalJson";
 import {
+  comparableMutationVersion,
   deriveRuntimeV2ValidationBoundary,
   directOutcomeIds,
   isRuntimeV2FileVersion,
@@ -297,7 +301,7 @@ const currentChecks = new WeakMap<TurnAggregateV1, ValidationAttempt[]>();
 /** Reconstruct the read -> delivered decision -> verdict chain from the ledger.
  * The read owns the versions. A model claim, stdout or screenshot flag cannot
  * supply them. A later observation of changed pixels supersedes the review. */
-function currentImageReview(state: TurnAggregateV1, event: ValidationAttempt, lastWrite: number) {
+export function currentImageReview(state: TurnAggregateV1, event: ValidationAttempt, lastWrite: number) {
   const proof = event.observations?.imageReview;
   if (!proof || !Array.isArray(proof.files) || !proof.files.length || proof.files.length > MAX_REVIEW_IMAGES) return false;
   const read = validationCommand(state, proof.inspectionKey);
@@ -324,14 +328,39 @@ function currentImageReview(state: TurnAggregateV1, event: ValidationAttempt, la
       proof.files.some(file => file.path === next.target && file.digest !== next.version)));
 }
 
+function reviewedCurrentArtifacts(state: TurnAggregateV1, event: ValidationAttempt) {
+  const outputs = currentRuntimeV2ArtifactDelivery(state).files;
+  let matched = false;
+  for (const file of event.observations?.imageReview?.files ?? []) {
+    const target = normalizeRuntimeV2FileIdentity(file.path, state.turn.workspaceKey);
+    const output = target && outputs.get(target);
+    if (!output) {
+      if (file.fileVersion) return false; // A reviewed output disappeared. Reference images are allowed.
+      continue;
+    }
+    // Older file-tool reviews already bind the original bytes at the mutation
+    // boundary. Command-only outputs must supply the byte version in the proof.
+    const version = file.fileVersion ?? event.validatedMutationVersions?.find(item =>
+      sameRuntimeV2File(item.target, file.path, state.turn.workspaceKey))?.version;
+    if (comparableMutationVersion(version) !== output.version) return false;
+    matched = true;
+  }
+  return matched;
+}
+
 function currentDirectChecks(state: TurnAggregateV1): ValidationAttempt[] {
   const cached = currentChecks.get(state);
   if (cached) return cached;
   const mutationTargets = runtimeV2DirectExecuteMutationTargets(state);
+  const requirement = state.objective.completionRequirement;
+  const artifact = requirement?.kind === "requested_operation" && requirement.channel === "artifact"
+    ? currentRuntimeV2ArtifactDelivery(state) : undefined;
+  const commandOutputsOnly = !mutationTargets.length && !!artifact?.files.size;
+  const targets = commandOutputsOnly ? [...artifact.files.keys()] : mutationTargets;
   const latestMutationSequence = latestRuntimeV2WorkspaceChange(state)?.sequence ?? -1;
-  if (latestMutationSequence < 0) return [];
+  if (latestMutationSequence < 0 && !commandOutputsOnly) return [];
   const criterionIds = runtimeV2DirectExecuteCriterionIds(state.objective);
-  if (criterionIds.length === 0 || mutationTargets.length === 0) return [];
+  if (criterionIds.length === 0 || !targets.length) return [];
   if (state.objective.completionRequirement?.kind === "workspace_change" &&
       deriveRuntimeV2ValidationBoundary(state, mutationTargets).validatedMutationVersions.some(item => !isRuntimeV2FileVersion(item.version))) return [];
   const expectedDigest = runtimeV2DirectExecuteAuthorityDigest({
@@ -346,6 +375,8 @@ function currentDirectChecks(state: TurnAggregateV1): ValidationAttempt[] {
   );
   const checks = validations.filter((event) => {
     const authority = event.authority;
+    const image = event.presentation?.toolName === INSPECT_IMAGES;
+    if (commandOutputsOnly && !image) return false;
     return (event.passed || event.failureKind === "execution_failed" || event.failureKind === "assertion_failed") &&
       authority?.kind === "direct_execute" && checkedMutationTargets(state, event).length > 0 &&
       authority.id === state.turn.turnId &&
@@ -355,17 +386,14 @@ function currentDirectChecks(state: TurnAggregateV1): ValidationAttempt[] {
       authority.criterionIds.length > 0 &&
       authority.criterionIds.every((id) => criterionIds.includes(id)) &&
       authority.targetPaths.length > 0 &&
-      authority.targetPaths.every((target) =>
-        mutationTargets.some((mutationTarget) =>
-          sameRuntimeV2File(mutationTarget, target, state.turn.workspaceKey)
-        )
-      ) &&
+      authority.targetPaths.every(target => targets.some(path => sameRuntimeV2File(path, target, state.turn.workspaceKey))) &&
       validationAuthorityWasAdmitted(state, event) &&
-      (event.presentation?.toolName !== INSPECT_IMAGES || currentImageReview(state, event, latestMutationSequence)) &&
+      (!image || currentImageReview(state, event, Math.max(latestMutationSequence, artifact?.latestDeliverySequence ?? -1)) &&
+        (!artifact || reviewedCurrentArtifacts(state, event))) &&
       event.evidence.some((evidence) => evidence.kind === "validation") &&
       runtimeV2ValidationBoundaryMatchesCurrent({
         aggregate: state,
-        targetPaths: authority.targetPaths,
+        targetPaths: commandOutputsOnly ? [] : authority.targetPaths,
         mutationBoundarySequence: event.mutationBoundarySequence,
         validatedMutationVersions: event.validatedMutationVersions,
       });
@@ -451,6 +479,23 @@ export function directOutcomeCoverage(state: TurnAggregateV1) {
       ...(requirement === "image" && match?.observations?.imageReview && { reviewFindings: match.observations.imageReview.findings }),
       evidenceId: match?.passed ? receipt : undefined, failedEvidenceId: match?.passed ? undefined : receipt };
   });
+}
+
+/** Attachments and script outputs share the same outstanding checks and typed outcomes. */
+export function escapedArtifactDeliverySatisfied(state: TurnAggregateV1): boolean {
+  if (!state.run || state.strategy !== "execute" || state.workPlan || state.sealedWorkPlan ||
+      state.objective.desktopValidationRequested || deriveRuntimeV2ExecutionContract(state) ||
+      unresolvedDirectChecks(state).length || requiresUnityCorrection(state) || pendingTurnTaskTargets(state).length) return false;
+  const delivery = currentRuntimeV2ArtifactDelivery(state);
+  if (delivery.latestDeliverySequence < 0) return false;
+  const summary = summarizeRuntimeV2ExecuteEvidence(state, { isMutationToolName: isWorkspaceMutationToolName });
+  if (summary.failedValidationCount > 0) return false;
+  if (summary.mutationCount > 0 && delivery.latestDeliverySequence <= delivery.latestExecutableMutationSequence &&
+      runtimeV2DirectExecuteMutationTargets(state).some(hasExecutableLanguageValidationRule)) return false;
+  const requirements = state.objective.acceptanceEvidenceRequirements;
+  if (!requirements?.some(Boolean)) return true;
+  const covered = new Set(directOutcomeCoverage(state).filter(item => item.evidenceId).map(item => item.id));
+  return requirements.every((req, index) => !req || covered.has(state.objective.acceptanceCriterionIds?.[index] ?? ""));
 }
 
 export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1): boolean {

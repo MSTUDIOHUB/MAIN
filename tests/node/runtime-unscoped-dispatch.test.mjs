@@ -46,7 +46,11 @@ async function workflow(bindTargets, discoverFirst = false) {
       disk.set(args.path, disk.get(args.path).replace("old", "new"));
       return JSON.stringify({ success: true });
     } },
-    "../../lib/modelLaneCoordinator": { async ensureFreshModelLaneMemorySnapshot() {}, promoteModelLaneSubagentDependency() {} },
+    "../../lib/modelLaneCoordinator": {
+      async ensureFreshModelLaneMemorySnapshot() {},
+      getModelLaneMemoryHeadroomHold: () => null,
+      promoteModelLaneSubagentDependency() {},
+    },
     "../../lib/subagents": { resolveSubagentCapacityPolicy: () => ({ maxActiveRequests: capacity, modelRequestMode: "parallel" }) },
     "./sessionSourceCarryover": { defaultReadWorkspaceFileVersion: async path => disk.has(path) ? version(path) : null },
     "./executionSubagentRunner": { startRuntimeV2Child(ports, job) {

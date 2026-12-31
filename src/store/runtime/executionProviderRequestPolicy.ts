@@ -50,6 +50,7 @@ export function runtimeV2ProviderWireShape(result: StreamResult, protocolContent
     actionableContentChars: result.actionableContent?.length || 0,
     semanticContentChars: result.semanticContent?.length || 0,
     reasoningChars: result.streamDiagnostics?.reasoningChars ?? result.reasoningContent?.length ?? 0,
+    ...(result.streamDiagnostics?.bufferedToolSilenceTimeout ? { bufferedToolSilenceTimeout: true } : {}),
     ...(result.reasoningRepetition && { reasoningRepetition: result.reasoningRepetition }),
     mirrorKind: result.streamDiagnostics?.mirrorKind || null,
     nativeToolCalls: result.toolCalls.length,
@@ -444,7 +445,7 @@ export function normalizeRuntimeV2ExecutionResponse(
         : []),
     ],
   });
-  return result.providerAssistantReplay && !outputTruncated
+  return result.providerAssistantReplay && !outputTruncated && result.finishReason !== "length"
     ? { ...normalized, providerAssistantReplay: result.providerAssistantReplay }
     : normalized;
 }
@@ -454,7 +455,11 @@ export function buildRuntimeV2TruncationRecoveryFeedback(input: {
   readonly clientStopReason?: string | null;
   readonly toolsClosed: boolean;
   readonly preserveReasoning?: boolean;
+  readonly bufferedToolSilenceTimeout?: boolean;
 }): string {
+  if (input.bufferedToolSilenceTimeout) {
+    return "CLIENT_BUFFERED_TOOL_TIMEOUT: the stream went silent after reasoning without closing a tool call (often caused by an unclosed, malformed, or overly large tool-call payload such as huge inline create_artifact/write_file content). Do not generate massive inline payloads or repeat content. Submit one small, well-formed tool call now (e.g. run a script or write a concise file).";
+  }
   if (input.recoveryRequiresAction) {
     if (input.preserveReasoning && input.clientStopReason === "reasoning_only_timeout") {
       return [

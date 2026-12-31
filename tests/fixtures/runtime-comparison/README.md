@@ -26,6 +26,20 @@ node scripts/run-real-omlx-plan-e2e.mjs
 - Unity 按 [多球验收方法](../unity/testcli-multiball/README.md) 在新副本运行。保留 CLI 退出码。在命令前记录毫秒时间戳 `RUNTIME_UNITY_STARTED_MS`，将本次唯一 XML 路径传入 `RUNTIME_UNITY_XML`。用同一 Playwright 文件的 `-g "check fresh Play Mode"` 核对。崩溃和缺失结果需单列。
 - `node scripts/runtime-comparison.mjs baseline.json candidate.json` 只对条件吻合、验收通过且有可比用量的两次记录计算差值。耗时各列允许重叠，不能相加。独立界面等待没有直接测量时保持未知。
 
+### 整任务对照
+
+输入两份独立评测的单任务 JSON，分别包含测试条件、验收结论和测量值。原始日志需先整理成评测记录。以下命令分别生成结构化结果和便于审阅的表格。
+
+```sh
+node scripts/runtime-comparison.mjs --task baseline.json candidate.json
+node scripts/runtime-comparison.mjs --task --markdown baseline.json candidate.json
+```
+
+- `comparable` 表示测试条件可比。同一产品需对齐任务、模型、端点、样本内容、提示、配置、验收程序和超时。检查 `missingConditions` 和 `mismatch`。不可比时退出码为 1，退出码为 0 仍要查看验收结论。
+- `bothPassed` 表示两份独立验收均通过。条件可比且双方通过时才计算耗时等差值。
+- 用量差值还要求 `cacheComparable`。核对双方输入、缓存输入和未缓存输入的数据，排除覆盖不完整的记录。双方的 `usage.isolated` 需为真，`cacheMode` 需非空且相同。缺失的指标保留为空。
+- `--markdown` 仅用于 `--task`，`--task` 和 `--collaboration` 不能合用。字段和算例见[对照脚本](../../../scripts/runtime-comparison.mjs)与[测试](../../node/runtime-comparison.test.mjs)。
+
 ### 协作开关对照
 
 在同一个固定版本、同一初始工程上分别设置 `REAL_OMLX_PREFER_SUBAGENTS=0` 和 `REAL_OMLX_PREFER_SUBAGENTS=1`，只改变输入框内的协作偏好。关闭时默认保持原有行为。两轮分别完成独立验收后，用 `node scripts/runtime-comparison.mjs --collaboration off.json on.json` 核对。改变问题或明确要求派工的样本须单列。

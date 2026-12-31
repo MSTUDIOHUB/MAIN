@@ -75,6 +75,25 @@ An author restriction in frontmatter or `agents/openai.yaml` always rules out
 automatic matching. Disabled entries are omitted from both pickers and the
 runtime catalog, including explicit activation.
 
+## Local image models
+
+The local oMLX settings page stores an optional image weights directory in
+`local.imageModel`. The scanner checks indexed MFLUX components in the
+configured oMLX model roots, the Hugging Face cache and the selected folder.
+Incomplete downloads can be selected. The consuming skill verifies the
+weights before releasing any model.
+
+When enabled for a loopback oMLX run, foreground and background
+`run_command` processes receive `MAIN_LOCAL_MODELS` as JSON with `provider`,
+`port`, the run's execution `model` and the absolute `imageModel` path.
+The [binding](../src/lib/localImageModels.ts) excludes credentials and
+does not change the provider request or grant filesystem access. Clearing
+the selection removes the binding for subsequent runs.
+
+Skills that support swapping own the lifecycle. Verify the execution engine
+and idle state before unloading. Wait for the image worker to exit before
+restoring the same engine, including on failure. Leave unrelated models alone.
+
 ## Manual GitHub updates
 
 Public `githubSource` provenance (repository and branch) belongs to the user
@@ -130,6 +149,8 @@ Choose the checks that cover the change. Run these commands from the repository 
 | Package and Unity settings | `npx playwright test tests/e2e/skills-runtime.spec.ts tests/e2e/skill-package-updates.spec.ts tests/e2e/mcp-settings-scan.spec.ts` covers installation, source controls, retries and updates. |
 | Registration, updates and scope | `node --test tests/node/global-skill-packages.test.mjs tests/node/github-skill-updates.test.mjs tests/node/agent-skills.test.mjs` checks registration identity, user preferences and catalog visibility. |
 | Guidance under context pressure or resume | `node --test tests/node/runtime-skill-pressure.test.mjs tests/node/runtime-skill-guidance-replay.test.mjs` checks retained instructions and recovery. |
+| Script access and image model binding | `node --test tests/node/runtime-chat-artifact.test.mjs tests/node/local-image-models.test.mjs` checks the tool surface and command environment. Run `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib local_models::tests` for the native scanner. |
+| Image model selection and rescan | `npx playwright test tests/e2e/cloud-settings-model-select.spec.ts -g "local image model"` covers incomplete weights, refresh and the independent execution model selection. |
 | Picker behavior | `npx playwright test tests/e2e/skill-picker.spec.ts` covers the picker. Verify the affected states and themes. |
 
 Keep installation, actual use of instructions and the outcome of the user task

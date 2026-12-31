@@ -1738,6 +1738,8 @@ export function appendProjectSessionCheckpointEvent(
     expectedCheckpointRevision: number;
     event: unknown;
     updatedAtMs: number;
+    aggregateDigest?: string;
+    owner?: unknown;
     /** Local cache update only; never serialized over IPC. */
     nextCheckpoint?: unknown;
   },
@@ -1769,6 +1771,19 @@ export function appendProjectSessionCheckpointEvent(
           return { fallbackRequired: true, storageRevision: currentKnown };
         }
       }
+      const aggregateDigest =
+        typeof input.aggregateDigest === "string" &&
+        input.aggregateDigest.trim() === input.aggregateDigest &&
+        input.aggregateDigest.length > 0
+          ? input.aggregateDigest
+          : undefined;
+      const owner = isProjectSessionObject(input.owner) ? input.owner : undefined;
+      if (!aggregateDigest || !owner) {
+        return {
+          fallbackRequired: true,
+          storageRevision: projectSessionRevisionByOwner.get(ownerKey) ?? expectedSessionRevision,
+        };
+      }
       const result = await invoke<AppendProjectSessionCheckpointEventResult>(
         "append_project_session_checkpoint_event",
         {
@@ -1779,6 +1794,8 @@ export function appendProjectSessionCheckpointEvent(
           expectedCheckpointRevision: input.expectedCheckpointRevision,
           event: input.event,
           updatedAtMs: input.updatedAtMs,
+          aggregateDigest,
+          owner,
           mutationDeadlineMs: lease.mutationDeadlineMs,
         },
       );
@@ -2328,6 +2345,7 @@ export function runCommand(
   deadlineUnixMs?: number,
   watch?: ShellPermissionWatch,
   extraReadRoots?: readonly string[],
+  localModels?: import("./localImageModels").LocalModelBinding,
 ): Promise<TerminalCommandOutput> {
   watch?.signal.throwIfAborted();
   const updates = watch && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window &&
@@ -2346,6 +2364,7 @@ export function runCommand(
     workspace,
     ...fileAccessArgs(fullAccess),
     ...(extraReadRoots?.length ? { extraReadRoots: [...extraReadRoots] } : {}),
+    ...(localModels ? { localModels } : {}),
     permissionApproval,
     workingDirectory,
   }).finally(() => watch?.signal.removeEventListener("abort", stop)).then(output => {
@@ -2383,6 +2402,7 @@ export function startCommandJob(input: {
   readonly workingDirectory?: string;
   readonly fullAccess?: boolean;
   readonly extraReadRoots?: readonly string[];
+  readonly localModels?: import("./localImageModels").LocalModelBinding;
   readonly owner: CommandJobOwner;
 }): Promise<CommandJobSnapshot> {
   return invoke<CommandJobSnapshot>("start_command_job", {
@@ -2392,6 +2412,7 @@ export function startCommandJob(input: {
     workspace: input.workspace,
     ...fileAccessArgs(input.fullAccess),
     ...(input.extraReadRoots?.length ? { extraReadRoots: [...input.extraReadRoots] } : {}),
+    ...(input.localModels ? { localModels: input.localModels } : {}),
     permissionApproval: input.permissionApproval,
     workingDirectory: input.workingDirectory,
     owner: input.owner,

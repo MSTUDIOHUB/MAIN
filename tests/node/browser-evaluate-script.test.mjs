@@ -392,14 +392,17 @@ test("browser evaluator short-circuits body waits after a page runtime error and
 });
 
 test("blocking browser and finite command processes stay off the Tauri UI thread", () => {
-  assert.match(
-    tauriLibSource,
-    /async fn browser_evaluate\([\s\S]{0,1200}?tauri::async_runtime::spawn_blocking/,
-  );
-  assert.match(
-    tauriLibSource,
-    /async fn run_command\([\s\S]{0,900}?tauri::async_runtime::spawn_blocking/,
-  );
+  for (const [command, operation] of [
+    ["browser_evaluate", "run_browser_evaluate_with_optional_server"],
+    ["run_command", "run_shell_command_with_access_and_roots"],
+  ]) {
+    const start = tauriLibSource.indexOf(`async fn ${command}(`);
+    const end = tauriLibSource.indexOf("\n}", start);
+    assert.ok(start >= 0 && end > start, command);
+    const body = tauriLibSource.slice(start, end);
+    const worker = body.match(/tauri::async_runtime::spawn_blocking\(move \|\| \{([\s\S]*?)\n    \}\)/);
+    assert.ok(worker && worker[1].includes(operation + "("), `${operation} must run inside spawn_blocking`);
+  }
 });
 
 function createSilentWavDataUri() {

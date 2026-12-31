@@ -19,6 +19,10 @@
 
 ## 等待与交接
 
+显式调用 `wait_subagents` 时默认等待全部目标。选择 `wait_mode="any"` 且有多个目标时，普通等待可先接回已就绪的一批报告，可能同时返回多份。其余子任务继续并发运行，主任务可使用已交接的证据继续工作。最终汇合和自动汇合不走这条提前返回路径。涉及暂存写入的验证仍须等待相关修改实际提交。
+
+恢复时按[原命令边界回放交接](../src/store/runtime/executionSubagentHandoff.ts)。某次等待之后才到达的报告不能倒填到那次等待，也不能把报告已交付视为修改已采纳。
+
 主会话和每个子任务各自管理[单次决策的纯思考预算](../src/store/runtime/adaptiveReasoning.ts)。需要再次推理时，首次请求与恢复共享预算，首段超额占用会扣减后续可用时间。已经出现工具调用或正文时按正常输出规则处理。重复思考和无动作超时共享同一进展窗口的恢复机会。耗尽后先收集进行中的工作，没有新证据时暂停自动重试。
 
 [子任务上下文](../src/store/runtime/executionSubagentContext.ts)优先保留分配范围内仍然有效的源码片段。仅引用父级证据的报告可以作为建议交回，不计作新增验证。依赖已有读取而派发的分析任务在启动前和交接时核对目标版本。版本不符时由主会话接手，原范围不会循环重派。
@@ -37,6 +41,7 @@
 | 是否派发 | `schedule_subagents`、`subagents.scheduled` 与 `runtime_v2_subagent_batch_starting`。未启动时核对权限、剩余时间、目标冲突和 `runtime_v2_subagent_schedule_rejected` |
 | 是否真的并发 | `model_lane_admission` 的准入与排队原因、首个令牌、请求时段与 `model_lane_overlap_summary`。仅登记成功不能证明请求重叠 |
 | 是否等待过早 | 对照 `runtime_v2_subagent_wait_deferred`、主会话新增证据、`runtime_v2_subagent_wait_requested` 和 `runtime_v2_subagent_auto_join` |
+| 是否只收回部分结果 | 查 `runtime_v2_subagent_batch_joined` 的 `waitMode` 和 `remainingActiveCount`，再按作业核对[后续汇合](../tests/node/runtime-subagent-settled-auto-join.test.mjs) |
 | 是否成功交接 | `subagent.completed`、`subagent.handoff_delivered` 和 `subagent.handoff_applied`。分别核对报告引用、实际提交的目标和最终验证 |
 | 是否重复收尾 | 检查活动作业、`finalize_turn`、`run.completed` 和 `turn.completed`。暂停、取消和失败需要分开判断 |
 

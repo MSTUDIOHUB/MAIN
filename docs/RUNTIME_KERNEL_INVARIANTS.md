@@ -41,14 +41,17 @@
 
 默认可见的常用工具和按需加载的工具共用权限判断。工具定义在约定记录/修订及并发槽位切换期间保持前缀稳定，避免打穿 KV 前缀缓存；回合内动态接纳的工具（如后台命令等待、命令输出回查、评审发现处理）通过 `appendAfterCore` 单调追加到尾部且回合内不移除（[工具目录](../src/store/runtime/executionProviderTools.ts)、[按需发现](../src/lib/toolSearch.ts)）。`tool_search` 基于当前候选目录的词频 IDF 与多词特异性门槛评分，防止宽泛域词（如 `workspace`）误解锁整组无关工具。并发协作批次（[批处理准入](../src/store/runtime/providerToolSurface.ts)）允许只读子任务与只读调用或顺序 `run_command` 同批保留，同时对写子任务与 `run_command` 保持保守互斥。约定目标/操作范围与写入委派准入由执行层（[执行范围校验](../src/store/runtime/executionDirectMutationScope.ts)、[协作决策](../src/lib/runtime/collaborationDecision.ts)）强制核验，并在尾部前沿提示中说明。只有确实需要发现额外能力时才查目录。发现工具、加载 Skill、搜索到操作名和取得同意都不会产生该业务操作的完成证据。MCP 查询需核对实际调用的工具和结果。受限专用工具可满足要求时，保留它的独立权限判断。
 
-恢复提示可以指出缺少什么、哪次调用被拒绝以及已经得到的证据。普通执行的[动作窗口](../src/store/runtime/executionProviderActionWindow.ts)当前返回 `null`。重复读取、失败补丁或一次无动作答复不会自动把所有后续决策锁成单个目标或工具。但为响应 `mutation_source_lease_missing` / `mutation_target_lease_mismatch`（或等价源码不可见拒绝）而进行的单次精确补读，计为有限恢复进展且不触发 `repeat` 软信号，避免正常补读升级恢复等级（[观察进展](../src/lib/runtime/executionObservationProgress.ts)、[恢复判定](../src/lib/runtime/controllerRecovery.ts)）；同一窗口重复补读仍受防循环约束。上下文锚点更新（如子任务批结算、计划恢复提示）保持只追加或原地替换尾部消息，禁止 `splice` 历史中间节点破坏 KV 前缀缓存；压缩时按锚点键仅保护最新一份（[锚点管理](../src/store/runtime/executionProviderAnchors.ts)）。只读、计划审批、专门的收尾请求、取消和单次授权仍有各自范围。
+恢复提示可以指出缺少什么、哪次调用被拒绝以及已经得到的证据。普通执行的[动作窗口](../src/store/runtime/executionProviderActionWindow.ts)当前返回 `null`。重复读取、失败补丁或一次无动作答复不会自动把所有后续决策锁成单个目标或工具。但为响应 `mutation_source_lease_missing` / `mutation_target_lease_mismatch`（或等价源码不可见拒绝）而进行的单次精确补读，计为有限恢复进展且不触发 `repeat` 软信号，避免正常补读升级恢复等级（[观察进展](../src/lib/runtime/executionObservationProgress.ts)、[恢复判定](../src/lib/runtime/controllerRecovery.ts)）。同一窗口重复补读仍受防循环约束。只读、计划审批、专门的收尾请求、取消和单次授权仍有各自范围。
+
+[上下文锚点](../src/store/runtime/executionProviderAnchors.ts)默认追加。只有同键、位于消息末尾且尚未发送的锚点可以原地合并。已经发给模型的尾部消息必须保留，后续更新另行追加。不要从历史中间删除旧锚点或插入新内容。压缩时每个键只保护最新一份。
 
 ### 协议与运行分开
 
 - 服务 URL、原生工具、文本兼容格式、流式增量、输出上限和推理续接由适配层按能力处理。接纳后使用统一的动作身份、标准工具调用与结果。协议差异不能改变用户授权、验证规则或成功标准。
 - 在判断动作是否重复之前按工具声明规范化参数。数值等价与声明过的默认值可归一，源码字符串的空白、引号和换行需要保真。截断或不完整的调用不能执行。未执行的动作应给模型明确的失败事实，保留能配对的请求和结果，避免无反馈地重复同一调用。
 - 单次请求的断连、超时和协议不兼容分开记录。只有确实没有兼容请求可发，或兼容路径都已确认不可用，才能报告传输方式不可用。一次回退不会永久改变后续模型的工具协议。
-- 实际请求带原生工具时，服务可能到最后才一次发送工具参数。[流式计时](../src/lib/streaming.ts)在观察到推理继续增长时检查推理预算。中间的静默和心跳不能证明仍在推理，请求期限和传输超时继续生效。
+- 本地服务可能缓冲原生工具参数。[流式计时](../src/lib/streaming.ts)分别限制推理增长和等待工具时的静默。有新增推理才刷新相应的静默计时，心跳不能延长等待。请求总期限和传输超时仍然生效。
+- 服务以 `finish_reason=length` 结束时，逐项核对完整调用和实际回执。保留已解析的完整调用，缺失或截断的参数不能执行。下一次请求提示模型缩小剩余调用，不盲目重发整批。连续截断或超时可触发[推理恢复](TESTING_AND_REPLAY.md#推理恢复与工具截断)，不能据此判定任务通过。
 - 持续的有效输出能表明请求仍在活动。连接保活、推理长度、措辞和模型自述均不能证明项目有新进展。保留协议要求的相邻续接信息，历史隐藏推理不得变成项目规则或验收证据。在非严格思维历史端点（`projectsThinkingHistory === false`）上，偶发推理只重放该条助手消息的推理字段，不中途将先前或后续的原生无推理工具调用改写为历史文本（[重放适配](../src/lib/openAiChatReplay.ts)）；常规正常推进（非空响应/非重复/非无行动答复）不中途将线协议 `tool_choice` 翻转为 `"required"`（[请求装配](../src/store/runtime/executionProviderRequest.ts)）。并发流式请求复用全局单例事件监听并按 `stream_id` 多路分发，避免单条流结束时提前解绑造成竞态（[流式适配](../src/lib/streaming.ts)）。
 
 ## 上下文与文件版本
@@ -160,6 +163,8 @@
 
 直接执行的工作区修改可从用户要求或已采纳的调查结论中引用成图外观要求。预判的附件格式可能因已选择的可执行技能而改变，按[实际交付方式](../src/store/runtime/submissionContext.ts)接纳 `image` 条件。程序行为、界面渲染和交互仍分别验收。工具步骤和可选建议不增加验收条件。
 
+若[脚本型技能交付文件](SEMANTIC_INTENT_ROUTING.md#会话附件与脚本型技能)的回合已有 `image` 条件，复核图片须包含当前交付目标。复核会分别核对模型所见的预览和原始文件字节，检查点恢复后仍按同一份回执判定。参见[图片验收测试](../tests/node/image-inspection.test.mjs)。
+
 [图片检查](../src/store/runtime/executionImageInspection.ts)沿用工作区读取权限。`inspect_images` 用 `paths` 读取图片并生成编号对照图。[可见像素与透明区域测量](../src/lib/imageInspection.ts)只描述事实，前景重合度在原始分辨率下居中比较，不设美术合格线。模型根据用户要求给出判断和可见依据。
 
 只有本次模型请求确实收到对照图，且复核时同组文件的顺序和内容摘要仍匹配，才能用 `review` 和 `criterion_ids` 记录结论。[验收回放](../src/lib/runtime/executeEvidence.ts)关联读取、模型决策和复核回执，改动后重验。未投递或无法复核的要求显示为尚未验证。命令成功、截图采集和模型自述都不能单独证明成图合格。原图不进入运行时检查点。
@@ -200,7 +205,11 @@
 
 模型没有提供公开进展时，Capsule 只使用真实的工具状态与受阻原因。局部测试显示实际尝试序号和可识别的诊断。清理未确认时立即提示。最终结果按复制的源码和版本汇总，保留失败、正常退出、已核对输出和清理情况。进程输出只能解释本次检查，不能单独确认项目缺陷或项目验收通过。
 
-[事件和检查点](../src/lib/runtime/checkpoint.ts)承载可重放的事实。按工作区、Session 代次、Turn、Run、attempt 和命令身份核对。v5 检查点只持久化一份事件记录，消费者通过统一规范化与重放恢复聚合状态。UI、日志和评测工具都不需要另存第二套任务状态。纯遥测心跳（`subagent.telemetry`）和无派发标记的非终态展示投影（`projection.published` 且 `audience !== "final"` 且无 `dispatchCommandKey`）仅推进内存检查点并同步发布给界面，跳过冗余全量快照落盘；带有 `dispatchCommandKey` 的副作用派发标记以及下一个副作用栅栏、引导、终态投影或结束事件会连同先前缓冲事件一并同步持久化（[检查点端口](../src/store/runtime/checkpointPort.ts)）。单会话作用域绑定（[会话动作端口](../src/store/sessionActionPort.ts)）执行跨会话操作时须先校验调用方代次再委托根 Store，且创建/派发后核验目标会话与运行所有权已注册（[Store 启动入口](../src/store/useAppStore.ts)）。
+[事件和检查点](../src/lib/runtime/checkpoint.ts)承载可重放的事实。按工作区、Session 代次、Turn、Run、attempt 和命令身份核对。v5 检查点只保存一份事件记录，消费者通过统一规范化与重放恢复聚合状态。UI、日志和评测工具复用同一份事实。
+
+[检查点端口](../src/store/runtime/checkpointPort.ts)可缓冲纯遥测和无派发标记的非终态展示。副作用派发前必须提交带 `dispatchCommandKey` 的投影，启用记录时须连同之前的事件一起落盘。提交失败则停止派发。冷恢复时，仅当有效排程同时声明 `requiresDispatchCommit` 和 `dispatchFenceDurable` 为真，且找不到对应派发标记，才可判定该副作用尚未派发。旧排程缺字段且无回执时按[结果未知](SESSION_PERSISTENCE.md#冷恢复规则)处理。
+
+[单会话绑定](../src/store/sessionActionPort.ts)跨会话操作前先核对调用方代次，再委托根 Store。[确认派发](../src/store/useAppStore.ts)时检查目标会话、运行归属和匹配的 `run.started`。启用记录时还须确认保存成功并取得存储修订号。临时接纳须标记 `durable: false`。
 
 - 在有权限的执行和验证阶段，模型可以直接调用 `update_tasks`，是否列清单由模型决定。执行清单从当前回合的 `update_tasks`、执行约定或已批准计划生成。显式任务可用 `kind` 和工作区相对路径 `targets` 关联读写回执。命令步骤可以用 `command` 和 `cwd` 关联[同一 Run 的实际命令回执](../src/lib/runtime/turnTaskCommands.ts)，默认目录为工作区根目录。清单不授予权限，也不会触发命令。没有文件修改的命令任务单独展示已执行的检查，不能把中间步骤当成整个请求已经完成。普通直接执行仍有明确的待改目标时，中途测试通过不能结案。模型可根据新证据用 `update_tasks` 调整清单。完成数与已写入数分列。工具历史保留全部尝试，最终验证只看当前版本。
 - 有权限的工作区分析也可以使用 `update_tasks`。没有父任务清单时，[任务投影](../src/lib/runtime/turnTasks.ts)可直接显示本次 Run 中模型委派的子任务，无需再发一次工具调用。展示委派进度不产生验收证据。

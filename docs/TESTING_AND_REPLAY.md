@@ -41,6 +41,21 @@
 
 可给执行证据回放追加 `--verify-log`。脚本只在内存中精简匹配 Run 的日志，逐事件比较还原后的全部字段和分析结果。与 `--verify-progress`、`--verify-source-reuse` 联用会在精简副本上重跑相同断言。报告的字节差只计算已记录字段的去重收益。旧数据不能补测新增的流式计时，检查点重建的反馈历史也无法证明当时面板是否展开。
 
+### 整个任务的用量与缓存
+
+[日志分析脚本](../scripts/analyze-agent-runtime-log.mjs)的 `tasks` 将父任务与关联子任务汇总。按 `taskRunId` 找任务，用 `parentRunId` 和 `childRunIds` 查看各次运行。不要把父级统计和整任务统计重复相加。
+
+- `totalProviderRequests` 统计逻辑请求，`totalProviderDispatches` 统计实际派发。重试可能让两者不同。
+- 先看 `usageCoverage` 中的 `inputComplete`、`cachedComplete` 和 `outputComplete`。对应数据缺失时总量为 `null`，不能计为零。可查 `incompleteUsageStopReasons` 定位缺口。
+- 输入和缓存数据齐全且总输入大于零时，`usage.cacheHitRate` 等于总缓存输入除以总输入。不要平均各次请求的命中率。节省量同时看 `uncachedInputTokens`、耗时和独立验收结果。见[日志分析测试](../tests/node/agent-runtime-log-analysis.test.mjs)。
+
+### 推理恢复与工具截断
+
+1. 对齐同一 Run 的请求、派发和响应。`runtime_v2_context_prepared` 中的 `thinkingBudgetTokens`、`reasoningOnlyTimeoutMs`、`bufferedToolTimeoutMs` 与 `bufferedToolSilenceTimeoutMs` 是取得执行槽位前的估算。实际预算还受剩余时间、吞吐量和并发量影响。
+2. 在 `runtime_v2_provider_reasoning_truncated` 中看到 `clientStopReason="reasoning_only_timeout"` 时，查看 `bufferedToolSilenceTimeout`。为真表示等待原生工具时触及静默上限。新增推理可刷新静默计时，连接心跳不能刷新，总等待仍有上限。对照[计时策略](../src/store/runtime/adaptiveReasoning.ts)和[流式实现](../src/lib/streaming.ts)。
+3. 服务端以 `length` 结束、已有工具调用且客户端未主动停止时，主任务记录 `runtime_v2_provider_partial_length_truncated`。用 `outputTokens` 和 `toolNames` 定位该次响应，核对每项调度与回执，再查下一次请求是否提示缩小剩余调用。不能从返回的工具名推断已经执行。
+4. 启用自适应恢复和临时降档时，手动强度可在同一 Run 内因多次超时或截断而降低。主任务连续三次正常响应后可回升一档，最高回到配置值。分别检查[恢复策略](../tests/node/runtime-adaptive-reasoning.test.mjs)与[工具静默超时](../tests/node/runtime-reasoning-timeout-policy.test.mjs)。
+
 ### 长时间执行与 Capsule 记录
 
 桌面开发模式会在工作流执行及终态落盘期间延迟 Vite 模块热更新。最后一个前台或后台工作流结束后恢复传播。开发服务器重启、原生程序重启和手动刷新不受此保护。保留会话版本冲突检查，不能用覆盖写入修复旧实例的保存失败。见[热更新并发测试](../tests/node/development-run-activity.test.mjs)。
@@ -176,6 +191,8 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin main -- eval
 ### 运行时改动的独立对照
 
 [本地对照夹具](../tests/fixtures/runtime-comparison/README.md)说明了如何在相同权限、模型、初始文件和时限下重建两组测试。只对测试树中的样本和会话计数。只读任务要核对答案与源文件，修改任务要独立检查交付物，Unity 要核对新生成的 Play Mode 报告。保留超时、用户等待和未通过的样本。模型自报成功、工具命令正常退出和编译通过都不能替代行为检查。
+
+已有两份独立验收的任务评测 JSON 时，运行 `node scripts/runtime-comparison.mjs --task --markdown baseline.json candidate.json`。去掉 `--markdown` 可输出 JSON。先看条件是否可比和双方是否通过，再判断耗时、用量差值是否有意义。见[输入与判读](../tests/fixtures/runtime-comparison/README.md#整任务对照)和[对照测试](../tests/node/runtime-comparison.test.mjs)。
 
 [进程中断测试](../tests/node/runtime-interruption.test.mjs)分别切在排程后、写入后和回执提交后。启用 `MAIN_NATIVE_TOOL_BRIDGE_TEST=1` 时，[失败日志用例](../tests/node/runtime-command-diagnostics.test.mjs)还会跨进程检查采集、保存、权限和读取。[输入超限用例](../tests/node/runtime-input-recovery.test.mjs)在本地模拟接入协议和拒绝响应，不消耗云端额度。
 

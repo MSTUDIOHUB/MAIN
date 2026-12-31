@@ -221,6 +221,10 @@ export interface StreamRequestOptions {
   /** Overall wait for a buffered native call when the transport has a
    * shorter, renewable inactivity deadline (Plan). */
   bufferedToolTimeoutMs?: number;
+  /** Maximum post-reasoning silence window before a buffered native tool call
+   * must flush or stop, preventing unclosed tool envelopes from stalling up to
+   * bufferedToolTimeoutMs. */
+  bufferedToolSilenceTimeoutMs?: number;
   /** Opt into private-channel repetition checks for this decision lane. */
   reasoningRepetitionScope?: ReasoningRepetitionScope;
   /** Bound visible prose before a structured action. Private reasoning
@@ -303,9 +307,10 @@ export interface StreamSemanticDiagnostics {
   normalizedReasoningHash: string | null;
   firstSemanticVisibleElapsedMs: number | null;
   firstToolElapsedMs: number | null;
+  bufferedToolSilenceTimeout?: boolean;
 }
 
-export interface SemanticStreamProgress extends Omit<StreamSemanticDiagnostics, "firstSemanticVisibleElapsedMs" | "firstToolElapsedMs"> {
+export interface SemanticStreamProgress extends Omit<StreamSemanticDiagnostics, "firstSemanticVisibleElapsedMs" | "firstToolElapsedMs" | "bufferedToolSilenceTimeout"> {
   rawContent: string;
   actionableContent: string;
   semanticContent: string;
@@ -512,13 +517,16 @@ export function isStreamOutputLimited(input: {
  * instead of restarting or firing at a stale value. */
 export function createReasoningOnlyTimer(
   timeoutMs: number | undefined,
-  onTimeout: () => void,
+  onTimeout: (reason?: "reasoning_budget" | "buffered_tool_silence") => void,
   options: {
     readonly resolveTimeoutMs?: () => number | undefined;
     readonly onElapsedMs?: (elapsedMs: number) => void;
     /** With native tools, the next delta can contain an entire buffered call.
      * Silence is bounded separately from observed reasoning. */
     readonly bufferedToolTimeoutMs?: number;
+    /** Optional cap on silence after reasoning stops advancing while a tool
+     * call may be buffered server-side, still bounded by bufferedToolTimeoutMs. */
+    readonly bufferedToolSilenceTimeoutMs?: number;
     readonly now?: () => number;
   } = {},
 ) {
@@ -528,12 +536,14 @@ export function createReasoningOnlyTimer(
   const currentBudgetMs = () =>
     validBudget(options.resolveTimeoutMs?.()) ?? validBudget(timeoutMs);
   const bufferedToolTimeoutMs = validBudget(options.bufferedToolTimeoutMs);
+  const bufferedToolSilenceTimeoutMs = validBudget(options.bufferedToolSilenceTimeoutMs);
   let lastReasoningChars = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let started = false;
   let lastUpdatedAt = 0;
   let consumedFraction = 0;
   let scheduledBudgetMs: number | undefined;
+  let bufferedDeadlineAt = 0;
   let fired = false;
   const clear = () => {
     if (timer !== undefined) clearTimeout(timer);
@@ -543,11 +553,24 @@ export function createReasoningOnlyTimer(
     lastUpdatedAt = 0;
     consumedFraction = 0;
     scheduledBudgetMs = undefined;
+    bufferedDeadlineAt = 0;
   };
-  const fire = () => {
+  const fire = (reason: "reasoning_budget" | "buffered_tool_silence" = "reasoning_budget") => {
     fired = true;
     clear();
-    onTimeout();
+    onTimeout(reason);
+  };
+  const armBufferedWait = (now: number) => {
+    if (!bufferedToolTimeoutMs) return;
+    if (!bufferedToolSilenceTimeoutMs) {
+      timer = setTimeout(() => fire("reasoning_budget"), bufferedToolTimeoutMs);
+      return;
+    }
+    if (timer !== undefined) clearTimeout(timer);
+    const remainingTotal = Math.max(1, bufferedDeadlineAt - now);
+    const delayMs = Math.min(remainingTotal, bufferedToolSilenceTimeoutMs);
+    const isSilenceBound = bufferedToolSilenceTimeoutMs < remainingTotal;
+    timer = setTimeout(() => fire(isSilenceBound ? "buffered_tool_silence" : "reasoning_budget"), delayMs);
   };
   const charge = (now: number, budgetMs: number) => {
     const elapsed = Math.max(0, now - lastUpdatedAt);
@@ -568,7 +591,7 @@ export function createReasoningOnlyTimer(
       const latest = currentBudgetMs() ?? budgetMs;
       const now = Math.max(nowFn(), dueAt);
       charge(now, latest);
-      if (consumedFraction >= 1 - 1e-9) fire();
+      if (consumedFraction >= 1 - 1e-9) fire("reasoning_budget");
       else arm(latest, now);
     }, delayMs);
   };
@@ -601,7 +624,8 @@ export function createReasoningOnlyTimer(
         consumedFraction = 0;
         if (bufferedToolTimeoutMs) {
           scheduledBudgetMs = budgetMs;
-          timer = setTimeout(fire, bufferedToolTimeoutMs);
+          bufferedDeadlineAt = now + bufferedToolTimeoutMs;
+          armBufferedWait(now);
         } else {
           arm(budgetMs, now);
         }
@@ -611,11 +635,12 @@ export function createReasoningOnlyTimer(
       if (budgetMs === undefined) return;
       charge(now, budgetMs);
       if (consumedFraction >= 1 - 1e-9) {
-        fire();
+        fire("reasoning_budget");
         return;
       }
       if (bufferedToolTimeoutMs) {
         scheduledBudgetMs = budgetMs;
+        if (bufferedToolSilenceTimeoutMs) armBufferedWait(now);
         return;
       }
       if (scheduledBudgetMs === undefined ||
@@ -2269,6 +2294,7 @@ function createUnifiedStreamSession(params: {
   let finishReason: "stop" | "length" | "tool_calls" | null = null;
   let providerTerminalSeen = false;
   let clientStopReason: StreamResult["clientStopReason"];
+  let bufferedToolSilenceTimedOut = false;
   const toolCallsMap = new Map<number, StreamedToolCall>();
   const observeTool = createNativeToolRepetitionGuard();
   const repetition = options.reasoningRepetitionScope && createReasoningRepetitionGuard(options.reasoningRepetitionScope);
@@ -2315,20 +2341,32 @@ function createUnifiedStreamSession(params: {
       )
     : null;
 
-  const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, onReasoningTimeout, {
-    now: options.onReasoningOnlyElapsedMs && (() => performance.now()),
-    onElapsedMs: options.onReasoningOnlyElapsedMs,
-    resolveTimeoutMs: options.resolveReasoningOnlyTimeoutMs && (() => {
-      const ms = options.resolveReasoningOnlyTimeoutMs!();
-      if (callbacks.auditClock && ms && Number.isFinite(ms) && ms > 0) callbacks.auditClock.timing.reasoningBudgetMs = ms;
-      return ms;
-    }),
-    // Match the native transport's default stream phase deadline. Decide from
-    // the actual outgoing request, including tool-free compatibility retries.
-    bufferedToolTimeoutMs: Array.isArray(body.tools) && body.tools.length
-      ? options.bufferedToolTimeoutMs ?? (options.timeoutMs && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 600_000)
-      : undefined,
-  });
+  const reasoningOnlyTimer = createReasoningOnlyTimer(
+    options.reasoningOnlyTimeoutMs,
+    (reason) => {
+      if (reason === "buffered_tool_silence" && !isStopped() && !providerTerminalSeen) {
+        bufferedToolSilenceTimedOut = true;
+      }
+      onReasoningTimeout();
+    },
+    {
+      now: options.onReasoningOnlyElapsedMs && (() => performance.now()),
+      onElapsedMs: options.onReasoningOnlyElapsedMs,
+      resolveTimeoutMs: options.resolveReasoningOnlyTimeoutMs && (() => {
+        const ms = options.resolveReasoningOnlyTimeoutMs!();
+        if (callbacks.auditClock && ms && Number.isFinite(ms) && ms > 0) callbacks.auditClock.timing.reasoningBudgetMs = ms;
+        return ms;
+      }),
+      // Match the native transport's default stream phase deadline. Decide from
+      // the actual outgoing request, including tool-free compatibility retries.
+      bufferedToolTimeoutMs: Array.isArray(body.tools) && body.tools.length
+        ? options.bufferedToolTimeoutMs ?? (options.timeoutMs && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 600_000)
+        : undefined,
+      bufferedToolSilenceTimeoutMs: Array.isArray(body.tools) && body.tools.length
+        ? options.bufferedToolSilenceTimeoutMs
+        : undefined,
+    },
+  );
 
   const buildSemanticDiagnostics = (): StreamSemanticDiagnostics => ({
     rawContentChars: semanticProgress.rawContentChars,
@@ -2346,6 +2384,7 @@ function createUnifiedStreamSession(params: {
     firstToolElapsedMs: firstToolAt === null
       ? null
       : Math.max(0, firstToolAt - streamStartedAt),
+    ...(bufferedToolSilenceTimedOut ? { bufferedToolSilenceTimeout: true } : {}),
   });
 
   const emitContentForDisplay = (rawDelta: string) => {

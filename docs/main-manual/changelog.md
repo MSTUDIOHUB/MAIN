@@ -16,6 +16,11 @@ sourceFeature: "docs/releases、公开 Release Notes、About update"
 
 下列说明记录各版本发布时的行为，保留当时的术语和操作方式。了解当前用法请参阅 [MAIN 工作流](main-modes.md)。发布说明与安装包是否可用以公开发布页面为准，详见[归档说明](../releases/README.md)。
 
+- [3.0.5](../releases/Release_Notes_3.0.5_ZH.md) · 支持逐项设置包内技能、选择本地图片模型和批量删除会话，改进脚本产物验收与中断恢复。
+- [3.0.4](../releases/Release_Notes_3.0.4_ZH.md) · 统一子智能体自动分工，集中查看本轮产物，新增实验性的 3D 建模和绘图功能。
+- [3.0.3](../releases/Release_Notes_3.0.3_ZH.md) · 支持交互图表、画布依赖分析和截图批注，改进任务排队和引导。
+- [3.0.2](../releases/Release_Notes_3.0.2_ZH.md) · 改进子任务结果交接、计划修订检查、本地模型缓存复用和手机端同步。
+- [3.0.1](../releases/Release_Notes_3.0.1_ZH.md) · 支持后台命令和结果回查，改进验证截图与知识库检索。
 - [3.0.0](../releases/Release_Notes_3.0.0_ZH.md) · Runtime v3 改进长输出回查、中断恢复和验收，强化子智能体协作，新增 Mac 系统授权同步提醒、局域网连接与中继一键部署。
 - [2.6.5](../releases/Release_Notes_2.6.5_ZH.md) · 新增远程控制（中继与移动端 PWA）、设置与引擎手册面板重构、Unity 独立设置与离线 C# 校验优化及上下文预算刷新。
 - [2.6.4](../releases/Release_Notes_2.6.4_ZH.md) · 对话轮次分叉、会话重命名与结论复制、侧边栏 Git 自动刷新及文件/Diff 面板统一。

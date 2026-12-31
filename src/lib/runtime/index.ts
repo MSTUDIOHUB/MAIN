@@ -1,5 +1,6 @@
 export * from "./aggregate";
 export * from "./checkpoint";
+export * from "./checkpointDiagnostics";
 export * from "./collaborationDecision";
 export * from "./completion";
 export * from "./controller";
@@ -25,6 +26,7 @@ export * from "./recovery";
 export * from "./reducer";
 export * from "./reviewFindings";
 export * from "./schedulerLifecycle";
+export * from "./skillArtifactEscape";
 export * from "./subagents";
 export * from "./subagentEvidence";
 export * from "./subagentReport";

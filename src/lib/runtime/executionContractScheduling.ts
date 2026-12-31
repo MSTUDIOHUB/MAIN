@@ -8,6 +8,8 @@ import {
   runtimeV2ContractValidationInvocation,
 } from "./executionContractCoverage";
 import { runtimeV2PendingGuidance } from "./guidance";
+import { INSPECT_IMAGES } from "./imageAcceptance";
+import { currentRuntimeV2ArtifactDelivery } from "./skillArtifactEscape";
 import { requiresUnityCorrection } from "./unityCompilation";
 import { resolveRuntimeV2DirectExecuteValidationAuthority } from "./validationReceipt";
 
@@ -20,6 +22,9 @@ export function directContractValidationAuthority(state: TurnAggregateV1, call: 
     objective: state.objective,
     validationId: call.id,
     checkedCriterionIds: call.arguments.criterion_ids ?? slot?.check.criterionIds,
+    ...(!contract && call.name === INSPECT_IMAGES && call.arguments.review !== undefined && {
+      artifactImageTargets: [...currentRuntimeV2ArtifactDelivery(state).files.keys()],
+    }),
   });
   if (!authority) return;
   return contract && slot && slot.check.kind !== "unity_playmode"

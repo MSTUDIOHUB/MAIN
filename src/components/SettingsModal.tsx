@@ -1,6 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { LocalImageModelSelect } from "./LocalImageModelSelect";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { save } from "@tauri-apps/plugin-dialog";
 import { RemoteControlSettings } from "./RemoteControlSettings";
@@ -3459,6 +3460,17 @@ export default function SettingsModal({
                         </button>
                       </div>
                     </div>
+                    {config.local.provider === "OMLX" && (
+                      <LocalImageModelSelect
+                        language={language}
+                        value={config.local.imageModel || ""}
+                        endpoint={config.local.endpoint}
+                        disabled={!canChangeCurrentModel}
+                        onChange={(imageModel) => setConfig(prev => ({
+                          ...prev, local: { ...prev.local, imageModel },
+                        }))}
+                      />
+                    )}
                     <div className="settings-pref">
                       <div className="settings-pref__info">
                         <span id="local-reasoning-details-label" className="settings-pref__title">

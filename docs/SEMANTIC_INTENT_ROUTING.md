@@ -26,11 +26,21 @@
 
 - `semantic` 包含 `objective`、`workType`、`answerFormat`、`requiredCapabilities`、`forbiddenCapabilities` 和 `approvalRequiredCapabilities`。后面三个列表分别表示需要、禁止和调用前询问。即便没有对应项也传空数组。可选的 `confidence` 和 `needsUserChoice` 不决定权限，缺省置信度记录为零。明确缺口需与输入关联。
 - `operate` 只需要工作区读取时可走 Analyze，没有能力需求时可走 Respond。常规 `implement` 未声明其他操作时指向文件修改。一个命令出现在问题、引用或禁止执行的说明中，不足以证明用户要求运行它。词法判断和二级元数据不能替代顶层语义。
-- 仅交付可下载对话附件时，`answerFormat="artifact"` 进入 Execute，按本回合 [create_artifact](../src/lib/chatArtifact.ts) 的成功回执、文件名和内容摘要验收。附件可用已接纳的 Skill 指引和资料，在内存中生成 PNG、SVG、文本、Markdown、JSON 或 CSV。PixelSpec v1 每次渲染一个帧和配色，默认使用基础图层和调色板，最长边 256 像素，单次输入和输出各限 128 KiB。运行时不会为此执行 Skill 脚本、打开 Shell 或写入项目。保存到指定路径、修改项目、命令和外部操作仍按各自证据验收。[回归测试](../tests/node/runtime-chat-artifact.test.mjs) 覆盖模型纠错、真实像素解码与回执校验。
+- 仅交付可下载对话附件时，`answerFormat="artifact"` 进入 Execute。区分[内存生成和脚本执行](#会话附件与脚本型技能)，分别核对交付证据。
 - 自然语言请求计划或修订计划时，用 `planRequestExcerpt` 关联本轮原文。已有计划的讨论、修订和续接要区分，`planContinuation` 只能选择提供的候选。批准与续接另有身份和版本校验。显式模式限定能力上界，允许实施的模式也可只回答。主模式下的 `/计划`、`/问我` 和 `/规则` 等正文仍保留本轮限制。明确的用户选择、调试命令和受信任的内部恢复走各自的控制路径。
 - 模型可自行选择可视化。预检选中 `answerFormat: "canvas"` 时加载完整画布说明，`/可视化` 和 `/visualize` 显式要求交互回复。普通对话、分析和执行的用户答复只带[简短说明](../src/lib/visualizeInstruction.ts)，便于模型根据后续证据选择表达方式。用户指定输出格式时优先遵守，普通问答仍可直接返回。
 - 界面根据最终回复里的完整 `present_visual` 或 `present_canvas` 块展示预览。普通代码示例和文字树保持原样。图示不增加权限，不能代替用户要求的文件修改或验证，也不会因为缺少图示而重试已完成的任务。
 - 单独的条件修改可通过 `conditionalTargets` 关联本轮原文里列出的路径。要以“无需修改”收口，需取得全部目标的本轮带版本读取证据，且没有实际变更、附带效果或待验收义务。实施约定和获批计划仍按各自的条件处理。
+
+## 会话附件与脚本型技能
+
+纯附件模式可按已加载的 Skill 指引在内存生成 PNG、SVG、文本、Markdown、JSON 或 CSV。PixelSpec v1 每次渲染一个帧和配色，默认使用基础图层和调色板，最长边 256 像素，单次输入和输出各限 128 KiB。验收核对本回合 [create_artifact](../src/lib/chatArtifact.ts) 的成功回执、文件名和内容摘要。
+
+[预检](../src/lib/intentPreflight.ts)可参考用户选定和可用的脚本型 Skill 描述。已显式选定可执行技能且具备项目或完全访问上下文时，[提交入口](../src/store/runtime/submissionContext.ts)可直接保留执行工具。若进入纯附件模式后才通过 `load_skill` 加载当前获准的脚本型技能，[工具范围](../src/store/runtime/readOnlyPolicy.ts)会结合工作区或全局聊天的完全访问权限重新计算。看 `runtime_v2_context_prepared.escapedArtifactViaScriptSkill` 可确认是否发生切换。
+
+工具出现后仍要逐项核对命令与文件权限。普通技能、搜索命中或描述中提到脚本都不会授予执行权。全局聊天没有完全访问时，若用户指定的脚本无法运行，应说明缺口。要求使用脚本、保存到指定路径或修改项目时，分别核对实际调用、目标和产物，不能用内存附件替代这些要求。见[附件回归测试](../tests/node/runtime-chat-artifact.test.mjs)。
+
+动态加载脚本型技能后，[文件交付判定](../src/lib/runtime/skillArtifactEscape.ts)核对实际写入的目标和非空版本。脚本命令须用 `-o`、`--out` 或 `--output` 明确指定单个输出文件，运行时按工作目录核对执行前后的文件摘要。退出码为零或无关日志变化都不足以证明交付。后续命令或验证若删除、清空、改写该文件，或无法再确认其版本，旧回执就会失效。重新生成后可用新回执验收。见[脚本产物与恢复测试](../tests/node/runtime-skill-artifact-delivery.test.mjs)。
 
 ## 首次决策与恢复
 

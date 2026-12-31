@@ -502,3 +502,67 @@ test("startRuntimeV2Child uses one-shot Tier 2 reasoning-off fallback and restor
   const retries = f.events.filter(e => e.event === "runtime_v2_subagent_reasoning_retry");
   assert.deepEqual(retries.map(e => e.data.recoveryMode), ["lower_reasoning_effort", "tier2_reasoning_off_fallback"]);
 });
+
+test("partial length truncation drops replay, emits feedback on next call, steps down effort, and wires bounded buffered timeouts", async t => {
+  const { normalizeRuntimeV2ExecutionResponse, buildRuntimeV2TruncationRecoveryFeedback } = port("executionProviderRequestPolicy");
+  const normalized = normalizeRuntimeV2ExecutionResponse(
+    {
+      content: "",
+      toolCalls: [{ index: 0, id: "t1", name: "update_tasks", arguments: "{}" }],
+      finishReason: "length",
+      providerAssistantReplay: { role: "assistant", content: "", tool_calls: [] },
+    },
+    "",
+    "",
+    1,
+  );
+  assert.equal(normalized.providerAssistantReplay, undefined);
+  assert.match(
+    buildRuntimeV2TruncationRecoveryFeedback({
+      recoveryRequiresAction: true,
+      toolsClosed: false,
+      bufferedToolSilenceTimeout: true,
+    }),
+    /CLIENT_BUFFERED_TOOL_TIMEOUT/,
+  );
+
+  const partialLength = {
+    content: "",
+    reasoningContent: "r".repeat(25_000),
+    finishReason: "length",
+    toolCalls: [{ index: 0, id: "tc-1", name: "update_tasks", arguments: "{}" }],
+    usage: { inputTokens: 17_470, outputTokens: 32_768, totalTokens: 50_238 },
+  };
+  const f = fixture(t, [partialLength, partialLength, answer, answer]);
+  f.config.allowReasoningEffortFallback = true;
+
+  // Call #1 hits finish_reason=length with a partial tool call.
+  await f.parent("execute");
+  assert.ok(f.calls[0].options.bufferedToolTimeoutMs > 0 && f.calls[0].options.bufferedToolTimeoutMs < 600_000);
+  assert.ok(f.calls[0].options.bufferedToolSilenceTimeoutMs >= 45_000 && f.calls[0].options.bufferedToolSilenceTimeoutMs <= 150_000);
+  const prepared0 = f.events.find(e => e.event === "runtime_v2_context_prepared").data;
+  assert.ok(prepared0.thinkingBudgetTokens > 0);
+  // Pre-acquire telemetry reflects queued contention (+1), while the dispatched call uses post-acquire lane count.
+  assert.equal(prepared0.bufferedToolTimeoutMs, prepared0.reasoningOnlyTimeoutMs + prepared0.bufferedToolSilenceTimeoutMs);
+  assert.equal(f.calls[0].options.bufferedToolTimeoutMs, f.calls[0].options.reasoningOnlyTimeoutMs + f.calls[0].options.bufferedToolSilenceTimeoutMs);
+  assert.ok(prepared0.bufferedToolTimeoutMs >= f.calls[0].options.bufferedToolTimeoutMs);
+  assert.equal(f.live.runReasoningCleanStreak, 0);
+  assert.equal(f.live.runLengthTruncationCount, 1);
+
+  // Call #2 receives the finish_reason=length warning in its tail instruction, then hits #2 -> steps down to high.
+  await f.parent("execute");
+  assert.match(JSON.stringify(f.calls[1].messages), /finish_reason=length, 32768 output tokens/);
+  assert.equal(f.live.runReasoningCleanStreak, 0);
+  assert.equal(f.live.runLengthTruncationCount, 0);
+  assert.equal(f.live.adaptiveLocalReasoningEffort, "high");
+
+  // Call #3 starts at stepped-down high effort and receives the warning from Call #2.
+  await f.parent("execute");
+  assert.equal(f.calls[2].settings.localReasoningEffort, "high");
+  assert.match(JSON.stringify(f.calls[2].messages), /finish_reason=length, 32768 output tokens/);
+
+  // Call #4 no longer carries the stale finish_reason=length warning after Call #3 succeeded cleanly.
+  await f.parent("execute");
+  assert.doesNotMatch(JSON.stringify(f.calls[3].messages), /finish_reason=length/);
+  assert.equal(f.live.runReasoningCleanStreak, 2);
+});

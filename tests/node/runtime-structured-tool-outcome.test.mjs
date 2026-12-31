@@ -11,6 +11,7 @@ const { createRuntimeV2ToolPort } = load("src/store/runtime/executionToolPort.ts
 const { createRuntimeV2LiveExecutionState } = load("src/store/runtime/executionTypes.ts");
 const executor = load("src/lib/toolExecutor.ts");
 const authorization = load("src/store/runtime/executionAuthorization.ts");
+const { assertRuntimeV2McpDispatchAllowed } = load("src/store/runtime/executionAuthorizationContext.ts");
 const { deriveRuntimeV2ProviderEffectFacts } = load("src/store/runtime/executionProviderEffectFacts.ts");
 const run = { sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
 
@@ -399,6 +400,7 @@ test("bound MCP compiler fallback only reports new attributable diagnostics", as
     "../../lib/workspaceMcp": { normalizeMcpWorkspace: value => value },
     "./executionAuthorization": { authorizeToolForCurrentTurn: async () => ({ allowed: true }) },
     "./executionAuthorizationContext": {
+      assertRuntimeV2McpDispatchAllowed,
       authorizationFor: () => ({
         toolCatalog: { entries: ["read_console", "refresh_unity", ...(compilerProbeEnabled ? ["execute_code"] : [])].map(exposedName => ({
           exposedName, source: "mcp", serverUrl: server.serverUrl, executionName: exposedName,
@@ -471,6 +473,7 @@ test("a bound MCP Editor can verify the exact Shader import without a CLI connec
     "../../lib/workspaceMcp": { normalizeMcpWorkspace: value => value },
     "./executionAuthorization": { authorizeToolForCurrentTurn: async () => ({ allowed: true }) },
     "./executionAuthorizationContext": {
+      assertRuntimeV2McpDispatchAllowed,
       authorizationFor: () => ({ toolCatalog: { entries: [{ source: "mcp", serverUrl: server.serverUrl,
         executionName: "execute_code", exposedName: "execute_code" }] },
         capabilityRegistry: { tools: { execute_code: { enabled: true } } }, policy: { disabledRiskLevels: [] } }),

@@ -298,9 +298,12 @@ test("explicit script-backed Skill escapes artifact sandbox in workspace/Full Ac
 
 test("workspace artifact turn escapes dynamically after load_skill loads a script-backed Skill while Global Chat stays confined", () => {
   const { listImplicitExecutableSkillSummaries } = load("src/lib/agentSkills.ts");
+  const { authorizationFor } = load("src/store/runtime/executionAuthorizationContext.ts");
   const { artifactScopeDenial } = load("src/store/runtime/executionArtifactScope.ts");
-  const { runtimeV2CommandTaskReadyForConclusion } = load("src/lib/runtime/completion.ts");
+  const { runtimeV2CommandTaskReadyForConclusion, runtimeV2NaturalConclusionReady } = load("src/lib/runtime/completion.ts");
   const rt = load("src/lib/runtime/index.ts");
+  const SHA_A = `sha256-${"a".repeat(64)}`;
+  const SHA_B = `sha256-${"b".repeat(64)}`;
 
   const spriteCatalog = {
     entries: [{
@@ -316,12 +319,18 @@ test("workspace artifact turn escapes dynamically after load_skill loads a scrip
   };
   assert.deepEqual(Object.keys(listImplicitExecutableSkillSummaries(spriteCatalog)), ["generate2dsprite"]);
 
-  const run = { turnId: "t-dyn", runId: "r-dyn", sessionKey: "s", sessionEpoch: "e", attemptId: "a", parentRunId: null };
-  const buildAgg = (workspaceKey, extraEvents = []) => {
+  const runFor = (sessionKey = "s", turnId = "t-dyn") => ({
+    turnId, runId: "r-dyn", sessionKey, sessionEpoch: "e", attemptId: "a", parentRunId: null,
+  });
+  const buildAgg = (workspaceKey, sessionKey = "s", extraEvents = [], opts = {}) => {
+    const run = runFor(sessionKey, "t-dyn");
     let state = rt.transition(null, {
       schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "turn.admitted", sequence: 0, eventId: "e0", at: 1, run,
-      turn: { turnId: "t-dyn", sessionKey: "s", sessionEpoch: "e", workspaceKey, clientSubmissionId: "sub" },
-      strategy: "execute", objective: "Draw a knight sprite", constraints: [], acceptanceCriteria: [],
+      turn: { turnId: "t-dyn", sessionKey, sessionEpoch: "e", workspaceKey, clientSubmissionId: "sub" },
+      strategy: "execute", objective: "Draw a knight sprite", constraints: [],
+      acceptanceCriteria: opts.acceptanceCriteria ?? [],
+      ...(opts.acceptanceCriterionIds ? { acceptanceCriterionIds: opts.acceptanceCriterionIds } : {}),
+      ...(opts.acceptanceEvidenceRequirements ? { acceptanceEvidenceRequirements: opts.acceptanceEvidenceRequirements } : {}),
       completionRequirement: { kind: "requested_operation", channel: "artifact" },
     });
     state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "run.started", sequence: 1, eventId: "e1", at: 2, run, phase: "observing" });
@@ -330,42 +339,55 @@ test("workspace artifact turn escapes dynamically after load_skill loads a scrip
     }
     return state;
   };
-  const loadEvents = [
+  const makeLoadEvents = (run, overrides = {}) => [
     {
       type: "command.scheduled",
-      command: { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-skill", payload: { toolName: "load_skill", toolCallId: "k-skill", arguments: { skill_id: "personal:sprite" } } },
+      command: { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-skill", payload: { toolName: "load_skill", toolCallId: "k-skill", arguments: { skill_id: overrides.skillId ?? "personal:sprite" } } },
     },
     {
       type: "tool.completed",
       idempotencyKey: "k-skill",
-      status: "succeeded",
+      status: overrides.status ?? "succeeded",
       effectKind: "observation",
-      evidence: [{ id: "ev-skill", kind: "tool", target: "personal:sprite", version: "sha256-skill" }],
-      presentation: { toolName: "load_skill", target: "personal:sprite" },
-      modelContent: JSON.stringify({ type: "skill.loaded", id: "personal:sprite" }),
+      evidence: [{ id: "ev-skill", kind: "tool", target: overrides.skillId ?? "personal:sprite", version: "sha256-skill" }],
+      presentation: { toolName: "load_skill", target: overrides.skillId ?? "personal:sprite" },
+      modelContent: JSON.stringify({ type: overrides.contentType ?? "skill.loaded", id: overrides.skillId ?? "personal:sprite" }),
+      ...(overrides.skillLoad === null
+        ? {}
+        : overrides.skillLoad !== undefined
+          ? { skillLoad: overrides.skillLoad }
+          : {
+              skillLoad: {
+                skillId: overrides.skillId ?? "personal:sprite",
+                hasExecutableScripts: overrides.hasExecutableScripts ?? true,
+                executionAccess: overrides.executionAccess ?? "workspace",
+              },
+            }),
     },
   ];
-  const mutationEvents = [
+  const makeWriteEvents = (run, target = "art/knight.json", version = SHA_A) => [
     {
       type: "command.scheduled",
-      command: { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-write", payload: { toolName: "write_file", toolCallId: "k-write", arguments: { path: "art/knight.json" } } },
+      command: { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-write", payload: { toolName: "write_file", toolCallId: "k-write", arguments: { path: target } } },
     },
     {
       type: "tool.completed",
       idempotencyKey: "k-write",
       status: "succeeded",
       effectKind: "workspace_change",
-      evidence: [{ id: "ev-write", kind: "mutation", target: "art/knight.json", version: "sha256-w" }],
-      presentation: { toolName: "write_file", target: "art/knight.json" },
+      evidence: [{ id: "ev-write", kind: "mutation", target, version }],
+      presentation: { toolName: "write_file", target },
     },
   ];
 
   const available = runtimeV2ToolDefinitions({ webSearchEnabled: false }, spriteCatalog);
-  const wsAgg = buildAgg("/repo", [...loadEvents, ...mutationEvents]);
+  const wsRun = runFor("s");
+  const wsAgg = buildAgg("/repo", "s", [...makeLoadEvents(wsRun, { executionAccess: "workspace" }), ...makeWriteEvents(wsRun)]);
   const wsPorts = {
     get: () => ({ config: { activeProfile: "local", language: "en" }, runtimeV2Checkpoints: { "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: wsAgg, revision: wsAgg.nextSequence, updatedAt: wsAgg.updatedAt }) } }),
     context: {
-      turnId: "t-dyn", runWorkspace: "/repo", runSessionKey: "s", semanticIntent: semantic, phaseLanguage: "en",
+      turnId: "t-dyn", runWorkspace: "/repo", runSessionKey: "s", runSessionId: 1, runSessionEpoch: "e", runScopeKey: "/repo",
+      semanticIntent: semantic, phaseLanguage: "en",
       skillCatalog: spriteCatalog,
       turnInputContextSignals: { imageParts: 0, mentionedFilePaths: [], attachedFilePaths: [], subagentPreference: "unspecified" },
     },
@@ -373,7 +395,7 @@ test("workspace artifact turn escapes dynamically after load_skill loads a scrip
   };
   const wsTools = selectRuntimeV2ProviderToolDefinitions({
     ports: wsPorts,
-    command: { kind: "request_model", phase: "observing", run, idempotencyKey: "cmd", payload: { mode: "execute" } },
+    command: { kind: "request_model", phase: "observing", run: wsRun, idempotencyKey: "cmd", payload: { mode: "execute" } },
     available,
   }).map((t) => t.function.name);
   assert.ok(wsTools.includes("create_artifact"));
@@ -381,19 +403,393 @@ test("workspace artifact turn escapes dynamically after load_skill loads a scrip
   assert.ok(wsTools.includes("write_file"));
   assert.equal(artifactScopeDenial(wsPorts, "run_command", "built_in"), undefined);
   assert.equal(runtimeV2CommandTaskReadyForConclusion(wsAgg), true);
+  assert.equal(runtimeV2NaturalConclusionReady(wsAgg), true);
 
-  const globalAgg = buildAgg("__MAIN_GLOBAL_CHAT__:1", [...loadEvents, ...mutationEvents]);
+  // Unprivileged Global Chat stays confined.
+  const globalKey = "__MAIN_GLOBAL_CHAT__:1";
+  const gRun = runFor(globalKey);
+  const globalAggConfined = buildAgg("__MAIN_GLOBAL_CHAT__", globalKey, [...makeLoadEvents(gRun, { executionAccess: "none" }), ...makeWriteEvents(gRun)]);
   const globalPorts = {
     ...wsPorts,
-    get: () => ({ config: { activeProfile: "local", language: "en" }, runtimeV2Checkpoints: { "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: globalAgg, revision: globalAgg.nextSequence, updatedAt: globalAgg.updatedAt }) } }),
-    context: { ...wsPorts.context, runWorkspace: "", fullAccess: false },
+    get: () => ({ config: { activeProfile: "local", language: "en" }, runtimeV2Checkpoints: { "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: globalAggConfined, revision: globalAggConfined.nextSequence, updatedAt: globalAggConfined.updatedAt }) } }),
+    context: { ...wsPorts.context, runWorkspace: "", runScopeKey: "__MAIN_GLOBAL_CHAT__", runSessionKey: globalKey, fullAccess: false },
   };
   const globalTools = selectRuntimeV2ProviderToolDefinitions({
     ports: globalPorts,
-    command: { kind: "request_model", phase: "observing", run, idempotencyKey: "cmd-g", payload: { mode: "execute" } },
+    command: { kind: "request_model", phase: "observing", run: gRun, idempotencyKey: "cmd-g", payload: { mode: "execute" } },
     available,
   }).map((t) => t.function.name);
   assert.ok(!globalTools.includes("run_command"));
   assert.ok(artifactScopeDenial(globalPorts, "run_command", "built_in"));
-  assert.equal(runtimeV2CommandTaskReadyForConclusion(globalAgg), false);
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(globalAggConfined), false);
+  assert.equal(runtimeV2NaturalConclusionReady(globalAggConfined), false);
+
+  // Authorized Global Chat with Full Access matches Workspace on both tool visibility and completion.
+  const makeFullAccessState = (agg, fullAccess = true) => ({
+    config: { activeProfile: "local", language: "en" },
+    fullAccess,
+    autoApproveTools: fullAccess,
+    currentWorkspace: "",
+    currentSessionId: 1,
+    sessionsByWorkspace: { "__MAIN_GLOBAL_CHAT__": [{ id: 1, planLifecycleEpoch: "e" }] },
+    harnessRunMarker: { sessionKey: globalKey, turnId: "t-dyn", runId: gRun.runId, status: "running" },
+    runtimeV2Checkpoints: { "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: agg, revision: agg.nextSequence, updatedAt: agg.updatedAt }) },
+  });
+  const globalAuthAgg = buildAgg("__MAIN_GLOBAL_CHAT__", globalKey, [
+    ...makeLoadEvents(gRun, { executionAccess: "full_access" }),
+    ...makeWriteEvents(gRun),
+  ]);
+  const globalAuthPorts = {
+    ...wsPorts,
+    get: () => makeFullAccessState(globalAuthAgg, true),
+    context: {
+      ...wsPorts.context,
+      runWorkspace: "",
+      runScopeKey: "__MAIN_GLOBAL_CHAT__",
+      runSessionKey: globalKey,
+      runSessionId: 1,
+      runSessionEpoch: "e",
+      globalChatRoot: "/tmp/global-chat-1",
+      fullAccess: true,
+      runtimeRunIntent: "execute",
+    },
+  };
+  const globalAuthCmd = { kind: "request_model", phase: "observing", run: gRun, idempotencyKey: "cmd-ga", payload: { mode: "execute" } };
+  const globalAuthTools = selectRuntimeV2ProviderToolDefinitions({
+    ports: globalAuthPorts,
+    command: globalAuthCmd,
+    available,
+    capabilityRegistry: authorizationFor(globalAuthPorts).capabilityRegistry,
+  }).map((t) => t.function.name);
+  assert.ok(globalAuthTools.includes("run_command"));
+  assert.equal(artifactScopeDenial(globalAuthPorts, "run_command", "built_in", globalAuthCmd), undefined);
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(globalAuthAgg), true);
+  assert.equal(runtimeV2NaturalConclusionReady(globalAuthAgg), true);
+
+  // Revoking Full Access immediately re-confines tool visibility and scope gate,
+  // while historical verified delivery still explains already-completed results after cold restore.
+  const revokedPorts = { ...globalAuthPorts, get: () => makeFullAccessState(globalAuthAgg, false), live: { messages: [] } };
+  const revokedTools = selectRuntimeV2ProviderToolDefinitions({
+    ports: revokedPorts,
+    command: globalAuthCmd,
+    available,
+    capabilityRegistry: authorizationFor(revokedPorts).capabilityRegistry,
+  }).map((t) => t.function.name);
+  assert.ok(!revokedTools.includes("run_command"));
+  assert.ok(artifactScopeDenial(revokedPorts, "run_command", "built_in", globalAuthCmd));
+  const serialized = rt.serializeRuntimeV2CheckpointMap({ "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: globalAuthAgg, revision: globalAuthAgg.nextSequence, updatedAt: globalAuthAgg.updatedAt }) });
+  const restoredGlobalAgg = rt.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(serialized["t-dyn"]))).aggregate;
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(restoredGlobalAgg), true);
+
+  // Fake short version ("sha256-w") and executable-only script writes MUST NOT satisfy completion.
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(buildAgg("/repo", "s", [...makeLoadEvents(wsRun), ...makeWriteEvents(wsRun, "art/knight.json", "sha256-w")])), false);
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(buildAgg("/repo", "s", [...makeLoadEvents(wsRun), ...makeWriteEvents(wsRun, "scripts/gen.py", SHA_A)])), false);
+
+  // Non-script skill or wrong/failed skill ID cannot unlock tools or satisfy completion.
+  const nonScriptAgg = buildAgg("/repo", "s", [...makeLoadEvents(wsRun, { hasExecutableScripts: false }), ...makeWriteEvents(wsRun)]);
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(nonScriptAgg), false);
+  const failedSkillAgg = buildAgg("/repo", "s", [...makeLoadEvents(wsRun, { status: "failed" }), ...makeWriteEvents(wsRun)]);
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(failedSkillAgg), false);
+  const wrongSkillAgg = buildAgg("/repo", "s", [...makeLoadEvents(wsRun, { skillId: "personal:unknown", skillLoad: null }), ...makeWriteEvents(wsRun)]);
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(wrongSkillAgg), false);
+  const forgedWrongSkillAgg = buildAgg("/repo", "s", [...makeLoadEvents(wsRun, { skillId: "personal:unknown" }), ...makeWriteEvents(wsRun)]);
+  const wrongSkillPorts = {
+    ...wsPorts,
+    get: () => ({ config: { activeProfile: "local", language: "en" }, runtimeV2Checkpoints: { "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: forgedWrongSkillAgg, revision: forgedWrongSkillAgg.nextSequence, updatedAt: forgedWrongSkillAgg.updatedAt }) } }),
+  };
+  assert.ok(!selectRuntimeV2ProviderToolDefinitions({ ports: wrongSkillPorts, command: { kind: "request_model", phase: "observing", run: wsRun, idempotencyKey: "cmd-ws", payload: { mode: "execute" } }, available }).some(t => t.function.name === "run_command"));
+  assert.ok(artifactScopeDenial(wrongSkillPorts, "run_command", "built_in"));
+  const nonScriptPorts = {
+    ...wsPorts,
+    get: () => ({ config: { activeProfile: "local", language: "en" }, runtimeV2Checkpoints: { "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: nonScriptAgg, revision: nonScriptAgg.nextSequence, updatedAt: nonScriptAgg.updatedAt }) } }),
+  };
+  assert.ok(!selectRuntimeV2ProviderToolDefinitions({ ports: nonScriptPorts, command: { kind: "request_model", phase: "observing", run: wsRun, idempotencyKey: "cmd-ns", payload: { mode: "execute" } }, available }).some(t => t.function.name === "run_command"));
+  assert.ok(artifactScopeDenial(nonScriptPorts, "run_command", "built_in"));
+
+  // Arbitrary exitCode=0 command WITHOUT verified output file fails in BOTH Workspace and Global Chat.
+  const runCmdEvent = (run, cmd, extra = {}) => [
+    {
+      type: "command.scheduled",
+      command: { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-cmd", payload: { toolName: "run_command", toolCallId: "k-cmd", arguments: { command: cmd } } },
+    },
+    {
+      type: "tool.completed",
+      idempotencyKey: "k-cmd",
+      status: extra.status ?? "succeeded",
+      effectKind: extra.effectKind ?? "external_operation",
+      evidence: [{ id: "ev-cmd", kind: "tool", target: cmd, version: SHA_B }],
+      presentation: { toolName: "run_command", target: cmd },
+      ...(extra.commandArtifact ? { commandArtifact: extra.commandArtifact } : {}),
+    },
+  ];
+  for (const [ws, sk, access] of [["/repo", "s", "workspace"], ["__MAIN_GLOBAL_CHAT__", globalKey, "full_access"]]) {
+    const r = runFor(sk);
+    const bareCmd = buildAgg(ws, sk, [...makeLoadEvents(r, { executionAccess: access }), ...runCmdEvent(r, "python scripts/gen.py --out art/out.png")]);
+    assert.equal(runtimeV2CommandTaskReadyForConclusion(bareCmd), false);
+    assert.equal(runtimeV2NaturalConclusionReady(bareCmd), false);
+
+    const failedCmd = buildAgg(ws, sk, [...makeLoadEvents(r, { executionAccess: access }), ...runCmdEvent(r, "python scripts/gen.py --out art/out.png", { status: "failed" })]);
+    assert.equal(runtimeV2CommandTaskReadyForConclusion(failedCmd), false);
+
+    const probeCmd = buildAgg(ws, sk, [...makeLoadEvents(r, { executionAccess: access }), ...runCmdEvent(r, "ls art/")]);
+    assert.equal(runtimeV2CommandTaskReadyForConclusion(probeCmd), false);
+
+    const verifiedCmd = buildAgg(ws, sk, [
+      ...makeLoadEvents(r, { executionAccess: access }),
+      ...runCmdEvent(r, "python scripts/gen.py --out art/out.png", {
+        commandArtifact: { path: "art/out.png", previousVersion: "deleted", version: SHA_B },
+      }),
+    ]);
+    assert.equal(runtimeV2CommandTaskReadyForConclusion(verifiedCmd), true);
+    assert.equal(runtimeV2NaturalConclusionReady(verifiedCmd), true);
+
+    // Executable script write followed by verified commandArtifact output succeeds;
+    // writing script without subsequent deliverable fails.
+    const scriptThenOutput = buildAgg(ws, sk, [
+      ...makeLoadEvents(r, { executionAccess: access }),
+      ...makeWriteEvents(r, "scripts/gen.py", SHA_A),
+      ...runCmdEvent(r, "python scripts/gen.py --out art/out.png", {
+        commandArtifact: { path: "art/out.png", previousVersion: "deleted", version: SHA_B },
+      }),
+    ]);
+    assert.equal(runtimeV2CommandTaskReadyForConclusion(scriptThenOutput), true);
+  }
+
+  // Valid create_artifact with matching digest succeeds; mismatched digest fails.
+  const { artifact } = createChatArtifact({ name: "coin.png", content: JSON.stringify(spec) });
+  const { sha256Hex } = load("src/lib/sha256.ts");
+  const goodArt = buildAgg("__MAIN_GLOBAL_CHAT__", globalKey, [
+    { type: "command.scheduled", command: { kind: "execute_tool", phase: "observing", run: gRun, idempotencyKey: "k-art", payload: { toolName: "create_artifact", toolCallId: "k-art", arguments: { name: "coin.png", content: "{}" } } } },
+    { type: "tool.completed", idempotencyKey: "k-art", status: "succeeded", effectKind: "observation", evidence: [{ id: "ev-a", kind: "tool", target: "coin.png", version: `sha256-${sha256Hex(artifact.dataUrl)}` }], presentation: { toolName: "create_artifact", target: "coin.png", artifact } },
+  ]);
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(goodArt), true);
+  const badArt = buildAgg("__MAIN_GLOBAL_CHAT__", globalKey, [
+    { type: "command.scheduled", command: { kind: "execute_tool", phase: "observing", run: gRun, idempotencyKey: "k-art", payload: { toolName: "create_artifact", toolCallId: "k-art", arguments: { name: "coin.png", content: "{}" } } } },
+    { type: "tool.completed", idempotencyKey: "k-art", status: "succeeded", effectKind: "observation", evidence: [{ id: "ev-a", kind: "tool", target: "coin.png", version: SHA_A }], presentation: { toolName: "create_artifact", target: "coin.png", artifact } },
+  ]);
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(badArt), false);
+
+  // Appearance requirement ("image") stays false until a valid passing inspect_images review is recorded,
+  // and remains true after cold restore.
+  const imgDigest = "c".repeat(64);
+  const baseImgAgg = buildAgg("/repo", "s", [
+    ...makeLoadEvents(wsRun, { executionAccess: "workspace" }),
+    ...makeWriteEvents(wsRun, "art/knight.png", SHA_A),
+  ], {
+    acceptanceCriteria: ["Draw a knight sprite", "Clean silhouette"],
+    acceptanceCriterionIds: ["criterion-user-objective", "direct-outcome-1"],
+    acceptanceEvidenceRequirements: [null, "image"],
+  });
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(baseImgAgg), false);
+
+  let withImgReview = rt.transition(baseImgAgg, {
+    schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: baseImgAgg.nextSequence, eventId: "ev-insp-cmd", at: 20, run: wsRun,
+    type: "command.scheduled", command: { kind: "execute_tool", phase: "observing", run: wsRun, idempotencyKey: "k-insp", payload: { toolName: "inspect_images", toolCallId: "c-insp", arguments: { paths: ["art/knight.png"] } } },
+  });
+  withImgReview = rt.transition(withImgReview, {
+    schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: withImgReview.nextSequence, eventId: "ev-insp-res", at: 21, run: wsRun,
+    type: "tool.completed", idempotencyKey: "k-insp", status: "succeeded", effectKind: "observation",
+    evidence: [{ id: "ev-i", kind: "tool", target: "art/knight.png", version: imgDigest }],
+    presentation: { toolName: "inspect_images", target: "art/knight.png" },
+  });
+  withImgReview = rt.transition(withImgReview, {
+    schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: withImgReview.nextSequence, eventId: "ev-prov-cmd", at: 22, run: wsRun,
+    type: "command.scheduled", command: { kind: "request_model", phase: "observing", run: wsRun, idempotencyKey: "k-prov", payload: { mode: "execute" } },
+  });
+  withImgReview = rt.transition(withImgReview, {
+    schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: withImgReview.nextSequence, eventId: "ev-prov-res", at: 23, run: wsRun,
+    type: "provider.responded", idempotencyKey: "k-prov",
+    result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "c-rev", name: "inspect_images", arguments: { paths: ["art/knight.png"], review: { verdict: "pass", findings: "Silhouette is clean." }, criterion_ids: ["direct-outcome-1"] } }] },
+  });
+  const authorityDigest = rt.runtimeV2DirectExecuteAuthorityDigest({ turnId: "t-dyn", objective: withImgReview.objective });
+  const revAuthority = {
+    kind: "direct_execute", id: "t-dyn", revision: 1, digest: authorityDigest, validationId: "val-img",
+    criterionIds: ["criterion-user-objective", "direct-outcome-1"],
+    checkedCriterionIds: ["direct-outcome-1"],
+    targetPaths: ["art/knight.png"],
+  };
+  withImgReview = rt.transition(withImgReview, {
+    schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: withImgReview.nextSequence, eventId: "ev-rev-cmd", at: 24, run: wsRun,
+    type: "command.scheduled", command: { kind: "execute_validation", phase: "observing", run: wsRun, idempotencyKey: "k-rev", payload: { toolName: "inspect_images", toolCallId: "c-rev", arguments: { paths: ["art/knight.png"], review: { verdict: "pass", findings: "Silhouette is clean." }, criterion_ids: ["direct-outcome-1"] }, validationAuthority: revAuthority } },
+  });
+  withImgReview = rt.transition(withImgReview, {
+    schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: withImgReview.nextSequence, eventId: "ev-rev-res", at: 25, run: wsRun,
+    type: "validation.completed", idempotencyKey: "k-rev", passed: true, authority: revAuthority,
+    ...rt.deriveRuntimeV2ValidationBoundary(withImgReview, ["art/knight.png"]),
+    evidence: [{ id: "ev-val-img", kind: "validation", target: "art/knight.png", version: "passed" }],
+    presentation: { toolName: "inspect_images", target: "art/knight.png" },
+    observations: { imageReview: { inspectionKey: "k-insp", providerKey: "k-prov", files: [{ path: "art/knight.png", digest: imgDigest }], findings: "Silhouette is clean." } },
+  });
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(withImgReview), true);
+  const restoredImg = rt.normalizeRuntimeV2Checkpoint(
+    JSON.parse(JSON.stringify(rt.serializeRuntimeV2CheckpointMap({ "t-dyn": rt.createRuntimeV2Checkpoint({ aggregate: withImgReview, revision: withImgReview.nextSequence, updatedAt: withImgReview.updatedAt }) })["t-dyn"])),
+  ).aggregate;
+  assert.equal(runtimeV2CommandTaskReadyForConclusion(restoredImg), true);
+});
+
+test("production tool port attaches replayable skillLoad receipt for load_skill", async () => {
+  const { createRuntimeV2ToolPort } = load("src/store/runtime/executionToolPort.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtime/executionTypes.ts");
+  const rt = load("src/lib/runtime/index.ts");
+
+  const catalog = {
+    entries: [
+      {
+        id: "personal:script-skill", name: "script-skill", description: "Has script", content: "Run script",
+        source: "personal", version: "v1", entryPath: "/s/script/SKILL.md", basePath: "/s/script",
+        hasExecutableScripts: true, supportingFiles: ["/s/script/scripts/run.py"], allowImplicitInvocation: true,
+      },
+      {
+        id: "personal:text-skill", name: "text-skill", description: "Text only", content: "Read prose",
+        source: "personal", version: "v1", entryPath: "/s/text/SKILL.md", basePath: "/s/text",
+        hasExecutableScripts: false, supportingFiles: [], allowImplicitInvocation: true,
+      },
+    ],
+    explicitSkillIds: [], warnings: [], loadedAt: 1,
+  };
+
+  async function runLoadSkill({ workspace, fullAccess, args }) {
+    const scopeKey = workspace || "__MAIN_GLOBAL_CHAT__";
+    const sessionKey = workspace ? `${workspace}:1` : "__MAIN_GLOBAL_CHAT__:1";
+    const run = { turnId: "t-sl", runId: "r-sl", sessionKey, sessionEpoch: "e", attemptId: "a", parentRunId: null };
+    let state = rt.transition(null, {
+      schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "turn.admitted", sequence: 0, eventId: "e0", at: 1, run,
+      turn: { turnId: "t-sl", sessionKey, sessionEpoch: "e", workspaceKey: scopeKey, clientSubmissionId: "sub" },
+      strategy: "execute", objective: "Load skill", constraints: [], acceptanceCriteria: [],
+      completionRequirement: { kind: "requested_operation", channel: "artifact" },
+    });
+    state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "run.started", sequence: 1, eventId: "e1", at: 2, run, phase: "observing" });
+    const command = { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-ls", payload: { toolName: "load_skill", toolCallId: "c-ls", arguments: args } };
+    state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "command.scheduled", sequence: 2, eventId: "e2", at: 3, run, command });
+    const ports = {
+      get: () => ({
+        config: { activeProfile: "local", language: "en" },
+        fullAccess,
+        autoApproveTools: fullAccess,
+        currentWorkspace: workspace,
+        currentSessionId: 1,
+        sessionsByWorkspace: { [scopeKey]: [{ id: 1, planLifecycleEpoch: "e" }] },
+        harnessRunMarker: { sessionKey, turnId: "t-sl", runId: "r-sl", status: "running" },
+        runtimeV2Checkpoints: { "t-sl": rt.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt }) },
+      }),
+      context: {
+        turnId: "t-sl", runWorkspace: workspace, runScopeKey: scopeKey, runSessionKey: sessionKey, runSessionId: 1, runSessionEpoch: "e",
+        globalChatRoot: workspace ? undefined : "/tmp/g1", fullAccess, runtimeRunIntent: "execute",
+        phaseLanguage: "en", skillCatalog: catalog,
+      },
+      live: createRuntimeV2LiveExecutionState(),
+      now: () => 10,
+      nextId: (scope) => `${scope}-1`,
+      logStoreEvent() {},
+    };
+    const toolPort = createRuntimeV2ToolPort(ports);
+    return toolPort.execute({ command, signal: new AbortController().signal });
+  }
+
+  const wsScript = await runLoadSkill({ workspace: "/repo", fullAccess: false, args: { skill_id: "personal:script-skill" } });
+  assert.deepEqual(wsScript.skillLoad, { skillId: "personal:script-skill", hasExecutableScripts: true, executionAccess: "workspace" });
+
+  const globalFull = await runLoadSkill({ workspace: "", fullAccess: true, args: { skill_id: "personal:script-skill" } });
+  assert.deepEqual(globalFull.skillLoad, { skillId: "personal:script-skill", hasExecutableScripts: true,
+    executionAccess: "full_access", globalChatRoot: "/tmp/g1" });
+
+  const globalNone = await runLoadSkill({ workspace: "", fullAccess: false, args: { skill_id: "personal:script-skill" } });
+  assert.deepEqual(globalNone.skillLoad, { skillId: "personal:script-skill", hasExecutableScripts: true, executionAccess: "none" });
+
+  const wsText = await runLoadSkill({ workspace: "/repo", fullAccess: false, args: { skill_id: "personal:text-skill" } });
+  assert.deepEqual(wsText.skillLoad, { skillId: "personal:text-skill", hasExecutableScripts: false, executionAccess: "workspace" });
+
+  const listOnly = await runLoadSkill({ workspace: "/repo", fullAccess: false, args: { operation: "list" } });
+  assert.equal(listOnly.skillLoad, undefined);
+});
+
+test("escaped artifact instructions drop PixelSpec confinement, keep Full Access, and surface prior partial length truncation", () => {
+  const { buildRuntimeV2DecisionInstruction } = load("src/store/runtime/executionNextRequestBudget.ts");
+  const rt = load("src/lib/runtime/index.ts");
+  const SHA_A = `sha256-${"a".repeat(64)}`;
+  const run = { turnId: "t-esc", runId: "r-esc", sessionKey: "s", sessionEpoch: "e", attemptId: "a", parentRunId: null };
+  const makeAgg = (extraEvents = []) => {
+    let state = rt.transition(null, {
+      schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "turn.admitted", sequence: 0, eventId: "e0", at: 1, run,
+      turn: { turnId: "t-esc", sessionKey: "s", sessionEpoch: "e", workspaceKey: "/repo", clientSubmissionId: "sub" },
+      strategy: "execute", objective: "Draw a boss sprite", constraints: [], acceptanceCriteria: [],
+      completionRequirement: { kind: "requested_operation", channel: "artifact" },
+    });
+    state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "run.started", sequence: 1, eventId: "e1", at: 2, run, phase: "observing" });
+    for (const ev of extraEvents) {
+      state = rt.transition(state, { schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, ...ev, sequence: state.nextSequence, eventId: `e${state.nextSequence}`, at: state.nextSequence + 2, run });
+    }
+    return state;
+  };
+  const command = { kind: "request_model", phase: "observing", run, idempotencyKey: "cmd", payload: { mode: "execute" } };
+  const makeTool = (name) => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } } });
+  const baseInput = {
+    command, coverage: [], sourceOnlyFrontier: false, actionWindow: null, preferredValidation: "", approvedPlan: null,
+    editorInstruction: "", editorDiagnosticRepair: false, projectValidationReceipt: "",
+    executionContract: null, executionContractAdvance: { required: false, pendingTargets: [] },
+    validationCorrection: { active: false, diagnosticSourceHints: [], validationCommandUnavailable: false, validationDependencyMissing: false, automaticDiagnostic: false, validationDiagnosticDelta: null, failedValidationCommand: "", failedValidationCwd: "" },
+    projectValidationCommands: [], structuredActionRequired: false, phaseLanguage: "en", gameViewInstruction: () => "",
+  };
+
+  // Escaped workspace artifact turn with Full Access unlocked after loading a script-backed Skill.
+  const escapedContent = String(buildRuntimeV2DecisionInstruction({
+    ...baseInput,
+    aggregate: makeAgg(),
+    tools: [makeTool("create_artifact"), makeTool("run_command"), makeTool("write_file")],
+    fullAccess: true,
+    hasLoadedScriptSkill: true,
+    escapedArtifactViaScriptSkill: true,
+    priorPartialLengthTruncation: { outputTokens: 32_768, toolNames: ["update_tasks"] },
+  }).content);
+  assert.doesNotMatch(escapedContent, /No project writes, shell or Python/);
+  assert.doesNotMatch(escapedContent, /Deliver the attachment using create_artifact/);
+  assert.doesNotMatch(escapedContent, /PixelSpec/);
+  assert.match(escapedContent, /Workspace execution and shell tools are unlocked for the loaded Skill/);
+  assert.match(escapedContent, /-o, --out or --output/);
+  assert.match(escapedContent, /Full Access is on for this session/);
+  assert.match(escapedContent, /finish_reason=length, 32768 output tokens/);
+  assert.match(escapedContent, /update_tasks/);
+
+  // Settled escaped artifact turn emits verified deliverable message.
+  const settledAgg = makeAgg([
+    {
+      type: "command.scheduled",
+      command: { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-skill", payload: { toolName: "load_skill", toolCallId: "k-skill", arguments: { skill_id: "personal:sprite" } } },
+    },
+    {
+      type: "tool.completed", idempotencyKey: "k-skill", status: "succeeded", effectKind: "observation",
+      evidence: [{ id: "ev-s", kind: "tool", target: "personal:sprite", version: "sha256-s" }],
+      presentation: { toolName: "load_skill", target: "personal:sprite" },
+      skillLoad: { skillId: "personal:sprite", hasExecutableScripts: true, executionAccess: "workspace" },
+    },
+    {
+      type: "command.scheduled",
+      command: { kind: "execute_tool", phase: "observing", run, idempotencyKey: "k-write", payload: { toolName: "write_file", toolCallId: "k-write", arguments: { path: "art/boss.png" } } },
+    },
+    {
+      type: "tool.completed", idempotencyKey: "k-write", status: "succeeded", effectKind: "workspace_change",
+      evidence: [{ id: "ev-w", kind: "mutation", target: "art/boss.png", version: SHA_A }],
+      presentation: { toolName: "write_file", target: "art/boss.png" },
+    },
+  ]);
+  const settledContent = String(buildRuntimeV2DecisionInstruction({
+    ...baseInput,
+    aggregate: settledAgg,
+    tools: [makeTool("create_artifact"), makeTool("run_command"), makeTool("write_file")],
+    hasLoadedScriptSkill: true,
+    escapedArtifactViaScriptSkill: true,
+  }).content);
+  assert.match(settledContent, /Verified deliverable available/);
+
+  // Confined Global Chat artifact turn with implicitly loaded script-backed Skill (no explicitSkillIds).
+  const confinedImplicitContent = String(buildRuntimeV2DecisionInstruction({
+    ...baseInput,
+    aggregate: makeAgg(),
+    tools: [makeTool("create_artifact"), makeTool("load_skill")],
+    hasExplicitScriptSkill: false,
+    hasLoadedScriptSkill: true,
+    escapedArtifactViaScriptSkill: false,
+  }).content);
+  assert.match(confinedImplicitContent, /report the missing capability honestly/i);
+  assert.doesNotMatch(confinedImplicitContent, /For pixel art send one static PixelSpec JSON string/);
 });

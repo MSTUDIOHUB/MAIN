@@ -1092,6 +1092,7 @@ async function runProductionPlanScenario(
     } }],
     ["../../lib/modelLaneCoordinator", {
       ensureFreshModelLaneMemorySnapshot: async () => undefined,
+      getModelLaneMemoryHeadroomHold: () => null,
       promoteModelLaneSubagentDependency() {},
       getModelLaneActiveRequestCount: () => 1,
       acquireModelLane: options.acquireModelLane || (async () => ({
@@ -7847,8 +7848,12 @@ test("boundReadOnlyHistory keeps latest duplicate tool group and restores full P
   assert.equal(wide.find(m => m.tool_call_id === "read-a-1").content, `[E14] src/alpha.ts\n${bodyA}`);
   assert.match(wide.find(m => m.tool_call_id === "read-a-2").content, /reused this unchanged source already present above at tool_call_id=read-a-1/);
 
-  const tight = boundReadOnlyHistory(messages, { contextLimit: 2_600, reservedOutputTokens: 0, preserveUserMessages: true });
+  const { estimateMessagesTokens, estimateTokens } = loadTs(path.join(workspaceRoot, "src/lib/contextTrim.ts"));
+  // Leave room for exactly the two distinct sources, including the tool schema overhead.
+  const contextLimit = estimateMessagesTokens([user, ...messages.slice(3)]) + estimateTokens("[]");
+  const tight = boundReadOnlyHistory(messages, { contextLimit, reservedOutputTokens: 0, preserveUserMessages: true });
   assert.equal(tight.some(m => m.tool_call_id === "read-a-1"), false, "earlier duplicate group must be evicted first");
+  assert.equal(tight.find(m => m.tool_call_id === "read-b-1")?.content, `[E15] src/beta.ts\n${bodyB}`);
   assert.equal(tight.find(m => m.tool_call_id === "read-a-2")?.content, `[E14] src/alpha.ts\n${bodyA}`, "latest duplicate group keeps its full body once the original is evicted");
 
   const triple = [

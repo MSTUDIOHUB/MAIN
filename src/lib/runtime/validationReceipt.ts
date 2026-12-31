@@ -260,17 +260,20 @@ export function resolveRuntimeV2DirectExecuteValidationAuthority(input: {
   readonly objective: RuntimeV2Objective;
   readonly validationId: string;
   readonly checkedCriterionIds?: unknown;
+  /** Only the runtime's image review scheduler supplies current command output paths. */
+  readonly artifactImageTargets?: readonly string[];
 }): RuntimeV2ExecutionValidationAuthority | null {
   const admittedCriteria = runtimeV2DirectExecuteCriterionIds(
     input.objective,
   );
-  const mutationTargets = runtimeV2DirectExecuteMutationTargets(
-    input.aggregate,
-  );
+  const mutationTargets = runtimeV2DirectExecuteMutationTargets(input.aggregate);
+  const requirement = input.objective.completionRequirement;
+  const targetPaths = !mutationTargets.length && requirement?.kind === "requested_operation" && requirement.channel === "artifact"
+    ? input.artifactImageTargets ?? [] : mutationTargets;
   if (
     !input.validationId.trim() ||
     admittedCriteria.length === 0 ||
-    mutationTargets.length === 0
+    targetPaths.length === 0
   ) {
     return null;
   }
@@ -287,7 +290,7 @@ export function resolveRuntimeV2DirectExecuteValidationAuthority(input: {
     validationId: input.validationId,
     criterionIds: admittedCriteria,
     ...(checked.length && { checkedCriterionIds: checked }),
-    targetPaths: mutationTargets,
+    targetPaths,
   };
 }
 

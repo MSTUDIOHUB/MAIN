@@ -14,7 +14,7 @@
 
 ## Workspace 路径
 
-默认权限和自动审查下，Rust 先确定工作区根目录的规范路径，再解析请求目标。
+默认权限和自动审查下，Rust 先确定工作区根目录的规范路径，再解析请求目标。以下规则适用于普通工作区路径。[Skill 外部只读目录](#skill-外部只读目录)另由原生入口核验。
 
 - 现有路径必须 canonicalize 后仍位于工作区根目录。
 - 允许新建的路径会先寻找最近的现有父目录，canonicalize 父目录后再拼回缺失部分。
@@ -25,7 +25,9 @@
 
 ### 会话完全访问
 
-用户在桌面端为项目会话或全局聊天确认完全访问后，本机提交的任务才可使用此权限。授权只保存在会话内存中。[执行层](../src/store/runtime/executionFullAccess.ts)核对提交时的权限、当前会话及运行归属，独立于模型参数向原生工具传递 `fullAccess`。恢复持久化状态、远程提交和计划编写不会取得这项权限。
+在桌面端或[已配对网页端](REMOTE_CONTROL.md)为当前项目会话或全局聊天显式确认完全访问后，来自两端的该会话任务都可使用授权。网页端切换时须核对会话身份，开启需要再次确认，运行期间锁定。配对本身不授予完全访问。
+
+授权只保存在会话内存中。[执行层](../src/store/runtime/executionFullAccess.ts)核对提交时与当前的授权、会话代次、Turn 和 Run 归属，独立于模型参数向原生工具传递 `fullAccess`。新会话、重启恢复和带 `suppressFullAccess` 的提交不继承该权限。只读请求和计划编写保留原有限制。
 
 全局聊天保留原有全局会话标识和空的项目路径。经授权的本机文件任务通过 `get_chat_temp_root` 取得会话专属临时目录，作为文件工具和一次性命令的默认工作目录。普通问答不加载这个目录。只读调查可以列目录、搜索和读取文件，执行任务才可写入或请求删除、运行命令。项目索引、项目会话管理和交互式终端等项目工具仍需要工作区。
 
@@ -53,17 +55,29 @@ mutation-adjacent revalidation 能显著缩窄 symlink/rename 竞态窗口，但
 
 执行时只复制核对过的源文件，使用独立工作目录和工具缓存。目录分离方便清理，脚本仍然拥有本机进程权限。退出、失败、取消或超时后，先处理进程树，再移除自有目录并核验。重启时只处理[所有权记录一致且不再被占用](../src-tauri/src/isolated_test/storage.rs)的目录。无法确认清理时保留告警，绝不按工作区目录名推断临时文件归属。
 
+## MCP 派发前复核
+
+模型请求中的工具目录可能早于最新配置。[执行层](../src/store/runtime/executionAuthorizationContext.ts)在派发前重新检查取消信号、服务和工具开关、风险策略、Unity 路由及服务身份。移除服务或更换 stdio 的命令、参数、工作目录后，旧目录中的同名工具不能沿用原授权。
+
+[MCP 客户端](../src/lib/mcpClient.ts)在建立连接、初始化和重试等异步边界复核。遇到 `MCP_TOOL_REVOKED` 时停止派发，不能用旧配置重试。已经发出的操作仍需核实结果。
+
+## Skill 外部只读目录
+
+[技能目录](../src/lib/agentSkills.ts)只提交当前模型可见的个人技能和已安装技能包的真实根目录。[原生入口](../src-tauri/src/lib.rs)独立核验并规范化这些路径。默认权限下，`list_directory` 可列出获准目录，前台和后台 `run_command` 的预检与执行可接受目录内的只读路径参数，例如解释器要读取的脚本。
+
+这个例外不允许把外部目录设为工作目录、修改其中的文件、把输出重定向到该目录或经符号链接逃逸。命令仍需独立审批。路径检查仅覆盖 MAIN 能识别的参数，无法约束外部程序内部的所有 I/O。另见[技能包与本地图片模型](GLOBAL_SKILL_PACKAGES.md#local-image-models)。
+
 ## Shell 结构与权限
 
 [工具参数规范化](../src/lib/toolCallNormalization.ts) 可以把单个合法的前置 `cd 子目录 && 命令` 转换为结构化 `cwd` 和命令。动态表达式、越界路径及无法安全拆分的形式不会据此取得执行权。Rust 仍会解析真实目录，拒绝留在 Shell 内的目录切换。
 
-Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下文的 `inspect_shell_command()` 继续拒绝绝对路径。在默认权限和自动审查下，已绑定工作区的预检与执行复用同一解析器，仅允许经 canonical containment 确认的工作区内绝对 argv 路径，包括根目录本身。命令原文不被重写，这项路径判断也不代替 allow/ask/deny 审批。以下形式会被拒绝。
+Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下文的 `inspect_shell_command()` 继续拒绝绝对路径。默认权限和自动审查下，已绑定工作区的预检与执行复用同一解析器。绝对路径参数需规范化后落在工作区内（含根目录），或符合上述 Skill 只读例外。此检查不改写命令，也不代替 allow/ask/deny 审批。以下形式会被拒绝。
 
 - NUL、引号外换行、反斜杠续行、未闭合引号或不完整转义。只有带引号的参数可包含换行。
 - 未加引号的 `*`、`?`、`[` 路径模式。命令位置的 `[ … ]` 和 `[[ … ]]` 条件测试单独报告为 `BracketTest`，同样拒绝执行。
-- 命令替换、变量展开、后台执行和不支持的控制操作符。
+- 命令替换、变量展开、在 Shell 文本中用 `&` 启动后台进程和其他不支持的控制操作符。
 - 嵌套 shell、`eval` / `source`、命令内 `cd` / `pushd` / `popd`。
-- 未绑定或位于工作区外的绝对 argv 路径、home 展开、`..` 路径逃逸。
+- 未绑定或超出允许范围的绝对路径参数、home 展开、`..` 路径逃逸。
 - heredoc、进程替换、任意描述符操作等危险重定向。
 
 [工具说明](../src/lib/toolSchemas.ts)在调用前给出可用写法。查工作区路径用 `glob_search(pattern)`，每次传一个相对模式。搜索内容用 `grep_search(query, path?)`。Shell 检查单个文件可用 `test -f src/a.ts`。需要程序匹配模式时，用 `find src -name '*.ts'` 或 `grep -r --include='*.ts' 'TODO' src`。引号使程序收到模式原文，`ls '*.ts'` 不会列出匹配文件。
@@ -74,7 +88,7 @@ Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下
 
 结构检查通过后，`PermissionGuard` 再结合 `.MAIN/permissions.yaml`、默认规则和精确 approval 决定 allow、ask 或 deny。策略匹配不能只检查整串文本的第一个命令。每个 pipeline / `&&` / `||` / sequence segment 都需要决策。
 
-内置 `run_command`、普通 Agent PTY 输入、hooks、MCP `git.*` / `terminal.run` 和 runtime verifier 在执行前复用 `prepare_trusted_shell_execution()` 或 `execute_trusted_shell()`。它们重新解析命令、验证 canonical 工作目录，并对可识别为路径或已经存在的 argv 目标及每个重定向目标做 workspace / symlink containment。该检查只约束 shell/argv 中 MAIN 能识别的路径。它不能证明任意外部程序的全部内部文件访问都留在工作区内。
+内置 `run_command`、普通 Agent PTY 输入、hooks、MCP `git.*` / `terminal.run` 和 runtime verifier 在执行前复用 `prepare_trusted_shell_execution()` 或 `execute_trusted_shell()`。它们重新解析命令、验证 canonical 工作目录，并对可识别为路径或已经存在的 argv 目标及每个重定向目标按各自获准的根目录检查路径和符号链接。该检查只约束 shell/argv 中 MAIN 能识别的路径。它不能证明任意外部程序的全部内部文件访问都留在工作区内。
 
 路径复验保留已解析 argv 中有意义的空格，不能把带尾空格的文件名裁剪成另一路径。原始和 canonical workspace 根拼写使用同一个 resolver。除上述完全访问的情形外，其他绝对重定向目标继续拒绝。
 
@@ -87,6 +101,8 @@ Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下
 ## 命令执行结果与回收
 
 一次性命令的结构化结果包括 command、success、exit code、stdout、stderr、timed out、duration，以及 stdout/stderr 各自的 truncation 标志。受信任 Shell 默认分别保留最多 1 MiB stdout 和 1 MiB stderr，任一流被截断都必须独立标记。
+
+普通命令可通过 `run_command(background=true)` 交由[后台作业管理](../src/store/runtime/executionCommandJob.ts)。使用 `wait_command_job` 传入 `job_id` 和 `action="wait"` 或 `"cancel"`，核对 Session、Turn 和 Run 归属。`running` 不能证明命令完成。正式验证调用 `execute_validation` 拒绝后台模式。
 
 Unix 下命令在独立进程组中运行。超时时 Rust 终止完整进程组并 wait/reap 主进程。内置 `run_command` 拒绝开发服务器、watch 等长驻命令。反馈只能引用当前可用的工具，不能引导模型调用未提供的终端。
 
@@ -125,6 +141,8 @@ PTY 以 `sessionKey` 隔离，提供 spawn、write、resize、增量读取、tai
 按改动所触及的边界选择测试，同时验证正常操作仍可执行，真实越界仍会被拒。
 
 - path traversal 与 symlink escape。
+- 外部技能可读脚本、越界写入与链接逃逸。对照[脚本加载](../tests/node/runtime-chat-artifact.test.mjs)以及原生 Shell 测试。
+- [MCP 权限撤销](../tests/node/runtime-mcp-tools.test.mjs)与[已配对会话切换权限](../tests/node/remote-control-session.test.mjs)。
 - 多 segment Shell、展开、nested shell 和 redirection。
 - 非零退出、双流截断、超时后的进程组回收。
 - PTY key 隔离与 close 幂等。

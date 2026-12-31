@@ -8,14 +8,13 @@ import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkil
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 
 /** Check whether an admitted script-backed Skill has already been loaded via
- * load_skill in the current turn with execution access available. */
-export function hasLoadedExecutableScriptSkill(input: {
+ * load_skill in the current turn, independent of execution access. */
+export function hasAnyLoadedExecutableScriptSkill(input: {
   readonly aggregate: TurnAggregateV1 | null;
   readonly liveMessages?: readonly AgentMessage[];
   readonly skillCatalog?: SkillCatalogSnapshot | null;
-  readonly hasExecutionAccess: boolean;
 }): boolean {
-  if (!input.hasExecutionAccess || !input.skillCatalog?.entries.length) return false;
+  if (!input.skillCatalog?.entries.length) return false;
   const scriptSkillIds = new Set(
     input.skillCatalog.entries.filter(isExecutableScriptSkillEntry).map((entry) => entry.id),
   );
@@ -35,15 +34,29 @@ export function hasLoadedExecutableScriptSkill(input: {
     }
   }
   for (const event of input.aggregate?.events || []) {
+    if (input.aggregate?.run && "run" in event && event.run.runId !== input.aggregate.run.identity.runId) continue;
     if (event.type !== "tool.completed" || event.status !== "succeeded") continue;
     if (event.presentation?.toolName !== "load_skill") continue;
+    if (event.skillLoad) {
+      if (event.skillLoad.hasExecutableScripts && scriptSkillIds.has(event.skillLoad.skillId)) {
+        return true;
+      }
+      continue;
+    }
     if (typeof event.modelContent === "string") {
       try {
         const parsed = JSON.parse(event.modelContent);
-        if (typeof parsed?.id === "string" && scriptSkillIds.has(parsed.id)) return true;
+        if (
+          (parsed?.type === "skill.loaded" || parsed?.type === "skill.resource") &&
+          typeof parsed.id === "string" &&
+          scriptSkillIds.has(parsed.id)
+        ) {
+          return true;
+        }
       } catch {
-        // Fall through to presentation target resolution.
+        // Malformed modelContent does not qualify as a loaded Skill.
       }
+      continue;
     }
     const target = event.presentation?.target?.split(" / ")[0]?.trim();
     if (target) {
@@ -52,6 +65,45 @@ export function hasLoadedExecutableScriptSkill(input: {
     }
   }
   return false;
+}
+
+/** Check whether an admitted script-backed Skill has already been loaded via
+ * load_skill in the current turn with execution access available. */
+export function hasLoadedExecutableScriptSkill(input: {
+  readonly aggregate: TurnAggregateV1 | null;
+  readonly liveMessages?: readonly AgentMessage[];
+  readonly skillCatalog?: SkillCatalogSnapshot | null;
+  readonly hasExecutionAccess: boolean;
+}): boolean {
+  return input.hasExecutionAccess && hasAnyLoadedExecutableScriptSkill(input);
+}
+
+export interface ArtifactTurnSurface {
+  readonly isArtifactChannel: boolean;
+  readonly hasLoadedScriptSkill: boolean;
+  readonly escapedViaScriptSkill: boolean;
+  readonly strictArtifactSurface: boolean;
+}
+
+export function resolveArtifactTurnSurface(input: {
+  readonly aggregate: TurnAggregateV1 | null;
+  readonly liveMessages?: readonly AgentMessage[];
+  readonly skillCatalog?: SkillCatalogSnapshot | null;
+  readonly hasExecutionAccess: boolean;
+}): ArtifactTurnSurface {
+  const requirement = input.aggregate?.objective.completionRequirement;
+  const isArtifactChannel =
+    requirement?.kind === "requested_operation" &&
+    requirement.channel === "artifact";
+  const hasLoadedScriptSkill = hasAnyLoadedExecutableScriptSkill(input);
+  const escapedViaScriptSkill =
+    isArtifactChannel && input.hasExecutionAccess && hasLoadedScriptSkill;
+  return {
+    isArtifactChannel,
+    hasLoadedScriptSkill,
+    escapedViaScriptSkill,
+    strictArtifactSurface: isArtifactChannel && !escapedViaScriptSkill,
+  };
 }
 
 export function isReadOnlyContext(input: Pick<RuntimeV2ExecutionPortsInput, "context">): boolean {

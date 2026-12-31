@@ -6,6 +6,7 @@
 
 ## 模式迁移和设计记录
 
+- [MAIN 排查记录（2026-12-31）](RUNTIME_REVIEW_2026-12-31_ZH.md) · 增量检查点恢复、脚本型技能完成判定、模块行数、会话多选与推理降档测试。
 - [MAIN 入口与旧模式迁移](8_Nexus_Modes_Guide_ZH.md)
 - [Runtime v2 重构计划与实施记录](RUNTIME_V2_REFACTOR_PLAN_ZH.md)
 - [本地模型 Agent Loop 复评](LOCAL_MODEL_AGENT_LOOP_AUDIT_ZH.md)

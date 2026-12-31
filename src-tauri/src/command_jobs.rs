@@ -312,6 +312,7 @@ pub(crate) fn start_job(
         access,
         owner,
         &[],
+        None,
     )
 }
 
@@ -326,6 +327,7 @@ pub(crate) fn start_job_with_roots(
     access: FileSystemAccess,
     owner: CommandJobOwner,
     extra_read_roots: &[std::path::PathBuf],
+    local_models: Option<&crate::local_models::LocalModels>,
 ) -> Result<CommandJobSnapshot, String> {
     start_job_with_lifetime(
         workspace,
@@ -337,6 +339,7 @@ pub(crate) fn start_job_with_roots(
         access,
         owner,
         extra_read_roots,
+        local_models,
         Duration::from_millis(JOB_MAX_LIFETIME_MS),
     )
 }
@@ -352,6 +355,7 @@ fn start_job_with_lifetime(
     access: FileSystemAccess,
     owner: CommandJobOwner,
     extra_read_roots: &[std::path::PathBuf],
+    local_models: Option<&crate::local_models::LocalModels>,
     max_lifetime: Duration,
 ) -> Result<CommandJobSnapshot, String> {
     let trimmed = command.trim();
@@ -404,6 +408,7 @@ fn start_job_with_lifetime(
         }
 
         let mut process = build_workspace_shell_command(trimmed);
+        crate::local_models::apply(&mut process, local_models)?;
         process
             .current_dir(prepared.working_directory())
             .stdin(Stdio::piped())

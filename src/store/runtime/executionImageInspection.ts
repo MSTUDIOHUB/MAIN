@@ -1,6 +1,9 @@
 import { readWorkspaceImage } from "../../lib/ipc";
 import { inspectImagePixels, type ImageVersion } from "../../lib/imageInspection";
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
+import { sha256BytesHex } from "../../lib/sha256";
+import { currentRuntimeV2ArtifactDelivery } from "../../lib/runtime/skillArtifactEscape";
+import { normalizeRuntimeV2FileIdentity } from "../../lib/runtime/fileIdentity";
 import type { RuntimeV2Command, RuntimeV2ExecutionValidationAuthority } from "../../lib/runtime/contracts";
 import { INSPECT_IMAGES, MAX_REVIEW_IMAGES, MAX_IMAGE_FINDINGS_LENGTH, MAX_IMAGE_PATH_LENGTH, type ImageReviewReceipt } from "../../lib/runtime/imageAcceptance";
 import { isSupportedValidationImageDataUrl, normalizeWorkspaceImageRelativePath, validationImageDigest } from "../../lib/validationVisual";
@@ -13,7 +16,7 @@ function unavailable(message: string) {
 }
 
 function reviewImages(ports: RuntimeV2ExecutionPortsInput, command: RuntimeV2Command,
-    review: unknown, files: ImageVersion[]) {
+    review: unknown, files: ImageVersion[], urls: string[]) {
   const capture = ports.live.validationVisualCapture;
   const inspection = capture?.inspection;
   const state = aggregateForCurrentTurn(ports);
@@ -39,9 +42,29 @@ function reviewImages(ports: RuntimeV2ExecutionPortsInput, command: RuntimeV2Com
     return unavailable("Supply review.verdict (pass or fail) and review.findings describing the visible evidence.");
   }
   const { measurements } = inspection;
+  let reviewed: ImageReviewReceipt["files"] = files;
+  const requirement = state.objective.completionRequirement;
+  if (requirement?.kind === "requested_operation" && requirement.channel === "artifact") {
+    const outputs = currentRuntimeV2ArtifactDelivery(state).files;
+    // The preview digest hashes Base64. Bind the verdict to the original file
+    // bytes returned by the same native read, without reopening the path.
+    reviewed = files.map((file, index) => {
+      const path = normalizeRuntimeV2FileIdentity(file.path, state.turn.workspaceKey);
+      if (!path || !outputs.has(path)) return file;
+      const url = urls[index]!;
+      const binary = atob(url.slice(url.indexOf(",") + 1));
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+      return { ...file, fileVersion: "sha256-" + sha256BytesHex(bytes) };
+    });
+    if (!reviewed.some(file => file.fileVersion) || reviewed.some(file => file.fileVersion &&
+        outputs.get(normalizeRuntimeV2FileIdentity(file.path, state.turn.workspaceKey) ?? "")?.version !== file.fileVersion)) {
+      return unavailable("Review the current delivered image. If its bytes changed, regenerate the output and inspect it again.");
+    }
+  }
   const proof: ImageReviewReceipt = {
     inspectionKey: capture.command.idempotencyKey, providerKey: inspection.deliveredBy,
-    files, findings: result.findings.trim(),
+    files: reviewed, findings: result.findings.trim(),
   };
   return {
     type: "image.review" as const, passed: result.verdict === "pass",
@@ -76,7 +99,7 @@ export async function executeImageInspection(ports: RuntimeV2ExecutionPortsInput
       files.push({ path, digest: validationImageDigest(url) });
       urls.push(url);
     }
-    if (command.kind === "execute_validation") return reviewImages(ports, command, args.review, files);
+    if (command.kind === "execute_validation") return reviewImages(ports, command, args.review, files, urls);
     const { measurements, preview } = await inspectImagePixels(urls, signal);
     await captureImageInspection(ports, command, { files, measurements }, preview, signal);
     return { type: "image.inspection" as const, files: files.map(item => item.path), ...measurements,

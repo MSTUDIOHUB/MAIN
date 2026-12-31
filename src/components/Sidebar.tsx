@@ -308,13 +308,17 @@ export default function Sidebar({
   const [showHistory, setShowHistory] = useState<Record<string, boolean>>({});
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
   const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedSessionKeys, setSelectedSessionKeys] = useState<Set<string>>(() => new Set());
-  const lastToggledKeyRef = useRef<string | null>(null);
+  const [selectionState, setSelectionState] = useState<{ keys: Set<string>; anchor: string | null }>(() => ({
+    keys: new Set(),
+    anchor: null,
+  }));
+  const selectedSessionKeys = selectionState.keys;
   const pendingShiftClickRef = useRef(false);
   const exitSelectionMode = useCallback(() => {
     setSelectionMode(false);
-    setSelectedSessionKeys((prev) => (prev.size === 0 ? prev : new Set()));
-    lastToggledKeyRef.current = null;
+    setSelectionState((prev) =>
+      prev.keys.size === 0 && prev.anchor === null ? prev : { keys: new Set(), anchor: null },
+    );
     pendingShiftClickRef.current = false;
   }, []);
   const enterSelectionMode = useCallback((initialKeys?: string[]) => {
@@ -323,9 +327,11 @@ export default function Sidebar({
     setSessionMenu(null);
     setRenamingSession(null);
     setSelectionMode(true);
-    const next = new Set((initialKeys || []).filter(Boolean));
-    setSelectedSessionKeys(next);
-    lastToggledKeyRef.current = initialKeys && initialKeys.length > 0 ? initialKeys[initialKeys.length - 1] : null;
+    const filtered = (initialKeys || []).filter(Boolean);
+    setSelectionState({
+      keys: new Set(filtered),
+      anchor: filtered.length > 0 ? filtered[filtered.length - 1] : null,
+    });
     pendingShiftClickRef.current = false;
   }, []);
   useEffect(() => {
@@ -1081,15 +1087,17 @@ export default function Sidebar({
   }, [workspaceEntries, sessionsByWorkspace, globalSessions]);
 
   useEffect(() => {
-    setSelectedSessionKeys((prev) => {
-      if (prev.size === 0) return prev;
+    setSelectionState((prev) => {
+      if (prev.keys.size === 0 && prev.anchor === null) return prev;
       let changed = false;
       const next = new Set<string>();
-      for (const key of prev) {
+      for (const key of prev.keys) {
         if (validSessionTargetsMap.has(key)) next.add(key);
         else changed = true;
       }
-      return changed ? next : prev;
+      const nextAnchor = prev.anchor && validSessionTargetsMap.has(prev.anchor) ? prev.anchor : null;
+      if (nextAnchor !== prev.anchor) changed = true;
+      return changed ? { keys: next, anchor: nextAnchor } : prev;
     });
   }, [validSessionTargetsMap]);
 
@@ -1161,40 +1169,45 @@ export default function Sidebar({
 
   const toggleSessionSelection = (key: string, shiftKey = false) => {
     if (!key) return;
-    setSelectedSessionKeys((prev) => {
-      const next = new Set(prev);
-      const anchor = lastToggledKeyRef.current;
+    const visibleKeysSnapshot = [...orderedVisibleKeys];
+    setSelectionState((prev) => {
+      const next = new Set(prev.keys);
+      const anchor = prev.anchor;
       if (shiftKey && anchor && anchor !== key) {
-        const startIdx = orderedVisibleKeys.indexOf(anchor);
-        const endIdx = orderedVisibleKeys.indexOf(key);
+        const startIdx = visibleKeysSnapshot.indexOf(anchor);
+        const endIdx = visibleKeysSnapshot.indexOf(key);
         if (startIdx >= 0 && endIdx >= 0) {
           const [from, to] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
           for (let i = from; i <= to; i++) {
-            next.add(orderedVisibleKeys[i]);
+            next.add(visibleKeysSnapshot[i]);
           }
-          lastToggledKeyRef.current = key;
-          return next;
+          return { keys: next, anchor: key };
         }
       }
       if (next.has(key)) next.delete(key);
       else next.add(key);
-      lastToggledKeyRef.current = key;
-      return next;
+      return { keys: next, anchor: key };
     });
   };
 
   const toggleKeysBatch = (keys: string[]) => {
     if (keys.length === 0) return;
-    setSelectedSessionKeys((prev) => {
-      const next = new Set(prev);
-      const allSelected = keys.every((key) => next.has(key));
+    const keysSnapshot = [...keys];
+    setSelectionState((prev) => {
+      const next = new Set(prev.keys);
+      const allSelected = keysSnapshot.every((key) => next.has(key));
       if (allSelected) {
-        for (const key of keys) next.delete(key);
-      } else {
-        for (const key of keys) next.add(key);
+        for (const key of keysSnapshot) next.delete(key);
+        return {
+          keys: next,
+          anchor: prev.anchor && next.has(prev.anchor) ? prev.anchor : null,
+        };
       }
-      lastToggledKeyRef.current = keys[keys.length - 1];
-      return next;
+      for (const key of keysSnapshot) next.add(key);
+      return {
+        keys: next,
+        anchor: keysSnapshot[keysSnapshot.length - 1] ?? prev.anchor,
+      };
     });
   };
 

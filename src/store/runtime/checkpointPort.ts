@@ -40,6 +40,8 @@ export interface RuntimeV2CheckpointStoreAdapterInput {
       expectedCheckpointRevision: number;
       event: RuntimeV2Event;
       updatedAtMs: number;
+      aggregateDigest: string;
+      owner: RuntimeV2TurnIdentity;
       nextCheckpoint?: RuntimeV2CheckpointV3;
     },
     options?: ProjectSessionSaveOptions,
@@ -244,6 +246,8 @@ export function createRuntimeV2CheckpointPort(
                     expectedCheckpointRevision: expectedRevision,
                     event,
                     updatedAtMs,
+                    aggregateDigest: appended.checkpoint.aggregateDigest,
+                    owner: appended.checkpoint.owner,
                     nextCheckpoint: appended.checkpoint,
                   },
                   { isCurrent: isCurrentWrite },

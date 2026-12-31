@@ -6,7 +6,7 @@ import { WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { isGlobalFileTool } from "../../lib/workspaceToolScope";
-import { artifactHasFileSource, hasLoadedExecutableScriptSkill, isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
+import { artifactHasFileSource, isChatContext, resolveArtifactTurnSurface, runtimeV2ChatToolNames } from "./readOnlyPolicy";
 import { compilerRepairCandidates } from "../../lib/runtime/compilerRepairScope";
 import { deriveUnityCompilation } from "../../lib/runtime/unityCompilation";
 import { READ_ONLY_SUBAGENT_ACCESS_MODES, READ_ONLY_SUBAGENT_TASK_KINDS, type ToolDefinition } from "../../lib/toolSchemas";
@@ -353,14 +353,14 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const hasReviewFindingTool = hasBlockingReviewFindings ||
     Boolean(admittedDynamic?.has(RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME));
   const requirement = aggregate?.objective.completionRequirement;
-  const attachment = requirement?.kind === "requested_operation" && requirement.channel === "artifact";
-  const escapedArtifactViaScriptSkill = attachment && hasLoadedExecutableScriptSkill({
+  const artifactSurface = resolveArtifactTurnSurface({
     aggregate,
     liveMessages: input.ports.live?.messages,
     skillCatalog: input.ports.context.skillCatalog,
     hasExecutionAccess: hasWorkspace || fullAccess,
   });
-  const strictArtifactSurface = attachment && !escapedArtifactViaScriptSkill;
+  const attachment = artifactSurface.isArtifactChannel;
+  const strictArtifactSurface = artifactSurface.strictArtifactSurface;
   const requestedControls = requirement?.kind === "requested_operation" && requirement.channel === "external"
     ? requirement.mainOperations || [] : [];
   const launched = !!(requestedControls.length && aggregate && mainOperationProgress(aggregate).some(item => item.receipt?.runId));

@@ -1,4 +1,5 @@
 import { literalInvocation } from "../../lib/runtime/commandReproduction";
+import { currentRuntimeV2ArtifactDelivery } from "../../lib/runtime/skillArtifactEscape";
 import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime/validationReceipt";
 import { sha256Hex } from "../../lib/sha256";
 import { CREATE_ARTIFACT_TOOL_NAME } from "../../lib/runtime/workspaceReadPolicy";
@@ -14,6 +15,7 @@ import { isAbsoluteWorkspacePath } from "../../lib/workspacePaths";
 import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "../../lib/runtime/fileIdentity";
 import type { RuntimeV2Command, RuntimeV2EventDraft, RuntimeV2ToolEffectKind } from "../../lib/runtime";
 import { runtimeV2ToolMayChangeWorkspace } from "../../lib/runtime/toolReceipt";
+import { hasRuntimeV2ValidationVerdict } from "../../lib/runtime/validationAttempt";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime/turnTaskReceipt";
 import { deriveRuntimeV2WorkspaceNetChanges, isRuntimeV2FileVersion } from "../../lib/runtime/validationReceipt";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, isRuntimeV2ReadOnlyToolName } from "../../lib/runtime/workspaceReadPolicy";
@@ -31,6 +33,7 @@ import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { deriveRuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import { runtimeV2FileRoot, runtimeV2FullAccess } from "./executionFullAccess";
+import { resolveArtifactTurnSurface } from "./readOnlyPolicy";
 
 async function observeFileVersions(
   ports: RuntimeV2ExecutionPortsInput,
@@ -53,8 +56,20 @@ export async function commandArtifactObserver(ports: RuntimeV2ExecutionPortsInpu
   const state = aggregateForCurrentTurn(ports);
   if (!workspace || !state || state.strategy !== "execute" || state.workPlan) return;
   const inv = literalInvocation(command.payload.arguments as Record<string, unknown> || {}, workspace);
-  if (!inv?.target || inv.outputs.length !== 1 || !latestRuntimeV2WorkspaceChange(state)?.evidence.some(
-      item => item.kind === "mutation" && sameRuntimeV2File(item.target, inv.target!, workspace))) return;
+  if (!inv || inv.outputs.length !== 1) return;
+  const latestMutationMatches = Boolean(
+    inv.target &&
+    latestRuntimeV2WorkspaceChange(state)?.evidence.some(
+      item => item.kind === "mutation" && sameRuntimeV2File(item.target, inv.target!, workspace),
+    ),
+  );
+  const escapedArtifactSkill = resolveArtifactTurnSurface({
+    aggregate: state,
+    liveMessages: ports.live?.messages,
+    skillCatalog: ports.context.skillCatalog,
+    hasExecutionAccess: Boolean(ports.context.runWorkspace?.trim() || runtimeV2FullAccess(ports, command)),
+  }).escapedViaScriptSkill;
+  if (!latestMutationMatches && !escapedArtifactSkill) return;
   const path = inv.outputs[0]!;
   const observe = async () => {
     if (runtimeV2ToolCapabilityRestriction(ports, "read_file") || runtimeV2ToolApprovalCapability(ports, "read_file") ||
@@ -73,31 +88,32 @@ export async function commandArtifactObserver(ports: RuntimeV2ExecutionPortsInpu
   };
 }
 
-export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2ExecutionPortsInput, command?: RuntimeV2Command): Promise<{
-  changed: { target: string; previousVersion: string; version: string }[];
-  unchanged: { target: string; version: string }[];
-}> {
+export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2ExecutionPortsInput, command?: RuntimeV2Command,
+    aggregate = aggregateForCurrentTurn(ports)) {
   const workspace = runtimeV2FileRoot(ports, command);
-  const aggregate = aggregateForCurrentTurn(ports);
   if (!workspace || !aggregate || runtimeV2ToolCapabilityRestriction(ports, "read_file") ||
       runtimeV2ToolApprovalCapability(ports, "read_file")) {
     return { changed: [], unchanged: [] };
   }
-  const mutationVersions = new Map<string, string>();
-  for (const change of deriveRuntimeV2WorkspaceNetChanges(aggregate)) {
-    if (change.version && isRuntimeV2FileVersion(change.version)) {
-      mutationVersions.set(change.target, change.version);
+  const candidates = new Map<string, string>();
+  if (command?.kind !== "execute_validation") {
+    for (const change of deriveRuntimeV2WorkspaceNetChanges(aggregate)) {
+      if (change.version && isRuntimeV2FileVersion(change.version)) candidates.set(change.target, change.version);
+    }
+    const effects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+    for (const [callId, fact] of effects.sourceReadVersionsByToolCallId) {
+      if (effects.invalidatedSourceReadToolCallIds.has(callId)) continue;
+      const effectiveVersion = fact.laterWriteVersion || fact.version;
+      if (!isRuntimeV2FileVersion(effectiveVersion)) continue;
+      const normalized = normalizeRuntimeV2FileIdentity(fact.target, workspace);
+      if (!normalized || candidates.has(normalized)) continue;
+      candidates.set(normalized, effectiveVersion);
     }
   }
-  const candidates = new Map<string, string>(mutationVersions);
-  const effects = deriveRuntimeV2ProviderEffectFacts(aggregate);
-  for (const [callId, fact] of effects.sourceReadVersionsByToolCallId) {
-    if (effects.invalidatedSourceReadToolCallIds.has(callId)) continue;
-    const effectiveVersion = fact.laterWriteVersion || fact.version;
-    if (!isRuntimeV2FileVersion(effectiveVersion)) continue;
-    const normalized = normalizeRuntimeV2FileIdentity(fact.target, workspace);
-    if (!normalized || candidates.has(normalized)) continue;
-    candidates.set(normalized, effectiveVersion);
+  // A declared command output may never have been read or written by a file tool.
+  // Recheck it under the current grant when another command can change disk.
+  for (const [target, file] of currentRuntimeV2ArtifactDelivery(aggregate).files) {
+    candidates.set(target, file.version);
   }
   const entries = [...candidates.entries()].map(([target, version]) => ({ target, version }));
   const changed: { target: string; previousVersion: string; version: string }[] = [];
@@ -256,13 +272,25 @@ export async function attachRuntimeV2WorkspaceObservations<T extends RuntimeV2Ev
   command: RuntimeV2Command,
   completion: T,
 ): Promise<T> {
-  if (completion.type !== "tool.completed" || !runtimeV2ToolMayChangeWorkspace(command, completion)) {
-    return completion;
+  const validator = completion.type === "validation.completed" && command.kind === "execute_validation" &&
+    command.payload.toolName === "run_command" && hasRuntimeV2ValidationVerdict(completion);
+  if (!validator && (completion.type !== "tool.completed" || !runtimeV2ToolMayChangeWorkspace(command, completion))) return completion;
+  const aggregate = aggregateForCurrentTurn(ports);
+  if (!aggregate) return completion;
+  const files = currentRuntimeV2ArtifactDelivery(aggregate).files;
+  if (validator && !files.size) return completion;
+  const { changed, unchanged } = await observeRuntimeV2WorkspaceVersions(ports, command, aggregate);
+  // A shell receipt carries changed versions directly. A validator can only
+  // revoke delivery. A missing probe cannot confirm the old bytes in either case.
+  const accounted = new Set(unchanged.map(item => item.target));
+  if (!validator) for (const item of changed) accounted.add(item.target);
+  const unconfirmedArtifactTargets = [...files.keys()].filter(target => !accounted.has(target));
+  if (validator || !changed.length && !unchanged.length) {
+    return unconfirmedArtifactTargets.length ? { ...completion, unconfirmedArtifactTargets } : completion;
   }
-  const { changed, unchanged } = await observeRuntimeV2WorkspaceVersions(ports, command);
-  if (!changed.length && !unchanged.length) return completion;
   return {
     ...completion,
+    ...(unconfirmedArtifactTargets.length ? { unconfirmedArtifactTargets } : {}),
     ...(changed.length ? { observedWorkspaceVersions: changed } : {}),
     ...(unchanged.length ? { verifiedUnchangedWorkspaceVersions: unchanged } : {}),
   };

@@ -89,6 +89,7 @@ mod browser_ephemeral_server;
 mod command_capture;
 mod command_deadline;
 mod command_jobs;
+mod local_models;
 mod command_permission;
 pub mod trusted_execution;
 #[doc(hidden)]
@@ -2823,6 +2824,7 @@ fn run_shell_command_with_access(
         access,
         watch,
         &[],
+        None,
     )
 }
 
@@ -2837,6 +2839,7 @@ fn run_shell_command_with_access_and_roots(
     access: trusted_execution::FileSystemAccess,
     watch: Option<&command_permission::Watch>,
     extra_read_roots: &[PathBuf],
+    local_models: Option<&local_models::LocalModels>,
 ) -> Result<TerminalCommandOutput, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -2868,6 +2871,7 @@ fn run_shell_command_with_access_and_roots(
     })?;
 
     let mut process = build_workspace_shell_command(trimmed);
+    local_models::apply(&mut process, local_models)?;
     process.current_dir(prepared.working_directory());
     if let Some(filter) = unity_editor::live_playmode_filter(prepared.inspection()) {
         let timeout = command_deadline::remaining(deadline)?;
@@ -6211,6 +6215,8 @@ async fn append_project_session_checkpoint_event(
     expected_checkpoint_revision: u64,
     event: Value,
     updated_at_ms: i64,
+    aggregate_digest: Option<String>,
+    owner: Option<Value>,
     mutation_deadline_ms: Option<i64>,
 ) -> Result<Value, String> {
     let session_id = session_id_from_value(&session_id)?;
@@ -6226,6 +6232,8 @@ async fn append_project_session_checkpoint_event(
                     expected_checkpoint_revision,
                     event,
                     updated_at_ms,
+                    aggregate_digest,
+                    owner,
                 },
                 mutation_deadline_ms,
             )
@@ -7648,6 +7656,7 @@ async fn run_command(
     working_directory: Option<String>,
     full_access: Option<bool>,
     extra_read_roots: Option<Vec<String>>,
+    local_models: Option<local_models::LocalModels>,
 ) -> Result<TerminalCommandOutput, String> {
     let deadline = command_deadline::from_request(timeout_ms, deadline_unix_ms);
     let watch = permission_watch.map(|request| request.connect(webview));
@@ -7672,6 +7681,7 @@ async fn run_command(
             access,
             watch.as_ref(),
             &verified_roots,
+            local_models.as_ref(),
         )
     })
     .await
@@ -7689,6 +7699,7 @@ async fn start_command_job(
     working_directory: Option<String>,
     full_access: Option<bool>,
     extra_read_roots: Option<Vec<String>>,
+    local_models: Option<local_models::LocalModels>,
     owner: command_jobs::CommandJobOwner,
 ) -> Result<command_jobs::CommandJobSnapshot, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
@@ -7711,6 +7722,7 @@ async fn start_command_job(
             access,
             owner,
             &verified_roots,
+            local_models.as_ref(),
         )
     })
     .await
@@ -15412,6 +15424,7 @@ pub fn run() {
             read_pty_since,
             clear_pty_buffer,
             get_pty_status,
+            local_models::list_local_image_models,
             run_command,
             start_command_job,
             wait_command_job,

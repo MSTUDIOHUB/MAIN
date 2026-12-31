@@ -13,6 +13,7 @@ const load = createTsModuleLoader({
   },
 });
 const policy = load("src/store/runtime/executionProviderRequestPolicy.ts");
+const { resolveLocalBufferedToolTimeouts } = load("src/store/runtime/adaptiveReasoning.ts");
 const { createReasoningOnlyTimer } = load("src/lib/streaming.ts");
 const {
   RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT,
@@ -477,4 +478,111 @@ test("stalledReasoningCharLimit bounds repeated non-novel and repeated-rejection
       );
     }
   }
+});
+
+test("createReasoningOnlyTimer enforces bufferedToolSilenceTimeoutMs while respecting reasoning_budget and total deadline", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  const base = { reasoningChars: 10, visibleChars: 0, toolCalls: [], finished: false };
+
+  // 1) Reasoning stops and goes silent -> fires buffered_tool_silence before bufferedToolTimeoutMs.
+  const silenceReasons = [];
+  const silenceTimer = createReasoningOnlyTimer(200, (r) => silenceReasons.push(r), {
+    bufferedToolTimeoutMs: 600,
+    bufferedToolSilenceTimeoutMs: 120,
+  });
+  silenceTimer.observe(base);
+  t.mock.timers.tick(50);
+  silenceTimer.observe({ ...base, reasoningChars: 20 });
+  t.mock.timers.tick(119);
+  assert.deepEqual(silenceReasons, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(silenceReasons, ["buffered_tool_silence"]);
+  silenceTimer.clear();
+
+  // 2) Continuous reasoning exhausts reasoningOnlyTimeoutMs -> fires reasoning_budget.
+  const budgetReasons = [];
+  const budgetTimer = createReasoningOnlyTimer(100, (r) => budgetReasons.push(r), {
+    bufferedToolTimeoutMs: 600,
+    bufferedToolSilenceTimeoutMs: 120,
+  });
+  budgetTimer.observe(base);
+  t.mock.timers.tick(60);
+  budgetTimer.observe({ ...base, reasoningChars: 25 });
+  t.mock.timers.tick(45);
+  budgetTimer.observe({ ...base, reasoningChars: 40 });
+  assert.deepEqual(budgetReasons, ["reasoning_budget"]);
+  budgetTimer.clear();
+
+  // 3) Buffered tool arrives before silence timeout -> clears cleanly.
+  const toolReasons = [];
+  const toolTimer = createReasoningOnlyTimer(200, (r) => toolReasons.push(r), {
+    bufferedToolTimeoutMs: 600,
+    bufferedToolSilenceTimeoutMs: 120,
+  });
+  toolTimer.observe(base);
+  t.mock.timers.tick(80);
+  toolTimer.observe({ ...base, toolCalls: [{ id: "tc-1", name: "run_command", arguments: "{}" }] });
+  t.mock.timers.tick(600);
+  assert.deepEqual(toolReasons, []);
+  toolTimer.clear();
+
+  // 4) Total bufferedToolTimeoutMs caps cumulative wait even when reasoning keeps resetting silence window.
+  const capReasons = [];
+  const capTimer = createReasoningOnlyTimer(10_000, (r) => capReasons.push(r), {
+    bufferedToolTimeoutMs: 250,
+    bufferedToolSilenceTimeoutMs: 120,
+  });
+  capTimer.observe(base);
+  t.mock.timers.tick(100);
+  capTimer.observe({ ...base, reasoningChars: 20 });
+  t.mock.timers.tick(100);
+  capTimer.observe({ ...base, reasoningChars: 30 });
+  t.mock.timers.tick(49);
+  assert.deepEqual(capReasons, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(capReasons, ["reasoning_budget"]);
+  capTimer.clear();
+});
+
+test("resolveLocalBufferedToolTimeouts scales with throughput, concurrency, role, and remaining deadline", () => {
+  const defaultMain = resolveLocalBufferedToolTimeouts({ reasoningOnlyTimeoutMs: 150_000 });
+  assert.deepEqual(defaultMain, { bufferedToolSilenceTimeoutMs: 102_400, bufferedToolTimeoutMs: 252_400 });
+
+  const fastMain = resolveLocalBufferedToolTimeouts({
+    reasoningOnlyTimeoutMs: 150_000,
+    observedDecodeTokensPerSec: 300,
+  });
+  assert.equal(fastMain.bufferedToolSilenceTimeoutMs, 45_000);
+  assert.equal(fastMain.bufferedToolTimeoutMs, 195_000);
+
+  const slowConcurrent = resolveLocalBufferedToolTimeouts({
+    reasoningOnlyTimeoutMs: 150_000,
+    observedDecodeTokensPerSec: 60,
+    activeLaneRequests: 2,
+  });
+  assert.equal(slowConcurrent.bufferedToolSilenceTimeoutMs, 150_000);
+  assert.equal(slowConcurrent.bufferedToolTimeoutMs, 300_000);
+
+  const subagent = resolveLocalBufferedToolTimeouts({
+    reasoningOnlyTimeoutMs: 90_000,
+    observedDecodeTokensPerSec: 300,
+    isSubagent: true,
+  });
+  assert.equal(subagent.bufferedToolSilenceTimeoutMs, 35_000);
+  assert.equal(subagent.bufferedToolTimeoutMs, 125_000);
+
+  const subagentCapped = resolveLocalBufferedToolTimeouts({
+    reasoningOnlyTimeoutMs: 90_000,
+    observedDecodeTokensPerSec: 10,
+    isSubagent: true,
+  });
+  assert.equal(subagentCapped.bufferedToolSilenceTimeoutMs, 120_000);
+  assert.equal(subagentCapped.bufferedToolTimeoutMs, 210_000);
+
+  const deadlineBound = resolveLocalBufferedToolTimeouts({
+    reasoningOnlyTimeoutMs: 240_000,
+    observedDecodeTokensPerSec: 60,
+    remainingDeadlineMs: 40_000,
+  });
+  assert.deepEqual(deadlineBound, { bufferedToolTimeoutMs: 40_000, bufferedToolSilenceTimeoutMs: 40_000 });
 });

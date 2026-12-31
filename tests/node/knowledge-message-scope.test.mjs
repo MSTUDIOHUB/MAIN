@@ -1,18 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import ts from "typescript";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 function load(file, dependencies = {}) {
-  const module = { exports: {} };
-  const code = ts.transpileModule(fs.readFileSync(file, "utf8"), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-  }).outputText;
-  new Function("exports", "module", "require", code)(module.exports, module, name => {
-    if (dependencies[name]) return dependencies[name];
-    throw new Error(`Unexpected runtime import: ${name}`);
-  });
-  return module.exports;
+  return createTsModuleLoader(dependencies)(file);
 }
 const refs = load("src/lib/knowledgeReferences.ts", {
   "./sha256": load("src/lib/sha256.ts"),
@@ -21,11 +12,7 @@ const refs = load("src/lib/knowledgeReferences.ts", {
 const picker = load("src/lib/knowledgePicker.ts");
 const source = { kind: "source", kbId: "kb-1", sourceId: "source-1", sourceRevision: "rev-1", label: "项目约定" };
 const { prepareKnowledgeContext } = load("src/store/prepareKnowledgeContext.ts", { "../lib/knowledgeReferences": refs });
-const { runtimeV2ChatToolNames } = load("src/store/runtime/readOnlyPolicy.ts", {
-  "../../lib/networkRead": load("src/lib/networkRead.ts"),
-  "../../lib/runtimeEngineSelection": load("src/lib/runtimeEngineSelection.ts"),
-  "../../lib/runtime/workspaceReadPolicy": load("src/lib/runtime/workspaceReadPolicy.ts", { "../mainOperations": load("src/lib/mainOperations.ts") }),
-});
+const { runtimeV2ChatToolNames } = load("src/store/runtime/readOnlyPolicy.ts");
 
 test("message scope is explicit, versioned, copied and never falls back to enabled bases", () => {
   assert.deepEqual(refs.normalizeKnowledgeReferences(undefined), []);

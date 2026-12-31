@@ -612,3 +612,383 @@ test('checkpointPort emits pauseRequestId/pauseReasonCode/pauseKind and resumeRe
   assert.ok(resumeLog);
   assert.equal(resumeLog.data.resumeRequestId, 'req-q-1');
 });
+
+test('checkpointPort incremental append updates split header digest atomically, handles fallback/conflicts, and fences crash recovery', async () => {
+  const { mayHaveDispatched, uncertainEffects } = load('src/lib/runtime/effectDispatch.ts');
+  const run = {
+    sessionKey: turn.sessionKey,
+    sessionEpoch: turn.sessionEpoch,
+    turnId: turn.turnId,
+    runId: 'run-split-append',
+    parentRunId: null,
+    attemptId: 'attempt-split-append',
+  };
+
+  function createSplitDb() {
+    let storageRevision = 0;
+    const headers = new Map();
+    const eventsByTurn = new Map();
+    return {
+      get storageRevision() { return storageRevision; },
+      saveSnapshot(rawMap) {
+        storageRevision += 1;
+        for (const [turnId, entry] of Object.entries(rawMap)) {
+          const cloned = JSON.parse(JSON.stringify(entry));
+          const { events, revision, updatedAt, ...header } = cloned;
+          headers.set(turnId, { revision, updatedAt, header, eventCount: events.length });
+          eventsByTurn.set(turnId, events);
+        }
+        return storageRevision;
+      },
+      appendEvent({ turnId, expectedSessionRevision, expectedCheckpointRevision, event, aggregateDigest, owner }) {
+        if (expectedSessionRevision !== storageRevision) {
+          throw Object.assign(new Error('revision_conflict'), { code: 'revision_conflict' });
+        }
+        if (!aggregateDigest || !owner) {
+          return { fallbackRequired: true, storageRevision };
+        }
+        const row = headers.get(turnId);
+        if (!row) return { fallbackRequired: true, storageRevision };
+        if (JSON.stringify(row.header.owner) !== JSON.stringify(owner)) {
+          throw Object.assign(new Error('owner_mismatch'), { code: 'invalid_input' });
+        }
+        if (row.revision > expectedCheckpointRevision) {
+          throw Object.assign(new Error('revision_conflict'), { code: 'revision_conflict' });
+        }
+        if (row.eventCount !== expectedCheckpointRevision) {
+          return { fallbackRequired: true, storageRevision };
+        }
+        if (row.revision !== expectedCheckpointRevision) {
+          throw Object.assign(new Error('revision_conflict'), { code: 'revision_conflict' });
+        }
+        if (event.sequence !== row.eventCount) {
+          throw Object.assign(new Error('sequence_mismatch'), { code: 'invalid_input' });
+        }
+        const events = [...eventsByTurn.get(turnId), JSON.parse(JSON.stringify(event))];
+        eventsByTurn.set(turnId, events);
+        storageRevision += 1;
+        headers.set(turnId, {
+          revision: expectedCheckpointRevision + 1,
+          updatedAt: Math.max(row.updatedAt, event.at),
+          header: { ...row.header, aggregateDigest },
+          eventCount: events.length,
+        });
+        return {
+          fallbackRequired: false,
+          storageRevision,
+          checkpointRevision: expectedCheckpointRevision + 1,
+          checkpointUpdatedAt: Math.max(row.updatedAt, event.at),
+          updatedAtMs: event.at,
+        };
+      },
+      loadTurn(turnId) {
+        const row = headers.get(turnId);
+        if (!row) return null;
+        return JSON.parse(JSON.stringify({
+          ...row.header,
+          revision: row.revision,
+          updatedAt: row.updatedAt,
+          events: eventsByTurn.get(turnId),
+        }));
+      },
+    };
+  }
+
+  const db = createSplitDb();
+  const logs = [];
+  let state = {
+    runtimeV2Checkpoints: {},
+    sessionsByWorkspace: { '/fixture': [{ id: 1, storageRevision: 0, storageStatus: 'ok', recordingDisabled: false }] },
+    config: { sessionRecordingEnabled: true },
+  };
+  let seq = 0;
+  let toolExecutions = 0;
+  let crashAfterEffect = false;
+  let crashed = false;
+  let injectConflictOnce = false;
+
+  const makePort = () => createRuntimeV2CheckpointPort({
+    get: () => state,
+    set() {},
+    scopeKey: '/fixture',
+    sessionId: 1,
+    getSessionRevisionToken: () => state,
+    sanitizeTaskBlocksForPersist: blocks => blocks,
+    buildSessionRuntimeSnapshot: candidate =>
+      JSON.parse(JSON.stringify(runtime.serializeRuntimeV2CheckpointMap(candidate.runtimeV2Checkpoints, turn))),
+    persistSessionRecord: async (_scope, session) => {
+      if (crashed) throw new Error('simulated_post_effect_crash');
+      const nextRev = db.saveSnapshot(session.runtimeSnapshot);
+      return {
+        ...session,
+        storageRevision: nextRev,
+        storageStatus: 'ok',
+        recordingDisabled: false,
+      };
+    },
+    appendCheckpointEvent: async (_scope, _sessionId, payload) => {
+      if (crashed) throw new Error('simulated_post_effect_crash');
+      if (injectConflictOnce) {
+        injectConflictOnce = false;
+        throw Object.assign(new Error('revision_conflict'), { code: 'revision_conflict' });
+      }
+      return db.appendEvent(payload);
+    },
+    publishOwnerScopedRuntimeProjection: ({ projectedState, durableState }) => {
+      state = durableState || projectedState;
+      return { published: true };
+    },
+    logStoreEvent: (name, data) => logs.push({ name, data }),
+  });
+
+  const makeController = (snapshot, toolImpl) => new runtime.RuntimeV2Controller({
+    checkpoint: makePort(),
+    tool: {
+      execute: async input => {
+        toolExecutions += 1;
+        return toolImpl(input);
+      },
+    },
+    projection: { publish: async () => {} },
+    clockId: { now: () => 2_000 + seq, nextId: scope => `${scope}-${++seq}` },
+  }, snapshot);
+
+  // 1. Initial snapshot save, then single + consecutive append commits.
+  const ctrl = makeController(undefined, async ({ command }) => {
+    if (crashAfterEffect) throw new Error('crash_before_receipt');
+    return { type: 'tool.completed', run, idempotencyKey: command.idempotencyKey, status: 'succeeded', evidence: [] };
+  });
+  await ctrl.admit({ turn, run, initialPhase: 'acting', strategy: 'execute', objective: 'Append test', acceptanceCriteria: [], constraints: [] });
+  const revAfterAdmit = state.runtimeV2Checkpoints.turn.revision;
+  assert.equal(revAfterAdmit, 2);
+  assert.equal(logs.find(entry => entry.data.eventType === 'turn.admitted')?.data.persistMode, 'snapshot');
+  assert.equal(logs.find(entry => entry.data.eventType === 'run.started')?.data.persistMode, 'append');
+  assert.equal(runtime.normalizeRuntimeV2Checkpoint(db.loadTurn('turn'), turn)?.aggregateDigest, state.runtimeV2Checkpoints.turn.aggregateDigest);
+
+  // Buffered telemetry followed by a flushable command.scheduled forces snapshot fallback and preserves buffered event.
+  const port = makePort();
+  const baseForTelemetry = state.runtimeV2Checkpoints.turn;
+  const telemetryRes = await port.append({
+    owner: turn,
+    expectedRevision: baseForTelemetry.revision,
+    event: {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: baseForTelemetry.aggregate.nextSequence,
+      eventId: 'ev-live-buf',
+      at: baseForTelemetry.aggregate.updatedAt,
+      type: 'projection.published',
+      run,
+      audience: 'capsule_live',
+      projectionId: 'cap-1',
+      projection: { id: 'cap-1', audience: 'capsule_live', kind: 'live_action', dedupeKey: 'cap-1', markdown: 'working' },
+    },
+  });
+  assert.equal(telemetryRes.disposition, 'committed');
+  assert.equal(db.loadTurn('turn').events.some(e => e.projectionId === 'cap-1'), false, 'buffered projection must not flush to disk immediately');
+  assert.equal(logs.at(-1).data.eventType, 'run.started');
+
+  const effectCommand = {
+    kind: 'execute_tool',
+    phase: 'acting',
+    run,
+    idempotencyKey: 'append-write-1',
+    requiresDispatchCommit: true,
+    payload: {
+      toolName: 'write_file',
+      toolCallId: 'call-append-write-1',
+      target: 'src/a.ts',
+      arguments: { path: 'src/a.ts', content: 'export const a = 1;\n' },
+    },
+  };
+  const ctrlAfterBuffer = makeController(state.runtimeV2Checkpoints.turn, async ({ command }) => {
+    if (crashAfterEffect) {
+      crashed = true;
+      throw new Error('crash_before_receipt');
+    }
+    return { type: 'tool.completed', run, idempotencyKey: command.idempotencyKey, status: 'succeeded', evidence: [] };
+  });
+  await ctrlAfterBuffer.schedule(effectCommand);
+  // Buffered event caused db.eventCount != expectedCheckpointRevision -> fell back to snapshot and kept cap-1.
+  assert.equal(logs.at(-1).data.persistMode, 'snapshot');
+  const afterSchedule = runtime.normalizeRuntimeV2Checkpoint(db.loadTurn('turn'), turn);
+  assert.ok(afterSchedule);
+  assert.ok(afterSchedule.events.some(e => e.projectionId === 'cap-1'));
+
+  // Next durable commit uses persistMode: "append" (dispatchCommandKey fence!).
+  crashAfterEffect = true;
+  await assert.rejects(ctrlAfterBuffer.resumeScheduled(), /checkpoint_persist_failed|crash_before_receipt/);
+  crashed = false;
+  crashAfterEffect = false;
+  assert.equal(toolExecutions, 1);
+  const fenceCommit = logs.find(entry => entry.name === 'runtime_v2_ledger_committed' && entry.data.dispatchCommandKey === 'append-write-1');
+  assert.ok(fenceCommit);
+  assert.equal(fenceCommit.data.persistMode, 'append');
+
+  // Cold reload right after append-committed dispatch fence succeeds with NO aggregate_digest_mismatch and blocks replay!
+  const reloadedRaw = db.loadTurn('turn');
+  const reloaded = runtime.normalizeRuntimeV2Checkpoint(reloadedRaw, turn);
+  assert.ok(reloaded, 'append-committed dispatch fence must pass cold replay validation');
+  assert.equal(mayHaveDispatched(reloaded.aggregate, effectCommand), true);
+  state = {
+    runtimeV2Checkpoints: { turn: reloaded },
+    sessionsByWorkspace: { '/fixture': [{ id: 1, storageRevision: db.storageRevision, storageStatus: 'ok', recordingDisabled: false }] },
+    config: { sessionRecordingEnabled: true },
+  };
+  const recovered = makeController(reloaded, async () => {
+    throw new Error('must not replay side effect after append-committed fence');
+  });
+  assert.equal(await recovered.resumeScheduled(), true);
+  assert.equal(toolExecutions, 1);
+  assert.equal(uncertainEffects(recovered.snapshot().aggregate).length, 1);
+
+  // Consecutive direct appends succeed and keep digest valid.
+  const consecutivePort = makePort();
+  for (let i = 0; i < 2; i += 1) {
+    const cur = state.runtimeV2Checkpoints.turn;
+    const res = await consecutivePort.append({
+      owner: turn,
+      expectedRevision: cur.revision,
+      event: {
+        schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+        sequence: cur.aggregate.nextSequence,
+        eventId: `ev-obs-${i}`,
+        at: 2_500 + i,
+        type: 'observation.recorded',
+        run,
+        evidence: { id: `obs-${i}`, kind: 'tool', target: `f-${i}.ts`, version: null },
+        modelContent: `ok-${i}`,
+      },
+    });
+    assert.equal(res.disposition, 'committed');
+    assert.equal(logs.at(-1).data.persistMode, 'append');
+  }
+  assert.equal(runtime.normalizeRuntimeV2Checkpoint(db.loadTurn('turn'), turn)?.aggregateDigest, state.runtimeV2Checkpoints.turn.aggregateDigest);
+
+  // Wrong owner and corrupted sequence are rejected without mutating DB.
+  const snapBeforeReject = db.loadTurn('turn');
+  assert.throws(() => db.appendEvent({
+    turnId: 'turn',
+    expectedSessionRevision: db.storageRevision,
+    expectedCheckpointRevision: snapBeforeReject.revision,
+    event: { eventId: 'bad-owner', sequence: snapBeforeReject.events.length, at: 3_000, type: 'x' },
+    aggregateDigest: 'runtime-v2-aggregate-sha256-bad',
+    owner: { ...turn, sessionEpoch: 'other-epoch' },
+  }), { code: 'invalid_input' });
+  assert.throws(() => db.appendEvent({
+    turnId: 'turn',
+    expectedSessionRevision: db.storageRevision,
+    expectedCheckpointRevision: snapBeforeReject.revision,
+    event: { eventId: 'bad-seq', sequence: 999, at: 3_000, type: 'x' },
+    aggregateDigest: 'runtime-v2-aggregate-sha256-bad',
+    owner: turn,
+  }), { code: 'invalid_input' });
+  assert.deepEqual(db.loadTurn('turn'), snapBeforeReject);
+
+  // Revision conflict fails closed cleanly.
+  injectConflictOnce = true;
+  const curBeforeConflict = state.runtimeV2Checkpoints.turn;
+  await assert.rejects(
+    consecutivePort.append({
+      owner: turn,
+      expectedRevision: curBeforeConflict.revision,
+      event: {
+        schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+        sequence: curBeforeConflict.aggregate.nextSequence,
+        eventId: 'ev-conflict',
+        at: 3_100,
+        type: 'observation.recorded',
+        run,
+        evidence: { id: 'obs-c', kind: 'tool', target: 'c.ts', version: null },
+        modelContent: 'conflict',
+      },
+    }),
+    error => error.code === 'RUNTIME_V2_CHECKPOINT_WRITE_BOUNDARY' && error.reasonCode === 'checkpoint_persist_failed',
+  );
+  assert.deepEqual(db.loadTurn('turn'), snapBeforeReject);
+});
+
+test('legacy stale-append digest mismatch is diagnosed read-only and recovers only the verified prefix', () => {
+  const run = {
+    sessionKey: turn.sessionKey,
+    sessionEpoch: turn.sessionEpoch,
+    turnId: turn.turnId,
+    runId: 'run-legacy-stale',
+    parentRunId: null,
+    attemptId: 'attempt-legacy-stale',
+  };
+  let agg = runtime.transition(null, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: 'turn.admitted',
+    sequence: 0,
+    eventId: 'admitted',
+    at: 1,
+    turn,
+    strategy: 'execute',
+    objective: 'Old stale append test',
+    acceptanceCriteria: [],
+    constraints: [],
+  });
+  const cp1 = runtime.createRuntimeV2Checkpoint({ aggregate: agg, revision: 1, updatedAt: agg.updatedAt });
+  agg = runtime.transition(agg, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: 'run.started',
+    sequence: 1,
+    eventId: 'started',
+    at: 2,
+    run,
+    phase: 'acting',
+  });
+  agg = runtime.transition(agg, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: 'command.scheduled',
+    sequence: 2,
+    eventId: 'sched',
+    at: 3,
+    run,
+    command: {
+      kind: 'execute_tool',
+      phase: 'acting',
+      run,
+      idempotencyKey: 'cmd-1',
+      payload: { toolName: 'write_file', toolCallId: 'c1', arguments: { path: 'a.ts' } },
+    },
+  });
+  const cp3 = runtime.createRuntimeV2Checkpoint({ aggregate: agg, revision: 3, updatedAt: agg.updatedAt });
+  const staleRaw = JSON.parse(JSON.stringify(runtime.serializeRuntimeV2CheckpointMap({ turn: cp3 }, turn).turn));
+  staleRaw.aggregateDigest = cp1.aggregateDigest;
+  const originalSnapshot = structuredClone(staleRaw);
+
+  // Strict normalization MUST continue to reject the mismatched row.
+  const rejected = [];
+  assert.equal(runtime.normalizeRuntimeV2Checkpoint(staleRaw, turn, d => rejected.push(d.code)), null);
+  assert.deepEqual(rejected, ['aggregate_digest_mismatch']);
+
+  const diagnosis = runtime.diagnoseRuntimeV2CheckpointDigestMismatch(staleRaw, turn);
+  assert.equal(diagnosis.kind, 'stale_append_digest_candidate');
+  assert.equal(diagnosis.verifiedPrefixLength, 1);
+  assert.equal(diagnosis.unverifiedTailLength, 2);
+  assert.equal(diagnosis.unverifiedTailHasEffects, true);
+  assert.deepEqual(staleRaw, originalSnapshot, 'diagnostic must preserve raw evidence untouched');
+
+  const recovered = runtime.recoverVerifiedRuntimeV2CheckpointPrefix(staleRaw, turn);
+  assert.ok(recovered);
+  assert.equal(recovered.verifiedPrefixCheckpoint.revision, 1);
+  assert.equal(recovered.verifiedPrefixCheckpoint.aggregateDigest, cp1.aggregateDigest);
+  assert.equal(recovered.unverifiedTailEvents.length, 2);
+  assert.equal(recovered.unverifiedTailHasEffects, true);
+  assert.deepEqual(recovered.preservedOriginalRaw, originalSnapshot);
+
+  // Tampered prefix event, missing event, or wrong owner MUST NOT be classified as a stale-append candidate.
+  const tamperedPrefix = structuredClone(staleRaw);
+  tamperedPrefix.events[0].objective = 'tampered';
+  assert.equal(runtime.diagnoseRuntimeV2CheckpointDigestMismatch(tamperedPrefix, turn).kind, 'digest_mismatch_unmatched');
+  assert.equal(runtime.recoverVerifiedRuntimeV2CheckpointPrefix(tamperedPrefix, turn), null);
+
+  const missingEvent = structuredClone(staleRaw);
+  missingEvent.events.splice(1, 1);
+  assert.equal(runtime.diagnoseRuntimeV2CheckpointDigestMismatch(missingEvent, turn).kind, 'invalid');
+
+  const wrongOwner = runtime.diagnoseRuntimeV2CheckpointDigestMismatch(staleRaw, { ...turn, sessionEpoch: 'other' });
+  assert.equal(wrongOwner.kind, 'invalid');
+  assert.equal(wrongOwner.reasonCode, 'owner_mismatch');
+});

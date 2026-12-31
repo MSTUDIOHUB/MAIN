@@ -59,6 +59,8 @@ export interface Skill {
 }
 
 export interface LocalConfig {
+  /** Local image weights used only by opted-in skills. */
+  imageModel?: string;
   provider: string;
   endpoint: string;
   model: string;

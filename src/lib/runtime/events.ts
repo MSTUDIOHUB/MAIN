@@ -40,6 +40,14 @@ export interface RuntimeV2EventBase {
   readonly at: number;
 }
 
+export interface RuntimeV2SkillLoadReceipt {
+  readonly skillId: string;
+  readonly hasExecutableScripts: boolean;
+  readonly executionAccess: "workspace" | "full_access" | "none";
+  /** For comparing paths in the ledger only. Never grants native file access. */
+  readonly globalChatRoot?: string;
+}
+
 export type RuntimeV2Event =
   | (RuntimeV2EventBase & {
       readonly type: "run.wait_started" | "run.wait_ended";
@@ -162,6 +170,8 @@ export type RuntimeV2Event =
       readonly diagnostic?: import("../commandDiagnostics").CommandDiagnostic;
       /** Native content versions before/after the authorized foreground command. */
       readonly commandArtifact?: { readonly path: string; readonly previousVersion: string; readonly version: string };
+      /** Previously delivered files whose versions could no longer be confirmed after execution. */
+      readonly unconfirmedArtifactTargets?: readonly string[];
       readonly commandObservation?: import("./commandObservation").CommandObservation;
       readonly isolatedTest?: import("../isolatedTest").IsolatedTestReceipt;
       readonly executionContractReceipt?: import("./executionContract").RuntimeV2ExecutionContractReceipt;
@@ -173,6 +183,7 @@ export type RuntimeV2Event =
       readonly status: "succeeded" | "failed" | "blocked";
       readonly effectKind?: RuntimeV2ToolEffectKind;
       readonly operationName?: string;
+      readonly skillLoad?: RuntimeV2SkillLoadReceipt;
       readonly mainOperation?: import("../mainOperations").MainOperationReceipt;
       readonly sessionResults?: readonly import("../mainOperations").MainResultReceipt[];
       /** A live request for user input never settles the delegated run. */
@@ -226,6 +237,8 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "validation.completed";
+      /** A validator can change files even when its assertions pass. */
+      readonly unconfirmedArtifactTargets?: readonly string[];
       readonly systemPermissionWaitMs?: number;
       readonly commandScope?: import("../validationContract").CommandValidationScope;
       /** Observable facts from the successful validator. No image bytes or inferred verdicts. */

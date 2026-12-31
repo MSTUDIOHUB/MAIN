@@ -31,6 +31,13 @@ test.beforeEach(async ({ page }) => {
     };
     internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
+      if (cmd === "list_local_image_models") {
+        return [
+          { name: "illustrator", path: "/weights/illustrator", complete: Boolean((window as any).__IMAGE_READY__) },
+          { name: "painter", path: "/weights/painter", complete: true },
+        ];
+      }
+      if (cmd === "plugin:dialog|open") return "/weights/painter";
       if (cmd === "get_system_memory") {
         return { total_gb: 32, available_gb: 24 };
       }
@@ -229,6 +236,32 @@ test("cloud settings hides sampling params and keeps advanced compatibility coll
   await expect(page.getByText("Additional Headers (JSON)")).toBeVisible();
 });
 
+test("local image model selection is independent and checks the download again on refresh", async ({ page }) => {
+  await page.goto("/?e2eScenario=cloud-settings-model-select");
+  const local = page.getByTestId("settings-tab-local");
+  await local.click();
+  const chat = page.getByTestId("local-model-select");
+  await expect(chat).not.toHaveValue("");
+  const original = await chat.inputValue();
+  const images = page.getByTestId("local-image-model-select");
+  await expect(images).toHaveValue("");
+  await images.selectOption("/weights/illustrator");
+  await expect(page.getByText(/文件未齐，已保留选择|Selection saved. Rescan/)).toBeVisible();
+  await expect(chat).toHaveValue(original);
+  await page.evaluate(() => { (window as any).__IMAGE_READY__ = true; });
+  await page.getByRole("button", { name: /重新扫描图片模型|Rescan image models/ }).click();
+  await expect(images.locator("option:checked")).toHaveText("illustrator");
+  await page.getByRole("button", { name: /选择图片模型目录|Choose image model folder/ }).click();
+  await expect(images).toHaveValue("/weights/painter");
+  await page.getByTestId("settings-tab-cloud").click();
+  await local.click();
+  await expect(images).toHaveValue("/weights/painter");
+  await expect(chat).toHaveValue(original);
+  await images.selectOption("");
+  await expect(images).toHaveValue("");
+  await expect(chat).toHaveValue(original);
+});
+
 test("local settings resets endpoint/model and provider-neutral auto protocol on provider switch", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-settings-model-select");
 
@@ -275,7 +308,7 @@ test("local settings resets endpoint/model and provider-neutral auto protocol on
   await expect(firstResponse).toHaveCount(0);
 });
 
-test("local reasoning preview is independent from opt-in oMLX effort fallback", async ({ page }) => {
+test("local reasoning preview is independent from default-on oMLX effort fallback", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-settings-model-select");
   await page.getByTestId("settings-tab-local").click();
   const provider = page.getByTestId("local-provider-select");
@@ -285,18 +318,56 @@ test("local reasoning preview is independent from opt-in oMLX effort fallback", 
   const fallback = page.getByTestId("local-effort-fallback");
   await expect(details).toHaveAttribute("aria-checked", "false");
   await details.click();
+  await expect(details).toHaveAttribute("aria-checked", "true");
   await page.getByTestId("local-advanced-compatibility").locator("summary").click();
   await expect(recovery).toHaveAttribute("aria-checked", "true");
-  await expect(fallback).toHaveAttribute("aria-checked", "false");
+  await expect(fallback).toBeEnabled();
+  await expect(fallback).toHaveAttribute("aria-checked", "true");
   await recovery.click();
+  await expect(recovery).toHaveAttribute("aria-checked", "false");
   await expect(fallback).toBeDisabled();
   await recovery.click();
+  await expect(recovery).toHaveAttribute("aria-checked", "true");
+  await expect(fallback).toBeEnabled();
+  await expect(fallback).toHaveAttribute("aria-checked", "true");
+  await fallback.click();
+  await expect(fallback).toHaveAttribute("aria-checked", "false");
   await fallback.click();
   await expect(fallback).toHaveAttribute("aria-checked", "true");
   await provider.selectOption("LM Studio");
   await expect(recovery).toHaveCount(0);
   await expect(fallback).toHaveCount(0);
   await expect(details).toHaveAttribute("aria-checked", "true");
+});
+
+test("local reasoning preview preserves persisted opt-out oMLX effort fallback", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.localStorage.setItem(
+      "local-agent-ide",
+      JSON.stringify({
+        state: {
+          config: {
+            adaptiveReasoningRecovery: false,
+            allowReasoningEffortFallback: false,
+          },
+        },
+        version: 0,
+      }),
+    );
+  });
+  await page.goto("/?e2eScenario=cloud-settings-model-select");
+  await page.getByTestId("settings-tab-local").click();
+  await page.getByTestId("local-provider-select").selectOption("OMLX");
+  await page.getByTestId("local-advanced-compatibility").locator("summary").click();
+  const recovery = page.getByTestId("local-adaptive-recovery");
+  const fallback = page.getByTestId("local-effort-fallback");
+  await expect(recovery).toHaveAttribute("aria-checked", "false");
+  await expect(fallback).toBeDisabled();
+  await expect(fallback).toHaveAttribute("aria-checked", "false");
+  await recovery.click();
+  await expect(recovery).toHaveAttribute("aria-checked", "true");
+  await expect(fallback).toBeEnabled();
+  await expect(fallback).toHaveAttribute("aria-checked", "false");
 });
 
 test("local settings omits duplicate reasoning controls and resets reasoning on provider switch", async ({ page }) => {

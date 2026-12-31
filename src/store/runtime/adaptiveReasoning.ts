@@ -198,6 +198,48 @@ export function deriveRuntimeV2ReasoningOnlyTimeoutMs(input: {
   return derived;
 }
 
+export function resolveLocalBufferedToolTimeouts(input: {
+  readonly reasoningOnlyTimeoutMs?: number;
+  readonly observedDecodeTokensPerSec?: number | null;
+  readonly activeLaneRequests?: number;
+  readonly isSubagent?: boolean;
+  readonly remainingDeadlineMs?: number;
+}): { readonly bufferedToolTimeoutMs: number; readonly bufferedToolSilenceTimeoutMs: number } {
+  const targetToolTokens = input.isSubagent ? 4_096 : 6_144;
+  const minSilenceMs = input.isSubagent ? 35_000 : 45_000;
+  const maxSilenceMs = input.isSubagent ? 120_000 : 150_000;
+  const tokPerSec =
+    typeof input.observedDecodeTokensPerSec === "number" &&
+    Number.isFinite(input.observedDecodeTokensPerSec) &&
+    input.observedDecodeTokensPerSec > 0
+      ? input.observedDecodeTokensPerSec
+      : 60;
+  const laneDivisor =
+    typeof input.activeLaneRequests === "number" &&
+    Number.isFinite(input.activeLaneRequests) &&
+    input.activeLaneRequests > 1
+      ? Math.min(4, input.activeLaneRequests)
+      : 1;
+  const rawSilenceMs = Math.round((targetToolTokens / Math.max(1, tokPerSec / laneDivisor)) * 1_000);
+  let bufferedToolSilenceTimeoutMs = Math.max(minSilenceMs, Math.min(maxSilenceMs, rawSilenceMs));
+  const baseReasoningMs =
+    typeof input.reasoningOnlyTimeoutMs === "number" &&
+    Number.isFinite(input.reasoningOnlyTimeoutMs) &&
+    input.reasoningOnlyTimeoutMs > 0
+      ? input.reasoningOnlyTimeoutMs
+      : RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS;
+  let bufferedToolTimeoutMs = Math.min(600_000, Math.round(baseReasoningMs + bufferedToolSilenceTimeoutMs));
+  if (
+    typeof input.remainingDeadlineMs === "number" &&
+    Number.isFinite(input.remainingDeadlineMs) &&
+    input.remainingDeadlineMs > 0
+  ) {
+    bufferedToolTimeoutMs = Math.max(1, Math.min(bufferedToolTimeoutMs, Math.floor(input.remainingDeadlineMs)));
+    bufferedToolSilenceTimeoutMs = Math.max(1, Math.min(bufferedToolSilenceTimeoutMs, bufferedToolTimeoutMs));
+  }
+  return { bufferedToolTimeoutMs, bufferedToolSilenceTimeoutMs };
+}
+
 /** One adaptive decision can include a second private decode. Reserve the
  * tail of the ordinary allowance even without a separate lifecycle deadline.
  * The timer resamples lane contention during the first pass. Freeze its last

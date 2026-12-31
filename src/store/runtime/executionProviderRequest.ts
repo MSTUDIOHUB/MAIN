@@ -6,22 +6,16 @@ import {
   type RuntimeV2ProviderRequestResult,
 } from "./executionProviderRequestLifecycle";
 import { RuntimeV2InputRebuild } from "./executionInputRecovery";
-import { immediateShellCorrection } from "./executionRecoveryContext";
 import { canSuggestManagedBrowser } from "./executionAuthorizationContext";
 import { executionReadPressure } from "../../lib/runtime/executionReadPressure";
-import { executionDeliveryProgress } from "../../lib/runtime/executionDeliveryProgress";
-import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { hasExplicitExecutableSkill } from "../../lib/agentSkills";
 import {
-  adaptiveReasoningPolicy,
-  createReasoningOnlyBudget,
-  isLowerLocalReasoningEffort,
-  isOmlxReasoningProvider,
-  resolveLocalThinkingBudgetTokens,
-  stepDownLocalReasoningEffort,
-  stepUpLocalReasoningEffort,
-} from "./adaptiveReasoning";
-import { claimReasoningRecovery, reasoningRepetitionScope } from "./executionReasoningRepetition";
+  createRuntimeV2LaneReasoningBudget,
+  resolveRuntimeV2LocalStreamTuning,
+  resolveRuntimeV2ProviderReasoningSetup,
+  runRuntimeV2ReasoningRecoveryIfNeeded,
+} from "./executionProviderAdaptiveReasoning";
+import { resolveArtifactTurnSurface } from "./readOnlyPolicy";
 import { explicitProviderInputOverflow } from "../../lib/providerRequestFailure";
 import { isRuntimeContextBudgetExceededError, RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
 import { reclassifyMemoryConstrainedBudgetError } from "../../lib/runtimeContextBudget";
@@ -44,7 +38,7 @@ import {
   projectOmlxOutboundMessages,
 } from "../../lib/omlxOutboundCacheCompatibility";
 import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
-import { acquireModelLane, getModelLaneActiveRequestCount } from "../../lib/modelLaneCoordinator";
+import { acquireModelLane } from "../../lib/modelLaneCoordinator";
 import {
   buildCompactRuntimeV2ConcludeConversation,
   buildRuntimeV2ConcludeReceiptMessage,
@@ -58,7 +52,6 @@ import { runtimeV2VerificationObstacleHandoffReady } from "./executionVerificati
 import {
   RuntimeV2ProviderSetupError,
   type RuntimeV2NormalizedProviderResult,
-  type RuntimeV2ProviderRecoveryPressure,
 } from "../../lib/runtime";
 import {
   aggregateForCurrentTurn,
@@ -82,20 +75,10 @@ import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractAdvance } from "./executionContractAdvance";
 import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 import {
-  RUNTIME_V2_EXECUTION_ACTIONLESS_CHAR_LIMIT,
-  RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT,
-  RUNTIME_V2_EXECUTION_REQUIRED_ACTIONLESS_CHAR_LIMIT,
-  beginRuntimeV2ActionReasoningScope,
   buildRuntimeV2ConcludePrompt,
   canRuntimeV2RequestConcludeWithProse,
   recordRuntimeV2ReasoningSample,
-  stalledReasoningCharLimit,
   providerMessageChars,
-  runtimeV2ExecutionEffectiveToolChoice,
-  runtimeV2ExecutionProviderOutputTokenLimit,
-  runtimeV2ExecutionReasoningRequest,
-  runtimeV2RecoveryRequiresStructuredAction,
-  shouldRetryRuntimeV2WithoutReasoning,
 } from "./executionProviderRequestPolicy";
 import {
   createRuntimeV2RetryMessageRebuilder,
@@ -104,7 +87,6 @@ import {
 import { processExecutionProviderResponse, recordObservedDecodeThroughput } from "./executionProviderResponse";
 import { createRuntimeV2ExecuteRequestAssembler, directDecisionTargets } from "./executionProviderRequestContext";
 import { createExecuteHistoryCompactionState } from "./executionProviderDecisionView";
-import { isPrivateReasoningTruncation, runRuntimeV2ReasoningTruncationRetry } from "./executionProviderReasoningRetry";
 import { buildRuntimeV2ContextPreparedEvent, logRuntimeV2NormalizedShape, resolveRuntimeV2ConcludeWireTools } from "./executionProviderRequestTelemetry";
 
 export * from "./executionProviderRequestPolicy";
@@ -219,106 +201,73 @@ async function performRuntimeV2ProviderRequest(
       (compilerHandoffStatus(aggregate, true)?.delivered || runtimeV2VerificationObstacleHandoffReady(aggregate)) &&
         !projectFiniteValidationCommands(input.ports, aggregate).length));
   const canReportValidation = executing && (canConcludeWithProse || canReportPartial);
-  const recovery = adaptiveReasoningPolicy(state.config, settings);
-  const allowEffortFallback = state.config.allowReasoningEffortFallback !== false;
-  const truncationRecoveryOccurrence = recoveryPressure?.reason === "output_truncated"
-    ? Math.max(1, Number(recoveryPressure.occurrence) || 1)
-    : 0;
-  const runAdaptiveEffort =
-    recovery.enabled &&
-    recovery.manual &&
-    allowEffortFallback &&
-    input.live.adaptiveLocalReasoningEffort &&
-    isLowerLocalReasoningEffort(input.live.adaptiveLocalReasoningEffort, recovery.effort)
-      ? input.live.adaptiveLocalReasoningEffort
-      : undefined;
-  const steppedRecoveryEffort = truncationRecoveryOccurrence > 0 && recovery.enabled && recovery.manual
-    ? stepDownLocalReasoningEffort(runAdaptiveEffort ?? recovery.effort, truncationRecoveryOccurrence)
-    : undefined;
-  const recoveryEffort = steppedRecoveryEffort && runAdaptiveEffort
-    ? isLowerLocalReasoningEffort(steppedRecoveryEffort, runAdaptiveEffort) ? steppedRecoveryEffort : runAdaptiveEffort
-    : steppedRecoveryEffort ?? runAdaptiveEffort;
-  const delivery = executing && !readOnly && aggregate?.run?.identity &&
-    isSameCanonicalRunIdentity(aggregate.run.identity, input.command.run) ? executionDeliveryProgress(aggregate) : null;
-  const repetitionScope = delivery
-    ? reasoningRepetitionScope(input.live, input.command.run, delivery.boundarySequence) : undefined;
-  const { guardReasoningOnly, reasoningActionScope, reuseReasoningFallback, measureActionCost } = beginRuntimeV2ActionReasoningScope({
-    live: input.live, aggregate, run: input.command.run, mode: requestMode, approvalKey: approvedPlan?.approvalKey,
-    directPhase: executing && !canReportValidation && !readOnly ? input.command.phase : undefined,
-    guidanceSequence: aggregate?.events.reduce((latest, e) => e.type === "guidance.admitted" ? e.sequence : latest, 0),
-    compilerKey: compilerRecoveryScope, settings, textEnvelope: input.textEnvelope,
-    eligible: input.tools.length > 0 && recovery.enabled,
-  });
-  // A repeated held reply needs a different decision. Preserve the full
-  // output budget for large actions, and leave normal prose recovery alone.
-  const forceStructuredAction = !readOnly && !canReportValidation && (
-    trailingRepetitionFeedback ||
-    !!actionWindow ||
-    (executing && recoveryPressure?.repeatedWithheldReply === true) ||
-    runtimeV2RecoveryRequiresStructuredAction(
-      recoveryPressure as RuntimeV2ProviderRecoveryPressure | null,
-    ));
   const recoveryStage = String(recoveryPressure?.stage || "").trim();
-  const structuredActionRequired = forceStructuredAction || !readOnly && !canReportValidation && (
-    executionContractAdvance.required || validationCorrection.active || validationCorrection.validationCommandUnavailable
-  );
-  const effectiveToolChoice = runtimeV2ExecutionEffectiveToolChoice({
-    requested: input.toolChoice,
-    tools: providerTools,
-    textEnvelope: input.textEnvelope,
+  const {
+    recovery,
+    allowEffortFallback,
+    truncationRecoveryOccurrence,
+    runAdaptiveEffort,
+    delivery,
+    repetitionScope,
+    guardReasoningOnly,
+    reasoningActionScope,
+    reuseReasoningFallback,
+    measureActionCost,
     forceStructuredAction,
-  });
-  const actionOnlyCharLimit =
-    (requestMode === "execute" || requestMode === "validate") && !canConcludeWithProse
-      ? structuredActionRequired
-        ? RUNTIME_V2_EXECUTION_REQUIRED_ACTIONLESS_CHAR_LIMIT
-        : RUNTIME_V2_EXECUTION_ACTIONLESS_CHAR_LIMIT
-      : undefined;
-  const derivedReasoningRequest = runtimeV2ExecutionReasoningRequest({
-    configured: settings.reasoningRequest,
-    providerSupportsReasoningToggle:
-      adapterCapabilities.reasoningToggle,
     structuredActionRequired,
+    effectiveToolChoice,
+    actionOnlyCharLimit,
+    shellCorrection,
+    reasoningRequest,
+    maxOutputTokens,
+    reasoningOnlyCharLimit,
+    requestSettings,
+  } = resolveRuntimeV2ProviderReasoningSetup({
+    config: state.config,
+    settings,
+    providerSupportsReasoningToggle: adapterCapabilities.reasoningToggle,
+    live: input.live,
+    aggregate,
+    command: input.command,
+    requestMode,
+    readOnly,
+    executing,
+    canConcludeWithProse,
+    canReportValidation,
+    trailingRepetitionFeedback,
     recoveringFromRejectedAction,
+    recoveryPressure,
     recoveryStage,
-    actionWindow,
-  });
-  // A parser rejection already has an exact correction. Use the adapter's
-  // direct response for this decision only, without changing prior history,
-  // the user's reasoning preference, or the next action's reasoning scope.
-  const shellCorrection = guardReasoningOnly && settings.localReasoningMode === "auto" &&
-    derivedReasoningRequest === "auto" && !reuseReasoningFallback && !canReportValidation &&
-    !readOnly && !compilerDecision && !validationCorrection.active && toolNames.has("run_command")
-      ? immediateShellCorrection(aggregate, input.command) : undefined;
-  const reasoningRequest = reuseReasoningFallback || shellCorrection ? "off" : derivedReasoningRequest;
-  const maxOutputTokens = rebuild?.outputTokens ?? runtimeV2ExecutionProviderOutputTokenLimit(
-    input.command,
-    input.textEnvelope,
+    executionContractAdvanceRequired: executionContractAdvance.required,
+    validationCorrectionActive: validationCorrection.active,
+    validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
+    compilerDecisionActive: Boolean(compilerDecision),
+    compilerRecoveryScope,
+    approvedPlanApprovalKey: approvedPlan?.approvalKey,
+    hasRunCommandTool: toolNames.has("run_command"),
+    providerTools,
+    toolChoice: input.toolChoice,
+    textEnvelope: input.textEnvelope,
     budget,
-    input.live.latestProviderActionWindow,
-    { reasoningActive: reasoningRequest !== "off" },
-  );
-  const reasoningOnlyCharLimit = structuredActionRequired ? RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT
-    : stalledReasoningCharLimit(recoveryPressure as RuntimeV2ProviderRecoveryPressure | null, maxOutputTokens,
-        guardReasoningOnly && !recovery.manual && executing && !canReportValidation && !readOnly && reasoningRequest !== "off");
-  const requestSettings = reasoningRequest === settings.reasoningRequest && !recoveryEffort
-    ? settings
-    : {
-        ...settings,
-        reasoningRequest,
-        ...(recoveryEffort ? { localReasoningEffort: recoveryEffort } : {}),
-        preserveAssistantReasoning:
-          reasoningRequest === settings.reasoningRequest || shellCorrection || measureActionCost
-            ? settings.preserveAssistantReasoning
-            : false,
-      };
+    rebuildOutputTokens: rebuild?.outputTokens,
+  });
   const omitMaxTokens = !budget && !isLocalProfile(requestSettings);
+  const artifactSurface = resolveArtifactTurnSurface({
+    aggregate,
+    liveMessages: input.live.messages,
+    skillCatalog: input.ports.context.skillCatalog,
+    hasExecutionAccess: Boolean(input.ports.context.runWorkspace?.trim() || runtimeV2FullAccess(input.ports, input.command)),
+  });
+  const priorPartialLengthTruncation = input.live.lastPartialLengthTruncation ?? null;
   const decisionContextBase = {
     managedBrowserAvailable: executing && !readOnly && !approvedPlan && !executionContract &&
       (toolNames.has("browser_evaluate") || toolNames.has("tool_search")) && canSuggestManagedBrowser(input.ports),
     fullAccess: runtimeV2FullAccess(input.ports, input.command),
     globalChatRoot: input.ports.context.globalChatRoot,
     hasExplicitScriptSkill: hasExplicitExecutableSkill(input.ports.context.skillCatalog),
+    hasLoadedScriptSkill: artifactSurface.hasLoadedScriptSkill,
+    escapedArtifactViaScriptSkill: artifactSurface.escapedViaScriptSkill,
+    priorPartialLengthTruncation,
     aggregate,
     preferredValidation,
     hasBaselineTopology: Boolean(input.ports.context.projectBaselineContext?.topology.length),
@@ -516,21 +465,40 @@ async function performRuntimeV2ProviderRequest(
     settings.localReasoningMode !== "on";
   // Measure lane contention again after acquiring a slot. Queue time is
   // neither provider latency nor evidence of a private reasoning stall.
-  const budgetForLane = (queued: boolean, deadline: () => number | undefined, retry = false,
-    effort = requestSettings.localReasoningEffort ?? recovery.effort, recoveryLimitMs?: number) =>
-    guardReasoningOnly && reasoningRequest !== "off" ? createReasoningOnlyBudget(() => ({
-      readPressure: measureActionCost || recovery.manual ? repeatedReads : null,
-      deliveryModelMs: delivery?.modelMs,
-      isLocal: isLocalProfile(requestSettings),
-      effort, reserveRetry: (recovery.manual || preserveReasoningOnRepairTimeout) && !retry,
-      ...(truncationRecoveryOccurrence > 0 ? { truncationRecoveryOccurrence } : {}),
-      activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config) + Number(queued)),
-      estimatedInputTokens, contextLimit: budget?.contextLimit,
-      outputBudgetTokens: budget?.outputBudget ? maxOutputTokens : undefined,
-      observedDecodeTokensPerSec: input.live.observedLocalDecodeTokensPerSec,
-      remainingDeadlineMs: deadline(),
-    }), recoveryLimitMs) : undefined;
+  const budgetForLane = createRuntimeV2LaneReasoningBudget({
+    config: state.config,
+    requestSettings,
+    guardReasoningOnly,
+    reasoningRequest,
+    measureActionCost,
+    recoveryManual: recovery.manual,
+    recoveryEffort: recovery.effort,
+    preserveReasoningOnRepairTimeout,
+    repeatedReads,
+    deliveryModelMs: delivery?.modelMs,
+    truncationRecoveryOccurrence,
+    estimatedInputTokens,
+    budget,
+    maxOutputTokens,
+    observedDecodeTokensPerSec: input.live.observedLocalDecodeTokensPerSec,
+  });
   const preAcquireReasoningOnlyTimeoutMs = budgetForLane(true, () => input.timeoutMs)?.options.reasoningOnlyTimeoutMs;
+  const {
+    thinkingBudgetTokens: preAcquireThinkingBudgetTokens,
+    bufferedToolTimeouts: preAcquireBufferedToolTimeouts,
+  } = resolveRuntimeV2LocalStreamTuning({
+    config: state.config,
+    requestSettings,
+    guardReasoningOnly,
+    reasoningRequest,
+    recoveryEffort: recovery.effort,
+    wireToolsCount: wireTools.length,
+    maxOutputTokens,
+    reasoningOnlyTimeoutMs: preAcquireReasoningOnlyTimeoutMs,
+    observedDecodeTokensPerSec: input.live.observedLocalDecodeTokensPerSec,
+    remainingDeadlineMs: input.timeoutMs,
+    activeLaneOffset: 1,
+  });
   if (rebuild) {
     rebuild.verify(canonicalDecisionConversation, standardConversation, requestSettings, estimatedInputTokens, approximateMessageChars);
     input.ports.logStoreEvent("runtime_v2_provider_input_rebuilt", {
@@ -551,7 +519,11 @@ async function performRuntimeV2ProviderRequest(
       executionContract, executionContractAdvance, validationCorrection,
       structuredActionRequired, forceStructuredAction, actionOnlyCharLimit,
       maxOutputTokens, inputBudget, estimatedInputTokens, requestSettings, settings,
-      reasoningRequest, preAcquireReasoningOnlyTimeoutMs, reuseReasoningFallback,
+      reasoningRequest, preAcquireReasoningOnlyTimeoutMs,
+      escapedArtifactViaScriptSkill: artifactSurface.escapedViaScriptSkill,
+      preAcquireThinkingBudgetTokens,
+      preAcquireBufferedToolTimeouts,
+      reuseReasoningFallback,
       compilerDiagnosticsRepeated: compilerDecision?.repeated ?? null,
       recoveryPressure, readOnly, removedDecisionMessages,
       initialCoverage: input.preparedRead ? undefined : initialCoverage, repeatedReads,
@@ -679,23 +651,23 @@ async function performRuntimeV2ProviderRequest(
       if (executing) input.live.lastExecutedProviderTools = [...wireTools];
     }
     markRuntimeV2AnchorSent(input.live);
+    input.live.lastPartialLengthTruncation = null;
     sending = true;
-    const initialThinkingBudgetTokens =
-      isOmlxReasoningProvider(requestSettings) &&
-      guardReasoningOnly &&
-      reasoningRequest !== "off" &&
-      requestSettings.localReasoningMode === "on"
-        ? resolveLocalThinkingBudgetTokens({
-            effort: requestSettings.localReasoningEffort ?? recovery.effort,
-            maxOutputTokens,
-            timeoutMs: reasoningBudget?.options.reasoningOnlyTimeoutMs,
-            observedDecodeTokensPerSec: input.live.observedLocalDecodeTokensPerSec,
-            activeLaneRequests: typeof getModelLaneActiveRequestCount === "function"
-              ? Math.max(1, getModelLaneActiveRequestCount(state.config))
-              : 1,
-            isRetry: false,
-          })
-        : undefined;
+    const {
+      thinkingBudgetTokens: initialThinkingBudgetTokens,
+      bufferedToolTimeouts: initialBufferedToolTimeouts,
+    } = resolveRuntimeV2LocalStreamTuning({
+      config: state.config,
+      requestSettings,
+      guardReasoningOnly,
+      reasoningRequest,
+      recoveryEffort: recovery.effort,
+      wireToolsCount: wireTools.length,
+      maxOutputTokens,
+      reasoningOnlyTimeoutMs: reasoningBudget?.options.reasoningOnlyTimeoutMs,
+      observedDecodeTokensPerSec: input.live.observedLocalDecodeTokensPerSec,
+      remainingDeadlineMs: input.timeoutMs,
+    });
     const initialStreamSettings: StreamSettings = initialThinkingBudgetTokens
       ? { ...requestSettings, thinkingBudgetTokens: initialThinkingBudgetTokens }
       : requestSettings;
@@ -714,159 +686,61 @@ async function performRuntimeV2ProviderRequest(
         contextOwnership: "caller",
         reasoningOnlyCharLimit,
         ...reasoningBudget?.options,
+        ...initialBufferedToolTimeouts,
         ...(repetitionScope && { reasoningRepetitionScope: repetitionScope }),
         actionOnlyCharLimit,
         ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
       },
     );
     recordObservedDecodeThroughput(input, result, local, attemptDecodeStartedAt || attemptStartedAt);
-    const repeatedReasoning = result.clientStopReason === "reasoning_repetition";
-    const reasoningOnly = isPrivateReasoningTruncation(result);
-    const recoveryLimitMs = reasoningOnly ? reasoningBudget?.recoveryMs() : undefined;
-    // A different timeout signal or an unproductive read must not reopen
-    // recovery. The next ordinary decision still gets its normal first pass.
-    const privateStall = reasoningOnly && (repeatedReasoning || result.clientStopReason === "reasoning_only_timeout");
-    privateRecoveryExhausted = recoveryLimitMs === 0 ||
-      !!(repetitionScope && privateStall && !claimReasoningRecovery(repetitionScope));
-    const canRecover = !privateRecoveryExhausted && (repeatedReasoning ? !!repetitionScope : !rebuild && !reuseReasoningFallback);
-    if (
-      canRecover && shouldRetryRuntimeV2WithoutReasoning({
-        finishReason: result.finishReason,
-        clientStopReason: result.clientStopReason,
-        reasoningChars: result.reasoningContent?.length || 0,
-        actionChars:
-          result.actionableContent?.length ||
-          result.semanticContent?.length ||
-          result.content.length,
-        toolCallCount: result.toolCalls.length,
-        availableToolCount: providerTools.length,
-        reasoningRequest: requestSettings.reasoningRequest,
-        providerSupportsReasoningToggle:
-          adapterCapabilities.reasoningToggle,
-        structuredActionRequired,
-      })
-    ) {
-      reasoningFallbackApplied = true;
-      privateRecoveryExhausted = reasoningOnly;
-      retryFact = {
-        reason: repeatedReasoning ? "reasoning_repetition" :
-          result.clientStopReason === "reasoning_only_timeout" ? "reasoning_only_timeout" : "output_truncated",
-        at: Date.now(),
-        elapsedMs: Math.max(0, Date.now() - streamWallStartedAt),
-      };
-      const keepThinkingOnThisRetry =
-        preserveReasoningOnRepairTimeout &&
-        result.clientStopReason === "reasoning_only_timeout" &&
-        !repeatedReasoning;
-      const retry = await runRuntimeV2ReasoningTruncationRetry({
-        result, live: input.live, ports: input.ports, command: input.command,
-        signal: input.signal, activity, requestSettings, wireTools, maxOutputTokens,
-        effectiveToolChoice, visualOptions: visualContext.options, timeoutMs: remainingDeadlineMs(),
-        repetitionScope,
-        truncationRecoveryOccurrence,
-        ...((recovery.manual || keepThinkingOnThisRetry) && guardReasoningOnly ? {
-          ...(recovery.manual ? {
-            retryEffort: truncationRecoveryOccurrence > 0
-              ? stepDownLocalReasoningEffort(requestSettings.localReasoningEffort ?? recovery.effort, 1)
-              : runAdaptiveEffort
-                ? stepDownLocalReasoningEffort(runAdaptiveEffort, 1)
-                : recovery.retryEffort,
-          } : {}),
-          retryReasoningBudget: (effort) => budgetForLane(false, remainingDeadlineMs, true, effort, recoveryLimitMs),
-        } : {}),
-        reasoningOnlyCharLimit, actionOnlyCharLimit, omitMaxTokens,
-        reasoningToggle: !keepThinkingOnThisRetry &&
-          adapterCapabilities.reasoningToggle && settings.reasoningRequest !== "explicit" && settings.localReasoningMode !== "on" &&
-          (!repeatedReasoning || recovery.enabled),
-        compilerRecoveryScope, reasoningActionScope, streamedText, toolsClosed,
-        structuredActionRequired, canConcludeWithProse, canReportPartial,
-        rebuildRetryMessages, wireCallbacks,
-      });
-      recordObservedDecodeThroughput(input, retry.result, local, attemptDecodeStartedAt || attemptStartedAt);
-      streamedText = "";
-      carryReasoningFallback = retry.carryReasoningFallback;
-      result = retry.result;
-      if (
-        result.clientStopReason === "reasoning_only_timeout" &&
-        isPrivateReasoningTruncation(result) &&
-        !input.signal.aborted &&
-        adapterCapabilities.reasoningToggle &&
-        recovery.manual &&
-        allowEffortFallback &&
-        providerTools.length > 0 &&
-        !input.textEnvelope &&
-        (requestMode === "execute" || requestMode === "validate")
-      ) {
-        input.ports.logStoreEvent("runtime_v2_provider_reasoning_truncated", {
-          turnId: input.command.run.turnId,
-          runId: input.command.run.runId,
-          commandKey: input.command.idempotencyKey,
-          phase: input.command.phase,
-          mode: String(input.command.payload.mode || ""),
-          finishReason: result.finishReason,
-          stopSource: "client_guard",
-          clientStopReason: "reasoning_only_timeout",
-          reasoningChars: result.streamDiagnostics?.reasoningChars ?? result.reasoningContent?.length ?? 0,
-          actionChars: 0,
-          truncationKind: "reasoning_without_action",
-          recovery: "tier2_reasoning_off_fallback",
-          inputTokens: result.usage?.inputTokens ?? null,
-          outputTokens: result.usage?.outputTokens ?? null,
-        });
-        const tier2Settings: StreamSettings = {
-          ...requestSettings,
-          reasoningRequest: "off",
-          localReasoningEffort: undefined,
-          thinkingBudgetTokens: undefined,
-          preserveAssistantReasoning: false,
-        };
-        const tier2Messages = rebuildRetryMessages(input.live.messages.length);
-        const tier2Result = await streamChatCompletion(
-          tier2Messages,
-          tier2Settings,
-          wireCallbacks("reasoning_retry"),
-          input.signal,
-          wireTools,
-          maxOutputTokens,
-          {
-            usageOwner: input.command.run,
-            ...(effectiveToolChoice ? { toolChoice: effectiveToolChoice } : {}),
-            ...visualContext.options,
-            timeoutMs: remainingDeadlineMs(),
-            contextOwnership: "caller",
-            actionOnlyCharLimit,
-            ...(omitMaxTokens ? { omitMaxTokens: true } : {}),
-          },
-        );
-        recordObservedDecodeThroughput(input, tier2Result, local, attemptDecodeStartedAt || attemptStartedAt);
-        result = tier2Result;
-        carryReasoningFallback = false;
-      }
-      if (!result.toolCalls.length || input.signal.aborted) input.live.consecutiveReasoningTruncations = 0;
-    } else if (result.toolCalls.length > 0 || (result.semanticContent || result.content).trim()) {
-      input.live.consecutiveReasoningTruncations = 0;
-    }
-    if (!input.signal.aborted) {
-      if (retryFact?.reason === "reasoning_only_timeout") {
-        input.live.runReasoningTimeoutCount += 1;
-        input.live.runReasoningCleanStreak = 0;
-        if (recovery.enabled && recovery.manual && allowEffortFallback && input.live.runReasoningTimeoutCount >= 2) {
-          const currentBase = input.live.adaptiveLocalReasoningEffort ?? recovery.effort;
-          const stepped = stepDownLocalReasoningEffort(currentBase, 1);
-          if (stepped) {
-            input.live.adaptiveLocalReasoningEffort = stepped;
-            input.live.runReasoningTimeoutCount = 0;
-          }
-        }
-      } else if (result.toolCalls.length > 0 || (result.semanticContent || result.content).trim()) {
-        input.live.runReasoningCleanStreak += 1;
-        if (input.live.adaptiveLocalReasoningEffort && input.live.runReasoningCleanStreak >= 3) {
-          const nextUp = stepUpLocalReasoningEffort(input.live.adaptiveLocalReasoningEffort, recovery.effort);
-          input.live.adaptiveLocalReasoningEffort = nextUp === recovery.effort ? undefined : nextUp;
-          input.live.runReasoningCleanStreak = 0;
-        }
-      }
-    }
+    const recovered = await runRuntimeV2ReasoningRecoveryIfNeeded({
+      input,
+      result,
+      activity,
+      settings,
+      requestSettings,
+      local,
+      streamWallStartedAt,
+      getAttemptStartedAt: () => attemptDecodeStartedAt || attemptStartedAt,
+      wireTools,
+      maxOutputTokens,
+      effectiveToolChoice,
+      visualOptions: visualContext.options,
+      remainingDeadlineMs,
+      repetitionScope,
+      reasoningBudget,
+      rebuild: Boolean(rebuild),
+      reuseReasoningFallback,
+      providerToolsCount: providerTools.length,
+      reasoningToggle: adapterCapabilities.reasoningToggle,
+      structuredActionRequired,
+      preserveReasoningOnRepairTimeout,
+      recovery,
+      allowEffortFallback,
+      guardReasoningOnly,
+      truncationRecoveryOccurrence,
+      runAdaptiveEffort,
+      budgetForLane,
+      reasoningOnlyCharLimit,
+      actionOnlyCharLimit,
+      omitMaxTokens,
+      compilerRecoveryScope,
+      reasoningActionScope,
+      streamedText,
+      toolsClosed,
+      canConcludeWithProse,
+      canReportPartial,
+      requestMode,
+      rebuildRetryMessages,
+      wireCallbacks,
+      onRetryFact: (fact) => { retryFact = fact; },
+    });
+    result = recovered.result;
+    streamedText = recovered.streamedText;
+    reasoningFallbackApplied = recovered.reasoningFallbackApplied;
+    privateRecoveryExhausted = recovered.privateRecoveryExhausted;
+    retryFact = recovered.retryFact;
+    carryReasoningFallback = recovered.carryReasoningFallback;
   } catch (error) {
     if (measureActionCost) delete input.live.reasoningCost;
     input.live.latestProviderRequestSourceCoverage = [];

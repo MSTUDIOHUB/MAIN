@@ -42,31 +42,34 @@ function state(overrides = {}) {
 test("durable submission projection persists sanitized runtime before returning publishable state", async () => {
   const calls = [];
   const initial = state();
+  const sanitize = blocks => {
+    calls.push("sanitize");
+    return blocks.map(({ ephemeral: _ephemeral, ...block }) => block);
+  };
   const projected = await persistSubmitRuntimeProjection({
     state: initial,
     scopeKey: "workspace",
     sessionId: 7,
-    sanitizeTaskBlocksForPersist(blocks) {
-      calls.push("sanitize");
-      return blocks.map(({ ephemeral: _ephemeral, ...block }) => block);
-    },
+    sanitizeTaskBlocksForPersist: sanitize,
     buildRuntimeSnapshot(snapshotState) {
+      // The production snapshot builder owns sanitization. The projection reuses that copy.
+      const taskFlow = sanitize(snapshotState.taskFlow);
       calls.push("snapshot");
-      assert.equal(snapshotState.taskFlow[0].ephemeral, undefined);
-      return { events: snapshotState.runtimeEvents.length };
+      return { events: snapshotState.runtimeEvents.length, taskFlow };
     },
     async persistSessionRecord(scopeKey, sessionRecord) {
       calls.push("persist");
       assert.equal(scopeKey, "workspace");
       assert.equal(sessionRecord.storageStatus, "temporary");
       assert.deepEqual(sessionRecord.messages, [{ id: 1, type: "agent", content: "Done" }]);
-      assert.deepEqual(sessionRecord.runtimeSnapshot, { events: 1 });
+      assert.deepEqual(sessionRecord.runtimeSnapshot, { events: 1, taskFlow: sessionRecord.messages });
       return { storagePath: "/sessions/7.json" };
     },
     nowMs: () => 1_000,
   });
 
   assert.deepEqual(calls, ["sanitize", "snapshot", "persist"]);
+  assert.equal(initial.taskFlow[0].ephemeral, true);
   assert.notEqual(projected, initial);
   assert.equal(initial.sessionsByWorkspace.workspace[0].storagePath, undefined);
   assert.deepEqual(projected.sessionsByWorkspace.workspace[0], {
@@ -77,9 +80,27 @@ test("durable submission projection persists sanitized runtime before returning 
     updatedAt: "1970-01-01T00:00:01.000Z",
     updatedAtMs: 1_000,
     messages: [{ id: 1, type: "agent", content: "Done" }],
-    runtimeSnapshot: { events: 1 },
+    runtimeSnapshot: { events: 1, taskFlow: [{ id: 1, type: "agent", content: "Done" }] },
     storagePath: "/sessions/7.json",
   });
+});
+
+test("snapshots without taskFlow use the sanitized message fallback exactly once", async () => {
+  const calls = [];
+  await persistSubmitRuntimeProjection({
+    state: state(), scopeKey: "workspace", sessionId: 7,
+    buildRuntimeSnapshot: snapshot => ({ events: snapshot.runtimeEvents.length }),
+    sanitizeTaskBlocksForPersist(blocks) {
+      calls.push("sanitize");
+      return blocks.map(({ ephemeral: _ephemeral, ...block }) => block);
+    },
+    async persistSessionRecord(_key, record) {
+      calls.push("persist");
+      assert.deepEqual(record.messages, [{ id: 1, type: "agent", content: "Done" }]);
+      assert.deepEqual(record.runtimeSnapshot, { events: 1 });
+    },
+  });
+  assert.deepEqual(calls, ["sanitize", "persist"]);
 });
 
 test("recording-disabled sessions remain temporary without external persistence", async () => {

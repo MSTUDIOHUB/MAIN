@@ -52,6 +52,7 @@ export function normalizeLocalConfig(
     provider,
     endpoint,
     model,
+    imageModel: typeof input?.imageModel === "string" ? input.imageModel : fallback.imageModel,
     contextLimit,
     apiKey,
     toolProtocol: normalizeLocalToolProtocol(

@@ -68,7 +68,8 @@ function fixture() {
   const execute = call => tool.createRuntimeV2ToolPort(input).execute({ command: { kind: 'execute_tool', phase: 'observing', idempotencyKey: `tool-${++id}`, run, payload: { toolName: call.name, toolCallId: call.id, arguments: call.arguments } }, signal });
   const pressure = () => live.messages.push(
     { role: 'assistant', content: '', tool_calls: [{ id: 'large-command', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: 'example inspect' }) } }] },
-    { role: 'tool', tool_call_id: 'large-command', content: 'ACTUAL_COMMAND_FIXTURE_DATA '.repeat(1500) },
+    // Displace the earlier Skill window while keeping the current tool pair within the request budget.
+    { role: 'tool', tool_call_id: 'large-command', content: 'ACTUAL_COMMAND_FIXTURE_DATA '.repeat(2500) },
   );
   return { state, input, live, catalog, content, wires, logs, request, execute, pressure, setArgs: args => { nextArgs = args; }, args: () => structuredClone(nextArgs), restore: () => { streaming.streamChatCompletion = originalStream; } };
 }

@@ -504,3 +504,64 @@ test("batch delete with collaboration group reviews drafts and requires discard 
   }, WORKSPACE);
   expect(remainingDiskIds).toEqual([6003]);
 });
+
+test("Shift+click handles reverse, chained ranges, select-all reset, and collapsed hidden anchor", async ({ page }) => {
+  const base = Date.now();
+  const wsSessions = Array.from({ length: 9 }, (_, i) =>
+    makeSession(3000 + i, `Range Session ${i + 1}`, base - (i + 1) * 60_000, { active: i === 0 }),
+  );
+  const diskWs: Record<number, any> = {};
+  for (const s of wsSessions) diskWs[s.id] = s;
+
+  await seedApp(page, {
+    workspaceSessions: wsSessions,
+    currentSessionId: wsSessions[0].id,
+    diskSessionsByScope: { [WORKSPACE]: diskWs },
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("session-item-3000")).toBeVisible();
+  await page.getByTestId("sidebar-select-toggle").click();
+  await page.getByTestId("sidebar-more-history").click();
+  await expect(page.getByTestId("session-item-3008")).toBeVisible();
+
+  // Reverse Shift range: 3008 -> Shift+click 3005 selects 3005..3008 (4 items).
+  await page.getByTestId("session-select-checkbox-3008").click();
+  await page.getByTestId("session-select-checkbox-3005").click({ modifiers: ["Shift"] });
+  await expect(page.getByTestId("sidebar-selection-count")).toContainText("已选 4 项");
+  for (const id of [3005, 3006, 3007, 3008]) {
+    await expect(page.getByTestId(`session-item-${id}`)).toHaveAttribute("data-selected", "true");
+  }
+
+  // Select all -> deselect all clears anchor cleanly.
+  await page.getByTestId("sidebar-select-all").click();
+  await expect(page.getByTestId("sidebar-selection-count")).toContainText("已选 9 项");
+  await page.getByTestId("sidebar-select-all").click();
+  await expect(page.getByTestId("sidebar-selection-count")).toContainText("已选 0 项");
+
+  // Chained Shift range: 3001 -> Shift+3003 -> Shift+3006 selects 3001..3006 (6 items).
+  await page.getByTestId("session-select-checkbox-3001").click();
+  await page.getByTestId("session-select-checkbox-3003").click({ modifiers: ["Shift"] });
+  await expect(page.getByTestId("sidebar-selection-count")).toContainText("已选 3 项");
+  await page.getByTestId("session-select-checkbox-3006").click({ modifiers: ["Shift"] });
+  await expect(page.getByTestId("sidebar-selection-count")).toContainText("已选 6 项");
+  for (const id of [3001, 3002, 3003, 3004, 3005, 3006]) {
+    await expect(page.getByTestId(`session-item-${id}`)).toHaveAttribute("data-selected", "true");
+  }
+
+  // Reset selection, anchor on older session 3008, collapse history so anchor is hidden,
+  // then Shift+click visible session 3002 -> toggles only 3002 (no hidden rows pulled in).
+  await page.getByTestId("sidebar-select-all").click();
+  await page.getByTestId("sidebar-select-all").click();
+  await expect(page.getByTestId("sidebar-selection-count")).toContainText("已选 0 项");
+  await page.getByTestId("session-select-checkbox-3008").click();
+  await expect(page.getByTestId("sidebar-selection-count")).toContainText("已选 1 项");
+  await page.getByTestId("sidebar-more-history").click();
+  await expect(page.getByTestId("session-item-3008")).toHaveCount(0);
+  await page.getByTestId("session-select-checkbox-3002").click({ modifiers: ["Shift"] });
+  await expect(page.getByTestId("session-item-3002")).toHaveAttribute("data-selected", "true");
+  await expect(page.getByTestId("sidebar-selection-count")).toContainText("已选 2 项");
+  for (const id of [3000, 3001, 3003, 3004]) {
+    await expect(page.getByTestId(`session-item-${id}`)).not.toHaveAttribute("data-selected", "true");
+  }
+});
