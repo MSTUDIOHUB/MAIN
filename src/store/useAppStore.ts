@@ -119,6 +119,7 @@ import {
 } from "../lib/mcpClient";
 import { inspectGlobalSkillPackage, promoteLegacySkillPackage } from "../lib/ipc";
 import { globalSkillPackageId, migrateLegacySkillRegistrations, upsertGlobalSkillRegistration } from "../lib/globalSkillPackages";
+import { normalizePackageEntryModes } from "../lib/protocolPackages";
 import { applyGithubSkillPackageCandidate, type GithubSkillUpdateCandidate, type GithubSkillUpdateResult } from "../lib/githubSkillUpdates";
 import { normalizeGithubSkillSource } from "../lib/githubSkillSource";
 import { bindWorkspaceUnityIntegration } from "../lib/workspaceUnity";
@@ -9608,12 +9609,13 @@ const createAppState = (
     }
     removeRecord();
   },
-  addSkill: ({ name, desc, content, type, toolParameters, packagePath, packageStorage, githubSource, entryPoint, entryPoints, workspaceScope, allowImplicitInvocation }) =>
+  addSkill: ({ name, desc, content, type, toolParameters, packagePath, packageStorage, githubSource, entryPoint, entryPoints, packageEntryModes, workspaceScope, allowImplicitInvocation }) =>
     set((s) => ({
       skills: upsertGlobalSkillRegistration(s.skills, {
         id: packageStorage?.kind === "global" ? `global-skill:${packageStorage.packageId}` : Date.now().toString(),
         name, desc, content: normalizeSkillContent(content), active: true, isBuiltIn: false,
         type: type || "instruction", toolParameters, entryPoint, entryPoints, allowImplicitInvocation,
+        ...(type === "package" && packageEntryModes ? { packageEntryModes: normalizePackageEntryModes(packageEntryModes, entryPoints) } : {}),
         ...(type === "package" && packageStorage ? { githubSource: normalizeGithubSkillSource(githubSource) } : {}),
         ...(packageStorage ? { packageStorage } : { packagePath, workspaceScope }),
       }),
@@ -9633,6 +9635,10 @@ const createAppState = (
           ? normalizeSkillContent(patch.content || "")
           : sk.content,
         };
+        if (updated.type !== "package") delete updated.packageEntryModes;
+        else if (updated.packageEntryModes) {
+          updated.packageEntryModes = normalizePackageEntryModes(updated.packageEntryModes, updated.entryPoints);
+        }
         if (globalSkillPackageId(updated)) {
           delete updated.packagePath;
           delete updated.workspaceScope;

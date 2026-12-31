@@ -51,7 +51,7 @@ const messages = {
     installSkills: "安装 Unity 官方 Skills", installingSkills: "正在下载并校验 Unity 官方 Skills…",
     installFailed: "安装失败，请重试。", sourceConflict: "相同内容的技能包已绑定其他来源，请在技能中心查看。",
     installed: "已安装",
-    disabled: "已停用", manual: "仅手动", automatic: "允许按需匹配", manage: "打开技能中心",
+    disabled: "已停用", manual: "仅手动", automatic: "允许按需匹配", bySkill: "已按技能单独设置", manage: "打开技能中心",
   },
   en: {
     cliDetail: "MAIN uses Unity CLI as its primary way to work with projects. Check the installed version and updates here.",
@@ -88,7 +88,7 @@ const messages = {
     installSkills: "Install official Unity Skills", installingSkills: "Downloading and verifying official Unity Skills…",
     installFailed: "Installation failed. Please retry.", sourceConflict: "An identical package is linked to another source. Check it in Skills.",
     installed: "Installed",
-    disabled: "Disabled", manual: "Manual only", automatic: "Eligible for matching", manage: "Open Skills",
+    disabled: "Disabled", manual: "Manual only", automatic: "Eligible for matching", bySkill: "Custom Skill settings", manage: "Open Skills",
   },
 };
 
@@ -352,7 +352,7 @@ export default function UnityIntegrationSettings({ language, mcpEnabled, onMcpEn
       <div data-testid="unity-skills-status" role={installError && !packages.length ? "alert" : "status"}
         className="settings-block break-words text-xs leading-relaxed text-[var(--settings-muted)]">
         {packages.length ? packages.map(skill => <p key={skill.id}>{copy.installed} · {skill.name} · {skill.githubSource?.repository} @ {skill.githubSource?.branch} · {
-          !skill.active ? copy.disabled : skill.allowImplicitInvocation === false ? copy.manual : copy.automatic}</p>)
+          !skill.active ? copy.disabled : skill.packageEntryModes ? copy.bySkill : skill.allowImplicitInvocation === false ? copy.manual : copy.automatic}</p>)
           : installingSkills ? copy.installingSkills : installError || (officialSkills.repository + " @ " + officialSkills.branch)}
       </div>
     </section>

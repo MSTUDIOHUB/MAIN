@@ -2,7 +2,7 @@ import { memo, useMemo } from "react";
 import type { CanvasAnswer, CanvasAnswerTarget } from "../lib/canvasAnswer";
 import { artifactAnswer, CHAT_ATTACHMENT_PREFIX, snapshotBytes } from "../lib/chat/snapshot";
 import { isChatArtifact, type ChatArtifact } from "../lib/chatArtifact";
-import { validationVisualCanvasIdentity, type ValidationVisualFrame } from "../lib/validationVisual";
+import type { TurnValidationVisuals } from "../lib/chat/turnValidationVisuals";
 import { screenshotAnswer } from "./ValidationVisualStrip";
 import { IconCanvas, IconChevronDown, IconFileText, IconImageIcon } from "./Icons";
 import { SnapshotDownload } from "./SnapshotDownload";
@@ -39,16 +39,17 @@ function AttachmentRow({ artifact, language, onOpen }: {
 
 /** Outputs stay reachable even when the process history is collapsed. A mention of a
  * filename in an assistant reply is never a download or authority to read it. */
-export default memo(function TurnOutputs({ sessionKey, turnId, blocks, events, language, onOpen, frames }: {
+export default memo(function TurnOutputs({ sessionKey, turnId, blocks, events, language, onOpen, turnVisuals }: {
   sessionKey?: string; turnId: string; events?: readonly RuntimeV2Event[]; blocks: readonly Block[]; language: Lang; onOpen?: (target: CanvasAnswerTarget) => void;
-  frames: ValidationVisualFrame[];
+  turnVisuals?: Pick<TurnValidationVisuals, "frames" | "identity">;
 }) {
   const attachments = useMemo(() => blocks.flatMap(b => b.type === "tool" && b.turnId === turnId &&
     b.executionName === "create_artifact" && b.toolStatus === "executed" && isChatArtifact(b.artifact)
     ? [{ id: CHAT_ATTACHMENT_PREFIX + b.id, artifact: b.artifact }] : []), [blocks, turnId]);
   const zh = language === "zh";
   const queries = useMemo(() => turnQueryResults(events ?? []), [events]);
-  const screenshots = frames.length > 0 ? validationVisualCanvasIdentity(turnId, frames) : undefined;
+  const frames = turnVisuals?.frames ?? [];
+  const screenshots = turnVisuals?.identity;
   const canOpen = !!onOpen && !!sessionKey;
   const open = (id: string, answer: CanvasAnswer) => {
     if (sessionKey && onOpen) onOpen({ source: { sessionKey, turnId, messageId: id }, answer });

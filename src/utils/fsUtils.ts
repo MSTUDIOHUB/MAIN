@@ -107,14 +107,14 @@ export function fuzzyMatch(query: string, target: string): number {
 
 /**
  * Filter and rank a list of file paths by fuzzy query.
- * Returns paths sorted by match quality (best first), capped at `limit`.
+ * Count all matches before limiting the ranked paths shown in the picker.
  */
 export function fuzzyFilterFiles(
   files: string[],
   query: string,
   limit = 20,
-): string[] {
-  if (!query) return files.slice(0, limit);
+): { items: string[]; matchCount: number } {
+  if (!query) return { items: files.slice(0, limit), matchCount: files.length };
 
   const scored: Array<{ path: string; score: number }> = [];
   for (const f of files) {
@@ -123,5 +123,5 @@ export function fuzzyFilterFiles(
   }
 
   scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, limit).map(s => s.path);
+  return { items: scored.slice(0, limit).map(s => s.path), matchCount: scored.length };
 }

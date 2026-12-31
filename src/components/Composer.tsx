@@ -2,12 +2,13 @@
 import ComposerQueue, { type QueuedInstruction, type QueueAction } from "./ComposerQueue";
 import { resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
-import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconCode, IconSearch, IconStop, IconGuide, IconQueue, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
+import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconCode, IconStop, IconGuide, IconQueue, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
 import ComposerAddMenu from "./ComposerAddMenu";
 import type { ComposerAddAction, ComposerTaskMode } from "./ComposerAddActions";
 import ComposerEngineManual from "./ComposerEngineManual";
 import ComposerPermissions from "./ComposerPermissions";
 import ComposerReasoningMenu from "./ComposerReasoningMenu";
+import ComposerFilePicker from "./ComposerFilePicker";
 import ComposerSkillPicker, { skillPickerListId, skillPickerOptionId } from "./ComposerSkillPicker";
 import MainOnboardingPanel from "./MainOnboardingPanel";
 import OmlxSsdCacheSection from "./OmlxSsdCacheSection";
@@ -165,7 +166,6 @@ export default function Composer({
   // ── Mention (file search) state ──
   const [showMentionMenu, setShowMentionMenu] = useState(false);
   const [mentionQuery, setMentionQuery] = useState("");
-  const [mentionResults, setMentionResults] = useState<string[]>([]);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [activeSlash, setActiveSlash] = useState<ReturnType<typeof getSlashSession>>(null);
   const showSlashMenu = !!activeSlash;
@@ -354,15 +354,6 @@ export default function Composer({
   const mainIntentHint = language === "en"
     ? "Use natural language for direct execution; shortcuts are optional."
     : "直接用自然语言下达执行任务；快捷入口是可选的。";
-  const mentionSearchLabel = mentionQuery
-    ? (language === "en" ? `Search: ${mentionQuery}` : `搜索：${mentionQuery}`)
-    : (language === "en" ? "Type to search files..." : "输入关键词搜索文件...");
-  const filesLoadingLabel = language === "en" ? "Loading..." : "加载中...";
-  const fileCountLabel = language === "en" ? `${allFiles.length} files` : `${allFiles.length} 文件`;
-  const noWorkspaceLabel = language === "en" ? "Select a workspace first" : "请先选择工作区";
-  const noMatchLabel = mentionQuery
-    ? (language === "en" ? "No matching files" : "无匹配文件")
-    : (language === "en" ? "Start typing to search..." : "开始输入以搜索...");
   const mentionHintUpDown = language === "en" ? "↑↓ Navigate" : "↑↓ 导航";
   const mentionHintEnter = language === "en" ? "↵ Select" : "↵ 选择";
   const mentionHintEsc = language === "en" ? "Esc Close" : "Esc 关闭";
@@ -973,8 +964,6 @@ export default function Composer({
 
   useEffect(() => {
     setAllFiles([]);
-    setMentionResults([]);
-    setHighlightedIndex(0);
     setIsFilesLoading(false);
     mentionLoadRequestIdRef.current += 1;
   }, [currentWorkspace, workspaceContentVersion]);
@@ -984,13 +973,11 @@ export default function Composer({
     void ensureWorkspaceFilesLoaded();
   }, [ensureWorkspaceFilesLoaded, showMentionMenu]);
 
-  // ── Fuzzy filter whenever query or allFiles change ──
-  useEffect(() => {
-    if (!showMentionMenu) return;
-    const filtered = fuzzyFilterFiles(allFiles, mentionQuery, 20);
-    setMentionResults(filtered);
-    setHighlightedIndex(0);
-  }, [mentionQuery, allFiles, showMentionMenu]);
+  const { items: mentionResults, matchCount } = useMemo(
+    () => showMentionMenu ? fuzzyFilterFiles(allFiles, mentionQuery) : { items: [], matchCount: 0 },
+    [allFiles, mentionQuery, showMentionMenu],
+  );
+  useLayoutEffect(() => { setHighlightedIndex(0); }, [mentionResults]);
 
   const filteredSlashItems = useMemo(() => {
     const normalizedQuery = slashQuery.trim().toLowerCase();
@@ -2005,7 +1992,7 @@ export default function Composer({
     if (showMentionMenu) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setHighlightedIndex(prev => Math.min(prev + 1, mentionResults.length - 1));
+        setHighlightedIndex(prev => Math.min(prev + 1, Math.max(0, mentionResults.length - 1)));
         return;
       }
       if (e.key === "ArrowUp") {
@@ -2111,7 +2098,7 @@ export default function Composer({
         />
       )}
       <div
-        className={`absolute chat-overlay-inset ${showUsageTooltip || showSlashMenu ? "z-50" : "z-20 has-[.composer-permissions-panel,.composer-reasoning-panel]:z-50"} pointer-events-none flex justify-center`}
+        className={`absolute chat-overlay-inset ${showUsageTooltip || showSlashMenu || showMentionMenu ? "z-50" : "z-20 has-[.composer-permissions-panel,.composer-reasoning-panel]:z-50"} pointer-events-none flex justify-center`}
         style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem - ${COMPOSER_BOTTOM_EXTENSION_PX}px)` }}
       >
         <div
@@ -2242,9 +2229,13 @@ export default function Composer({
           {contextMentions.length > 0 && (
             <div className={`flex flex-wrap gap-2 px-4 ${attachedFiles.length > 0 ? 'pt-2' : 'pt-3'}`}>
               {contextMentions.map((mention: string) => (
-                <div key={mention} className="flex items-center gap-1.5 bg-[#000000] border border-[#27272a] text-[#e4e4e7] text-[11px] font-mono px-2 py-1 rounded-md">
-                  <IconAt className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} /> {displayName(mention)}
-                  <button onClick={() => handleRemoveMention(mention)} className="text-[#a1a1aa] hover:text-white ml-1"><IconClose className="w-3 h-3" /></button>
+                <div key={mention} title={mention} className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-[var(--surface-border)] bg-[var(--surface-1)] px-2 py-1 font-mono text-[11px] text-[var(--surface-text)]">
+                  <IconAt className="size-3.5 text-[var(--accent)]" aria-hidden="true" />
+                  <span className="truncate">{displayName(mention)}</span>
+                  <button type="button" aria-label={language === "en" ? `Remove ${mention}` : `移除 ${mention}`}
+                    onClick={() => handleRemoveMention(mention)} className="ml-1 shrink-0 text-[var(--surface-text-muted)] hover:text-[var(--surface-text-strong)]">
+                    <IconClose className="size-3" aria-hidden="true" />
+                  </button>
                 </div>
               ))}
             </div>
@@ -2380,61 +2371,22 @@ export default function Composer({
               />
             )}
 
-            {/* ── @ Mention dropdown ── */}
             {showMentionMenu && (
-              <div
-                ref={mentionDropRef}
-                className="absolute left-4 bottom-full mb-1 w-80 bg-[#09090b] border border-[#27272a] rounded-lg overflow-hidden z-50 flex flex-col"
-              >
-                {/* Search header */}
-                <div className="p-2 border-b border-[#27272a] flex items-center gap-2 text-[#e4e4e7] bg-[#000000]">
-                  <IconSearch className="w-3 h-3 text-[#a1a1aa]" />
-                  {mentionAnchorRef.current === MENU_ANCHOR
-                    ? pickerSearch(language === "en" ? "Search project files" : "搜索项目文件", mentionQuery, setMentionQuery)
-                    : <span className="text-[11px] text-[#a1a1aa] truncate">
-                    {mentionSearchLabel}
-                  </span>}
-                  {isFilesLoading && (
-                    <span className="text-[10px] text-[#71717a] ml-auto">{filesLoadingLabel}</span>
-                  )}
-                  {!isFilesLoading && (
-                    <span className="text-[10px] text-[#52525b] ml-auto">{fileCountLabel}</span>
-                  )}
-                </div>
-
-                {/* File list */}
-                <div className="max-h-52 overflow-y-auto">
-                  {!currentWorkspace ? (
-                    <div className="px-3 py-3 text-[11px] text-[#a1a1aa] text-center">{noWorkspaceLabel}</div>
-                  ) : mentionResults.length === 0 ? (
-                    <div className="px-3 py-3 text-[11px] text-[#a1a1aa] text-center">
-                      {noMatchLabel}
-                    </div>
-                  ) : (
-                    mentionResults.map((relPath: string, idx: number) => (
-                      <button
-                        key={relPath}
-                        onClick={() => handleSelectMention(relPath)}
-                        className={`w-full flex items-center gap-2 px-3 py-2 text-xs transition-colors ${
-                          idx === highlightedIndex
-                            ? "bg-[#18181b] text-white"
-                            : "text-[#e4e4e7] hover:bg-[#18181b]"
-                        }`}
-                      >
-                        <IconFile className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-                        <span className="font-mono truncate">{relPath}</span>
-                      </button>
-                    ))
-                  )}
-                </div>
-
-                {/* Keyboard hint */}
-                <div className="px-3 py-1.5 border-t border-[#27272a] flex items-center gap-3 text-[10px] text-[#52525b]">
-                  <span>{mentionHintUpDown}</span>
-                  <span>{mentionHintEnter}</span>
-                  <span>{mentionHintEsc}</span>
-                </div>
-              </div>
+              <ComposerFilePicker
+                popupRef={mentionDropRef}
+                search={mentionAnchorRef.current === MENU_ANCHOR && pickerSearch(
+                  language === "en" ? "Search project files" : "搜索项目文件", mentionQuery, setMentionQuery,
+                )}
+                language={language === "en" ? "en" : "zh"}
+                query={mentionQuery}
+                items={mentionResults}
+                matchCount={matchCount}
+                highlighted={highlightedIndex}
+                loading={isFilesLoading}
+                hasWorkspace={!!currentWorkspace}
+                onHighlight={setHighlightedIndex}
+                onSelect={handleSelectMention}
+              />
             )}
 
             {showSlashMenu && (

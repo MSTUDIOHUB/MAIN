@@ -30,13 +30,8 @@ import { InlineVisual, canShowInline } from "./canvas/VisualizeWidget";
 import { hasVisualizePrefix } from "../lib/visualizeCommand";
 import CanvasAnswerCapsule from "./canvas/CanvasAnswerCapsule";
 import ValidationVisualStrip from "./ValidationVisualStrip";
-import {
-  extractValidationVisualFromBlock,
-  extractValidationVisualModelObservation,
-  groupValidationVisuals,
-  isValidationVisualSystemBlock,
-  type ValidationVisualFrame,
-} from "../lib/validationVisual";
+import { extractValidationVisualFromBlock, isValidationVisualSystemBlock } from "../lib/validationVisual";
+import { buildTurnValidationVisuals, type TurnValidationVisuals } from "../lib/chat/turnValidationVisuals";
 import { canvasReplyDocument } from "../lib/canvasReplyDocument";
 import { parseCanvasDocument, streamingAnswerText } from "../lib/canvasAnswerMarkdown";
 import KnowledgeEvidence from "./KnowledgeEvidence";
@@ -189,6 +184,7 @@ const turnActivityByBlocks = new WeakMap<any[], {
   changes: ReturnType<typeof collectTurnChangeEntries>;
   summaries: Map<"zh" | "en", ReturnType<typeof buildToolExecutionSummary>>;
   models: Map<string, ReturnType<typeof buildTurnProcessArchiveModel>>;
+  visuals?: { language: "zh" | "en"; value?: TurnValidationVisuals };
 }>();
 
 function turnBlockActivity(blocks: any[]) {
@@ -3081,7 +3077,12 @@ export default function ChatArea({
     const source = canvasReturn.source;
     const frame = requestAnimationFrame(() => {
       const turn = turnRefs.current[source.turnId];
-      const target = Array.from(turn?.querySelectorAll("[data-message-id]") ?? [])
+      // All screenshot cards share a Canvas document. Return to the card
+      // containing the frame that opened it, even after navigating in Canvas.
+      const initial = canvasReturn.answer.view === "validation_visual" && canvasReturn.answer.initialFrameId;
+      const origin = initial && Array.from(turn?.querySelectorAll("[data-visual-frame-id]") ?? [])
+        .find(item => item.dataset.visualFrameId === initial)?.closest("[data-message-id]");
+      const target = origin || Array.from(turn?.querySelectorAll("[data-message-id]") ?? [])
         .find(item => item.dataset.messageId === source.messageId);
       if (!target) return;
       pauseAutoScrollUntilRef.current = performance.now() + 250;
@@ -3218,10 +3219,7 @@ export default function ChatArea({
     block,
     index,
     ownerTurn?: ConversationTurn,
-    turnValidationVisuals?: {
-      readonly entries: readonly { readonly blockIndex: number; readonly frame: ValidationVisualFrame }[];
-      readonly lastBlockIndex: number;
-    },
+    turnValidationVisuals?: TurnValidationVisuals,
   ) => {
     if (block.type === "user") {
       const { text: userText, skills } = decodeSkillDraft(block.content || "");
@@ -3361,19 +3359,20 @@ export default function ChatArea({
 
     if (block.type === "system") {
       if (isValidationVisualSystemBlock(block)) {
-        if (turnValidationVisuals && turnValidationVisuals.entries.length > 0) {
-          if (index !== turnValidationVisuals.lastBlockIndex) return null;
-          const frames = turnValidationVisuals.entries.map((entry) => entry.frame);
+        if (turnValidationVisuals) {
+          const card = turnValidationVisuals.cardsByBlock.get(index);
+          if (!card) return null;
           return (
             <ValidationVisualStrip
-              key={`validation-visual-${activeSessionKey}-${ownerTurn?.id || block.id}`}
+              key={`validation-visual-${activeSessionKey}-${ownerTurn?.id}-${card.key}`}
               sessionKey={activeSessionKey}
               turnId={ownerTurn?.id ?? block.turnId}
-              frames={frames}
+              frames={card.frames}
+              turnVisuals={turnValidationVisuals}
               language={language}
               workspace={currentWorkspace}
               activeTarget={activeCanvasAnswer}
-              onPreviewImage={(item) => setPreviewImageItem(item)}
+              onPreviewImage={setPreviewImageItem}
               onOpenInCanvas={onOpenCanvasAnswer && activeSessionKey ? openVisual : undefined}
               onRefresh={onRefreshCanvasScreenshots}
             />
@@ -3388,7 +3387,7 @@ export default function ChatArea({
             frames={[singleFrame]}
             language={language}
             workspace={currentWorkspace}
-            onPreviewImage={(item) => setPreviewImageItem(item)}
+            onPreviewImage={setPreviewImageItem}
           />
         );
       }
@@ -3592,10 +3591,7 @@ export default function ChatArea({
   const renderBlockItem = (
     item,
     ownerTurn?: ConversationTurn,
-    turnValidationVisuals?: {
-      readonly entries: readonly { readonly blockIndex: number; readonly frame: ValidationVisualFrame }[];
-      readonly lastBlockIndex: number;
-    },
+    turnValidationVisuals?: TurnValidationVisuals,
   ) => {
     if (item.kind === "operationCluster") {
       return (
@@ -3636,7 +3632,7 @@ export default function ChatArea({
     if (!entry.turn) {
       return (
         <div key={`legacy-${index}`} className="space-y-4">
-          {buildBlockRenderItems(entry.blocks, true, false, language).map(renderBlockItem)}
+          {buildBlockRenderItems(entry.blocks, true, false, language).map(item => renderBlockItem(item))}
         </div>
       );
     }
@@ -3833,32 +3829,13 @@ export default function ChatArea({
     const shouldFoldUpdate = (block, index: number) => (isCapsuleActiveForTurn || shouldArchiveCompletedProcess) &&
       isTurnInterimFeedbackBlock(block) &&
       !(anchorPositions.length > 1 && index > anchorPositions[0] && index < anchorPositions[anchorPositions.length - 1]);
-    const rawTurnValidationVisuals = blocks.flatMap((block, blockIndex) => {
-      const frame = extractValidationVisualFromBlock(block, language, blockIndex);
-      return frame ? [{ block, blockIndex, frame }] : [];
-    });
-    const turnValidationVisualEntries = rawTurnValidationVisuals.map((entry, entryIndex) => {
-      const nextBlockIndex = rawTurnValidationVisuals[entryIndex + 1]?.blockIndex;
-      const modelObservation = extractValidationVisualModelObservation(blocks, entry.blockIndex, nextBlockIndex);
-      return {
-        blockIndex: entry.blockIndex,
-        frame: modelObservation ? { ...entry.frame, modelObservation } : entry.frame,
-      };
-    });
-    const turnValidationVisuals = turnValidationVisualEntries.length > 0
-      ? {
-          entries: groupValidationVisuals(turnValidationVisualEntries, entry => entry.frame.evidence, () => turn.id,
-            // Preserve the review identity so live repetitions keep private annotations.
-            (entry, evidence, first) => ({ ...entry, frame: { ...entry.frame, evidence, id: first.frame.id,
-              modelObservation: entry.frame.modelObservation ?? first.frame.modelObservation } }), language),
-          lastBlockIndex: turnValidationVisualEntries[turnValidationVisualEntries.length - 1].blockIndex,
-        }
-      : undefined;
+    if (activity.visuals?.language !== language) {
+      activity.visuals = { language, value: buildTurnValidationVisuals(blocks, turn.id, language) };
+    }
+    const turnValidationVisuals = activity.visuals.value;
     const publicTurnUpdates = [
       ...publicAssistantUpdates.filter(({ block, blockIndex }) => !shouldFoldUpdate(block, blockIndex)),
-      ...blocks.flatMap((block, blockIndex) => isValidationVisualSystemBlock(block)
-        ? [{ block, blockIndex }]
-        : []),
+      ...Array.from(turnValidationVisuals?.cardsByBlock.keys() ?? [], blockIndex => ({ block: blocks[blockIndex], blockIndex })),
     ].sort((left, right) => left.blockIndex - right.blockIndex);
     let processArchive = null;
     if (shouldArchiveCompletedProcess) {
@@ -4430,7 +4407,7 @@ export default function ChatArea({
           )}
 
           <TurnOutputs key="turn-outputs" sessionKey={activeSessionKey} turnId={turn.id} language={language}
-            blocks={blocks} events={turnCheckpointAggregate?.events} frames={turnValidationVisuals?.entries.map(item => item.frame) ?? []}
+            blocks={blocks} events={turnCheckpointAggregate?.events} turnVisuals={turnValidationVisuals}
             onOpen={onOpenCanvasAnswer ? openVisual : undefined} />
           {(shouldShowTurnChanges || !!turnValidationSummary?.stages.length) && (
             <TurnChangesCard

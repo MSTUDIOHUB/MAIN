@@ -436,6 +436,11 @@ test("run_command captures fresh workspace screenshots (including paths with spa
   assert.equal(visualBlocks[1].validationVisual.screenshotPath, "artifacts/glossary-panel-add.png");
   assert.equal(sanitizeValidationVisualForPersist(visualBlocks[0].validationVisual)?.screenshotPath, "artifacts/glossary-panel.png");
   assert.equal(sanitizeValidationVisualForPersist(visualBlocks[1].validationVisual)?.screenshotPath, "artifacts/glossary-panel-add.png");
+  const { buildTurnValidationVisuals } = load("src/lib/chat/turnValidationVisuals.ts");
+  const preview = buildTurnValidationVisuals(presentation.taskFlow, run.turnId, "zh");
+  assert.equal(preview.cardsByBlock.size, 1);
+  assert.deepEqual(preview.cardsByBlock.get(presentation.taskFlow.indexOf(visualBlocks[1])).frames, preview.frames);
+  assert.equal(preview.frames.length, 2);
 
   // Follow-up command listing the same unchanged files must NOT re-capture duplicates.
   const cmdFollowUp = { run, kind: "execute_tool", phase: "validating", idempotencyKey: "cmd-ls-2", payload: { toolName: "run_command", arguments: { command: "ls artifacts" } } };
@@ -448,6 +453,45 @@ test("run_command captures fresh workspace screenshots (including paths with spa
     new AbortController().signal,
   );
   assert.equal(duplicateCount, 0);
+});
+
+test("command previews use the latest capture positions and share deduplicated Canvas frames", () => {
+  const load = createTsModuleLoader();
+  const { buildTurnValidationVisuals } = load("src/lib/chat/turnValidationVisuals.ts");
+  const { buildValidationVisualEvidence, validationImageDigest } = load("src/lib/validationVisual.ts");
+  const shot = (toolCallId, name, pixels, overrides = {}) => ({
+    type: "system", variant: "validation_visual_capture", turnId: "turn",
+    validationVisual: {
+      ...buildValidationVisualEvidence({ toolName: "run_command", toolCallId, args: { command: "npm test" },
+        screenshotPath: "shots/" + name, output: { exitCode: 0 }, imageDigest: validationImageDigest(pixels), language: "zh" }),
+      ...overrides,
+    },
+  });
+  const blocks = [
+    shot("one", "before.png", PNG_A),
+    { type: "agent", visibility: "assistant_update", content: "Observed the first frame" },
+    shot("one", "detail.png", PNG_B),
+    shot("two", "before.png", PNG_A),
+    shot("two", "copy.png", PNG_A),
+    shot("three", "before.png", PNG_A, { diagnostics: ["New warning"] }),
+  ];
+  const original = JSON.stringify(blocks);
+  const visual = buildTurnValidationVisuals(blocks, "turn", "zh");
+  assert.deepEqual([...visual.cardsByBlock.keys()], [2, 4, 5]);
+  assert.deepEqual(visual.frames.map(frame => frame.evidence.toolCallId), ["one", "two", "three"]);
+  assert.deepEqual(visual.frames.map(frame => frame.evidence.title), ["detail.png", "copy.png", "before.png"]);
+  const duplicate = visual.cardsByBlock.get(4).frames[0];
+  assert.equal(duplicate, visual.frames[1]);
+  assert.equal(duplicate.id, blocks[0].validationVisual.id);
+  assert.equal(duplicate.evidence.facts[0].value, "3 次");
+  assert.equal(duplicate.modelObservation, "Observed the first frame");
+  assert.equal(JSON.stringify(blocks), original);
+
+  const repeatedOnly = buildTurnValidationVisuals([blocks[0], blocks[3]], "turn", "en");
+  assert.deepEqual([...repeatedOnly.cardsByBlock.keys()], [1]);
+  assert.equal(repeatedOnly.frames[0].evidence.facts[0].value, "×2");
+  const legacy = buildTurnValidationVisuals([shot("", "x.png", PNG_A), shot("", "y.png", PNG_B)], "turn", "en");
+  assert.equal(legacy.cardsByBlock.size, 2, "unknown commands cannot be grouped by matching text");
 });
 
 test("requiredCapabilities external_interaction exposes browser_evaluate after core tools without adding it to CORE_DEFAULT_TOOL_NAMES", () => {

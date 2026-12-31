@@ -90,6 +90,38 @@ function globalPackageIpc(overrides = {}) {
   };
 }
 
+test("package entry modes govern automatic discovery and explicit activation without overriding authors or prior Turns", async () => {
+  const paths = ["one", "two", "three", "four", "five"].map(name => "skills/" + name + "/SKILL.md");
+  const policy = "skills/two/agents/openai.yaml";
+  const api = await loadAgentSkillsModule(globalPackageIpc({
+    loadGlobalSkillPackageCatalog: async id => ({
+      meta: { packageId: id, entryPoint: paths[0], entryPoints: paths, files: [...paths, policy] },
+      documents: [
+        ...paths.map((relativePath, index) => ({
+          relativePath, content: "---\nname: " + relativePath.split("/")[1] + "\n" +
+            (index === 2 ? "disable-model-invocation: true\n" : "") + "---\nInstructions",
+        })),
+        { relativePath: policy, content: "policy:\n  allow_implicit_invocation: false" },
+      ],
+    }),
+  }));
+  const skill = globalPackageRecord({ allowImplicitInvocation: false, packageEntryModes: {
+    [paths[0]]: "auto", [paths[1]]: "auto", [paths[2]]: "auto", [paths[3]]: "disabled",
+  } });
+  const load = (userPrompt = "") => api.loadSkillCatalog({ workspace: "", skills: [skill], userPrompt });
+  const original = await load();
+  assert.deepEqual(original.entries.map(entry => entry.name), ["one", "two", "three", "five"]);
+  assert.deepEqual(api.listSkillCatalog(original).entries.map(entry => entry.name), ["one"]);
+  const manual = await load("Use $two $three $four $five");
+  assert.deepEqual(manual.explicitSkillIds, [paths[1], paths[2], paths[4]].map(path => "global:" + GLOBAL_PACKAGE_ID + ":" + path));
+  skill.allowImplicitInvocation = true;
+  skill.packageEntryModes = { [paths[0]]: "manual", [paths[4]]: "disabled" };
+  assert.deepEqual(api.listSkillCatalog(await load()).entries.map(entry => entry.name), ["four"]);
+  assert.deepEqual(api.listSkillCatalog(original).entries.map(entry => entry.name), ["one"]);
+  skill.active = false;
+  assert.deepEqual((await load("$one $four")).entries, []);
+});
+
 test("registered global packages load once across project and global Turns without project IO", async () => {
   const inspections = [];
   const ipc = globalPackageIpc();
@@ -528,6 +560,14 @@ test("one protocol package admits every safe entry with per-entry bases and comb
   assert.deepEqual(listSkillCatalog(snapshot).entries.map((entry) => entry.name), ["unity-one"]);
   const manual = await loadSkillCatalog({ workspace: "/repo", skills: [skill], userPrompt: "Use $unity-three" });
   assert.deepEqual(manual.explicitSkillIds, ["package:unity:skills/three/SKILL.md"]);
+  const overridden = await loadSkillCatalog({ workspace: "/repo", userPrompt: "$unity-one",
+    skills: [{ ...skill, packageEntryModes: {
+      "skills/one/SKILL.md": "disabled", "skills/two/SKILL.md": "auto", "skills/three/SKILL.md": "auto",
+    } }],
+  });
+  assert.deepEqual(overridden.entries.map(entry => entry.name), ["unity-two", "unity-three"]);
+  assert.deepEqual(overridden.explicitSkillIds, []);
+  assert.equal(listSkillCatalog(overridden).total, 0);
   assert.ok(snapshot.warnings.some((warning) => /unsafe/.test(warning)));
   assert.ok(!reads.some((target) => target.includes("escape")));
 

@@ -230,6 +230,7 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
       // A read-only catalog fetch must not hold up stop or approval. Writes
       // stay ordered so the next instruction observes the selected manual.
       if (cmd.type === "workbench" && (cmd.action?.kind === "skillPicker" ||
+          (cmd.action?.kind === "skills" && cmd.action.openPackageId && !isWorkbenchMutation(cmd.action)) ||
           (cmd.action?.kind === "engineManual" && !("presetId" in cmd.action)))) {
         void handle(cmd, token).catch(failed);
       } else {

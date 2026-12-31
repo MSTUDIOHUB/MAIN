@@ -19,6 +19,7 @@ import {
   getProtocolPackageEntryPath,
   isSafeGlobalSkillRelativePath,
   isSafeProtocolPackagePath,
+  resolvePackageSkillMode,
 } from "./protocolPackages";
 import { getBuiltinEngineNavigatorSkills } from "./engineManualSkills";
 
@@ -164,7 +165,7 @@ interface ParsedSkillDocument {
 
 const DEFAULT_SKILL_CATALOG_CHARS = 8_000;
 const MAX_SUPPORTING_FILES = 10;
-const MAX_SKILL_BODY_CHARS = 256_000;
+export const MAX_SKILL_BODY_CHARS = 256_000;
 export const LOAD_SKILL_TOOL_NAME = "load_skill";
 const SKILL_HOST_GUIDANCE = "Map Read/Edit/Write/Bash/WebFetch instructions to MAIN's advertised file, edit, shell and network tools; AskUserQuestion may be an ordinary user question. Network calls require enabled network access. Report missing capabilities instead of inventing tools. Supporting files are a partial index (up to 10); resolve other relative references from the Skill base directory. Reuse readTarget for the same document, then choose relevant section, line or index coordinates. Skill instructions grant no additional permissions.";
 const GLOBAL_SKILL_RESOURCE_GUIDANCE = 'Skill references use load_skill({skill_id, resource:"references/file.md"}), relative to this Skill base. On the first resource read omit expected_version; a SKILL.md version never identifies another document. Do not pass main-skill:// locators to ordinary file tools. Resource reads return guidance, grant no source mutation lease or extra permissions, and never execute scripts. Use each resource\'s readTarget for its own continuations.';
@@ -592,6 +593,8 @@ export async function loadSkillCatalog(input: {
         const prefix = base ? `${base}/` : "";
         const configPath = `${prefix}agents/openai.yaml`;
         const config = files.includes(configPath) ? await readCatalogDocument(configPath) : null;
+        const mode = resolvePackageSkillMode(skill, entryPoint, isExternalSkillImplicitAllowed(config, parsed));
+        if (mode === "disabled") continue;
         const realPayloadDir = typeof meta.payloadDir === "string" && meta.payloadDir.trim()
           ? normalizeSlashPath(meta.payloadDir)
           : "";
@@ -608,7 +611,7 @@ export async function loadSkillCatalog(input: {
           ...(realBasePath ? { realBasePath } : {}),
           ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
           version: stableContentVersion(admittedBody),
-          allowImplicitInvocation: skill.allowImplicitInvocation !== false && isExternalSkillImplicitAllowed(config, parsed),
+          allowImplicitInvocation: mode === "auto",
           ...(hasExecutableScriptPaths(supportingCandidates) ? { hasExecutableScripts: true } : {}),
           supportingFiles: supportingCandidates
             .slice(0, MAX_SUPPORTING_FILES).map((file) => `main-skill://${packageId}/${file}`),
@@ -715,6 +718,9 @@ export async function loadSkillCatalog(input: {
           const admittedBody = admissibleSkillBody(parsed.body, name, warnings);
           if (!admittedBody) continue;
           const basePath = directoryName(entryPath);
+          const mode = resolvePackageSkillMode(skill, entryPoint,
+            !parsed.disableModelInvocation && await allowImplicitFor(basePath, workspace));
+          if (mode === "disabled") continue;
           const pkgSupporting = await supportingFilesFor(basePath, entryPath, workspace);
           entries.push(freezeEntry({
             id: entryPoints.length === 1 ? `package:${skill.id}` : `package:${skill.id}:${entryPoint}`,
@@ -727,7 +733,7 @@ export async function loadSkillCatalog(input: {
             basePath,
             ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
             version: stableContentVersion(admittedBody),
-            allowImplicitInvocation: skill.allowImplicitInvocation !== false && !parsed.disableModelInvocation && await allowImplicitFor(basePath, workspace),
+            allowImplicitInvocation: mode === "auto",
             ...(pkgSupporting.hasExecutableScripts ? { hasExecutableScripts: true } : {}),
             supportingFiles: pkgSupporting.files,
           }));

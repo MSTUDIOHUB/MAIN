@@ -113,7 +113,7 @@ test("GitHub checks stage a verified candidate and explicit Update preserves reg
   const modal = await openSkills(page);
   const row = modal.getByTestId(`skill-package-update-${REGISTRATION_ID}`);
   await expect(row).toContainText("owner/skills @ main");
-  await expect(row).toContainText("手动检查会下载并校验仓库快照");
+  await expect(row.getByRole("button", { name: /检查更新/ })).toHaveAttribute("title", /手动检查会下载并校验仓库快照/);
   expect(await page.evaluate(() => (window as any).__SKILL_PACKAGE_UPDATES_E2E__.fetches)).toEqual([]);
   const original = await registration(page);
   await row.getByRole("button", { name: `检查更新: ${PACKAGE_NAME}`, exact: true }).click();
@@ -134,6 +134,28 @@ test("GitHub checks stage a verified candidate and explicit Update preserves reg
   await openSkills(page);
   expect((await registration(page)).packageStorage.packageId).toBe(NEW_ID);
   expect(await page.evaluate(() => (window as any).__SKILL_PACKAGE_UPDATES_E2E__.fetches)).toEqual([]);
+});
+
+test("a package update keeps per-entry modes and new entries inherit the package default", async ({ page }) => {
+  const modal = await openSkills(page);
+  const toggle = modal.getByRole("switch", { name: "Team workflow: 启用" });
+  const mode = modal.getByRole("combobox", { name: "review: 使用方式" });
+  await expect(mode).toBeDisabled();
+  await expect(mode).toHaveValue("disabled");
+  await toggle.click();
+  await expect(mode).toHaveValue("manual");
+  await mode.selectOption("auto");
+  await modal.getByRole("button", { name: "检查更新: Team workflow" }).click();
+  await modal.getByRole("button", { name: "更新: Team workflow", exact: true }).click();
+  await expect(modal.getByRole("combobox", { name: "release: 使用方式" })).toHaveValue("manual");
+  await expect(mode).toHaveValue("auto");
+  await page.reload();
+  await openSkills(page);
+  await expect(mode).toHaveValue("auto");
+  await modal.getByRole("button", { name: "review", exact: true }).click();
+  await modal.getByRole("button", { name: "恢复技能包默认设置" }).click();
+  await expect(mode).toHaveValue("manual");
+  expect((await registration(page)).packageEntryModes).toBeUndefined();
 });
 
 test("latest, network failure and source mismatch show localized retryable states", async ({ page }) => {

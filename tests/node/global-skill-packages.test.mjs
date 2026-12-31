@@ -51,6 +51,26 @@ test("real store reimport of identical global package keeps one registration and
   assert.deepEqual(useAppStore.getState().skills[0], original);
 });
 
+test("individual modes stay with the registration and matching entry paths on replacement", () => {
+  const entry = "skills/one/SKILL.md";
+  const other = "skills/two/SKILL.md";
+  const original = registration({ active: true, entryPoints: [entry, other] });
+  const sibling = registration({ id: "sibling", packageStorage: { kind: "global", packageId: "f".repeat(64) } });
+  useAppStore.setState({ skills: [original, sibling] });
+  useAppStore.getState().updateSkill(original.id, { packageEntryModes: {
+    [entry]: "disabled", [other]: "manual", "outside/SKILL.md": "auto",
+  } });
+  const [changed, untouched] = useAppStore.getState().skills;
+  assert.deepEqual(changed.packageEntryModes, { [entry]: "disabled", [other]: "manual" });
+  assert.equal(untouched, sibling);
+  useAppStore.getState().addSkill(original);
+  assert.equal(useAppStore.getState().skills[0], changed);
+  const newVersion = { packageId: "c".repeat(64), entryPoint: entry, entryPoints: [entry], files: [entry] };
+  assert.deepEqual(api.globalSkillRegistration(changed, newVersion).packageEntryModes, { [entry]: "disabled" });
+  useAppStore.getState().updateSkill(original.id, { type: "instruction", packageStorage: undefined });
+  assert.equal(useAppStore.getState().skills[0].packageEntryModes, undefined);
+});
+
 test("real store owns an awaitable legacy package migration without requiring a current workspace", () => {
   assert.equal(typeof useAppStore.getState().migrateLegacySkillPackages, "function");
 });
@@ -129,6 +149,19 @@ test("migration duplicates preserve disabled/manual choices conservatively and a
   assert.equal(f.get()[0].allowImplicitInvocation, false);
   assert.equal((await api.migrateLegacySkillRegistrations(f.io)).migrated, 0);
   assert.equal(f.observed.length, 2);
+});
+
+test("merging identical installs keeps the most restrictive per-entry choices", async () => {
+  const path = meta().entryPoint;
+  const manual = legacy("one", "/one", { allowImplicitInvocation: false });
+  const auto = registration({ active: true, packageEntryModes: { [path]: "auto" } });
+  const disabled = legacy("two", "/two", { packageEntryModes: { [path]: "disabled" } });
+  for (const [records, mode] of [[[auto, manual], "manual"], [[manual, disabled], "disabled"], [[auto, disabled], "disabled"]]) {
+    const f = fixture(records);
+    await api.migrateLegacySkillRegistrations(f.io);
+    assert.equal(f.get().length, 1);
+    assert.deepEqual(f.get()[0].packageEntryModes, { [path]: mode });
+  }
 });
 
 test("missing legacy owner stays fail-closed and is never promoted", async () => {

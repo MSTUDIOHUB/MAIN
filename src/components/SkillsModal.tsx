@@ -15,20 +15,22 @@ import {
 import { subscribeSkillDiscovery } from "../lib/skillDiscoveryEvents";
 import { isExternalSkillSourceEnabled, normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
 import { inspectExternalSkillCompatibility } from "../lib/externalSkillCompatibility";
-import { isSafeProtocolPackagePath } from "../lib/protocolPackages";
+import { resolvePackageSkillMode } from "../lib/protocolPackages";
+import {
+  briefSkillDescription, canReadPackageSkills, packageSkillModePatch, readPackagePreviews, type PackageSkillPreview,
+} from "../lib/packageSkillPreviews";
 import { verifiedGlobalSkillPackage } from "../lib/globalSkillPackages";
 import {
   discoverPersonalAgentSkills,
   extractGlobalSkillPackage,
   fetchAndInstallGithubSkillPackage,
-  loadGlobalSkillPackageCatalog,
   listRegisteredLocalAgentSkillPaths,
   registerLocalAgentSkill,
   unregisterLocalAgentSkill,
   type DiscoveredPersonalAgentSkill,
   type GithubSkillDownloadProgress,
 } from "../lib/ipc";
-import type { Skill } from "../lib/appTypes";
+import type { Skill, SkillInvocationMode } from "../lib/appTypes";
 import ToggleSwitch from "./ToggleSwitch";
 import { checkGithubSkillUpdate, type GithubSkillUpdateCandidate } from "../lib/githubSkillUpdates";
 import "./KnowledgeModal.css";
@@ -47,38 +49,6 @@ function cleanupProtocolPackage(localPath: string | null, workspace: string | nu
   }).catch((error) => {
     console.error("Pending protocol package cleanup failed:", error);
   });
-}
-
-interface PackageSkillPreview {
-  name: string;
-  description: string;
-  unavailable?: boolean;
-}
-
-async function readPackagePreviews(
-  packagePath: string,
-  entryPoints: string[],
-  workspace: string,
-  fallbackName: string,
-  storage?: Skill["packageStorage"],
-): Promise<PackageSkillPreview[]> {
-  const batch = storage ? await loadGlobalSkillPackageCatalog(storage.packageId).catch(() => null) : null;
-  const documents = new Map(batch?.meta.packageId === storage?.packageId
-    ? batch?.documents.map((document) => [document.relativePath, document.content]) : []);
-  return Promise.all(entryPoints.map(async (entry) => {
-    const fallback = entry.replace(/\\/g, "/").split("/").slice(-2, -1)[0] || fallbackName;
-    try {
-      if (!storage && !isSafeProtocolPackagePath(packagePath, entry)) throw new Error("Invalid Skill entry path");
-      const content = storage
-        ? documents.get(entry)
-        : await invoke<string>("read_file", { path: `${packagePath}/${entry}`, workspace });
-      if (typeof content !== "string") throw new Error("Skill document unavailable");
-      const parsed = parseSkillDocument(content, fallback, "");
-      return { name: parsed.name, description: parsed.description, unavailable: !content.trim() || parsed.warnings.length > 0 };
-    } catch {
-      return { name: fallback, description: "", unavailable: true };
-    }
-  }));
 }
 
 const SKILLS_COPY = {
@@ -146,6 +116,10 @@ const SKILLS_COPY = {
     modelDiscoverable: "允许模型自动匹配",
     modelDiscoverableDesc: "开启后，模型可按任务选择技能。关闭后，请用 $ 或 @ 指定技能。",
     manualOnly: "仅手动",
+    packageLoading: "正在读取技能…", packageUnreadable: "无法读取技能", packageWorkspace: "请切换到安装此技能包的项目。",
+    packageManualRule: "作者仅允许手动调用，可用 $ 选择此技能。", restoreMode: "恢复技能包默认设置",
+    packageDefaultHint: "这是整包的默认设置。单独设置的调用方式和作者限制优先生效。",
+    entrySettings: "已单独设置",
     systemPromptContent: "SKILL.md 内容",
     edit: "编辑",
     preview: "预览",
@@ -219,6 +193,10 @@ const SKILLS_COPY = {
     modelDiscoverable: "Allow model matching",
     modelDiscoverableDesc: "Allow MAIN to choose eligible Skills for a task. When off, use $ or @ to select one manually.",
     manualOnly: "Manual only",
+    packageLoading: "Reading Skills…", packageUnreadable: "Skill unavailable", packageWorkspace: "Switch to the project where you installed this package.",
+    packageManualRule: "The author requires manual selection. Type $ to choose this Skill.", restoreMode: "Restore package default",
+    packageDefaultHint: "This sets the package default. Individual choices and author restrictions take precedence.",
+    entrySettings: "Custom modes",
     systemPromptContent: "SKILL.md Content",
     edit: "Edit",
     preview: "Preview",
@@ -255,6 +233,76 @@ function SkillSelect({ children, ...props }: SelectHTMLAttributes<HTMLSelectElem
     <select {...props}>{children}</select>
     <IconChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
   </span>;
+}
+
+function SkillModeSelect({ name, mode, allowAuto, disabled, onChange, copy }: {
+  name: string; mode: SkillInvocationMode; allowAuto: boolean; disabled: boolean;
+  onChange: (mode: SkillInvocationMode) => void; copy: SkillsCopy;
+}) {
+  return <SkillSelect aria-label={`${name}: ${copy.externalMode}`} value={mode === "auto" && !allowAuto ? "manual" : mode}
+    disabled={disabled} title={allowAuto ? undefined : copy.packageManualRule}
+    onChange={event => onChange(event.target.value as SkillInvocationMode)}>
+    <option value="auto" disabled={!allowAuto}>{copy.externalAuto}</option>
+    <option value="manual">{copy.externalManual}</option>
+    <option value="disabled">{copy.externalDisabled}</option>
+  </SkillSelect>;
+}
+
+function PackageSkillList({ skill, workspace, copy, updateSkill }: {
+  skill: Skill; workspace: string; copy: SkillsCopy; updateSkill: SkillsModalProps["updateSkill"];
+}) {
+  const listId = useId();
+  const [entries, setEntries] = useState<PackageSkillPreview[]>();
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const { packageStorage, packagePath, entryPoint, entryPoints, name } = skill;
+  const readable = canReadPackageSkills(skill, workspace);
+  useEffect(() => {
+    if (!readable) return;
+    let current = true;
+    void readPackagePreviews({ packageStorage, packagePath, entryPoint, entryPoints, name }, workspace)
+      .then(items => { if (current) setEntries(items); })
+      .catch(() => { if (current) setEntries([]); });
+    return () => { current = false; };
+  }, [readable, packageStorage, packagePath, entryPoints, entryPoint, workspace, name]);
+
+  const setMode = (entry: PackageSkillPreview, mode?: SkillInvocationMode) => {
+    if (!skill.active || entry.unavailable || (mode === "auto" && !entry.authorAllowsAuto)) return;
+    if (useAppStore.getState().skills.find(item => item.id === skill.id) !== skill) return;
+    updateSkill(skill.id, packageSkillModePatch(skill, entry, mode ?? null));
+  };
+
+  if (!readable) return <p role="status" className="knowledge-muted">{copy.packageWorkspace}</p>;
+  if (!entries) return <p role="status" className="knowledge-muted">{copy.packageLoading}</p>;
+  if (!entries.length) return <p role="alert" className="knowledge-error">{copy.previewUnavailable}</p>;
+  return <ul className="skills-installed-entries" aria-label={skill.name}>
+    {entries.map((entry, index) => {
+      const opened = expanded === entry.entryPoint;
+      const detailsId = `${listId}-entry-${index}`;
+      const mode = resolvePackageSkillMode(skill, entry.entryPoint, entry.authorAllowsAuto);
+      return <li key={entry.entryPoint} data-package-skill-path={entry.entryPoint}>
+        <div className="skills-installed-row">
+          <button type="button" className="skills-entry-toggle" aria-expanded={opened} aria-controls={detailsId}
+            onClick={() => setExpanded(opened ? null : entry.entryPoint)} title={entry.entryPoint}>
+            <IconChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+            <strong>{entry.name}</strong>
+          </button>
+          {entry.unavailable ? <span className="knowledge-muted">{copy.packageUnreadable}</span>
+            : <div className="skills-mode-controls">
+              <SkillModeSelect name={entry.name} mode={mode} allowAuto={entry.authorAllowsAuto} disabled={!skill.active}
+                onChange={next => setMode(entry, next)} copy={copy} />
+            </div>}
+        </div>
+        <div id={detailsId} className="skills-entry-details" hidden={!opened}>
+          {entry.description && <p title={entry.description}>{briefSkillDescription(entry.description)}</p>}
+          {entry.unavailable || entry.warning ? <p>{copy.previewUnavailable}</p> : null}
+          {!entry.unavailable && !entry.authorAllowsAuto && <p>{copy.packageManualRule}</p>}
+          <p className="font-mono">{entry.entryPoint}</p>
+          {skill.active && !entry.unavailable && skill.packageEntryModes?.[entry.entryPoint] &&
+            <button type="button" className="knowledge-link" onClick={() => setMode(entry)}>{copy.restoreMode}</button>}
+        </div>
+      </li>;
+    })}
+  </ul>;
 }
 
 function ExternalSkillCard({ skill, workspace, selections, setSelection, copy, showName = true }: ExternalSkillCardProps) {
@@ -306,13 +354,8 @@ function ExternalSkillCard({ skill, workspace, selections, setSelection, copy, s
             </SkillSelect>
           )}
           {skill.pathUnavailable ? null : (
-            <SkillSelect aria-label={`${skill.name}: ${copy.externalMode}`} value={currentMode === "auto" && !implicitAllowed ? "manual" : currentMode}
-              disabled={!identity || (projectOnly && !projectScope)}
-              onChange={(event) => selectMode(event.target.value as ExternalSkillMode)}>
-              <option value="auto" disabled={!implicitAllowed}>{copy.externalAuto}</option>
-              <option value="manual">{copy.externalManual}</option>
-              <option value="disabled">{copy.externalDisabled}</option>
-            </SkillSelect>
+            <SkillModeSelect name={skill.name} mode={currentMode} allowAuto={implicitAllowed}
+              disabled={!identity || (projectOnly && !projectScope)} onChange={selectMode} copy={copy} />
           )}
         </div>
       </div>
@@ -662,7 +705,7 @@ export default function SkillsModal({
     setFormPackageWorkspace(skill.workspaceScope || null);
     setPackagePreviews([]);
     if (skill.type === "package" && (skill.packageStorage || (skill.packagePath && skill.workspaceScope))) {
-      void readPackagePreviews(skill.packagePath || "", entries, skill.workspaceScope || "", skill.name, skill.packageStorage).then((previews) => {
+      void readPackagePreviews(skill, skill.workspaceScope || "").then((previews) => {
         if (generation === uploadGeneration.current) setPackagePreviews(previews);
       });
     }
@@ -703,7 +746,7 @@ export default function SkillsModal({
       setUploadStatus("preview");
       const storage = { kind: "global" as const, packageId: result.packageId };
       const entries = [...new Set(result.entryPoints)];
-      const previews = await readPackagePreviews("", entries, "", result.name, storage);
+      const previews = await readPackagePreviews({ name: result.name, entryPoints: entries, packageStorage: storage }, "");
       if (generation !== uploadGeneration.current) return;
       if (formPackagePath && formPackagePath !== originalPackagePath) {
         cleanupProtocolPackage(formPackagePath, formPackageWorkspace);
@@ -783,19 +826,18 @@ export default function SkillsModal({
       : state?.phase === "stale" ? copy.updateStale : state?.phase === "conflict" ? copy.updateConflict
         : state?.phase === "apply_error" ? copy.updateSaveFailed
           : state?.phase === "error" ? state.sourceError ? copy.updateSourceFailed : copy.updateFailed : "";
-    return <div className="mt-2 space-y-2" data-testid={`skill-package-update-${skill.id}`}>
-      <p className="break-all font-mono" style={{ color: "var(--surface-text-muted)" }}>{skill.githubSource.repository} @ {skill.githubSource.branch}</p>
-      <p className="text-[10px] leading-relaxed" style={{ color: "var(--surface-text-muted)" }}>{copy.updateCheckHint}</p>
+    return <div className="skills-package-update" data-testid={`skill-package-update-${skill.id}`}>
+      <span className="skills-break">{skill.githubSource.repository} @ {skill.githubSource.branch}</span>
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" aria-label={`${copy.checkUpdates}: ${skill.name}`} disabled={state?.phase === "checking"}
-          onClick={() => void handleCheckPackageUpdate(skill)} className="rounded-md border px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
-          style={{ borderColor: "var(--surface-border)", color: "var(--surface-text)" }}>
+        <button type="button" className="knowledge-button" title={copy.updateCheckHint}
+          aria-label={`${copy.checkUpdates}: ${skill.name}`} disabled={state?.phase === "checking"}
+          onClick={() => void handleCheckPackageUpdate(skill)}>
           {state?.phase === "checking" ? copy.checkingUpdate : copy.checkUpdates}
         </button>
         {(state?.phase === "checking" || candidate) && <button type="button" aria-label={`${copy.cancelUpdate}: ${skill.name}`} onClick={() => discardPackageUpdate(skill.id)} className="rounded-md border px-2.5 py-1.5 text-[11px]"
           style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>{copy.cancelUpdate}</button>}
       </div>
-      {candidate && <div className="rounded-md border p-3" style={{ borderColor: "var(--surface-border)", background: "var(--surface-0)", color: "var(--surface-text)" }}>
+      {candidate && <div className="skills-update-candidate rounded-md border p-3" style={{ borderColor: "var(--surface-border)", background: "var(--surface-0)", color: "var(--surface-text)" }}>
         <p className="text-[11px] font-semibold">{copy.updateCandidate}</p>
         <p className="mt-1 break-all font-mono text-[11px]">{skill.packageStorage.packageId.slice(0, 12)} → {candidate.meta.packageId.slice(0, 12)}</p>
         <p className="mt-1 text-[11px]">{copy.containsSkills(skill.entryPoints?.length || 1)} → {copy.containsSkills(candidate.meta.entryPoints.length)}</p>
@@ -1003,7 +1045,8 @@ export default function SkillsModal({
                       disabled={busy} aria-current={!isAddingSkill && currentId === id ? "true" : undefined} onClick={() => chooseManaged(id)}>
                       <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                       <span><strong>{skill.name}</strong>
-                        {(!skill.active || skill.allowImplicitInvocation === false) && <small>{skill.active ? copy.manualOnly : copy.off}</small>}
+                        {!skill.active ? <small>{copy.off}</small> : skill.packageEntryModes ? <small>{copy.entrySettings}</small>
+                          : skill.allowImplicitInvocation === false && <small>{copy.manualOnly}</small>}
                       </span>
                     </button>
                   </li>;
@@ -1145,19 +1188,20 @@ export default function SkillsModal({
                       {!isFormEditing && <p className="knowledge-muted">{existingPackage ? copy.alreadyAdded(existingPackage.name) : copy.readyToSave}</p>}
                     </div>
                     <ul className="skills-package-contents">
-                      {packagePreviews.map((preview, index) => (
-                        <li key={formEntryPoints[index]}>
+                      {packagePreviews.map(preview => (
+                        <li key={preview.entryPoint}>
                           {preview.description ? <details>
                             <summary>
                               <strong>{preview.name}</strong>
-                              <span className="knowledge-muted">{preview.description}</span>
                               <IconChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
                             </summary>
+                            <p className="knowledge-muted">{preview.description}</p>
+                            {!preview.authorAllowsAuto && <p className="knowledge-muted">{copy.packageManualRule}</p>}
                           </details> : <strong>{preview.name}</strong>}
                         </li>
                       ))}
                     </ul>
-                    {packagePreviews.some((preview) => preview.unavailable) && <p role="alert" className="knowledge-muted">{copy.previewUnavailable}</p>}
+                    {packagePreviews.some(preview => preview.unavailable || preview.warning) && <p role="alert" className="knowledge-muted">{copy.previewUnavailable}</p>}
                   </div>}
                 </div>}
 
@@ -1183,7 +1227,7 @@ export default function SkillsModal({
                     aria-describedby={`${titleId}-matching`} />
                   <div>
                     <span className="knowledge-section-label">{copy.modelDiscoverable}</span>
-                    <p id={`${titleId}-matching`} className="knowledge-muted">{copy.modelDiscoverableDesc}</p>
+                    <p id={`${titleId}-matching`} className="knowledge-muted">{formType === "package" ? copy.packageDefaultHint : copy.modelDiscoverableDesc}</p>
                   </div>
                 </div>
                 <div className="knowledge-form-actions">
@@ -1227,15 +1271,18 @@ export default function SkillsModal({
                 </div>
               </div>}
               {selectedManaged.desc && <p className="skills-description">{selectedManaged.desc}</p>}
-              {selectedManaged.type === "package" ? <div className="skills-detail-card">
-                <p>{selectedManaged.packageStorage?.kind === "global"
-                  ? copy.globalScope : selectedManaged.workspaceScope ? `${copy.projectScope} ${selectedManaged.workspaceScope}` : copy.unknownScope}</p>
-                <p className="knowledge-muted skills-break">
-                  {copy.installedAt} {selectedManaged.packageStorage?.kind === "global"
-                    ? `${copy.globalLocation} · ${selectedManaged.packageStorage.packageId.slice(0, 12)}` : selectedManaged.packagePath}
-                </p>
-                {renderPackageUpdate(selectedManaged)}
-              </div> : selectedManaged.content && <div className="skills-markdown">
+              {selectedManaged.type === "package" ? <>
+                <div className="skills-package-info knowledge-muted">
+                  <span title={copy.installedAt + " " + (selectedManaged.packageStorage
+                    ? `${copy.globalLocation} · ${selectedManaged.packageStorage.packageId}` : selectedManaged.packagePath || "")}>
+                    {selectedManaged.packageStorage ? copy.globalScope
+                      : selectedManaged.workspaceScope ? `${copy.projectScope} ${selectedManaged.workspaceScope}` : copy.unknownScope}
+                  </span>
+                  {renderPackageUpdate(selectedManaged)}
+                </div>
+                <PackageSkillList key={JSON.stringify([selectedManaged.id, selectedManaged.packageStorage?.packageId, selectedManaged.packagePath, workspace])}
+                  skill={selectedManaged} workspace={workspace} copy={copy} updateSkill={updateSkill} />
+              </> : selectedManaged.content && <div className="skills-markdown">
                 <MarkdownRenderer content={selectedManaged.content} />
               </div>}
             </> : selectedExternal ? <>

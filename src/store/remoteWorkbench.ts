@@ -18,6 +18,9 @@ import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { subagentStatusLabel } from "../lib/subagentPresentation";
 import { GLOBAL_CHAT_KEY, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import { loadSkillPickerCandidates } from "../lib/skillPicker";
+import type { Skill } from "../lib/appTypes";
+import { briefSkillDescription, canReadPackageSkills, packageSkillModePatch, readPackagePreviews } from "../lib/packageSkillPreviews";
+import { resolvePackageSkillMode } from "../lib/protocolPackages";
 import { remoteCapabilities, isRemoteWorkspaceAllowed } from "./remoteAccess";
 import { readRemoteHistoryState, readRemoteSessionState, readRemoteTranscript } from "./remoteSessionHost";
 import { useAppStore, type AppState } from "./useAppStore";
@@ -53,7 +56,7 @@ export function isWorkbenchMutation(action: RemoteWorkbenchAction) {
     case "git": return action.operation !== "status" && action.operation !== "suggest";
     case "canvas": return !!action.edit;
     case "agents": return Boolean(action.stopId || action.stopAll || action.clearEnded);
-    case "skills": return !!action.toggleId;
+    case "skills": return !!(action.toggleId || action.change);
     case "engineManual": return "presetId" in action;
     case "knowledge": return !!(action.create || action.toggleId || action.rebuildId);
     case "settings": return !!action.language;
@@ -213,6 +216,52 @@ async function canvas(workspace: string, action: Action<"canvas">, guard: Guard)
   } };
 }
 
+// A setting change or package replacement creates a new registration object.
+// Old row references then expire, without sending a file path to the phone.
+const packageReferences = new WeakMap<Skill, Map<string, string>>();
+function packageEntryReference(skill: Skill, entryPoint: string) {
+  let refs = packageReferences.get(skill);
+  if (!refs) {
+    refs = new Map();
+    packageReferences.set(skill, refs);
+  }
+  if (!refs.has(entryPoint)) refs.set(entryPoint, crypto.randomUUID());
+  return refs.get(entryPoint)!;
+}
+
+async function remoteSkills(workspace: string, action: Action<"skills">, guard: Guard): Promise<RemoteWorkbenchResult> {
+  guard("library");
+  const list = () => useAppStore.getState().skills.filter(s => !s.workspaceScope || s.workspaceScope === workspace);
+  const { toggleId, openPackageId, change } = action;
+  if ((change && !openPackageId) || (toggleId && openPackageId)) throw new Error("请选择一项技能操作");
+  if (toggleId) {
+    const item = list().find(s => s.id === toggleId);
+    if (!item || typeof action.enabled !== "boolean") throw new Error("技能不可用");
+    if (item.active !== action.enabled) useAppStore.getState().toggleSkill(item.id);
+  }
+  const item = openPackageId && list().find(s => s.id === openPackageId);
+  if (openPackageId && (!item || !canReadPackageSkills(item, workspace))) throw new Error("技能包不可用");
+  const entries = item ? await readPackagePreviews(item, workspace) : [];
+  guard("library");
+  if (item && !list().includes(item)) throw new Error("技能设置已变化，请重新选择");
+  if (item && change) {
+    const references = packageReferences.get(item);
+    const entry = typeof change.reference === "string" && entries.find(e => references?.get(e.entryPoint) === change.reference);
+    if (!entry) throw new Error("技能设置已变化，请重新选择");
+    useAppStore.getState().updateSkill(item.id, packageSkillModePatch(item, entry, change.mode));
+  }
+  return { kind: "skills", entries: list().map(s => ({
+    id: s.id, name: s.name, description: s.desc, enabled: s.active,
+    ...(canReadPackageSkills(s, workspace) ? { isPackage: true } : {}),
+    ...(s.id === openPackageId ? { packageEntries: entries.map(entry => ({
+      reference: packageEntryReference(s, entry.entryPoint), name: entry.name,
+      description: briefSkillDescription(entry.description), unavailable: entry.unavailable,
+      mode: resolvePackageSkillMode(s, entry.entryPoint, entry.authorAllowsAuto),
+      authorAllowsAuto: entry.authorAllowsAuto, overridden: !!s.packageEntryModes?.[entry.entryPoint],
+    })) } : {}),
+  })) };
+}
+
 export async function runRemoteWorkbench(
   target: RemoteSessionTarget, action: RemoteWorkbenchAction, state: AppState, valid: () => boolean, _commandId: string,
 ): Promise<RemoteWorkbenchResult> {
@@ -329,16 +378,7 @@ export async function runRemoteWorkbench(
         ...(packageName ? { packageName } : {}),
       })) };
     }
-    case "skills": {
-      guard("library");
-      const list = () => useAppStore.getState().skills.filter(s => !s.workspaceScope || s.workspaceScope === workspace);
-      if (action.toggleId) {
-        const item = list().find(s => s.id === action.toggleId);
-        if (!item || typeof action.enabled !== "boolean") throw new Error("技能不可用");
-        if (item.active !== action.enabled) state.toggleSkill(item.id);
-      }
-      return { kind: "skills", entries: list().map(s => ({ id: s.id, name: s.name, description: s.desc, enabled: s.active })) };
-    }
+    case "skills": return remoteSkills(workspace, action, guard);
     case "knowledge": {
       guard("library");
       if (action.create?.trim()) state.upsertKnowledgeBase(await knowledgeCreateBase(action.create.trim().slice(0, 128)));

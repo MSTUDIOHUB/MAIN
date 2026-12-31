@@ -1,7 +1,7 @@
 import type { Skill } from "./appTypes";
 import type { GlobalSkillPackageMeta } from "./ipc";
 import { normalizeGithubSkillSource } from "./githubSkillSource";
-import { isSafeGlobalSkillRelativePath } from "./protocolPackages";
+import { isSafeGlobalSkillRelativePath, normalizePackageEntryModes } from "./protocolPackages";
 
 export const SKILL_PACKAGE_BACKUP_KEY = "main-skill-package-migration-backup-v1";
 
@@ -23,13 +23,15 @@ export function verifiedGlobalSkillPackage(meta: GlobalSkillPackageMeta): Global
 
 export function globalSkillRegistration(skill: Skill, rawMeta: GlobalSkillPackageMeta): Skill {
   const meta = verifiedGlobalSkillPackage(rawMeta);
-  const { packagePath: _path, workspaceScope: _scope, ...record } = skill;
+  const { packagePath: _path, workspaceScope: _scope, packageEntryModes: previousModes, ...record } = skill;
+  const packageEntryModes = normalizePackageEntryModes(previousModes, meta.entryPoints);
   return {
     ...record,
     type: "package",
     packageStorage: { kind: "global", packageId: meta.packageId },
     entryPoint: meta.entryPoint,
     entryPoints: [...meta.entryPoints],
+    ...(packageEntryModes ? { packageEntryModes } : {}),
   };
 }
 
@@ -56,6 +58,24 @@ function legacyPackage(skill: Skill): boolean {
     !!skill.workspaceScope?.trim();
 }
 
+// Merging identical legacy installations must also respect a restriction
+// chosen on just one of their Skills. Untouched entries still inherit.
+function mergedRegistration(base: Skill, records: Skill[]): Skill {
+  const modes: NonNullable<Skill["packageEntryModes"]> = {};
+  for (const path of base.entryPoints ?? []) {
+    if (!records.some(record => record.packageEntryModes?.[path])) continue;
+    const choices = records.map(record => record.packageEntryModes?.[path] ??
+      (record.allowImplicitInvocation === false ? "manual" : "auto"));
+    modes[path] = choices.includes("disabled") ? "disabled" : choices.includes("manual") ? "manual" : "auto";
+  }
+  return {
+    ...base,
+    active: records.every(record => record.active),
+    allowImplicitInvocation: records.every(record => record.allowImplicitInvocation !== false),
+    ...(Object.keys(modes).length ? { packageEntryModes: modes } : {}),
+  };
+}
+
 /** Only package registration fields are backed up; never provider config or credentials. */
 export function backupLegacySkillRegistrations(skills: readonly Skill[]): void {
   const storage = globalThis.localStorage;
@@ -67,6 +87,7 @@ export function backupLegacySkillRegistrations(skills: readonly Skill[]): void {
     active: skill.active, allowImplicitInvocation: skill.allowImplicitInvocation,
     packagePath: skill.packagePath, workspaceScope: skill.workspaceScope,
     entryPoint: skill.entryPoint, entryPoints: skill.entryPoints,
+    packageEntryModes: skill.packageEntryModes,
   }));
   const key = (item: Record<string, unknown>) => JSON.stringify([item.id, item.workspaceScope, item.packagePath]);
   const saved = new Set(previous.map(key));
@@ -125,21 +146,12 @@ export async function migrateLegacySkillRegistrations(io: SkillPackageMigrationI
         // Existing migration policy is conservative; a new/edited global
         // registration during the copy is a later user choice and wins.
         if (initial.includes(existing)) {
-          replacements.set(existing, {
-            ...existing,
-            active: existing.active && records.every((record) => record.active),
-            allowImplicitInvocation: existing.allowImplicitInvocation !== false &&
-              records.every((record) => record.allowImplicitInvocation !== false),
-          });
+          replacements.set(existing, mergedRegistration(existing, [existing, ...records]));
         }
         records.forEach((record) => removed.add(record));
       } else {
         const first = records[0]!;
-        replacements.set(first, {
-          ...globalSkillRegistration(first, verified.get(first)!),
-          active: records.every((record) => record.active),
-          allowImplicitInvocation: records.every((record) => record.allowImplicitInvocation !== false),
-        });
+        replacements.set(first, mergedRegistration(globalSkillRegistration(first, verified.get(first)!), records));
         records.slice(1).forEach((record) => removed.add(record));
       }
       migrated += records.length;

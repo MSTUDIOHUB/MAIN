@@ -276,6 +276,79 @@ for (const theme of ["light", "dark", "black"] as const) {
   });
 }
 
+test("the file picker counts every match before limiting the visible results", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  const input = page.getByTestId("composer-textarea");
+  await expect(input).toBeVisible();
+  await page.evaluate(() => {
+    const ipc = (window as any).__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    const files = ["README.md", ...Array.from({ length: 25 }, (_, i) => `hero_${i}.png`)];
+    ipc.invoke = async (cmd: string, args: unknown) => cmd === "list_directory"
+      ? files.map(name => ({ name, is_dir: false }))
+      : invoke(cmd, args);
+  });
+  const menu = page.getByTestId("file-picker-menu");
+  await input.fill("@hero");
+  await expect(menu.getByRole("button")).toHaveCount(20);
+  await expect(menu).toContainText("匹配 25 个文件");
+  await input.fill("@hero_23");
+  await expect(menu).toContainText("匹配 1 个文件");
+  await input.fill("@hero_99");
+  await expect(menu).toContainText("匹配 0 个文件");
+  await expect(menu.getByRole("status")).toHaveText("无匹配文件");
+  await input.fill("@");
+  await expect(menu).toContainText("共 26 个文件");
+});
+
+test("the file picker keeps names readable and selects the right path in a narrow composer", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  const input = page.getByTestId("composer-textarea");
+  await expect(input).toBeVisible();
+  const folder = "art/fantasy-heroes/master/characters/sprites/portraits";
+  const longName = "knight_attack_foreground_colour_spritesheet_front_003.png";
+  await page.evaluate(({ folder, longName }) => {
+    const ipc = (window as any).__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    const root = (window as any).__CODELY_E2E__.getSnapshot().currentWorkspace;
+    ipc.invoke = async (command: string, args: { path: string }) => {
+      if (command !== "list_directory") return invoke(command, args);
+      const relative = args.path.slice(root.length + 1);
+      if (relative === folder) return ["knight", "medic"].map(name => ({ name, is_dir: true }));
+      if (relative === folder + "/medic") return [{ name: "portrait.png", is_dir: false }];
+      if (relative === folder + "/knight") {
+        return ["portrait.png", longName, ...Array.from({ length: 8 }, (_, i) => `walk_${i}.png`)]
+          .map(name => ({ name, is_dir: false }));
+      }
+      return [{ name: folder.slice(relative ? relative.length + 1 : 0).split("/")[0], is_dir: true }];
+    };
+  }, { folder, longName });
+
+  await input.fill("检查 @hero");
+  const menu = page.getByTestId("file-picker-menu");
+  const files = menu.getByRole("button");
+  await expect(files).toHaveCount(11);
+  await expect(menu).not.toContainText(/导航|↵|Esc/);
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  await expect(menu.getByText("portrait.png", { exact: true })).toHaveCount(2);
+  const first = files.first();
+  await expect(first).toHaveAttribute("title", `${folder}/knight/portrait.png`);
+  const name = first.getByText("portrait.png", { exact: true });
+  const directory = first.getByText(`${folder}/knight/`, { exact: true });
+  expect((await directory.boundingBox())!.y).toBeGreaterThan((await name.boundingBox())!.y);
+  expect(await menu.getByText(longName, { exact: true }).evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await menu.screenshot({ path: testInfo.outputPath("file-picker-narrow.png") });
+
+  for (let i = 0; i < 10; i++) await input.press("ArrowDown");
+  await expect(files.last()).toHaveAttribute("aria-current", "true");
+  await expect(files.last()).toBeInViewport({ ratio: 0.99 });
+  await input.press("Enter");
+  await expect(menu).toHaveCount(0);
+  await expect(input).toHaveValue("检查 ");
+  await expect(page.getByTitle(`/tmp/e2e-composer-main-shortcuts/${folder}/medic/portrait.png`)).toBeVisible();
+});
+
 test("composer keeps a two-line minimum height and grows until it scrolls", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-main-shortcuts");
 

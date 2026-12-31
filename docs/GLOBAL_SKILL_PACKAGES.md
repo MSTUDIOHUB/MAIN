@@ -64,6 +64,17 @@ wrapper can be imported with the root license. The selected files must still
 fit the payload limit. The legacy workspace importer always uses the complete
 tree and enforces its original limit.
 
+## Invocation settings
+
+`allowImplicitInvocation` sets the package default. Each registration stores
+optional `packageEntryModes` keyed by exact relative `SKILL.md` path. An update
+keeps settings for existing paths and drops removed paths. New paths inherit the
+default. Both the settings UI and the next Turn use `resolvePackageSkillMode`.
+Disabling a package suspends every entry while preserving its settings.
+An author restriction in frontmatter or `agents/openai.yaml` always rules out
+automatic matching. Disabled entries are omitted from both pickers and the
+runtime catalog, including explicit activation.
+
 ## Manual GitHub updates
 
 Public `githubSource` provenance (repository and branch) belongs to the user

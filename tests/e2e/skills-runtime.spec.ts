@@ -112,6 +112,13 @@ test.beforeEach(async ({ page }) => {
       }
       if (cmd === "load_global_skill_package_catalog") {
         if (args?.packageId !== globalPackageId) throw new Error("Unknown package");
+        if (sessionStorage.getItem("package-restricted")) {
+          const config = "skills-main/skills/zzz-folder/agents/openai.yaml";
+          return { meta: { ...globalMeta, files: [...entryPoints, config] }, documents: [
+            ...entryPoints.map(relativePath => ({ relativePath, content: packageFiles[packageRoot + "/" + relativePath] })),
+            { relativePath: config, content: "policy:\n  allow_implicit_invocation: false" },
+          ] };
+        }
         return { meta: globalMeta, documents: entryPoints.map((relativePath) => ({
           relativePath, content: (window as any).__SKILLS_RUNTIME_E2E__.invalidMetadata
             ? "---\nname: [broken\n---\nInvalid metadata fixture" : packageFiles[`${packageRoot}/${relativePath}`],
@@ -630,6 +637,51 @@ test("a Unity skill collection imports all entries and activates the final skill
   await expect.poll(() => page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().currentTurnResultKind ?? null)).toBe("success");
   const requests = await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.requests.map((request: any) => request.body));
   expect(requests.some((body: string) => body.includes("[EXPLICITLY ACTIVATED SKILL") && body.includes("UNITY_LAST_SKILL_SENTINEL"))).toBe(true);
+});
+
+test("installed package rows show effective settings and filter the picker across reloads", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=global-chat-tool-scope");
+  await page.evaluate(() => sessionStorage.setItem("package-restricted", "yes"));
+  const modal = await openPackageForm(page);
+  await modal.getByRole("button", { name: "上传 ZIP", exact: true }).click();
+  await modal.getByRole("button", { name: "保存技能", exact: true }).click();
+  const first = modal.getByRole("combobox", { name: "unity-cli: 使用方式" });
+  const manual = modal.getByRole("combobox", { name: "zzz-sprite-tool: 使用方式" });
+  const title = modal.getByRole("button", { name: "zzz-sprite-tool", exact: true });
+  await expect(first).toHaveValue("auto");
+  await expect(manual).toHaveValue("manual");
+  await expect(manual.locator('option[value="auto"]')).toBeDisabled();
+  await expect(title).toHaveAttribute("aria-expanded", "false");
+  await expect(modal.getByText("Unity fixture workflow.").first()).toBeHidden();
+  await title.press("Enter");
+  await expect(title).toHaveAttribute("aria-expanded", "true");
+  await expect(modal.getByText("作者仅允许手动调用", { exact: false })).toBeVisible();
+  await expect(modal.getByText("Unity fixture workflow.").last()).toBeVisible();
+  await first.selectOption("manual");
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await modal.screenshot({ path: testInfo.outputPath("entry-modes-" + theme + ".png"), animations: "disabled" });
+  }
+  await title.click();
+  await expect(title).toHaveAttribute("aria-expanded", "false");
+  await manual.selectOption("disabled");
+  const toggle = modal.getByRole("switch", { name: "Unity Skills: 启用" });
+  await toggle.click();
+  await expect(first).toHaveValue("disabled");
+  await expect(first).toBeDisabled();
+  await toggle.click();
+  await expect(first).toHaveValue("manual");
+  await expect(manual).toHaveValue("disabled");
+  await page.reload();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  await expect(first).toHaveValue("manual");
+  await expect(manual).toHaveValue("disabled");
+  await modal.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.getByTestId("composer-textarea").fill("$");
+  const picker = page.getByRole("listbox", { name: "MAIN 技能" });
+  await expect(picker.getByRole("option").filter({ hasText: "unity-cli" })).toContainText("仅手动");
+  await expect(picker.getByText("zzz-sprite-tool", { exact: true })).toHaveCount(0);
 });
 
 test("canceling a global import leaves shared cache unregistered", async ({ page }) => {

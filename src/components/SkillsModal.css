@@ -36,12 +36,8 @@
 .skills-github-inputs { display: grid; grid-template-columns: minmax(130px, 1fr) minmax(88px, .52fr) auto; gap: 7px; }
 .skills-github-inputs input { width: 100%; }
 .skills-package-contents { display: grid; grid-template-columns: minmax(0, 1fr); max-height: 128px; gap: 6px; margin-top: 7px; overflow: auto; }
-.skills-package-contents summary { display: flex; align-items: center; gap: 8px; cursor: pointer; }
-.skills-package-contents summary strong { max-width: 50%; }
-.skills-package-contents summary span { flex: 1; min-width: 0; }
-.skills-package-contents details:not([open]) summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.skills-package-contents details[open] summary { flex-wrap: wrap; justify-content: space-between; }
-.skills-package-contents details[open] summary span { order: 1; flex-basis: 100%; }
+.skills-package-contents summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
+.skills-package-contents details p { margin-top: 4px; }
 .skills-form:has(.skills-package-import) .knowledge-form-actions {
   position: sticky;
   bottom: 0;
@@ -52,6 +48,23 @@
 }
 
 .skills-detail-actions { min-height: 32px; }
+.skills-package-info, .skills-package-update { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 14px; min-width: 0; overflow-wrap: anywhere; }
+.skills-package-info { margin-bottom: 12px; }
+.skills-package-update { flex: 1 1 auto; justify-content: space-between; }
+.skills-package-update > :is(p, .skills-update-candidate) { flex-basis: 100%; }
+.skills-installed-entries { border: 1px solid var(--surface-border-soft); border-radius: 9px; background: var(--surface-1); }
+.skills-installed-entries li + li { border-top: 1px solid var(--surface-border-soft); }
+.skills-installed-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 12px; }
+.skills-entry-toggle { flex: 1; display: flex; align-items: center; min-width: 0; min-height: 36px; gap: 9px; text-align: left; border-radius: 5px; }
+.skills-entry-toggle strong { color: var(--knowledge-ink); font-weight: 550; overflow-wrap: anywhere; }
+.skills-entry-toggle svg { flex: none; color: var(--knowledge-muted); transform: rotate(-90deg); }
+.skills-entry-toggle[aria-expanded="true"] svg { transform: none; }
+.skills-entry-toggle:hover :is(strong, svg) { color: var(--knowledge-accent); }
+.skills-installed-row .skills-mode-controls { flex-shrink: 0; }
+.skills-installed-row select:disabled { opacity: .65; cursor: not-allowed; }
+.skills-entry-details { padding: 0 14px 13px 35px; font-size: 12px; line-height: 1.55; color: var(--knowledge-muted); overflow-wrap: anywhere; }
+.skills-entry-details > * + * { margin-top: 7px; }
+.skills-entry-details .font-mono { font-size: 11px; color: var(--surface-text-subtle); }
 .skills-description { margin-bottom: 14px; overflow-wrap: anywhere; }
 .skills-break { overflow-wrap: anywhere; }
 .skills-detail-card, .skills-markdown {
@@ -97,6 +110,9 @@
 .skills-dialog .knowledge-rail:has(.skills-source-settings) { overflow-y: auto; }
 
 @media (max-width: 660px) {
+  .skills-installed-row { padding-inline: 8px; gap: 6px; }
+  .skills-installed-row .skills-mode-controls { max-width: 47%; }
+  .skills-entry-details { padding-inline: 12px; }
   .skills-github-inputs { grid-template-columns: minmax(0, 1fr) minmax(0, .75fr); }
   .skills-github-inputs button { justify-self: start; }
 }
