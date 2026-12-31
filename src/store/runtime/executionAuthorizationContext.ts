@@ -59,7 +59,7 @@ import {
 } from "./executionValidationCorrection";
 
 export const RUNTIME_V2_VALIDATION_TOOL_NAMES = new Set([
-  "run_command", "browser_evaluate", "computer_use",
+  "run_command", "browser_evaluate", "computer_use", "inspect_images",
 ]);
 
 export interface RuntimeV2ToolAuthorizationResult {

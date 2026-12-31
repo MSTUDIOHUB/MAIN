@@ -150,7 +150,19 @@
 - [复验调度](../src/lib/runtime/validationRetry.ts)从已记录的命令恢复符合条件的直接执行检查。修正后按原工作目录、当前权限和文件版本复验，不能从输出日志拼接或盲目重放任意命令。计划和执行约定各自跟踪必要检查。另一项通过不能冲掉原失败，修复后的有效通过也不应被历史失败永久盖住。
 - 举例来说，同时修改 Python 与 JavaScript 文件后，`node --check` 只证明对应脚本的语法。如果 Python 用例仍失败，允许查阅诊断、按授权修复并复验原用例。已覆盖用户要求时，不额外要求运行项目里所有工具。
 
+[命令截图采集](../src/store/runtime/executionCommandVisuals.ts)只处理成功结束的前台命令。指定 `screenshot_paths` 时只核对执行前已观察的工作区路径。未指定时，从标准输出和错误输出中[逐字段解析](../src/lib/commandVisualPaths.ts) JSON 明确标出的图片产物，验证命令还可返回纯文本路径。没有直出的图片路径时，可读取回执中 `manifest`、`metadata` 或 `report` 指向的 JSON 清单，只取 `outputs` 或 `artifacts` 中列出的图片，不扫描目录。动态发现的清单和图片都要在命令执行期间更新，读取前后版本一致。清单声明大小或摘要时一并核对。每条命令最多采集 6 张，优先保留清单标出的预览图。
+
+排查缺图时，在调试日志中按 `commandKey` 关联 `store.runtime_v2_validation_visual_capture_failed`，查看 `reason` 和可用的路径摘要 `pathHash`。采集失败不重放命令，不改变命令回执。模型仍可根据结果补查、纠错和复验。
+
 [截图展示](../src/lib/validationVisual.ts)按回合、来源、原图内容摘要、状态和诊断合并，保留采集次数和每次工具回执。历史记录缺少摘要时保留原样。原路径被覆盖时，旧图只使用内容匹配的缓存或已保存的缩略图。[模型投递](../src/store/runtime/executionValidationVisual.ts)仅在同次运行、同一模型端点已成功接收，且相关回复仍在当前上下文中时省去重复图像。压缩丢失回复、切换模型、恢复或收到新指引后要重新核对。去重不能阻止复验或增加验收覆盖。
+
+### 工作区成图验收
+
+直接执行的工作区修改可从用户要求或已采纳的调查结论中引用成图外观要求。预判的附件格式可能因已选择的可执行技能而改变，按[实际交付方式](../src/store/runtime/submissionContext.ts)接纳 `image` 条件。程序行为、界面渲染和交互仍分别验收。工具步骤和可选建议不增加验收条件。
+
+[图片检查](../src/store/runtime/executionImageInspection.ts)沿用工作区读取权限。`inspect_images` 用 `paths` 读取图片并生成编号对照图。[可见像素与透明区域测量](../src/lib/imageInspection.ts)只描述事实，前景重合度在原始分辨率下居中比较，不设美术合格线。模型根据用户要求给出判断和可见依据。
+
+只有本次模型请求确实收到对照图，且复核时同组文件的顺序和内容摘要仍匹配，才能用 `review` 和 `criterion_ids` 记录结论。[验收回放](../src/lib/runtime/executeEvidence.ts)关联读取、模型决策和复核回执，改动后重验。未投递或无法复核的要求显示为尚未验证。命令成功、截图采集和模型自述都不能单独证明成图合格。原图不进入运行时检查点。
 
 ### Unity 需要区分的三层结果
 

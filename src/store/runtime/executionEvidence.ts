@@ -223,6 +223,7 @@ export function isRuntimeV2ValidationPassed(
   if (result.timedOut === true || result.timeout === true || result.error) {
     return false;
   }
+  if (toolName === "inspect_images") return result.type === "image.review" && result.passed === true && !!result.proof;
   if (primitive?.kind === "finite_command") {
     // A package selector can match nothing and still return zero.
     if (primitive.segments?.some(segment => segment.role === "validator" && /^pnpm\s/.test(segment.command)) &&
@@ -463,6 +464,7 @@ export function toolCompletionFor(
     }
     const projection = runtimeV2ToolEvidenceProjection({
       ports: input,
+      commandKey: command.idempotencyKey,
       toolName,
       args,
       target,
@@ -523,6 +525,9 @@ export function toolCompletionFor(
     failureReasonCode,
   );
   if (receipt.type !== "validation.completed" || !receipt.evidence.length) return receipt;
+  if (toolName === "inspect_images" && status === "succeeded" && output && typeof output === "object" && "proof" in output) {
+    return { ...receipt, observations: { imageReview: output.proof as import("../../lib/runtime/imageAcceptance").ImageReviewReceipt } };
+  }
   const captured = input.live.validationVisualCapture?.command.idempotencyKey === command.idempotencyKey;
   const observations = validationObservations(toolName, output, captured);
   return Object.keys(observations).length ? { ...receipt, observations } : receipt;

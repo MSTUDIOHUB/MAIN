@@ -41,12 +41,16 @@ export async function preflightRuntimeV2ContractValidators(
   workspace: string,
   signal: AbortSignal,
   plannedNewTargets: readonly string[] = [],
+  extraReadRoots: readonly string[] = [],
 ): Promise<string | undefined> {
   for (const [index, check] of validations.entries()) {
     if (!check.command || (check.kind !== "finite_command" && check.kind !== "assertion")) continue;
     signal.throwIfAborted();
     try {
-      const decision = await shellPermissionPreflight(check.command, workspace, { cwd: check.cwd });
+      const decision = await shellPermissionPreflight(check.command, workspace, {
+        cwd: check.cwd,
+        ...(extraReadRoots.length > 0 ? { extraReadRoots } : {}),
+      });
       signal.throwIfAborted();
       if (decision?.decision !== "deny") continue;
       const correction = shellInputCorrection(decision.matchedRule || "", "en", "run_command");

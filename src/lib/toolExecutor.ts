@@ -78,6 +78,7 @@ import {
 import { runGitDiffTool, runGitStatusTool } from "./gitTools";
 import {
   LOAD_SKILL_TOOL_NAME,
+  listAdmittedExternalSkillRoots,
   type SkillCatalogSnapshot,
 } from "./agentSkills";
 import { executeAgentSkillTool } from "./agentSkillExecutor";
@@ -513,7 +514,15 @@ export async function executeTool(
     case "list_directory": {
       const rawPath = (args.path as string) || ".";
       const dirPath = rawPath === "." ? workspace : rawPath;
-      const nodes = await invoke<Array<{ name: string; path: string; is_dir: boolean }>>("list_directory", { path: dirPath, workspace, ...(fullAccess() ? { fullAccess: true } : {}) });
+      const extraReadRoots = typeof listAdmittedExternalSkillRoots === "function"
+        ? listAdmittedExternalSkillRoots(options.skillCatalog)
+        : [];
+      const nodes = await invoke<Array<{ name: string; path: string; is_dir: boolean }>>("list_directory", {
+        path: dirPath,
+        workspace,
+        ...(fullAccess() ? { fullAccess: true } : {}),
+        ...(extraReadRoots.length > 0 ? { extraReadRoots: [...extraReadRoots] } : {}),
+      });
       return formatDirectoryNodesForTool(nodes, workspace);
     }
 
@@ -965,6 +974,9 @@ export async function executeTool(
     case "run_command": {
       const command = String(args.command || "").trim();
       if (!command) throw new Error("Missing required parameter 'command'.");
+      const extraReadRoots = typeof listAdmittedExternalSkillRoots === "function"
+        ? listAdmittedExternalSkillRoots(options.skillCatalog)
+        : [];
       return await runCommand(
         command,
         parseOptionalString(args.input),
@@ -975,6 +987,7 @@ export async function executeTool(
         fullAccess(),
         options.commandDeadlineUnixMs,
         options.commandPermissionWatch,
+        extraReadRoots.length > 0 ? extraReadRoots : undefined,
       );
     }
 

@@ -1,4 +1,5 @@
 import { decodeSkillDraft, displaySkillMentions } from "../skillMentions";
+import { redactPendingReviewSecrets } from "../terminalCredentials";
 import { isolatedTestLines } from "./isolatedTest";
 import { describeWorkspaceToolFailure } from "../workspaceToolFailure";
 import type { TurnAggregateV1 } from "./aggregate";
@@ -208,13 +209,21 @@ export function renderRuntimeV2AcceptanceSection(
     lines.push(zh ? "- 已采集截图，当前版本没有通过的渲染状态断言。"
       : "- Screenshot captured. No rendered-state assertion passed on this version.");
   }
+  const shownReviews = new Set<string>();
   for (const check of facts.outcomeChecks ?? []) {
-    const kind = zh ? check.requirement === "interaction" ? "交互" : check.requirement === "visual" ? "画面" : "行为"
+    const kind = check.requirement === "image" ? (zh ? "图片复核" : "Image review")
+      : zh ? check.requirement === "interaction" ? "交互" : check.requirement === "visual" ? "画面" : "行为"
       : check.requirement === "interaction" ? "Interaction" : check.requirement === "visual" ? "Rendering" : "Behavior";
     const status = check.evidenceId ? (zh ? "已验证" : "verified") + " (" + markdownCode(check.evidenceId) + ")"
       : check.failedEvidenceId ? (zh ? "检查未通过" : "check failed") + " (" + markdownCode(check.failedEvidenceId) + ")"
       : zh ? "尚未验证" : "unverified";
     lines.push(`- ${kind} · ${markdownCode(check.text.replace(/\s+/g, " "))} · ${status}`);
+    const reviewId = check.evidenceId || check.failedEvidenceId;
+    if (reviewId && check.reviewFindings && !shownReviews.has(reviewId)) {
+      shownReviews.add(reviewId);
+      const findings = redactPendingReviewSecrets(check.reviewFindings).replace(/\s+/g, " ");
+      lines.push(`  - ${zh ? "模型观察" : "Model observations"} · ${markdownCode(findings)}`);
+    }
   }
   if (facts.deniedIsolatedProbes) {
     lines.push(zh

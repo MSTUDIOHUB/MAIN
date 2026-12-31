@@ -1,6 +1,7 @@
 import { beginCommandObservation, commandFeedback } from "./executionCommandEvidence";
-import { resolveSkillId, skillReference } from "../../lib/agentSkills";
+import { listAdmittedExternalSkillRoots, resolveSkillId, skillReference } from "../../lib/agentSkills";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
+import { executeImageInspection } from "./executionImageInspection";
 import { observeCommandImages, type CommandImageBaseline } from "./executionCommandVisuals";
 import { mainToolReceipts } from "./executionMainPolicy";
 import { resolveRuntimeV2ToolNativeRoot, runtimeV2FullAccessOption } from "./executionFullAccess";
@@ -72,7 +73,7 @@ import { attachRuntimeV2WorkspaceObservations, boundUnityWorkspaceWriteVersions,
 import { continuedPlanDriftReceipt, prepareRuntimeV2AuthorizedMutation, projectValidationManifestDriftReceipt, resolveRuntimeV2ToolEffectGate, runtimeV2ToolAuthorizationRejectionReceipt, runtimeV2ToolPreExecutionReceipt } from "./executionToolGateReceipt";
 import { browserEvaluateToolTimeoutMs, runCommandToolTimeoutMs, runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./executionToolOutcome";
 import { getValidationVisualSourceByTool } from "../../lib/validationVisual";
-import { captureRuntimeV2CommandVisuals, captureRuntimeV2ValidationVisual } from "./executionValidationVisual";
+import { captureRuntimeV2CommandVisuals, captureRuntimeV2ValidationVisual, logVisualCaptureFailure } from "./executionValidationVisual";
 import { runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
 
@@ -346,7 +347,16 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
         if (recordedContract) {
           const { changes, validations } = recordedContract.receipt.contract;
           const plannedNewTargets = changes.filter(change => change.operation === "create").flatMap(change => change.targets);
-          const rejection = await preflightRuntimeV2ContractValidators(validations, input.context.runWorkspace || "", signal, plannedNewTargets);
+          const extraReadRoots = typeof listAdmittedExternalSkillRoots === "function"
+            ? listAdmittedExternalSkillRoots(input.context.skillCatalog)
+            : [];
+          const rejection = await preflightRuntimeV2ContractValidators(
+            validations,
+            input.context.runWorkspace || "",
+            signal,
+            plannedNewTargets,
+            extraReadRoots,
+          );
           if (rejection) return runtimeV2ToolAuthorizationRejectionReceipt({ ...effectInput, rejection: {
             allowed: false, reason: rejection, failureKind: "protocol_invalid", reasonCode: "execution_contract_validator_unavailable",
           } });
@@ -374,6 +384,7 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
                 onPermissionWait: ms => { systemPermissionWaitMs = ms; },
                 ...deadline(toolName),
                 task: async (deadlineUnixMs, commandPermissionWatch) => {
+                  if (toolName === "inspect_images") return executeImageInspection(input, command, executionArgs, signal);
                   if (toolName === CREATE_ARTIFACT_TOOL_NAME) {
                     try {
                       const created = createChatArtifact(executionArgs);
@@ -450,11 +461,16 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
                   return result;
                 },
               });
-        if (getValidationVisualSourceByTool(toolName)?.allowedRelativeDir && !signal.aborted) {
-          await captureRuntimeV2ValidationVisual(input, command, toolName, rawOutput, signal, executionArgs).catch(() => {});
-        }
-        if (toolName === "run_command" && !signal.aborted) {
-          await captureRuntimeV2CommandVisuals(input, command, rawOutput, executionArgs, commandStartedAtMs, signal, imageBaseline).catch(() => {});
+        // The operation has already run. Preview failures must not replay or fail it.
+        try {
+          if (toolName === "run_command" && !signal.aborted) {
+            await captureRuntimeV2CommandVisuals(input, command, rawOutput, executionArgs, commandStartedAtMs, signal, imageBaseline);
+          } else if (getValidationVisualSourceByTool(toolName)?.allowedRelativeDir && !signal.aborted) {
+            await captureRuntimeV2ValidationVisual(input, command, toolName, rawOutput, signal, executionArgs);
+          }
+        } catch {
+          if (!signal.aborted) logVisualCaptureFailure(input, command,
+            toolName === "run_command" ? "command_screenshot" : toolName, "capture_exception");
         }
         if (toolName === "knowledge_search") {
           const trace = knowledgeSearchTraceFields(rawOutput);

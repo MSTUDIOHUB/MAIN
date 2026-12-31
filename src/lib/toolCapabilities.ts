@@ -168,6 +168,7 @@ const READ_ONLY_BUILT_INS = new Set([
   "cancel_subagent",
   "list_directory",
   "read_file",
+  "inspect_images",
   "read_document",
   "analyze_tabular_document",
   "query_tabular_document",

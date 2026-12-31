@@ -42,7 +42,13 @@ import {
   normalizeRuntimeV2ChildToolCalls,
   runtimeV2ChildOutputTokenLimit,
 } from "./executionSubagentPolicy";
-import { adaptiveReasoningPolicy, createReasoningOnlyBudget } from "./adaptiveReasoning";
+import {
+  adaptiveReasoningPolicy,
+  createReasoningOnlyBudget,
+  isOmlxReasoningProvider,
+  resolveLocalThinkingBudgetTokens,
+  stepDownLocalReasoningEffort,
+} from "./adaptiveReasoning";
 import { claimReasoningRecovery, reasoningRepetitionScope } from "./executionReasoningRepetition";
 import type { ExecutionReadPressure } from "../../lib/runtime/executionReadPressure";
 import {
@@ -55,12 +61,17 @@ import { runtimeV2ProviderContextAudit } from "./providerContextAudit";
 const RUNTIME_V2_SUBAGENT_PROVIDER_TIMEOUT_ERROR =
   "RUNTIME_V2_SUBAGENT_PROVIDER_REQUEST_TIMEOUT";
 const RUNTIME_V2_SUBAGENT_LOCAL_REASONING_ONLY_TIMEOUT_MS = 90_000;
+const MIN_SUBAGENT_LOWER_EFFORT_RETRY_BUDGET_MS = 20_000;
 
 export type RuntimeV2ChildResponseMode =
   | "action_or_final"
   | "report_required";
 
-export type RuntimeV2ChildOutputRecoveryMode = "disable_reasoning" | "bounded_feedback" | "lower_reasoning_effort";
+export type RuntimeV2ChildOutputRecoveryMode =
+  | "disable_reasoning"
+  | "bounded_feedback"
+  | "lower_reasoning_effort"
+  | "tier2_disable_reasoning";
 
 export interface RuntimeV2ChildRecoveryContext {
   readonly availableSourceTargets: readonly string[];
@@ -124,6 +135,8 @@ export interface RuntimeV2ChildStepResult extends RuntimeV2NormalizedProviderRes
   readonly reasoningRecoveryLimitMs?: number;
   /** Manual reasoning is preserved unless this timeout has an opted-in one-step fallback. */
   readonly outputRecoveryMode?: RuntimeV2ChildOutputRecoveryMode;
+  /** One-shot Tier 2 fallback when both initial and lower-effort retries time out in private reasoning. */
+  readonly tier2ReasoningOffFallback?: ProviderTransportAttempt;
   /** Truncated during private reasoning, before visible prose or any tool call. */
   readonly reasoningOnlyTruncation?: boolean;
   readonly truncationReason?: "reasoning_only_timeout" | "reasoning_char_limit" | "reasoning_repetition" | "output_limit";
@@ -245,10 +258,21 @@ export async function requestRuntimeV2ChildStep(input: {
       const settings = deriveBudgetedStreamSettings(state.config, budget);
       const localProfile = isLocalProfile(settings);
       const recovery = adaptiveReasoningPolicy(state.config, settings);
+      const allowEffortFallback = state.config.allowReasoningEffortFallback !== false;
+      const runAdaptiveEffort = recovery.manual && allowEffortFallback
+        ? input.ports.live.adaptiveLocalReasoningEffort
+        : undefined;
       const retryEffort = input.retryWithoutReasoning && input.outputRecoveryMode === "lower_reasoning_effort"
-        ? recovery.retryEffort : undefined;
-      const disableReasoning = input.retryWithoutReasoning && !recovery.manual &&
-        (input.outputRecoveryMode ?? "disable_reasoning") === "disable_reasoning";
+        ? (runAdaptiveEffort ? stepDownLocalReasoningEffort(runAdaptiveEffort, 1) : recovery.retryEffort)
+        : undefined;
+      const tier2DisableReasoning = Boolean(
+        input.retryWithoutReasoning && input.outputRecoveryMode === "tier2_disable_reasoning",
+      );
+      const disableReasoning = tier2DisableReasoning || Boolean(
+        input.retryWithoutReasoning && !recovery.manual &&
+        (input.outputRecoveryMode ?? "disable_reasoning") === "disable_reasoning",
+      );
+      const effectiveEffort = retryEffort ?? runAdaptiveEffort ?? settings.localReasoningEffort;
       const omitMaxTokens = !budget && !localProfile;
       const requestTokenBudget = Math.max(2_048, estimatedInputTokens + maxOutputTokens);
       const requestController = new AbortController();
@@ -268,6 +292,7 @@ export async function requestRuntimeV2ChildStep(input: {
       }
       let lane: Awaited<ReturnType<typeof acquireModelLane>> | null = null;
       let reasoningBudget: ReturnType<typeof createReasoningOnlyBudget> | undefined;
+      let childThinkingBudgetTokens: number | undefined;
       let memoryWait: string | undefined;
       const releaseLane = () => {
         const activeLane = lane;
@@ -330,27 +355,67 @@ export async function requestRuntimeV2ChildStep(input: {
             // Re-derived while streaming: siblings joining or leaving the lane
             // change this request's effective throughput after admission.
             const streamBeganAt = Date.now();
+            const effectiveRecoveryLimitMs =
+              input.retryWithoutReasoning &&
+              input.outputRecoveryMode === "lower_reasoning_effort" &&
+              typeof input.reasoningRecoveryLimitMs === "number" &&
+              input.reasoningRecoveryLimitMs > 0
+                ? Math.min(
+                    Math.max(input.reasoningRecoveryLimitMs, MIN_SUBAGENT_LOWER_EFFORT_RETRY_BUDGET_MS),
+                    Math.max(1, Math.floor(streamTimeoutMs * 0.5)),
+                  )
+                : input.reasoningRecoveryLimitMs;
             reasoningBudget =
-              localProfile && recovery.enabled && (!input.retryWithoutReasoning || recovery.manual)
+              !tier2DisableReasoning && localProfile && recovery.enabled && (!input.retryWithoutReasoning || recovery.manual)
                 ? createReasoningOnlyBudget(() => ({
                     baseTimeoutMs: RUNTIME_V2_SUBAGENT_LOCAL_REASONING_ONLY_TIMEOUT_MS,
                     isLocal: localProfile,
-                    effort: retryEffort ?? recovery.effort,
+                    effort: effectiveEffort ?? recovery.effort,
                     reserveRetry: recovery.manual && input.reasoningRecoveryLimitMs === undefined &&
                       input.responseMode === "action_or_final",
                     readPressure: input.readPressure,
-                    activeLaneRequests: Math.max(1, getModelLaneActiveRequestCount(state.config)),
+                    activeLaneRequests: typeof getModelLaneActiveRequestCount === "function"
+                      ? Math.max(1, getModelLaneActiveRequestCount(state.config))
+                      : 1,
                     estimatedInputTokens,
                     contextLimit: budget?.contextLimit,
                     remainingDeadlineMs: Math.max(1, streamTimeoutMs - (Date.now() - streamBeganAt)),
-                  }), input.reasoningRecoveryLimitMs)
+                  }), effectiveRecoveryLimitMs)
                 : undefined;
+            childThinkingBudgetTokens =
+              !disableReasoning &&
+              isOmlxReasoningProvider(settings) &&
+              settings.reasoningRequest !== "off" &&
+              (settings.localReasoningMode === "on" || Boolean(reasoningBudget))
+                ? resolveLocalThinkingBudgetTokens({
+                    effort: effectiveEffort ?? recovery.effort,
+                    maxOutputTokens,
+                    timeoutMs: reasoningBudget?.options.reasoningOnlyTimeoutMs,
+                    observedDecodeTokensPerSec: input.ports.live.observedLocalDecodeTokensPerSec,
+                    activeLaneRequests: typeof getModelLaneActiveRequestCount === "function"
+                      ? Math.max(1, getModelLaneActiveRequestCount(state.config))
+                      : 1,
+                    isRetry: Boolean(input.retryWithoutReasoning),
+                  })
+                : undefined;
+            const childStreamSettings = disableReasoning
+              ? {
+                  ...settings,
+                  reasoningRequest: "off" as const,
+                  ...(tier2DisableReasoning ? { localReasoningEffort: undefined, thinkingBudgetTokens: undefined } : {}),
+                  preserveAssistantReasoning: false,
+                }
+              : {
+                  ...settings,
+                  ...(effectiveEffort && effectiveEffort !== settings.localReasoningEffort
+                    ? { localReasoningEffort: effectiveEffort }
+                    : {}),
+                  ...(childThinkingBudgetTokens ? { thinkingBudgetTokens: childThinkingBudgetTokens } : {}),
+                };
             try {
               return await streamChatCompletion(
                 boundedRequestMessages,
-                disableReasoning
-                  ? { ...settings, reasoningRequest: "off", preserveAssistantReasoning: false }
-                  : retryEffort ? { ...settings, localReasoningEffort: retryEffort } : settings,
+                childStreamSettings,
                 {
                   ...observer,
                   contextAudit: runtimeV2ProviderContextAudit({
@@ -577,8 +642,11 @@ export async function requestRuntimeV2ChildStep(input: {
           jobId: input.job.id,
           transport: attempt.variant,
           ...(settings.localReasoningMode && { localReasoningMode: settings.localReasoningMode }),
-          ...(settings.localReasoningEffort && { localReasoningEffort: retryEffort ?? settings.localReasoningEffort }),
+          ...(!tier2DisableReasoning && (effectiveEffort || settings.localReasoningEffort)
+            ? { localReasoningEffort: effectiveEffort ?? settings.localReasoningEffort }
+            : {}),
           ...(settings.reasoningRequest && { reasoningRequest: disableReasoning ? "off" : settings.reasoningRequest }),
+          ...(childThinkingBudgetTokens ? { thinkingBudgetTokens: childThinkingBudgetTokens } : {}),
           toolName: normalized.toolCalls[0]?.name || null,
           toolNames: normalized.toolCalls.map((call) => call.name),
           concluded: normalized.toolCalls.length === 0 && normalized.diagnostics.length === 0,
@@ -611,6 +679,17 @@ export async function requestRuntimeV2ChildStep(input: {
                 (wire.clientStopReason !== "reasoning_repetition" || recovery.enabled) &&
                 deriveProviderAdapterCapabilities(settings).reasoningToggle
               ? "disable_reasoning" : "bounded_feedback";
+        const canTier2ReasoningOffFallback = Boolean(
+          input.retryWithoutReasoning &&
+          input.outputRecoveryMode === "lower_reasoning_effort" &&
+          reasoningOnly &&
+          wire.clientStopReason === "reasoning_only_timeout" &&
+          recovery.manual &&
+          allowEffortFallback &&
+          deriveProviderAdapterCapabilities(settings).reasoningToggle &&
+          !attempt.textEnvelope &&
+          input.responseMode === "action_or_final",
+        );
         return {
           ...normalized,
           visibleText: outputTruncated ? "" : visibleText,
@@ -621,6 +700,7 @@ export async function requestRuntimeV2ChildStep(input: {
             outputRecoveryMode,
             ...(reasoningOnly ? { reasoningOnlyTruncation: true } : {}),
           } : {}),
+          ...(canTier2ReasoningOffFallback ? { tier2ReasoningOffFallback: attempt, reasoningOnlyTruncation: true } : {}),
           ...(outputTruncated ? {
             truncationReason: wire.clientStopReason === "reasoning_only_timeout" ||
                 wire.clientStopReason === "reasoning_char_limit" || wire.clientStopReason === "reasoning_repetition"

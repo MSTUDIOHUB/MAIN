@@ -421,3 +421,84 @@ test("Tier 2 no-thinking fallback recovers after Tier 1 timeout without persisti
     "xhigh",
   ]);
 });
+
+test("resolveLocalThinkingBudgetTokens scales finishable budget down under lane concurrency", () => {
+  const { resolveLocalThinkingBudgetTokens } = port("adaptiveReasoning");
+  const single = resolveLocalThinkingBudgetTokens({
+    effort: "xhigh", maxOutputTokens: 32_768, timeoutMs: 120_000, observedDecodeTokensPerSec: 60,
+  });
+  const explicitOne = resolveLocalThinkingBudgetTokens({
+    effort: "xhigh", maxOutputTokens: 32_768, timeoutMs: 120_000, observedDecodeTokensPerSec: 60,
+    activeLaneRequests: 1,
+  });
+  const concurrentTwo = resolveLocalThinkingBudgetTokens({
+    effort: "xhigh", maxOutputTokens: 32_768, timeoutMs: 120_000, observedDecodeTokensPerSec: 60,
+    activeLaneRequests: 2,
+  });
+  assert.equal(explicitOne, single);
+  assert.equal(single, Math.floor(60 * 120 * 0.72));
+  assert.equal(concurrentTwo, Math.floor(30 * 120 * 0.72));
+});
+
+test("subagent on oMLX sends thinkingBudgetTokens, inherits adaptive effort, and protects lower-effort retry floor", async t => {
+  const f = fixture(t, [timedOut, timedOut, answer]);
+  f.config.allowReasoningEffortFallback = true;
+  f.live.adaptiveLocalReasoningEffort = "high";
+  const first = await f.child();
+  assert.equal(first.outputRecoveryMode, "lower_reasoning_effort");
+  assert.equal(f.calls[0].settings.localReasoningEffort, "high");
+  assert.ok(f.calls[0].settings.thinkingBudgetTokens > 0);
+  // Starved residual budget (8,747 ms) lifts to 20,000 ms floor under lower_reasoning_effort.
+  const second = await f.child({
+    retryWithoutReasoning: first.retryWithoutReasoning,
+    outputRecoveryMode: first.outputRecoveryMode,
+    reasoningRecoveryLimitMs: 8_747,
+  });
+  assert.equal(f.calls[1].settings.localReasoningEffort, "medium");
+  assert.ok(f.calls[1].settings.thinkingBudgetTokens > 0 && f.calls[1].settings.thinkingBudgetTokens <= 2_048);
+  assert.equal(f.calls[1].options.reasoningOnlyTimeoutMs, 20_000);
+  assert.ok(second.tier2ReasoningOffFallback, "double timeout at lower effort should expose Tier 2 fallback");
+
+  // With allowReasoningEffortFallback = false, the existing tight residual budget stays untouched (11,000 ms).
+  const fNoFallback = fixture(t, [timedOut, timedOut]);
+  fNoFallback.config.allowReasoningEffortFallback = false;
+  const firstNoFallback = await fNoFallback.child();
+  await fNoFallback.child({
+    retryWithoutReasoning: firstNoFallback.retryWithoutReasoning,
+    outputRecoveryMode: firstNoFallback.outputRecoveryMode,
+    reasoningRecoveryLimitMs: 11_000,
+  });
+  assert.equal(fNoFallback.calls[1].options.reasoningOnlyTimeoutMs, 11_000);
+  assert.equal(fNoFallback.calls[1].settings.localReasoningEffort, "xhigh");
+});
+
+test("startRuntimeV2Child uses one-shot Tier 2 reasoning-off fallback and restores auto on the next step", async t => {
+  const readCall = {
+    content: "", finishReason: "tool_calls",
+    toolCalls: [{ id: "read-1", name: "read_file", arguments: { path: "a.ts" } }],
+  };
+  const citedAnswer = () => {
+    const evId = f.calls[3]?.messages.map(m => String(m.content || "")).join("\n").match(/child:[^\s,]+:E1/)?.[0] ?? "";
+    const text = `Confirmed ok in a.ts (${evId}).`;
+    return { content: text, semanticContent: text, toolCalls: [], finishReason: "stop" };
+  };
+  const f = fixture(t, [timedOut, timedOut, readCall, citedAnswer]);
+  f.config.allowReasoningEffortFallback = true;
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  t.mock.method(port("executionSubagentAuthorization"), "childToolAllowed", async () => true);
+  t.mock.method(load("src/lib/toolExecutor.ts"), "executeTool", async () =>
+    "FILE: a.ts\nCONTENT_VERSION: sha256-" + "a".repeat(64) + "\n1: export const ok = true;\n",
+  );
+  const result = await port("executionSubagentRunner").startRuntimeV2Child(f.ports, f.job, controller.signal);
+  assert.equal(result.status, "completed");
+  assert.equal(f.calls.length, 4);
+  assert.deepEqual(f.calls.map(c => c.settings.reasoningRequest), ["auto", "auto", "off", "auto"]);
+  assert.deepEqual(f.calls.map(c => c.settings.localReasoningEffort), ["xhigh", "high", undefined, "xhigh"]);
+  assert.ok(f.calls[0].settings.thinkingBudgetTokens > 0);
+  assert.ok(f.calls[1].settings.thinkingBudgetTokens > 0 && f.calls[1].settings.thinkingBudgetTokens <= 2_048);
+  assert.equal(f.calls[2].settings.thinkingBudgetTokens, undefined);
+  assert.ok(f.calls[3].settings.thinkingBudgetTokens > 0);
+  const retries = f.events.filter(e => e.event === "runtime_v2_subagent_reasoning_retry");
+  assert.deepEqual(retries.map(e => e.data.recoveryMode), ["lower_reasoning_effort", "tier2_reasoning_off_fallback"]);
+});

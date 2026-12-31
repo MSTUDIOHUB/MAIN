@@ -58,6 +58,7 @@ export function resolveLocalThinkingBudgetTokens(input: {
   readonly maxOutputTokens: number;
   readonly timeoutMs?: number;
   readonly observedDecodeTokensPerSec?: number | null;
+  readonly activeLaneRequests?: number;
   readonly isRetry?: boolean;
   readonly truncationRecoveryOccurrence?: number;
 }): number {
@@ -72,8 +73,13 @@ export function resolveLocalThinkingBudgetTokens(input: {
     input.observedDecodeTokensPerSec > 0
     ? input.observedDecodeTokensPerSec
     : input.isRetry ? 50 : null;
+  const laneDivisor = typeof input.activeLaneRequests === "number" &&
+    Number.isFinite(input.activeLaneRequests) &&
+    input.activeLaneRequests > 1
+    ? Math.min(4, input.activeLaneRequests)
+    : 1;
   if (tokPerSec !== null && typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
-    const finishable = Math.max(512, Math.floor(tokPerSec * (input.timeoutMs / 1_000) * 0.72));
+    const finishable = Math.max(512, Math.floor((tokPerSec / laneDivisor) * (input.timeoutMs / 1_000) * 0.72));
     budget = Math.min(budget, finishable);
   }
   return Math.max(512, Math.floor(budget));

@@ -116,7 +116,7 @@ export interface SemanticTaskIntent {
   acceptanceChecks?: readonly {
     readonly source: "currentRequest" | "previousInvestigation";
     readonly excerpt: string;
-    readonly evidence: "behavioral" | "interaction" | "visual";
+    readonly evidence: "behavioral" | "interaction" | "visual" | "image";
   }[];
   mainOperations?: readonly import("./mainOperations").MainOperationGoal[];
   clarification?: import("./turnClarification").TurnClarification;

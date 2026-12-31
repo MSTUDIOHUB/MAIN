@@ -6,6 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 use tauri::{AppHandle, Manager};
 
@@ -20,6 +21,61 @@ const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(test)]
 thread_local! {
     static PACKAGE_VERIFICATION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn admitted_payload_roots() -> &'static Mutex<HashSet<PathBuf>> {
+    static ROOTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    ROOTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_admitted_payload_root(payload: &Path) {
+    let Ok(canonical) = payload.canonicalize() else {
+        return;
+    };
+    if !canonical.is_dir() {
+        return;
+    }
+    if let Ok(mut roots) = admitted_payload_roots().lock() {
+        roots.retain(|root| root.is_dir());
+        roots.insert(canonical);
+    }
+}
+
+pub(crate) fn is_admitted_package_root(candidate: &Path) -> bool {
+    if !candidate.is_dir() {
+        return false;
+    }
+    let Ok(canonical_candidate) = candidate.canonicalize() else {
+        return false;
+    };
+    if canonical_candidate != candidate {
+        return false;
+    }
+    let Ok(roots) = admitted_payload_roots().lock() else {
+        return false;
+    };
+    roots.iter().any(|payload| {
+        if !payload.is_dir() || !canonical_candidate.starts_with(payload) {
+            return false;
+        }
+        let Ok(rel) = canonical_candidate.strip_prefix(payload) else {
+            return false;
+        };
+        let mut cursor = payload.clone();
+        for component in rel.components() {
+            let Component::Normal(part) = component else {
+                return false;
+            };
+            cursor.push(part);
+            let Ok(meta) = fs::symlink_metadata(&cursor) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 /// Installation provenance belongs to a registration, not to shared content.
@@ -422,6 +478,7 @@ fn inspect_at_store(store: &Path, package_id: &str) -> Result<(PackageManifest, 
     if observed != manifest {
         return Err("Skill package contents do not match their immutable manifest".into());
     }
+    register_admitted_payload_root(&payload);
     Ok((manifest, payload))
 }
 
@@ -463,6 +520,7 @@ fn publish(
     match fs::rename(staging.path(), &destination) {
         Ok(()) => {
             let payload = regular_directory(&destination.join("payload"))?;
+            register_admitted_payload_root(&payload);
             Ok(metadata(&manifest, &payload, false))
         }
         Err(error) => {
@@ -1634,6 +1692,35 @@ mod tests {
             let link = pycache.join("link.pyc");
             symlink(&target, &link).unwrap();
             assert!(inspect_global_skill_package_at(root.path(), &package.package_id).is_err());
+            fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[test]
+    fn admitted_package_root_accepts_verified_payload_and_real_subdirs_only() {
+        let root = tempfile::tempdir().unwrap();
+        let package = import_fixture(root.path());
+        let payload = root
+            .path()
+            .join("skill-packages")
+            .join(&package.package_id)
+            .join("payload")
+            .canonicalize()
+            .unwrap();
+        let subdir = payload.join("a");
+        assert!(is_admitted_package_root(&payload));
+        assert!(is_admitted_package_root(&subdir));
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_canon = outside.path().canonicalize().unwrap();
+        assert!(!is_admitted_package_root(&outside_canon));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = payload.join("escaped-dir");
+            symlink(&outside_canon, &link).unwrap();
+            assert!(!is_admitted_package_root(&link));
             fs::remove_file(&link).unwrap();
         }
     }

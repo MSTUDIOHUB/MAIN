@@ -1,3 +1,4 @@
+import { listAdmittedExternalSkillRoots } from "../../lib/agentSkills";
 import { formatCommandJobReceipt, WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { cancelTurnCommandJobs, startCommandJob, waitCommandJob } from "../../lib/ipc";
 import type { RuntimeV2Command, ToolPort } from "../../lib/runtime";
@@ -114,6 +115,9 @@ export async function executeBackgroundRunCommand(
     : 5_000;
   const owner = { sessionKey: command.run.sessionKey, turnId: command.run.turnId, runId: command.run.runId };
   const fullAccessOption = runtimeV2FullAccessOption(input, command, signal);
+  const extraReadRoots = typeof listAdmittedExternalSkillRoots === "function"
+    ? listAdmittedExternalSkillRoots(input.context.skillCatalog)
+    : [];
   const snapshot = await executeRuntimeV2ToolWithDeadline({
     toolName: "run_command",
     toolTimeoutMs: initialWaitMs + 5_000,
@@ -128,6 +132,7 @@ export async function executeBackgroundRunCommand(
       permissionApproval: shellPermissionApproval,
       workingDirectory: getShellToolCwd(args),
       fullAccess: fullAccessOption.fullAccess?.(),
+      ...(extraReadRoots.length > 0 ? { extraReadRoots } : {}),
       owner,
     }),
   });

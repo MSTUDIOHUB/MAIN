@@ -186,6 +186,7 @@ export async function boundUnityWorkspaceWriteVersions(ports: RuntimeV2Execution
 
 export function runtimeV2ToolEvidenceProjection(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
+  readonly commandKey: string;
   readonly toolName: string;
   readonly args: Record<string, unknown>;
   readonly target: string;
@@ -196,6 +197,12 @@ export function runtimeV2ToolEvidenceProjection(input: {
   readonly effectKind?: RuntimeV2ToolEffectKind;
   readonly operationName?: string;
 } {
+  if (input.toolName === "inspect_images") {
+    const capture = input.ports.live.validationVisualCapture;
+    const files = capture?.command.idempotencyKey === input.commandKey ? capture.inspection?.files : undefined;
+    return { kind: "tool", effectKind: "observation",
+      targets: (files ?? []).map(({ path, digest }) => ({ target: path, version: digest })) };
+  }
   // The checklist lives in the receipt. Editing it cannot add evidence or renew recovery.
   if (input.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME || input.toolName === "run_isolated_test") {
     return { targets: [], kind: "tool", effectKind: "observation" };
@@ -313,6 +320,7 @@ export function recordRuntimeV2CommittedToolEffect(input: {
 }
 
 const BUILT_IN_STRUCTURED_VALIDATORS = new Set([
+  "inspect_images",
   "run_command",
   "browser_evaluate",
   "computer_use",

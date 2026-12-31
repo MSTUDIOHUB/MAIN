@@ -406,6 +406,7 @@ const READ_OPERATION_TOOL_NAMES = new Set([
   "git_status",
   "git_diff",
   "read_file",
+  "inspect_images",
   "read_document",
   "web_fetch",
   "repo_map_context",

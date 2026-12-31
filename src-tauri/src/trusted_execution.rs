@@ -213,6 +213,22 @@ pub(crate) fn inspect_shell_command_with_context(
     working_directory: Option<&Path>,
     access: FileSystemAccess,
 ) -> Result<TrustedShellInspection, ShellValidationError> {
+    inspect_shell_command_with_context_and_roots(
+        command,
+        workspace_root,
+        working_directory,
+        access,
+        &[],
+    )
+}
+
+pub(crate) fn inspect_shell_command_with_context_and_roots(
+    command: &str,
+    workspace_root: Option<&Path>,
+    working_directory: Option<&Path>,
+    access: FileSystemAccess,
+    extra_read_roots: &[PathBuf],
+) -> Result<TrustedShellInspection, ShellValidationError> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err(ShellValidationError::critical(
@@ -235,7 +251,14 @@ pub(crate) fn inspect_shell_command_with_context(
     let mut overall_risk = TrustedExecutionRisk::Low;
     for (raw, connector_after) in raw_segments {
         let (words, redirections) = parse_segment_words_and_redirections(&raw, access)?;
-        validate_segment_semantics(&raw, &words, workspace_root, working_directory, access)?;
+        validate_segment_semantics(
+            &raw,
+            &words,
+            workspace_root,
+            working_directory,
+            access,
+            extra_read_roots,
+        )?;
         let risk = if !redirections.is_empty() {
             TrustedExecutionRisk::High
         } else if connector_after.is_some() {
@@ -654,7 +677,7 @@ fn parse_segment_words_and_redirections(
             } else {
                 // Redirects are checked separately during execution. Keeping
                 // them out of argv preserves the executable in ">log rm file".
-                validate_workspace_path_token(&target, segment, true, None, None, access)?;
+                validate_workspace_path_token(&target, segment, true, None, None, access, &[], false)?;
                 source_fd
             };
             redirections.push(ShellRedirection {
@@ -780,12 +803,152 @@ fn is_delete_switch(access: FileSystemAccess, executable: &str, word: &str) -> b
             .is_some_and(|flags| flags.split('/').all(is_cmd_removal_flag))
 }
 
+fn resolve_in_extra_read_roots(
+    path: &Path,
+    extra_read_roots: &[PathBuf],
+) -> Option<TrustedWorkspacePath> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    for root in extra_read_roots {
+        if let Ok(trusted) = resolve_workspace_path(root, path, WorkspacePathMode::Existing) {
+            return Some(trusted);
+        }
+    }
+    None
+}
+
+fn is_read_only_skill_root_argument(
+    words: &[String],
+    executable_index: usize,
+    word_index: usize,
+) -> bool {
+    let executable = words
+        .get(executable_index)
+        .map(|word| command_basename(word).to_ascii_lowercase())
+        .unwrap_or_default();
+    let program = executable.strip_suffix(".exe").unwrap_or(&executable);
+    if matches!(
+        program,
+        "rm" | "rmdir"
+            | "unlink"
+            | "del"
+            | "erase"
+            | "rd"
+            | "remove-item"
+            | "mv"
+            | "move"
+            | "trash"
+            | "shred"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "touch"
+            | "mkdir"
+            | "ln"
+            | "truncate"
+            | "dd"
+            | "tee"
+            | "install"
+            | "git"
+    ) {
+        return false;
+    }
+    if matches!(program, "sed" | "perl")
+        && words
+            .iter()
+            .skip(executable_index + 1)
+            .any(|word| word == "--in-place" || word.starts_with("-i"))
+    {
+        return false;
+    }
+    if program == "find"
+        && words.iter().skip(executable_index + 1).any(|word| {
+            matches!(
+                word.as_str(),
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
+            )
+        })
+    {
+        return false;
+    }
+    let word = match words.get(word_index) {
+        Some(word) => word,
+        None => return false,
+    };
+    if let Some(rest) = word.strip_prefix("--") {
+        if let Some((flag, _)) = rest.split_once('=') {
+            if matches!(
+                flag.to_ascii_lowercase().as_str(),
+                "output"
+                    | "out"
+                    | "output-dir"
+                    | "out-dir"
+                    | "dest"
+                    | "destination"
+                    | "target"
+                    | "target-directory"
+                    | "report"
+                    | "review"
+                    | "write"
+            ) {
+                return false;
+            }
+        }
+    }
+    if word.starts_with('-')
+        && !word.starts_with("--")
+        && word.len() > 2
+        && matches!(word.as_bytes()[1], b'o' | b't')
+    {
+        return false;
+    }
+    if word_index > 0 {
+        let prev = words[word_index - 1].to_ascii_lowercase();
+        if matches!(
+            prev.as_str(),
+            "-o" | "-t"
+                | "--output"
+                | "--out"
+                | "--output-dir"
+                | "--out-dir"
+                | "--dest"
+                | "--destination"
+                | "--target"
+                | "--target-directory"
+                | "--report"
+                | "--review"
+                | "--write"
+        ) {
+            return false;
+        }
+    }
+    if matches!(program, "cp" | "copy") {
+        let last_non_flag = words
+            .iter()
+            .enumerate()
+            .skip(executable_index + 1)
+            .filter(|(_, token)| !token.starts_with('-'))
+            .map(|(idx, _)| idx)
+            .next_back();
+        if last_non_flag == Some(word_index) {
+            return false;
+        }
+    }
+    true
+}
+
 fn validate_segment_semantics(
     segment: &str,
     words: &[String],
     workspace_root: Option<&Path>,
     working_directory: Option<&Path>,
     access: FileSystemAccess,
+    extra_read_roots: &[PathBuf],
 ) -> Result<(), ShellValidationError> {
     let executable_index = executable_index(words);
     let executable = words
@@ -840,7 +1003,17 @@ fn validate_segment_semantics(
         {
             continue;
         }
-        validate_workspace_path_token(word, segment, false, workspace_root, working_directory, access)?;
+        let allow_extra_read_root = is_read_only_skill_root_argument(words, executable_index, index);
+        validate_workspace_path_token(
+            word,
+            segment,
+            false,
+            workspace_root,
+            working_directory,
+            access,
+            extra_read_roots,
+            allow_extra_read_root,
+        )?;
     }
     Ok(())
 }
@@ -894,6 +1067,8 @@ fn validate_workspace_path_token(
     workspace_root: Option<&Path>,
     working_directory: Option<&Path>,
     access: FileSystemAccess,
+    extra_read_roots: &[PathBuf],
+    allow_extra_read_root: bool,
 ) -> Result<(), ShellValidationError> {
     if redirection && is_null_device_redirection(word) {
         return Ok(());
@@ -918,11 +1093,31 @@ fn validate_workspace_path_token(
     let trusted_absolute = match access {
         FileSystemAccess::Full => is_local_absolute(path),
         FileSystemAccess::Workspace => {
-            !redirection
-                && path.is_absolute()
-                && workspace_root.is_some_and(|root| {
+            if !redirection && path.is_absolute() {
+                let in_workspace = workspace_root.is_some_and(|root| {
                     resolve_workspace_path(root, path, WorkspacePathMode::AllowMissing).is_ok()
-                })
+                });
+                if in_workspace {
+                    true
+                } else if !has_parent_dir
+                    && !extra_read_roots.is_empty()
+                    && resolve_in_extra_read_roots(path, extra_read_roots).is_some()
+                {
+                    if allow_extra_read_root {
+                        true
+                    } else {
+                        return Err(ShellValidationError::critical(
+                            ShellViolationKind::WorkspacePathEscape,
+                            Some(segment),
+                            "admitted skill directories are read-only",
+                        ));
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         }
     };
     let trusted_relative_parent = access == FileSystemAccess::Workspace
@@ -1468,15 +1663,32 @@ pub(crate) fn prepare_shell_execution_with_access(
     command: &str,
     access: FileSystemAccess,
 ) -> Result<PreparedTrustedShellExecution, TrustedExecutionError> {
+    prepare_shell_execution_with_access_and_roots(
+        workspace_root,
+        working_directory,
+        command,
+        access,
+        &[],
+    )
+}
+
+pub(crate) fn prepare_shell_execution_with_access_and_roots(
+    workspace_root: &Path,
+    working_directory: &Path,
+    command: &str,
+    access: FileSystemAccess,
+    extra_read_roots: &[PathBuf],
+) -> Result<PreparedTrustedShellExecution, TrustedExecutionError> {
     let trusted_working_directory = resolve_workspace_working_directory(
         access.root_for(workspace_root, working_directory),
         working_directory,
     )?;
-    let inspection = inspect_shell_command_with_context(
+    let inspection = inspect_shell_command_with_context_and_roots(
         command,
         Some(workspace_root),
         Some(trusted_working_directory.path()),
         access,
+        extra_read_roots,
     )?;
     // Relative paths keep their existing containment checks. A caller can
     // select another directory explicitly, without changing the workspace.
@@ -1532,7 +1744,16 @@ pub(crate) fn prepare_shell_execution_with_access(
                 || candidate.contains('/')
                 || candidate.contains('\\');
             if obvious_path || fs::symlink_metadata(cwd.join(&candidate)).is_ok() {
-                validate_path(&candidate)?;
+                if let Err(error) = validate_path(&candidate) {
+                    let allowed_skill_read = access == FileSystemAccess::Workspace
+                        && !extra_read_roots.is_empty()
+                        && is_read_only_skill_root_argument(&segment.words, executable_index, index)
+                        && resolve_in_extra_read_roots(Path::new(&candidate), extra_read_roots)
+                            .is_some();
+                    if !allowed_skill_read {
+                        return Err(error.into());
+                    }
+                }
             }
         }
         for redirection in &segment.redirections {
@@ -2571,6 +2792,119 @@ for base in ['a/b', 'c/d']:
             let escape_cmd = format!("python3 -c \"esc/{}\"", "a".repeat(350));
             prepare_trusted_shell_execution(root, root, &escape_cmd)
                 .expect_err("symlink prefix escape before a >255 byte tail must still fail");
+        }
+    }
+
+    #[test]
+    fn admitted_skill_read_roots_allow_read_only_scripts_and_block_mutations_and_escapes() {
+        let ws = workspace();
+        let outside = tempfile::tempdir().unwrap();
+        let skill_dir = outside.path().join("Application Support/skill");
+        let scripts_dir = skill_dir.join("scripts");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        let render = scripts_dir.join("render_pixelspec.py");
+        let qa = scripts_dir.join("pixel_qa.py");
+        let doc = skill_dir.join("SKILL.md");
+        fs::write(&render, "# render\n").unwrap();
+        fs::write(&qa, "# qa\n").unwrap();
+        fs::write(&doc, "# skill\n").unwrap();
+        let unapproved = outside.path().join("other");
+        fs::create_dir_all(&unapproved).unwrap();
+        let unapproved_script = unapproved.join("run.py");
+        fs::write(&unapproved_script, "# other\n").unwrap();
+
+        let skill_root = skill_dir.canonicalize().unwrap();
+        let ws_root = ws.path().canonicalize().unwrap();
+        let roots = vec![skill_root.clone()];
+
+        let ok_commands = [
+            format!(
+                "python3 \"{}\" --spec art/a.json --output-dir art/out",
+                render.canonicalize().unwrap().display()
+            ),
+            format!(
+                "python3 \"{}\" --input \"art/out/*.png\" --report art/qa.json",
+                qa.canonicalize().unwrap().display()
+            ),
+            format!("cat \"{}\"", doc.canonicalize().unwrap().display()),
+            format!(
+                "cp \"{}\" art/copied.py",
+                render.canonicalize().unwrap().display()
+            ),
+        ];
+        for cmd in &ok_commands {
+            prepare_shell_execution_with_access_and_roots(
+                &ws_root,
+                &ws_root,
+                cmd,
+                FileSystemAccess::Workspace,
+                &roots,
+            )
+            .unwrap_or_else(|err| panic!("expected allowed: {cmd}; got {err}"));
+        }
+
+        let blocked_commands = [
+            format!(
+                "python3 \"{}\"",
+                skill_root.join("scripts/missing.py").display()
+            ),
+            format!(
+                "python3 \"{}\" --output \"{}\"",
+                render.canonicalize().unwrap().display(),
+                skill_root.join("new.png").display()
+            ),
+            format!(
+                "python3 \"{}\" --output-dir \"{}\"",
+                render.canonicalize().unwrap().display(),
+                scripts_dir.canonicalize().unwrap().display()
+            ),
+            format!("echo x > \"{}\"", render.canonicalize().unwrap().display()),
+            format!("rm \"{}\"", render.canonicalize().unwrap().display()),
+            format!("mv \"{}\" art/x.py", render.canonicalize().unwrap().display()),
+            format!("chmod +x \"{}\"", render.canonicalize().unwrap().display()),
+            format!("touch \"{}\"", doc.canonicalize().unwrap().display()),
+            format!("mkdir \"{}\"", scripts_dir.canonicalize().unwrap().display()),
+            format!(
+                "cp art/local.py \"{}\"",
+                render.canonicalize().unwrap().display()
+            ),
+            format!(
+                "sed -i '' s/a/b/ \"{}\"",
+                doc.canonicalize().unwrap().display()
+            ),
+            format!(
+                "python3 \"{}/../other/run.py\"",
+                skill_root.display()
+            ),
+            format!(
+                "python3 \"{}\"",
+                unapproved_script.canonicalize().unwrap().display()
+            ),
+        ];
+        for cmd in &blocked_commands {
+            prepare_shell_execution_with_access_and_roots(
+                &ws_root,
+                &ws_root,
+                cmd,
+                FileSystemAccess::Workspace,
+                &roots,
+            )
+            .unwrap_err();
+        }
+
+        #[cfg(unix)]
+        {
+            let link = scripts_dir.join("escape.py");
+            std::os::unix::fs::symlink(unapproved_script.canonicalize().unwrap(), &link).unwrap();
+            let escaped = format!("python3 \"{}\"", link.display());
+            prepare_shell_execution_with_access_and_roots(
+                &ws_root,
+                &ws_root,
+                &escaped,
+                FileSystemAccess::Workspace,
+                &roots,
+            )
+            .expect_err("symlink inside skill root escaping outside must be rejected");
         }
     }
 }

@@ -190,6 +190,7 @@ async function runRuntimeV2Child(input: {
   let outputRecoveryMode: RuntimeV2ChildStepResult["outputRecoveryMode"];
   let reasoningRecoveryLimitMs: number | undefined;
   let reasoningRetryUsed = false;
+  let tier2ReasoningFallbackUsed = false;
   // Only accepted child evidence, a staged change or new user guidance
   // renews the reasoning window. A hint or an inherited read cannot.
   let reasoningBoundary = 0;
@@ -258,6 +259,7 @@ async function runRuntimeV2Child(input: {
         };
       }
       let result: RuntimeV2ChildStepResult;
+      const priorOutputRecoveryMode = outputRecoveryMode;
       try {
         result = await requestRuntimeV2ChildStep({
           ...input,
@@ -278,7 +280,12 @@ async function runRuntimeV2Child(input: {
         // A citation repair or another action may share the negotiated
         // transport. Only the actual retry consumes its private allowance.
         reasoningRecoveryLimitMs = undefined;
-        if (outputRecoveryMode === "lower_reasoning_effort") outputRecoveryMode = "bounded_feedback";
+        if (priorOutputRecoveryMode === "tier2_disable_reasoning") {
+          retryWithoutReasoning = undefined;
+          outputRecoveryMode = undefined;
+        } else if (outputRecoveryMode === "lower_reasoning_effort") {
+          outputRecoveryMode = "bounded_feedback";
+        }
       } catch (error) {
         if (asModelLaneResourceInterruption(error) || classifyProviderRequestFailure(error)?.kind === "rejected") throw error;
         if (
@@ -325,6 +332,21 @@ async function runRuntimeV2Child(input: {
                 inheritedEvidenceCount: inheritedEvidence.length,
                 truncationReason: result.truncationReason,
               }),
+            });
+            continue;
+          }
+          if (result.tier2ReasoningOffFallback && !tier2ReasoningFallbackUsed &&
+              (evidence.length > 0 || canRetryWithoutEvidence) &&
+              !input.signal.aborted && Date.now() < deadlineAt) {
+            tier2ReasoningFallbackUsed = true;
+            retryWithoutReasoning = result.tier2ReasoningOffFallback;
+            outputRecoveryMode = "tier2_disable_reasoning";
+            reasoningRecoveryLimitMs = undefined;
+            input.ports.logStoreEvent("runtime_v2_subagent_reasoning_retry", {
+              turnId: input.job.run.turnId, runId: input.job.run.runId, parentRunId: input.job.parentRunId,
+              jobId: input.job.id, transport: retryWithoutReasoning.variant, evidenceCount: evidence.length,
+              recoveryMode: "tier2_reasoning_off_fallback",
+              ...(result.truncationReason ? { truncationReason: result.truncationReason } : {}),
             });
             continue;
           }
@@ -720,6 +742,7 @@ async function runRuntimeV2Child(input: {
       };
       if (progressed) {
         reasoningRetryUsed = false;
+        tier2ReasoningFallbackUsed = false;
         retryWithoutReasoning = undefined;
         outputRecoveryMode = undefined;
         reportRepairUsed = false;

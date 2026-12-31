@@ -492,6 +492,22 @@ export function listImplicitExecutableSkillSummaries(
   return Object.fromEntries(entries.map((entry) => [entry.name, entry.description.trim().slice(0, 220)]));
 }
 
+export function listAdmittedExternalSkillRoots(
+  snapshot: SkillCatalogSnapshot | null | undefined,
+): readonly string[] {
+  if (!snapshot) return [];
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of modelVisibleEntries(snapshot)) {
+    if (entry.source !== "personal" && entry.source !== "package") continue;
+    const raw = typeof entry.realBasePath === "string" ? entry.realBasePath.trim() : "";
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    roots.push(raw);
+  }
+  return roots;
+}
+
 async function supportingFilesFor(
   basePath: string,
   entryPath: string,

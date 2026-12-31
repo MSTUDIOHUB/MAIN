@@ -1,4 +1,5 @@
 import { commandReproductions } from "./commandReproduction";
+import { INSPECT_IMAGES, MAX_REVIEW_IMAGES, MAX_IMAGE_FINDINGS_LENGTH } from "./imageAcceptance";
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DocumentReadback, verifiedDirectDocumentReadbackSequence } from "./documentReadback";
@@ -140,6 +141,7 @@ export function isRuntimeV2ValidationToolCall(
     "name" | "arguments"
   >,
 ): boolean {
+  if (call.name === INSPECT_IMAGES) return call.arguments.review !== undefined;
   if (call.name === "run_command") {
     const command = String(
       call.arguments.command || call.arguments.cmd || "",
@@ -177,6 +179,9 @@ function validationSupportsRequirement(
 ): boolean {
   if (!event.passed) return false;
   const toolName = event.presentation?.toolName || "";
+  if (requirement === "image" || toolName === INSPECT_IMAGES) {
+    return requirement === "image" && toolName === INSPECT_IMAGES && linkedOutcome && !!event.observations?.imageReview;
+  }
   if (toolName === RUNTIME_V2_FILE_ASSERTION_TOOL_NAME) return !requirement || requirement === "static";
   const interaction =
     toolName === "browser_evaluate" || toolName === "computer_use" ||
@@ -289,6 +294,36 @@ export function checkedMutationTargets(state: TurnAggregateV1,
 type ValidationAttempt = Extract<RuntimeV2Event, { type: "validation.completed" }>;
 const currentChecks = new WeakMap<TurnAggregateV1, ValidationAttempt[]>();
 
+/** Reconstruct the read -> delivered decision -> verdict chain from the ledger.
+ * The read owns the versions. A model claim, stdout or screenshot flag cannot
+ * supply them. A later observation of changed pixels supersedes the review. */
+function currentImageReview(state: TurnAggregateV1, event: ValidationAttempt, lastWrite: number) {
+  const proof = event.observations?.imageReview;
+  if (!proof || !Array.isArray(proof.files) || !proof.files.length || proof.files.length > MAX_REVIEW_IMAGES) return false;
+  const read = validationCommand(state, proof.inspectionKey);
+  const review = validationCommand(state, event.idempotencyKey);
+  if (read?.kind !== "execute_tool" || read.payload.toolName !== INSPECT_IMAGES ||
+      review?.payload.toolName !== INSPECT_IMAGES || !isSameCanonicalRunIdentity(read.run, event.run) ||
+      !isSameCanonicalRunIdentity(review.run, event.run)) return false;
+  const observation = state.events.find(item => item.type === "tool.completed" && item.idempotencyKey === proof.inspectionKey);
+  if (observation?.type !== "tool.completed" || observation.status !== "succeeded" || observation.receiptOrigin === "replayed" ||
+      observation.sequence <= lastWrite || !isSameCanonicalRunIdentity(observation.run, event.run) ||
+      observation.evidence.length !== proof.files.length || !proof.files.every((file, index) =>
+        file?.path && /^[a-f0-9]{64}$/.test(file.digest) && observation.evidence[index]?.kind === "tool" &&
+        observation.evidence[index].target === file.path && observation.evidence[index].version === file.digest)) return false;
+  const decision = state.events.find(item => item.type === "provider.responded" && item.idempotencyKey === proof.providerKey);
+  if (decision?.type !== "provider.responded" || decision.sequence <= observation.sequence || decision.sequence >= event.sequence ||
+      !isSameCanonicalRunIdentity(decision.run, event.run) ||
+      !decision.result.toolCalls.some(call => call.id === review.payload.toolCallId && call.name === INSPECT_IMAGES)) return false;
+  const args = review.payload.arguments as { review?: { verdict?: string; findings?: string } } | undefined;
+  if (typeof proof.findings !== "string" || !proof.findings.trim() || proof.findings.length > MAX_IMAGE_FINDINGS_LENGTH ||
+      typeof args?.review?.findings !== "string" || args.review.findings.trim() !== proof.findings ||
+      args.review.verdict !== (event.passed ? "pass" : "fail")) return false;
+  return !state.events.some(item => item.sequence > event.sequence && item.type === "tool.completed" &&
+    item.presentation?.toolName === INSPECT_IMAGES && item.evidence.some(next =>
+      proof.files.some(file => file.path === next.target && file.digest !== next.version)));
+}
+
 function currentDirectChecks(state: TurnAggregateV1): ValidationAttempt[] {
   const cached = currentChecks.get(state);
   if (cached) return cached;
@@ -326,6 +361,7 @@ function currentDirectChecks(state: TurnAggregateV1): ValidationAttempt[] {
         )
       ) &&
       validationAuthorityWasAdmitted(state, event) &&
+      (event.presentation?.toolName !== INSPECT_IMAGES || currentImageReview(state, event, latestMutationSequence)) &&
       event.evidence.some((evidence) => evidence.kind === "validation") &&
       runtimeV2ValidationBoundaryMatchesCurrent({
         aggregate: state,
@@ -407,10 +443,12 @@ export function directOutcomeCoverage(state: TurnAggregateV1) {
   return ids.map(id => {
     const index = state.objective.acceptanceCriterionIds!.indexOf(id);
     const requirement = state.objective.acceptanceEvidenceRequirements?.[index];
-    const match = eligible.find(event => event.authority?.criterionIds.includes(id) &&
+    const match = eligible.find(event => (requirement === "image") === (event.presentation?.toolName === INSPECT_IMAGES) &&
+      event.authority?.criterionIds.includes(id) &&
       event.authority.checkedCriterionIds?.includes(id) && (!event.passed || validationSupportsRequirement(event, requirement, true)));
     const receipt = match?.evidence.find(item => item.kind === "validation")?.id;
     return { id, text: state.objective.acceptanceCriteria[index]!, requirement,
+      ...(requirement === "image" && match?.observations?.imageReview && { reviewFindings: match.observations.imageReview.findings }),
       evidenceId: match?.passed ? receipt : undefined, failedEvidenceId: match?.passed ? undefined : receipt };
   });
 }
@@ -418,6 +456,8 @@ export function directOutcomeCoverage(state: TurnAggregateV1) {
 export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1): boolean {
   if (unresolvedDirectChecks(state).length || requiresUnityCorrection(state)) return false;
   const requirements = state.objective.acceptanceEvidenceRequirements || [];
+  const outcomes = directOutcomeCoverage(state);
+  if (outcomes.some(check => !check.evidenceId)) return false;
   const contract = deriveRuntimeV2ExecutionContract(state);
   if (!contract && state.strategy === "execute" && pendingTurnTaskTargets(state).length) return false;
   const editorRepair = isRuntimeV2EditorDiagnosticRepair(state);
@@ -431,11 +471,10 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
   if (verifiedDirectUnityBuild(state) || documents && documents.verifiedSequence >= 0) return true;
   const passes = currentDirectExecuteValidationPasses(state);
   const currentSlots = contract ? new Set(runtimeV2ContractValidationAttempts(state, contract).values()) : null;
-  const validPasses = passes.filter(event => (!currentSlots || currentSlots.has(event)) && (!editor?.requiresBehavioralValidation ||
+  const validPasses = passes.filter(event => event.presentation?.toolName !== INSPECT_IMAGES &&
+    (!currentSlots || currentSlots.has(event)) && (!editor?.requiresBehavioralValidation ||
     validationSupportsRequirement(event, "behavioral") && unityValidationInvocations(event.presentation?.target || "").length > 0));
   if (!validPasses.length) return !!directReproductionCheck(state);
-  const outcomes = directOutcomeCoverage(state);
-  if (outcomes.some(check => !check.evidenceId)) return false;
   const criterionIds = runtimeV2DirectExecuteCriterionIds(state.objective);
   const mutationTargets = runtimeV2DirectExecuteMutationTargets(state);
   const allCriteriaCovered = criterionIds.every((criterionId, index) =>

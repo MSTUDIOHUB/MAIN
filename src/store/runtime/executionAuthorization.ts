@@ -8,6 +8,7 @@ import {
   isPerCallOnlyToolRisk,
 } from "../../lib/toolCapabilities";
 import { isolatedTestPreflight, shellPermissionPreflight } from "../../lib/ipc";
+import { listAdmittedExternalSkillRoots } from "../../lib/agentSkills";
 import { parseApplyPatch } from "../../lib/applyPatchTool";
 import { pendingValidationFailures, sameUnavailableValidation } from "../../lib/runtime/validationRetry";
 import { getShellToolCwd, validateShellToolCwd } from "../../lib/toolExecutionContract";
@@ -90,6 +91,11 @@ export function validateToolAgainstPhaseAndPlan(input: {
   readonly deferDirectDeleteSourceLease?: boolean;
 }): RuntimeV2PlanToolAuthorizationResult {
   const aggregate = aggregateForCurrentTurn(input.ports);
+  if (input.toolName === "inspect_images" && (aggregate?.strategy !== "execute" || aggregate.workPlan ||
+      !input.ports.context.runWorkspace || runtimeV2CatalogToolSource(authorizationFor(input.ports), input.toolName) !== "built_in")) {
+    return { allowed: false, reason: "Image inspection requires a direct execution workspace.",
+      failureKind: "not_authorized", reasonCode: "image_inspection_scope" };
+  }
   if (input.toolName === "run_isolated_test" && (aggregate?.strategy !== "execute" ||
       input.command.kind !== "execute_tool" || !input.ports.context.runWorkspace || runtimeV2CatalogToolSource(authorizationFor(input.ports), input.toolName) !== "built_in")) {
     return { allowed: false, reason: "An isolated check needs a direct execution workspace. It cannot replace a reviewed validator.",
@@ -487,6 +493,10 @@ export async function authorizeToolForCurrentTurn(
     const shellCwd = exposedName === "run_command" ? getShellToolCwd(args) : ".";
     const isWorkspaceRootCwd = (shellCwd.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "") || ".") === ".";
     const forwardShellCwd = exposedName === "run_command" && !isWorkspaceRootCwd && !validateShellToolCwd(shellCwd);
+    const extraReadRoots = exposedName === "run_command" && typeof listAdmittedExternalSkillRoots === "function"
+      ? listAdmittedExternalSkillRoots(input.context.skillCatalog)
+      : [];
+    const extraRootsOption = extraReadRoots.length > 0 ? { extraReadRoots } : {};
     const shell = await resolveShellAutoApproval({
       toolName: exposedName,
       args: isolatedRequest ? { ...isolatedRequest } : args,
@@ -494,9 +504,11 @@ export async function authorizeToolForCurrentTurn(
       preflight: isolatedRequest ? () => isolatedTestPreflight(target.workspace, isolatedRequest)
         : exposedName === "browser_evaluate" ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: browserEvaluateStartCwd(args) })
         : target.fullCommand || scopedCall?.command.kind === "execute_validation"
-        ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: getShellToolCwd(args), ...(target.fullCommand ? { fullAccess: true } : {}) })
+        ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: getShellToolCwd(args), ...(target.fullCommand ? { fullAccess: true } : {}), ...extraRootsOption })
         : forwardShellCwd
-        ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: shellCwd })
+        ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: shellCwd, ...extraRootsOption })
+        : extraReadRoots.length > 0
+        ? (command, workspace) => shellPermissionPreflight(command, workspace, extraRootsOption)
         : shellPermissionPreflight,
     });
     if (shell.error || shell.decision?.decision === "deny") {

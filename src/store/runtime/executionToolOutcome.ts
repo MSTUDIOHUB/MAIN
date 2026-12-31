@@ -67,6 +67,9 @@ export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown
   const result = output && typeof output === "object" && !Array.isArray(output)
     ? output as Record<string, unknown> : null;
   let reason: string | undefined;
+  if (toolName === "inspect_images" && result?.type === "image.unavailable") {
+    return { status: "failed", failureKind: "not_executed", failureReasonCode: "image_inspection_unavailable" };
+  }
   if (toolName === "capture_unity_game_view" && result?.status !== "captured") reason = "unity_game_view_unavailable";
   if (toolName === "run_command") {
     const job = args.background === true ? parseCommandJobSnapshot(result) : null;

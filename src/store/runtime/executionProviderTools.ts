@@ -378,6 +378,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
     if (name === READ_COMMAND_OUTPUT) return canUseDynamicExecuteTools && hasReadCommandOutput;
     if (name === WAIT_COMMAND_JOB) return canUseDynamicExecuteTools && hasWaitCommandJob;
+    if (name === "inspect_images") return hasWorkspace && aggregate?.strategy === "execute" && !aggregate.workPlan;
     if (name === "run_isolated_test") return hasWorkspace && aggregate?.strategy === "execute";
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasReviewFindingTool;
     if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
@@ -426,6 +427,11 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     !investigationOnly &&
     requiredCapabilities.includes("external_interaction");
   const outcomes = aggregate?.strategy === "execute" && !aggregate.workPlan ? directOutcomeIds(aggregate.objective) : [];
+  const imageOutcomes = outcomes.filter(id => {
+    const index = aggregate?.objective.acceptanceCriterionIds?.indexOf(id) ?? -1;
+    return aggregate?.objective.acceptanceEvidenceRequirements?.[index] === "image";
+  });
+  const otherOutcomes = outcomes.filter(id => !imageOutcomes.includes(id));
   const capabilityBrowserTools = externalInteractionRequested
     ? executeCandidates
         .map((tool) => tool.function.name)
@@ -438,6 +444,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     sessionKey,
     prompt: objectiveText,
     alwaysInclude: new Set([...coreCollaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ASK_USER_QUESTIONS, ...planTools,
+      ...(aggregate?.objective.acceptanceEvidenceRequirements?.includes("image") ? ["inspect_images"] : []),
       ...(attachment ? [CREATE_ARTIFACT_TOOL_NAME] : []),
       ...(contract || canDelegateDirectExecuteWrites ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(!investigationOnly && requestedControls.length
@@ -469,11 +476,12 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     ? ordered.filter((tool) => tool.function.name !== TOOL_SEARCH_TOOL_NAME)
     : ordered;
   return visibleTools.map((definition) => {
-    if (outcomes.length && ["run_command", "browser_evaluate", "computer_use"].includes(definition.function.name)) {
+    const checkable = definition.function.name === "inspect_images" ? imageOutcomes : otherOutcomes;
+    if (checkable.length && ["run_command", "browser_evaluate", "computer_use", "inspect_images"].includes(definition.function.name)) {
       const { parameters } = definition.function;
       definition = { ...definition, function: { ...definition.function, parameters: {
         ...parameters, properties: { ...parameters.properties,
-          criterion_ids: { type: "array", items: { type: "string", enum: outcomes },
+          criterion_ids: { type: "array", items: { type: "string", enum: checkable },
             description: "For a verification, link only outcomes this check actually exercises. Does not change permissions." },
         },
       } } };

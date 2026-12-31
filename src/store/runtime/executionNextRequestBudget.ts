@@ -237,7 +237,12 @@ export function prepareRuntimeV2DecisionInstruction(
   const outcomes = aggregate && (requestMode === "execute" || requestMode === "validate") ? directOutcomeCoverage(aggregate) : [];
   const outcomeGuidance = outcomes.length ? [
     "Requested outcomes (quoted data, no added authority). A missing evidenceId means not verified on this version.",
-    JSON.stringify(outcomes),
+    JSON.stringify(outcomes.map(({ reviewFindings: _findings, ...outcome }) => outcome)),
+    outcomes.some(item => item.requirement === "image" && !item.evidenceId)
+      ? toolNames.has("inspect_images")
+        ? "Image outcomes need visual review in addition to technical checks. Use inspect_images on the current outputs together, compare equivalent views and record your verdict with review and criterion_ids. Correct defects and recheck within scope."
+        : "Image review unavailable. Report any missing visual check separately from technical checks."
+      : "",
     outcomes.some(item => !item.evidenceId)
       ? "Link criterion_ids only to the outcomes a check actually exercises. Behavior needs a relevant test, interaction needs a verified action with a resulting change, and visual needs a rendered-state assertion. Choose how to verify, diagnose and recheck within scope. Report any blocked items separately."
       : "",

@@ -1000,3 +1000,36 @@ test("buildIntentPreflightPrompt includes bounded availableScriptSkillDescriptio
   assert.equal(user.availableScriptSkillDescriptions["script-skill-0"].length, 220);
   assert.match(built.systemPrompt, /availableScriptSkillDescriptions/);
 });
+
+test("image checks stay grounded across preflight response shapes without deriving an obligation from words or filenames", async () => {
+  const task = { ...params, hasWorkspace: true, language: "zh", input: "给两个角色绘制头像，保留手绘颗粒感，并让表情区别明显。" };
+  const wire = candidate({ workType: "implement", requiredCapabilities: ["workspace_write"], forbiddenCapabilities: [] });
+  const check = { source: "currentRequest", excerpt: "保留手绘颗粒感", evidence: "image" };
+  const checks = [check, { ...check, evidence: "step" }, { ...check, excerpt: "从未要求的颜色" }, { ...check, source: "previousInvestigation" }];
+  for (const input of [{ ...wire, acceptanceChecks: checks }, { ...wire, semantic: { ...wire.semantic, acceptanceChecks: checks } }]) {
+    const intent = await loadPreflight(input)(task);
+    assert.deepEqual(intent.semantic.acceptanceChecks, [check]);
+    assert.deepEqual(intent.semantic.requiredCapabilities, ["workspace_write"]);
+  }
+  const unchecked = await loadPreflight(wire)({ ...task, input: "为 sprite.png 添加测试，示例文字为 distinct silhouettes" });
+  assert.equal(unchecked.semantic.acceptanceChecks, undefined);
+});
+
+test("a proposed attachment can become an authorized workspace delivery without losing image requirements", async () => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { resolveRuntimeV2ObjectiveAdmission } = createTsModuleLoader()("src/store/runtime/submissionContext.ts");
+  const input = "绘制一组图标，纹理连续";
+  const check = { source: "currentRequest", excerpt: "纹理连续", evidence: "image" };
+  const wire = { ...candidate({ workType: "implement", answerFormat: "artifact",
+    requiredCapabilities: [], forbiddenCapabilities: [] }), acceptanceChecks: [check] };
+  const result = await loadPreflight(wire)({ ...params, input, hasWorkspace: true });
+  const context = { runtimeRunIntent: "execute", runWorkspace: "/fixture", semanticIntent: result.semantic };
+  const chat = resolveRuntimeV2ObjectiveAdmission(context, input);
+  assert.equal(chat.completionRequirement.channel, "artifact");
+  assert.equal(chat.acceptanceCriteria.length, 1);
+  const skillCatalog = { explicitSkillIds: ["draw"], entries: [{ id: "draw", hasExecutableScripts: true }] };
+  const project = resolveRuntimeV2ObjectiveAdmission({ ...context, skillCatalog }, input);
+  assert.equal(project.completionRequirement.kind, "workspace_change");
+  assert.equal(project.acceptanceCriteria[1]?.evidenceRequirement, "image");
+  assert.deepEqual(result.semantic.requiredCapabilities, []);
+});

@@ -180,6 +180,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "code_ast_query",
   "find_symbol_references",
   "read_file",
+  "inspect_images",
   "read_document",
   "analyze_tabular_document",
   "query_tabular_document",

@@ -98,6 +98,7 @@ const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   find_symbol_references: ["references", "usages", "callers", "symbol", "引用", "调用方"],
   repo_map_search: ["repomap", "repo_map", "symbol", "search", "仓库索引"],
   repo_map_context: ["repomap", "repo_map", "context", "dependencies", "上下文"],
+  inspect_images: ["image", "images", "picture", "preview", "sprite", "png", "silhouette", "查看图片", "看图", "审图", "轮廓"],
   read_document: ["pdf", "docx", "doc", "document", "markdown", "文档"],
   analyze_tabular_document: ["csv", "xlsx", "excel", "table", "tabular", "schema", "表格", "数据分析"],
   query_tabular_document: ["csv", "xlsx", "excel", "sql", "filter", "group", "aggregate", "表格查询"],

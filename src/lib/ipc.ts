@@ -2327,6 +2327,7 @@ export function runCommand(
   fullAccess?: boolean,
   deadlineUnixMs?: number,
   watch?: ShellPermissionWatch,
+  extraReadRoots?: readonly string[],
 ): Promise<TerminalCommandOutput> {
   watch?.signal.throwIfAborted();
   const updates = watch && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window &&
@@ -2344,6 +2345,7 @@ export function runCommand(
     ...(updates ? { permissionWatch: { updates, lifecycleDeadlineUnixMs: watch?.lifecycleDeadlineUnixMs } } : {}),
     workspace,
     ...fileAccessArgs(fullAccess),
+    ...(extraReadRoots?.length ? { extraReadRoots: [...extraReadRoots] } : {}),
     permissionApproval,
     workingDirectory,
   }).finally(() => watch?.signal.removeEventListener("abort", stop)).then(output => {
@@ -2380,6 +2382,7 @@ export function startCommandJob(input: {
   readonly permissionApproval?: ShellPermissionApproval;
   readonly workingDirectory?: string;
   readonly fullAccess?: boolean;
+  readonly extraReadRoots?: readonly string[];
   readonly owner: CommandJobOwner;
 }): Promise<CommandJobSnapshot> {
   return invoke<CommandJobSnapshot>("start_command_job", {
@@ -2388,6 +2391,7 @@ export function startCommandJob(input: {
     initialWaitMs: input.initialWaitMs,
     workspace: input.workspace,
     ...fileAccessArgs(input.fullAccess),
+    ...(input.extraReadRoots?.length ? { extraReadRoots: [...input.extraReadRoots] } : {}),
     permissionApproval: input.permissionApproval,
     workingDirectory: input.workingDirectory,
     owner: input.owner,
@@ -2465,13 +2469,22 @@ export function computerUse(
 export function shellPermissionPreflight(
   command: string,
   workspace?: string,
-  execution?: { readonly cwd?: string; readonly fullAccess?: boolean },
+  execution?: {
+    readonly cwd?: string;
+    readonly fullAccess?: boolean;
+    readonly extraReadRoots?: readonly string[];
+    readonly validateExecution?: boolean;
+  },
 ): Promise<ShellPermissionDecision> {
+  const shouldValidate = execution
+    ? (execution.validateExecution ?? (execution.cwd !== undefined || execution.fullAccess !== undefined))
+    : false;
   return invoke<ShellPermissionDecision>("shell_permission_preflight", {
     command,
     workspace,
-    ...(execution ? { workingDirectory: execution.cwd, validateExecution: true } : {}),
+    ...(shouldValidate ? { workingDirectory: execution?.cwd, validateExecution: true } : {}),
     ...fileAccessArgs(execution?.fullAccess),
+    ...(execution?.extraReadRoots?.length ? { extraReadRoots: [...execution.extraReadRoots] } : {}),
   });
 }
 

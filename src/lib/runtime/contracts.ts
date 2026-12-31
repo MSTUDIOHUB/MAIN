@@ -55,6 +55,7 @@ export type RuntimeV2AcceptanceEvidenceRequirement =
   | "static"
   | "behavioral"
   | "visual"
+  | "image"
   | "interaction";
 
 /** `null` is the durable JSON representation of an unclassified criterion.

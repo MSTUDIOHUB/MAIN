@@ -690,6 +690,9 @@ async function performRuntimeV2ProviderRequest(
             maxOutputTokens,
             timeoutMs: reasoningBudget?.options.reasoningOnlyTimeoutMs,
             observedDecodeTokensPerSec: input.live.observedLocalDecodeTokensPerSec,
+            activeLaneRequests: typeof getModelLaneActiveRequestCount === "function"
+              ? Math.max(1, getModelLaneActiveRequestCount(state.config))
+              : 1,
             isRetry: false,
           })
         : undefined;

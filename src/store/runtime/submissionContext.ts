@@ -283,7 +283,7 @@ export function resolveRuntimeV2ObjectiveAdmission(
       completionRequirement?.kind === "workspace_change" && !completionRequirement.conditionalTargets &&
       !completionRequirement.documentTargets && context.semanticIntent?.workType === "implement"
     ? context.semanticIntent.acceptanceChecks?.filter(check => check.excerpt?.trim() && check.excerpt.length <= 180 &&
-        ["behavioral", "interaction", "visual"].includes(check.evidence) && (check.source === "currentRequest"
+        ["behavioral", "interaction", "visual", "image"].includes(check.evidence) && (check.source === "currentRequest"
           ? request.includes(check.excerpt) : check.source === "previousInvestigation" && !!context.sourceInvestigationTurnId)).slice(0, 8) ?? [] : [];
   return {
     objective,

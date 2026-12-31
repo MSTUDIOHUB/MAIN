@@ -1,5 +1,6 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
+import { getModelLaneActiveRequestCount } from "../../lib/modelLaneCoordinator";
 import {
   streamChatCompletion,
   type OpenAiToolChoice,
@@ -79,6 +80,9 @@ export async function runRuntimeV2ReasoningTruncationRetry(input: {
           maxOutputTokens: input.maxOutputTokens,
           timeoutMs: retryBudget?.options.reasoningOnlyTimeoutMs,
           observedDecodeTokensPerSec: live.observedLocalDecodeTokensPerSec,
+          activeLaneRequests: typeof getModelLaneActiveRequestCount === "function"
+            ? Math.max(1, getModelLaneActiveRequestCount(ports.get().config))
+            : 1,
           isRetry: true,
           truncationRecoveryOccurrence: input.truncationRecoveryOccurrence,
         })

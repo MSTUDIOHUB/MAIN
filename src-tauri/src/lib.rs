@@ -2769,6 +2769,40 @@ pub fn run_workspace_shell_command(
     )
 }
 
+fn resolve_verified_skill_read_roots(requested: Option<&[String]>) -> Vec<PathBuf> {
+    let Some(requested) = requested else {
+        return Vec::new();
+    };
+    let mut verified = Vec::new();
+    for raw in requested.iter().take(64) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let Ok(canonical) = path.canonicalize() else {
+            continue;
+        };
+        if !canonical.is_dir() {
+            continue;
+        }
+        if (agent_skills::is_admitted_skill_base(&canonical)
+            || skill_packages::is_admitted_package_root(&canonical))
+            && !verified.contains(&canonical)
+        {
+            verified.push(canonical);
+        }
+    }
+    verified
+}
+
 fn run_shell_command_with_access(
     workspace: &Path,
     working_directory: &Path,
@@ -2778,6 +2812,31 @@ fn run_shell_command_with_access(
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     access: trusted_execution::FileSystemAccess,
     watch: Option<&command_permission::Watch>,
+) -> Result<TerminalCommandOutput, String> {
+    run_shell_command_with_access_and_roots(
+        workspace,
+        working_directory,
+        command,
+        input,
+        deadline,
+        permission_approval,
+        access,
+        watch,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shell_command_with_access_and_roots(
+    workspace: &Path,
+    working_directory: &Path,
+    command: String,
+    input: Option<String>,
+    deadline: Instant,
+    permission_approval: Option<harness::permissions::ShellPermissionApproval>,
+    access: trusted_execution::FileSystemAccess,
+    watch: Option<&command_permission::Watch>,
+    extra_read_roots: &[PathBuf],
 ) -> Result<TerminalCommandOutput, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -2790,12 +2849,23 @@ fn run_shell_command_with_access(
         );
     }
     harness::permissions::PermissionGuard::for_run_command(workspace, access)
-        .map(|guard| guard.with_working_directory(Some(working_directory.to_path_buf())))
+        .map(|guard| {
+            guard
+                .with_working_directory(Some(working_directory.to_path_buf()))
+                .with_extra_read_roots(extra_read_roots.to_vec())
+        })
         .and_then(|guard| guard.validate_with_approval(trimmed, permission_approval.as_ref()))
         .map_err(|error| terminal_credentials::redact(&error.to_string()).into_owned())?;
-    let prepared =
-        trusted_execution::prepare_shell_execution_with_access(workspace, working_directory, trimmed, access)
-            .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
+    let prepared = trusted_execution::prepare_shell_execution_with_access_and_roots(
+        workspace,
+        working_directory,
+        trimmed,
+        access,
+        extra_read_roots,
+    )
+    .map_err(|error| {
+        terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned()
+    })?;
 
     let mut process = build_workspace_shell_command(trimmed);
     process.current_dir(prepared.working_directory());
@@ -6376,13 +6446,19 @@ async fn list_directory(
     path: String,
     workspace: Option<String>,
     full_access: Option<bool>,
+    extra_read_roots: Option<Vec<String>>,
 ) -> Result<Vec<FileNode>, String> {
+    let verified_roots = if full_access == Some(true) {
+        Vec::new()
+    } else {
+        resolve_verified_skill_read_roots(extra_read_roots.as_deref())
+    };
     run_logged_workspace_read(
         app, &state, path, workspace, "list_directory", move |path, root| {
             if full_access == Some(true) {
                 list_directory_entries(path, file_tool_root(root, path, full_access), true)
             } else {
-                list_directory_in_workspace(path, root)
+                list_directory_in_workspace_or_roots(path, root, &verified_roots)
             }
         },
     )
@@ -6391,6 +6467,32 @@ async fn list_directory(
 
 fn list_directory_in_workspace(path: &str, workspace: &Path) -> Result<Vec<FileNode>, String> {
     list_directory_entries(path, workspace, false)
+}
+
+fn list_directory_in_workspace_or_roots(
+    path: &str,
+    workspace: &Path,
+    extra_read_roots: &[PathBuf],
+) -> Result<Vec<FileNode>, String> {
+    match list_directory_in_workspace(path, workspace) {
+        Ok(nodes) => Ok(nodes),
+        Err(workspace_err) => {
+            if Path::new(path).is_absolute() && !extra_read_roots.is_empty() {
+                for skill_root in extra_read_roots {
+                    if trusted_execution::resolve_workspace_path(
+                        skill_root,
+                        path,
+                        trusted_execution::WorkspacePathMode::Existing,
+                    )
+                    .is_ok()
+                    {
+                        return list_directory_entries(path, skill_root, false);
+                    }
+                }
+            }
+            Err(workspace_err)
+        }
+    }
 }
 
 fn list_directory_entries(path: &str, workspace: &Path, include_hidden: bool) -> Result<Vec<FileNode>, String> {
@@ -7545,6 +7647,7 @@ async fn run_command(
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     working_directory: Option<String>,
     full_access: Option<bool>,
+    extra_read_roots: Option<Vec<String>>,
 ) -> Result<TerminalCommandOutput, String> {
     let deadline = command_deadline::from_request(timeout_ms, deadline_unix_ms);
     let watch = permission_watch.map(|request| request.connect(webview));
@@ -7552,9 +7655,14 @@ async fn run_command(
     let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
     let working_directory =
         resolve_run_command_directory(&workspace, working_directory.as_deref(), access)?;
+    let verified_roots = if access == trusted_execution::FileSystemAccess::Workspace {
+        resolve_verified_skill_read_roots(extra_read_roots.as_deref())
+    } else {
+        Vec::new()
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let _lock = command_deadline::lock_until(get_workspace_write_lock(), deadline, watch.as_ref())?;
-        run_shell_command_with_access(
+        run_shell_command_with_access_and_roots(
             &workspace,
             &working_directory,
             command,
@@ -7563,6 +7671,7 @@ async fn run_command(
             permission_approval,
             access,
             watch.as_ref(),
+            &verified_roots,
         )
     })
     .await
@@ -7579,14 +7688,20 @@ async fn start_command_job(
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     working_directory: Option<String>,
     full_access: Option<bool>,
+    extra_read_roots: Option<Vec<String>>,
     owner: command_jobs::CommandJobOwner,
 ) -> Result<command_jobs::CommandJobSnapshot, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
     let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
     let working_directory =
         resolve_run_command_directory(&workspace, working_directory.as_deref(), access)?;
+    let verified_roots = if access == trusted_execution::FileSystemAccess::Workspace {
+        resolve_verified_skill_read_roots(extra_read_roots.as_deref())
+    } else {
+        Vec::new()
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        command_jobs::start_job(
+        command_jobs::start_job_with_roots(
             &workspace,
             &working_directory,
             command,
@@ -7595,6 +7710,7 @@ async fn start_command_job(
             permission_approval,
             access,
             owner,
+            &verified_roots,
         )
     })
     .await
@@ -8046,11 +8162,22 @@ fn shell_permission_preflight(
     working_directory: Option<String>,
     validate_execution: Option<bool>,
     full_access: Option<bool>,
+    extra_read_roots: Option<Vec<String>>,
 ) -> Result<harness::permissions::PermissionDecision, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    inspect_shell_permission_with_access(
-        &workspace, &command, working_directory.as_deref(), validate_execution == Some(true),
-        trusted_execution::FileSystemAccess::from_full_access(full_access),
+    let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
+    let verified_roots = if access == trusted_execution::FileSystemAccess::Workspace {
+        resolve_verified_skill_read_roots(extra_read_roots.as_deref())
+    } else {
+        Vec::new()
+    };
+    inspect_shell_permission_with_access_and_roots(
+        &workspace,
+        &command,
+        working_directory.as_deref(),
+        validate_execution == Some(true),
+        access,
+        &verified_roots,
     )
 }
 
@@ -8073,19 +8200,50 @@ fn inspect_shell_permission_with_access(
     validate_execution: bool,
     access: trusted_execution::FileSystemAccess,
 ) -> Result<harness::permissions::PermissionDecision, String> {
+    inspect_shell_permission_with_access_and_roots(
+        workspace,
+        command,
+        working_directory,
+        validate_execution,
+        access,
+        &[],
+    )
+}
+
+fn inspect_shell_permission_with_access_and_roots(
+    workspace: &Path,
+    command: &str,
+    working_directory: Option<&str>,
+    validate_execution: bool,
+    access: trusted_execution::FileSystemAccess,
+    extra_read_roots: &[PathBuf],
+) -> Result<harness::permissions::PermissionDecision, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("命令不能为空".to_string());
     }
     let resolved_cwd = resolve_run_command_directory(workspace, working_directory, access);
     let decision = harness::permissions::PermissionGuard::for_run_command(workspace, access)
-        .map(|guard| guard.with_working_directory(resolved_cwd.as_ref().ok().cloned()))
+        .map(|guard| {
+            guard
+                .with_working_directory(resolved_cwd.as_ref().ok().cloned())
+                .with_extra_read_roots(extra_read_roots.to_vec())
+        })
         .map(|guard| guard.inspect(trimmed))
         .map_err(|error| error.to_string())?;
     if validate_execution && decision.decision != harness::permissions::PermissionDecisionKind::Deny {
         let cwd = resolved_cwd?;
-        trusted_execution::prepare_shell_execution_with_access(workspace, &cwd, trimmed, access)
-            .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
+        trusted_execution::prepare_shell_execution_with_access_and_roots(
+            workspace,
+            &cwd,
+            trimmed,
+            access,
+            extra_read_roots,
+        )
+        .map_err(|error| {
+            terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}"))
+                .into_owned()
+        })?;
     }
     Ok(decision)
 }
@@ -17869,6 +18027,66 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
                 .iter()
                 .any(|node| node.name == "outside-link" && node.is_symlink && !node.is_dir));
             assert!(super::list_directory_in_workspace("outside-link", root.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn list_directory_in_workspace_or_roots_allows_only_verified_skill_subtrees() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let skill_dir = outside.path().join("skill");
+        let scripts_dir = skill_dir.join("scripts");
+        let unapproved_dir = outside.path().join("unapproved");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::create_dir_all(&unapproved_dir).unwrap();
+        fs::write(scripts_dir.join("render.py"), "# ok\n").unwrap();
+        fs::write(unapproved_dir.join("secret.txt"), "secret\n").unwrap();
+
+        let skill_root = skill_dir.canonicalize().unwrap();
+        let scripts_canon = scripts_dir.canonicalize().unwrap();
+        let roots = vec![skill_root.clone()];
+
+        let root_nodes = super::list_directory_in_workspace_or_roots(
+            &skill_root.display().to_string(),
+            ws.path(),
+            &roots,
+        )
+        .expect("verified skill root should list");
+        assert!(root_nodes.iter().any(|n| n.name == "scripts" && n.is_dir));
+
+        let script_nodes = super::list_directory_in_workspace_or_roots(
+            &scripts_canon.display().to_string(),
+            ws.path(),
+            &roots,
+        )
+        .expect("verified skill subdir should list");
+        assert!(script_nodes.iter().any(|n| n.name == "render.py" && !n.is_dir));
+
+        assert!(super::list_directory_in_workspace_or_roots(
+            &format!("{}/../unapproved", skill_root.display()),
+            ws.path(),
+            &roots
+        )
+        .is_err());
+        let err = super::list_directory_in_workspace_or_roots(
+            &unapproved_dir.canonicalize().unwrap().display().to_string(),
+            ws.path(),
+            &roots,
+        )
+        .err()
+        .expect("unapproved external path must fail");
+        assert!(err.contains("READ_PATH_OUT_OF_WORKSPACE"), "got: {err}");
+
+        #[cfg(unix)]
+        {
+            let link = skill_root.join("escape-dir");
+            std::os::unix::fs::symlink(unapproved_dir.canonicalize().unwrap(), &link).unwrap();
+            assert!(super::list_directory_in_workspace_or_roots(
+                &link.display().to_string(),
+                ws.path(),
+                &roots
+            )
+            .is_err());
         }
     }
 

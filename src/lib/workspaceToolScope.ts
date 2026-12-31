@@ -36,6 +36,7 @@ const WORKSPACE_REQUIRED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "unity_create_scene",
   "git_status",
   "git_diff",
+  "inspect_images",
   "run_isolated_test",
   "read_command_output",
   "wait_command_job",

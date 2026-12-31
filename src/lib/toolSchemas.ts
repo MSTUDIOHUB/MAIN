@@ -3,6 +3,7 @@
 // This is what Ollama / LM Studio / OpenAI expect in the `tools` parameter.
 // ────────────────────────────────────────────────────────────────────
 
+import { MAX_IMAGE_FINDINGS_LENGTH, MAX_IMAGE_PATH_LENGTH, MAX_REVIEW_IMAGES } from "./runtime/imageAcceptance";
 import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime/contracts";
 import { MAIN_CONTROL_CATALOG, MAIN_CONTROL_TOOLS, MAIN_PANELS, MAIN_PREFERENCES } from "./mainOperations";
 import type { Skill } from "./appTypes";
@@ -836,6 +837,25 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           expected_version: { type: "string", description: "可选，同版本继续读取时传入上次返回的 contentVersion。" },
         },
         required: ["path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "inspect_images",
+      description: "Read workspace images together. First send paths only to see numbered previews and compare actual pixels and silhouettes. For a requested artwork check, inspect equivalent views of all subjects together. After seeing the sheet, repeat the same paths with review and criterion_ids to record specific visual findings.",
+      parameters: {
+        type: "object",
+        properties: {
+          paths: { type: "array", items: { type: "string", maxLength: MAX_IMAGE_PATH_LENGTH }, minItems: 1, maxItems: MAX_REVIEW_IMAGES,
+            description: "Workspace-relative PNG, JPEG or WebP paths in display order. Compare transparent individual sprites for silhouettes." },
+          review: { type: "object", properties: {
+            verdict: { type: "string", enum: ["pass", "fail"] },
+            findings: { type: "string", maxLength: MAX_IMAGE_FINDINGS_LENGTH, description: "For each linked requirement, describe visible evidence in the numbered images and why it meets or misses that requirement." },
+          }, required: ["verdict", "findings"] },
+        },
+        required: ["paths"],
       },
     },
   },

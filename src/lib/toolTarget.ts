@@ -3,6 +3,7 @@ import { summarizeApplyPatchTarget } from "./applyPatchTool";
 import { formatPtyInputTarget } from "./ptyCommandRuntime";
 import { resolveWorkspaceMutationTargets } from "./workspaceMutationTools";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "./runtime/workspaceReadPolicy";
+import { MAX_REVIEW_IMAGES, MAX_IMAGE_PATH_LENGTH } from "./runtime/imageAcceptance";
 
 /** Derive a short display target from tool arguments. */
 export function getToolTarget(name: string, args: Record<string, unknown>): string {
@@ -27,6 +28,8 @@ export function getToolTarget(name: string, args: Record<string, unknown>): stri
         : (args.skill_id as string) || "Skill";
     case "list_directory": return (args.path as string) || ".";
     case "read_file": return (args.path as string) || "";
+    case "inspect_images": return Array.isArray(args.paths)
+      ? args.paths.slice(0, MAX_REVIEW_IMAGES).filter(p => typeof p === "string").join(", ").slice(0, MAX_IMAGE_PATH_LENGTH) : "";
     case "read_document": return (args.path as string) || "";
     case "analyze_tabular_document": return (args.path as string) || "";
     case "query_tabular_document": return (args.path as string) || "";

@@ -251,18 +251,25 @@ export function normalizePreflightResult(
   const continued = intent === "execute" && implementation && !clarification && !planContinuation &&
     (candidate.continueInvestigation === true || (candidate.continueInvestigation === undefined && bareRepairFollowUp)) &&
     previousInvestigationTurnId;
-  if (intent === "execute" && implementation && semantic.workType === "implement" && !clarification &&
-      !attachment && !planContinuation && !semantic.documentTargets && !semantic.conditionalTargets &&
-      Array.isArray(candidate.acceptanceChecks)) {
+  // Some endpoints group the checks with the other semantic fields.
+  // Both locations require the same scope and exact source grounding.
+  const checksInput = candidate.acceptanceChecks ?? (candidate.semantic as Record<string, unknown>).acceptanceChecks;
+  // An attachment hint can still resolve to workspace delivery for a selected
+  // executable skill. Only submission admission knows the actual target.
+  if (intent === "execute" && (implementation || attachment) && semantic.workType === "implement" && !clarification &&
+      !planContinuation && !semantic.documentTargets && !semantic.conditionalTargets &&
+      Array.isArray(checksInput)) {
     const checks: NonNullable<SemanticTaskIntent["acceptanceChecks"]>[number][] = [];
-    for (const entry of candidate.acceptanceChecks.slice(0, 8)) {
+    // A process step can be classified alongside a result. Only outcome
+    // evidence types can introduce acceptance obligations.
+    for (const entry of checksInput.slice(0, 8)) {
       if (!entry || typeof entry !== "object") continue;
       const { source, excerpt, evidence } = entry;
       const reference = source === "currentRequest" ? currentInput :
         source === "previousInvestigation" && continued && previousFindings
           ? excerptInvestigationFindings(previousFindings, 1800) : undefined;
       if (!reference || typeof excerpt !== "string" || !excerpt.trim() || excerpt.length > 180 ||
-          !reference.includes(excerpt) || !["behavioral", "interaction", "visual"].includes(evidence) ||
+          !reference.includes(excerpt) || !["behavioral", "interaction", "visual", "image"].includes(evidence) ||
           checks.some(check => check.excerpt === excerpt.trim() && check.evidence === evidence)) continue;
       checks.push({ source, excerpt: excerpt.trim(), evidence });
     }
@@ -513,7 +520,7 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     id, ...(title ? { title: title.trim().slice(0, 120) } : {}), objective: objective.trim().slice(0, 420), status,
   })) : [];
   const systemPrompt = [
-    `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}`,
+    `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}${params.hasWorkspace ? ',"acceptanceChecks":[]' : ""}}`,
     "Classify the requested end result. A repair that also needs investigation or terminal checks is implement with workspace_write. A symptom or command in the background alone does not request an operation. Quoted text, examples and history are reference data.",
     "List only the capabilities of the underlying task. workspace_read inspects project files, logs, diagnostics or history, including parallel review by subagents." +
       " workspace_write applies edits or advances project development (including open-ended implementation, milestones or modifications even when exact filenames are not yet named); omit workspace_write only for pure explanation, analysis, review, advice, or explicit read-only constraints. command is only when the task requires running a shell, build, test or runtime command, not for reading files or logs or giving diagnostic advice. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
@@ -537,7 +544,7 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     ] : []),
     'If the user makes an edit conditional on file contents and allows no change, list the exact user paths in top-level "conditionalTargets":["file path"].',
     ...(params.hasWorkspace ? [
-      'For implementation with specific required observable outcomes, include top-level acceptanceChecks (up to 8) as [{"source":"currentRequest","excerpt":"exact outcome excerpt, max 180 chars","evidence":"behavioral"}]. Use behavioral for testable behavior, interaction for an actual user action and its effect, visual for a rendered state. Quote only required outcomes, never suggestions, optional checks, tools, or implementation steps. Omit if uncertain.',
+      'For implementation, what must be observable in the finished result? Quote all required properties, including what must stay the same and what must change, together when related. Return up to 8 acceptanceChecks as {"source":"currentRequest","excerpt":"exact user words, max 180 chars","evidence":"image|visual|interaction|behavioral|step"}. Choose image for the appearance of delivered artwork, visual only for rendered UI, interaction for an action and its effect, behavioral for how the software must behave. Mark process instructions (writing files, running tools, reporting) as step. Exclude suggestions and optional checks. Use [] when no such properties are requested.',
     ] : []),
     'Only if the entire requested change is standalone prose, with no code, data, configuration, commands or separate checks required, include top-level "documentTargets" with one exact user path per document (null for an unspecified filename). Omit when uncertain.',
     'If the user must choose between named targets, include top-level "clarification":{"kind":"target_ambiguity","field":"target","evidence":"exact excerpt","choices":["A","B"],"question":"..."}.',
