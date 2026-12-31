@@ -51,6 +51,16 @@ async function openSettings(
       unregisterCallback() {},
       invoke: async (command: string, args: any = {}) => {
         if (command === "plugin:event|listen") return 1;
+        if (command === "fetch_and_install_github_skill_package") {
+          calls.push({ command, args });
+          if (host.holdSkills) await new Promise<void>(resolve => { host.releaseSkills = resolve; });
+          if (host.skillsError) throw new Error(host.skillsError);
+          const entryPoint = "skills/unity-cli/SKILL.md";
+          return {
+            packageId: "b".repeat(64), name: "skills", entryPoint, entryPoints: [entryPoint], files: [entryPoint],
+            githubSource: { repository: host.returnedRepository || args.repoOrUrl, branch: args.branch },
+          };
+        }
         if (command === "unity_cli_check_update") {
           calls.push({ command });
           return cliStatus();
@@ -198,6 +208,7 @@ test("offers CLI checks without a registered workspace in English", async ({ pag
   });
   await page.getByTestId("settings-tab-unity").click();
   await expect(page.getByRole("button", { name: "Check Editor connection" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Install official Unity Skills" })).toBeEnabled();
   await expect(page.getByText("Add a Unity 6 project folder", { exact: false })).toBeVisible();
   await page.getByRole("button", { name: "Check for CLI updates" }).click();
   await expect(page.getByTestId("unity-cli-update-status")).toContainText("Unity CLI 1.1.0");
@@ -265,10 +276,69 @@ test("drops stale command results on workspace change and cancels a disabled MCP
   expect((await calls(page)).filter(command => command === "cancel_unity_editor_operation")).toHaveLength(2);
 });
 
+test("installs verified official Unity Skills directly without a project or MCP", async ({ page }, testInfo) => {
+  const { mcp } = await openUnitySettings(page, "dark", false, "");
+  const status = page.getByTestId("unity-skills-status");
+  const button = page.getByRole("button", { name: "安装 Unity 官方 Skills", exact: true });
+  await page.evaluate(() => {
+    const host = window as any;
+    host.mcpSettingsStore.setState({ workspaces: [], skills: [] });
+    host.holdSkills = true;
+  });
+  await button.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath("unity-skills-install.png"), animations: "disabled" });
+  await button.click();
+  await expect(button).toBeDisabled();
+  await expect(status).toContainText("正在下载并校验");
+  await page.evaluate(() => (window as any).releaseSkills());
+  await expect(status).toContainText("已安装");
+  await expect(status).toContainText("允许按需匹配");
+  await expect(button).toHaveCount(0);
+  await expect(mcp).not.toBeChecked();
+  await expect(page.getByRole("button", { name: "添加技能", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).mcpSettingsCalls)).toEqual([{
+    command: "fetch_and_install_github_skill_package", args: { repoOrUrl: "Unity-Technologies/skills", branch: "main" },
+  }]);
+  const skills = await page.evaluate(() => JSON.parse(localStorage.getItem("local-agent-ide")!).state.skills);
+  expect(skills).toHaveLength(1);
+  expect(skills[0]).toMatchObject({
+    name: "Unity Skills", type: "package", active: true, allowImplicitInvocation: true,
+    packageStorage: { kind: "global", packageId: "b".repeat(64) }, entryPoints: ["skills/unity-cli/SKILL.md"],
+    githubSource: { repository: "Unity-Technologies/skills", branch: "main" },
+  });
+});
+
+test("failed Unity downloads can retry and bind an existing ZIP without changing user policy", async ({ page }) => {
+  await openUnitySettings(page, "dark", false);
+  const button = page.getByRole("button", { name: "安装 Unity 官方 Skills" });
+  const status = page.getByTestId("unity-skills-status");
+  await page.evaluate(() => {
+    const host = window as any;
+    host.mcpSettingsStore.setState({ skills: [{
+      type: "package", id: "existing", name: "Custom name", active: false, allowImplicitInvocation: false,
+      desc: "", content: "", packageStorage: { kind: "global", packageId: "b".repeat(64) },
+    }] });
+    host.skillsError = "offline";
+  });
+  await button.click();
+  await expect(status).toContainText("offline");
+  await page.evaluate(() => { (window as any).skillsError = ""; (window as any).returnedRepository = "other/skills"; });
+  await button.click();
+  await expect(status).toContainText("SKILL_GITHUB_SOURCE_MISMATCH");
+  await page.evaluate(() => { (window as any).returnedRepository = ""; });
+  await button.click();
+  await expect(status).toContainText("已停用");
+  await expect(button).toHaveCount(0);
+  const skills = await page.evaluate(() => (window as any).mcpSettingsStore.getState().skills);
+  expect(skills).toHaveLength(1);
+  expect(skills[0]).toMatchObject({ id: "existing", name: "Custom name", active: false, allowImplicitInvocation: false,
+    githubSource: { repository: "Unity-Technologies/skills", branch: "main" } });
+});
+
 test("shows only registered official Skill package policy and opens Skills for management", async ({ page }) => {
   await openUnitySettings(page, "light", false);
   const status = page.getByTestId("unity-skills-status");
-  await expect(status).toContainText("未登记来自 Unity-Technologies/skills");
+  await expect(status).toContainText("Unity-Technologies/skills @ main");
   await page.evaluate(() => {
     const store = (window as any).mcpSettingsStore;
     const source = { repository: "Unity-Technologies/skills", branch: "main" };
@@ -279,6 +349,7 @@ test("shows only registered official Skill package policy and opens Skills for m
     ] });
   });
   await expect(status).toContainText("仅手动");
+  await expect(page.getByRole("button", { name: "安装 Unity 官方 Skills" })).toHaveCount(0);
   await expect(status).not.toContainText("Unity local");
   await page.evaluate(() => (window as any).mcpSettingsStore.getState().toggleSkill("official-unity"));
   await expect(status).toContainText("已停用");

@@ -16,6 +16,7 @@ import { subscribeSkillDiscovery } from "../lib/skillDiscoveryEvents";
 import { isExternalSkillSourceEnabled, normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
 import { inspectExternalSkillCompatibility } from "../lib/externalSkillCompatibility";
 import { isSafeProtocolPackagePath } from "../lib/protocolPackages";
+import { verifiedGlobalSkillPackage } from "../lib/globalSkillPackages";
 import {
   discoverPersonalAgentSkills,
   extractGlobalSkillPackage,
@@ -25,6 +26,7 @@ import {
   registerLocalAgentSkill,
   unregisterLocalAgentSkill,
   type DiscoveredPersonalAgentSkill,
+  type GithubSkillDownloadProgress,
 } from "../lib/ipc";
 import type { Skill } from "../lib/appTypes";
 import ToggleSwitch from "./ToggleSwitch";
@@ -88,7 +90,7 @@ const SKILLS_COPY = {
     browseFolder: "选择文件夹", pathHint: "关联原文件后可用 $ 调用。移动文件后需要重新关联。",
     pathInvalid: "无法添加此技能。请选择可读取的 SKILL.md 或含该文件的文件夹。",
     pathProjectOnly: "此技能位于当前项目，请将作用范围设为「当前项目」。",
-    sourceHint: "关闭来源后保留设置，独立导入的技能包仍可使用。",
+    sourceHint: "关闭来源后，该来源的技能会从输入框移除，新任务也无法自动匹配。重新开启后沿用原设置。",
     pathUnavailable: "当前无法读取此技能，请检查路径或来源设置。",
     removePath: "移除路径", confirmRemovePath: "确认移除路径", removePathConfirm: "移除关联后，原文件仍保留。", removeFailed: "无法移除此路径，请重试。",
     deleteConfirm: (name: string) => `删除「${name}」？`,
@@ -109,11 +111,14 @@ const SKILLS_COPY = {
     skillName: "技能名称",
     uploadProtocolPackage: "安装技能包",
     zipArchives: "ZIP 压缩包",
-    extracting: "解压中...",
+    extracting: "正在解压并校验 ZIP…", downloading: "正在从 GitHub 下载并校验…",
+    retrying: "连接中断，正在重新下载…", interrupted: "重试后下载仍中断。请检查网络，或从 GitHub 下载 ZIP 后上传。",
+    preparing: "正在读取技能说明…", readyToSave: "点击「保存技能」后，所有项目均可使用。",
+    alreadyAdded: (name: string) => `已添加「${name}」。保存后保留原名称和调用设置。`,
     uploadZip: "上传 ZIP",
-    uploadFailed: "上传失败",
-    github: "从 GitHub 安装", githubRepo: "GitHub 仓库或 URL", githubBranch: "分支（默认 main）", unityInstall: "安装 Unity 官方 Skills", discovered: "本机发现的技能", discoveryFailed: "无法读取本机技能，请重新打开面板重试。",
-    discoveryLoading: "正在扫描本机技能…", discoveryEmpty: "没有发现本机技能。可通过“添加技能”创建规则或导入技能包。", closeDiscovery: "返回技能库",
+    uploadFailed: "导入失败",
+    github: "从 GitHub 安装", githubRepo: "GitHub 仓库或 URL", githubBranch: "分支（默认 main）", discovered: "本机发现的技能", discoveryFailed: "无法读取本机技能，请重新扫描。",
+    discoveryLoading: "正在扫描本机技能…", discoveryEmpty: "没有发现本机技能。请检查已开启来源的技能目录，然后重新扫描。",
     sourceTitle: "Agent 来源", sourcesDisabled: "所有来源均已关闭。开启来源后即可用 $ 点名。",
     localPathsPaused: "本地路径来源已停用。", enableLocalPaths: "启用本地路径来源",
     checkUpdates: "检查更新", checkingUpdate: "检查中…", applyUpdate: "更新", cancelUpdate: "取消更新", latestVersion: "已是最新版本。",
@@ -122,10 +127,11 @@ const SKILLS_COPY = {
     updateSaveFailed: "无法保存更新，请重试。", updateCheckHint: "手动检查会下载并校验仓库快照。",
     updateStale: "此技能包已更改，请重新检查更新。", updateConflict: "该版本已另行安装，请先处理重复的技能包再检查。",
     updateNextRun: "应用后供下次执行使用，当前任务保留原版本。",
-    externalHint: "开启来源后，在输入框用 $ 直接调用。MAIN 读取原文件，不复制技能，也不启动来源 Agent。",
+    externalHint: "开启来源后，输入 $ 或点击「＋ → 选择技能」即可调用，无需添加。MAIN 直接读取本机原文件。",
     linkPath: "关联路径", externalScope: "作用范围", externalMode: "使用方式", externalProject: "当前项目", externalGlobal: "全局 · 所有项目",
-    externalAuto: "自动匹配", externalManual: "仅手动调用", externalDisabled: "已停用", externalStatus: "MAIN 当前状态：",
-    externalScopeHint: "项目设置优先于全局；切换范围可分别设置。", externalSourceManual: "来源规则要求仅手动调用。",
+    externalAuto: "自动匹配", externalManual: "仅手动调用", externalDisabled: "已停用", projectOverride: (mode: string) => `当前项目的设置为「${mode}」，优先于全局。`,
+    searchDiscovered: "搜索技能名称或描述", noResults: "没有匹配的技能。", detail: "查看详情",
+    externalScopeHint: "新发现的技能默认仅手动调用。当前项目的设置优先于全局设置。", externalSourceManual: "来源规则要求仅手动调用。",
     compatScriptsBadge: "需工作区终端",
     compatPartialBadge: "部分兼容",
     compatScriptsNote: "含脚本资源：仅在打开工作区时可通过终端命令（需审批与本机环境）运行，全局聊天不可执行。",
@@ -138,7 +144,7 @@ const SKILLS_COPY = {
     close: "关闭",
     description: "描述",
     modelDiscoverable: "允许模型自动匹配",
-    modelDiscoverableDesc: "关闭后仅能在消息中通过 $技能名或 @技能名显式启用；“自动匹配”表示成为候选，不保证每次调用。",
+    modelDiscoverableDesc: "开启后，模型可按任务选择技能。关闭后，请用 $ 或 @ 指定技能。",
     manualOnly: "仅手动",
     systemPromptContent: "SKILL.md 内容",
     edit: "编辑",
@@ -157,7 +163,7 @@ const SKILLS_COPY = {
     browseFolder: "Choose folder", pathHint: "Link directly to the local file. Type $ to use the Skill.",
     pathInvalid: "Could not add this Skill. Choose a readable SKILL.md file or its containing folder.",
     pathProjectOnly: "This Skill is inside the current project. Set its scope to Current project.",
-    sourceHint: "Disabling a source keeps its settings and leaves imported packages available.",
+    sourceHint: "Turn off a source to hide its Skills from the composer and stop automatic matching for new tasks. Turning it back on restores your settings.",
     pathUnavailable: "This Skill could not be read. Check its path or source settings.",
     removePath: "Unlink path", confirmRemovePath: "Confirm unlink", removePathConfirm: "Unlinking leaves the original file in place.", removeFailed: "Could not unlink this path. Try again.",
     deleteConfirm: (name: string) => `Delete “${name}”?`,
@@ -178,11 +184,14 @@ const SKILLS_COPY = {
     skillName: "Skill Name",
     uploadProtocolPackage: "Install Skill Package",
     zipArchives: "ZIP Archives",
-    extracting: "Extracting...",
+    extracting: "Extracting and verifying ZIP…", downloading: "Downloading from GitHub and verifying…",
+    retrying: "Connection interrupted. Downloading again…", interrupted: "Download interrupted after a retry. Check your connection or upload the repository ZIP.",
+    preparing: "Reading Skill descriptions…", readyToSave: "Save to use these Skills across all projects.",
+    alreadyAdded: (name: string) => `Already added as “${name}”. Saving will keep the existing name and settings.`,
     uploadZip: "Upload ZIP",
-    uploadFailed: "Upload failed",
-    github: "Install from GitHub", githubRepo: "GitHub repository or URL", githubBranch: "Branch (default main)", unityInstall: "Install official Unity Skills", discovered: "Skills discovered on this computer", discoveryFailed: "Could not read local Skills. Reopen this panel to retry.",
-    discoveryLoading: "Scanning local Skills…", discoveryEmpty: "No local Skills found. Use Add Skill to create rules or import a package.", closeDiscovery: "Back to Skill library",
+    uploadFailed: "Import failed",
+    github: "Install from GitHub", githubRepo: "GitHub repository or URL", githubBranch: "Branch (default main)", discovered: "Skills discovered on this computer", discoveryFailed: "Could not read local Skills. Scan again to retry.",
+    discoveryLoading: "Scanning local Skills…", discoveryEmpty: "No local Skills found. Check the enabled sources and scan again.",
     sourceTitle: "Agent sources", sourcesDisabled: "All sources are off. Enable a source to call its Skills with $.",
     localPathsPaused: "The local path source is disabled.", enableLocalPaths: "Enable local path source",
     checkUpdates: "Check for updates", checkingUpdate: "Checking…", applyUpdate: "Update", cancelUpdate: "Cancel update", latestVersion: "Already up to date.",
@@ -191,10 +200,11 @@ const SKILLS_COPY = {
     updateSaveFailed: "Could not save the update. Please retry.", updateCheckHint: "A manual check downloads and verifies the repository snapshot.",
     updateStale: "This Skill package changed. Check for updates again.", updateConflict: "This version is already installed separately. Resolve the duplicate before checking again.",
     updateNextRun: "Applying uses the new version for the next execution. Running tasks keep their original version.",
-    externalHint: "Use $ to call Skills from enabled sources. MAIN reads the original files without copying them or starting the source Agent.",
+    externalHint: "Type $ or select + → Choose a Skill to use an enabled source directly. MAIN reads the original files on this computer.",
     linkPath: "Link path", externalScope: "Scope", externalMode: "Invocation", externalProject: "Current project", externalGlobal: "Global · All projects",
-    externalAuto: "Automatic matching", externalManual: "Manual invocation only", externalDisabled: "Disabled", externalStatus: "Current MAIN status:",
-    externalScopeHint: "Project settings override global settings. Switch scope to configure each.", externalSourceManual: "The source Skill requires manual invocation.",
+    externalAuto: "Automatic matching", externalManual: "Manual invocation only", externalDisabled: "Disabled", projectOverride: (mode: string) => `This project overrides the global setting with “${mode}”.`,
+    searchDiscovered: "Search by name or description", noResults: "No matching Skills.", detail: "Show details",
+    externalScopeHint: "New Skills default to manual invocation. Project settings override global settings.", externalSourceManual: "The source Skill requires manual invocation.",
     compatScriptsBadge: "Workspace shell",
     compatPartialBadge: "Partial compatibility",
     compatScriptsNote: "Includes scripts: runnable only in an open workspace via approved terminal commands; unavailable in Global Chat.",
@@ -207,7 +217,7 @@ const SKILLS_COPY = {
     close: "Close",
     description: "Description",
     modelDiscoverable: "Allow model matching",
-    modelDiscoverableDesc: "When off, this Skill is available only through an explicit $name or @name message mention. Matching makes it a candidate; it does not guarantee invocation.",
+    modelDiscoverableDesc: "Allow MAIN to choose eligible Skills for a task. When off, use $ or @ to select one manually.",
     manualOnly: "Manual only",
     systemPromptContent: "SKILL.md Content",
     edit: "Edit",
@@ -270,6 +280,7 @@ function ExternalSkillCard({ skill, workspace, selections, setSelection, copy, s
   const currentMode = selected?.mode ?? (scope === "project" ? effectiveMode : undefined) ?? fallback;
   const modeLabel = (mode: ExternalSkillMode) => mode === "disabled" ? copy.externalDisabled
     : mode === "auto" && implicitAllowed ? copy.externalAuto : copy.externalManual;
+  const overridden = scope === "global" && effectiveMode && modeLabel(effectiveMode) !== modeLabel(currentMode);
   const selectMode = (mode: ExternalSkillMode) => {
     if (!identity || (projectOnly && !projectScope)) return;
     setSelection({ entryPath, workspaceScope: projectOnly ? projectScope : workspaceScope, mode });
@@ -281,49 +292,41 @@ function ExternalSkillCard({ skill, workspace, selections, setSelection, copy, s
       : "";
   return (
     <div className="skills-detail-card" data-external-skill-path={skill.entryPath}>
-      <div className="flex flex-wrap items-center gap-2">
-        {showName && <strong className="skills-break" title={skill.entryPath}>{skill.name}</strong>}
-        <span className="rounded border px-1.5 py-0.5 text-[10px]" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>
-          {skill.platformSource && skill.platformSource !== "custom" ? AGENT_SKILL_SOURCE_NAMES[skill.platformSource] : copy.localPath}
-        </span>
-        {compatibility.hasScripts && (
-          <span className="rounded border px-1.5 py-0.5 text-[10px]" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>
-            {copy.compatScriptsBadge}
-          </span>
-        )}
-        {compatibility.level === "partial_host" && (
-          <span className="rounded border px-1.5 py-0.5 text-[10px]" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>
-            {copy.compatPartialBadge}
-          </span>
-        )}
+      <div className="skills-card-heading">
+        <div className="skills-card-title">
+          {showName && <strong className="skills-break" title={skill.entryPath}>{skill.name}</strong>}
+          {compatibility.hasScripts && <span className="knowledge-badge">{copy.compatScriptsBadge}</span>}
+          {compatibility.level === "partial_host" && <span className="knowledge-badge">{copy.compatPartialBadge}</span>}
+        </div>
+        <div className="skills-mode-controls">
+          {projectOnly ? <span style={{ color: "var(--surface-text-muted)" }}>{copy.externalProject}</span> : (
+            <SkillSelect aria-label={`${skill.name}: ${copy.externalScope}`} value={scope} onChange={(event) => setScope(event.target.value)}>
+              {projectScope && <option value="project">{copy.externalProject}</option>}
+              <option value="global">{copy.externalGlobal}</option>
+            </SkillSelect>
+          )}
+          {skill.pathUnavailable ? null : (
+            <SkillSelect aria-label={`${skill.name}: ${copy.externalMode}`} value={currentMode === "auto" && !implicitAllowed ? "manual" : currentMode}
+              disabled={!identity || (projectOnly && !projectScope)}
+              onChange={(event) => selectMode(event.target.value as ExternalSkillMode)}>
+              <option value="auto" disabled={!implicitAllowed}>{copy.externalAuto}</option>
+              <option value="manual">{copy.externalManual}</option>
+              <option value="disabled">{copy.externalDisabled}</option>
+            </SkillSelect>
+          )}
+        </div>
       </div>
-      {skill.description && <p className="mt-1" style={{ color: "var(--surface-text-muted)" }}>{skill.description}</p>}
-      {compatNote && !skill.pathUnavailable && (
-        <p data-testid="external-skill-compatibility" className="mt-1 text-[10px] leading-relaxed" style={{ color: "var(--surface-text-muted)" }}>
-          {compatNote}
-        </p>
-      )}
-      <p className="mt-1 break-all font-mono text-[10px]" style={{ color: "var(--surface-text-subtle)" }}>{skill.entryPath}</p>
-      <p className="mt-2" role="status">{skill.pathUnavailable ? copy.pathUnavailable : `${copy.externalStatus} ${modeLabel(effectiveMode ?? fallback)}`}</p>
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        {projectOnly ? <span style={{ color: "var(--surface-text-muted)" }}>{copy.externalProject}</span> : (
-          <SkillSelect aria-label={`${skill.name}: ${copy.externalScope}`} value={scope} onChange={(event) => setScope(event.target.value)}>
-            {projectScope && <option value="project">{copy.externalProject}</option>}
-            <option value="global">{copy.externalGlobal}</option>
-          </SkillSelect>
-        )}
-        {skill.pathUnavailable ? null : (
-          <SkillSelect aria-label={`${skill.name}: ${copy.externalMode}`} value={currentMode === "auto" && !implicitAllowed ? "manual" : currentMode}
-            disabled={!identity || (projectOnly && !projectScope)}
-            onChange={(event) => selectMode(event.target.value as ExternalSkillMode)}>
-            <option value="auto" disabled={!implicitAllowed}>{copy.externalAuto}</option>
-            <option value="manual">{copy.externalManual}</option>
-            <option value="disabled">{copy.externalDisabled}</option>
-          </SkillSelect>
-        )}
-      </div>
-      {!implicitAllowed && !skill.pathUnavailable && <p className="mt-2" style={{ color: "var(--surface-text-muted)" }}>{copy.externalSourceManual}</p>}
-      {workspace && !projectOnly && <p className="mt-2 text-[10px]" style={{ color: "var(--surface-text-subtle)" }}>{copy.externalScopeHint}</p>}
+      {skill.pathUnavailable ? <p role="status" className="knowledge-error">{copy.pathUnavailable}</p>
+        : overridden && <p role="status" className="knowledge-muted">{copy.projectOverride(modeLabel(effectiveMode))}</p>}
+      {!implicitAllowed && !skill.pathUnavailable && <p className="knowledge-muted">{copy.externalSourceManual}</p>}
+      <details className="skills-source-details" open={!showName}>
+        <summary>
+          <span>{skill.description || copy.detail}</span>
+          <IconChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+        </summary>
+        {compatNote && !skill.pathUnavailable && <p data-testid="external-skill-compatibility">{compatNote}</p>}
+        <p className="break-all font-mono">{skill.entryPath}</p>
+      </details>
     </div>
   );
 }
@@ -395,7 +398,9 @@ export default function SkillsModal({
   const uploadGeneration = useRef(0);
   const [originalPackagePath, setOriginalPackagePath] = useState<string | null>(null);
   const [originalPackageWorkspace, setOriginalPackageWorkspace] = useState<string | null>(null);
-  const [uploadStatus, setUploadStatus] = useState<"idle" | "uploading" | "done" | "error">("idle");
+  const [uploadStatus, setUploadStatus] = useState<"idle" | "zip" | "github" | "preview" | "done" | "error">("idle");
+  const [download, setDownload] = useState<GithubSkillDownloadProgress>({ bytes: 0, retrying: false });
+  const importing = uploadStatus === "zip" || uploadStatus === "github" || uploadStatus === "preview";
   const [githubRepo, setGithubRepo] = useState("");
   const [githubBranch, setGithubBranch] = useState("");
   const [discoveredSkills, setDiscoveredSkills] = useState<ParsedExternalSkill[]>([]);
@@ -412,7 +417,8 @@ export default function SkillsModal({
   const [discoverySources, setDiscoverySources] = useState<ExternalSkillSources | null>(null);
   const [showDiscoveredSkills, setShowDiscoveredSkills] = useState(false);
   const discoveryButtonRef = useRef<HTMLButtonElement>(null);
-  const discoveryCloseRef = useRef<HTMLButtonElement>(null);
+  const discoverySearchRef = useRef<HTMLInputElement>(null);
+  const [discoveryQuery, setDiscoveryQuery] = useState("");
   const [packageUpdates, setPackageUpdates] = useState<Record<string, PackageUpdateState>>({});
   const packageUpdateGeneration = useRef(0);
   const packageUpdateRequests = useRef(new Map<string, number>());
@@ -453,7 +459,8 @@ export default function SkillsModal({
   }, [isOpen]);
 
   useEffect(() => {
-    if (isOpen && showDiscoveredSkills) discoveryCloseRef.current?.focus();
+    if (isOpen && showDiscoveredSkills) discoverySearchRef.current?.focus();
+    else setDiscoveryQuery("");
   }, [isOpen, showDiscoveredSkills]);
 
   useEffect(() => {
@@ -519,9 +526,11 @@ export default function SkillsModal({
 
   const sourceSettings = normalizeExternalSkillSources(externalSkillSources);
   const enabledAgentSources = AGENT_SKILL_SOURCES.filter((source) => sourceSettings[source]);
+  const query = discoveryQuery.trim().toLowerCase();
   const discoveryGroups = enabledAgentSources.map((source) => ({
     source,
-    skills: discoveredSkills.filter((skill) => skill.platformSource === source),
+    skills: discoveredSkills.filter((skill) => skill.platformSource === source &&
+      (!query || skill.name.toLowerCase().includes(query) || skill.description.toLowerCase().includes(query))),
   })).filter((group) => group.skills.length > 0);
 
   const resetForm = () => {
@@ -551,10 +560,14 @@ export default function SkillsModal({
   };
 
   const isFormEditing = editingId !== null;
+  const packageReady = uploadStatus === "done" && (formPackageStorage || (formPackagePath && formPackageWorkspace));
+  const existingPackage = !isFormEditing && formPackageStorage && skills.find(
+    skill => skill.packageStorage?.packageId === formPackageStorage.packageId,
+  );
 
   const handleSaveSkill = () => {
     if (formType === "path" || !formName.trim()) return;
-    if (formType === "package" && (!(formPackageStorage || (formPackagePath && formPackageWorkspace)) || uploadStatus === "uploading")) return;
+    if (formType === "package" && !packageReady) return;
     if (formType !== "package" && !formContent.trim()) return;
     uploadGeneration.current += 1;
     const patch: Omit<Skill, "id" | "active" | "isBuiltIn"> = {
@@ -661,14 +674,17 @@ export default function SkillsModal({
     setIsAddingSkill(true);
   };
 
-  const handleInstallPackage = async (source: "zip" | "github", repository = githubRepo) => {
+  const handleInstallPackage = async (source: "zip" | "github") => {
     const generation = ++uploadGeneration.current;
     setUploadError("");
-    setUploadStatus("uploading");
+    setDownload({ bytes: 0, retrying: false });
+    setUploadStatus(source);
     try {
       let result;
       if (source === "github") {
-        result = await fetchAndInstallGithubSkillPackage(repository.trim(), githubBranch.trim() || undefined);
+        result = await fetchAndInstallGithubSkillPackage(githubRepo.trim(), githubBranch.trim() || undefined, progress => {
+          if (generation === uploadGeneration.current) setDownload(progress);
+        });
       } else {
         const selected = await open({
           multiple: false,
@@ -683,11 +699,10 @@ export default function SkillsModal({
         result = await extractGlobalSkillPackage(zipPath);
       }
       if (generation !== uploadGeneration.current) return;
+      verifiedGlobalSkillPackage(result);
+      setUploadStatus("preview");
       const storage = { kind: "global" as const, packageId: result.packageId };
       const entries = [...new Set(result.entryPoints)];
-      if (!entries.length || !/^[a-f0-9]{64}$/.test(result.packageId)) {
-        throw new Error(copy.importRetry);
-      }
       const previews = await readPackagePreviews("", entries, "", result.name, storage);
       if (generation !== uploadGeneration.current) return;
       if (formPackagePath && formPackagePath !== originalPackagePath) {
@@ -701,12 +716,14 @@ export default function SkillsModal({
       setFormEntryPoint(result.entryPoint);
       setFormEntryPoints(entries);
       setPackagePreviews(previews);
-      if (!formName.trim()) setFormName(result.name);
+      setFormName(current => current.trim() ? current : result.name);
       setUploadStatus("done");
     } catch (error) {
       if (generation !== uploadGeneration.current) return;
       console.error("Package upload failed:", error);
-      setUploadError(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      setUploadError(message === "GLOBAL_SKILL_PACKAGE_METADATA_INVALID" ? copy.importRetry
+        : message.startsWith("Skill archive download interrupted after retry") ? copy.interrupted : message);
       setUploadStatus("error");
     }
   };
@@ -921,7 +938,7 @@ export default function SkillsModal({
   const busy = pathBusy;
   const title = t.skills;
   const formCanSave = Boolean(formName.trim() && (formType === "package"
-    ? (formPackageStorage || (formPackagePath && formPackageWorkspace)) && uploadStatus !== "uploading"
+    ? packageReady
     : formContent.trim()));
 
   if (!isOpen) return null;
@@ -967,6 +984,7 @@ export default function SkillsModal({
                   </div>
                 ))}
                 <p className="knowledge-muted">{copy.sourceHint}</p>
+                <p className="knowledge-muted">{copy.externalScopeHint}</p>
               </div>
             ) : <>
               <button ref={addRef} type="button" className="knowledge-button knowledge-new" disabled={busy || isAddingSkill} onClick={() => {
@@ -1007,29 +1025,27 @@ export default function SkillsModal({
 
           {showDiscoveredSkills ? (
             <section className="knowledge-main">
-              <div className="knowledge-main-heading">
-                <div>
-                  <h3 id={discoveryTitleId}>{copy.discovered}</h3>
-                  <p>{copy.externalHint}</p>
-                </div>
-                <div className="knowledge-inline">
-                  <button ref={discoveryCloseRef} type="button" className="knowledge-button" onClick={closeDiscovery}>
-                    {copy.closeDiscovery}
-                  </button>
-                  <button type="button" className="knowledge-button" disabled={isDiscoveryLoading || !enabledAgentSources.length}
-                    onClick={() => setScanVersion((version) => version + 1)}>
-                    <IconRefresh className="h-3.5 w-3.5" aria-hidden="true" />{copy.refresh}
-                  </button>
-                </div>
+              <div className="knowledge-main-heading skills-discovery-heading">
+                <h3 id={discoveryTitleId}>{copy.discovered}</h3>
+                <button type="button" className="knowledge-button" disabled={isDiscoveryLoading || !enabledAgentSources.length}
+                  onClick={() => setScanVersion((version) => version + 1)}>
+                  <IconRefresh className="h-3.5 w-3.5" aria-hidden="true" />{copy.refresh}
+                </button>
+                <p>{copy.externalHint}</p>
+                <label className="skills-discovery-search">
+                  <IconSearch className="h-4 w-4" aria-hidden="true" />
+                  <input ref={discoverySearchRef} type="search" aria-label={copy.searchDiscovered} placeholder={copy.searchDiscovered}
+                    value={discoveryQuery} onChange={event => setDiscoveryQuery(event.target.value)} />
+                </label>
               </div>
               {!enabledAgentSources.length ? <p role="status" className="knowledge-empty">{copy.sourcesDisabled}</p>
                 : isDiscoveryLoading || discoveryWorkspace !== workspace || discoverySources !== externalSkillSources ? <p role="status" className="knowledge-empty">{copy.discoveryLoading}</p>
                 : discoveryFailed ? <p role="status" className="knowledge-empty">{copy.discoveryFailed}</p>
-                : discoveryGroups.length === 0 ? <p role="status" className="knowledge-empty">{copy.discoveryEmpty}</p>
+                : discoveryGroups.length === 0 ? <p role="status" className="knowledge-empty">{query ? copy.noResults : copy.discoveryEmpty}</p>
                 : <div className="skills-discovery-groups">
                   {discoveryGroups.map((group) => (
                     <section key={group.source} aria-labelledby={`discovered-source-${group.source}`}>
-                      <h4 className="knowledge-section-label" id={`discovered-source-${group.source}`}>{AGENT_SKILL_SOURCE_NAMES[group.source]}</h4>
+                      <h4 className="knowledge-section-label" id={`discovered-source-${group.source}`}>{AGENT_SKILL_SOURCE_NAMES[group.source]} <span className="knowledge-badge">{group.skills.length}</span></h4>
                       <ul>{group.skills.map((skill) => <li key={skill.entryPath}>
                         <ExternalSkillCard skill={skill} workspace={workspace} selections={externalSkillSelections} setSelection={(selection) => {
                           const state = useAppStore.getState();
@@ -1044,17 +1060,19 @@ export default function SkillsModal({
             </section>
           ) : <section className="knowledge-main">
             {isAddingSkill ? <>
-              <div className="knowledge-main-heading"><h3>{formType === "path" ? copy.addLocalPath : isFormEditing ? copy.editSkill : copy.createSkill}</h3></div>
-              <div className="knowledge-sections skills-form-sources" role="group" aria-label={copy.skillType}>
-                <button type="button" disabled={busy} aria-pressed={formType === "instruction"} onClick={() => setFormType("instruction")}>
-                  <IconFileText className="h-3.5 w-3.5" aria-hidden="true" />{copy.prompt}
-                </button>
-                <button type="button" disabled={busy} aria-pressed={formType === "package"} onClick={() => setFormType("package")}>
-                  <IconPackage className="h-3.5 w-3.5" aria-hidden="true" />{copy.package}
-                </button>
-                {!isFormEditing && <button type="button" disabled={busy} aria-pressed={formType === "path"} onClick={() => setFormType("path")}>
-                  <IconFolder className="h-3.5 w-3.5" aria-hidden="true" />{copy.localPath}
-                </button>}
+              <div className="knowledge-main-heading skills-form-heading">
+                <h3>{formType === "path" ? copy.addLocalPath : isFormEditing ? copy.editSkill : copy.createSkill}</h3>
+                <div className="knowledge-sections skills-form-sources" role="group" aria-label={copy.skillType}>
+                  <button type="button" disabled={busy} aria-pressed={formType === "instruction"} onClick={() => setFormType("instruction")}>
+                    <IconFileText className="h-3.5 w-3.5" aria-hidden="true" />{copy.prompt}
+                  </button>
+                  <button type="button" disabled={busy} aria-pressed={formType === "package"} onClick={() => setFormType("package")}>
+                    <IconPackage className="h-3.5 w-3.5" aria-hidden="true" />{copy.package}
+                  </button>
+                  {!isFormEditing && <button type="button" disabled={busy} aria-pressed={formType === "path"} onClick={() => setFormType("path")}>
+                    <IconFolder className="h-3.5 w-3.5" aria-hidden="true" />{copy.localPath}
+                  </button>}
+                </div>
               </div>
               {formType === "path" ? <form className="skills-form" onSubmit={(event) => { event.preventDefault(); void addLocalSkill(); }}>
                 <div className="skills-field">
@@ -1086,42 +1104,56 @@ export default function SkillsModal({
                     disabled={busy || !localPath.trim()}>{copy.linkPath}</button>
                 </div>
               </form> : <form className="skills-form" onSubmit={(event) => { event.preventDefault(); handleSaveSkill(); }}>
-                <label className="skills-field">
-                  <span>{copy.skillName}</span>
-                  <input ref={nameRef} type="text" value={formName} onChange={(event) => setFormName(event.target.value)} />
-                </label>
-
+                <div className={formType === "package" ? "skills-package-fields" : "skills-form"}>
+                  <label className="skills-field">
+                    <span>{copy.skillName}</span>
+                    <input ref={nameRef} type="text" value={formName} onChange={(event) => setFormName(event.target.value)} />
+                  </label>
+                  <label className="skills-field">
+                    <span>{copy.description}</span>
+                    <input type="text" value={formDesc} onChange={(event) => setFormDesc(event.target.value)} />
+                  </label>
+                </div>
                 {formType === "package" && <div className="skills-package-import">
-                  <h4 className="knowledge-section-label">{copy.uploadProtocolPackage}</h4>
                   <div className="knowledge-inline">
-                    <button type="button" className="knowledge-button" onClick={() => void handleInstallPackage("zip")} disabled={uploadStatus === "uploading"}>
+                    <h4 className="knowledge-section-label">{copy.uploadProtocolPackage}</h4>
+                    <button type="button" className="knowledge-button" onClick={() => void handleInstallPackage("zip")} disabled={importing}>
                       <IconPackage className="h-3.5 w-3.5" aria-hidden="true" />
-                      {uploadStatus === "uploading" ? copy.extracting : copy.uploadZip}
+                      {copy.uploadZip}
                     </button>
                     {uploadStatus === "done" && (formPackageStorage || formPackagePath) && (
                       <span className="knowledge-muted skills-break">{formPackageStorage ? copy.globalScope : formPackagePath}</span>
                     )}
                   </div>
-                  {uploadStatus === "error" && <p className="knowledge-error" role="alert">{copy.uploadFailed} · {uploadError}</p>}
                   <div className="skills-github-inputs">
-                    <input disabled={uploadStatus === "uploading"} aria-label={copy.githubRepo} placeholder="owner/repo"
+                    <input disabled={importing} aria-label={copy.githubRepo} placeholder="owner/repo"
                       value={githubRepo} onChange={(event) => setGithubRepo(event.target.value)} />
-                    <input disabled={uploadStatus === "uploading"} aria-label={copy.githubBranch} placeholder={copy.githubBranch}
+                    <input disabled={importing} aria-label={copy.githubBranch} placeholder={copy.githubBranch}
                       value={githubBranch} onChange={(event) => setGithubBranch(event.target.value)} />
                     <button type="button" className="knowledge-button" onClick={() => void handleInstallPackage("github")}
-                      disabled={uploadStatus === "uploading" || !githubRepo.trim()}>{copy.github}</button>
+                      disabled={importing || !githubRepo.trim()}>{copy.github}</button>
                   </div>
-                  <button type="button" className="knowledge-link" disabled={uploadStatus === "uploading"}
-                    onClick={() => { setGithubRepo("Unity-Technologies/skills"); void handleInstallPackage("github", "Unity-Technologies/skills"); }}>
-                    {copy.unityInstall}
-                  </button>
-                  {formEntryPoints.length > 0 && <div className="skills-detail-card">
-                    <h4 className="knowledge-section-label">{copy.foundSkills(formEntryPoints.length)}</h4>
+                  {importing && <p role="status" className="knowledge-muted">
+                    {uploadStatus === "github" ? (download.retrying ? copy.retrying : copy.downloading)
+                      : uploadStatus === "zip" ? copy.extracting : copy.preparing}
+                    {uploadStatus === "github" && download.bytes > 0 && " " + Math.floor(download.bytes / 1048576) + " MiB"}
+                  </p>}
+                  {uploadStatus === "error" && <p className="knowledge-error" role="alert">{copy.uploadFailed} · {uploadError}</p>}
+                  {packageReady && formEntryPoints.length > 0 && <div className="skills-detail-card">
+                    <div className="knowledge-inline">
+                      <h4 className="knowledge-section-label">{copy.foundSkills(formEntryPoints.length)}</h4>
+                      {!isFormEditing && <p className="knowledge-muted">{existingPackage ? copy.alreadyAdded(existingPackage.name) : copy.readyToSave}</p>}
+                    </div>
                     <ul className="skills-package-contents">
                       {packagePreviews.map((preview, index) => (
                         <li key={formEntryPoints[index]}>
-                          <strong>{preview.name}</strong>
-                          {preview.description && <p className="knowledge-muted">{preview.description}</p>}
+                          {preview.description ? <details>
+                            <summary>
+                              <strong>{preview.name}</strong>
+                              <span className="knowledge-muted">{preview.description}</span>
+                              <IconChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                            </summary>
+                          </details> : <strong>{preview.name}</strong>}
                         </li>
                       ))}
                     </ul>
@@ -1129,10 +1161,6 @@ export default function SkillsModal({
                   </div>}
                 </div>}
 
-                <label className="skills-field">
-                  <span>{copy.description}</span>
-                  <input type="text" value={formDesc} onChange={(event) => setFormDesc(event.target.value)} />
-                </label>
                 {formType === "instruction" && <div className="skills-field">
                   <div className="skills-field-heading">
                     <label htmlFor={`${titleId}-content`}>{copy.systemPromptContent}</label>

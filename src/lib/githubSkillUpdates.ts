@@ -1,8 +1,7 @@
 import type { Skill } from "./appTypes";
 import { fetchAndInstallGithubSkillPackage, type GlobalSkillPackageMeta } from "./ipc";
-import { globalSkillPackageId, globalSkillRegistration } from "./globalSkillPackages";
+import { globalSkillPackageId, globalSkillRegistration, verifiedGlobalSkillPackage } from "./globalSkillPackages";
 import { normalizeGithubSkillSource, type GithubSkillSource } from "./githubSkillSource";
-import { isSafeGlobalSkillRelativePath } from "./protocolPackages";
 
 export interface GithubSkillUpdateCandidate {
   /** Exact in-memory owner. A later edit requires another explicit check. */
@@ -21,6 +20,17 @@ function sameSource(left: GithubSkillSource | undefined, right: GithubSkillSourc
   return !!left && left.repository.toLowerCase() === right.repository.toLowerCase() && left.branch === right.branch;
 }
 
+/** Installs and updates with a known source must verify the returned provenance. */
+export async function fetchVerifiedGithubSkillPackage(
+  source: GithubSkillSource,
+  fetcher = fetchAndInstallGithubSkillPackage,
+) {
+  const result = verifiedGlobalSkillPackage(await fetcher(source.repository, source.branch));
+  const githubSource = normalizeGithubSkillSource(result.githubSource);
+  if (!githubSource || !sameSource(githubSource, source)) throw new Error("SKILL_GITHUB_SOURCE_MISMATCH");
+  return { ...result, githubSource };
+}
+
 /** Download only to the immutable cache. Registration changes require Apply. */
 export async function checkGithubSkillUpdate(
   registration: Skill,
@@ -31,22 +41,14 @@ export async function checkGithubSkillUpdate(
   if (registration.type !== "package" || !packageId || !source) {
     throw new Error("SKILL_GITHUB_SOURCE_REQUIRED");
   }
-  const result = await fetcher(source.repository, source.branch);
-  // Reuse registration validation, then enforce the same relative-path contract
-  // used by the native immutable package reader before presenting a candidate.
-  globalSkillRegistration(registration, result);
-  if (!result.files.every(isSafeGlobalSkillRelativePath) || result.entryPoints.length === 0) {
-    throw new Error("GLOBAL_SKILL_PACKAGE_METADATA_INVALID");
-  }
-  const downloadedSource = normalizeGithubSkillSource(result.githubSource);
-  if (!sameSource(downloadedSource, source)) throw new Error("SKILL_GITHUB_SOURCE_MISMATCH");
+  const result = await fetchVerifiedGithubSkillPackage(source, fetcher);
   return Object.freeze({
     registration,
     packageId,
     source: Object.freeze({ ...source }),
     meta: Object.freeze({
       ...result,
-      githubSource: Object.freeze({ ...downloadedSource! }),
+      githubSource: Object.freeze(result.githubSource),
       entryPoints: Object.freeze([...result.entryPoints]) as unknown as string[],
       files: Object.freeze([...result.files]) as unknown as string[],
     }),
@@ -64,8 +66,7 @@ export function applyGithubSkillPackageCandidate(
     return { skills, status: "stale" };
   }
   const updated = globalSkillRegistration(current, candidate.meta);
-  if (!sameSource(normalizeGithubSkillSource(candidate.meta.githubSource), candidate.source) ||
-    !candidate.meta.files.every(isSafeGlobalSkillRelativePath)) {
+  if (!sameSource(normalizeGithubSkillSource(candidate.meta.githubSource), candidate.source)) {
     throw new Error("GLOBAL_SKILL_PACKAGE_METADATA_INVALID");
   }
   if (globalSkillPackageId(current) === candidate.meta.packageId) return { skills, status: "unchanged" };

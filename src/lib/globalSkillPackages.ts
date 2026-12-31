@@ -1,6 +1,7 @@
 import type { Skill } from "./appTypes";
 import type { GlobalSkillPackageMeta } from "./ipc";
 import { normalizeGithubSkillSource } from "./githubSkillSource";
+import { isSafeGlobalSkillRelativePath } from "./protocolPackages";
 
 export const SKILL_PACKAGE_BACKUP_KEY = "main-skill-package-migration-backup-v1";
 
@@ -10,17 +11,18 @@ export function globalSkillPackageId(skill: Pick<Skill, "packageStorage">): stri
     ? storage.packageId : null;
 }
 
-function verifiedMeta(meta: GlobalSkillPackageMeta): GlobalSkillPackageMeta {
+export function verifiedGlobalSkillPackage(meta: GlobalSkillPackageMeta): GlobalSkillPackageMeta {
   if (!/^[a-f0-9]{64}$/.test(meta?.packageId) || !meta.entryPoint ||
     !Array.isArray(meta.entryPoints) || !meta.entryPoints.includes(meta.entryPoint) ||
-    !Array.isArray(meta.files) || !meta.entryPoints.every((entry) => meta.files.includes(entry))) {
+    !Array.isArray(meta.files) || !meta.files.every(path => typeof path === "string" && isSafeGlobalSkillRelativePath(path)) ||
+    !meta.entryPoints.every((entry) => meta.files.includes(entry))) {
     throw new Error("GLOBAL_SKILL_PACKAGE_METADATA_INVALID");
   }
   return meta;
 }
 
 export function globalSkillRegistration(skill: Skill, rawMeta: GlobalSkillPackageMeta): Skill {
-  const meta = verifiedMeta(rawMeta);
+  const meta = verifiedGlobalSkillPackage(rawMeta);
   const { packagePath: _path, workspaceScope: _scope, ...record } = skill;
   return {
     ...record,
@@ -93,8 +95,8 @@ export async function migrateLegacySkillRegistrations(io: SkillPackageMigrationI
   const failures: Array<{ id: string; error: string }> = [];
   for (const record of captured) {
     try {
-      const promoted = verifiedMeta(await io.promote(record.workspaceScope!, record.packagePath!));
-      const inspected = verifiedMeta(await io.inspect(promoted.packageId));
+      const promoted = verifiedGlobalSkillPackage(await io.promote(record.workspaceScope!, record.packagePath!));
+      const inspected = verifiedGlobalSkillPackage(await io.inspect(promoted.packageId));
       if (inspected.packageId !== promoted.packageId) throw new Error("GLOBAL_SKILL_PACKAGE_ID_MISMATCH");
       verified.set(record, inspected);
     } catch (error) {

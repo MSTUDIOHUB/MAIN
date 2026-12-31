@@ -46,6 +46,24 @@ registration is removed. This avoids deleting shared content or resources held
 by an admitted Turn. Removing registration excludes it from future catalogs;
 cache presence does not reinstall it.
 
+## Installation
+
+The Skills panel previews a ZIP or public GitHub snapshot. Save registers the
+package. The Unity integration settings can install `Unity-Technologies/skills`
+from `main` in one step after verifying the returned source, branch and entries.
+Both paths preserve the policy of an identical existing installation.
+GitHub downloads report byte counts. A connection failure or interrupted body
+can trigger one fresh download. Discarding the partial file keeps branch
+snapshots separate. HTTP errors, size violations and extraction failures
+return immediately.
+
+The local and GitHub importers accept archives up to 256 MiB and 2,048 entries.
+They keep the complete tree when it fits the 64 MiB payload limit. For larger
+repositories, a single `skills/` tree at the top level or under one repository
+wrapper can be imported with the root license. The selected files must still
+fit the payload limit. The legacy workspace importer always uses the complete
+tree and enforces its original limit.
+
 ## Manual GitHub updates
 
 Public `githubSource` provenance (repository and branch) belongs to the user
@@ -97,6 +115,8 @@ Choose the checks that cover the change. Run these commands from the repository 
 | Change | What to check |
 | --- | --- |
 | Native archive and resource handling | `cargo test --manifest-path src-tauri/Cargo.toml --lib skill_packages::tests` checks integrity, confinement, migration and duplicate imports. The separate live GitHub smoke test is opt-in. |
+| Repository snapshots | Set `MAIN_TEST_SPRITE_FORGE_ARCHIVE` to the local repository ZIP and run `cargo test --manifest-path src-tauri/Cargo.toml --lib public_github_sprite_forge_smoke -- --ignored` to compare both import paths offline. Unset the variable to exercise the public GitHub download instead. |
+| Package and Unity settings | `npx playwright test tests/e2e/skills-runtime.spec.ts tests/e2e/skill-package-updates.spec.ts tests/e2e/mcp-settings-scan.spec.ts` covers installation, source controls, retries and updates. |
 | Registration, updates and scope | `node --test tests/node/global-skill-packages.test.mjs tests/node/github-skill-updates.test.mjs tests/node/agent-skills.test.mjs` checks registration identity, user preferences and catalog visibility. |
 | Guidance under context pressure or resume | `node --test tests/node/runtime-skill-pressure.test.mjs tests/node/runtime-skill-guidance-replay.test.mjs` checks retained instructions and recovery. |
 | Picker behavior | `npx playwright test tests/e2e/skill-picker.spec.ts` covers the picker. Verify the affected states and themes. |

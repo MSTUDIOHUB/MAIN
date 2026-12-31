@@ -1315,8 +1315,17 @@ export function extractGlobalSkillPackage(zipPath: string): Promise<GlobalSkillP
   return invoke<GlobalSkillPackageMeta>("extract_global_skill_package", { zipPath });
 }
 
-export function fetchAndInstallGithubSkillPackage(repoOrUrl: string, branch?: string): Promise<GlobalSkillPackageMeta> {
-  return invoke<GlobalSkillPackageMeta>("fetch_and_install_github_skill_package", { repoOrUrl, branch });
+export interface GithubSkillDownloadProgress {
+  bytes: number;
+  retrying: boolean;
+}
+
+export function fetchAndInstallGithubSkillPackage(
+  repoOrUrl: string, branch?: string, onProgress?: (progress: GithubSkillDownloadProgress) => void,
+): Promise<GlobalSkillPackageMeta> {
+  return invoke<GlobalSkillPackageMeta>("fetch_and_install_github_skill_package", {
+    repoOrUrl, branch, ...(onProgress ? { progress: new Channel(onProgress) } : {}),
+  });
 }
 
 export function promoteLegacySkillPackage(workspace: string, localPath: string): Promise<GlobalSkillPackageMeta> {

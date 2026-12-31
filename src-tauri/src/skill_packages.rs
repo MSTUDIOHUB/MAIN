@@ -13,9 +13,9 @@ const MAX_ENTRIES: usize = 2_048;
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TEXT_BYTES: u64 = 256_000;
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
-// Codeload includes demos and media outside the Skills tree. The transfer
-// goes to a temporary file. The extracted package still has a 64 MiB limit.
-const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+// The same repository ZIP may come from a file picker or GitHub. Only the
+// outer archive can exceed MAX_PACKAGE_BYTES (e.g. for demo videos).
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -76,7 +76,13 @@ fn github_skill_source(
             (parts.len() > 2).then(|| parts[3..].join("/")),
         )
     } else {
-        (input.trim_end_matches(".git").to_string(), None)
+        (
+            input
+                .trim_end_matches('/')
+                .trim_end_matches(".git")
+                .to_string(),
+            None,
+        )
     };
     let parts = repository.split('/').collect::<Vec<_>>();
     if parts.len() != 2
@@ -467,16 +473,14 @@ fn extract_at(
 ) -> Result<GlobalSkillPackageMeta, String> {
     let zip_metadata =
         fs::symlink_metadata(zip).map_err(|error| format!("Cannot inspect Skill ZIP: {error}"))?;
-    if !zip_metadata.is_file()
-        || zip_metadata.file_type().is_symlink()
-        || zip_metadata.len()
-            > if github.is_some() {
-                MAX_DOWNLOAD_BYTES
-            } else {
-                128 * 1024 * 1024
-            }
-    {
-        return Err("Skill ZIP must be a bounded regular file, not a link".into());
+    if !zip_metadata.is_file() || zip_metadata.file_type().is_symlink() {
+        return Err("Skill ZIP must be a regular file, not a link".into());
+    }
+    if zip_metadata.len() > MAX_ARCHIVE_BYTES {
+        return Err(
+            "Skill ZIP exceeds 256 MiB. Choose a ZIP containing only skills/ and the license."
+                .into(),
+        );
     }
     let store = store_root(app_data, true)?;
     let staging = tempfile::Builder::new()
@@ -484,7 +488,7 @@ fn extract_at(
         .tempdir_in(&store)
         .map_err(|error| error.to_string())?;
     // Reuse the workspace importer only as an isolated, temporary extraction sandbox.
-    let extracted = super::extract_package_archive(staging.path(), zip, github.is_some())?;
+    let extracted = super::extract_package_archive(staging.path(), zip, true)?;
     fs::rename(&extracted.target_dir, staging.path().join("payload"))
         .map_err(|error| error.to_string())?;
     fs::remove_dir(staging.path().join(".protocols")).map_err(|error| error.to_string())?;
@@ -636,11 +640,15 @@ async fn package_io<T: Send + 'static>(
 #[tauri::command]
 pub async fn fetch_and_install_github_skill_package(
     app: AppHandle,
+    webview: tauri::Webview,
     repo_or_url: String,
     branch: Option<String>,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<GlobalSkillPackageMeta, String> {
     let root = app_data(&app)?;
-    fetch_and_install_github_skill_package_at(&root, &repo_or_url, branch.as_deref()).await
+    let progress = progress.map(|id| id.channel_on(webview));
+    fetch_and_install_github_skill_package_at(&root, &repo_or_url, branch.as_deref(), progress)
+        .await
 }
 
 /// The command and opt-in network smoke test share the exact download and
@@ -649,8 +657,8 @@ pub async fn fetch_and_install_github_skill_package_at(
     app_data: &Path,
     repo_or_url: &str,
     branch: Option<&str>,
+    progress: Option<tauri::ipc::Channel<GithubSkillDownloadProgress>>,
 ) -> Result<GlobalSkillPackageMeta, String> {
-    use tokio::io::AsyncWriteExt;
     let source = github_skill_source(repo_or_url, branch)?;
     let url = source.archive_url();
     let root = app_data.to_path_buf();
@@ -658,49 +666,101 @@ pub async fn fetch_and_install_github_skill_package_at(
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(45))
-        .timeout(std::time::Duration::from_secs(240))
+        // Allow slower transfers of large repositories. Stalled reads still
+        // time out independently, and the total download size stays bounded.
+        .timeout(std::time::Duration::from_secs(900))
         .build()
         .map_err(|error| format!("Cannot create Skill download client: {error}"))?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| format!("Cannot download GitHub Skill package: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "GitHub Skill download returned HTTP {}; check the public repository and branch",
-            response.status().as_u16()
-        ));
-    }
-    if response
-        .content_length()
-        .is_some_and(|size| size > MAX_DOWNLOAD_BYTES)
-    {
-        return Err("GitHub Skill archive exceeds the 256 MiB download limit".into());
-    }
-    let archive = tempfile::Builder::new()
-        .prefix("main-github-skills-")
-        .suffix(".zip")
-        .tempfile()
-        .map_err(|error| format!("Cannot create Skill download file: {error}"))?;
-    let mut file = tokio::fs::File::from_std(archive.reopen().map_err(|error| error.to_string())?);
-    let mut total = 0_u64;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("Skill archive download interrupted: {error}"))?
-    {
-        total = total.saturating_add(chunk.len() as u64);
-        if total > MAX_DOWNLOAD_BYTES {
+    let archive = download_github_archive(&client, url, |update| {
+        if let Some(channel) = &progress {
+            let _ = channel.send(update);
+        }
+    })
+    .await?;
+    package_io(move || install_github_skill_archive_at(&root, archive.path(), source)).await
+}
+
+#[derive(Debug, Serialize)]
+pub struct GithubSkillDownloadProgress {
+    bytes: u64,
+    retrying: bool,
+}
+
+async fn download_github_archive(
+    client: &reqwest::Client,
+    url: url::Url,
+    mut progress: impl FnMut(GithubSkillDownloadProgress),
+) -> Result<tempfile::NamedTempFile, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut retrying = false;
+    'download: loop {
+        if retrying {
+            progress(GithubSkillDownloadProgress { bytes: 0, retrying });
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let mut response = match client.get(url.clone()).send().await {
+            Ok(response) => response,
+            Err(error) if !retrying && (error.is_timeout() || error.is_connect()) => {
+                retrying = true;
+                continue;
+            }
+            Err(error) => return Err(format!("Cannot download GitHub Skill package: {error}")),
+        };
+        if !response.status().is_success() {
+            return Err(format!(
+                "GitHub Skill download returned HTTP {}; check the public repository and branch",
+                response.status().as_u16()
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_ARCHIVE_BYTES)
+        {
             return Err("GitHub Skill archive exceeds the 256 MiB download limit".into());
         }
-        file.write_all(&chunk)
-            .await
-            .map_err(|error| format!("Cannot save Skill download: {error}"))?;
+        let archive = tempfile::Builder::new()
+            .prefix("main-github-skills-")
+            .suffix(".zip")
+            .tempfile()
+            .map_err(|error| format!("Cannot create Skill download file: {error}"))?;
+        let file = tokio::fs::File::from_std(archive.reopen().map_err(|error| error.to_string())?);
+        let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+        let mut total = 0_u64;
+        let mut reported = 0_u64;
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                // A branch can change between requests. Drop the partial ZIP
+                // and restart once, never append bytes from a second snapshot.
+                Err(_) if !retrying => {
+                    retrying = true;
+                    continue 'download;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Skill archive download interrupted after retry: {error}"
+                    ))
+                }
+            };
+            total = total.saturating_add(chunk.len() as u64);
+            if total > MAX_ARCHIVE_BYTES {
+                return Err("GitHub Skill archive exceeds the 256 MiB download limit".into());
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|error| format!("Cannot save Skill download: {error}"))?;
+            if total - reported >= 1024 * 1024 {
+                progress(GithubSkillDownloadProgress {
+                    bytes: total,
+                    retrying,
+                });
+                reported = total;
+            }
+        }
+        file.flush().await.map_err(|error| error.to_string())?;
+        return Ok(archive);
     }
-    file.flush().await.map_err(|error| error.to_string())?;
-    drop(file);
-    package_io(move || install_github_skill_archive_at(&root, archive.path(), source)).await
 }
 
 /// The download candidate carries its own provenance even when immutable bytes
@@ -768,6 +828,52 @@ mod tests {
     use super::*;
     use std::{fs, io::Write};
 
+    async fn serve_archive_responses(responses: Vec<&'static str>) -> url::Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/archive.zip", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                stream.read(&mut request).await.unwrap();
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        url.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn github_download_retries_a_truncated_body_once_with_a_fresh_file() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let truncated = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\npartial";
+        let complete = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+        let mut events = Vec::new();
+        let url = serve_archive_responses(vec![truncated, complete]).await;
+        let file = download_github_archive(&client, url, |update| events.push(update))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), b"done");
+        assert_eq!(events.len(), 1);
+        assert!(events[0].retrying && events[0].bytes == 0);
+
+        let url = serve_archive_responses(vec![truncated, truncated, complete]).await;
+        let error = download_github_archive(&client, url, |_| {})
+            .await
+            .unwrap_err();
+        assert!(error.contains("interrupted after retry"));
+        let url = serve_archive_responses(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            complete,
+        ])
+        .await;
+        let error = download_github_archive(&client, url, |_| panic!("unexpected retry"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("HTTP 404"));
+    }
+
     #[test]
     #[ignore = "public network: downloads the current Unity-Technologies/skills main branch"]
     fn public_github_unity_skills_install_smoke() {
@@ -781,6 +887,7 @@ mod tests {
                 app_data.path(),
                 "Unity-Technologies/skills",
                 Some("main"),
+                None,
             ))
             .expect("public GitHub download and verified extraction should succeed");
         let inspected = inspect_global_skill_package_at(app_data.path(), &meta.package_id).unwrap();
@@ -816,6 +923,7 @@ mod tests {
     fn github_skill_sources_use_only_public_codeload_with_validated_refs() {
         for source in [
             "Unity-Technologies/skills",
+            "Unity-Technologies/skills/",
             "https://github.com/Unity-Technologies/skills.git/",
         ] {
             assert_eq!(
@@ -953,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn large_github_repository_imports_only_the_skills_tree() {
+    fn large_repository_zip_and_github_import_the_same_skills_tree() {
         let root = tempfile::tempdir().unwrap();
         let zip = root.path().join("forge.zip");
         archive(
@@ -961,26 +1069,69 @@ mod tests {
             &[
                 ("repo-main/skills/code/SKILL.md", b"# Draw"),
                 ("repo-main/skills/code/palette.json", b"{}"),
+                ("repo-main/LICENSE", b"License"),
                 ("repo-main/demo.mp4", &vec![0; MAX_PACKAGE_BYTES as usize]),
             ],
         );
         let src = github_skill_source("https://github.com/owner/repo#quickstart", None).unwrap();
-        assert!(extract_global_skill_package_at(root.path(), &zip).is_err());
+        assert!(super::super::extract_package_archive_in_workspace(root.path(), &zip).is_err());
         let meta = install_github_skill_archive_at(root.path(), &zip, src).unwrap();
-        assert_eq!(meta.files.len(), 2);
+        assert_eq!(meta.files.len(), 3);
         assert_eq!(meta.name, "repo");
         assert_eq!(meta.entry_points, ["skills/code/SKILL.md"]);
+        let local = extract_global_skill_package_at(root.path(), &zip).unwrap();
+        assert_eq!(local.package_id, meta.package_id);
+        assert!(local.reused && local.github_source.is_none());
         let offline = root.path().join("skills.zip");
         archive(
             &offline,
             &[
                 ("skills/code/SKILL.md", b"# Draw"),
                 ("skills/code/palette.json", b"{}"),
+                ("LICENSE", b"License"),
+                ("demo.mp4", &vec![0; MAX_PACKAGE_BYTES as usize]),
             ],
         );
         let imported = extract_global_skill_package_at(root.path(), &offline).unwrap();
         assert!(imported.reused);
         assert_eq!(imported.package_id, meta.package_id);
+    }
+
+    #[test]
+    fn large_local_archives_reject_unsafe_or_oversized_skill_trees() {
+        let root = tempfile::tempdir().unwrap();
+        let zip = root.path().join("repo.zip");
+        let large = vec![0; MAX_PACKAGE_BYTES as usize];
+        for entries in [
+            vec![
+                ("skills/code/SKILL.md", &b"# Draw"[..]),
+                ("skills/data", &large[..]),
+            ],
+            vec![
+                ("a/skills/code/SKILL.md", b"# Draw"),
+                ("b/skills/code/SKILL.md", b"# Draw"),
+                ("demo", &large[..]),
+            ],
+            vec![
+                ("skills/code/SKILL.md", b"# Draw"),
+                ("skills/../escape", b"bad"),
+                ("demo", &large[..]),
+            ],
+        ] {
+            archive(&zip, &entries);
+            assert!(extract_global_skill_package_at(root.path(), &zip).is_err());
+        }
+        let file = fs::File::create(&zip).unwrap();
+        file.set_len(MAX_ARCHIVE_BYTES + 1).unwrap();
+        assert!(extract_global_skill_package_at(root.path(), &zip)
+            .unwrap_err()
+            .contains("256 MiB"));
+        assert_eq!(
+            fs::read_dir(root.path().join("skill-packages"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -991,20 +1142,34 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let url = "https://github.com/0x0funky/agent-sprite-forge#quickstart";
+        let url = "https://github.com/0x0funky/agent-sprite-forge/";
         let meta = if let Some(zip) = std::env::var_os("MAIN_TEST_SPRITE_FORGE_ARCHIVE") {
-            install_github_skill_archive_at(
+            let local = extract_global_skill_package_at(root.path(), Path::new(&zip)).unwrap();
+            assert!(local.github_source.is_none());
+            let github = install_github_skill_archive_at(
                 root.path(),
                 Path::new(&zip),
                 github_skill_source(url, None).unwrap(),
             )
-            .unwrap()
+            .unwrap();
+            assert_eq!(local.package_id, github.package_id);
+            github
         } else {
             runtime
-                .block_on(fetch_and_install_github_skill_package_at(root.path(), url, None))
+                .block_on(fetch_and_install_github_skill_package_at(
+                    root.path(),
+                    url,
+                    None,
+                    None,
+                ))
                 .unwrap()
         };
         let verified = inspect_global_skill_package_at(root.path(), &meta.package_id).unwrap();
+        let catalog = load_global_skill_package_catalog_at(root.path(), &meta.package_id).unwrap();
+        assert!(verified.entry_points.iter().all(|path| catalog
+            .documents
+            .iter()
+            .any(|doc| &doc.relative_path == path && !doc.content.is_empty())));
         eprintln!("Verified package: {}", verified.package_id);
         eprintln!("Verified entries: {:?}", verified.entry_points);
         assert!(verified

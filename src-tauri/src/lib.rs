@@ -12271,7 +12271,7 @@ fn extract_package_archive_in_workspace(
 fn extract_package_archive(
     workspace: &Path,
     zip: &Path,
-    from_github: bool,
+    allow_skills_tree: bool,
 ) -> Result<ExtractedPackageArchive, String> {
     const MAX_PROTOCOL_PACKAGE_ENTRIES: usize = 2_048;
     const MAX_PROTOCOL_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
@@ -12289,10 +12289,8 @@ fn extract_package_archive(
         ));
     }
     let mut declared_bytes = 0_u64;
-    let mut skill_tree_bytes = 0_u64;
-    let mut skill_tree = HashSet::new();
-    let mut has_skill = false;
-    let mut root = None;
+    let mut skill_root = None;
+    let mut multiple_roots = false;
     for index in 0..archive.len() {
         let entry = archive
             .by_index(index)
@@ -12300,31 +12298,31 @@ fn extract_package_archive(
         declared_bytes = declared_bytes
             .checked_add(entry.size())
             .ok_or_else(|| "协议包解压大小溢出".to_string())?;
-        if from_github {
+        if allow_skills_tree {
             let name = entry.name().map_err(|e| e.to_string())?;
-            // Only select a single, conventional repository wrapper. Do not
-            // split small packages or fall back to importing unrelated files.
-            if let Some((wrapper, path)) = name.split_once('/') {
-                if path.starts_with("skills/")
-                    || matches!(path, "LICENSE" | "LICENSE.md" | "LICENSE.txt")
-                {
-                    if root.get_or_insert_with(|| wrapper.to_owned()) != wrapper {
-                        return Err("GitHub Skill archive contains multiple roots".into());
-                    }
-                    has_skill |= path.ends_with("/SKILL.md");
-                    skill_tree.insert(index);
-                    skill_tree_bytes += entry.size();
-                }
+            // Repository ZIPs can have a branch wrapper or start at skills/.
+            let (prefix, path) = if name.starts_with("skills/") {
+                ("", name.as_ref())
+            } else if let Some((wrapper, path)) = name.split_once('/') {
+                (&name[..wrapper.len() + 1], path)
+            } else {
+                continue;
+            };
+            if path.starts_with("skills/") && path.ends_with("/SKILL.md") {
+                multiple_roots |= skill_root.get_or_insert_with(|| prefix.to_owned()) != prefix;
             }
         }
     }
-    let selected_only = declared_bytes > MAX_PROTOCOL_PACKAGE_BYTES;
-    if selected_only && (!has_skill || skill_tree_bytes > MAX_PROTOCOL_PACKAGE_BYTES) {
-        return Err(format!(
-            "协议包解压后不得超过 {} MiB。大型 GitHub 仓库需将独立技能放在 skills/ 目录。",
-            MAX_PROTOCOL_PACKAGE_BYTES / 1024 / 1024
-        ));
-    }
+    // Preserve complete small packages and the strict workspace importer.
+    let selected_root = if declared_bytes <= MAX_PROTOCOL_PACKAGE_BYTES {
+        None
+    } else if !allow_skills_tree {
+        return Err("协议包解压后不得超过 64 MiB。".into());
+    } else if multiple_roots {
+        return Err("大型技能包包含多个 skills/ 目录，请分别导入。".into());
+    } else {
+        Some(skill_root.ok_or("技能包解压后超过 64 MiB。请将独立技能放在仓库的 skills/ 目录中。")?)
+    };
 
     // Derive package name from the ZIP filename (without extension)
     let package_name = zip
@@ -12383,9 +12381,6 @@ fn extract_package_archive(
         let mut written_bytes = 0_u64;
         let mut entry_paths = HashSet::new();
         for i in 0..archive.len() {
-            if selected_only && !skill_tree.contains(&i) {
-                continue;
-            }
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
@@ -12393,10 +12388,24 @@ fn extract_package_archive(
             let entry_name = entry
                 .name()
                 .map_err(|e| format!("读取 ZIP 条目名称失败: {e}"))?;
+            if let Some(root) = &selected_root {
+                let Some(path) = entry_name.strip_prefix(root) else {
+                    continue;
+                };
+                if !path.starts_with("skills/")
+                    && !matches!(path, "LICENSE" | "LICENSE.md" | "LICENSE.txt")
+                {
+                    continue;
+                }
+                if entry.size() > MAX_PROTOCOL_PACKAGE_BYTES.saturating_sub(written_bytes) {
+                    return Err("技能目录和许可证解压后不得超过 64 MiB。".into());
+                }
+            }
             let enclosed = entry
                 .enclosed_name()
                 .ok_or_else(|| format!("ZIP 条目路径越界: {entry_name}"))?;
             if entry_name.contains('\\')
+                || entry_name.split('/').any(|part| part == "..")
                 || enclosed
                     .components()
                     .any(|component| !matches!(component, Component::Normal(_)))
@@ -12408,10 +12417,10 @@ fn extract_package_archive(
             }
             // Keep the same payload identity as a ZIP containing skills/ and
             // LICENSE. GitHub's wrapper changes with the selected branch.
-            let enclosed = if selected_only {
+            let enclosed = if let Some(root) = &selected_root {
                 enclosed
-                    .strip_prefix(root.as_deref().ok_or("Missing GitHub archive root")?)
-                    .map_err(|_| "Unexpected GitHub archive root")?
+                    .strip_prefix(root)
+                    .map_err(|_| "Unexpected Skill archive root")?
                     .to_path_buf()
             } else {
                 enclosed.to_path_buf()

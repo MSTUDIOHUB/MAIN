@@ -2,9 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../store/useAppStore";
 import { applyUnityCliUpdate, checkUnityCliUpdate, scanWorkspaceUnityCli, type UnityCliUpdateStatus } from "../lib/unityCli";
 import { scanWorkspaceUnityOfficialMcp } from "../lib/unityOfficialMcp";
+import type { Skill } from "../lib/appTypes";
+import { fetchVerifiedGithubSkillPackage } from "../lib/githubSkillUpdates";
 import ToggleSwitch from "./ToggleSwitch";
 
 export const unityIntegrationTitle = { zh: "Unity 集成", en: "Unity integration" };
+
+const officialSkills = { repository: "Unity-Technologies/skills", branch: "main" };
+
+function isOfficialPackage(skill: Skill) {
+  return skill.type === "package" && skill.packageStorage?.kind === "global" &&
+    skill.githubSource?.repository?.toLowerCase() === officialSkills.repository.toLowerCase();
+}
 
 const messages = {
   zh: {
@@ -38,8 +47,10 @@ const messages = {
     failed: (code: string) => `检查失败（${code}）。`,
     catalogFailed: (code: string) => `无法读取完整的 Editor 命令列表（${code}）。`,
     timeout: "连接超时，请确认 Editor 已完成启动和编译后重试。",
-    skillsDetail: "模型按任务匹配允许自动调用的开发指南。也可输入 $ 手动指定技能。在技能中心安装或更新。",
-    unregistered: "未登记来自 Unity-Technologies/skills 的全局技能包。其他来源请在技能中心查看。",
+    skillsDetail: "安装后所有项目可用。模型可按任务匹配开发指南，也可在输入框用 $ 指定技能。",
+    installSkills: "安装 Unity 官方 Skills", installingSkills: "正在下载并校验 Unity 官方 Skills…",
+    installFailed: "安装失败，请重试。", sourceConflict: "相同内容的技能包已绑定其他来源，请在技能中心查看。",
+    installed: "已安装",
     disabled: "已停用", manual: "仅手动", automatic: "允许按需匹配", manage: "打开技能中心",
   },
   en: {
@@ -73,8 +84,10 @@ const messages = {
     failed: (code: string) => `Check failed (${code}).`,
     catalogFailed: (code: string) => `Could not retrieve the complete list of Editor commands (${code}).`,
     timeout: "Connection timed out. Check that the Editor has finished starting and compiling, then retry.",
-    skillsDetail: "Skills provide development guidance. MAIN can match eligible Skills to a task. Use $ to choose one manually. Manage installations and updates in Skills.",
-    unregistered: "No global package registered from Unity-Technologies/skills. Check Skills for other sources.",
+    skillsDetail: "Available across all projects. MAIN can match eligible guides to a task. Type $ to choose a Skill manually.",
+    installSkills: "Install official Unity Skills", installingSkills: "Downloading and verifying official Unity Skills…",
+    installFailed: "Installation failed. Please retry.", sourceConflict: "An identical package is linked to another source. Check it in Skills.",
+    installed: "Installed",
     disabled: "Disabled", manual: "Manual only", automatic: "Eligible for matching", manage: "Open Skills",
   },
 };
@@ -157,8 +170,9 @@ export default function UnityIntegrationSettings({ language, mcpEnabled, onMcpEn
     || workspaces.find(entry => entry.path === sidebarWorkspace)?.path
     || (workspaces.length === 1 ? workspaces[0].path : "");
   const skills = useAppStore(state => state.skills);
-  const packages = skills.filter(skill => skill.type === "package" && skill.packageStorage?.kind === "global" &&
-    skill.githubSource?.repository?.toLowerCase() === "unity-technologies/skills");
+  const packages = skills.filter(isOfficialPackage);
+  const [installingSkills, setInstallingSkills] = useState(false);
+  const [installError, setInstallError] = useState("");
   const [cliStatus, setCliStatus] = useState<UnityCliUpdateStatus | null>(null);
   const [cliActivity, setCliActivity] = useState<"checking" | "updating" | null>(null);
   const [notice, setNotice] = useState<{ error: boolean; message: string } | null>(null);
@@ -183,6 +197,30 @@ export default function UnityIntegrationSettings({ language, mcpEnabled, onMcpEn
     }
     setReports(previous => ({ cli: previous.cli }));
   }, [mcpEnabled]);
+
+  async function installSkills() {
+    if (installingSkills || useAppStore.getState().skills.some(isOfficialPackage)) return;
+    setInstallingSkills(true);
+    setInstallError("");
+    try {
+      const meta = await fetchVerifiedGithubSkillPackage(officialSkills);
+      const state = useAppStore.getState();
+      if (state.skills.some(isOfficialPackage)) return;
+      state.addSkill({
+        name: "Unity Skills", type: "package", desc: "", content: "",
+        packageStorage: { kind: "global", packageId: meta.packageId },
+        githubSource: meta.githubSource, entryPoint: meta.entryPoint, entryPoints: meta.entryPoints,
+        allowImplicitInvocation: true,
+      });
+      // Identical ZIP imports keep their name and policy. An already-bound
+      // third-party update source must never be replaced silently.
+      if (!useAppStore.getState().skills.some(isOfficialPackage)) setInstallError(copy.sourceConflict);
+    } catch (error) {
+      setInstallError(copy.installFailed + " " + (error instanceof Error ? error.message : String(error)).slice(0, 320));
+    } finally {
+      setInstallingSkills(false);
+    }
+  }
 
   async function scan(channel: Channel) {
     if (pending.current || !workspace || cliActivity || (channel === "mcp" && !mcpEnabled)) return;
@@ -305,11 +343,17 @@ export default function UnityIntegrationSettings({ language, mcpEnabled, onMcpEn
           <h4 className="settings-label">Unity Skills</h4>
           <p className="settings-help">{copy.skillsDetail}</p>
         </div>
-        <button type="button" className="settings-button" onClick={() => useAppStore.getState().setIsSkillsOpen(true)}>{copy.manage}</button>
+        <div className="settings-actions">
+          {!packages.length && <button type="button" className="settings-button" disabled={installingSkills}
+            onClick={() => void installSkills()}>{copy.installSkills}</button>}
+          <button type="button" className="settings-button" onClick={() => useAppStore.getState().setIsSkillsOpen(true)}>{copy.manage}</button>
+        </div>
       </div>
-      <div data-testid="unity-skills-status" className="settings-block break-words text-xs leading-relaxed text-[var(--settings-muted)]">
-        {packages.length ? packages.map(skill => <p key={skill.id}>{skill.name} · {skill.githubSource?.repository} @ {skill.githubSource?.branch} · {
-          !skill.active ? copy.disabled : skill.allowImplicitInvocation === false ? copy.manual : copy.automatic}</p>) : copy.unregistered}
+      <div data-testid="unity-skills-status" role={installError && !packages.length ? "alert" : "status"}
+        className="settings-block break-words text-xs leading-relaxed text-[var(--settings-muted)]">
+        {packages.length ? packages.map(skill => <p key={skill.id}>{copy.installed} · {skill.name} · {skill.githubSource?.repository} @ {skill.githubSource?.branch} · {
+          !skill.active ? copy.disabled : skill.allowImplicitInvocation === false ? copy.manual : copy.automatic}</p>)
+          : installingSkills ? copy.installingSkills : installError || (officialSkills.repository + " @ " + officialSkills.branch)}
       </div>
     </section>
   </div>;
