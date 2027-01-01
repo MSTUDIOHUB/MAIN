@@ -58,7 +58,7 @@
     "@xyflow/react": "^12.12.1",
     "fflate": "0.8.4",
     "mdast-util-to-string": "^4.0.0",
-    "mermaid": "^11.14.0",
+    "mermaid": "^13.0.0",
     "quickjs-emscripten-core": "0.32.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
