@@ -1,3 +1,4 @@
+import { DEFAULT_PIXEL_OPTIONS } from "./canvasPixelArt";
 import {
   createCanvasNodeId, type CanvasAssetMeta, type CanvasBoard, type CanvasNode, type CanvasPoint, type CanvasReplySource,
 } from "./canvasBoard";
@@ -262,6 +263,10 @@ export function pinCanvasAnswer(
     const meta = answer.assetMeta;
     if (!meta) throw new Error("Import the attachment before saving this draft.");
     added.push({ kind: "asset", id: createCanvasNodeId(), source, title: answer.title, x, y,
+      ...(answer.artifact.assetId && { artwork: {
+        masterId: answer.artifact.masterId ?? meta.assetId, width: answer.artifact.width!, height: answer.artifact.height!,
+        options: answer.artifact.outputOptions ?? { ...DEFAULT_PIXEL_OPTIONS, pixel: !!answer.artifact.pixelArt },
+      } }),
       width: 380, height: 320, assetId: meta.assetId, fileName: meta.fileName, mime: meta.mime,
       assetKind: meta.assetKind, sizeBytes: meta.sizeBytes, previewText: meta.previewText ?? null });
   } else if (answer.view === "visual" || answer.view === "chart") {

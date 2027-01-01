@@ -119,6 +119,7 @@ export interface CanvasAssetMeta {
 }
 
 export interface CanvasAssetNode extends CanvasNodeBase {
+  artwork?: import("./canvasArtwork").Artwork;
   kind: "asset";
   source?: CanvasReplySource;
   assetId: string;

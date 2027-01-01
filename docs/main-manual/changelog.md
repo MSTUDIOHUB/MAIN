@@ -16,6 +16,7 @@ sourceFeature: "docs/releases、公开 Release Notes、About update"
 
 下列说明记录各版本发布时的行为，保留当时的术语和操作方式。了解当前用法请参阅 [MAIN 工作流](main-modes.md)。发布说明与安装包是否可用以公开发布页面为准，详见[归档说明](../releases/README.md)。
 
+- [3.0.6](../releases/Release_Notes_3.0.6_ZH.md) · 普通对话接入本地绘图，Canvas 支持原画、像素化、纯色抠图、精灵图集切分和素材分件补画。
 - [3.0.5](../releases/Release_Notes_3.0.5_ZH.md) · 支持逐项设置包内技能、选择本地图片模型和批量删除会话，改进脚本产物验收与中断恢复。
 - [3.0.4](../releases/Release_Notes_3.0.4_ZH.md) · 统一子智能体自动分工，集中查看本轮产物，新增实验性的 3D 建模和绘图功能。
 - [3.0.3](../releases/Release_Notes_3.0.3_ZH.md) · 支持交互图表、画布依赖分析和截图批注，改进任务排队和引导。

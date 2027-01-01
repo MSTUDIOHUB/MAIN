@@ -74,6 +74,64 @@ async function mount(page: Page, theme: "dark" | "light" | "black" = "dark", por
   return result;
 }
 
+test("chat image keeps a full-size PNG and an editable master through download and Canvas pinning", async ({ page }) => {
+  await mount(page);
+  const expected = await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { renderImageAttachment } = await import("/src/lib/chat/renderImage.ts");
+    const { snapshotBytes } = await import("/src/lib/chat/snapshot.ts");
+    const { sha256BytesHex } = await import("/src/lib/sha256.ts");
+    const host = (window as any).__TAURI_INTERNALS__;
+    const previous = host.invoke;
+    const vault = new Map();
+    host.invoke = async (name: string, args: any) => {
+      if (name === "ingest_canvas_image_png") {
+        const bytes = snapshotBytes(args.dataUrl);
+        const assetId = sha256BytesHex(bytes);
+        const entry = { ...args, assetId, mime: "image/png", assetKind: "image", sizeBytes: bytes.length };
+        vault.set(assetId, entry);
+        return entry;
+      }
+      if (name === "read_canvas_asset_content") return vault.get(args.assetId);
+      return previous(name, args);
+    };
+    const canvas = document.createElement("canvas");
+    canvas.width = 512;
+    canvas.height = 384;
+    const ctx = canvas.getContext("2d")!;
+    const gradient = ctx.createLinearGradient(0, 0, 512, 384);
+    gradient.addColorStop(0, "#087951");
+    gradient.addColorStop(1, "#f8bc58");
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const master = canvas.toDataURL();
+    const { config, taskFlow } = useAppStore.getState();
+    const { artifact } = await renderImageAttachment("pixelize_image", {
+      source: "1", name: "landscape.png", pixel_height: 144, colors: 64,
+    }, config, new AbortController().signal, async () => master);
+    useAppStore.setState({ taskFlow: taskFlow.map((item: any) => item.id !== 2 ? item : {
+      ...item, executionName: "pixelize_image", toolName: "pixelize_image", target: artifact.name, artifact,
+    }) });
+    return { id: artifact.assetId, masterId: sha256BytesHex(snapshotBytes(master)),
+      original: vault.get(artifact.assetId).dataUrl, preview: artifact.dataUrl, count: vault.size };
+  });
+  expect(expected.count).toBe(2);
+  expect(expected.original).not.toBe(expected.preview);
+  const item = page.getByTestId("turn-attachment");
+  await expect(item).toContainText("192 × 144");
+  const pending = page.waitForEvent("download");
+  await item.getByTestId("turn-output-download").click();
+  const png = await readFile(await (await pending).path());
+  expect(createHash("sha256").update(png).digest("hex")).toBe(expected.id);
+  await item.getByTestId("attachment-canvas").click();
+  await expect(page.getByTestId("canvas-artifact-image")).toHaveAttribute("src", expected.original);
+  await page.getByTestId("open-full-canvas").click();
+  await expect.poll(() => page.evaluate(() => (window as any).__board?.nodes?.[0])).toMatchObject({
+    assetId: expected.id, artwork: { masterId: expected.masterId, options: { pixel: true, height: 144, colors: 64 } },
+  });
+  expect(await page.evaluate(() => (window as any).__imported)).toBeUndefined();
+});
+
 test("turn attachment downloads exact bytes and becomes a canvas draft with provenance", async ({page}, info) => {
   const { data, turnId, persisted } = await mount(page);
   expect(persisted).toBe(true);

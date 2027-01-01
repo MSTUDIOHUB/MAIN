@@ -1,0 +1,35 @@
+[data-workbench-surface="canvas"] [data-testid="composer-input-toolbar"] { flex-wrap: wrap; row-gap: 4px; }
+[data-workbench-surface="canvas"] [data-testid="composer-input-toolbar"] > div:first-child { gap: 5px; }
+.canvas-chat-tools { flex: none; }
+.canvas-chat-tools .canvas-chat-trigger {
+  display: inline-flex; align-items: center; height: 28px; gap: 5px; padding: 0 7px;
+  border-radius: 7px; font-size: 12px; font-weight: 500;
+}
+.canvas-chat-trigger svg, .canvas-chat-list .panel-tab-icon-button svg { width: 16px; height: 16px; flex: none; }
+.canvas-chat-tools .canvas-chat-trigger[aria-expanded=true],
+.canvas-chat-tools .canvas-chat-trigger:not([aria-description=""]) {
+  background: var(--accent-subtle); color: var(--surface-text-strong);
+}
+.canvas-chat-trigger:not([aria-description=""]) svg { color: var(--accent); width: 14px; }
+.canvas-chat-list {
+  position: absolute; bottom: calc(100% + 10px); left: 0; z-index: 50; padding: 6px;
+  width: min(284px, 100vw - 32px); border-radius: 13px; border: 1px solid var(--surface-border);
+  background: var(--surface-elevated); color: var(--surface-text); box-shadow: 0 12px 48px #0004;
+  font-size: 12px; line-height: 1.5;
+}
+.canvas-chat-list[hidden] { display: none; }
+.canvas-chat-list > div { display: contents; }
+.canvas-chat-list > header { display: flex; align-items: center; padding: 7px 9px 10px; margin: 0 0 4px; border-bottom: 1px solid var(--surface-border); }
+.canvas-chat-list > header strong { color: var(--surface-text-strong); font-weight: 600; font-size: 13px; }
+.canvas-chat-list small { margin-left: auto; font-size: 11px; font-weight: normal; color: var(--surface-text-muted); }
+.canvas-chat-list .panel-tab-icon-button {
+  display: flex; width: 100%; height: 37px; padding: 0 10px; gap: 10px; justify-content: flex-start;
+  color: var(--surface-text); font-size: 13px; border-radius: 7px;
+}
+.canvas-chat-list .panel-tab-icon-button:hover { background: var(--surface-3); color: var(--surface-text-strong); }
+.canvas-chat-list .panel-tab-icon-button:is([aria-pressed="true"],[data-engine-preset]) small { color: var(--surface-text-strong); font-weight: 600; }
+.canvas-chat-list .panel-tab-icon-button[aria-controls="main-onboarding-panel"] { margin-top: 4px; color: var(--surface-text-muted); }
+.canvas-chat-list :is(.engine-manual-panel, #composer-web-search-panel) {
+  position: static; width: 100%; box-shadow: none; margin: 3px 0;
+  max-height: max(150px, calc(100vh - 340px)); overflow-y: auto; border-radius: 8px;
+}

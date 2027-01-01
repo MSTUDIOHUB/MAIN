@@ -1,3 +1,4 @@
+import { IMAGE_TOOLS, IMAGE_TOOL_NAMES, SAVE_IMAGE_TOOL } from "../../lib/imageTools";
 import { TOOL_DEFINITIONS, type ToolDefinition } from "../../lib/toolSchemas";
 import { CHAT_ARTIFACT_TOOL } from "../../lib/chatArtifact";
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
@@ -203,6 +204,8 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   ASK_USER_QUESTIONS,
   "load_skill",
   CHAT_ARTIFACT_TOOL.function.name,
+  ...IMAGE_TOOL_NAMES,
+  SAVE_IMAGE_TOOL.function.name,
   "tool_search",
   ...WORKSPACE_SESSION_READ_TOOL_NAMES,
   ...MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
@@ -250,6 +253,8 @@ export function runtimeV2ToolDefinitions(
     ...(state?.unityOfficialMcpOfferVersion && !state.config?.unityOfficialMcpEnabled ? [ENABLE_UNITY_OFFICIAL_MCP_DEFINITION] : []),
     UNITY_SCENE_DEFINITION,
     CHAT_ARTIFACT_TOOL,
+    ...IMAGE_TOOLS,
+    SAVE_IMAGE_TOOL,
     RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL,
     RESOLVE_REVIEW_FINDING_TOOL,
     UPDATE_TURN_TASKS_TOOL,

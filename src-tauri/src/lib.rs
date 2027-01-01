@@ -40,6 +40,7 @@ use std::os::unix::process::CommandExt;
 
 mod agent_skills;
 mod canvas_assets;
+mod canvas_image;
 mod canvas_model;
 mod snapshot_export;
 mod canvas_impact;
@@ -15338,6 +15339,7 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(WorkspaceState::new(workspace_root))
+        .manage(canvas_image::ImageJobs::default())
         .manage(PtyManager::default())
         .manage(collaboration_exit::TemporaryDrafts::default())
         .manage(remote_control::RemoteControlManager::default())
@@ -15504,10 +15506,13 @@ pub fn run() {
             canvas_store::save_canvas_board,
             canvas_store::delete_canvas_board,
             canvas_store::read_canvas_image,
+            canvas_image::generate_canvas_image,
+            canvas_image::cancel_canvas_image,
             canvas_model::export_canvas_model,
             snapshot_export::export_chat_snapshot,
             canvas_assets::ingest_canvas_asset_file,
             canvas_assets::ingest_canvas_asset_bytes,
+            canvas_assets::ingest_canvas_image_png,
             canvas_assets::read_canvas_asset_content,
             canvas_assets::promote_canvas_asset_to_workspace,
             save_plan_document,
@@ -15611,6 +15616,7 @@ pub fn run() {
             }
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                 quitting_for_run.store(true, std::sync::atomic::Ordering::SeqCst);
+                app_handle.state::<canvas_image::ImageJobs>().shutdown();
                 if let Some(rc) = app_handle.try_state::<remote_control::RemoteControlManager>() {
                     rc.shutdown();
                 }

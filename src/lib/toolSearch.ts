@@ -29,7 +29,7 @@ export const TOOL_SEARCH_DEFINITION: ToolDefinition = {
   function: {
     name: TOOL_SEARCH_TOOL_NAME,
     description:
-      "Use a listed tool directly. Find additional tools by exact name or specific capability, including Git, code, browser, documents, sessions, questions, skills and MCP. Matches become available on the next request with normal permission checks. Use all to preview names without loading tools.",
+      "Use a listed tool directly. Find additional tools by exact name or specific capability, including local image generation/editing, saving PNGs, Git, code, browser, documents, sessions, questions, skills and MCP. Matches become available on the next request with normal permission checks. Use all to preview names without loading tools.",
     parameters: {
       type: "object",
       properties: {

@@ -106,6 +106,12 @@ export interface RuntimeV2LiveExecutionState {
   unityGameViewCapture?: import("./executionUnityGameView").RuntimeV2UnityGameViewCapture;
   unityGameViewImageRejected?: true;
   validationVisualCapture?: import("./executionValidationVisual").RuntimeV2ValidationVisualCapture;
+  // Only the last successful workspace inspection, scoped to this live run.
+  // Chat previews can replace the review image without replacing its inputs.
+  inspectedImageInputs?: {
+    run: import("../../lib/runtime/contracts").RuntimeV2Command["run"];
+    sources: ReadonlyMap<string, string>;
+  };
   validationVisualImageRejected?: true;
   /** Digest + owner + endpoint -> accepted model request. Never checkpoint pixels or delivery state. */
   deliveredValidationImages?: Map<string, string>;

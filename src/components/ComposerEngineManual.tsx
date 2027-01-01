@@ -7,10 +7,11 @@ import { useAppStore } from "../store/useAppStore";
 import { IconCode } from "./Icons";
 import { EngineManualPanel, engineManualLabels, engineManualName } from "./EngineManualPanel";
 
-export default function ComposerEngineManual({ workspace, language, onOpen }: {
+export default function ComposerEngineManual({ workspace, language, onOpen, compactMenu }: {
   workspace?: string | null;
   language: "zh" | "en";
   onOpen: () => void;
+  compactMenu?: boolean;
 }) {
   const copy = engineManualLabels[language];
   const panelId = useId();
@@ -153,6 +154,10 @@ export default function ComposerEngineManual({ workspace, language, onOpen }: {
         {selectedDetails ? (
           <img src={selectedDetails.logo} alt="" draggable={false} className="h-4 w-4 object-contain" />
         ) : <IconCode className="h-4 w-4" aria-hidden="true" />}
+        {compactMenu && <>
+          <span>{copy.title}</span>
+          <small>{savedName || (language === "en" ? "Not linked" : "未关联")}</small>
+        </>}
       </button>
       {open && (
         <EngineManualPanel

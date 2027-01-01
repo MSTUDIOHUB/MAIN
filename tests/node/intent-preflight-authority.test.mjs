@@ -657,6 +657,11 @@ test("the same first decision may answer a short chat or propose reads on local 
     const investigation = await loadPreflight(response)({ ...input, hasWorkspace: true });
     assert.equal(investigation.preparedChatAnswer, undefined);
     assert.equal(investigation.preparedWorkspaceRead.toolCalls[0].name, "read_file");
+    response.firstReads = [{ name: "read_file", arguments: { path: "art/source.PNG" } }];
+    assert.equal((await loadPreflight(response)({ ...input, hasWorkspace: true })).preparedWorkspaceRead, undefined);
+    response.firstReads.push(proposal);
+    const mixedReads = (await loadPreflight(response)({ ...input, hasWorkspace: true })).preparedWorkspaceRead;
+    assert.deepEqual(mixedReads.toolCalls.map(item => JSON.parse(item.arguments).path), ["src/test.ts"]);
     response.firstReads = [{ name: "run_command", arguments: { command: "pwd" } }];
     assert.equal((await loadPreflight(response)({ ...input, hasWorkspace: true })).preparedWorkspaceRead, undefined);
     for (const semantic of [{ answerFormat: "canvas" }, { workType: "implement", requiredCapabilities: ["workspace_write"] },

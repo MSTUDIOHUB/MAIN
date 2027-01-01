@@ -1,3 +1,5 @@
+import { originalImage } from "../lib/chat/imageSnapshot";
+import { isArtifactTool } from "../lib/runtime/workspaceReadPolicy";
 import { memo, useMemo } from "react";
 import type { CanvasAnswer, CanvasAnswerTarget } from "../lib/canvasAnswer";
 import { artifactAnswer, CHAT_ATTACHMENT_PREFIX, snapshotBytes } from "../lib/chat/snapshot";
@@ -26,14 +28,14 @@ function AttachmentRow({ artifact, language, onOpen }: {
   return <div className="output-row" data-testid="turn-attachment">
     <button type="button" disabled={!onOpen} onClick={onOpen} className="output-main" title={name}>
       {image ? <span className="turn-asset-grid">
-        <img src={artifact.dataUrl} alt={name} loading="lazy" style={{ imageRendering: width ? "pixelated" : "auto" }} />
+        <img src={artifact.dataUrl} alt={name} loading="lazy" style={{ imageRendering: width && artifact.pixelArt !== false ? "pixelated" : "auto" }} />
       </span> : <IconFileText className="size-4" />}
       <span className="min-w-0"><strong>{name}</strong><small>{info}</small></span>
     </button>
     {onOpen && <button type="button" className="output-action" data-testid="attachment-canvas"
       title={zh ? "在画布中打开" : "Open in Canvas"} aria-label={zh ? "在画布中打开" : "Open in Canvas"}
       onClick={onOpen}><IconCanvas className="size-4" /></button>}
-    <SnapshotDownload name={name} bytes={() => snapshotBytes(artifact.dataUrl)} language={language} />
+    <SnapshotDownload name={name} bytes={async () => snapshotBytes(await originalImage(artifact))} language={language} />
   </div>;
 }
 
@@ -44,8 +46,9 @@ export default memo(function TurnOutputs({ sessionKey, turnId, blocks, events, l
   turnVisuals?: Pick<TurnValidationVisuals, "frames" | "identity">;
 }) {
   const attachments = useMemo(() => blocks.flatMap(b => b.type === "tool" && b.turnId === turnId &&
-    b.executionName === "create_artifact" && b.toolStatus === "executed" && isChatArtifact(b.artifact)
-    ? [{ id: CHAT_ATTACHMENT_PREFIX + b.id, artifact: b.artifact }] : []), [blocks, turnId]);
+    isArtifactTool(b.executionName ?? "") && b.toolStatus === "executed" && isChatArtifact(b.artifact)
+    ? [b.artifact, ...b.artifact.layers ?? []].map((artifact, i) => ({
+      id: CHAT_ATTACHMENT_PREFIX + b.id + (i ? "-" + i : ""), artifact })) : []), [blocks, turnId]);
   const zh = language === "zh";
   const queries = useMemo(() => turnQueryResults(events ?? []), [events]);
   const frames = turnVisuals?.frames ?? [];

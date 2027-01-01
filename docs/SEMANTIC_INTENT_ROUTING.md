@@ -34,7 +34,9 @@
 
 ## 会话附件与脚本型技能
 
-纯附件模式可按已加载的 Skill 指引在内存生成 PNG、SVG、文本、Markdown、JSON 或 CSV。PixelSpec v1 每次渲染一个帧和配色，默认使用基础图层和调色板，最长边 256 像素，单次输入和输出各限 128 KiB。验收核对本回合 [create_artifact](../src/lib/chatArtifact.ts) 的成功回执、文件名和内容摘要。
+纯附件模式向执行模型提供[本地图片工具](../src/lib/imageTools.ts)和 [create_artifact](../src/lib/chatArtifact.ts)，由模型根据交付要求选择。前者复用 Canvas，仅从配置读取权重，原件存入本地素材库。后者在内存生成 PNG、SVG、文本、Markdown、JSON 或 CSV。PixelSpec v1 每次渲染一个帧和配色，最长边 256 像素，单次输入和输出各限 128 KiB。
+
+验收核对同回合命令、成功回执、文件名和内容摘要。图片附件预览不构成项目写入或视觉验收。项目中的现有图片须先经过授权的 `inspect_images`，仅复用本次执行最近一次检查的原始字节。用户要求落到项目路径时按项目变更处理，`save_image` 只接受会话内已交付的图片和新 PNG 路径，沿用写入权限和版本回执。
 
 [预检](../src/lib/intentPreflight.ts)可参考用户选定和可用的脚本型 Skill 描述。已显式选定可执行技能且具备项目或完全访问上下文时，[提交入口](../src/store/runtime/submissionContext.ts)可直接保留执行工具。若进入纯附件模式后才通过 `load_skill` 加载当前获准的脚本型技能，[工具范围](../src/store/runtime/readOnlyPolicy.ts)会结合工作区或全局聊天的完全访问权限重新计算。看 `runtime_v2_context_prepared.escapedArtifactViaScriptSkill` 可确认是否发生切换。
 

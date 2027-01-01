@@ -8,6 +8,7 @@ import type { CanvasPoint, CanvasReplySource } from "../../lib/canvasBoard";
 import type { CanvasDraftImage } from "../../lib/canvasDraftImages";
 import { canvasAnswerMarkdown, diagramPositions, previewNodeSize, type CanvasAnswer, type CanvasAnswerTable, type CanvasDiagram } from "../../lib/canvasAnswer";
 import { ingestCanvasAssetBytes } from "../../lib/canvasStorage";
+import { originalImage } from "../../lib/chat/imageSnapshot";
 import { snapshotBytes } from "../../lib/chat/snapshot";
 import { decodeImageDataUrlToAssetBytes, getValidationVisualSourceDescriptor } from "../../lib/validationVisual";
 import { loadValidationWorkspaceImage } from "../../lib/validationVisualImageCache";
@@ -165,7 +166,19 @@ export default function CanvasAnswerView(props: Props) {
   const [selection, setSelected] = useState<number>();
   const selected = review?.selected ?? selection;
   const [scale, setScale] = useState(1);
-  const pixelScale = answer.view === "attachment" && answer.artifact.width
+  const stored = answer.view === "attachment" && answer.artifact.assetId ? answer.artifact : undefined;
+  const [resolved, setResolved] = useState<{ id: string; url?: string }>();
+  useEffect(() => {
+    if (!stored?.assetId) return;
+    const id = stored.assetId;
+    let active = true;
+    originalImage(stored).then(url => { if (active) setResolved({ id, url }); },
+      () => { if (active) setResolved({ id }); });
+    return () => { active = false; };
+  }, [stored]);
+  const fullImage = resolved && resolved.id === stored?.assetId ? resolved : undefined;
+  const pixelArt = answer.view === "attachment" && answer.artifact.width && answer.artifact.pixelArt !== false;
+  const pixelScale = answer.view === "attachment" && pixelArt && answer.artifact.width
     ? Math.max(1, Math.min(16, Math.floor(320 / Math.max(answer.artifact.width, answer.artifact.height || 1))))
     : 1;
   const [attachValidationImage, setAttachValidationImage] = useState(false);
@@ -231,6 +244,12 @@ export default function CanvasAnswerView(props: Props) {
     try {
       if (answer.view === "attachment") {
         const { name, mimeType, dataUrl } = answer.artifact;
+        if (answer.artifact.assetId) {
+          if (!fullImage?.url) throw Error(zh ? "原图尚不可用" : "Original unavailable");
+          onOpenFullCanvas({ ...answer, assetMeta: { assetId: answer.artifact.assetId, mime: mimeType,
+            fileName: name, sizeBytes: answer.artifact.byteLength, assetKind: "image" } }, layout.current);
+          return;
+        }
         // Keep SVG as inert source in the editable board. It never becomes a document.
         const svg = mimeType === "image/svg+xml";
         const assetMeta = await ingestCanvasAssetBytes(svg ? name + ".txt" : name,
@@ -263,11 +282,11 @@ export default function CanvasAnswerView(props: Props) {
     } finally {
       if (!request.signal.aborted) setBusy(false);
     }
-  }, [answer, onOpenFullCanvas, pinned, props.workspace, resolvedVisualUrls]);
+  }, [fullImage, answer, onOpenFullCanvas, pinned, props.workspace, resolvedVisualUrls]);
   return <section className="canvas-answer-view" data-testid="canvas-answer-view" data-view={answer.view}>
     <header className="canvas-answer-header" data-tauri-drag-region>
       <CanvasAnswerNavigation language={language} view={answer.view} active="preview" onReturn={onReturn}
-        create={!pinned} title={boardAction} disabled={loading || Boolean(error) || busy || noWorkspace}
+        create={!pinned} title={boardAction} disabled={loading || Boolean(error) || busy || noWorkspace || (!!stored && !fullImage?.url)}
         onSwitch={() => void handleOpenFullCanvas()} />
       <span className="canvas-answer-scope">{boardName}</span>
       <CanvasFocusButton language={language} focused={props.focused} canFocus={props.canFocus} onFocusChange={props.onFocusChange} />
@@ -324,13 +343,14 @@ export default function CanvasAnswerView(props: Props) {
     </> : <div className="canvas-answer-scroll">
       {answer.view === "attachment" && (answer.artifact.mimeType.startsWith("image/") ?
         <div className="turn-asset-view">
+          {stored && fullImage && !fullImage.url && <span role="alert">{zh ? "原图不可用，当前只显示缩略图" : "Original unavailable. Thumbnail only."}</span>}
           <div className="turn-asset-grid">
-            <img src={answer.artifact.dataUrl} alt={answer.title} data-testid="canvas-artifact-image"
-              style={{ width: (answer.artifact.width ?? 768) * Math.max(1 / 16, pixelScale * scale), imageRendering: answer.artifact.width ? "pixelated" : "auto" }} />
+            <img src={fullImage?.url || answer.artifact.dataUrl} alt={answer.title} data-testid="canvas-artifact-image"
+              style={{ width: (answer.artifact.width ?? 768) * Math.max(1 / 16, pixelScale * scale), imageRendering: pixelArt ? "pixelated" : "auto" }} />
           </div>
           <div className="flex items-center justify-center gap-3 py-3 text-xs">
-            <button type="button" onClick={() => setScale(s => Math.max(answer.artifact.width ? 1 / pixelScale : 0.0625, s / 2))} aria-label={zh ? "缩小" : "Zoom out"}>−</button>
-            <button type="button" onClick={() => setScale(1)}>{answer.artifact.width ? scale * pixelScale + "×" : Math.round(scale * 100) + "%"}</button>
+            <button type="button" onClick={() => setScale(s => Math.max(pixelArt ? 1 / pixelScale : 0.0625, s / 2))} aria-label={zh ? "缩小" : "Zoom out"}>−</button>
+            <button type="button" onClick={() => setScale(1)}>{pixelArt ? scale * pixelScale + "×" : Math.round(scale * 100) + "%"}</button>
             <button type="button" onClick={() => setScale(s => Math.min(4, s * 2))} aria-label={zh ? "放大" : "Zoom in"}>+</button>
           </div>
         </div> : <pre className="whitespace-pre-wrap break-words text-xs">{new TextDecoder().decode(snapshotBytes(answer.artifact.dataUrl))}</pre>)}
@@ -405,7 +425,7 @@ export default function CanvasAnswerView(props: Props) {
         </label>
       )}
       <button type="button" className={showBatch ? undefined : "canvas-answer-quote"}
-        disabled={busy || noWorkspace || pending}
+        disabled={busy || noWorkspace || pending || (!!stored && !fullImage?.url)}
         onClick={() => {
           const annotation = currentNotes && formatAnnotations(currentNotes.items, currentNotes.frameNumber, zh);
           const snapshot = [canvasAnswerMarkdown(answer, selected, language), annotation].filter(Boolean).join("\n\n");
@@ -419,7 +439,7 @@ export default function CanvasAnswerView(props: Props) {
             return;
           }
           if (answer.view === "attachment" && answer.artifact.mimeType === "image/png") {
-            onDraft(snapshot, { images: [{ path: answer.title, dataUrl: answer.artifact.dataUrl }] });
+            onDraft(snapshot, { images: [{ path: answer.title, dataUrl: fullImage?.url || answer.artifact.dataUrl }] });
           } else onDraft(snapshot);
         }}
         data-testid="quote-canvas-answer">

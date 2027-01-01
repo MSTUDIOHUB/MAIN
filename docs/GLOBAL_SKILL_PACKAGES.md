@@ -94,6 +94,16 @@ Skills that support swapping own the lifecycle. Verify the execution engine
 and idle state before unloading. Wait for the image worker to exit before
 restoring the same engine, including on failure. Leave unrelated models alone.
 
+Canvas 2D also reads the optional image directory as its initial selection.
+Its explicit user action calls [generate_canvas_image](../src-tauri/src/canvas_image.rs)
+with a validated local model directory, prompt, sampling settings and optional PNG.
+The embedded [MFLUX worker](../src-tauri/src/canvas_image_worker.py) runs offline
+in the user-installed environment for a single job. It leaves the chat runtime
+and oMLX lifecycle untouched. It never runs scripts from installed skill packages
+or the weights directory. Pixel conversion, color keying and sprite sheet
+extraction work without a model. PNGs use the existing Canvas vault and project
+export flow. See [Canvas 2D](main-manual/canvas.md#2d-绘图).
+
 ## Manual GitHub updates
 
 Public `githubSource` provenance (repository and branch) belongs to the user

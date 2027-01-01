@@ -1,3 +1,4 @@
+import { isArtifactTool } from "../lib/runtime/workspaceReadPolicy";
 import { normalizeTurnCapabilityRestrictions, normalizeTurnApprovalCapabilities } from "../lib/turnCapabilities";
 import { admittedSessionRun, captureSessionCaller, managedCaller, isCompleteSessionBase, sameSessionRun, sessionControlFailure,
   sessionRequiresHydration, staleCaller, staleTarget, type ManagedSessionCaller, type MainControlRequest, type SessionRunTarget } from "./managedSessionControl";
@@ -7079,7 +7080,7 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
         return {
           id: b.id, turnId: b.turnId, ...persistedTurnPhase(b), type: "tool" as const,
           toolName: String(b.toolName), target: String(b.target),
-          ...(b.toolName === "create_artifact" && b.toolStatus === "executed" && isChatArtifact(b.artifact)
+          ...(isArtifactTool(b.toolName ?? "") && b.toolStatus === "executed" && isChatArtifact(b.artifact)
             ? { artifact: b.artifact } : {}),
           ...(b.executionName ? { executionName: String(b.executionName) } : {}),
           status: String(b.status),

@@ -47,7 +47,7 @@ test("measurements compare visible pixels and aligned masks without deciding wha
   assert.equal(opaque.images[2].visible, 0);
 });
 
-function fixture(excerpt, scriptDelivery = false) {
+function fixture(excerpt, scriptDelivery = false, nativeDelivery = false) {
   paths.forEach(path => disk.set(path, png));
   const request = "交付两个图标，" + excerpt;
   const admission = resolveRuntimeV2ObjectiveAdmission({
@@ -100,6 +100,18 @@ function fixture(excerpt, scriptDelivery = false) {
       append("tool.completed", { run, idempotencyKey: name, status: "succeeded", ...receipt,
         presentation: { toolName: name, target: name }, evidence: [{ id: name, kind: "tool", target: name, version: sha }] });
     }
+  } else if (nativeDelivery) {
+    const version = "sha256-" + createHash("sha256").update(Buffer.from(png.split(",")[1], "base64")).digest("hex");
+    for (const path of paths) {
+      const idempotencyKey = "save-" + path;
+      schedule({ run, kind: "execute_tool", phase: state.phase, idempotencyKey, payload: {
+        toolName: "save_image", toolCallId: idempotencyKey, arguments: { path, name: path.slice(4) },
+      } });
+      append("tool.completed", { run, idempotencyKey, status: "succeeded", effectKind: "workspace_change",
+        presentation: { toolName: "save_image", target: path },
+        mutationRequests: [{ operation: "create", target: path }],
+        evidence: [{ id: idempotencyKey, kind: "mutation", target: path, previousVersion: "deleted", version }] });
+    }
   } else edit("a", "b");
   append("phase.changed", { run, phase: "validating", reason: "edited" });
   function ask(name, args, delivery) {
@@ -149,6 +161,21 @@ function fixture(excerpt, scriptDelivery = false) {
 }
 
 const pass = { verdict: "pass", findings: "两个图标的外框和内部图案都相同。" };
+test("native image exports need both an actual visual verdict and byte readback of every new PNG", async () => {
+  for (const scenario of ["complete", "changed", "partial", "mixed", "rejected"]) {
+    const f = fixture("图标的外观一致", false, true);
+    if (scenario === "changed") disk.set(paths[0], changed);
+    if (scenario === "mixed") f.edit("a", "b");
+    const group = scenario === "partial" ? paths.slice(1) : paths;
+    await f.inspect(undefined, undefined, group);
+    assert.equal(ready(f.state), false);
+    await f.inspect(scenario === "rejected" ? { verdict: "fail", findings: "外框不一致" } : pass, "sent", group);
+    assert.equal(ready(f.state), scenario === "complete", scenario);
+    f.restore();
+    assert.equal(ready(f.state), scenario === "complete", scenario);
+  }
+});
+
 test("command-generated artwork needs a review of the delivered file at its actual byte version", async () => {
   const { runtimeV2CommandTaskReadyForConclusion: complete } = load("src/lib/runtime/completion.ts");
   for (const scenario of ["delivered", "other image", "changed before inspection"]) {

@@ -59,8 +59,8 @@ export function LocalImageModelSelect({ language, value, endpoint, disabled, onC
       <div className="settings-pref__info">
         <label htmlFor="local-image-model-select" className="settings-pref__title">{title}</label>
         <p className="settings-pref__desc">{zh
-          ? "支持交替加载的技能会在出图前释放当前模型，出图后恢复。"
-          : "Compatible skills unload the current model before generating images and restore it afterwards."}</p>
+          ? "MAIN 对话和 Canvas 共用此图片模型。出图在本机独立运行，保留当前执行模型，无需安装绘图技能。"
+          : "MAIN chat and Canvas share this image model. Local rendering runs in a separate process and keeps the active model loaded. No drawing skill is required."}</p>
         {feedback && <p role="status" className={`settings-pref__feedback${error || !available || (value && !current) ? " is-error" : ""}`}>{feedback}</p>}
       </div>
       <div className="settings-pref__control">

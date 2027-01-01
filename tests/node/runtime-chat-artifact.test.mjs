@@ -91,8 +91,8 @@ test("preflight and acceptance distinguish a standalone attachment from a reques
   assert.equal(normalizePreflightResult({ semantic }, "en", "analyze", undefined, request).intent, "analyze");
 });
 
-async function runAttachmentTurn() {
-  const calls = [
+async function runAttachmentTurn(image) {
+  const calls = image?.calls ?? [
     ["load_skill", { skill_id: "panel:pixel" }],
     ["create_artifact", { name: "token.png", content: "{}" }],
     ["create_artifact", { name: "token.png", content: JSON.stringify(spec) }],
@@ -101,6 +101,7 @@ async function runAttachmentTurn() {
   const abort = new AbortController(), requests = [];
   const settings = () => ({ provider: "OMLX", apiProtocol: "openai", toolProtocol: "native", model: "fixture", contextLimit: 32768 });
   const modules = createTsModuleLoader({
+    ...image?.modules,
     "../../lib/providerLaneSettings": { deriveStreamSettings: settings, deriveBudgetedStreamSettings: settings,
       deriveProviderAdapterCapabilities: () => ({ nativeToolRoundTrip: true, reasoningToggle: false }) },
     "../../lib/modelLaneCoordinator": {
@@ -114,7 +115,7 @@ async function runAttachmentTurn() {
         requests.push({ tools: tools.map(tool => tool.function.name), messages: JSON.stringify(messages) });
         if (requests.length > calls.length + 1) abort.abort();
         if (!next) {
-          const content = "The code-drawn token.png is attached.";
+          const content = image ? "The local landscape.png is attached." : "The code-drawn token.png is attached.";
           callbacks.onToken(content);
           return { content, semanticContent: content, toolCalls: [], finishReason: "stop", usage: {} };
         }
@@ -124,7 +125,7 @@ async function runAttachmentTurn() {
     },
   });
   let id = 0;
-  let state = { config: { activeProfile: "local", language: "en", local: { provider: "OMLX", model: "fixture", toolProtocol: "native" }, sessionRecordingEnabled: false },
+  let state = { config: { activeProfile: "local", language: "en", local: { provider: "OMLX", model: "fixture", imageModel: image?.model, toolProtocol: "native" }, sessionRecordingEnabled: false },
     currentWorkspace: "", currentSessionId: 1, webSearchEnabled: false,
     sessionsByWorkspace: { [scope]: [{ id: 1, planLifecycleEpoch: "epoch", recordingDisabled: true, messages: [] }] },
     conversationTurns: [{ id: "turn", title: "Pixel sprite", userPrompt: request, status: "executing", blockIds: [] }],
@@ -132,7 +133,7 @@ async function runAttachmentTurn() {
     harnessRunMarker: { sessionKey, turnId: "turn", runId: "run", status: "running" },
     currentTurnExecutionConsent: { turnId: "turn", granted: false }, autoApproveTools: false, skills: [],
   };
-  const skillCatalog = { entries: [{ id: "panel:pixel", name: "pixel", description: "Pixel drawings", content: "Render PixelSpec.", source: "panel",
+  const skillCatalog = image ? null : { entries: [{ id: "panel:pixel", name: "pixel", description: "Pixel drawings", content: "Render PixelSpec.", source: "panel",
     version: "cafe1234", entryPath: null, basePath: null, supportingFiles: [], allowImplicitInvocation: false }],
     explicitSkillIds: ["panel:pixel"], warnings: [], loadedAt: 1 };
   const context = { turnId: "turn", uiDisplayTurnId: "turn", runWorkspace: "", runScopeKey: scope, runSessionKey: sessionKey, runSessionEpoch: "epoch", runSessionId: 1,
@@ -147,7 +148,7 @@ async function runAttachmentTurn() {
     publishOwnerScopedRuntimeProjection: ({ projectedState }) => { state = projectedState; return { published: true, disposition: "published" }; },
     logStoreEvent() {},
   });
-  return { requests, state, aggregate: state.runtimeV2Checkpoints.turn.aggregate };
+  return { requests, state, aggregate: state.runtimeV2Checkpoints.turn.aggregate, modules, context };
 }
 
 test("Global Chat Execute loads an explicit skill, repairs invalid input and delivers one verified attachment", async () => {
@@ -792,4 +793,86 @@ test("escaped artifact instructions drop PixelSpec confinement, keep Full Access
   }).content);
   assert.match(confinedImplicitContent, /report the missing capability honestly/i);
   assert.doesNotMatch(confinedImplicitContent, /For pixel art send one static PixelSpec JSON string/);
+});
+
+test("native art in normal chat needs no skills or shell and verifies the stored PNG before delivery or reuse", async () => {
+  const fixture = createChatArtifact({ name: "test.png", content: spec }).artifact;
+  const assetId = load("src/lib/sha256.ts").sha256BytesHex(Buffer.from(fixture.dataUrl.split(",")[1], "base64"));
+  const invoked = [];
+  const raster = {
+    decode: async () => ({ width: 512, height: 384 }),
+    processPicture: async input => input,
+    surface: () => ({ drawImage() {}, canvas: { toDataURL: () => fixture.dataUrl } }),
+  };
+  const args = { name: "landscape.png", prompt: "A snowy valley", width: 512, height: 384, seed: 0, steps: 6 };
+  const native = { invoke: async (cmd, input) => {
+    if (cmd === "get_system_memory") return null;
+    invoked.push(cmd);
+    if (cmd === "generate_canvas_image") {
+      const r = input.request;
+      assert.equal(r.modelPath, "/selected/current");
+      assert.deepEqual([r.width, r.height, r.seed, r.steps, r.prompt], [512, 384, 0, 6, args.prompt]);
+      return { width: r.width, height: r.height, seed: r.seed, steps: r.steps, model: "selected", dataUrl: fixture.dataUrl };
+    }
+    if (cmd === "ingest_canvas_image_png") return { assetId, mime: "image/png", sizeBytes: fixture.byteLength };
+    if (cmd === "read_canvas_asset_content") return { assetId, mime: "image/png", dataUrl: fixture.dataUrl };
+    if (cmd === "promote_canvas_asset_to_workspace") {
+      assert.equal(input.overwrite, false);
+      assert.equal(input.assetId, assetId);
+      return input.relativePath;
+    }
+    throw Error("Unexpected command " + cmd);
+  }};
+  const { state, aggregate, requests, modules, context } = await runAttachmentTurn({
+    model: "/selected/current",
+    calls: [["generate_image", { ...args, modelPath: "/other" }], ["generate_image", args]],
+    modules: { "@tauri-apps/api/core": native, "@tauri-apps/api/event": { listen: async () => () => {} },
+      "../canvasImageData": raster, "./canvasImageData": raster },
+  });
+  const events = aggregate.events.filter(e => e.type === "tool.completed");
+  // The provider schema may discard an unknown field before dispatch. A tool
+  // reaching the renderer with that field must fail before any IPC.
+  assert.equal(events.filter(e => e.status === "succeeded").length, 1);
+  const success = events.find(e => e.status === "succeeded");
+  const { renderImageAttachment } = modules("src/lib/chat/renderImage.ts");
+  await assert.rejects(renderImageAttachment("generate_image", { ...args, modelPath: "/other" },
+    state.config, new AbortController().signal), /Invalid image tool argument/);
+  await assert.rejects(renderImageAttachment("generate_image", args, { local: {} },
+    new AbortController().signal), /Select a local image model/);
+  for (const name of ["generate_image", "edit_image", "pixelize_image", "remove_background", "segment_image"]) {
+    assert.ok(requests[0].tools.includes(name), name);
+  }
+  for (const name of ["save_image", "run_command", "write_file", "load_skill"]) {
+    assert.ok(!requests[0].tools.includes(name), name);
+  }
+  assert.deepEqual(invoked, ["generate_canvas_image", "ingest_canvas_image_png"]);
+  assert.ok(!success.modelContent.includes("base64") && !success.modelContent.includes("/selected"));
+  assert.equal(success.presentation.artifact.assetId, assetId);
+  assert.equal(success.presentation.artifact.masterId, assetId);
+  assert.equal(aggregate.terminalOutcome?.resultKind, "success");
+  const { runtimeV2CommandTaskReadyForConclusion } = modules("src/lib/runtime/completion.ts");
+  assert.equal(runtimeV2CommandTaskReadyForConclusion({ ...aggregate, events: aggregate.events.map(e => e === success ? {
+    ...e, presentation: { ...e.presentation, artifact: { ...e.presentation.artifact, assetId: "e".repeat(64) } },
+  } : e) }), false);
+  const { imageSource, saveImageAttachment } = modules("src/store/runtime/executionImageSource.ts");
+  const signal = new AbortController().signal;
+  const ports = { get: () => state, context, live: { messages: [] } };
+  assert.equal(await imageSource(ports, "landscape.png"), fixture.dataUrl);
+  await assert.rejects(imageSource(ports, assetId));
+  await assert.rejects(imageSource({ ...ports, context: { ...context, runSessionEpoch: "other" } }, "latest"));
+  const save = { name: args.name, path: "art/valley.png" };
+  await assert.rejects(saveImageAttachment(ports, save, signal));
+  const scope = { ...ports, context: { ...context, runWorkspace: "/workspace" } };
+  // A newly delivered chat preview must not evict the current source image or
+  // allow the reference to be used in a different turn or session generation.
+  const inspected = { ...scope, live: { ...scope.live, validationVisualCapture: { sourceTool: "chat_image" },
+    inspectedImageInputs: { run: success.run, sources: new Map([["art/master.png", fixture.dataUrl]]) } } };
+  assert.equal(await imageSource(inspected, "art/master.png"), fixture.dataUrl);
+  await assert.rejects(imageSource(inspected, "../art/master.png"));
+  for (const change of [{ runSessionEpoch: "other" }, { turnId: "other" }, { runSessionKey: "other" }]) {
+    await assert.rejects(imageSource({ ...inspected, context: { ...scope.context, ...change } }, "art/master.png"));
+  }
+  for (const path of ["../out.png", "/escape.png", "alt.svg"]) await assert.rejects(saveImageAttachment(scope, { ...save, path }, signal));
+  const result = await saveImageAttachment(scope, save, signal);
+  assert.deepEqual(result.mutationVersions, [{ path: save.path, previousVersion: "deleted", version: "sha256-" + assetId }]);
 });

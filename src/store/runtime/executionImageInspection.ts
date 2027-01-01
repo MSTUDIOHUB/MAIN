@@ -3,6 +3,7 @@ import { inspectImagePixels, type ImageVersion } from "../../lib/imageInspection
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { sha256BytesHex } from "../../lib/sha256";
 import { currentRuntimeV2ArtifactDelivery } from "../../lib/runtime/skillArtifactEscape";
+import { nativeImageExports } from "../../lib/runtime/imageDelivery";
 import { normalizeRuntimeV2FileIdentity } from "../../lib/runtime/fileIdentity";
 import type { RuntimeV2Command, RuntimeV2ExecutionValidationAuthority } from "../../lib/runtime/contracts";
 import { INSPECT_IMAGES, MAX_REVIEW_IMAGES, MAX_IMAGE_FINDINGS_LENGTH, MAX_IMAGE_PATH_LENGTH, type ImageReviewReceipt } from "../../lib/runtime/imageAcceptance";
@@ -44,8 +45,9 @@ function reviewImages(ports: RuntimeV2ExecutionPortsInput, command: RuntimeV2Com
   const { measurements } = inspection;
   let reviewed: ImageReviewReceipt["files"] = files;
   const requirement = state.objective.completionRequirement;
-  if (requirement?.kind === "requested_operation" && requirement.channel === "artifact") {
-    const outputs = currentRuntimeV2ArtifactDelivery(state).files;
+  const outputs = requirement?.kind === "requested_operation" && requirement.channel === "artifact"
+    ? currentRuntimeV2ArtifactDelivery(state).files : nativeImageExports(state);
+  if (outputs) {
     // The preview digest hashes Base64. Bind the verdict to the original file
     // bytes returned by the same native read, without reopening the path.
     reviewed = files.map((file, index) => {
@@ -102,6 +104,9 @@ export async function executeImageInspection(ports: RuntimeV2ExecutionPortsInput
     if (command.kind === "execute_validation") return reviewImages(ports, command, args.review, files, urls);
     const { measurements, preview } = await inspectImagePixels(urls, signal);
     await captureImageInspection(ports, command, { files, measurements }, preview, signal);
+    ports.live.inspectedImageInputs = {
+      run: command.run, sources: new Map(files.map(({ path }, i) => [path, urls[i]])),
+    };
     return { type: "image.inspection" as const, files: files.map(item => item.path), ...measurements,
       note: "Numbers follow path order. Bounds are [x,y,width,height]. IoU measures overlap of aligned nontransparent masks, ignoring color. Null means no usable mask. Judge against the user’s requirements using the actual images, including any requested differences or consistency." };
   } catch (error) {

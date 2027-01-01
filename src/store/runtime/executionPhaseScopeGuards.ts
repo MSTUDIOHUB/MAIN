@@ -56,6 +56,12 @@ export function validatePhaseAndReadOnlyToolScope(input: {
   readonly target: string;
 }): RuntimeV2PlanToolAuthorizationResult | null {
   const { aggregate } = input;
+  if (input.toolName === "save_image" && (aggregate?.strategy !== "execute" || aggregate.workPlan || aggregate.sealedWorkPlan ||
+      input.command.kind !== "execute_tool" || !input.ports.context.runWorkspace ||
+      runtimeV2CatalogToolSource(authorizationFor(input.ports), input.toolName) !== "built_in")) {
+    return { allowed: false, reason: "Saving an image requires a direct project execution.",
+      failureKind: "not_authorized", reasonCode: "save_image_scope" };
+  }
   if (input.toolName === "inspect_images" && (aggregate?.strategy !== "execute" || aggregate.workPlan ||
       !input.ports.context.runWorkspace || runtimeV2CatalogToolSource(authorizationFor(input.ports), input.toolName) !== "built_in")) {
     return { allowed: false, reason: "Image inspection requires a direct execution workspace.",

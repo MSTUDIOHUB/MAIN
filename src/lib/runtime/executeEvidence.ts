@@ -3,6 +3,7 @@ import { currentRuntimeV2ArtifactDelivery } from "./skillArtifactEscape";
 import { hasExecutableLanguageValidationRule } from "../projectValidationOptions";
 import { isWorkspaceMutationToolName } from "../workspaceMutationTools";
 import { INSPECT_IMAGES, MAX_REVIEW_IMAGES, MAX_IMAGE_FINDINGS_LENGTH } from "./imageAcceptance";
+import { nativeImageExports } from "./imageDelivery";
 import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DocumentReadback, verifiedDirectDocumentReadbackSequence } from "./documentReadback";
@@ -515,6 +516,15 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
   if (documents?.missingTargets.length) return false;
   if (verifiedDirectUnityBuild(state) || documents && documents.verifiedSequence >= 0) return true;
   const passes = currentDirectExecuteValidationPasses(state);
+  // A visual verdict alone cannot verify a file write. For a native PNG-only
+  // delivery the same authorized read also compares every exported byte hash.
+  const images = !contract && outcomes.length ? nativeImageExports(state) : undefined;
+  if (images && [...images].every(([target, { version }]) => passes.some(event =>
+    event.presentation?.toolName === INSPECT_IMAGES &&
+    event.observations?.imageReview?.files.some(file => file.fileVersion === version &&
+      sameRuntimeV2File(file.path, target, state.turn.workspaceKey)) &&
+    event.validatedMutationVersions?.some(item => item.version === version &&
+      sameRuntimeV2File(item.target, target, state.turn.workspaceKey))))) return true;
   const currentSlots = contract ? new Set(runtimeV2ContractValidationAttempts(state, contract).values()) : null;
   const validPasses = passes.filter(event => event.presentation?.toolName !== INSPECT_IMAGES &&
     (!currentSlots || currentSlots.has(event)) && (!editor?.requiresBehavioralValidation ||

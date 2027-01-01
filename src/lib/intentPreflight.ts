@@ -24,6 +24,7 @@ import { normalizeConversationDisplayTitle } from "./workflowModels";
 import { shouldUseRustProxyForLocalProvider } from "./localProviderRouting";
 import { TURN_CAPABILITIES, type SemanticCapability } from "./turnCapabilities";
 import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime/workspaceReadPolicy";
+import { normalizeWorkspaceImageRelativePath } from "./commandVisualPaths";
 import { normalizeTurnClarification } from "./turnClarification";
 import { decodeSkillDraft } from "./skillMentions";
 import { hasVisualizePrefix } from "./visualizeCommand";
@@ -331,7 +332,7 @@ const REVIEW_EXTERNAL_INVESTIGATION = [
 const FIRST_READ_LIMIT = 6;
 export const FIRST_READ_GUIDANCE =
   "Omit firstReads if the user requires another action first, such as preparing a checklist before opening files. " +
-  `Use up to ${FIRST_READ_LIMIT} workspace-relative reads. read_file(path, start_line?, end_line?) and list_directory(path) take exact paths. grep_search(query, path?) searches text by regex. glob_search(pattern) matches one path pattern such as src/**/*.ts.`;
+  `Use up to ${FIRST_READ_LIMIT} workspace-relative reads. Omit binary images from firstReads, as the execution model can inspect them using inspect_images. read_file(path, start_line?, end_line?) and list_directory(path) take exact paths. grep_search(query, path?) searches text by regex. glob_search(pattern) matches one path pattern such as src/**/*.ts.`;
 
 export function firstReadProposals(intent: unknown): StreamedToolCall[] | null {
   if (!intent || typeof intent !== "object" || !("firstReads" in intent)) return [];
@@ -340,6 +341,10 @@ export function firstReadProposals(intent: unknown): StreamedToolCall[] | null {
   for (const proposal of intent.firstReads) {
     if (!proposal || !PREPARED_WORKSPACE_READ_TOOLS.has(proposal.name) || !proposal.arguments ||
         typeof proposal.arguments !== "object" || Array.isArray(proposal.arguments)) return null;
+    // The speculative text reader cannot decode a bitmap. Leave the selection
+    // and authorization of a visual read to the ordinary execution decision.
+    if (proposal.name === "read_file" && typeof proposal.arguments.path === "string" &&
+        normalizeWorkspaceImageRelativePath(proposal.arguments.path, "")) continue;
     const index = calls.length;
     calls.push({ id: `first-read-${index}`, index, name: proposal.name, arguments: JSON.stringify(proposal.arguments) });
   }
@@ -537,12 +542,14 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt.",
-    'Choose answerFormat="artifact" only when a self-contained downloadable chat attachment (pixel sprite, SVG, text, Markdown, JSON or CSV) without shell commands, scripts, external generators or local file outputs satisfies the request, workType="implement", requiredCapabilities=[] unless separate access is requested. Do NOT choose answerFormat="artifact" when an explicitly selected Skill (see selectedSkills / selectedSkillDescriptions) or a matching available script-backed Skill (see availableScriptSkillDescriptions) requires running scripts, external generators or saving workspace outputs and a workspace or Full Access is available. Preserve workspace_write for project changes, edits or saving to a local path. An attachment is not a MAIN control or a shell command.',
+    'Determine delivery location before file type. For a requested project file or local output path (including artwork), use workType="implement", answerFormat="answer", requiredCapabilities=["workspace_write"]. Include "workspace_read" for any project inputs. A chat download cannot satisfy a project save. Native image generation and editing need no command or external_interaction.',
+    'Choose answerFormat="artifact" only when a self-contained downloadable chat attachment (including original or edited PNG artwork, pixel sprite, SVG, text, Markdown, JSON or CSV) satisfies the request without scripts, external generators or local file outputs. Use workType="implement", requiredCapabilities=[] for chat-only inputs or ["workspace_read"] for project inputs. A standalone image can be made with built-in tools without any Skill.',
+    'Do NOT choose answerFormat="artifact" when an explicitly selected Skill (see selectedSkills / selectedSkillDescriptions) or a matching available script-backed Skill (see availableScriptSkillDescriptions) requires running scripts, external generators or saving workspace outputs and a workspace or Full Access is available. Preserve workspace_write for project changes, edits or saving to a local path. An attachment is not a MAIN control or a shell command.',
     'Choose answerFormat="canvas" for an inline visualization or when an interactive preview, chart or diagram would explain the result better, even without a slash command. Respect text-only and exact formats. Presentation alone needs no tools or MAIN operation. Preserve the underlying work and its permissions.',
     ...(hasVisualizePrefix(currentRequest) ? [
       'The leading slash command requests answerFormat="canvas" in chat. Creating a self-contained HTML widget here is workType="answer" with requiredCapabilities=[]. Preserve any separate request to inspect files, save or modify files (workspace_write), run commands, and all user restrictions.',
     ] : []),
-    'If the user makes an edit conditional on file contents and allows no change, list the exact user paths in top-level "conditionalTargets":["file path"].',
+    'Omit conditionalTargets for input references, source files and new outputs. Only include "conditionalTargets":["file path"] when the user explicitly allows leaving the requested edit undone depending on existing file contents.',
     ...(params.hasWorkspace ? [
       'For implementation, what must be observable in the finished result? Quote all required properties, including what must stay the same and what must change, together when related. Return up to 8 acceptanceChecks as {"source":"currentRequest","excerpt":"exact user words, max 180 chars","evidence":"image|visual|interaction|behavioral|step"}. Choose image for the appearance of delivered artwork, visual only for rendered UI, interaction for an action and its effect, behavioral for how the software must behave. Mark process instructions (writing files, running tools, reporting) as step. Exclude suggestions and optional checks. Use [] when no such properties are requested.',
     ] : []),

@@ -2059,3 +2059,56 @@
   font-size: 11px;
   cursor: pointer;
 }
+
+/* 2D and 3D share the same entry points, including on a new board. */
+.canvas-workspace {
+  --art-ink: color-mix(in srgb, #eda731 72%, var(--surface-text-strong));
+  --art-tint: color-mix(in srgb, #eda731 12%, var(--surface-1));
+}
+.canvas-topbar-actions .canvas-button.art-entry {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  margin-right: 3px;
+  font-size: 12px;
+  font-weight: 650;
+  gap: 4px;
+  color: var(--art-ink);
+  border: none;
+  background: var(--art-tint);
+}
+.canvas-empty { container-type: inline-size; }
+.canvas-empty .canvas-launchers {
+  display: flex;
+  gap: 12px;
+  margin: 14px 0 6px;
+  pointer-events: auto;
+}
+.canvas-launchers button {
+  --launch: var(--art-ink);
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  align-content: center;
+  color: var(--launch);
+  background: linear-gradient(155deg, color-mix(in srgb, var(--launch) 7%, var(--surface-1)), var(--surface-1) 78%);
+  border: 1px solid color-mix(in srgb, var(--launch) 22%, var(--surface-border));
+  border-radius: 16px;
+  width: clamp(142px, 34cqw, 196px);
+  padding: 18px 7px;
+  cursor: pointer;
+  transition: transform 160ms, border-color 160ms;
+}
+.canvas-launchers button:hover { transform: translateY(-3px); border-color: var(--launch); }
+.canvas-launchers button:last-child { --launch: var(--model-ink); }
+.canvas-launchers strong { color: var(--surface-text-strong); font-size: 14px; font-weight: 600; margin-top: 4px; }
+.canvas-launchers span { font-size: 11px; color: var(--surface-text-muted); }
+@container (max-width: 370px) {
+  .canvas-launchers button { width: 112px; padding: 9px 4px; }
+  .canvas-launchers button svg { width: 75px; height: 43px; }
+  .canvas-launchers span { display: none; }
+}
+@media (max-height: 570px) {
+  .canvas-launchers button > svg { display: none; }
+  .canvas-empty .canvas-launchers { margin: 4px 0; }
+}

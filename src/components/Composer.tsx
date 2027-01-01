@@ -6,6 +6,7 @@ import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconCode, IconStop,
 import ComposerAddMenu from "./ComposerAddMenu";
 import type { ComposerAddAction, ComposerTaskMode } from "./ComposerAddActions";
 import ComposerEngineManual from "./ComposerEngineManual";
+import CanvasChatTools from "./canvas/CanvasChatTools";
 import ComposerPermissions from "./ComposerPermissions";
 import ComposerReasoningMenu from "./ComposerReasoningMenu";
 import ComposerFilePicker from "./ComposerFilePicker";
@@ -161,6 +162,7 @@ export default function Composer({
   activeSessionKey,
   chatFontSize,
   onOpenSkills,
+  canvasMode = false,
   canvasDraft,
 }) {
   // ── Mention (file search) state ──
@@ -1203,7 +1205,8 @@ export default function Composer({
 
   useEffect(() => {
     setShowMainOnboarding(false);
-  }, [activeSessionKey, currentWorkspace]);
+    setShowWebSearchPanel(false);
+  }, [activeSessionKey, currentWorkspace, canvasMode]);
   // ── Image paste handler ──
   const handlePaste = useCallback(async (e: React.ClipboardEvent) => {
     const imageFiles = getImageFilesFromClipboard(e.nativeEvent);
@@ -2078,6 +2081,13 @@ export default function Composer({
       : (language === "en" ? "Describe a task, / for visuals, plans or rules, # for references..."
         : "输入需求，/ 选择可视化、计划或规则，# 选择资料...");
 
+  const permissions = onToggleAutoApprove && (
+    <ComposerPermissions key={knowledgeOwnerKey}
+      language={language === "en" ? "en" : "zh"} globalChat={isChatComposer}
+      running={composerRunActive} autoReview={autoApproveTools}
+      onToggleAutoApprove={onToggleAutoApprove} onOpen={handleOpenToolbarPanel}
+    />
+  );
   return (
     <>
       {projectInitReview && (
@@ -2599,6 +2609,12 @@ export default function Composer({
                 mode={taskMode} onMode={selectTaskMode}
                 onOpen={handleOpenToolbarPanel} onChoose={handleAddAction} />
 
+              {canvasMode && permissions}
+              <CanvasChatTools canvas={canvasMode} zh={language !== "en"}
+                workspace={!isChatComposer ? currentWorkspace : undefined} session={activeSessionKey}
+                web={!isCloudProfile && webSearchEnabled} delegates={!!onTogglePreferSubagents && !!preferSubagents}
+                onOpen={handleOpenToolbarPanel} onClose={() => setShowWebSearchPanel(false)}
+                guideOpen={showMainOnboarding} guideReturn={helpButtonRef}>
               {!isCloudProfile && (
                 <div
                   className="relative"
@@ -2615,7 +2631,7 @@ export default function Composer({
                     ref={webSearchToggleRef}
                     type="button"
                     data-testid="composer-web-search-toggle"
-                    onClick={handleToggleWebSearch}
+                    onClick={canvasMode ? () => setShowWebSearchPanel(open => !open) : handleToggleWebSearch}
                     className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${webSearchEnabled ? "is-active" : ""}`}
                     title={webSearchButtonTitle}
                     aria-pressed={webSearchEnabled}
@@ -2623,6 +2639,11 @@ export default function Composer({
                     aria-controls={showWebSearchPanel ? "composer-web-search-panel" : undefined}
                   >
                     <IconGlobe className="h-4 w-4" />
+                    {canvasMode && <>
+                      <span>{language === "en" ? "Web search" : "网络搜索"}</span>
+                      <small>{webSearchEnabled ? effectiveWebSearch.valid ? (language === "en" ? "On" : "已开启")
+                        : (language === "en" ? "Unavailable" : "不可用") : (language === "en" ? "Off" : "已关闭")}</small>
+                    </>}
                   </button>
                   {showWebSearchPanel && (
                     <div
@@ -2706,7 +2727,11 @@ export default function Composer({
                   aria-pressed={!!preferSubagents}
                 >
                   <IconSubagent closed={!preferSubagents} />
-                  {preferSubagents && (
+                  {canvasMode && <>
+                    <span>{language === "en" ? "Subagents" : "子智能体"}</span>
+                    <small>{preferSubagents ? (language === "en" ? "On" : "已开启") : (language === "en" ? "Off" : "已关闭")}</small>
+                  </>}
+                  {!canvasMode && preferSubagents && (
                     <span
                       data-testid="composer-subagent-preference-status"
                       className="text-[9px] font-semibold leading-none"
@@ -2717,25 +2742,16 @@ export default function Composer({
                 </button>
               )}
               <div className="flex shrink-0 items-center gap-2">
-                {onToggleAutoApprove && (
-                  <ComposerPermissions
-                    key={knowledgeOwnerKey}
-                    language={language === "en" ? "en" : "zh"}
-                    globalChat={isChatComposer}
-                    running={composerRunActive}
-                    autoReview={autoApproveTools}
-                    onToggleAutoApprove={onToggleAutoApprove}
-                    onOpen={handleOpenToolbarPanel}
-                  />
-                )}
-                <ComposerEngineManual
+                {!canvasMode && permissions}
+                {(!canvasMode || !isChatComposer) && <ComposerEngineManual
+                  compactMenu={canvasMode}
                   key={currentWorkspace || "global"}
                   workspace={currentWorkspace}
                   language={language === "en" ? "en" : "zh"}
                   onOpen={handleOpenToolbarPanel}
-                />
+                />}
                 <button
-                  ref={helpButtonRef}
+                  ref={canvasMode ? undefined : helpButtonRef}
                   type="button"
                   data-testid="composer-help-button"
                   onClick={toggleMainOnboarding}
@@ -2746,8 +2762,10 @@ export default function Composer({
                   aria-expanded={showMainOnboarding}
                 >
                   <IconCircleHelp className="h-4 w-4" aria-hidden="true" />
+                  {canvasMode && <span>{language === "en" ? "MAIN quick guide" : "MAIN 使用指南"}</span>}
                 </button>
               </div>
+              </CanvasChatTools>
             </div>
 
             <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2">

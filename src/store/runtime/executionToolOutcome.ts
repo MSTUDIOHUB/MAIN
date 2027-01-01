@@ -1,7 +1,7 @@
 import { unityValidationInvocations } from "../../lib/validationContract";
 import { parseCommandJobSnapshot, WAIT_COMMAND_JOB } from "../../lib/commandJobs";
 import { isUnmanagedUnityVerification, projectEditorPlayModeFilter, verifiedProjectEditorPlayModeResult, verifiedUnityValidationResult } from "../../lib/unityValidation";
-import { CREATE_ARTIFACT_TOOL_NAME, isMainSelfControlToolName } from "../../lib/runtime/workspaceReadPolicy";
+import { isArtifactTool, isMainSelfControlToolName } from "../../lib/runtime/workspaceReadPolicy";
 
 export function unityValidationToolTimeoutMs(toolName: string, args: Record<string, unknown>): number | undefined {
   if (toolName !== "run_command") return;
@@ -146,7 +146,7 @@ export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown
       return { status: "failed", failureKind: "not_executed", failureReasonCode: mapped };
     }
     reason = "desktop_execution_failed";
-  } else if (toolName === CREATE_ARTIFACT_TOOL_NAME && (result?.success !== true || result.type !== "chat.artifact")) {
+  } else if (isArtifactTool(toolName) && (result?.success !== true || result.type !== "chat.artifact")) {
     reason = "chat_artifact_invalid";
   } else if (toolName === "unity_create_scene" && (result?.success !== true ||
     typeof result.version !== "string" || !/^sha256-[a-f\d]{64}$/.test(result.version))) {

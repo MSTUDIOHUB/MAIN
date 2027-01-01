@@ -629,6 +629,9 @@ impl AssetVault {
             .read_to_end(&mut bytes)
             .map_err(io_error)?;
 
+        if bytes.len() as u64 != row.meta.size_bytes || hex_digest(&bytes) != asset_id {
+            return Err(asset_error("CANVAS_ASSET_INVALID", "Asset bytes have changed."));
+        }
         let workspace = fs::canonicalize(workspace)
             .map_err(|error| asset_error("CANVAS_ASSET_TARGET", error))?;
         let escape = || {
@@ -738,6 +741,20 @@ pub(crate) async fn ingest_canvas_asset_bytes(
 ) -> Result<CanvasAssetMeta, String> {
     let vault = vault_for(&app)?;
     run_storage_io(move || vault.ingest_bytes(&file_name, mime.as_deref(), &bytes)).await
+}
+
+#[tauri::command]
+pub(crate) async fn ingest_canvas_image_png(
+    app: AppHandle,
+    file_name: String,
+    data_url: String,
+) -> Result<CanvasAssetMeta, String> {
+    let vault = vault_for(&app)?;
+    run_storage_io(move || {
+        let bytes = crate::canvas_image::decode_canvas_png(&data_url)?;
+        vault.ingest_bytes(&file_name, Some("image/png"), &bytes)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -953,6 +970,18 @@ mod tests {
                 .unwrap();
             assert!(vault.read_content(&meta.asset_id).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn project_export_rejects_changed_asset_bytes() {
+        let (temp, vault) = vault();
+        let image = vault.ingest_bytes("art.png", None, PNG).unwrap();
+        let row = vault.require_row(&image.asset_id).unwrap();
+        let mut changed = PNG.to_vec();
+        changed[0] ^= 1;
+        fs::write(vault.blob_path(&row.rel_blob_path).unwrap(), changed).unwrap();
+        assert!(vault.promote(&image.asset_id, temp.path(), "out.png", false).is_err());
+        assert!(!temp.path().join("out.png").exists());
     }
 
     #[test]

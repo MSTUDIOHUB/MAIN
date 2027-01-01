@@ -41,6 +41,7 @@ export type CapsuleLiveActivity = CapsuleActivityBase & (
       readonly lastProgressAt?: number;
     }
   | { readonly kind: "tool"; readonly toolName: string; readonly target: string; readonly validation: boolean;
+      readonly imageProgress?: { step: number; total: number };
       readonly systemPermission?: SystemPermissionArea;
       readonly permissionTiming?: { readonly pausedMs: number; readonly updatedAt: number } }
 );
@@ -402,6 +403,9 @@ export function beginCapsuleToolActivity(owner: CapsuleActivityOwner & {
     validation: owner.validation === true,
   });
   return Object.assign(entry.close, {
+    imageProgress(step: number, total: number) {
+      entry.update(current => current.kind === "tool" ? { ...current, imageProgress: { step, total } } : current);
+    },
     systemPermission(area: SystemPermissionArea | null, pausedMs?: number) {
       entry.update(current => current.kind === "tool" && current.toolName === "run_command" &&
         (current.systemPermission !== (area ?? undefined) || pausedMs !== undefined)

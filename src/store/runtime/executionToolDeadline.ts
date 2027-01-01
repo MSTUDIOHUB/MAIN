@@ -30,7 +30,8 @@ export function runtimeV2ToolDeadlineMs(toolName: string): number | null {
 export async function executeRuntimeV2ToolWithDeadline<T>(input: {
   readonly toolName: string;
   /** The wall-clock cutoff for native work includes time spent waiting for IPC and locks. */
-  readonly task: (deadlineUnixMs?: number, permissionWatch?: ShellPermissionWatch) => Promise<T>;
+  readonly task: (deadlineUnixMs?: number, permissionWatch?: ShellPermissionWatch,
+    imageProgress?: (step: number, total: number) => void) => Promise<T>;
   readonly activity?: Parameters<typeof beginCapsuleToolActivity>[0];
   readonly logStoreEvent?: RuntimeV2ExecutionPortsInput["logStoreEvent"];
   readonly onPermissionWait?: (elapsedMs: number) => void;
@@ -72,7 +73,7 @@ export async function executeRuntimeV2ToolWithDeadline<T>(input: {
         permission = commandPermissionWait(activity, finishActivity, lifecycleEnd, input.logStoreEvent);
       }
     }
-    return input.task(deadlineUnixMs, permission?.watch);
+    return input.task(deadlineUnixMs, permission?.watch, finishActivity?.imageProgress);
   };
   try {
     if (!configuredTimeoutMs && lifecycleRemainingMs === null) {

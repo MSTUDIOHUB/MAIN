@@ -29,7 +29,9 @@ MAIN 会按任务、工作区和当前权限提供工具。常用工具可以直
 - **修改项目**时，可以创建、编辑和管理工作区文件，查看变更。Git 状态、提交、推送和分支操作见 [Git 工作流](git-workflows.md)。
 - **执行与验证**时，可以运行一次性命令、等待或取消后台命令，使用交互式终端或检查本地网页。详见[终端与工具](terminal-and-tools.md#后台命令)。
 - 需要**外部服务**时，连接并扫描 [MCP 服务器](mcp.md) 后，可使用服务器实际提供且当前任务允许的能力。技能说明中提到某个工具，不代表当前设备已安装或授权它。
-- **交付会话附件**时，`create_artifact` 可直接生成 PNG 像素图、SVG、Markdown、文本、JSON 或 CSV。每个附件最多 128 KiB，保存到项目仍需文件写入权限。详见[查看本轮产物](canvas.md#查看本轮产物)。
+- **本地绘图**时，`generate_image` 文生图、`edit_image` 图生图，使用[配置的图片模型](local-models.md#配置-omlx-图片模型)。`remove_background` 把纯色背景转透明，`pixelize_image` 调整网格和颜色数。`segment_image` 使用当前本地视觉模型拆分透明素材，按需用图片模型补画遮挡处。
+- **引用图片**可选本次上传的图片、同一会话的 PNG 附件，或用 `inspect_images` 读取有权查看的项目图片。生成的 PNG 默认留在对话中。明确要求保存到项目时，`save_image` 按写入权限新建 PNG，已有文件不会被覆盖。
+- **交付小附件**时，`create_artifact` 可直接生成 PNG 像素图、SVG、Markdown、文本、JSON 或 CSV。该工具每个附件最多 128 KiB。详见[查看本轮产物](canvas.md#查看本轮产物)。
 
 ## 检查图片外观
 

@@ -2,7 +2,7 @@ import { literalInvocation } from "../../lib/runtime/commandReproduction";
 import { currentRuntimeV2ArtifactDelivery } from "../../lib/runtime/skillArtifactEscape";
 import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime/validationReceipt";
 import { sha256Hex } from "../../lib/sha256";
-import { CREATE_ARTIFACT_TOOL_NAME } from "../../lib/runtime/workspaceReadPolicy";
+import { isArtifactTool } from "../../lib/runtime/workspaceReadPolicy";
 import {
   BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES,
   resolveWorkspaceMutationTargets,
@@ -229,7 +229,7 @@ export function runtimeV2ToolEvidenceProjection(input: {
   const authorization = authorizationFor(input.ports);
   const tool = authorization.toolCatalog.lookup(input.toolName);
   const builtIn = tool.status === "resolved" && tool.entry.source === "built_in";
-  if (builtIn && input.toolName === CREATE_ARTIFACT_TOOL_NAME) {
+  if (builtIn && isArtifactTool(input.toolName)) {
     const digest = input.result?.dataUrlDigest;
     const targets = typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest)
       ? [{ target: input.target, version: "sha256-" + digest }] : [];
