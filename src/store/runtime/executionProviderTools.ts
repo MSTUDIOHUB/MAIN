@@ -1,3 +1,4 @@
+import { IMAGE_TOOL_NAMES } from "../../lib/imageTools";
 import { mainOperationProgress } from "../../lib/runtime/mainOperationProgress";
 import { managedCaller } from "../managedSessionControl";
 import { MAIN_CONTROL_TOOLS, mainOperationTool } from "../../lib/mainOperations";
@@ -22,7 +23,7 @@ import {
 } from "../../lib/runtime";
 import {
   CREATE_SKILL_TOOL_NAME,
-  CREATE_ARTIFACT_TOOL_NAME,
+  CREATE_ARTIFACT_TOOL_NAME, isArtifactTool,
   supportsChatArtifact,
   MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
   supportsMainOperation,
@@ -369,7 +370,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     const name = definition.function.name;
     if (managed && MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(name)) return false;
     if (strictArtifactSurface && !supportsChatArtifact(name, artifactHasFileSource(input.ports))) return false;
-    if (name === CREATE_ARTIFACT_TOOL_NAME) return !investigationOnly && aggregate?.strategy === "execute" && !aggregate.workPlan;
+    if (name === "save_image") return hasWorkspace && !investigationOnly && aggregate?.strategy === "execute" && !aggregate.workPlan;
+    if (isArtifactTool(name)) return !investigationOnly && aggregate?.strategy === "execute" && !aggregate.workPlan;
     if (requestedControls.length && !supportsMainOperation(requestedControls, name, launched)) return false;
     if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
     if (name === ASK_USER_QUESTIONS) return (mode === "execute" || mode === "validate") &&
@@ -445,7 +447,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     prompt: objectiveText,
     alwaysInclude: new Set([...coreCollaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ASK_USER_QUESTIONS, ...planTools,
       ...(aggregate?.objective.acceptanceEvidenceRequirements?.includes("image") ? ["inspect_images"] : []),
-      ...(attachment ? [CREATE_ARTIFACT_TOOL_NAME] : []),
+      ...(attachment ? [CREATE_ARTIFACT_TOOL_NAME, ...IMAGE_TOOL_NAMES,
+        ...(artifactHasFileSource(input.ports) ? ["inspect_images"] : [])] : imageOutcomes.length ? [...IMAGE_TOOL_NAMES, "save_image"] : []),
       ...(contract || canDelegateDirectExecuteWrites ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(!investigationOnly && requestedControls.length
         ? [...requestedControls.map(goal => mainOperationTool(goal.operation)), "list_workspace_sessions", "inspect_main",

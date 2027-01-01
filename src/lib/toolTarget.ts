@@ -2,11 +2,12 @@ import { MAIN_CONTROL_TOOLS } from "./mainOperations";
 import { summarizeApplyPatchTarget } from "./applyPatchTool";
 import { formatPtyInputTarget } from "./ptyCommandRuntime";
 import { resolveWorkspaceMutationTargets } from "./workspaceMutationTools";
-import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "./runtime/workspaceReadPolicy";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, isArtifactTool } from "./runtime/workspaceReadPolicy";
 import { MAX_REVIEW_IMAGES, MAX_IMAGE_PATH_LENGTH } from "./runtime/imageAcceptance";
 
 /** Derive a short display target from tool arguments. */
 export function getToolTarget(name: string, args: Record<string, unknown>): string {
+  if (isArtifactTool(name)) return typeof args.name === "string" ? args.name.slice(0, 120) : "";
   const operation = MAIN_CONTROL_TOOLS.get(name);
   if (operation) return [operation, args.session_id, args.title, args.model_id, args.preference, args.skill_id, args.server, args.panel, args.path].filter(Boolean).join(" · ");
   const mutationTargets = resolveWorkspaceMutationTargets(name, args);
@@ -20,7 +21,6 @@ export function getToolTarget(name: string, args: Record<string, unknown>): stri
       (args.collaboration_task_ids as string) || "all subagents";
     case "cancel_subagent": return (args.subagent_id as string) ||
       (args.collaboration_task_id as string) || "subagent";
-    case "create_artifact": return typeof args.name === "string" ? args.name.slice(0, 120) : "";
     case "load_skill": return args.operation === "list"
       ? `Skills: ${(args.query as string) || (args.cursor as string) || "catalog"}`
       : args.resource

@@ -77,7 +77,9 @@ pub(crate) async fn save(
 }
 
 fn valid_snapshot(extension: &str, data: &[u8]) -> bool {
-    if data.len() > 8 * 1024 * 1024 {
+    // PNG attachments use the same size limit as the Canvas vault.
+    let limit_mib = if extension == "png" { 16 } else { 8 };
+    if data.len() > limit_mib * 1024 * 1024 {
         return false;
     }
     match extension {
@@ -108,7 +110,7 @@ pub(crate) async fn export_chat_snapshot(
         return Err("Expected snapshot bytes".into());
     };
     if !valid_snapshot(format, data) {
-        return Err("Invalid snapshot type or size over 8 MiB".into());
+        return Err("Invalid snapshot type or size (PNG up to 16 MiB, other files up to 8 MiB)".into());
     }
     save(app, suggested_stem(header("x-snapshot-name")), format, data).await
 }

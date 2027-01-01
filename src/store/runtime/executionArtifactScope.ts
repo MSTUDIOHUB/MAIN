@@ -1,5 +1,5 @@
 import { isInvestigationOnlyExecute } from "../../lib/runtime/completionRequirement";
-import { CREATE_ARTIFACT_TOOL_NAME, supportsChatArtifact } from "../../lib/runtime/workspaceReadPolicy";
+import { isArtifactTool, supportsChatArtifact } from "../../lib/runtime/workspaceReadPolicy";
 import type { RuntimeV2Command } from "../../lib/runtime";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { runtimeV2FullAccess } from "./executionFullAccess";
@@ -21,7 +21,7 @@ export function artifactScopeDenial(
     if (toolName === "read_file") return "No local input files in this turn. Read Skill references with load_skill using skill_id and resource.";
     return "A conversation attachment cannot perform project writes, run scripts or control external services.";
   }
-  if (toolName === CREATE_ARTIFACT_TOOL_NAME && (source !== "built_in" || command?.kind !== "execute_tool" ||
+  if (isArtifactTool(toolName) && (source !== "built_in" || command?.kind !== "execute_tool" ||
       aggregate?.strategy !== "execute" || aggregate.workPlan || aggregate.sealedWorkPlan || isInvestigationOnlyExecute(aggregate))) {
     return "Creating an attachment requires a direct execution turn.";
   }

@@ -105,6 +105,11 @@ fn inspect(path: &Path) -> Option<LocalImageModel> {
     })
 }
 
+/// Recheck the selected local weights at dispatch, including folders outside the scan roots.
+pub(super) fn complete_image_model(path: &Path) -> bool {
+    path.is_absolute() && inspect(path).is_some_and(|model| model.complete)
+}
+
 fn folders(root: &Path) -> impl Iterator<Item = PathBuf> {
     fs::read_dir(root)
         .into_iter()

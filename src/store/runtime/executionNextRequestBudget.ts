@@ -246,7 +246,7 @@ export function prepareRuntimeV2DecisionInstruction(
     JSON.stringify(outcomes.map(({ reviewFindings: _findings, ...outcome }) => outcome)),
     outcomes.some(item => item.requirement === "image" && !item.evidenceId)
       ? toolNames.has("inspect_images")
-        ? "Image outcomes need visual review in addition to technical checks. Use inspect_images on the current outputs together, compare equivalent views and record your verdict with review and criterion_ids. Correct defects and recheck within scope."
+        ? "Image outcomes need visual review in addition to technical checks. Use inspect_images on the current outputs together, compare equivalent views and record your verdict with review and criterion_ids. For new PNGs from save_image, this also checks their bytes against the saved versions. Correct defects and recheck within scope."
         : "Image review unavailable. Report any missing visual check separately from technical checks."
       : "",
     outcomes.some(item => !item.evidenceId)
@@ -440,12 +440,17 @@ export function prepareRuntimeV2DecisionInstruction(
     content: [
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
+      toolNames.has("save_image") && toolNames.has("edit_image")
+        ? "For project artwork use inspect_images for existing inputs (read_file is text only). Generate or edit a chat PNG with the local tools, then save_image writes an attachment to a requested new project path. An attachment alone never proves a project write."
+        : toolNames.has("tool_search") && toolNames.has("write_file")
+          ? "Project image tools are discoverable by name (inspect_images for binary files, generate_image, edit_image, remove_background, pixelize_image, segment_image, save_image)."
+          : "",
       confinedAttachment && toolNames.has("create_artifact")
         ? runtimeV2CommandTaskReadyForConclusion(aggregate)
           ? "Verified conversation attachment available. Refer to it by filename. Mention any code-drawn image is rendered locally without an image model. Finish when all requested outputs are attached."
           : input.hasExplicitScriptSkill || input.hasLoadedScriptSkill
             ? "Deliver a conversation attachment with create_artifact only if it satisfies the request and the selected Skill's rules. No project writes, shell or Python are available in this turn. Read Skill references via load_skill(skill_id, resource). If the selected Skill requires running local scripts or an external generator unavailable here, report the missing capability honestly or ask before falling back to code-drawn PixelSpec."
-            : "Deliver the attachment using create_artifact. No project writes, shell or Python. Read Skill references via load_skill(skill_id, resource). For pixel art send one static PixelSpec JSON string in content and a .png name. Omit optional fields unless needed. Correct errors from the renderer. A text block alone cannot deliver a file."
+            : "Use the built-in image tools for artwork and image edits. Compose a visual prompt from the request, preserving explicit prompts and settings. Use create_artifact for documents, SVG or code-drawn PixelSpec. If local generation is unavailable, describe the setup needed, never silently substitute a code drawing. No project writes, shell or Python. A text block alone cannot deliver a file."
         : escapedArtifact
           ? runtimeV2CommandTaskReadyForConclusion(aggregate)
             ? "Verified deliverable available. Refer to delivered workspace files or attachments accurately. Mention any code-drawn image is rendered locally without an image model. Finish when all requested outputs are ready."

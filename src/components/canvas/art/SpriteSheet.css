@@ -1,0 +1,95 @@
+.art-sheet-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 9px;
+  color: var(--surface-text);
+  font-variant-numeric: tabular-nums;
+}
+.art-sheet-fields, .art-sheet-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+.art-sheet-fields label {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+  color: var(--surface-text-muted);
+  font-size: 11px;
+}
+.art-sheet-fields input[type="number"] {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 29px;
+  padding: 0 7px;
+  color: var(--surface-text);
+  background: var(--surface-2);
+  border: 1px solid var(--surface-border);
+  border-radius: 5px;
+}
+.art-sheet-screen {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--surface-border);
+  border-radius: 6px;
+  background: repeating-conic-gradient(
+    color-mix(in srgb, var(--surface-text) 6%, transparent) 0 25%,
+    transparent 25% 50%
+  ) 0 0 / 16px 16px var(--surface-2);
+}
+.art-sheet-screen canvas { display: block; width: 100%; height: auto; }
+.art-sheet-screen span {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  color: var(--surface-text);
+  background: color-mix(in srgb, var(--surface-2) 90%, transparent);
+  font-size: 10px;
+}
+.art-sheet-transport {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--surface-text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.art-sheet-transport input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  margin-inline: 3px;
+  accent-color: var(--accent);
+}
+.art-sheet-transport button, .art-sheet-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  min-height: 27px;
+  color: var(--surface-text);
+  border-radius: 5px;
+  border: 1px solid var(--surface-border);
+  background: var(--surface-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.art-sheet-transport button:nth-child(2) { min-width: 49px; }
+.art-sheet-transport button svg { width: 13px; height: 13px; }
+.art-sheet-actions { grid-template-columns: 1fr 1.2fr; }
+.art-sheet-actions button:last-child, .art-sheet-transport button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--surface-border));
+}
+.art-sheet-body button:hover:enabled { border-color: var(--accent); cursor: pointer; }
+.art-sheet-body button:disabled { opacity: .48; }
+.art-sheet-body :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.art-sheet-body .art-sheet-tip {
+  margin: 0;
+  line-height: 1.5;
+  font-size: 11px;
+  color: var(--surface-text-muted);
+}

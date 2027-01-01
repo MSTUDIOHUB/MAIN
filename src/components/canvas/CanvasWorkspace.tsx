@@ -5,7 +5,7 @@ import {
   type NodeChange, type NodeProps, type Rect, type Viewport, type XYPosition,
 } from "@xyflow/react";
 import {
-  createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect,
+  createContext, lazy, Suspense, memo, useCallback, useContext, useEffect, useId, useLayoutEffect,
   useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode,
 } from "react";
 import { createDefaultAppConfig } from "../../lib/appConfig";
@@ -73,6 +73,7 @@ import {
 } from "../Icons";
 import MarkdownRenderer from "../MarkdownRenderer";
 import { useEffectiveThemeMode } from "../useThemePalette";
+import { CanvasLaunchMark, IconBrush } from "./art/ArtIcons";
 import AssetNodeCard, { CanvasAssetImage, formatAssetBytes, loadCachedAssetContent } from "./AssetNodeCard";
 import CanvasContextMenu, {
   type CanvasContextMenuAction, type CanvasContextMenuTarget,
@@ -85,6 +86,8 @@ import ToolNodeCard, {
 import WebNodeCard, { openExternalWebUrl } from "./WebNodeCard";
 import "@xyflow/react/dist/style.css";
 import "./CanvasWorkspace.css";
+
+const ArtStudio = lazy(() => import("./art/ArtStudio"));
 
 export interface CanvasWorkspaceProps extends FocusProps {
   answerTarget: CanvasAnswerTarget | null;
@@ -130,7 +133,7 @@ const labels = {
     noteTitle: "未命名笔记", tableDefaultTitle: "表格", toolDefaultTitle: "外部工具", noBody: "点击输入笔记内容…",
     noteBodyPlaceholder: "输入笔记内容（支持 Markdown）…", doubleClickRename: "双击重命名",
     toolServerRequired: "请先为外部工具节点选择 MCP 服务。",
-    emptyTitle: "画布还是空的", emptyDescription: "从文件面板拖入引用，或在回答预览中点击「创建画布草稿」。",
+    emptyTitle: "从这里开始创作", emptyDescription: "选择工具，或将文件拖到画布上。",
     emptyGlobalDescription: "创建笔记或表格，添加网页与外部素材，或把对话回复加入画布。",
     select: "选择", edit: "编辑", rename: "重命名", preview: "预览", close: "关闭",
     openFile: "预览文件", draft: "根据引用起草", markdown: "Markdown 正文", save: "保存",
@@ -411,6 +414,7 @@ interface CardActionsValue {
   onExpandTable: (id: string) => void;
   onExpandPrompt: (id: string) => void;
   onPreviewAsset: (node: CanvasAssetNode, content: CanvasAssetContent | null) => void;
+  onOpenArt: (id: string) => void;
   onPromoteAsset: (id: string) => void;
   onRefreshWeb: (id: string) => void;
   onEditWebUrl: (node: CanvasWebNode) => void;
@@ -845,6 +849,7 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
         onSelect={actions.onSelect}
         onResize={actions.onResizeNode}
         onPreview={actions.onPreviewAsset}
+        onEditImage={actions.onOpenArt}
         onPromote={actions.onPromoteAsset}
       />
     );
@@ -1795,6 +1800,8 @@ function CanvasSurface({
   boardRef.current = board;
 
   const [modal, setModal] = useState<Modal | null>(null);
+  const [artDialog, setArtDialog] = useState<{ initial?: string; position?: XYPosition }>();
+  const onOpenArt = useCallback((initial?: string) => setArtDialog({ initial }), []);
   const [modelDialog, setModelDialog] = useState<ModelDialog>();
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [handMode, setHandMode] = useState(false);
@@ -2777,7 +2784,7 @@ function CanvasSurface({
     onRunAi, onAbortAi, onCascadeFromBar, onCascadeStale, onUndoAi,
     onBindNote, onSyncNote, onReloadNote, onHandOffToChat, onPinStructureSlice, onOpenMarkdownAsNote,
     onExportTableJson, onExportTableCsv, onBindTable, onSyncTable, onReloadTable,
-    onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset,
+    onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset, onOpenArt,
     onRefreshWeb: fetchWebNode, onEditWebUrl, onPreviewWeb,
     mcpServers: resolvedMcpServers, discoveredTools: mergedDiscoveredTools, onOpenMcpSettings, onToolsDiscovered,
     autoEditNoteId, onConsumeAutoEdit,
@@ -2789,7 +2796,7 @@ function CanvasSurface({
     onRunAi, onAbortAi, onCascadeFromBar, onCascadeStale, onUndoAi,
     onBindNote, onSyncNote, onReloadNote, onHandOffToChat, onPinStructureSlice, onOpenMarkdownAsNote,
     onExportTableJson, onExportTableCsv, onBindTable, onSyncTable, onReloadTable,
-    onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset,
+    onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset, onOpenArt,
     fetchWebNode, onEditWebUrl, onPreviewWeb,
     resolvedMcpServers, mergedDiscoveredTools, onOpenMcpSettings, onToolsDiscovered,
     autoEditNoteId, onConsumeAutoEdit,
@@ -2982,6 +2989,9 @@ function CanvasSurface({
 
   const handleContextMenuAction = useCallback((action: CanvasContextMenuAction) => {
     switch (action.type) {
+      case "art":
+        setArtDialog({ position: action.flowPosition, initial: action.nodeId });
+        break;
       case "model3d":
         setModelDialog({ type: "start", position: action.flowPosition });
         break;
@@ -3297,6 +3307,19 @@ function CanvasSurface({
     return { links, allFiles };
   }, [modal, board.edges, nodesById]);
 
+  const artLabel = language === "zh" ? "2D 绘图" : "2D studio";
+  const addArt = (images: CanvasAssetNode[]) => {
+    if (!images.length) return;
+    const { origin, columns } = getPlacement(images.length > 1);
+    const at = artDialog?.position ?? origin;
+    onChange(current => {
+      const items = [...current.nodes];
+      images.forEach((image, i) => items.push({ ...image, ...placeCard(items, at, columns, i) }));
+      return { ...current, nodes: items };
+    });
+    setHandMode(false);
+    setNewGroup(images.map(image => image.id));
+  };
   const modelLabel = kindLabel("model3d");
   const modelTarget = modelDialog && "id" in modelDialog ? nodesById.get(modelDialog.id) : undefined;
   useEffect(() => {
@@ -3337,6 +3360,11 @@ function CanvasSurface({
             title={language === "zh" ? "计算与交互" : "Interactive nodes"}
             onClick={() => setModal({ type: "compute" })}>
             <IconCalculate className="canvas-glyph" aria-hidden="true" />
+          </button>
+          <button type="button" className="canvas-button canvas-button-subtle art-entry"
+            data-testid="canvas-new-art" aria-label={artLabel} title={artLabel}
+            onClick={() => onOpenArt(selectedNodeIds.length === 1 ? selectedNodeIds[0] : undefined)}>
+            <IconBrush className="canvas-glyph" aria-hidden="true" />2D
           </button>
           <button type="button" className="canvas-button canvas-button-subtle model-entry"
             data-testid="canvas-new-model" aria-label={modelLabel} title={modelLabel} onClick={startModel}>
@@ -3487,13 +3515,19 @@ function CanvasSurface({
 
         {board.nodes.length === 0 && (
           <div className="canvas-empty">
-            <div className="canvas-empty-mark"><IconCanvas className="canvas-glyph" aria-hidden="true" /></div>
             <h3>{copy.emptyTitle}</h3>
             <p>{canImportFiles ? copy.emptyDescription : copy.emptyGlobalDescription}</p>
+            <div className="canvas-launchers">
+              <button type="button" aria-label={artLabel} data-testid="canvas-empty-art" onClick={() => onOpenArt()}>
+                <CanvasLaunchMark />
+                <strong>{artLabel}</strong><span>{language === "zh" ? "文生图 · 图生图 · 像素画" : "Generate, paint and pixelate"}</span>
+              </button>
+              <button type="button" aria-label={modelLabel} data-testid="canvas-empty-model" onClick={startModel}>
+                <CanvasLaunchMark volume />
+                <strong>{modelLabel}</strong><span>{language === "zh" ? "参数建模 · 预览 · 导出" : "Model, preview and export"}</span>
+              </button>
+            </div>
             <div className="model-empty-actions">
-            <button type="button" className="canvas-empty-browse" data-testid="canvas-empty-model" onClick={startModel}>
-              <IconCube className="canvas-glyph" />{modelLabel}
-            </button>
             {canImportFiles && <button type="button" className="canvas-empty-browse" onClick={onToggleFiles}>
               <IconFolder className="canvas-glyph" />
               {language === "zh" ? (filesVisible ? "收起项目文件" : "浏览项目文件") : filesVisible ? "Hide project files" : "Browse project files"}
@@ -3596,6 +3630,12 @@ function CanvasSurface({
         />
       )}
 
+      {artDialog && <Suspense fallback={null}>
+        <ArtStudio board={board} name={boardName} workspace={workspace} initial={artDialog.initial}
+          config={resolvedConfig} zh={language === "zh"} saving={saving} saveError={error}
+          update={onChange} insert={addArt} onClose={() => setArtDialog(undefined)}
+          onExport={canImportFiles && workspace ? onPromoteAsset : undefined}/>
+      </Suspense>}
       {modelDialog?.type === "start" && <CanvasDialog title={language === "zh" ? "3D 建模 · Sculta 实验版" : "3D modeling · Sculta Labs"}
         variant="model" copy={copy} onClose={() => setModelDialog(undefined)}>
         <ModelStart position={modelDialog.position} selected={modelDialog.selected} />
@@ -3873,7 +3913,7 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps) {
       />}
       {(!preview || (mountedDocument && mountedDocument === props.documentId)) && <div className="canvas-board-content" inert={!!preview} aria-hidden={preview ? true : undefined}>
         {props.board ? (
-          <ReactFlowProvider key={props.documentId}>
+          <ReactFlowProvider key={JSON.stringify([props.workspace, props.documentId])}>
             <CanvasSurface {...props} board={props.board} location={props.editingDraft ? target : null} />
           </ReactFlowProvider>
         ) : (

@@ -1,4 +1,7 @@
 import { renderPixelSpec } from "./pixelSpec";
+import { MAX_PARTS } from "./canvasArtParts";
+import { isPixelOptions, type PixelOptions } from "./canvasPixelArt";
+import { canonicalJson } from "./canonicalJson";
 import { sha256Hex } from "./sha256";
 import type { ToolDefinition } from "./toolSchemas";
 import { CREATE_ARTIFACT_TOOL_NAME } from "./runtime/workspaceReadPolicy";
@@ -11,6 +14,13 @@ export interface ChatArtifact {
   readonly dataUrl: string;
   readonly width?: number;
   readonly height?: number;
+  /** For large generated PNGs dataUrl is only a bounded thumbnail. The immutable
+   * full-size original lives in the local content-addressed Canvas store. */
+  readonly assetId?: string;
+  readonly pixelArt?: boolean;
+  readonly masterId?: string;
+  readonly outputOptions?: PixelOptions;
+  readonly layers?: readonly ChatArtifact[];
 }
 
 export const CHAT_ARTIFACT_TOOL: ToolDefinition = {
@@ -40,7 +50,7 @@ const media = new Map([
 ]);
 const MAX_BYTES = 128 * 1024;
 
-function contentType(name: unknown) {
+export function contentType(name: unknown) {
   if (typeof name !== "string" || name.length > 120 || name !== name.trim() ||
       /^[.]/.test(name) || /[\\/<>:"|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name)) return;
   return media.get(/\.([a-z]+)$/i.exec(name)?.[1]?.toLowerCase() ?? "");
@@ -51,10 +61,29 @@ export function isChatArtifact(value: unknown): value is ChatArtifact {
   if (!value || typeof value !== "object") return false;
   const a = value as ChatArtifact;
   if (!a.mimeType || contentType(a.name) !== a.mimeType || !Number.isSafeInteger(a.byteLength) ||
-      a.byteLength < 1 || a.byteLength > MAX_BYTES || typeof a.dataUrl !== "string") return false;
+      a.byteLength < 1 || typeof a.dataUrl !== "string") return false;
+  if (a.assetId !== undefined) {
+    return a.mimeType === "image/png" && typeof a.assetId === "string" && /^[a-f0-9]{64}$/.test(a.assetId) &&
+      a.byteLength <= 16 * 1024 * 1024 && [a.width, a.height].every(v => v && Number.isInteger(v) && v > 0 && v <= 8192) &&
+      a.dataUrl.length <= 22 + Math.ceil(MAX_BYTES / 3) * 4 && /^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(a.dataUrl) &&
+      (a.pixelArt === undefined || typeof a.pixelArt === "boolean") &&
+      (a.masterId === undefined ? a.outputOptions === undefined :
+        typeof a.masterId === "string" && /^[a-f0-9]{64}$/.test(a.masterId) &&
+        isPixelOptions(a.outputOptions) && a.outputOptions.pixel === a.pixelArt) &&
+      (a.layers === undefined || (Array.isArray(a.layers) && a.layers.length <= MAX_PARTS &&
+        a.layers.every(layer => layer && layer.layers === undefined && layer.assetId && isChatArtifact(layer))));
+  }
+  if (a.byteLength > MAX_BYTES || a.layers !== undefined || a.masterId !== undefined || a.outputOptions !== undefined) return false;
   const prefix = "data:" + a.mimeType + ";base64,";
   return a.dataUrl.startsWith(prefix) && a.dataUrl.length === prefix.length + Math.ceil(a.byteLength / 3) * 4 &&
     /^[A-Za-z0-9+/]+={0,2}$/.test(a.dataUrl.slice(prefix.length));
+}
+
+/** Bind the full-resolution contents, including layer order, to the preview receipt. */
+export function artifactDigest(a: ChatArtifact): string {
+  return !a.assetId ? sha256Hex(a.dataUrl) : sha256Hex(JSON.stringify(
+    [a.name, a.assetId, a.byteLength, a.width, a.height, a.pixelArt, a.dataUrl, a.layers?.map(artifactDigest),
+      ...(a.masterId ? [a.masterId, canonicalJson(a.outputOptions)] : [])]));
 }
 
 function optionalName(value: unknown): string | undefined {

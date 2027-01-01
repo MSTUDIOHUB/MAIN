@@ -4696,6 +4696,7 @@ export default function ChatArea({
         language,
         live: true,
       }),
+      ...(currentTool?.imageProgress && { detail: currentTool.imageProgress.step + " / " + currentTool.imageProgress.total }),
       count: runningTools.length,
     };
   } else if (currentModelRequest) {
@@ -5421,6 +5422,7 @@ export default function ChatArea({
         activeSessionKey={activeSessionKey}
         composerShellRef={composerShellRef}
         chatFontSize={resolvedChatFontSize}
+        canvasMode={canvasMode}
         canvasDraft={canvasDraft}
       />
       <UserImagePreviewModal

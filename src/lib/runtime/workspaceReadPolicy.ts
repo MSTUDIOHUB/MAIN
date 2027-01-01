@@ -1,3 +1,4 @@
+import { isImageTool } from "../imageTools";
 import { MAIN_CONTROL_TOOLS, mainOperationTool, type MainOperationGoal } from "../mainOperations";
 /** Intake can only propose scoped reads. The ordinary provider surface and
  * runtime authorization still decide whether each proposal can run. */
@@ -29,6 +30,9 @@ export const UNITY_GAME_VIEW_TOOL = "capture_unity_game_view";
 export const ENABLE_UNITY_OFFICIAL_MCP_TOOL = "enable_unity_official_mcp";
 export const CREATE_SKILL_TOOL_NAME = "create_skill";
 export const CREATE_ARTIFACT_TOOL_NAME = "create_artifact";
+export function isArtifactTool(name: string) {
+  return name === CREATE_ARTIFACT_TOOL_NAME || isImageTool(name);
+}
 export const WORKSPACE_SESSION_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
   "inspect_main",
   "list_workspace_sessions",
@@ -91,8 +95,8 @@ export const RUNTIME_V2_SOURCE_READ_TOOL_NAMES = new Set([
 /** A conversation-only deliverable can use admitted sources but never grants
  * a project write, external operation, script or shell. */
 export function supportsChatArtifact(name: string, hasSource: boolean) {
-  return name === CREATE_ARTIFACT_TOOL_NAME || name === "ask_user_questions" || name === "update_tasks" ||
-    RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) || (hasSource && RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(name)) ||
+  return isArtifactTool(name) || name === "ask_user_questions" || name === "update_tasks" ||
+    RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) || (hasSource && (name === "inspect_images" || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(name))) ||
     RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES.has(name) || RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name);
 }
 

@@ -11,6 +11,7 @@ import { handleRuntimeV2ToolExecutionFailure } from "./executionToolFailure";
 import { commandReceiptLimit, executeCommandLookup } from "./executionCommandDiagnostics";
 import { executeIsolatedTest } from "./executionIsolatedTest";
 import { createChatArtifact, type ChatArtifact } from "../../lib/chatArtifact";
+import { isImageTool } from "../../lib/imageTools";
 import { CREATE_ARTIFACT_TOOL_NAME } from "../../lib/runtime/workspaceReadPolicy";
 import {
   runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions, runtimeV2KnowledgeMayFetch,
@@ -342,8 +343,27 @@ function createDirectToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
                 logStoreEvent: input.logStoreEvent,
                 onPermissionWait: ms => { systemPermissionWaitMs = ms; },
                 ...deadline(toolName),
-                task: async (deadlineUnixMs, commandPermissionWatch) => {
+                task: async (deadlineUnixMs, commandPermissionWatch, imageProgress) => {
                   if (toolName === "inspect_images") return executeImageInspection(input, command, executionArgs, signal);
+                  if (toolName === "save_image") {
+                    const { saveImageAttachment } = await import("./executionImageSource");
+                    return saveImageAttachment(input, executionArgs, signal);
+                  }
+                  if (isImageTool(toolName)) {
+                    try {
+                      const { executeImageAttachment } = await import("./executionImageAttachment");
+                      const result = await executeImageAttachment(input, command, toolName, executionArgs, signal, imageProgress);
+                      artifact = result.artifact;
+                      return result.receipt;
+                    } catch (error) {
+                      signal.throwIfAborted();
+                      const reason = String(error instanceof Error ? error.message : error);
+                      const detail = reason.includes("CANVAS_IMAGE_RUNTIME") ? "Set up the local MFLUX runtime." :
+                        reason.includes("CANVAS_IMAGE_MODEL") ? "Check the configured local image weights." :
+                        reason.includes("CANVAS_IMAGE_CANCELED") ? "Image generation canceled." : reason.slice(0, 300);
+                      return { success: false, error: "Image unavailable. " + detail };
+                    }
+                  }
                   if (toolName === CREATE_ARTIFACT_TOOL_NAME) {
                     try {
                       const created = createChatArtifact(executionArgs);

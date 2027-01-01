@@ -437,6 +437,7 @@ const TABLE_OPERATION_TOOL_NAMES = new Set([
 ]);
 
 const EDIT_OPERATION_TOOL_NAMES = new Set([
+  "save_image",
   "replace_in_file",
   "write_file",
   "apply_patch",

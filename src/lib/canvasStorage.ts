@@ -93,6 +93,10 @@ export function ingestCanvasAssetBytes(fileName: string, mime: string | null, by
   return invoke("ingest_canvas_asset_bytes", { fileName, mime, bytes });
 }
 
+export function ingestCanvasImagePng(fileName: string, dataUrl: string): Promise<CanvasAssetMeta> {
+  return invoke("ingest_canvas_image_png", { fileName, dataUrl });
+}
+
 export function readCanvasAssetContent(assetId: string): Promise<CanvasAssetContent> {
   return invoke("read_canvas_asset_content", { assetId });
 }

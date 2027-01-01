@@ -2,6 +2,7 @@ import { Handle, NodeResizer, Position } from "@xyflow/react";
 import { memo, useEffect, useState } from "react";
 import type { CanvasAssetKind, CanvasAssetNode } from "../../lib/canvasBoard";
 import { readCanvasAssetContent, type CanvasAssetContent } from "../../lib/canvasStorage";
+import { IconBrush } from "./art/ArtIcons";
 import { CHAT_ATTACHMENT_PREFIX } from "../../lib/chat/snapshot";
 import {
   IconCheck, IconExpand, IconFile, IconFileTable, IconFileText, IconFolderPlus, IconImageIcon,
@@ -15,20 +16,34 @@ export interface AssetNodeCardProps {
   onSelect: (nodeId: string) => void;
   onResize: (nodeId: string, width: number, height: number) => void;
   onPreview: (node: CanvasAssetNode, content: CanvasAssetContent | null) => void;
+  onEditImage: (nodeId: string) => void;
   onPromote: (nodeId: string) => void;
 }
 
 const assetContentCache = new Map<string, CanvasAssetContent>();
 const assetPendingCache = new Map<string, Promise<CanvasAssetContent>>();
+const maxCachedChars = 48 * 1024 * 1024;
+let cachedChars = 0;
+const contentLength = (item: CanvasAssetContent) => (item.dataUrl?.length ?? 0) + (item.text?.length ?? 0);
 
 export function loadCachedAssetContent(assetId: string): Promise<CanvasAssetContent> {
   const cached = assetContentCache.get(assetId);
-  if (cached) return Promise.resolve(cached);
+  if (cached) {
+    assetContentCache.delete(assetId);
+    assetContentCache.set(assetId, cached);
+    return Promise.resolve(cached);
+  }
   const inflight = assetPendingCache.get(assetId);
   if (inflight) return inflight;
   const promise = readCanvasAssetContent(assetId)
     .then(content => {
       assetContentCache.set(assetId, content);
+      cachedChars += contentLength(content);
+      for (const [key, item] of assetContentCache) {
+        if (cachedChars <= maxCachedChars && assetContentCache.size <= 256) break;
+        cachedChars -= contentLength(item);
+        assetContentCache.delete(key);
+      }
       assetPendingCache.delete(assetId);
       return content;
     })
@@ -83,9 +98,8 @@ const ASSET_COPY = {
 export function CanvasAssetImage({ node, dataUrl, expanded = false }: {
   node: CanvasAssetNode; dataUrl: string; expanded?: boolean;
 }) {
-  // PNG chat attachments come from PixelSpec. Ordinary imports and validation
-  // screenshots may also be PNGs, but should retain normal image sampling.
-  const pixelArt = node.mime === "image/png" && node.source?.blockId?.startsWith(CHAT_ATTACHMENT_PREFIX);
+  // Legacy PNG attachments are PixelSpec. Canvas artwork carries its own sampling choice.
+  const pixelArt = node.artwork?.options.pixel ?? (node.mime === "image/png" && node.source?.blockId?.startsWith(CHAT_ATTACHMENT_PREFIX));
   return <img src={dataUrl} alt={node.title} draggable={expanded}
     className={expanded ? "canvas-preview-modal-img" : "canvas-asset-image"}
     data-pixel-art={pixelArt || undefined} />;
@@ -106,7 +120,7 @@ const AssetNodeCard = memo(function AssetNodeCard({
   onSelect,
   onResize,
   onPreview,
-  onPromote,
+  onPromote, onEditImage,
 }: AssetNodeCardProps) {
   const copy = ASSET_COPY[language];
   const [content, setContent] = useState<CanvasAssetContent | null>(() => assetContentCache.get(node.assetId) ?? null);
@@ -121,6 +135,7 @@ const AssetNodeCard = memo(function AssetNodeCard({
       return;
     }
     setLoadError(false);
+    setContent(null);
     void loadCachedAssetContent(node.assetId)
       .then(loaded => {
         if (active) setContent(loaded);
@@ -193,9 +208,14 @@ const AssetNodeCard = memo(function AssetNodeCard({
         </div>
 
         <div className="canvas-card-actions canvas-asset-footer" onDoubleClick={event => event.stopPropagation()}>
-          <span className="canvas-meta-pill">{copy.kind[node.assetKind]}</span>
+          <span className="canvas-meta-pill">{node.artwork
+            ? node.artwork.options.pixel ? language === "zh" ? "像素" : "Pixel" : language === "zh" ? "原画" : "Art"
+            : copy.kind[node.assetKind]}</span>
           <span className="canvas-meta-size">{formatAssetBytes(node.sizeBytes)}</span>
           <span className="canvas-spacer" />
+          {node.assetKind === "image" && <button type="button" className="canvas-icon-button nodrag nopan nokey"
+            title={language === "zh" ? "2D 绘图" : "2D studio"} aria-label={language === "zh" ? "2D 绘图" : "2D studio"}
+            onClick={event => { event.stopPropagation(); onEditImage(node.id); }}><IconBrush className="canvas-glyph" /></button>}
           <button
             type="button"
             className="canvas-icon-button nodrag nopan nokey"

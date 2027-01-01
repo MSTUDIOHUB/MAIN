@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { XYPosition } from "@xyflow/react";
 import type { CanvasNode } from "../../lib/canvasBoard";
+import { IconBrush } from "./art/ArtIcons";
+import { isArtInput } from "../../lib/canvasArtwork";
 import { isModelImage } from "../../lib/canvasModelNodes";
 import { isImpactPath } from "../../lib/canvasImpact";
 import {
@@ -15,6 +17,7 @@ export type CanvasContextMenuTarget =
 
 export type CanvasContextMenuAction =
   | { type: "compute"; flowPosition: XYPosition }
+  | { type: "art"; nodeId?: string; flowPosition: XYPosition }
   | { type: "model3d"; flowPosition: XYPosition }
   | { type: "model-image"; nodeId: string }
   | { type: "structure"; path: string; domain?: "csharp" | "gdscript" | "markdown" | "typescript" }
@@ -197,6 +200,11 @@ export default function CanvasContextMenu({
             <span>{language === "zh" ? "计算与交互" : "Interactive nodes"}</span>
           </button>
           <button type="button" role="menuitem" className="canvas-context-item"
+            onClick={() => fire({ type: "art", flowPosition: target.flowPosition })}>
+            <IconBrush className="canvas-glyph" aria-hidden="true" />
+            <span>{language === "zh" ? "2D 绘图" : "2D studio"}</span>
+          </button>
+          <button type="button" role="menuitem" className="canvas-context-item"
             onClick={() => fire({ type: "model3d", flowPosition: target.flowPosition })}>
             <IconCube className="canvas-glyph" aria-hidden="true" />
             <span>{language === "zh" ? "3D 建模" : "3D modeling"}</span>
@@ -367,6 +375,11 @@ export default function CanvasContextMenu({
             </>
           )}
 
+          {isArtInput(target.node) && <button type="button" role="menuitem" className="canvas-context-item"
+            onClick={() => fire({ type: "art", nodeId: target.node.id, flowPosition: target.flowPosition })}>
+            <IconBrush className="canvas-glyph" aria-hidden="true" />
+            <span>{language === "zh" ? "2D 绘图" : "2D studio"}</span>
+          </button>}
           {target.node.kind === "asset" && canImportFiles && (
             <>
               <div className="canvas-context-divider" role="separator" />

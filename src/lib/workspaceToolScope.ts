@@ -32,6 +32,7 @@ const WORKSPACE_REQUIRED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "find_symbol_references",
   "get_project_skeleton",
   "index_workspace_documents",
+  "save_image",
   "apply_patch",
   "unity_create_scene",
   "git_status",

@@ -1,3 +1,4 @@
+import { IMAGE_TOOL_NAMES } from "./imageTools";
 import { BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES, resolveWorkspaceMutationRequests } from "./workspaceMutationTools";
 import { isGlobalFileTool } from "./workspaceToolScope";
 import {
@@ -162,6 +163,7 @@ const READ_ONLY_BUILT_INS = new Set([
   "ask_user_questions",
   "load_skill",
   "create_artifact",
+  ...IMAGE_TOOL_NAMES,
   "tool_search",
   "spawn_subagent",
   "wait_subagents",

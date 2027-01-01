@@ -17,6 +17,7 @@ export const FILE_EDIT_TOOL_NAMES = new Set(["write_file", ...PATCH_TOOL_NAMES, 
 
 export const BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES = new Set([
   ...FILE_EDIT_TOOL_NAMES,
+  "save_image",
   UNITY_CREATE_SCENE_TOOL,
 ]);
 
@@ -165,7 +166,7 @@ export function resolveWorkspaceMutationRequests(
     );
   }
   const operation: WorkspaceMutationOperation | null =
-    name === "write_file" || name === "create_script" || name === UNITY_CREATE_SCENE_TOOL
+    name === "write_file" || name === "save_image" || name === "create_script" || name === UNITY_CREATE_SCENE_TOOL
       ? "create"
       : name === "replace_in_file" ||
           name === "apply_text_edits" ||
@@ -201,7 +202,7 @@ export function resolveWorkspaceMutationCreationTargets(
       !requests.some(other => other.target === item.target && other.operation !== "create")
     ).map(item => item.target);
   }
-  if (name === "write_file") {
+  if (name === "write_file" || name === "save_image") {
     return resolveWorkspaceMutationTargets(name, args, fallbackTarget);
   }
   return [];

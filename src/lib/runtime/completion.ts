@@ -20,7 +20,7 @@ import { hasExecutableLanguageValidationRule } from "../projectValidationOptions
 import { hasPendingRuntimeV2ImplementationTasks, pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { unresolvedDirectChecks } from "./validationRetry";
 import {
-  CREATE_ARTIFACT_TOOL_NAME, isRuntimeV2ReadOnlyToolName,
+  isArtifactTool, isRuntimeV2ReadOnlyToolName,
   MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
   RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES,
   RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES,
@@ -60,7 +60,7 @@ type RequestedOperation = Extract<RuntimeV2CompletionRequirement, { kind: "reque
 
 function matchedRequestedOperation(requirement: RequestedOperation | undefined, name: string, args: Readonly<Record<string, unknown>>, operationName?: string, workspace?: string): string | null {
   if (!requirement || (requirement.toolName && requirement.toolName !== name && requirement.toolName !== operationName)) return null;
-  if (requirement.channel === "artifact") return name === CREATE_ARTIFACT_TOOL_NAME ? "requested" : null;
+  if (requirement.channel === "artifact") return isArtifactTool(name) ? "requested" : null;
   if (requirement.channel === "network") {
     if (requirement.toolName && name !== requirement.toolName) return null;
     if (!requirement.targetUrls?.length) return "requested";
@@ -307,7 +307,7 @@ function completedRuntimeV2ActionFacts(
     // A corrected payload necessarily changes the tool arguments. Supersede
     // only failed local renders for the same delivered filename.
     const recovered = attempts.every(attempt => attempt.settled ||
-      (attempt.commandName === CREATE_ARTIFACT_TOOL_NAME && attempt.receipt.type === "tool.completed" &&
+      (isArtifactTool(attempt.commandName) && attempt.receipt.type === "tool.completed" &&
        attempt.receipt.failureReasonCode === "chat_artifact_invalid" &&
        attempts.some(next => next.operation && next.sequence > attempt.sequence &&
          next.receipt.presentation?.target === attempt.receipt.presentation?.target)));

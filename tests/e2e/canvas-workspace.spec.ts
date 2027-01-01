@@ -140,6 +140,9 @@ test.beforeEach(async ({ page, answerText, userPrompt, globalAnswer, appearance 
               }
               return null;
             }
+            case "knowledge_list_bases":
+            case "knowledge_list_presets":
+              return [];
             case "list_all_session_snapshots":
               return Object.entries(sessions).map(([scope, snapshot]) => ({
                 workspace: scope,
@@ -349,14 +352,17 @@ test.beforeEach(async ({ page, answerText, userPrompt, globalAnswer, appearance 
               writeAssetMap(map);
               return meta;
             }
+            case "ingest_canvas_image_png":
             case "ingest_canvas_asset_bytes": {
               const rawName = String(args.fileName ?? "clipboard.png");
-              const bytes: number[] = Array.isArray(args.bytes) ? args.bytes : [];
+              const bytes: number[] = command === "ingest_canvas_image_png"
+                ? Array.from(atob(args.dataUrl.split(",")[1]), c => c.charCodeAt(0))
+                : Array.isArray(args.bytes) ? args.bytes : [];
               const mime = String(args.mime || "image/png");
               const fileName = mime === "image/png" && !/\.[a-z0-9]+$/i.test(rawName) ? `${rawName}.png` : rawName;
               assetCalls.push({ command, fileName });
               const isImage = mime.startsWith("image/");
-              const assetId = `asset-bytes-${fileName.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}`;
+              const assetId = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes))), b => b.toString(16).padStart(2, "0")).join("");
               const assetKind = isImage ? "image" : "text";
               const text = isImage ? null : new TextDecoder().decode(new Uint8Array(bytes));
               const meta = {
@@ -369,7 +375,7 @@ test.beforeEach(async ({ page, answerText, userPrompt, globalAnswer, appearance 
               };
               const map = readAssetMap();
               let binary = "";
-              if (isImage && bytes.length < 512 * 1024) {
+              if (isImage && bytes.length < 2 * 1024 * 1024) {
                 for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.slice(i, i + 8192));
               }
               map[assetId] = {
@@ -652,11 +658,12 @@ test("keeps a Canvas draft and its exact file references when changing links and
       text: (button.textContent ?? "").trim(),
       label: button.getAttribute("aria-label") ?? "",
     })));
-  expect(topbarButtons.map(button => button.text)).toEqual(["", "", "", "3D", "", "", "", ""]);
+  expect(topbarButtons.map(button => button.text)).toEqual(["", "", "", "2D", "3D", "", "", "", ""]);
   expect(topbarButtons.map(button => button.label)).toEqual([
     "New note",
     "New table",
     "Interactive nodes",
+    "2D studio",
     "3D modeling",
     "New external tool",
     "Add asset",
@@ -3374,4 +3381,321 @@ test.describe("Local presentation features", () => {
     await expect(frame.locator("#sky")).toBeVisible();
     await expect(page.getByTestId("turn-outputs")).toHaveCount(0);
   });
+});
+
+test.describe("Canvas 2D studio", () => {
+  async function openArt(page: Page) {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("canvas-empty-art").click();
+    const dialog = page.getByTestId("art-studio");
+    await expect(dialog).toBeVisible();
+    const click = (name: string) => dialog.getByRole("button", { name, exact: true }).click();
+    return { dialog, click };
+  }
+
+  test("keeps source, edits, copies, filters, slices and removes managed images", async ({ page }) => {
+    const { dialog, click } = await openArt(page);
+    const rows = dialog.locator(".art-thumb-list button");
+    await dialog.locator(".art-placeholder").getByText("New blank").click();
+    await dialog.getByLabel("Image name").fill("Layer");
+    await dialog.getByLabel("Image name").press("Enter");
+    await dialog.getByTitle("Brush", { exact: true }).click();
+    const paint = dialog.getByTestId("art-paint");
+    await expect(paint).toBeVisible();
+    await paint.click();
+    await dialog.getByTitle("Undo").click();
+    await dialog.getByTitle("Redo").click();
+    await click("Done");
+    await click("Add to board");
+    await expect(rows).toHaveCount(1);
+    await click("Pixel art");
+    await click("128");
+    await expect(dialog.locator(".art-reset")).toContainText("128 × 128");
+    await click("Text");
+    await expect(dialog.getByTestId("art-generate")).toHaveText("Generate image");
+    await expect(dialog.getByLabel("Save to project")).toBeDisabled();
+    await click("Close");
+    await expect(dialog.getByRole("alertdialog")).toBeVisible();
+    await click("Cancel");
+    await click("Edit");
+    await expect(dialog.getByTestId("art-height")).toHaveValue("128");
+    await click("Compare with original");
+    await expect(dialog.locator(".art-compare")).toBeVisible();
+    await click("Copy");
+    await expect(rows).toHaveCount(2);
+    await dialog.getByPlaceholder("Find images").fill("Layer 2");
+    await expect(rows).toHaveCount(1);
+    await click("64");
+    await click("Update");
+    await expect(rows).toContainText(["64 × 64"]);
+    await click("Close");
+    await expect(page.getByTestId("canvas-asset-card")).toHaveCount(2);
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes.length).toBe(2);
+    await page.reload();
+    if (!(await page.getByTestId("canvas-workspace").isVisible())) await selectSurface(page, "MAIN Canvas");
+    const card = page.getByTestId("canvas-asset-card").filter({ hasText: "Layer 2" });
+    await card.getByRole("button", { name: "2D studio" }).click();
+    await expect(dialog.getByTestId("art-height")).toHaveValue("64");
+    await expect(dialog.locator(".art-source-info")).toContainText("1024 × 1024");
+    await dialog.getByText("Slice & preview").click();
+    await dialog.getByLabel("Columns", {exact:true}).fill("2");
+    await click("Play");
+    await click("Pause");
+    await click("Save all 2");
+    await expect(rows).toHaveCount(4);
+    await dialog.getByTitle("Remove image").click();
+    await expect(dialog.getByRole("alertdialog")).toBeVisible();
+    await click("Remove");
+    await expect(rows).toHaveCount(3);
+    await dialog.locator(".art-placeholder").getByText("New blank").click();
+    await click("Close");
+    await expect(dialog.getByRole("alertdialog")).toBeVisible();
+    await click("Discard");
+    await expect(dialog).toHaveCount(0);
+  });
+
+  test("issues a single local command, separates image reference and sampling, cancels cleanly", async ({ page }) => {
+    await page.evaluate(() => {
+      const w = window as any;
+      const bridge = w.__TAURI_INTERNALS__;
+      const original = bridge.invoke;
+      const canvas = document.createElement("canvas");
+      canvas.width = 512;
+      canvas.height = 256;
+      canvas.getContext("2d")!.fillRect(0, 0, 512, 256);
+      w.artCalls = [];
+      let cancel: (reason: Error) => void;
+      bridge.invoke = (command: string, args: any) => {
+        if (command === "list_local_image_models") return Promise.resolve([{ name: "offline", path: "/models/selected", complete: true }]);
+        if (command === "generate_canvas_image") {
+          w.artCalls.push(args.request);
+          if (args.request.sourceDataUrl) return new Promise((_, reject) => { cancel = reject; });
+          return Promise.resolve({ dataUrl: canvas.toDataURL(), width: 512, height: 256, steps: 9, seed: 0, model: "fixture" });
+        }
+        if (command === "cancel_canvas_image") {
+          w.canceled = args.jobId;
+          cancel(new Error("CANVAS_IMAGE_CANCELED"));
+          return Promise.resolve(true);
+        }
+        return original(command, args);
+      };
+    });
+    const { dialog, click } = await openArt(page);
+    await dialog.getByTestId("art-generate").click();
+    await expect(dialog.getByRole("alert")).toContainText("Select a local image model");
+    await dialog.getByLabel("Local image model").selectOption("/models/selected");
+    await dialog.getByTestId("art-prompt").fill("First rendering");
+    await page.evaluate(() => {
+      (window as any).canvasFixture.modelReplies = [JSON.stringify({ prompt: "Updated description" })];
+    });
+    await dialog.getByTestId("art-optimize").click();
+    await click("Use suggestion");
+    await dialog.getByLabel("W", { exact: true }).fill("512");
+    await dialog.getByLabel("H", { exact: true }).fill("256");
+    await dialog.getByText("Steps and seed").click();
+    await dialog.getByPlaceholder("Random").fill("0");
+    await click("Generate image");
+    await expect(dialog.getByTestId("art-result")).toBeVisible();
+    await click("Reuse settings");
+    await expect(dialog.getByTestId("art-prompt")).toHaveValue("Updated description");
+    await click("Undo rewrite");
+    await expect(dialog.getByTestId("art-prompt")).toHaveValue("First rendering");
+    await dialog.getByText("Steps and seed").click();
+    await expect(dialog.getByPlaceholder("Random")).toHaveValue("0");
+    await dialog.getByText("Steps and seed").click();
+    await click("Image");
+    await dialog.getByTestId("art-prompt").fill("Modify lighting");
+    await dialog.getByRole("slider").fill("33");
+    await click("Generate image");
+    await click("Cancel generation");
+    await expect(dialog.getByRole("alert")).toContainText("CANVAS_IMAGE_CANCELED");
+    const { calls, cancel } = await page.evaluate(() => ({ calls: (window as any).artCalls, cancel: (window as any).canceled }));
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ prompt: "Updated description", width: 512, height: 256, steps: null, seed: 0, modelPath: "/models/selected" });
+    expect(calls[0].sourceDataUrl).toBeUndefined();
+    expect(calls[1].strength).toBe(.33);
+    expect(calls[1].sourceDataUrl).toMatch(/^data:image\/png;base64,/);
+    expect(cancel).toBe(calls[1].jobId);
+    await expect(dialog.locator(".art-thumb-list button")).toHaveCount(1);
+  });
+});
+
+test("Canvas chat tools preserve session choices, keep permissions visible and scope engine manuals to projects", async ({ page }) => {
+  const more = page.getByTestId("canvas-chat-trigger");
+  const search = page.getByTestId("composer-web-search-toggle");
+  const subagents = page.getByTestId("composer-subagent-preference-toggle");
+  const manual = page.getByTestId("composer-engine-api-trigger");
+  const permissions = page.getByTestId("composer-auto-review-toggle");
+  await expect(search).toBeVisible();
+  await expect(manual).toBeVisible();
+  const initialWeb = await search.getAttribute("aria-pressed");
+  const initialDelegation = await subagents.getAttribute("aria-pressed");
+  await selectSurface(page, "MAIN Canvas");
+  await expect(permissions).toBeVisible();
+  await expect(search).toBeHidden();
+  await expect(manual).toBeHidden();
+  await more.click();
+  await expect(search).toBeVisible();
+  await search.click();
+  await expect(page.getByTestId("composer-web-search-panel")).toBeVisible();
+  await expect(search).toHaveAttribute("aria-pressed", initialWeb!);
+  await page.keyboard.press("Escape");
+  await expect(search).toBeFocused();
+  await manual.click();
+  await expect(page.getByTestId("composer-engine-api-panel")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await subagents.click();
+  const next = String(initialDelegation !== "true");
+  await expect(subagents).toHaveAttribute("aria-pressed", next);
+  await page.keyboard.press("Escape");
+  await expect(more).toBeFocused();
+  await expect(subagents).toBeHidden();
+  await selectSurface(page, "MAIN");
+  await expect(more).toHaveCount(0);
+  await expect(subagents).toBeVisible();
+  await expect(subagents).toHaveAttribute("aria-pressed", next);
+  await expect(search).toHaveAttribute("aria-pressed", initialWeb!);
+  await selectSurface(page, "MAIN Canvas");
+  await page.getByTestId("workspace-sidebar").getByRole("button", { name: "Global chat", exact: true }).click();
+  await more.click();
+  await expect(manual).toHaveCount(0);
+  await expect(permissions).toBeVisible();
+});
+
+test("Canvas artwork optimization previews only text from the current model and keeps manual control", async ({page}) => {
+  await selectSurface(page, "MAIN Canvas");
+  await page.getByTestId("canvas-empty-art").click();
+  const studio = page.getByTestId("art-studio"), prompt = studio.getByTestId("art-prompt");
+  const button = (name: string) => studio.getByRole("button", {name, exact:true});
+  await prompt.fill("A stone guardian");
+  await studio.getByLabel("Purpose").selectOption("boss");
+  await studio.getByLabel("Anatomy and joints").fill("Two hinged wings");
+  await expect(studio.locator(".art-output .art-key-select select")).toHaveValue("auto");
+  await expect(studio.getByLabel("Trim transparent margins")).not.toBeChecked();
+  await page.evaluate(() => {
+    (window as any).canvasFixture.modelReplies = [JSON.stringify({ prompt: "A guardian with two jointed wings" }),"bad reply"];
+  });
+  await studio.getByTestId("art-optimize").click();
+  const review = studio.getByTestId("art-review");
+  await expect(review.getByLabel("Suggestion")).toHaveValue("A guardian with two jointed wings");
+  await expect(prompt).toHaveValue("A stone guardian");
+  await review.getByLabel("Suggestion").fill("Two wings on a stone guardian");
+  await button("Use suggestion").click();
+  await expect(prompt).toHaveValue("Two wings on a stone guardian");
+  await button("Undo rewrite").click();
+  await expect(prompt).toHaveValue("A stone guardian");
+  await studio.getByTestId("art-optimize").click();
+  await expect(review.getByRole("alert")).toContainText("original is intact");
+  await button("Keep original").click();
+  await expect(prompt).toHaveValue("A stone guardian");
+  const requests = await page.evaluate(() => (window as any).canvasFixture.streamCalls);
+  expect(requests).toHaveLength(2);
+  expect(requests[0].model).toBe("canvas-fixture-model");
+  expect(requests[0].tools || []).toHaveLength(0);
+  expect(requests[0].messages).toHaveLength(2);
+  expect(JSON.stringify(requests[0].messages)).toContain("Two hinged wings");
+  expect(JSON.stringify(requests[0].messages)).not.toContain("image_url");
+  await button("Damaged").click();
+  await studio.getByLabel("Damaged area").fill("Right wing breaks at hinge");
+  await studio.getByTestId("art-generate").click();
+  await expect(studio.getByRole("alert")).toContainText("Image mode");
+});
+
+test("Canvas artwork masks split an imported transparent asset into aligned layers", async ({page}) => {
+  await selectSurface(page, "MAIN Canvas");
+  await page.getByTestId("canvas-empty-art").click();
+  const studio = page.getByTestId("art-studio");
+  const [data, damaged] = await page.evaluate(() => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 64;
+    c.getContext("2d")!.fillRect(8,8,48,48);
+    const base = c.toDataURL().split(",")[1];
+    c.getContext("2d")!.clearRect(8,8,16,40);
+    return [base, c.toDataURL().split(",")[1]];
+  });
+  await studio.getByTestId("art-file").setInputFiles({name: "Dented.png", mimeType: "image/png", buffer: Buffer.from(damaged,"base64")});
+  await expect(studio.locator(".art-thumb-list button")).toHaveCount(1);
+  await studio.getByTestId("art-file").setInputFiles({name: "Glyph.png", mimeType: "image/png", buffer: Buffer.from(data,"base64")});
+  await studio.getByRole("button", {name:"Manual parts"}).click();
+  const dialog = page.getByRole("dialog", {name:"Manual parts"});
+  await dialog.getByLabel("Part name").fill("Wing");
+  const svg = dialog.getByTestId("art-parts-mask");
+  await expect(svg).toBeVisible();
+  const box = (await svg.boundingBox())!;
+  for(const [x,y] of [[.05,.1],[.5,.1],[.5,.9],[.05,.9]]) await svg.click({position:{x:box.width*x,y:box.height*y}});
+  await dialog.getByRole("button", {name:"Part",exact:true}).click();
+  await dialog.getByRole("button", {name:"Body",exact:true}).click();
+  await expect(dialog.getByRole("button", {name:"Save 2 images"})).toBeEnabled();
+  await dialog.getByLabel("Damage art from board").selectOption({label:"Dented"});
+  await expect(dialog.getByRole("button", {name:"Damaged",exact:true})).toHaveAttribute("aria-pressed","true");
+  await dialog.getByRole("button", {name:"Save 3 images"}).click();
+  await expect(dialog).toHaveCount(0);
+  const thumbs = studio.locator(".art-thumb-list button");
+  await expect(thumbs).toHaveCount(5);
+  await expect(thumbs.filter({hasText:"Wing"})).toHaveCount(2);
+  await expect(thumbs.filter({hasText:"Wing-damaged"})).toContainText("64 × 64");
+  await expect(thumbs.filter({hasText:"Body"})).toContainText("64 × 64");
+});
+
+test("Canvas artwork automatic parts uses the active vision model, keeps masks editable and saves optional repair", async ({page})=>{
+  await selectSurface(page, "MAIN Canvas");
+  await page.getByTestId("canvas-empty-art").click();
+  const s = page.getByTestId("art-studio");
+  await expect(s.getByTestId("art-auto-parts")).toHaveCount(0);
+  const source = await page.evaluate(()=>{
+    const w=window as any;
+    const c=document.createElement("canvas");
+    c.width=c.height=256;
+    const ctx=c.getContext("2d")!;
+    ctx.fillStyle="#687bbd"; ctx.fillRect(32,64,192,128);
+    ctx.fillStyle="#1a4a6a"; ctx.fillRect(32,64,72,128);
+    const data=c.toDataURL();
+    w.canvasFixture.modelReplies=[JSON.stringify({body:"Panel with blue end cap",parts:[
+      {name:"Cover",polygon:[[10,100],[420,100],[420,950],[10,950]],reveal:"Blue end cap"},
+    ]})];
+    const bridge=w.__TAURI_INTERNALS__, original=bridge.invoke;
+    w.paint=[];
+    bridge.invoke=(cmd:string,args:any)=>{
+      if(cmd==="plugin:dialog|open")return Promise.resolve("/models/custom-image");
+      if(cmd==="generate_canvas_image"){
+        w.paint.push(args.request);
+        return Promise.resolve({dataUrl:data,width:256,height:256,steps:6,seed:10,model:"fixture"});
+      }
+      return original(cmd,args);
+    };
+    return data.split(",")[1];
+  });
+  await s.getByTestId("art-file").setInputFiles({name:"Panel.png",mimeType:"image/png",buffer:Buffer.from(source,"base64")});
+  await expect(s.getByTestId("art-auto-parts")).toBeDisabled();
+  await s.getByRole("button",{name:"Text",exact:true}).click();
+  await s.getByLabel("Choose weights folder").click();
+  await s.getByRole("button",{name:"Edit",exact:true}).click();
+  await s.getByTestId("art-auto-parts").click();
+  const p=page.getByRole("dialog",{name:"Auto split & repair"});
+  const press=(name:string)=>p.getByRole("button",{name,exact:true}).click();
+  await expect(p.getByRole("button",{name:"Restored body"})).toHaveAttribute("aria-pressed","true");
+  await press("Masks");
+  await expect(p.getByLabel("Part name")).toHaveValue("Cover");
+  await p.getByLabel("Part name").fill("Hatch");
+  const svg=p.getByTestId("art-parts-mask");
+  const point=svg.locator("circle").nth(1);
+  const box=(await point.boundingBox())!;
+  await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
+  await page.mouse.down(); await page.mouse.move(box.x+20,box.y+7); await page.mouse.up();
+  await expect(p.getByRole("button",{name:"Restored body"})).toHaveCount(0);
+  await press("Repair current masks");
+  await expect(p.getByRole("button",{name:"Restored body"})).toHaveAttribute("aria-pressed","true");
+  await press("Save 3 images");
+  await expect(p).toHaveCount(0);
+  const thumbs=s.locator(".art-thumb-list button");
+  await expect(thumbs).toHaveCount(4);
+  await expect(thumbs.filter({hasText:"Hatch"})).toHaveCount(1);
+  const [calls,paint]=await page.evaluate(()=>[(window as any).canvasFixture.streamCalls,(window as any).paint]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].model).toBe("canvas-fixture-model");
+  expect(calls[0].tools||[]).toHaveLength(0);
+  expect(JSON.stringify(calls[0].messages)).toContain("data:image/png;base64,");
+  expect(paint).toHaveLength(2);
+  expect(paint[0].modelPath).toBe("/models/custom-image");
+  expect(paint[0].sourceDataUrl).toMatch(/^data:image\/png;base64,/);
 });

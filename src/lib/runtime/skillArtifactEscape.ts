@@ -1,4 +1,5 @@
-import { isChatArtifact } from "../chatArtifact";
+import { artifactDigest, isChatArtifact } from "../chatArtifact";
+import { isImageTool } from "../imageTools";
 import { hasExecutableLanguageValidationRule } from "../projectValidationOptions";
 import { isReadOnlyShellInspectionToolCall } from "../repetitionGuard";
 import { sha256Hex } from "../sha256";
@@ -15,7 +16,7 @@ import {
   comparableMutationVersion, isRuntimeV2FileVersion,
   isRuntimeV2FileVersionSourceReceipt, runtimeV2WorkspaceChangeReceipts,
 } from "./validationReceipt";
-import { CREATE_ARTIFACT_TOOL_NAME } from "./workspaceReadPolicy";
+import { isArtifactTool } from "./workspaceReadPolicy";
 
 type ToolCompletedEvent = Extract<RuntimeV2Event, { type: "tool.completed" }>;
 
@@ -77,11 +78,11 @@ function nonEmptyFile(version: string | undefined | null): version is string {
   return !!version && SHA256_FILE_VERSION_RE.test(version) && version !== EMPTY_SHA256_VERSION;
 }
 
-function verifiedAttachment(event: ToolCompletedEvent, args: Readonly<Record<string, unknown>>): boolean {
+export function verifiedAttachment(event: ToolCompletedEvent, args: Readonly<Record<string, unknown>>, name: string): boolean {
   const artifact = event.presentation?.artifact;
-  return event.effectKind === "observation" && event.presentation?.toolName === CREATE_ARTIFACT_TOOL_NAME &&
-    isChatArtifact(artifact) && artifact.name === args.name && event.evidence.some(item =>
-      item.kind === "tool" && item.target === artifact.name && item.version === "sha256-" + sha256Hex(artifact.dataUrl));
+  return event.effectKind === "observation" && event.presentation?.toolName === name &&
+    isChatArtifact(artifact) && isImageTool(name) === !!artifact.assetId && artifact.name === args.name && event.evidence.some(item =>
+      item.kind === "tool" && item.target === artifact.name && item.version === "sha256-" + artifactDigest(artifact));
 }
 
 function verifiedCommandOutput(event: ToolCompletedEvent, args: Readonly<Record<string, unknown>>, workspace: string) {
@@ -158,7 +159,7 @@ export function currentRuntimeV2ArtifactDelivery(aggregate: TurnAggregateV1): Ar
     const name = String(command.payload.toolName || "");
     const args = (command.payload.arguments || {}) as Readonly<Record<string, unknown>>;
     const succeeded = event.status === "succeeded";
-    if (succeeded && name === CREATE_ARTIFACT_TOOL_NAME && verifiedAttachment(event, args)) {
+    if (succeeded && isArtifactTool(name) && verifiedAttachment(event, args, name)) {
       sequences.add(event.sequence);
       latestDeliverySequence = event.sequence;
     }
